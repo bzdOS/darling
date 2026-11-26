@@ -44,6 +44,10 @@ while read -r sub patch; do
 		echo "ALREADY $patch"
 	elif [ "$patch" = "mldr-sig65-unblock-count.patch" ] && grep -q 'sigaddset.*65' "$SRC/src/startup/mldr/freebsd_syscall_trap.c" 2>/dev/null && grep -q 'mldr_sig65_tramp_count' "$SRC/src/startup/mldr/sigaction_translate.c" 2>/dev/null; then
 		echo "ALREADY $patch (folded into pr-arm64 0ffc7e19c)"
+	elif [ "$patch" = "mldr-traplog-nostdio-rest.patch" ] && grep -q 'mldr_vmmap_resolve_addrs' "$SRC/src/startup/mldr/freebsd_syscall_trap.c" 2>/dev/null && ! grep -q 'fflush(stderr)' "$SRC/src/startup/mldr/freebsd_syscall_trap.c" 2>/dev/null; then
+		# 26.11: 47 hunks of -rest reverse-apply (already in tree), h46/h47 context drifted by the
+		# fatal-path rewrite (vmmap resolve): fatal path is TRAPLOG everywhere, no fflush(stderr) left
+		echo "ALREADY $patch (folded into a48b2fffb)"
 	elif git -C "$d" apply --check "$p" >/dev/null 2>&1 && git -C "$d" apply "$p"; then
 		echo "APPLIED $patch"
 	else
