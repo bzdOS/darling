@@ -147,6 +147,9 @@ TL=""; _tl="${DARLING_TRAP_LOG-0}"
 #   MLDR_TRAP_STR              trap when a pointed-to string matches
 #   MLDR_LOG_MAPPINGS MLDR_LOG_EPOLL   exec-mapping / epoll log switches
 #   DARLING_SIG65_COUNT        per-instance sig65 count diagnostic (mldr, sigaction_translate)
+#   DARLING_INT3_RESUME        INT3-RESUME probe (mldr, sigaction_translate): swallow the
+#                              app's own int3 (TRAP_BRKPT, si_addr==rip) instead of
+#                              delivering it to the guest handler
 #   DARLING_TRAP_LOG_HANDLERS  per-handler traplog filter (DARLING_TRAP_LOG is passed below)
 #   DYLD_PRINT_SEGMENTS        guest-side dyld (not mldr): "dyld: Mapping"/"__TEXT at" lines,
 #                              the segment table build-freebsd/decode-crash.py resolves against
@@ -206,6 +209,7 @@ esac
   ${DSERVER_DIAG_RING:+DSERVER_DIAG_RING=$DSERVER_DIAG_RING} \
   ${MLDR_ABORT_TRACE:+MLDR_ABORT_TRACE=$MLDR_ABORT_TRACE} \
   ${DARLING_SIG65_COUNT:+DARLING_SIG65_COUNT=$DARLING_SIG65_COUNT} \
+  ${DARLING_INT3_RESUME:+DARLING_INT3_RESUME=$DARLING_INT3_RESUME} \
   ${DARLING_TRAP_LOG_HANDLERS:+DARLING_TRAP_LOG_HANDLERS=$DARLING_TRAP_LOG_HANDLERS} \
   ${MLDR_TRAP_AT:+MLDR_TRAP_AT=$MLDR_TRAP_AT} ${MLDR_TRAP_RESUME_AT:+MLDR_TRAP_RESUME_AT=$MLDR_TRAP_RESUME_AT} \
   ${MLDR_TRAP_WATCH:+MLDR_TRAP_WATCH=$MLDR_TRAP_WATCH} ${MLDR_TRAP_WATCH_OFF:+MLDR_TRAP_WATCH_OFF=$MLDR_TRAP_WATCH_OFF} \
