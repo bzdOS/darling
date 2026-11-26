@@ -493,6 +493,38 @@ sat_guest_handler_trampoline(int native_signo, siginfo_t *native_info,
                 free(v);
             }
         }
+        /* INT3-RESUME probe: DARLING_INT3_RESUME=1. The app's own int3
+         * (FreeBSD reports it as TRAP_BRKPT with si_addr equal to the
+         * interrupted rip) is swallowed instead of forwarded to the guest
+         * handler. FreeBSD delivers rip PAST the 1-byte int3, so resuming
+         * means skipping the ImmediateCrash ud2 padding (0F 0B repeated)
+         * that follows rip; execution then falls into whatever the compiler
+         * placed after the trap sequence. Default off: without the env flag
+         * nothing changes. */
+        static int int3_resume_armed = -1;
+        if (int3_resume_armed < 0)
+            int3_resume_armed = getenv("DARLING_INT3_RESUME") != NULL;
+        if (int3_resume_armed && si_code == TRAP_BRKPT &&
+            (uintptr_t)si_addr == (uintptr_t)rip) {
+            uint8_t *at = (uint8_t *)(uintptr_t)rip;
+            unsigned skipped = 0;
+            TRAPLOG(
+                "[darling-mldr] INT3-RESUME: swallowing int3 rip=0x%llx"
+                " (guest handler=%p not called)\n",
+                rip, handler);
+            while (skipped < 6 && at[0] == 0x0f && at[1] == 0x0b) {
+                at += 2;
+                skipped++;
+            }
+            if (skipped)
+                TRAPLOG(
+                    "[darling-mldr] INT3-RESUME: %u ud2 skipped,"
+                    " resuming at 0x%llx\n",
+                    skipped, (long long)(uintptr_t)at);
+            ((ucontext_t *)native_uctx)->uc_mcontext.mc_rip =
+                (register_t)(uintptr_t)at;
+            return;
+        }
     }
 
     /* Every guest syscall reaches mldr as SIGILL (raw-syscall ud2) or SIGSYS.
