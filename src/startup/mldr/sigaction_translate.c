@@ -402,9 +402,33 @@ sat_guest_handler_trampoline(int native_signo, siginfo_t *native_info,
             "[darling-mldr] SIGTRAP-AUDIT-DELIVER: native SIGTRAP -> guest"
             " handler=%p (linux_signo=%d) rip=0x%llx si_code=%d si_addr=%p\n",
             handler, linux_signo, rip, si_code, si_addr);
+        TRAPLOG(
+            "[darling-mldr] SIGTRAP-AUDIT-REGS:"
+            " rax=0x%llx rbx=0x%llx rcx=0x%llx rdx=0x%llx"
+            " rsi=0x%llx rdi=0x%llx rbp=0x%llx rsp=0x%llx"
+            " r8=0x%llx r9=0x%llx r10=0x%llx r11=0x%llx"
+            " r12=0x%llx r13=0x%llx r14=0x%llx r15=0x%llx\n",
+            (unsigned long long)uc->uc_mcontext.mc_rax,
+            (unsigned long long)uc->uc_mcontext.mc_rbx,
+            (unsigned long long)uc->uc_mcontext.mc_rcx,
+            (unsigned long long)uc->uc_mcontext.mc_rdx,
+            (unsigned long long)uc->uc_mcontext.mc_rsi,
+            (unsigned long long)uc->uc_mcontext.mc_rdi,
+            (unsigned long long)uc->uc_mcontext.mc_rbp,
+            (unsigned long long)uc->uc_mcontext.mc_rsp,
+            (unsigned long long)uc->uc_mcontext.mc_r8,
+            (unsigned long long)uc->uc_mcontext.mc_r9,
+            (unsigned long long)uc->uc_mcontext.mc_r10,
+            (unsigned long long)uc->uc_mcontext.mc_r11,
+            (unsigned long long)uc->uc_mcontext.mc_r12,
+            (unsigned long long)uc->uc_mcontext.mc_r13,
+            (unsigned long long)uc->uc_mcontext.mc_r14,
+            (unsigned long long)uc->uc_mcontext.mc_r15);
         /* Frame-pointer walk of the guest stack at the trap, so the call chain
          * of a deliberate crash (CHECK, NOTREACHED) is in the log. Bounded:
          * 16 frames, rbp must stay 8-aligned, ascending and within 1 MiB. */
+        unsigned long long rets[16];
+        int nrets = 0;
         {
             unsigned long long bp = (unsigned long long)uc->uc_mcontext.mc_rbp;
             unsigned long long sp0 = (unsigned long long)uc->uc_mcontext.mc_rsp;
@@ -413,6 +437,8 @@ sat_guest_handler_trampoline(int native_signo, siginfo_t *native_info,
                 if (bp == 0 || (bp & 7) || bp < sp0 || bp - sp0 > (1ull << 20))
                     break;
                 unsigned long long *fp = (unsigned long long *)bp;
+                if (nrets < 16)
+                    rets[nrets++] = fp[1];
                 TRAPLOG("[darling-mldr] SIGTRAP-AUDIT-CHAIN: #%d ret=0x%llx\n", depth, fp[1]);
                 if (fp[0] <= bp)
                     break;
@@ -425,8 +451,15 @@ sat_guest_handler_trampoline(int native_signo, siginfo_t *native_info,
             if (!v) {
                 TRAPLOG("[darling-mldr] vmmap: kinfo_getvmmap failed\n");
             } else {
-                const uintptr_t addrs[] = { 0x226605, 0x225bd1, 0x22dbec, (uintptr_t)rip };
-                for (size_t ai = 0; ai < sizeof(addrs)/sizeof(addrs[0]); ai++) {
+                uintptr_t addrs[4 + 16];
+                size_t naddrs = 0;
+                addrs[naddrs++] = (uintptr_t)rip;
+                addrs[naddrs++] = 0x226605;
+                addrs[naddrs++] = 0x225bd1;
+                addrs[naddrs++] = 0x22dbec;
+                for (int ri = 0; ri < nrets; ri++)
+                    addrs[naddrs++] = (uintptr_t)rets[ri];
+                for (size_t ai = 0; ai < naddrs; ai++) {
                     uintptr_t a = addrs[ai];
                     int found = 0;
                     for (int i = 0; i < cnt; i++) {
