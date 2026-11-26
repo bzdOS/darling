@@ -23,9 +23,11 @@ static IMP orig_finish, orig_pwin, orig_create, orig_run, orig_modal;
 static IMP orig_isvis, orig_occ, orig_orderfront, orig_ofr, orig_mkaf, orig_owr, orig_setvis;
 
 static void wl_install(Class dispClass);
+static void install_trace_hooks(void);
 static id my_curdisp(id self, SEL cmd);
 static IMP orig_curdisp, orig_nww, orig_wwinit, orig_wwsurface;
 static int wl_diag, wl_hooks_done;
+static int trace_on;
 static int probe_done;
 
 static void say(const char *m)
@@ -87,6 +89,8 @@ static void my_create(id self, SEL cmd)
     signed char visible;
     unsigned long occ;
     say("NSSTART-PROBE: _createPlatformWindowOnMainThread enter\n");
+    install_trace_hooks();
+    trace_on = 1;
     if (!wl_diag) {
         wl_diag = 1;
         dprintf(2, "WLPROBE-DIAG nsdisplay=%p probe_done=%d curdisp=%p nww=%p waylandwindow=%p\n",
@@ -197,6 +201,189 @@ static void *my_wwsurface(id self, SEL cmd)
     return s;
 }
 
+/* Window-show trace: which AppKit surface does the Chrome main thread touch between
+ * platform-window creation and its own CHECK abort (ud2 inside ChromeFW)? Hooks below
+ * replace EXISTING methods only - a selector AppKit does not implement is left alone
+ * and reported once ("absent"), so the trace never adds or removes behaviour.
+ * Printing starts at the first platform window creation (trace_on); before that the
+ * log stays readable. Remove together with the startup fix. */
+extern unsigned char class_respondsToSelector(Class cls, SEL sel);
+
+static int trace_installed;
+
+static void show_caller(const char *sel, id self)
+{
+    void *ra = __builtin_return_address(1);
+    Dl_info_x di;
+    const char *img = "?";
+    unsigned long off = (unsigned long)ra;
+    if (!trace_on)
+        return;
+    if (dladdr(ra, &di) && di.dli_fname) {
+        img = di.dli_fname;
+        off = (unsigned long)ra - (unsigned long)di.dli_fbase;
+    }
+    dprintf(2, "SHOW-TRACE: %s self=%p caller=%s+0x%lx\n", sel, self, img, off);
+}
+
+static IMP tr_setcontent, tr_setdelegate, tr_settitle, tr_setframe, tr_setstylemask,
+    tr_setbgcolor, tr_setopaque, tr_sethasshadow, tr_setrwc, tr_setamme, tr_setlevel,
+    tr_update, tr_makefirst, tr_becomekey, tr_activate, tr_setpol, tr_sendevent,
+    tr_updwindows, tr_postevent, tr_screens, tr_mainscreen;
+
+typedef struct { double x, y, w, h; } Trc;
+
+static IMP trace_hook(Class c, const char *selname, IMP imp, const char *types, IMP *orig)
+{
+    SEL s = sel_registerName(selname);
+    if (!class_respondsToSelector(c, s)) {
+        dprintf(2, "SHOW-TRACE: %s absent, not hooked\n", selname);
+        return 0;
+    }
+    *orig = class_replaceMethod(c, s, imp, types);
+    return *orig;
+}
+
+static void trh_setcontent(id, SEL, id), trh_setdelegate(id, SEL, id), trh_settitle(id, SEL, id);
+static void trh_setframe(id, SEL, Trc, char), trh_setstylemask(id, SEL, unsigned long);
+static void trh_setbgcolor(id, SEL, id), trh_setopaque(id, SEL, char), trh_sethasshadow(id, SEL, char);
+static void trh_setrwc(id, SEL, char), trh_setamme(id, SEL, char), trh_setlevel(id, SEL, long);
+static void trh_update(id, SEL), trh_becomekey(id, SEL), trh_activate(id, SEL, char);
+static long trh_setpol(id, SEL, long);
+static void trh_sendevent(id, SEL, id), trh_updwindows(id, SEL), trh_postevent(id, SEL, id, char);
+static char trh_makefirst(id, SEL, id);
+static id trh_screens(id, SEL), trh_mainscreen(id, SEL);
+
+static void install_trace_hooks(void)
+{
+    Class nd, na2, ns2, nm;
+    if (trace_installed)
+        return;
+    nd = objc_getClass("NSWindow");
+    na2 = objc_getClass("NSApplication");
+    ns2 = objc_getClass("NSScreen");
+    if (!nd)
+        return;
+    trace_hook(nd, "setContentView:", (IMP)trh_setcontent, "v24@0:8@16", &tr_setcontent);
+    trace_hook(nd, "setDelegate:", (IMP)trh_setdelegate, "v24@0:8@16", &tr_setdelegate);
+    trace_hook(nd, "setTitle:", (IMP)trh_settitle, "v24@0:8@16", &tr_settitle);
+    trace_hook(nd, "setFrame:display:", (IMP)trh_setframe, "v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16c48", &tr_setframe);
+    trace_hook(nd, "setStyleMask:", (IMP)trh_setstylemask, "v20@0:8Q16", &tr_setstylemask);
+    trace_hook(nd, "setBackgroundColor:", (IMP)trh_setbgcolor, "v24@0:8@16", &tr_setbgcolor);
+    trace_hook(nd, "setOpaque:", (IMP)trh_setopaque, "v20@0:8c16", &tr_setopaque);
+    trace_hook(nd, "setHasShadow:", (IMP)trh_sethasshadow, "v20@0:8c16", &tr_sethasshadow);
+    trace_hook(nd, "setReleasedWhenClosed:", (IMP)trh_setrwc, "v20@0:8c16", &tr_setrwc);
+    trace_hook(nd, "setAcceptsMouseMovedEvents:", (IMP)trh_setamme, "v20@0:8c16", &tr_setamme);
+    trace_hook(nd, "setLevel:", (IMP)trh_setlevel, "v20@0:8q16", &tr_setlevel);
+    trace_hook(nd, "update", (IMP)trh_update, "v16@0:8", &tr_update);
+    trace_hook(nd, "makeFirstResponder:", (IMP)trh_makefirst, "c24@0:8@16", &tr_makefirst);
+    trace_hook(nd, "becomeKeyWindow", (IMP)trh_becomekey, "v16@0:8", &tr_becomekey);
+    if (na2) {
+        trace_hook(na2, "activateIgnoringOtherApps:", (IMP)trh_activate, "v20@0:8c16", &tr_activate);
+        trace_hook(na2, "setActivationPolicy:", (IMP)trh_setpol, "q20@0:8q16", &tr_setpol);
+        trace_hook(na2, "sendEvent:", (IMP)trh_sendevent, "v24@0:8@16", &tr_sendevent);
+        trace_hook(na2, "updateWindows", (IMP)trh_updwindows, "v16@0:8", &tr_updwindows);
+        trace_hook(na2, "postEvent:atStart:", (IMP)trh_postevent, "v32@0:8@16c24", &tr_postevent);
+    }
+    nm = ns2 ? object_getClass((id)ns2) : 0;
+    if (nm) {
+        trace_hook(nm, "screens", (IMP)trh_screens, "@16@0:8", &tr_screens);
+        trace_hook(nm, "mainScreen", (IMP)trh_mainscreen, "@16@0:8", &tr_mainscreen);
+    }
+    trace_installed = 1;
+    say("NSSTART-TRACE installed\n");
+}
+
+static void trh_setcontent(id self, SEL cmd, id v)
+{ show_caller("setContentView:", self); ((void (*)(id, SEL, id))tr_setcontent)(self, cmd, v); }
+
+static void trh_setdelegate(id self, SEL cmd, id v)
+{ show_caller("setDelegate:", self); ((void (*)(id, SEL, id))tr_setdelegate)(self, cmd, v); }
+
+static void trh_settitle(id self, SEL cmd, id v)
+{ show_caller("setTitle:", self); ((void (*)(id, SEL, id))tr_settitle)(self, cmd, v); }
+
+static void trh_setframe(id self, SEL cmd, Trc f, char d)
+{
+    show_caller("setFrame:display:", self);
+    dprintf(2, "SHOW-TRACE: frame %g %g %g %g disp=%d\n", f.x, f.y, f.w, f.h, (int)d);
+    ((void (*)(id, SEL, Trc, char))tr_setframe)(self, cmd, f, d);
+}
+
+static void trh_setstylemask(id self, SEL cmd, unsigned long m)
+{
+    show_caller("setStyleMask:", self);
+    dprintf(2, "SHOW-TRACE: styleMask 0x%lx\n", m);
+    ((void (*)(id, SEL, unsigned long))tr_setstylemask)(self, cmd, m);
+}
+
+static void trh_setbgcolor(id self, SEL cmd, id v)
+{ show_caller("setBackgroundColor:", self); ((void (*)(id, SEL, id))tr_setbgcolor)(self, cmd, v); }
+
+static void trh_setopaque(id self, SEL cmd, char v)
+{ show_caller("setOpaque:", self); ((void (*)(id, SEL, char))tr_setopaque)(self, cmd, v); }
+
+static void trh_sethasshadow(id self, SEL cmd, char v)
+{ show_caller("setHasShadow:", self); ((void (*)(id, SEL, char))tr_sethasshadow)(self, cmd, v); }
+
+static void trh_setrwc(id self, SEL cmd, char v)
+{ show_caller("setReleasedWhenClosed:", self); ((void (*)(id, SEL, char))tr_setrwc)(self, cmd, v); }
+
+static void trh_setamme(id self, SEL cmd, char v)
+{ show_caller("setAcceptsMouseMovedEvents:", self); ((void (*)(id, SEL, char))tr_setamme)(self, cmd, v); }
+
+static void trh_setlevel(id self, SEL cmd, long l)
+{
+    show_caller("setLevel:", self);
+    dprintf(2, "SHOW-TRACE: level %ld\n", l);
+    ((void (*)(id, SEL, long))tr_setlevel)(self, cmd, l);
+}
+
+static void trh_update(id self, SEL cmd)
+{ show_caller("update", self); ((void (*)(id, SEL))tr_update)(self, cmd); }
+
+static char trh_makefirst(id self, SEL cmd, id r)
+{ show_caller("makeFirstResponder:", self); return ((char (*)(id, SEL, id))tr_makefirst)(self, cmd, r); }
+
+static void trh_becomekey(id self, SEL cmd)
+{ show_caller("becomeKeyWindow", self); ((void (*)(id, SEL))tr_becomekey)(self, cmd); }
+
+static void trh_activate(id self, SEL cmd, char f)
+{ show_caller("activateIgnoringOtherApps:", self); ((void (*)(id, SEL, char))tr_activate)(self, cmd, f); }
+
+static long trh_setpol(id self, SEL cmd, long p)
+{
+    show_caller("setActivationPolicy:", self);
+    dprintf(2, "SHOW-TRACE: policy %ld\n", p);
+    return ((long (*)(id, SEL, long))tr_setpol)(self, cmd, p);
+}
+
+static void trh_sendevent(id self, SEL cmd, id e)
+{ show_caller("sendEvent:", self); ((void (*)(id, SEL, id))tr_sendevent)(self, cmd, e); }
+
+static void trh_updwindows(id self, SEL cmd)
+{ show_caller("updateWindows", self); ((void (*)(id, SEL))tr_updwindows)(self, cmd); }
+
+static void trh_postevent(id self, SEL cmd, id e, char atstart)
+{ show_caller("postEvent:atStart:", self); ((void (*)(id, SEL, id, char))tr_postevent)(self, cmd, e, atstart); }
+
+static id trh_screens(id self, SEL cmd)
+{
+    id a = ((id (*)(id, SEL))tr_screens)(self, cmd);
+    long n = a ? MSG(long, id, SEL)(a, S("count")) : -1;
+    show_caller("+screens", self);
+    dprintf(2, "SHOW-TRACE: screens count=%ld\n", n);
+    return a;
+}
+
+static id trh_mainscreen(id self, SEL cmd)
+{
+    id a = ((id (*)(id, SEL))tr_mainscreen)(self, cmd);
+    show_caller("+mainScreen", self);
+    dprintf(2, "SHOW-TRACE: mainScreen %p\n", (void *)a);
+    return a;
+}
+
 static void wl_install(Class dispClass)
 {
     Class nd, ww;
@@ -227,6 +414,8 @@ static id my_curdisp(id self, SEL cmd)
     id d = orig_curdisp ? ((id (*)(id, SEL))orig_curdisp)(self, cmd) : 0;
     if (d) {
         dprintf(2, "WLPROBE: currentDisplay class=%s\n", class_getName(object_getClass(d)));
+        if (trace_on)
+            show_caller("currentDisplay", self);
         wl_install(object_getClass(d));
     }
     return d;
@@ -273,6 +462,7 @@ static void probe_add(void)
     {
         wl_install(0);
     }
+    install_trace_hooks();
     probe_done = 1;
     if (orig_finish && orig_pwin && orig_create)
         say("NSSTART-PROBE installed\n");
