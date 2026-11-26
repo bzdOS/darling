@@ -71,6 +71,25 @@ static char g_sock_path[300];
  * Every symlink walked fails with EIO *and* leaks a fuse_msgbuf in the FreeBSD
  * FUSE client -- enough of them wires all of RAM and the guest dies in an
  * unrecoverable OOM spiral. */
+/* md5 over a tree's per-file md5 list; empty string when the tree is unreadable. */
+static void tree_md5(const char *dir, char *out, size_t outsz) {
+    char cmd[2048];
+    FILE *f;
+    char line[512];
+    out[0] = '\0';
+    snprintf(cmd, sizeof(cmd),
+             "find '%s' -type f -exec md5 -q {} \\; 2>/dev/null | md5sum | cut -d' ' -f1",
+             dir);
+    f = popen(cmd, "r");
+    if (f == NULL) return;
+    if (fgets(line, sizeof(line), f) != NULL) {
+        size_t n = strcspn(line, "\n");
+        line[n] = '\0';
+        snprintf(out, outsz, "%s", line);
+    }
+    pclose(f);
+}
+
 static void stage_tree(const char *od, const char *rel) {
     char src[1024], dst[1024], cmd[2048];
     struct stat st;
@@ -120,8 +139,23 @@ static void stage_tree(const char *od, const char *rel) {
         /* The link pass creates dst before this runs, so a directory alone
          * proves nothing; only the marker written after a finished copy does. */
         if (getenv("DARLING_KEEP_LOCAL") != NULL && getenv("DARLING_SMOKE_REFRESH") == NULL && stat(mark, &kst) == 0) {
-            printf("kept locally: %s\n", dst);
-            return;
+            /* Reuse is keyed on the marker, not on content: a copy cut short by
+             * an interrupted transfer left a short file behind and every later
+             * run kept it (the truncated CFT framework past end of file). Verify
+             * the staged tree against the source before trusting the marker. */
+            char hsrc[1024], hdst[1024];
+            tree_md5(src, hsrc, sizeof(hsrc));
+            tree_md5(dst, hdst, sizeof(hdst));
+            if (hsrc[0] != '\0' && strcmp(hsrc, hdst) == 0) {
+                printf("kept locally: %s\n", dst);
+                return;
+            }
+            printf("GUARD staged-copy mismatch for %s (source=%s staged=%s) -> restage\n", rel, hsrc, hdst);
+            {
+                char rcmd[2048];
+                snprintf(rcmd, sizeof(rcmd), "rm -rf '%s'", dst);
+                (void)system(rcmd);
+            }
         }
     }
     snprintf(cmd, sizeof(cmd),
@@ -881,9 +915,13 @@ fprintf(stderr, "[launch] STAGE-STEP binary t=%lds\n", (long)(time(NULL) - launc
                 snprintf(fw_dst, sizeof(fw_dst),
                          "%s/Frameworks/Google Chrome for Testing Framework.framework",
                          LOCAL_OVERLAY);
-                struct stat fw_st;
-                int need_stage = (getenv("DARLING_SMOKE_REFRESH") != NULL) ||
-                                  (stat(fw_dst, &fw_st) < 0);
+                struct stat fw_st, fw_src_st;
+                char fw_file[1400], fw_src_file[1400];
+                snprintf(fw_file, sizeof(fw_file), "%s/Versions/Current/Google Chrome for Testing Framework", fw_dst);
+                snprintf(fw_src_file, sizeof(fw_src_file), "%s/Versions/Current/Google Chrome for Testing Framework", fw_src);
+                int fw_missing = (stat(fw_file, &fw_st) < 0) || (stat(fw_src_file, &fw_src_st) < 0);
+                int fw_size_mismatch = (!fw_missing) && (fw_st.st_size != fw_src_st.st_size);
+                int need_stage = (getenv("DARLING_SMOKE_REFRESH") != NULL) || fw_missing || fw_size_mismatch;
                 if (need_stage) {
                     char stage_cmd[1536];
                     /* The framework's top-level entry is itself a symlink
@@ -948,6 +986,11 @@ fprintf(stderr, "[launch] STAGE-STEP binary t=%lds\n", (long)(time(NULL) - launc
                              "ln -sf 'Versions/Current/Resources' '%s/Resources'",
                              fw_dst);
                     lr = system(link_cmd);
+                    if (fw_missing) {
+                        printf("GUARD staged framework missing staged copy %s\n", fw_file);
+                    } else if (fw_size_mismatch) {
+                        printf("GUARD staged framework size mismatch source=%lld staged=%lld\n", (long long)fw_src_st.st_size, (long long)fw_st.st_size);
+                    }
                     printf("Chrome framework staged: %s\n", fw_dst);
                 } else {
                     printf("Chrome framework already staged (DARLING_SMOKE_REFRESH=1 to re-stage)\n");
