@@ -78,7 +78,7 @@ static void tree_md5(const char *dir, char *out, size_t outsz) {
     char line[512];
     out[0] = '\0';
     snprintf(cmd, sizeof(cmd),
-             "find '%s' -type f -exec md5 -q {} \\; 2>/dev/null | md5sum | cut -d' ' -f1",
+             "find '%s' -type f ! -name '.stage-tree-done' -exec md5 -q {} \\; 2>/dev/null | md5sum | cut -d' ' -f1",
              dir);
     f = popen(cmd, "r");
     if (f == NULL) return;
@@ -90,9 +90,12 @@ static void tree_md5(const char *dir, char *out, size_t outsz) {
     pclose(f);
 }
 
+static void stage_symlinks(const char *od, const char *rel);
+
 static void stage_tree(const char *od, const char *rel) {
     char src[1024], dst[1024], cmd[2048];
     struct stat st;
+    int restaged = 0;
 
     snprintf(src, sizeof(src), "%s/%s", od, rel);
     snprintf(dst, sizeof(dst), "%s/%s", LOCAL_OVERLAY, rel);
@@ -156,6 +159,14 @@ static void stage_tree(const char *od, const char *rel) {
                 snprintf(rcmd, sizeof(rcmd), "rm -rf '%s'", dst);
                 (void)system(rcmd);
             }
+            /* rm -rf above also erased the root symlinks the link pass created
+             * moments earlier (stage_symlinks runs before stage_tree for every
+             * tree), and the regular-file copy below does not restore them:
+             * without AppKit.framework/Resources CFBundle resolves resourcePath
+             * to the framework root, backend discovery finds zero backends and
+             * +[NSDisplay currentDisplay] throws. Re-run the link pass for this
+             * tree after the copy. */
+            restaged = 1;
         }
     }
     snprintf(cmd, sizeof(cmd),
@@ -164,6 +175,8 @@ static void stage_tree(const char *od, const char *rel) {
     if (system(cmd) == 0) {
         snprintf(cmd, sizeof(cmd), "touch %s/.stage-tree-done", dst);
         (void)system(cmd);
+        if (restaged)
+            stage_symlinks(od, rel);
     }
     printf("cached locally: %s\n", dst);
 }
