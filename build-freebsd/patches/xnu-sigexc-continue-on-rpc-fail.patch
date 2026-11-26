@@ -1,0 +1,107 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+index 4feb4f2..040e5a8 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -75,6 +75,17 @@ static void state_to_kernel(struct linux_ucontext* ctxt, void* tstate, void* fst
+ #define kern_printf(...)
+ #endif
+ 
++// Log a degraded-RPC fault straight to fd 2 with the raw write syscall. Both kprintf and
++// printf go through the server RPC, which is exactly what just failed, so their output is
++// lost before an abort can land; the syscall survives as long as the process does.
++static void sigexc_note(const char* what, int code)
++{
++	char buf[128];
++	int len = __simple_sprintf(buf, "sigexc: %s failed code=%d (continuing)\n", what, code);
++	if (len > 0)
++		LINUX_SYSCALL(__NR_write, 2, buf, len);
++}
++
+ void sigexc_setup1(void)
+ {
+ 	handle_rt_signal(SIGNAL_SIGEXC_SUSPEND);
+@@ -158,8 +169,9 @@ void sigrt_handler(int signum, struct linux_siginfo* info, struct linux_ucontext
+ 	int status = dserver_rpc_interrupt_enter();
+ 
+ 	if (status != 0) {
+-		__simple_printf("*** dserver_rpc_interrupt_enter failed with code %d ***\n", status);
+-		__simple_abort();
++		// enter is the one RPC designed to tolerate degradation (generate-rpc-wrappers.py):
++		// losing the bookkeeping must not kill the process — keep handling the signal
++		sigexc_note("dserver_rpc_interrupt_enter", status);
+ 	}
+ 
+ 	if (signum == SIGNAL_SIGEXC_SUSPEND) {
+@@ -181,8 +193,10 @@ void sigrt_handler(int signum, struct linux_siginfo* info, struct linux_ucontext
+ 
+ 	int ret = dserver_rpc_thread_suspended(&tstate, &fstate);
+ 	if (ret < 0) {
+-		__simple_printf("dserver_rpc_thread_suspended failed internally: %d", ret);
+-		__simple_abort();
++		// the server did not take the state: leave the ucontext as captured and return
++		// so the thread resumes natively (the server watchdog re-sends the suspend)
++		sigexc_note("dserver_rpc_thread_suspended", ret);
++		return;
+ 	}
+ 
+ 	state_from_kernel(ctxt, &tstate, &fstate);
+@@ -191,8 +205,8 @@ void sigrt_handler(int signum, struct linux_siginfo* info, struct linux_ucontext
+ 
+ 		int ret = dserver_rpc_s2c_perform();
+ 		if (ret < 0) {
+-			__simple_printf("dserver_rpc_s2c_perform failed internally: %d", ret);
+-			__simple_abort();
++			sigexc_note("dserver_rpc_s2c_perform", ret);
++			return;
+ 		}
+ 	} else {
+ 		__simple_printf("Unknown/unrecognized real-time signal: %d", signum);
+@@ -201,8 +215,7 @@ void sigrt_handler(int signum, struct linux_siginfo* info, struct linux_ucontext
+ 	status = dserver_rpc_interrupt_exit();
+ 
+ 	if (status != 0) {
+-		__simple_printf("*** dserver_rpc_interrupt_exit failed with code %d ***\n", status);
+-		__simple_abort();
++		sigexc_note("dserver_rpc_interrupt_exit", status);
+ 	}
+ }
+ 
+@@ -288,8 +301,10 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
+ 	int status = dserver_rpc_interrupt_enter();
+ 
+ 	if (status != 0) {
+-		__simple_printf("*** dserver_rpc_interrupt_enter failed with code %d ***\n", status);
+-		__simple_abort();
++		// enter is the one RPC designed to tolerate degradation (generate-rpc-wrappers.py):
++		// aborting here turned every signal delivered while the RPC channel was degraded
++		// (e.g. SIGTRAP from the app's ImmediateCrash) into a SIGILL-abort teardown storm
++		sigexc_note("dserver_rpc_interrupt_enter", status);
+ 	}
+ 
+ 	kern_printf("sigexc_handler(%d, %p, %p)\n", linux_signum, info, ctxt);
+@@ -325,8 +340,13 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
+ 	state_to_kernel(ctxt, &tstate, &fstate);
+ 	int ret = dserver_rpc_sigprocess(bsd_signum, linux_signum, info->si_pid, info->si_code, info->si_addr, &tstate, &fstate, &bsd_signum);
+ 	if (ret < 0) {
+-		__simple_printf("sigprocess failed internally while processing Linux signal %d: %d", linux_signum, ret);
+-		__simple_abort();
++		// the server could not classify the signal: with an app handler installed, forward
++		// the signal as-is so the app's own handler (e.g. the crash reporter) still runs
++		sigexc_note("dserver_rpc_sigprocess", ret);
++		if (sig_handlers[linux_signum] && sig_handlers[linux_signum] != SIG_IGN) {
++			handler_linux_to_bsd(linux_signum, info, ctxt);
++		}
++		goto out;
+ 	}
+ 	state_from_kernel(ctxt, &tstate, &fstate);
+ 
+@@ -389,8 +409,7 @@ out:
+ 	status = dserver_rpc_interrupt_exit();
+ 
+ 	if (status != 0) {
+-		__simple_printf("*** dserver_rpc_interrupt_exit failed with code %d ***\n", status);
+-		__simple_abort();
++		sigexc_note("dserver_rpc_interrupt_exit", status);
+ 	}
+ }
+ 
