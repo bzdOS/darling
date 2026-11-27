@@ -164,4 +164,9 @@ long mldr_sys_rt_sigaction(int linux_signo, const void *act, void *oldact,
 void *mldr_sat_sigtrap_disposition(void);
 int mldr_sat_chain_fatal(int native_signo, siginfo_t *info, void *uctx);
 
+/* Control #148 step 27: who last wrote the Linux SIGTRAP (5) disposition,
+ * formatted "tid=<n> from <site>"; "" before the first write. Quoted by
+ * SIGTRAP-AUDIT-DEATH in both death paths. */
+const char *mldr_sat_sigtrap_resetter(void);
+
 #endif /* DARLING_FREEBSD */

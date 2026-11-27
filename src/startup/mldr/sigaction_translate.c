@@ -403,13 +403,20 @@ sat_guest_handler_trampoline(int native_signo, siginfo_t *native_info,
         void *reg_handler = ent->wire.lsa_handler;
         unsigned long long reg_flags = (unsigned long long)ent->wire.sa_flags;
         unsigned long long reg_mask = (unsigned long long)ent->wire.sa_mask;
+        /* Control #148 step 27: the handler pointers were raw, so the DELIVER
+         * line could not say which image the handler lives in (diag4181:
+         * handler=0x3c763cf9caf0 — unnamed). Resolve all three. */
+        char hd[96], rd[96], ripd[96];
+        mldr_describe_addr((uintptr_t)handler, hd, sizeof(hd));
+        mldr_describe_addr((uintptr_t)reg_handler, rd, sizeof(rd));
+        mldr_describe_addr((uintptr_t)rip, ripd, sizeof(ripd));
         TRAPLOG(
             "[darling-mldr] SIGTRAP-AUDIT-DELIVER: native SIGTRAP -> guest"
-            " handler=%p reg_handler=%p reg_flags=0x%llx reg_mask=0x%llx"
-            " (linux_signo=%d slot=%d) rip=0x%llx si_code=%d si_addr=%p"
+            " handler=%p (%s) reg_handler=%p (%s) reg_flags=0x%llx reg_mask=0x%llx"
+            " (linux_signo=%d slot=%d) rip=%s si_code=%d si_addr=%p"
             " si_pid=%lld si_uid=%lld\n",
-            handler, reg_handler, reg_flags, reg_mask,
-            linux_signo, slot, rip, si_code, si_addr, si_pid, si_uid);
+            handler, hd, reg_handler, rd, reg_flags, reg_mask,
+            linux_signo, slot, ripd, si_code, si_addr, si_pid, si_uid);
         TRAPLOG(
             "[darling-mldr] SIGTRAP-AUDIT-REGS:"
             " rax=0x%llx rbx=0x%llx rcx=0x%llx rdx=0x%llx"
@@ -609,6 +616,88 @@ mldr_sat_chain_fatal(int native_signo, siginfo_t *info, void *uctx)
     return 1;
 }
 
+/* ── Control #148 step 27: the reset-to-default SIGTRAP death watchdog ─────
+ *
+ * diag4181 (trunk 9a0720880): the guest died SIGTRAP (GUEST-EXIT 0x5) with
+ * DELIVER entered but POST never printed, and the rt_sigaction(5→0) audit
+ * named only "from 0x2270a5 <unknown>". After the reset the disposition is
+ * natively SIG_DFL, so the killing trap takes the KERNEL's default action
+ * and no mldr code runs at all. Two holes, closed here:
+ *   - the writer of the disposition is recorded at apply time (resetter),
+ *   - a reset of Linux signal 5 to DFL/IGN installs a watchdog instead of
+ *     the raw disposition: it prints SIGTRAP-AUDIT-DEATH (disposition,
+ *     slot, resetter, previous handler), then restores the guest's
+ *     requested disposition and re-raises honestly.
+ */
+
+static char sat_sigtrap_resetter_buf[192];
+static void *sat_sigtrap_prev_handler;
+
+const char *
+mldr_sat_sigtrap_resetter(void)
+{
+    return sat_sigtrap_resetter_buf;
+}
+
+/* Locale-free compose ("tid=<n> from <site>") — no stdio on the marker
+ * path; trap_log.h's decimal converter renders tid, and <sys/thr.h>
+ * thr_self() names the applying thread. */
+static void
+sat_sigtrap_note_resetter(void)
+{
+    char site[96];
+    char num[24];
+    long tid = 0;
+    char *p = sat_sigtrap_resetter_buf;
+    char *end = sat_sigtrap_resetter_buf + sizeof(sat_sigtrap_resetter_buf);
+
+    (void)sat_raw_syscall(SYS_thr_self, (long)&tid, 0, 0, 0, 0, 0);
+    char *nlow = mldr_fmt_dec(num + sizeof(num), tid);
+
+    mldr_describe_addr((uintptr_t)__builtin_return_address(0), site,
+                       sizeof(site));
+    for (const char *s = "tid="; *s != '\0' && p < end; s++)
+        *p++ = *s;
+    for (char *s = nlow; s < num + sizeof(num) && p < end; s++)
+        *p++ = *s;
+    for (const char *s = " from "; *s != '\0' && p < end; s++)
+        *p++ = *s;
+    for (const char *s = site; *s != '\0' && p < end; s++)
+        *p++ = *s;
+    if (p < end)
+        *p = '\0';
+    else
+        end[-1] = '\0';
+}
+
+/* Installed by mldr_sys_rt_sigaction in place of SIG_DFL/IGN for Linux
+ * signal 5. Async-signal-safe per the trap-log lane: TRAPLOG only, then
+ * the honest native-default re-raise. */
+static void
+sat_sigtrap_death_watchdog(int signo, siginfo_t *info, void *uctx)
+{
+    void *cur = sat_registry[5].valid ? sat_registry[5].wire.lsa_handler
+                                      : (void *)0;
+    const char *disp = (cur == SAT_LINUX_SIG_IGN) ? "guest-ignored"
+                                                  : "guest-default";
+    const ucontext_t *uc = (const ucontext_t *)uctx;
+
+    TRAPLOG(
+        "[darling-mldr] SIGTRAP-AUDIT-DEATH: disposition=%s slot=5"
+        " resetter=%s prev_handler=%p rip=0x%llx si_code=%d si_pid=%lld\n",
+        disp, sat_sigtrap_resetter_buf, sat_sigtrap_prev_handler,
+        (unsigned long long)uc->uc_mcontext.mc_rip,
+        info != NULL ? info->si_code : 0,
+        info != NULL ? (long long)info->si_pid : 0);
+    {
+        struct sigaction sa_dfl;
+        memset(&sa_dfl, 0, sizeof(sa_dfl));
+        sa_dfl.sa_handler = SIG_DFL;
+        sigaction(signo, &sa_dfl, NULL);
+        raise(signo);
+    }
+}
+
 long
 mldr_sys_rt_sigaction(int linux_signo, const void *act, void *oldact,
                        size_t sigsetsize)
@@ -678,6 +767,15 @@ mldr_sys_rt_sigaction(int linux_signo, const void *act, void *oldact,
     struct sigaction *pnew = NULL, *pold = (wire_old != NULL) ? &native_old : NULL;
 
     if (wire_act != NULL) {
+        /* Control #148 step 27: name the SIGTRAP (5) disposition's last
+         * writer BEFORE the record is overwritten — SIGTRAP-AUDIT-DEATH
+         * quotes it, and the replaced handler is kept for the same line. */
+        if (slot == 5) {
+            sat_sigtrap_prev_handler = sat_registry[slot].valid
+                ? sat_registry[slot].wire.lsa_handler
+                : (void *)0;
+            sat_sigtrap_note_resetter();
+        }
         /* Record the guest's request BEFORE installing: the delivery
          * trampoline reads this table, so it must never be able to run with
          * a stale entry for a signal that arrives right after sigaction. */
@@ -691,15 +789,27 @@ mldr_sys_rt_sigaction(int linux_signo, const void *act, void *oldact,
          * ABI (SPEC §5 open question #5). Install the ABI-bridging
          * trampoline instead. SIG_DFL/IGN/ERR are numerically identical on
          * both ABIs, so those go through raw. */
+        int death_watchdog = (slot == 5 &&
+                              (wire_act->lsa_handler == SAT_LINUX_SIG_DFL ||
+                               wire_act->lsa_handler == SAT_LINUX_SIG_IGN));
         if (wire_act->lsa_handler != SAT_LINUX_SIG_DFL &&
             wire_act->lsa_handler != SAT_LINUX_SIG_IGN &&
             wire_act->lsa_handler != SAT_LINUX_SIG_ERR) {
             native_new.sa_handler = (void (*)(int))sat_guest_handler_trampoline;
+        } else if (death_watchdog) {
+            /* Control #148 step 27: a SIGTRAP reset to DFL/IGN dies by the
+             * KERNEL's default with no mldr code on the path — the DEATH
+             * hole diag4181 fell into (DELIVER entered, POST never printed,
+             * guest died 0x5, resetter unnamed). Install the watchdog, which
+             * prints SIGTRAP-AUDIT-DEATH and then re-raises honestly. */
+            native_new.sa_sigaction = sat_sigtrap_death_watchdog;
         } else {
             native_new.sa_handler = (void (*)(int))wire_act->lsa_handler;
         }
         native_new.sa_flags = sat_flags_linux_to_native(wire_act->sa_flags,
                                                           wire_act->lsa_handler);
+        if (death_watchdog)
+            native_new.sa_flags |= SA_SIGINFO;
 
         sigemptyset(&native_new.sa_mask);
         /* wire_act->sa_mask is the 8-byte linux_sigset_t (SPEC §1) — bit

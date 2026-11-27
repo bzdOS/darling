@@ -23,6 +23,7 @@
 #ifdef DARLING_FREEBSD
 
 #include <stddef.h> /* size_t */
+#include <stdint.h> /* uintptr_t */
 
 /*
  * purpose:   Install a SA_SIGINFO SIGSYS handler that translates macOS BSD
@@ -97,6 +98,20 @@ void mldr_patch_linux_raw_syscalls(void *base, size_t size);
  *              may plant ud2 traps in executable images.
  */
 void mldr_register_image_mapping(void *base, size_t size, int fd, bool executable, const char *name);
+
+/*
+ * purpose:   Resolve an address to "<image>+0x<offset>" — the form
+ *            llvm-nm/llvm-objdump answer directly. Covers mldr's own image
+ *            (trap dispatch sites, rt_sigaction callers) plus every guest
+ *            image registered via mldr_register_image_mapping(). Shared
+ *            with sigaction_translate.c's SIGTRAP audit (Control #148
+ *            step 27: DELIVER names the handler, DEATH names resetter).
+ * input:     addr — address to resolve; out/outsz — caller's buffer.
+ * output:    out, always NUL-terminated ("0x... <unknown>" if unresolvable).
+ * sideEffects: first call snapshots mldr's own exec mapping (one
+ *              kinfo_getvmmap, cached); later calls are pure lookups.
+ */
+const char *mldr_describe_addr(uintptr_t addr, char *out, size_t outsz);
 #endif /* __x86_64__ */
 
 #endif /* DARLING_FREEBSD */

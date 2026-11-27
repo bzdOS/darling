@@ -1527,9 +1527,50 @@ mldr_basename(const char *path)
  * output:   out, always NUL-terminated ("0x... <unknown>" if unresolvable).
  * sideEffects: none.
  */
-static const char *
+const char *
 mldr_describe_addr(uintptr_t addr, char *out, size_t outsz)
 {
+    /* Control #148 step 27: mldr's own text was invisible here, so the
+     * rt_sigaction audit printed "from 0x2270a5 <unknown>" for what was
+     * mldr's own trap dispatch (diag4181: the resetter of the SIGTRAP
+     * disposition stayed unnamed). Capture the exec mapping that contains
+     * this function once — kinfo_getvmmap needs no procfs, the same source
+     * the SIGTRAP audit's map dump already uses; the snapshot is cached and
+     * later calls stay pure lookups. */
+    static uintptr_t self_lo, self_hi;
+    static char self_name[32];
+    static int self_done;
+    if (!self_done) {
+        self_done = 1;
+        int cnt = 0;
+        struct kinfo_vmentry *v = kinfo_getvmmap(getpid(), &cnt);
+        if (v != NULL) {
+            uintptr_t anchors[2] = {
+                (uintptr_t)&mldr_describe_addr,
+                (uintptr_t)&self_done,
+            };
+            for (int i = 0; i < cnt; i++) {
+                uintptr_t s = (uintptr_t)v[i].kve_start;
+                uintptr_t e = (uintptr_t)v[i].kve_end;
+                int covers = (s <= anchors[0] && anchors[0] < e) ||
+                             (s <= anchors[1] && anchors[1] < e);
+                if (covers && v[i].kve_path[0] != '\0') {
+                    self_lo = s;
+                    self_hi = e;
+                    snprintf(self_name, sizeof(self_name), "%s",
+                             mldr_basename(v[i].kve_path));
+                    break;
+                }
+            }
+            free(v);
+        }
+    }
+    if (self_hi != 0 && addr >= self_lo && addr < self_hi) {
+        snprintf(out, outsz, "%s+0x%lx", self_name,
+                 (unsigned long)(addr - self_lo));
+        return out;
+    }
+
     for (int i = 0; i < _mldr_image_count; i++) {
         uintptr_t base = _mldr_images[i].base;
 
@@ -3502,11 +3543,13 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         if ((int)a1 == 5 /* LINUX_SIGTRAP */) {
             void *newh = (a2 != NULL) ? *(void **)a2 : (void *)0;
             char cb[256];
+            long atid = 0;
+            freebsd_raw_syscall(SYS_thr_self, (long)&atid, 0, 0, 0, 0, 0);
             mldr_describe_addr((uintptr_t)__builtin_return_address(0), cb, sizeof(cb));
             TRAPLOG(
-                "[darling-mldr] SIGTRAP-AUDIT: rt_sigaction(5) from %s"
+                "[darling-mldr] SIGTRAP-AUDIT: rt_sigaction(5) tid=%ld from %s"
                 " old=%p new=%p\n",
-                cb, mldr_sat_sigtrap_disposition(), newh);
+                atid, cb, mldr_sat_sigtrap_disposition(), newh);
         }
         if (mldr_trap_log_enabled && (int)a1 >= 32) {
             /* real-time signal audit (DARLING_TRAP_LOG): who registers a
@@ -5015,6 +5058,25 @@ sigtrap_handler(int signo, siginfo_t *info, void *uctx_void)
                 }
                 free(v);
             }
+        }
+        /* Control #148 step 27: this is the native-default death of a
+         * SIGTRAP mldr did not claim — print the DEATH line (disposition,
+         * slot, who reset the guest disposition, current handler) BEFORE
+         * the re-raise, then die honestly. */
+        {
+            void *cur = mldr_sat_sigtrap_disposition();
+            char hb[96];
+            const char *hdesc;
+            if (cur != NULL) {
+                mldr_describe_addr((uintptr_t)cur, hb, sizeof(hb));
+                hdesc = hb;
+            } else {
+                hdesc = "none";
+            }
+            TRAPLOG(
+                "[darling-mldr] SIGTRAP-AUDIT-DEATH: disposition=native-default"
+                " slot=5 resetter=%s handler=%s site=%s\n",
+                mldr_sat_sigtrap_resetter(), hdesc, descr);
         }
         struct sigaction sa_dfl = { .sa_handler = SIG_DFL };
         sigaction(signo, &sa_dfl, NULL);
