@@ -362,6 +362,7 @@ sat_guest_call_run(void *p)
 
 static volatile int sat_sigtrap_delivery_depth;
 static volatile int sat_sigtrap_death_pending;
+static volatile int sat_sigtrap_swallow_suppressed;
 static void *sat_sigtrap_prev_handler;
 static void sat_sigtrap_death_watchdog(int signo, siginfo_t *info, void *uctx);
 
@@ -617,15 +618,22 @@ sat_guest_handler_trampoline(int native_signo, siginfo_t *native_info,
          * otherwise the process silently exits (diag422s2: no POST, no DEATH,
          * GUEST-EXIT status=0x5 t=11s). */
         if (__atomic_exchange_n(&sat_sigtrap_death_pending, 0, __ATOMIC_ACQ_REL)) {
-            TRAPLOG(
-                "[darling-mldr] SIGTRAP-AUDIT-POST-DEATH: disposition=%s slot=5 resetter=%s prev_handler=%p\n",
-                (cur_h == SAT_LINUX_SIG_IGN) ? "guest-ignored" : "guest-default",
-                mldr_sat_sigtrap_resetter(), sat_sigtrap_prev_handler);
-            struct sigaction sa_dfl;
-            memset(&sa_dfl, 0, sizeof(sa_dfl));
-            sa_dfl.sa_handler = SIG_DFL;
-            sigaction(SIGTRAP, &sa_dfl, NULL);
-            raise(SIGTRAP);
+            if (__atomic_exchange_n(&sat_sigtrap_swallow_suppressed, 0, __ATOMIC_ACQ_REL)) {
+                TRAPLOG(
+                    "[darling-mldr] SIGTRAP-AUDIT-SWALLOW-SUPPRESS: disposition=%s slot=5 resetter=%s prev_handler=%p\n",
+                    (cur_h == SAT_LINUX_SIG_IGN) ? "guest-ignored" : "guest-default",
+                    mldr_sat_sigtrap_resetter(), sat_sigtrap_prev_handler);
+            } else {
+                TRAPLOG(
+                    "[darling-mldr] SIGTRAP-AUDIT-POST-DEATH: disposition=%s slot=5 resetter=%s prev_handler=%p\n",
+                    (cur_h == SAT_LINUX_SIG_IGN) ? "guest-ignored" : "guest-default",
+                    mldr_sat_sigtrap_resetter(), sat_sigtrap_prev_handler);
+                struct sigaction sa_dfl;
+                memset(&sa_dfl, 0, sizeof(sa_dfl));
+                sa_dfl.sa_handler = SIG_DFL;
+                sigaction(SIGTRAP, &sa_dfl, NULL);
+                raise(SIGTRAP);
+            }
         }
     }
 }
@@ -724,6 +732,7 @@ sat_sigtrap_death_watchdog(int signo, siginfo_t *info, void *uctx)
      * kill the process before the guest handler has a chance to return/sigreturn.
      * Swallow it with an audit marker; the POST path remains the second chance. */
     if (depth > 0 && si_code == 0x10001) {
+        __atomic_store_n(&sat_sigtrap_swallow_suppressed, 1, __ATOMIC_RELEASE);
         TRAPLOG(
             "[darling-mldr] SIGTRAP-AUDIT-DEFERRED: disposition=%s slot=5"
             " resetter=%s prev_handler=%p rip=0x%llx si_code=%d si_pid=%lld depth=%d\n",
