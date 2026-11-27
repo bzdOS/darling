@@ -3661,11 +3661,13 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
     }
 
     case LINUX_SYS_exit:
+        TRAPLOG("[darling-mldr] SIGTRAP-AUDIT-POST: disposition=exit status=%ld\n", a1);
         freebsd_raw_syscall(SYS__exit, a1, 0, 0, 0, 0, 0);
         __builtin_unreachable();
     case LINUX_SYS_exit_group:
         /* FreeBSD has no process-group exit_group; _exit(2) is the closest
          * single-thread-process equivalent dyld's bootstrap needs. */
+        TRAPLOG("[darling-mldr] SIGTRAP-AUDIT-POST: disposition=exit_group status=%ld\n", a1);
         freebsd_raw_syscall(SYS__exit, a1, 0, 0, 0, 0, 0);
         __builtin_unreachable();
 

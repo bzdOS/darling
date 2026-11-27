@@ -398,10 +398,18 @@ sat_guest_handler_trampoline(int native_signo, siginfo_t *native_info,
         long long rip = (long long)uc->uc_mcontext.mc_rip;
         int si_code = native_info->si_code;
         void *si_addr = native_info->si_addr;
+        long long si_pid = (long long)native_info->si_pid;
+        long long si_uid = (long long)native_info->si_uid;
+        void *reg_handler = ent->wire.lsa_handler;
+        unsigned long long reg_flags = (unsigned long long)ent->wire.sa_flags;
+        unsigned long long reg_mask = (unsigned long long)ent->wire.sa_mask;
         TRAPLOG(
             "[darling-mldr] SIGTRAP-AUDIT-DELIVER: native SIGTRAP -> guest"
-            " handler=%p (linux_signo=%d) rip=0x%llx si_code=%d si_addr=%p\n",
-            handler, linux_signo, rip, si_code, si_addr);
+            " handler=%p reg_handler=%p reg_flags=0x%llx reg_mask=0x%llx"
+            " (linux_signo=%d slot=%d) rip=0x%llx si_code=%d si_addr=%p"
+            " si_pid=%lld si_uid=%lld\n",
+            handler, reg_handler, reg_flags, reg_mask,
+            linux_signo, slot, rip, si_code, si_addr, si_pid, si_uid);
         TRAPLOG(
             "[darling-mldr] SIGTRAP-AUDIT-REGS:"
             " rax=0x%llx rbx=0x%llx rcx=0x%llx rdx=0x%llx"
@@ -555,6 +563,29 @@ sat_guest_handler_trampoline(int native_signo, siginfo_t *native_info,
                             sat_guest_call_run, &call);
 
     mldr_ucontext_linux_to_freebsd(&luctx, (ucontext_t *)native_uctx);
+
+    if (native_signo == SIGTRAP) {
+        struct sat_registry_entry *post = &sat_registry[slot];
+        void *cur_h = post->valid ? post->wire.lsa_handler : SAT_LINUX_SIG_DFL;
+        unsigned long long cur_flags = post->valid ? (unsigned long long)post->wire.sa_flags : 0;
+        unsigned long long cur_mask = post->valid ? (unsigned long long)post->wire.sa_mask : 0;
+        const char *disp = "sigreturn";
+        if (cur_h == SAT_LINUX_SIG_DFL)
+            disp = "sigreturn-default";
+        else if (cur_h == SAT_LINUX_SIG_IGN)
+            disp = "sigreturn-ignored";
+        else if (cur_h == SAT_LINUX_SIG_ERR)
+            disp = "sigreturn-error";
+        else if (cur_h != handler)
+            disp = "sigreturn-handler-changed";
+        TRAPLOG(
+            "[darling-mldr] SIGTRAP-AUDIT-POST: disposition=%s delivered_handler=%p"
+            " cur_handler=%p cur_flags=0x%llx cur_mask=0x%llx cur_valid=%d"
+            " rip_out=0x%llx rsp_out=0x%llx\n",
+            disp, handler, cur_h, cur_flags, cur_mask, post->valid ? 1 : 0,
+            (unsigned long long)((ucontext_t *)native_uctx)->uc_mcontext.mc_rip,
+            (unsigned long long)((ucontext_t *)native_uctx)->uc_mcontext.mc_rsp);
+    }
 }
 
 /*
