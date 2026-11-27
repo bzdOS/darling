@@ -361,6 +361,8 @@ sat_guest_call_run(void *p)
 }
 
 static volatile int sat_sigtrap_delivery_depth;
+static volatile int sat_sigtrap_death_pending;
+static void *sat_sigtrap_prev_handler;
 static void sat_sigtrap_death_watchdog(int signo, siginfo_t *info, void *uctx);
 
 /* Entries of the guest handler trampoline for the real-time signals 65/66 (thread_suspend, S2C), per process. The server
@@ -610,6 +612,21 @@ sat_guest_handler_trampoline(int native_signo, siginfo_t *native_info,
             sa_dw.sa_flags = SA_SIGINFO;
             sigaction(SIGTRAP, &sa_dw, NULL);
         }
+        /* Guest handler reset SIGTRAP to DFL/IGN and did not sigreturn to a
+         * changed context — complete the default action honestly after POST,
+         * otherwise the process silently exits (diag422s2: no POST, no DEATH,
+         * GUEST-EXIT status=0x5 t=11s). */
+        if (__atomic_exchange_n(&sat_sigtrap_death_pending, 0, __ATOMIC_ACQ_REL)) {
+            TRAPLOG(
+                "[darling-mldr] SIGTRAP-AUDIT-POST-DEATH: disposition=%s slot=5 resetter=%s prev_handler=%p\n",
+                (cur_h == SAT_LINUX_SIG_IGN) ? "guest-ignored" : "guest-default",
+                mldr_sat_sigtrap_resetter(), sat_sigtrap_prev_handler);
+            struct sigaction sa_dfl;
+            memset(&sa_dfl, 0, sizeof(sa_dfl));
+            sa_dfl.sa_handler = SIG_DFL;
+            sigaction(SIGTRAP, &sa_dfl, NULL);
+            raise(SIGTRAP);
+        }
     }
 }
 
@@ -649,7 +666,6 @@ mldr_sat_chain_fatal(int native_signo, siginfo_t *info, void *uctx)
  */
 
 static char sat_sigtrap_resetter_buf[192];
-static void *sat_sigtrap_prev_handler;
 
 const char *
 mldr_sat_sigtrap_resetter(void)
@@ -690,7 +706,9 @@ sat_sigtrap_note_resetter(void)
 
 /* Installed by mldr_sys_rt_sigaction in place of SIG_DFL/IGN for Linux
  * signal 5. Async-signal-safe per the trap-log lane: TRAPLOG only, then
- * the honest native-default re-raise. */
+ * the honest native-default re-raise. When a guest handler resets SIGTRAP to
+ * DFL/IGN while delivery is in flight, the watchdog is installed immediately
+ * (not raw DFL) so a later SIGTRAP cannot die silently without markers. */
 static void
 sat_sigtrap_death_watchdog(int signo, siginfo_t *info, void *uctx)
 {
@@ -699,14 +717,32 @@ sat_sigtrap_death_watchdog(int signo, siginfo_t *info, void *uctx)
     const char *disp = (cur == SAT_LINUX_SIG_IGN) ? "guest-ignored"
                                                   : "guest-default";
     const ucontext_t *uc = (const ucontext_t *)uctx;
+    int depth = sat_sigtrap_delivery_depth;
+    int si_code = info != NULL ? info->si_code : 0;
+
+    /* Deferred in-flight reset: async user SIGTRAP (SI_USER=0x10001) must not
+     * kill the process before the guest handler has a chance to return/sigreturn.
+     * Swallow it with an audit marker; the POST path remains the second chance. */
+    if (depth > 0 && si_code == 0x10001) {
+        TRAPLOG(
+            "[darling-mldr] SIGTRAP-AUDIT-DEFERRED: disposition=%s slot=5"
+            " resetter=%s prev_handler=%p rip=0x%llx si_code=%d si_pid=%lld depth=%d\n",
+            disp, sat_sigtrap_resetter_buf, sat_sigtrap_prev_handler,
+            (unsigned long long)uc->uc_mcontext.mc_rip,
+            si_code,
+            info != NULL ? (long long)info->si_pid : 0,
+            depth);
+        return;
+    }
 
     TRAPLOG(
         "[darling-mldr] SIGTRAP-AUDIT-DEATH: disposition=%s slot=5"
-        " resetter=%s prev_handler=%p rip=0x%llx si_code=%d si_pid=%lld\n",
+        " resetter=%s prev_handler=%p rip=0x%llx si_code=%d si_pid=%lld depth=%d\n",
         disp, sat_sigtrap_resetter_buf, sat_sigtrap_prev_handler,
         (unsigned long long)uc->uc_mcontext.mc_rip,
-        info != NULL ? info->si_code : 0,
-        info != NULL ? (long long)info->si_pid : 0);
+        si_code,
+        info != NULL ? (long long)info->si_pid : 0,
+        depth);
     {
         struct sigaction sa_dfl;
         memset(&sa_dfl, 0, sizeof(sa_dfl));
@@ -815,22 +851,24 @@ mldr_sys_rt_sigaction(int linux_signo, const void *act, void *oldact,
             wire_act->lsa_handler != SAT_LINUX_SIG_IGN &&
             wire_act->lsa_handler != SAT_LINUX_SIG_ERR) {
             native_new.sa_handler = (void (*)(int))sat_guest_handler_trampoline;
-        } else if (death_watchdog && !sigtrap_in_flight) {
-            /* Control #148 step 27: a SIGTRAP reset to DFL/IGN dies by the
-             * KERNEL's default with no mldr code on the path — the DEATH
-             * hole diag4181 fell into (DELIVER entered, POST never printed,
-             * guest died 0x5, resetter unnamed). Install the watchdog, which
-             * prints SIGTRAP-AUDIT-DEATH and then re-raises honestly. */
+        } else if (death_watchdog) {
+            /* Control #148/#423: reset-to-DFL/IGN for SIGTRAP must never leave
+             * raw native DFL. Install the watchdog even during in-flight delivery;
+             * it emits DEATH or DEFERRED markers and decides by depth+si_code. */
             native_new.sa_sigaction = sat_sigtrap_death_watchdog;
+            if (sigtrap_in_flight) {
+                __atomic_store_n(&sat_sigtrap_death_pending, 1, __ATOMIC_RELEASE);
+                TRAPLOG(
+                    "[darling-mldr] SIGTRAP-AUDIT-DEFER-INSTALL: slot=5 resetter=%s prev_handler=%p depth=%d\n",
+                    sat_sigtrap_resetter_buf, sat_sigtrap_prev_handler,
+                    sat_sigtrap_delivery_depth);
+            }
         } else {
-            /* In-flight SIGTRAP delivery: defer watchdog until POST so a
-             * handler's deliberate default-action re-raise does not kill the
-             * process before sigreturn/context restoration. */
             native_new.sa_handler = (void (*)(int))wire_act->lsa_handler;
         }
         native_new.sa_flags = sat_flags_linux_to_native(wire_act->sa_flags,
                                                           wire_act->lsa_handler);
-        if (death_watchdog && !sigtrap_in_flight)
+        if (death_watchdog)
             native_new.sa_flags |= SA_SIGINFO;
 
         sigemptyset(&native_new.sa_mask);
