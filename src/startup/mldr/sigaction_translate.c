@@ -360,6 +360,9 @@ sat_guest_call_run(void *p)
     c->handler(c->signo, c->info, c->uctx);
 }
 
+static volatile int sat_sigtrap_delivery_depth;
+static void sat_sigtrap_death_watchdog(int signo, siginfo_t *info, void *uctx);
+
 /* Entries of the guest handler trampoline for the real-time signals 65/66 (thread_suspend, S2C), per process. The server
  * counts the suspend signals it sends (diag ring kind 5); a difference means the host lost a signal. Printed at exit_group. */
 volatile unsigned long mldr_sig65_tramp_count = 0;
@@ -565,9 +568,13 @@ sat_guest_handler_trampoline(int native_signo, siginfo_t *native_info,
 
     /* Never run the guest handler on mldr's signal stack: switch to the guest's. */
     struct sat_guest_call call = { (sat_guest_handler_t)handler, linux_signo, &linfo, &luctx };
+    if (native_signo == SIGTRAP)
+        __atomic_add_fetch(&sat_sigtrap_delivery_depth, 1, __ATOMIC_RELAXED);
     mldr_call_guest_handler((uintptr_t)((const ucontext_t *)native_uctx)->uc_mcontext.mc_rsp,
                             (ent->wire.sa_flags & SAT_LINUX_SA_ONSTACK) != 0,
                             sat_guest_call_run, &call);
+    if (native_signo == SIGTRAP)
+        __atomic_sub_fetch(&sat_sigtrap_delivery_depth, 1, __ATOMIC_RELAXED);
 
     mldr_ucontext_linux_to_freebsd(&luctx, (ucontext_t *)native_uctx);
 
@@ -592,6 +599,17 @@ sat_guest_handler_trampoline(int native_signo, siginfo_t *native_info,
             disp, handler, cur_h, cur_flags, cur_mask, post->valid ? 1 : 0,
             (unsigned long long)((ucontext_t *)native_uctx)->uc_mcontext.mc_rip,
             (unsigned long long)((ucontext_t *)native_uctx)->uc_mcontext.mc_rsp);
+        /* If SIGTRAP was reset to DFL/IGN while delivery was in flight, we
+         * deferred watchdog installation. Apply it now that the handler has
+         * returned/sigreturned; a later SIGTRAP gets the audited death path. */
+        if ((cur_h == SAT_LINUX_SIG_DFL || cur_h == SAT_LINUX_SIG_IGN) &&
+            sat_sigtrap_delivery_depth == 0) {
+            struct sigaction sa_dw;
+            memset(&sa_dw, 0, sizeof(sa_dw));
+            sa_dw.sa_sigaction = sat_sigtrap_death_watchdog;
+            sa_dw.sa_flags = SA_SIGINFO;
+            sigaction(SIGTRAP, &sa_dw, NULL);
+        }
     }
 }
 
@@ -767,7 +785,7 @@ mldr_sys_rt_sigaction(int linux_signo, const void *act, void *oldact,
     struct sigaction *pnew = NULL, *pold = (wire_old != NULL) ? &native_old : NULL;
 
     if (wire_act != NULL) {
-        /* Control #148 step 27: name the SIGTRAP (5) disposition's last
+            /* Control #148 step 27: name the SIGTRAP (5) disposition's last
          * writer BEFORE the record is overwritten — SIGTRAP-AUDIT-DEATH
          * quotes it, and the replaced handler is kept for the same line. */
         if (slot == 5) {
@@ -792,11 +810,12 @@ mldr_sys_rt_sigaction(int linux_signo, const void *act, void *oldact,
         int death_watchdog = (slot == 5 &&
                               (wire_act->lsa_handler == SAT_LINUX_SIG_DFL ||
                                wire_act->lsa_handler == SAT_LINUX_SIG_IGN));
+        int sigtrap_in_flight = (slot == 5 && sat_sigtrap_delivery_depth > 0);
         if (wire_act->lsa_handler != SAT_LINUX_SIG_DFL &&
             wire_act->lsa_handler != SAT_LINUX_SIG_IGN &&
             wire_act->lsa_handler != SAT_LINUX_SIG_ERR) {
             native_new.sa_handler = (void (*)(int))sat_guest_handler_trampoline;
-        } else if (death_watchdog) {
+        } else if (death_watchdog && !sigtrap_in_flight) {
             /* Control #148 step 27: a SIGTRAP reset to DFL/IGN dies by the
              * KERNEL's default with no mldr code on the path — the DEATH
              * hole diag4181 fell into (DELIVER entered, POST never printed,
@@ -804,11 +823,14 @@ mldr_sys_rt_sigaction(int linux_signo, const void *act, void *oldact,
              * prints SIGTRAP-AUDIT-DEATH and then re-raises honestly. */
             native_new.sa_sigaction = sat_sigtrap_death_watchdog;
         } else {
+            /* In-flight SIGTRAP delivery: defer watchdog until POST so a
+             * handler's deliberate default-action re-raise does not kill the
+             * process before sigreturn/context restoration. */
             native_new.sa_handler = (void (*)(int))wire_act->lsa_handler;
         }
         native_new.sa_flags = sat_flags_linux_to_native(wire_act->sa_flags,
                                                           wire_act->lsa_handler);
-        if (death_watchdog)
+        if (death_watchdog && !sigtrap_in_flight)
             native_new.sa_flags |= SA_SIGINFO;
 
         sigemptyset(&native_new.sa_mask);
