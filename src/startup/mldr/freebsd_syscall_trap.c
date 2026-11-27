@@ -3516,6 +3516,12 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
     case LINUX_SYS_wait4:
         return freebsd_raw_syscall(SYS_wait4, a1, a2, a3, a4, 0, 0);
     case LINUX_SYS_kill:
+        if (a2 == 4 || a2 == 5 || a2 == 6) {
+            char kds[96];
+            mldr_describe_addr((uintptr_t)mc->mc_rip, kds, sizeof(kds));
+            TRAPLOG("[darling-mldr] KILL-AUDIT: pid=%ld sig=%ld from %s\n",
+                (long)a1, (long)a2, kds);
+        }
         if (a2 == 6 /* Linux SIGABRT */ && (a1 == 0 || a1 == (long)getpid())) {
             const char *e = getenv("MLDR_ABORT_TRACE");
             if (e != NULL && e[0] == '1')
@@ -4875,6 +4881,9 @@ sigill_handler_inner(int signo, siginfo_t *info, void *uctx_void)
                                     }
                                     TRAPLOG("[darling-mldr] CHECK-SITE-RESUME-CAP: n=%u rip=0x%llx module_off=0x%llx\n",
                                         n, (unsigned long long)mc->mc_rip, image_off);
+                                } else {
+                                    TRAPLOG("[darling-mldr] CHECK-SITE-OUTSIDE: rip=0x%llx module_off=0x%llx (CFT ud2 outside resume window, no resume)\n",
+                                        (unsigned long long)mc->mc_rip, image_off);
                                 }
                             }
                         }

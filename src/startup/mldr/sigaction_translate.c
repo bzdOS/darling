@@ -382,6 +382,17 @@ sat_guest_handler_trampoline(int native_signo, siginfo_t *native_info,
         if (sig65_print)
             dprintf(2, "[sig65-count] tramp=%lu\n", c);
     }
+    /* fallback instrumentation: the SIGTRAP audit below names only SIGTRAP;
+     * deliveries of fatal signals 4/5/6 would otherwise pass unmarked */
+    if (native_signo == 4 || native_signo == 5 || native_signo == 6) {
+        const ucontext_t *ucd = (const ucontext_t *)native_uctx;
+        char dds[96];
+        mldr_describe_addr((uintptr_t)ucd->uc_mcontext.mc_rip, dds, sizeof(dds));
+        dprintf(2,
+            "[darling-mldr] SIGAUDIT-DELIVER: sig=%d rip=%s si_code=%d si_addr=%p si_pid=%lld\n",
+            native_signo, dds, native_info->si_code, native_info->si_addr,
+            (long long)native_info->si_pid);
+    }
     int linux_signo = sat_freebsd_signo_to_linux(native_signo);
     int slot = sat_slot(linux_signo);
     if (slot < 0)
@@ -393,8 +404,15 @@ sat_guest_handler_trampoline(int native_signo, siginfo_t *native_info,
 
     void *handler = ent->wire.lsa_handler;
     if (handler == SAT_LINUX_SIG_DFL || handler == SAT_LINUX_SIG_IGN ||
-        handler == SAT_LINUX_SIG_ERR)
+        handler == SAT_LINUX_SIG_ERR) {
+        if (native_signo == 4 || native_signo == 5 || native_signo == 6) {
+            const ucontext_t *ucf = (const ucontext_t *)native_uctx;
+            dprintf(2,
+                "[darling-mldr] SIGAUDIT-DFL: sig=%d rip=0x%llx (guest disposition DFL/IGN, no guest handler runs)\n",
+                native_signo, (unsigned long long)ucf->uc_mcontext.mc_rip);
+        }
         return;
+    }
 
     /* Control #148 step 26: this IS the delivery of a signal to a guest
      * handler. If native SIGTRAP lands here, the disposition was mldr's own
