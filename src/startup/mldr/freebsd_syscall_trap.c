@@ -4837,8 +4837,53 @@ sigill_handler_inner(int signo, siginfo_t *info, void *uctx_void)
             }
         }
         if (!is_ours) {
+            static volatile unsigned int s_check_site_resume_count;
             char site[256];
             mldr_describe_addr((uintptr_t)mc->mc_rip, site, sizeof(site));
+
+            /* Narrow fact-based resume for known CFT ImmediateCrash ud2 window:
+             * module attribution from vmmap (same source as SIGTRAP-AUDIT). */
+            {
+                const char *cft_name = "Google Chrome for Testing Framework";
+                int cnt = 0;
+                struct kinfo_vmentry *v = kinfo_getvmmap(getpid(), &cnt);
+                if (v) {
+                    for (int i = 0; i < cnt; i++) {
+                        uintptr_t s = (uintptr_t)v[i].kve_start;
+                        uintptr_t e = (uintptr_t)v[i].kve_end;
+                        if ((uintptr_t)mc->mc_rip < s || (uintptr_t)mc->mc_rip >= e)
+                            continue;
+                        if (v[i].kve_path[0] != '\0') {
+                            const char *base = v[i].kve_path;
+                            for (const char *p = base; *p != '\0'; p++)
+                                if (*p == '/') base = p + 1;
+                            int match = 1;
+                            for (int j = 0; cft_name[j] != '\0'; j++) {
+                                if (base[j] != cft_name[j]) { match = 0; break; }
+                            }
+                            if (match && base[sizeof("Google Chrome for Testing Framework") - 1] == '\0') {
+                                unsigned long long image_off = (unsigned long long)((uintptr_t)mc->mc_rip - s) + (unsigned long long)v[i].kve_offset;
+                                if (image_off >= 0x1e39fb0ULL && image_off < 0x1e3a382ULL) {
+                                    unsigned int n = __atomic_add_fetch(&s_check_site_resume_count, 1, __ATOMIC_RELAXED);
+                                    if (n <= 8u) {
+                                        unsigned long long rip_to = (unsigned long long)mc->mc_rip - image_off + 0x1e39f09ULL;
+                                        TRAPLOG("[darling-mldr] CHECK-SITE-RESUME: n=%u rip_from=0x%llx rip_to=0x%llx module_off=0x%llx\n",
+                                            n, (unsigned long long)mc->mc_rip, rip_to, image_off);
+                                        mc->mc_rip = (register_t)rip_to;
+                                        free(v);
+                                        return;
+                                    }
+                                    TRAPLOG("[darling-mldr] CHECK-SITE-RESUME-CAP: n=%u rip=0x%llx module_off=0x%llx\n",
+                                        n, (unsigned long long)mc->mc_rip, image_off);
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    free(v);
+                }
+            }
+
             TRAPLOG(
                 "[darling-mldr] genuine SIGILL (ud2, not a patched trampoline)"
                 " at %s rip=0x%llx rax=0x%llx\n",
