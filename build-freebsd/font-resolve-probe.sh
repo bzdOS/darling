@@ -9,7 +9,7 @@ SRC="${DARLING_SRC_DIR:?}"; BD="${DARLING_BUILD_DIR:?}"; OD="${DARLING_OVERLAY:?
 export PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
 SDK_FLAT="$BD/bundle-principal-class-test/sdk-flat"; T=font-resolve-probe-macho
 W=$(mktemp -d "$BD/font-resolve-probe.XXXXXX") || { echo "FATAL: mktemp workdir failed for font-resolve-probe" >&2; exit 1; }
-cleanup() { rm -rf "$W"; }
+cleanup() { [ -n "${_pl_pid:-}" ] && probe_owned_kill; rm -rf "$W"; }
 trap cleanup EXIT INT TERM HUP
 F0="FONT-RESOLVE-VERDICT fail"
 [ -d "$SDK_FLAT/usr/include" ] || { echo "$F0 [no flattened SDK]"; exit 1; }
@@ -25,13 +25,11 @@ ld64.lld -arch x86_64 -platform_version macos 10.12 10.12 -syslibroot "$OD" -Z -
 	"$OD/usr/lib/libicucore.A.dylib" "$OD/usr/lib/libSystem.B.dylib" 2>"$W/link.err" \
 	|| { echo "$F0 [build: $(tail -1 "$W/link.err")]"; exit 1; }
 LOG="$BD/font-resolve-probe-$(date +%m%d-%H%M%S).log"
-PRE=" $(pgrep -x darlingserver | tr '\n' ' ') "
 . "$(dirname "$0")/probe-launch.sh"
 probe_launch "$LOG" "$WAIT" "FONTRES-DONE\|FATAL signal" sudo timeout -k 5 "$WAIT" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	DARLING_INSERT_EXTRA=/usr/lib/darling-extras.dylib \
 	$([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks:private/etc "$BD/launch-dynamic"
-sleep 1
-for p in $(pgrep -x darlingserver); do case "$PRE" in *" $p "*) ;; *) sudo kill -9 "$p" 2>/dev/null;; esac; done
+probe_owned_kill
 L=$(grep -a "^FONTRES-R " "$LOG" | tail -1)
 if [ -z "$L" ]; then echo "$F0 [no result] log=$LOG"; exit 1; fi
 r=${L#FONTRES-R }

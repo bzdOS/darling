@@ -10,7 +10,7 @@ if [ -z "$SRC" ] || [ -z "$BD" ] || [ -z "$OD" ]; then echo "$V FAIL lockfocus=n
 export PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
 SDK_FLAT="$BD/bundle-principal-class-test/sdk-flat"; T=bitmap-draw-probe-macho
 W=$(mktemp -d "$BD/bitmap-draw-check.XXXXXX") || { echo "FATAL: mktemp workdir failed for bitmap-draw-check" >&2; exit 1; }
-cleanup() { rm -rf "$W"; }
+cleanup() { [ -n "${_pl_pid:-}" ] && probe_owned_kill; rm -rf "$W"; }
 trap cleanup EXIT INT TERM HUP
 [ -d "$SDK_FLAT/usr/include" ] || { echo "$V FAIL lockfocus=none ctx=none want=51,102,153,255 [no flattened SDK]"; exit 1; }
 clang -target x86_64-apple-macos10.12 -nostdinc -D__DARWIN_ONLY_UNIX_CONFORMANCE=1 -O1 -w \
@@ -23,12 +23,10 @@ ld64.lld -arch x86_64 -platform_version macos 10.12 10.12 -syslibroot "$OD" -Z -
 	"$OD/usr/lib/libicucore.A.dylib" "$OD/usr/lib/libSystem.B.dylib" 2>"$W/link.err" \
 	|| { echo "$V FAIL lockfocus=none ctx=none want=51,102,153,255 [build: $(tail -1 "$W/link.err")]"; exit 1; }
 LOG="$BD/bitmap-draw-check-$(date +%m%d-%H%M%S).log"
-PRE=" $(pgrep -x darlingserver | tr '\n' ' ') "
 . "$(dirname "$0")/probe-launch.sh"
 probe_launch "$LOG" "$WAIT" "BITMAP-DRAW-PROBE DONE\|FATAL signal" sudo timeout -k 5 "$WAIT" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	DARLING_SMOKE_REFRESH=1 DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks:private/etc "$BD/launch-dynamic"
-sleep 1
-for p in $(pgrep -x darlingserver); do case "$PRE" in *" $p "*) ;; *) sudo kill -9 "$p" 2>/dev/null;; esac; done
+probe_owned_kill
 L=$(grep -a "^BITMAP-DRAW-PROBE lockfocus=" "$LOG" | tail -1)
 if [ -z "$L" ]; then echo "$V FAIL lockfocus=none ctx=none want=51,102,153,255 [guest died or timed out]"; exit 1; fi
 lf=${L#*lockfocus=}; lf=${lf%% *}; cx=${L#*ctx=}; cx=${cx%% *}

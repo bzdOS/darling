@@ -24,7 +24,7 @@ if [ -z "$WD_MODE" ]; then
 fi
 SDK_FLAT="$BD/bundle-principal-class-test/sdk-flat"; T=window-draw-probe-macho
 W=$(mktemp -d "$BD/window-draw-probe.XXXXXX") || { echo "FATAL: mktemp workdir failed for window-draw-probe" >&2; exit 1; }
-cleanup() { rm -rf "$W"; }
+cleanup() { [ -n "${_pl_pid:-}" ] && probe_owned_kill; rm -rf "$W"; }
 trap cleanup EXIT INT TERM HUP
 [ -d "$SDK_FLAT/usr/include" ] || fail "no flattened SDK"
 clang -target x86_64-apple-macos10.12 -nostdinc -D__DARWIN_ONLY_UNIX_CONFORMANCE=1 -O1 -w \
@@ -44,11 +44,14 @@ i=0; while [ ! -S "$XR/wayland-1" ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); do
 WD=$(ls "$XR" | grep -E "^wayland-[0-9]+$" | head -1)
 [ -n "$WD" ] || { kill $SWAYPID; rm -rf "$RUN"; fail "sway did not start"; }
 LOG=$BD/window-draw-probe-$(date +%m%d-%H%M%S).log; PNG=${LOG%.log}.png; rm -f "$LOG" "$PNG"
-PRE=" $(pgrep -x darlingserver | tr "\n" " ") "
+. "$(dirname "$0")/probe-launch.sh"
+probe_sweep_run_dirs
+: > "$LOG"
 ( sudo -n timeout -k 5 "${WAIT:-40}" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	DARLING_KEEP_LOCAL=1 DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks:private/etc \
 	XDG_RUNTIME_DIR="$XR" WAYLAND_DISPLAY="$WD" DARLING_GUEST_EXPOSE="$XR" ${WL_DEBUG:+WAYLAND_DEBUG=1} ${WINDOW_DRAW_ALERT:+WINDOW_DRAW_ALERT=1} \
-	"$BD/launch-dynamic" 2>&1 | head -c 52428800 > "$LOG" & )
+	"$BD/launch-dynamic" 2>&1 | head -c 52428800 >> "$LOG" ) &
+_pl_pid=$!
 i=0; while [ $i -lt 40 ]; do grep -qa "WINDOW-DRAW-PROBE READY" "$LOG" 2>/dev/null && break; sleep 1; i=$((i+1)); done
 sleep "${SNAP:-12}"
 SS=$(ls "$XR"/sway-ipc.* 2>/dev/null | head -1)
@@ -104,7 +107,7 @@ print(fmt(rows["c"], cx) + ";" + fmt(rows["o"], ox) + ";%d" % (ox - cx > 200 or 
 PY
 	) || color=none
 fi
-for p in $(pgrep -x darlingserver); do case "$PRE" in *" $p "*) ;; *) sudo -n kill -9 "$p" 2>/dev/null;; esac; done
+probe_owned_kill
 kill $SWAYPID 2>/dev/null; sleep 1; kill -9 $SWAYPID 2>/dev/null; rm -rf "$RUN"
 [ -n "$color" ] || color=none
 far=${color#*;}; big=${far#*;}; far=${far%%;*}; color=${color%%;*}

@@ -23,7 +23,7 @@ if [ "$st" = ok ]; then echo "CFINIT-STATIC ok (LC_ROUTINES or __mod_init_func e
 else echo "CFINIT-STATIC FAIL no LC_ROUTINES and no ___CFInitialize in __mod_init_func: $(llvm-objdump --macho -s --section=__DATA,__mod_init_func "$CF" 2>/dev/null | awk "NF>=3{printf \"%s \", \$3}")"; fi
 if [ "$STATIC_ONLY" = 1 ]; then [ "$st" = ok ]; exit $?; fi
 W=$(mktemp -d "$BD/cfinit.XXXXXX") || { echo "FATAL: mktemp workdir failed for cfinit" >&2; exit 1; }
-cleanup() { rm -rf "$W"; }
+cleanup() { [ -n "${_pl_pid:-}" ] && probe_owned_kill; rm -rf "$W"; }
 trap cleanup EXIT INT TERM HUP
 [ -d "$SDK_FLAT/usr/include" ] || { echo "CFINIT-VERDICT FAIL initialized=-1 string_typeid=0 [no flattened SDK]"; exit 1; }
 clang -target x86_64-apple-macos10.12 -nostdinc -D__DARWIN_ONLY_UNIX_CONFORMANCE=1 -O1 -w \
@@ -32,12 +32,10 @@ ld64.lld -arch x86_64 -platform_version macos 10.12 10.12 -syslibroot "$OD" -Z -
 	"$OD/usr/lib/libSystem.B.dylib" 2>/dev/null \
 	|| { echo "CFINIT-VERDICT FAIL initialized=-1 string_typeid=0 [build]"; exit 1; }
 LOG="$BD/cfinit-check-$(date +%m%d-%H%M%S).log"
-PRE=" $(pgrep -x darlingserver | tr "\n" " ") "
 . "$(dirname "$0")/probe-launch.sh"
 probe_launch "$LOG" "$WAIT" "CFINIT-VERDICT\|FATAL signal" sudo timeout -k 5 "$WAIT" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	DARLING_SMOKE_REFRESH=1 DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks:private/etc "$BD/launch-dynamic"
-sleep 1
-for p in $(pgrep -x darlingserver); do case "$PRE" in *" $p "*) ;; *) sudo kill -9 "$p" 2>/dev/null;; esac; done
+probe_owned_kill
 grep -a "^CFINIT-PROBE" "$LOG" | tail -1
 if grep -qa "^CFINIT-VERDICT" "$LOG"; then
 	v=$(grep -a "^CFINIT-VERDICT" "$LOG" | tail -1)

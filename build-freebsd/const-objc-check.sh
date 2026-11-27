@@ -14,7 +14,7 @@ export PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SDK_FLAT="$BD/bundle-principal-class-test/sdk-flat"; T=const-objc-probe-macho
 W=$(mktemp -d "$BD/const-objc.XXXXXX") || { echo "FATAL: mktemp workdir failed for const-objc" >&2; exit 1; }
-cleanup() { rm -rf "$W"; }
+cleanup() { [ -n "${_pl_pid:-}" ] && probe_owned_kill; rm -rf "$W"; }
 trap cleanup EXIT INT TERM HUP
 [ -d "$SDK_FLAT/usr/include" ] || { echo "CONST-OBJC-VERDICT FAIL n=0 bad=1 [no flattened SDK]"; exit 1; }
 python3 "$HERE/gen-const-objc-table.py" "$OD" "$W/const-objc-table.h" || { echo "CONST-OBJC-VERDICT FAIL n=0 bad=1 [table]"; exit 1; }
@@ -25,12 +25,10 @@ ld64.lld -arch x86_64 -platform_version macos 10.12 10.12 -syslibroot "$OD" -Z -
 	"$OD/usr/lib/libicucore.A.dylib" "$OD/usr/lib/libSystem.B.dylib" $(cat "$W/const-objc-table.h.libs") 2>/dev/null \
 	|| { echo "CONST-OBJC-VERDICT FAIL n=0 bad=1 [build]"; exit 1; }
 LOG="$BD/const-objc-check-$(date +%m%d-%H%M%S).log"
-PRE=" $(pgrep -x darlingserver | tr '\n' ' ') "
 . "$(dirname "$0")/probe-launch.sh"
 probe_launch "$LOG" "$WAIT" "CONSTOBJC DONE\|FATAL signal" sudo timeout -k 5 "$WAIT" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	DARLING_SMOKE_REFRESH=1 DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks:private/etc "$BD/launch-dynamic"
-sleep 1
-for p in $(pgrep -x darlingserver); do case "$PRE" in *" $p "*) ;; *) sudo kill -9 "$p" 2>/dev/null;; esac; done
+probe_owned_kill
 grep -a "^CONSTOBJC \(BAD\|dlopen\)" "$LOG" | head -40
 if grep -qa "^CONST-OBJC-VERDICT" "$LOG"; then
 	grep -a "^CONST-OBJC-VERDICT" "$LOG" | tail -1

@@ -11,7 +11,7 @@ export PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
 SDK_FLAT="$BD/bundle-principal-class-test/sdk-flat"; T=font-metrics-probe-macho
 F0="FONT-METRICS-VERDICT fail n=0"
 W=$(mktemp -d "$BD/font-metrics-probe.XXXXXX") || { echo "$F0 bad=[mktemp-workdir]"; exit 1; }
-cleanup() { rm -rf "$W"; }
+cleanup() { [ -n "${_pl_pid:-}" ] && probe_owned_kill; rm -rf "$W"; }
 trap cleanup EXIT INT TERM HUP
 LOG="$W/font-metrics-probe.log"
 [ -d "$SDK_FLAT/usr/include" ] || { echo "$F0 bad=[no flattened SDK]"; exit 1; }
@@ -28,12 +28,10 @@ ld64.lld -arch x86_64 -platform_version macos 10.12 10.12 -syslibroot "$OD" -Z -
 	"$OD/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation" "$OD/usr/lib/libobjc.A.dylib" \
 	"$OD/usr/lib/libicucore.A.dylib" "$OD/usr/lib/libSystem.B.dylib" 2>"$W/link.err" \
 	|| { echo "$F0 bad=[link: $(tail -1 "$W/link.err")]"; exit 1; }
-PRE=" $(pgrep -x darlingserver | tr '\n' ' ') "
 . "$(dirname "$0")/probe-launch.sh"
 probe_launch "$LOG" "$WAIT" "FONTM-PROBE DONE\|FONTM-SUMMARY\|FATAL signal" sudo timeout -k 5 "$WAIT" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	$([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks:private/etc "$BD/launch-dynamic"
-sleep 1
-for p in $(pgrep -x darlingserver); do case "$PRE" in *" $p "*) ;; *) sudo kill -9 "$p" 2>/dev/null;; esac; done
+probe_owned_kill
 L=$(grep -a "^FONTM-SUMMARY " "$LOG" | tail -1)
 if [ -z "$L" ]; then
 	last=$(grep -a "^FONTM-T " "$LOG" | tail -1 | awk '{print $2}')
