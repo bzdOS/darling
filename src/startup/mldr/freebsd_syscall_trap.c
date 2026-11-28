@@ -5376,6 +5376,61 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
                 (unsigned long long)w[6], (unsigned long long)w[7],
                 ok[0], ok[1], ok[2], ok[3], ok[4], ok[5], ok[6], ok[7]);
         }
+
+        /* SIGBUS-OBJ-HOSTMAP: the guest image map answers "<unknown>" for rsi
+         * while the guarded dump above reads it fine — one address space, so
+         * the host map of this process names the region a leaked host pointer
+         * would live in. Attribute the vtable word (rax) and the object (rsi)
+         * via kinfo_getvmmap, the same source the vmmap resolve below uses,
+         * plus the first 32 bytes at rsi over the same guarded-read channel. */
+        {
+            int hcnt = 0;
+            struct kinfo_vmentry *hv = kinfo_getvmmap(getpid(), &hcnt);
+            if (hv == NULL) {
+                TRAPLOG("[darling-mldr] SIGBUS-OBJ-HOSTMAP: kinfo_getvmmap failed\n");
+            } else {
+                for (int r = 0; r < 4; r++) {
+                    uintptr_t ha;
+                    int found = 0;
+                    if (r != 0 && r != 3)
+                        continue; /* rax = vtable word, rsi = object */
+                    ha = (uintptr_t)objregs[r].val;
+                    for (int i = 0; i < hcnt; i++) {
+                        if (ha < (uintptr_t)hv[i].kve_start ||
+                            ha >= (uintptr_t)hv[i].kve_end)
+                            continue;
+                        TRAPLOG("[darling-mldr] SIGBUS-OBJ-HOSTMAP: %s=0x%llx host=%llx-%llx %c%c%c %s off=0x%llx\n",
+                            objregs[r].name, objregs[r].val,
+                            (unsigned long long)hv[i].kve_start,
+                            (unsigned long long)hv[i].kve_end,
+                            (hv[i].kve_protection & KVME_PROT_READ) ? 'r' : '-',
+                            (hv[i].kve_protection & KVME_PROT_WRITE) ? 'w' : '-',
+                            (hv[i].kve_protection & KVME_PROT_EXEC) ? 'x' : '-',
+                            hv[i].kve_path[0] ? hv[i].kve_path : "anon",
+                            (unsigned long long)hv[i].kve_offset);
+                        found = 1;
+                        break;
+                    }
+                    if (!found)
+                        TRAPLOG("[darling-mldr] SIGBUS-OBJ-HOSTMAP: %s=0x%llx not found in %d entries\n",
+                            objregs[r].name, objregs[r].val, hcnt);
+                    if (r == 3) {
+                        uint64_t hw[4];
+                        int hok[4];
+                        for (int i = 0; i < 4; i++)
+                            hok[i] = mldr_dump_read_guarded(
+                                (uintptr_t)objregs[r].val + (uintptr_t)(8 * i),
+                                &hw[i]);
+                        TRAPLOG("[darling-mldr] SIGBUS-OBJ-HOSTMAP: rsi[0..31]"
+                            " %016llx %016llx %016llx %016llx (ok=%d%d%d%d)\n",
+                            (unsigned long long)hw[0], (unsigned long long)hw[1],
+                            (unsigned long long)hw[2], (unsigned long long)hw[3],
+                            hok[0], hok[1], hok[2], hok[3]);
+                    }
+                }
+                free(hv);
+            }
+        }
     }
 
     /* Guest frame-pointer walk (guarded reads, cannot fault). Bounded
