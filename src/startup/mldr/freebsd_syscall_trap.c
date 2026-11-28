@@ -5254,9 +5254,14 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
     /* CFT CHECK-site continuation: the vtable callq *0x10(%rax) at module_off
      * 0x1e3a38c faults BUS_OBJERR because the object the CHECK at 0x1e3a378
      * rejected has a garbage isa (rax = *(rsi), unmapped). The int3 chain is
-     * already resumed past (CHECK-SITE-INT3-RESUME to 0x1e3a382); advance rip
-     * past the vtable call (0x1e3a38f) so the rejected object's method is
-     * skipped and the guest lives on. Bounded count, marker in the log. */
+     * already resumed past (CHECK-SITE-INT3-RESUME to 0x1e3a382); the
+     * continuation at 0x1e3a38f re-enters the same dead object, so the cycle
+     * dies on the same site again. Advance past the bad element by taking the
+     * cleanup iterator step at 0x1e3a36a: movq 0x8(%r14), %r14; jmp 0x1e39fd2
+     * (disasm of the CFT text around 0x1e3a340..0x1e3a4c0). r14 is advanced
+     * here, guarded, so the bad element is skipped; rsi is not repaired (no
+     * symbols on the guest side of this boundary). Bounded count, marker in
+     * the log with old/new r14. */
     if (signo == SIGBUS) {
         uintptr_t base;
         unsigned long long off;
@@ -5265,20 +5270,40 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
             static volatile unsigned int s_vtable_resume_count;
             unsigned int n = __atomic_add_fetch(&s_vtable_resume_count, 1,
                                                 __ATOMIC_RELAXED);
-            if (n <= 8u) {
-                uintptr_t rip_to = base + 0x1e3a38fULL;
+            if (n <= 64u) {
+                uint64_t r14_old = (uint64_t)mc->mc_r14;
+                uint64_t r14_new = 0;
+                int r14_ok = mldr_dump_read_guarded(
+                    (uintptr_t)(r14_old + 8ULL), &r14_new);
+                if (!r14_ok) {
+                    TRAPLOG(
+                        "[darling-mldr] CHECK-SITE-VTABLE-RESUME-ABORT: n=%u"
+                        " rip_from=0x%llx module_off=0x%llx"
+                        " r14_old=0x%llx r14_next_unreadable\n",
+                        n, (unsigned long long)mc->mc_rip, off,
+                        (unsigned long long)r14_old);
+                } else {
+                    uintptr_t rip_to = (uintptr_t)((unsigned long long)mc->mc_rip
+                        - off + 0x1e39fd2ULL);
+                    TRAPLOG(
+                        "[darling-mldr] CHECK-SITE-VTABLE-RESUME: n=%u"
+                        " rip_from=0x%llx rip_to=0x%llx module_off=0x%llx"
+                        " r14_old=0x%llx r14_new=0x%llx\n",
+                        n, (unsigned long long)mc->mc_rip,
+                        (unsigned long long)rip_to, off,
+                        (unsigned long long)r14_old,
+                        (unsigned long long)r14_new);
+                    mc->mc_r14 = (register_t)r14_new;
+                    mc->mc_rip = (register_t)rip_to;
+                    return;
+                }
+            } else {
                 TRAPLOG(
-                    "[darling-mldr] CHECK-SITE-VTABLE-RESUME: n=%u"
-                    " rip_from=0x%llx rip_to=0x%llx module_off=0x%llx\n",
-                    n, (unsigned long long)mc->mc_rip,
-                    (unsigned long long)rip_to, off);
-                mc->mc_rip = (register_t)rip_to;
-                return;
+                    "[darling-mldr] CHECK-SITE-VTABLE-RESUME-CAP: n=%u"
+                    " rip=0x%llx module_off=0x%llx r14=0x%llx\n",
+                    n, (unsigned long long)mc->mc_rip, off,
+                    (unsigned long long)mc->mc_r14);
             }
-            TRAPLOG(
-                "[darling-mldr] CHECK-SITE-VTABLE-RESUME-CAP: n=%u"
-                " rip=0x%llx module_off=0x%llx\n",
-                n, (unsigned long long)mc->mc_rip, off);
         }
     }
 
