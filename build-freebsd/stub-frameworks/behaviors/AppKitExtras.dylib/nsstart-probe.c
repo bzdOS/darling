@@ -89,14 +89,11 @@ static id probe_window;
 
 struct timespec { long tv_sec; long tv_nsec; };
 extern int clock_gettime(int, struct timespec *);
-typedef void *dispatch_queue_t;
-typedef void (*dispatch_function_t)(void *);
-typedef long long dispatch_time_t;
-extern dispatch_queue_t dispatch_get_main_queue(void);
-extern dispatch_time_t dispatch_time(dispatch_time_t when, long long delta);
-extern void dispatch_after_f(dispatch_time_t when, dispatch_queue_t queue, void *context, dispatch_function_t work);
-#define NSEC_PER_SEC 1000000000LL
-#define DISPATCH_TIME_NOW ((dispatch_time_t)0)
+typedef unsigned long pthread_t;
+typedef void *(*pthread_fn)(void *);
+extern int pthread_create(pthread_t *, const void *, pthread_fn, void *);
+extern int pthread_detach(pthread_t);
+extern int usleep(unsigned int);
 
 static unsigned long probe_now_sec(void)
 {
@@ -119,19 +116,28 @@ static void probe_emit(const char *label, id self)
             label, t, (int)visible, occ, window_count());
 }
 
-static void probe_5s(void *ctx)
+/* One detached thread per delayed probe: sleep, then emit. The guest aborts the
+ * dispatch path (unresolved _dispatch_get_main_queue), so the delay is a thread. */
+static void *probe_delayed(void *arg)
 {
-    probe_emit("t+5s", (id)ctx);
+    id self = (id)arg;
+    unsigned long delay_s = (unsigned long)(arg == (void *)5 ? 5 : 30);
+    usleep(delay_s * 1000000u);
+    probe_emit(delay_s == 5 ? "t+5s" : "t+30s", self);
+    return 0;
 }
 
-static void probe_30s(void *ctx)
+static void probe_spawn(id self, unsigned long delay_s)
 {
-    probe_emit("t+30s", (id)ctx);
+    pthread_t th;
+    if (pthread_create(&th, 0, probe_delayed, (void *)(delay_s == 5 ? (void *)5 : (void *)30)) == 0)
+        pthread_detach(th);
+    else
+        dprintf(2, "ORDERFRONT-PROBE: series thread create failed delay=%lu\n", delay_s);
 }
 
 static void my_create(id self, SEL cmd)
 {
-    dispatch_queue_t mq;
     say("NSSTART-PROBE: _createPlatformWindowOnMainThread enter\n");
     install_trace_hooks();
     trace_on = 1;
@@ -149,13 +155,8 @@ static void my_create(id self, SEL cmd)
         probe_t0_sec = probe_now_sec();
     probe_window = self;
     probe_emit("create", self);
-    mq = dispatch_get_main_queue();
-    if (mq) {
-        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC), mq, self, probe_5s);
-        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC), mq, self, probe_30s);
-    } else {
-        dprintf(2, "ORDERFRONT-PROBE: main queue unavailable, no delayed probes\n");
-    }
+    probe_spawn(self, 5);
+    probe_spawn(self, 30);
 }
 
 static signed char my_isvis(id self, SEL cmd)
