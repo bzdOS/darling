@@ -81,13 +81,57 @@ static id my_pwin(id self, SEL cmd)
 /* Order-front probe: forcing makeKeyAndOrderFront/orderFrontRegardless from this
  * hook crashes a Chrome Framework notification observer (SIGSEGV addr=0xe0, rdi=0x0,
  * null deref at +0xe0 in ChromeFW during NSWindowDidUpdateNotification posted by
- * -[NSWindow update]). Report window state without forcing the crashing path. */
+ * -[NSWindow update]). Report window state without forcing the crashing path.
+ * Series: probe at window create, +5s, +30s (t= seconds from probe t0). */
 static int wl_diag;
+static unsigned long probe_t0_sec;
+static id probe_window;
+
+struct timespec { long tv_sec; long tv_nsec; };
+extern int clock_gettime(int, struct timespec *);
+typedef void *dispatch_queue_t;
+typedef void (*dispatch_function_t)(void *);
+typedef long long dispatch_time_t;
+extern dispatch_queue_t dispatch_get_main_queue(void);
+extern dispatch_time_t dispatch_time(dispatch_time_t when, long long delta);
+extern void dispatch_after_f(dispatch_time_t when, dispatch_queue_t queue, void *context, dispatch_function_t work);
+#define NSEC_PER_SEC 1000000000LL
+#define DISPATCH_TIME_NOW ((dispatch_time_t)0)
+
+static unsigned long probe_now_sec(void)
+{
+    struct timespec ts;
+    if (clock_gettime(1 /* CLOCK_MONOTONIC */, &ts) != 0)
+        return 0;
+    return (unsigned long)ts.tv_sec;
+}
+
+static void probe_emit(const char *label, id self)
+{
+    signed char visible;
+    unsigned long occ, t;
+    visible = orig_isvis ? ((signed char (*)(id, SEL))orig_isvis)(self, S("isVisible"))
+                         : MSG(signed char, id, SEL)(self, S("isVisible"));
+    occ = orig_occ ? ((unsigned long (*)(id, SEL))orig_occ)(self, S("occlusionState"))
+                   : MSG(unsigned long, id, SEL)(self, S("occlusionState"));
+    t = probe_t0_sec ? (probe_now_sec() - probe_t0_sec) : 0;
+    dprintf(2, "ORDERFRONT-PROBE: %s t=%lus visible=%d occlusion=%lu windows=%lu\n",
+            label, t, (int)visible, occ, window_count());
+}
+
+static void probe_5s(void *ctx)
+{
+    probe_emit("t+5s", (id)ctx);
+}
+
+static void probe_30s(void *ctx)
+{
+    probe_emit("t+30s", (id)ctx);
+}
 
 static void my_create(id self, SEL cmd)
 {
-    signed char visible;
-    unsigned long occ;
+    dispatch_queue_t mq;
     say("NSSTART-PROBE: _createPlatformWindowOnMainThread enter\n");
     install_trace_hooks();
     trace_on = 1;
@@ -101,11 +145,17 @@ static void my_create(id self, SEL cmd)
     ((void (*)(id, SEL))orig_create)(self, cmd);
     say("NSSTART-PROBE: _createPlatformWindowOnMainThread exit\n");
     wl_install(0);
-    visible = orig_isvis ? ((signed char (*)(id, SEL))orig_isvis)(self, S("isVisible"))
-                         : MSG(signed char, id, SEL)(self, S("isVisible"));
-    occ = orig_occ ? ((unsigned long (*)(id, SEL))orig_occ)(self, S("occlusionState"))
-                   : MSG(unsigned long, id, SEL)(self, S("occlusionState"));
-    dprintf(2, "ORDERFRONT-PROBE: visible=%d occlusion=%lu windows=%lu\n", (int)visible, occ, window_count());
+    if (!probe_t0_sec)
+        probe_t0_sec = probe_now_sec();
+    probe_window = self;
+    probe_emit("create", self);
+    mq = dispatch_get_main_queue();
+    if (mq) {
+        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC), mq, self, probe_5s);
+        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC), mq, self, probe_30s);
+    } else {
+        dprintf(2, "ORDERFRONT-PROBE: main queue unavailable, no delayed probes\n");
+    }
 }
 
 static signed char my_isvis(id self, SEL cmd)
