@@ -5245,6 +5245,44 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
         (unsigned long long)mc->mc_r12, (unsigned long long)mc->mc_r13,
         (unsigned long long)mc->mc_r14, (unsigned long long)mc->mc_r15);
 
+    /* SIGBUS-OBJ-DUMP: the CHECK-site continuation faults with BUS_OBJERR on a
+     * callq *0x10(%rax) whose rax is garbage. The register file above names the
+     * registers but not what they point at, so dump 64 bytes at each of the
+     * four registers the call could dereference (rax/rbx/rdi/rsi). Every word
+     * is read with mldr_dump_read_guarded (mincore + permission probe, same
+     * source as the CFT attribution), so a bad pointer is reported unreadable
+     * instead of faulting inside the handler. One line per register keeps the
+     * marker greppable and the object bytes visible. */
+    if (signo == SIGBUS) {
+        struct { const char *name; unsigned long long val; } objregs[4];
+        objregs[0].name = "rax"; objregs[0].val = (unsigned long long)mc->mc_rax;
+        objregs[1].name = "rbx"; objregs[1].val = (unsigned long long)mc->mc_rbx;
+        objregs[2].name = "rdi"; objregs[2].val = (unsigned long long)mc->mc_rdi;
+        objregs[3].name = "rsi"; objregs[3].val = (unsigned long long)mc->mc_rsi;
+        char rsite[256];
+        mldr_describe_addr((uintptr_t)mc->mc_rip, rsite, sizeof(rsite));
+        TRAPLOG("[darling-mldr] SIGBUS-OBJ-DUMP: rip=0x%llx at %s\n",
+            (unsigned long long)mc->mc_rip, rsite);
+        for (int r = 0; r < 4; r++) {
+            uintptr_t base = (uintptr_t)objregs[r].val;
+            uint64_t w[8];
+            int ok[8];
+            for (int i = 0; i < 8; i++)
+                ok[i] = mldr_dump_read_guarded(base + (uintptr_t)(8 * i), &w[i]);
+            char oreg[256];
+            mldr_describe_addr(base, oreg, sizeof(oreg));
+            TRAPLOG("[darling-mldr] SIGBUS-OBJ-DUMP: %s=0x%llx %s\n"
+                "  %016llx %016llx %016llx %016llx\n"
+                "  %016llx %016llx %016llx %016llx (ok=%d%d%d%d%d%d%d%d)\n",
+                objregs[r].name, objregs[r].val, oreg,
+                (unsigned long long)w[0], (unsigned long long)w[1],
+                (unsigned long long)w[2], (unsigned long long)w[3],
+                (unsigned long long)w[4], (unsigned long long)w[5],
+                (unsigned long long)w[6], (unsigned long long)w[7],
+                ok[0], ok[1], ok[2], ok[3], ok[4], ok[5], ok[6], ok[7]);
+        }
+    }
+
     /* Guest frame-pointer walk (guarded reads, cannot fault). Bounded
      * collection of the walked return addresses for the vmmap resolve
      * below. */
