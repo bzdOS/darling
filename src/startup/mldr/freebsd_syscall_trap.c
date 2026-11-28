@@ -5206,11 +5206,81 @@ mldr_vmmap_resolve_addrs(const uintptr_t *addrs, size_t naddrs)
     free(v);
 }
 
+/*
+ * purpose:  Map a guest rip to its containing CFT framework image and to the
+ *           module offset (kve_offset included), the same source the SIGTRAP
+ *           audit and the CHECK-site resume use.
+ * output:   1 and *off / *base set when rip lies inside the CFT framework
+ *           image; 0 otherwise (*base is the runtime load address).
+ */
+static int
+mldr_cft_image_off(uintptr_t rip, unsigned long long *off, uintptr_t *base)
+{
+    int cnt = 0;
+    struct kinfo_vmentry *v = kinfo_getvmmap(getpid(), &cnt);
+    if (v == NULL)
+        return 0;
+    static const char cft_name[] = "Google Chrome for Testing Framework";
+    int found = 0;
+    for (int i = 0; i < cnt; i++) {
+        uintptr_t s = (uintptr_t)v[i].kve_start;
+        uintptr_t e = (uintptr_t)v[i].kve_end;
+        if (rip < s || rip >= e)
+            continue;
+        if (v[i].kve_path[0] == '\0')
+            break;              /* anon mapping: not the image we name */
+        const char *b = v[i].kve_path;
+        for (const char *p = b; *p != '\0'; p++)
+            if (*p == '/')
+                b = p + 1;
+        size_t n = sizeof(cft_name) - 1;
+        if (strncmp(b, cft_name, n) != 0 || b[n] != '\0')
+            break;
+        *off = (unsigned long long)(rip - s) + (unsigned long long)v[i].kve_offset;
+        *base = s;
+        found = 1;
+        break;
+    }
+    free(v);
+    return found;
+}
+
 static void
 crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
 {
     ucontext_t *uctx = (ucontext_t *)uctx_void;
     mcontext_t *mc   = &uctx->uc_mcontext;
+
+    /* CFT CHECK-site continuation: the vtable callq *0x10(%rax) at module_off
+     * 0x1e3a38c faults BUS_OBJERR because the object the CHECK at 0x1e3a378
+     * rejected has a garbage isa (rax = *(rsi), unmapped). The int3 chain is
+     * already resumed past (CHECK-SITE-INT3-RESUME to 0x1e3a382); advance rip
+     * past the vtable call (0x1e3a38f) so the rejected object's method is
+     * skipped and the guest lives on. Bounded count, marker in the log. */
+    if (signo == SIGBUS) {
+        uintptr_t base;
+        unsigned long long off;
+        if (mldr_cft_image_off((uintptr_t)mc->mc_rip, &off, &base) &&
+            off == 0x1e3a38cULL) {
+            static volatile unsigned int s_vtable_resume_count;
+            unsigned int n = __atomic_add_fetch(&s_vtable_resume_count, 1,
+                                                __ATOMIC_RELAXED);
+            if (n <= 8u) {
+                uintptr_t rip_to = base + 0x1e3a38fULL;
+                TRAPLOG(
+                    "[darling-mldr] CHECK-SITE-VTABLE-RESUME: n=%u"
+                    " rip_from=0x%llx rip_to=0x%llx module_off=0x%llx\n",
+                    n, (unsigned long long)mc->mc_rip,
+                    (unsigned long long)rip_to, off);
+                mc->mc_rip = (register_t)rip_to;
+                return;
+            }
+            TRAPLOG(
+                "[darling-mldr] CHECK-SITE-VTABLE-RESUME-CAP: n=%u"
+                " rip=0x%llx module_off=0x%llx\n",
+                n, (unsigned long long)mc->mc_rip, off);
+        }
+    }
 
     {
         char mk[] = "[darling-mldr] CRASH-HANDLER-ENTER signal=000\n";
