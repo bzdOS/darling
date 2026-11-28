@@ -370,6 +370,84 @@ static void sat_sigtrap_death_watchdog(int signo, siginfo_t *info, void *uctx);
  * counts the suspend signals it sends (diag ring kind 5); a difference means the host lost a signal. Printed at exit_group. */
 volatile unsigned long mldr_sig65_tramp_count = 0;
 
+/* ── CFT ImmediateCrash CHECK-site survival ────────────────────────────
+ *
+ * Chrome for Testing's CHECK failure path ends in an ImmediateCrash trap
+ * sequence inside the CFT framework: `int3; ud2` pairs (0x1e3a377..0x1e3a381)
+ * with the continuation at 0x1e3a382. Under Darling the int3 reaches the
+ * guest's SIGTRAP handler, which resets the disposition to SIG_DFL and
+ * re-raises SI_USER — the process dies ~1s after window create, before any
+ * delayed probe can run (measured: one ORDERFRONT-PROBE create line,
+ * GUEST-EXIT 0x5 t=11s). The fix swallows the trap itself: a TRAP_BRKPT
+ * whose reported rip is one past an int3 in the CFT window resumes at the
+ * continuation and the guest handler is not called at all. A SI_USER
+ * SIGTRAP arriving shortly after such a resume is swallowed as well
+ * (watchdog and POST path), so a re-raise that raced the resume cannot kill
+ * the process either.
+ */
+
+static volatile int sat_check_site_recent;
+static volatile unsigned int sat_check_site_int3_count;
+static volatile int sat_sigtrap_inflight_si_code;
+
+/*
+ * purpose:  Map a guest rip to its containing image and, for the CFT
+ *           framework, to the module offset (kve_offset included).
+ * output:   1 and *off/*base set when rip lies inside the CFT framework
+ *           image; 0 otherwise (*base is the runtime load address).
+ */
+static int
+sat_cft_image_off(uintptr_t rip, unsigned long long *off, uintptr_t *base)
+{
+    int cnt = 0;
+    struct kinfo_vmentry *v = kinfo_getvmmap(getpid(), &cnt);
+    if (v == NULL)
+        return 0;
+    static const char cft_name[] = "Google Chrome for Testing Framework";
+    int found = 0;
+    for (int i = 0; i < cnt; i++) {
+        uintptr_t s = (uintptr_t)v[i].kve_start;
+        uintptr_t e = (uintptr_t)v[i].kve_end;
+        if (rip < s || rip >= e)
+            continue;
+        if (v[i].kve_path[0] == '\0')
+            break;              /* anon mapping: not the image we name */
+        const char *b = v[i].kve_path;
+        for (const char *p = b; *p != '\0'; p++)
+            if (*p == '/')
+                b = p + 1;
+        size_t n = sizeof(cft_name) - 1;
+        if (strncmp(b, cft_name, n) != 0 || b[n] != '\0')
+            break;
+        *off = (unsigned long long)(rip - s) + (unsigned long long)v[i].kve_offset;
+        *base = s;
+        found = 1;
+        break;
+    }
+    free(v);
+    return found;
+}
+
+/*
+ * purpose:  Decide whether a SIGTRAP's reported rip is one past an int3 of
+ *           the CFT ImmediateCrash chain and compute the continuation.
+ * output:   1 and *rip_to = base + 0x1e3a382 (one past the chain's last
+ *           ud2 at 0x1e3a380), *off = module offset of the reported rip,
+ *           when rip is in [base+0x1e3a378, base+0x1e3a382); 0 otherwise.
+ */
+static int
+sat_cft_check_site_resume(uintptr_t rip, uintptr_t *rip_to,
+                          unsigned long long *off)
+{
+    uintptr_t base;
+    if (!sat_cft_image_off(rip, off, &base))
+        return 0;
+    if (*off < 0x1e3a378ULL || *off >= 0x1e3a382ULL)
+        return 0;
+    *rip_to = base + 0x1e3a382ULL;
+    return 1;
+}
+
 static void
 sat_guest_handler_trampoline(int native_signo, siginfo_t *native_info,
                              void *native_uctx)
@@ -427,6 +505,27 @@ sat_guest_handler_trampoline(int native_signo, siginfo_t *native_info,
         void *reg_handler = ent->wire.lsa_handler;
         unsigned long long reg_flags = (unsigned long long)ent->wire.sa_flags;
         unsigned long long reg_mask = (unsigned long long)ent->wire.sa_mask;
+        /* CFT ImmediateCrash CHECK-site: swallow the int3 and resume past
+         * the chain; the guest handler (reset-to-DFL + SI_USER re-raise)
+         * must not run for it. FreeBSD reports rip one past the 1-byte int3
+         * with si_addr equal to it. */
+        if (si_code == TRAP_BRKPT && (uintptr_t)si_addr == (uintptr_t)rip) {
+            uintptr_t rip_to;
+            unsigned long long off;
+            if (sat_cft_check_site_resume((uintptr_t)rip, &rip_to, &off)) {
+                unsigned int n = __atomic_add_fetch(&sat_check_site_int3_count, 1,
+                                                    __ATOMIC_RELAXED);
+                __atomic_store_n(&sat_check_site_recent, 1, __ATOMIC_RELAXED);
+                ((ucontext_t *)native_uctx)->uc_mcontext.mc_rip = (register_t)rip_to;
+                if (n <= 8u)
+                    TRAPLOG(
+                        "[darling-mldr] CHECK-SITE-INT3-RESUME: n=%u"
+                        " rip_from=0x%llx rip_to=0x%llx module_off=0x%llx\n",
+                        n, (unsigned long long)rip,
+                        (unsigned long long)rip_to, off);
+                return;
+            }
+        }
         /* Control #148 step 27: the handler pointers were raw, so the DELIVER
          * line could not say which image the handler lives in (diag4181:
          * handler=0x3c763cf9caf0 — unnamed). Resolve all three. */
@@ -589,8 +688,11 @@ sat_guest_handler_trampoline(int native_signo, siginfo_t *native_info,
 
     /* Never run the guest handler on mldr's signal stack: switch to the guest's. */
     struct sat_guest_call call = { (sat_guest_handler_t)handler, linux_signo, &linfo, &luctx };
-    if (native_signo == SIGTRAP)
+    if (native_signo == SIGTRAP) {
         __atomic_add_fetch(&sat_sigtrap_delivery_depth, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&sat_sigtrap_inflight_si_code, native_info->si_code,
+                         __ATOMIC_RELAXED);
+    }
     mldr_call_guest_handler((uintptr_t)((const ucontext_t *)native_uctx)->uc_mcontext.mc_rsp,
                             (ent->wire.sa_flags & SAT_LINUX_SA_ONSTACK) != 0,
                             sat_guest_call_run, &call);
@@ -636,11 +738,22 @@ sat_guest_handler_trampoline(int native_signo, siginfo_t *native_info,
          * otherwise the process silently exits (diag422s2: no POST, no DEATH,
          * GUEST-EXIT status=0x5 t=11s). */
         if (__atomic_exchange_n(&sat_sigtrap_death_pending, 0, __ATOMIC_ACQ_REL)) {
-            if (__atomic_exchange_n(&sat_sigtrap_swallow_suppressed, 0, __ATOMIC_ACQ_REL)) {
+            int inflight_si = __atomic_exchange_n(&sat_sigtrap_inflight_si_code, 0,
+                                                  __ATOMIC_ACQ_REL);
+            int swallowed = __atomic_exchange_n(&sat_sigtrap_swallow_suppressed, 0,
+                                                __ATOMIC_ACQ_REL);
+            /* SI_USER re-raise racing a CHECK-site resume: the disposition
+             * was reset to DFL in flight, but the trap chain it belonged to
+             * is already resumed past — swallowing beats an honest death. */
+            if (!swallowed && inflight_si == 0x10001 &&
+                __atomic_exchange_n(&sat_check_site_recent, 0, __ATOMIC_ACQ_REL))
+                swallowed = 1;
+            if (swallowed) {
                 TRAPLOG(
-                    "[darling-mldr] SIGTRAP-AUDIT-SWALLOW-SUPPRESS: disposition=%s slot=5 resetter=%s prev_handler=%p\n",
+                    "[darling-mldr] SIGTRAP-AUDIT-SWALLOW-SUPPRESS: disposition=%s slot=5 resetter=%s prev_handler=%p inflight_si_code=%d\n",
                     (cur_h == SAT_LINUX_SIG_IGN) ? "guest-ignored" : "guest-default",
-                    mldr_sat_sigtrap_resetter(), sat_sigtrap_prev_handler);
+                    mldr_sat_sigtrap_resetter(), sat_sigtrap_prev_handler,
+                    inflight_si);
             } else {
                 TRAPLOG(
                     "[darling-mldr] SIGTRAP-AUDIT-POST-DEATH: disposition=%s slot=5 resetter=%s prev_handler=%p\n",
@@ -746,10 +859,39 @@ sat_sigtrap_death_watchdog(int signo, siginfo_t *info, void *uctx)
     int depth = sat_sigtrap_delivery_depth;
     int si_code = info != NULL ? info->si_code : 0;
 
+    /* CFT CHECK-site traps must not die through the watchdog either: the
+     * int3 itself resumes past the chain, a SI_USER re-raise shortly after
+     * the resume is swallowed (the disposition reset in flight belongs to a
+     * chain that is already resumed past). */
+    if (info != NULL && si_code == TRAP_BRKPT &&
+        (uintptr_t)info->si_addr == (uintptr_t)uc->uc_mcontext.mc_rip) {
+        uintptr_t rip_to;
+        unsigned long long off;
+        if (sat_cft_check_site_resume((uintptr_t)uc->uc_mcontext.mc_rip,
+                                      &rip_to, &off)) {
+            unsigned int n = __atomic_add_fetch(&sat_check_site_int3_count, 1,
+                                                __ATOMIC_RELAXED);
+            __atomic_store_n(&sat_check_site_recent, 1, __ATOMIC_RELAXED);
+            ((ucontext_t *)uctx)->uc_mcontext.mc_rip = (register_t)rip_to;
+            if (n <= 8u)
+                TRAPLOG(
+                    "[darling-mldr] CHECK-SITE-INT3-RESUME: n=%u"
+                    " rip_from=0x%llx rip_to=0x%llx module_off=0x%llx"
+                    " (via watchdog)\n",
+                    n, (unsigned long long)uc->uc_mcontext.mc_rip,
+                    (unsigned long long)rip_to, off);
+            return;
+        }
+    }
+
     /* Deferred in-flight reset: async user SIGTRAP (SI_USER=0x10001) must not
      * kill the process before the guest handler has a chance to return/sigreturn.
-     * Swallow it with an audit marker; the POST path remains the second chance. */
-    if (depth > 0 && si_code == 0x10001) {
+     * Swallow it with an audit marker; the POST path remains the second chance.
+     * A CHECK-site resume arms the same swallow regardless of depth. */
+    if (si_code == 0x10001 &&
+        (depth > 0 ||
+         __atomic_load_n(&sat_check_site_recent, __ATOMIC_RELAXED))) {
+        __atomic_store_n(&sat_check_site_recent, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&sat_sigtrap_swallow_suppressed, 1, __ATOMIC_RELEASE);
         TRAPLOG(
             "[darling-mldr] SIGTRAP-AUDIT-DEFERRED: disposition=%s slot=5"
