@@ -17,22 +17,50 @@ P=${1:?}; N=${2:?}; T=${3:-120}
 : "${DARLING_SRC_DIR:?}" "${DARLING_OVERLAY:?}" "${DARLING_BUILD_DIR:?}"
 RUN=/tmp/sr56-run
 mkdir -p "$RUN" && chmod 700 "$RUN"
+: > "$RUN/sway.rc"
 [ -f "$RUN/page.html" ] || cp /tmp/or55-run/page.html "$RUN/page.html"
 # own private runtime dir per series (a shared fixed dir collected sockets of every old/other sway and "ls | head -1" then
 # picked a foreign wayland-1 and sway-ipc: fix14 windows=unknown); the guest sees it via DARLING_GUEST_EXPOSE
 XR=$(mktemp -d /tmp/sr56-xdg.XXXXXX) && chmod 700 "$XR" || { echo "SERIES-ABORT reason=xdg-dir"; exit 1; }
 export XDG_RUNTIME_DIR=$XR
 SWAYPID=""
+SWAYWRAP=""
+SWAYRDPID=""
+SWAYERRF="$RUN/sway.err.$$"
+# START_SWAY_INSTR
+# Instrument the series' sway death. sway runs inside a wrapper subshell that
+# is its parent: the wrapper writes sway's real pid to sway.pid (the IPC socket
+# name and kill both need it) and, when sway exits, reaps it and appends
+# "SWAY-EXIT rc=<n>" to sway.rc — a signal death shows as 128+signo, so the
+# killer is named by number, not guessed. sway's stderr is read from a FIFO and
+# stamped with an epoch second per line into sway.ts.log, so a death can be
+# placed against the guest stages (STAGING/DYLD/GUEST-EXEC) by wall clock.
 start_sway() {
 	rm -f "$XR"/wayland-* "$XR"/sway-ipc.* 2>/dev/null
-	WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman \
-	  sway --unsupported-gpu > "$RUN/sway.log" 2>&1 &
-	SWAYPID=$!
+	rm -f "$SWAYERRF" "$RUN/sway.pid" 2>/dev/null; mkfifo "$SWAYERRF" || return 1
+	: > "$RUN/sway.ts.log"
+	( while IFS= read -r _sl; do printf '%s %s\n' "$(date +%s)" "$_sl"; done < "$SWAYERRF" >> "$RUN/sway.ts.log" ) &
+	SWAYRDPID=$!
+	(
+		WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman \
+		  sway --unsupported-gpu 2> "$SWAYERRF" &
+		_sp=$!
+		echo "$_sp" > "$RUN/sway.pid"
+		wait "$_sp"; _rc=$?
+		echo "SWAY-EXIT pid=$_sp rc=$_rc epoch=$(date +%s)" >> "$RUN/sway.rc"
+	) &
+	SWAYWRAP=$!
+	_i=0; [ -s "$RUN/sway.pid" ] || { while [ ! -s "$RUN/sway.pid" ] && [ $_i -lt 30 ]; do sleep 1; _i=$((_i+1)); done; }
+	SWAYPID=$(cat "$RUN/sway.pid" 2>/dev/null)
+	[ -n "$SWAYPID" ] || return 1
 	_i=0; while [ -z "$(ls "$XR" | grep -E '^wayland-[0-9]+$')" ] && [ $_i -lt 30 ]; do sleep 1; _i=$((_i+1)); done
 	ls "$XR" | grep -qE '^wayland-[0-9]+$' || return 1
 	export WAYLAND_DISPLAY=$(ls "$XR" | grep -E '^wayland-[0-9]+$' | head -1)
 	SWAYSOCKF=$XR/sway-ipc.$(id -u).$SWAYPID.sock
+	echo "sway=up pid=$SWAYPID display=$WAYLAND_DISPLAY epoch=$(date +%s)" >> "$RUN/sway.rc"
+	echo "sway=up pid=$SWAYPID display=$WAYLAND_DISPLAY"
 }
+# END_SWAY_INSTR
 # the series' sway is healthy: process alive and its IPC answers (SWAYSOCK of exactly this pid, never another sway's)
 sway_ok() { kill -0 "$SWAYPID" 2>/dev/null && [ -S "$SWAYSOCKF" ] && SWAYSOCK=$SWAYSOCKF swaymsg -t get_version >/dev/null 2>&1; }
 start_sway || { echo "sway did not start"; kill $SWAYPID; rm -rf "$XR"; exit 1; }
@@ -96,6 +124,14 @@ while [ $valid -lt "$N" ] && [ $i -le $((2*N)) ]; do
 	i=$((i+1))
 done
 [ -n "$CONJPID" ] && kill $CONJPID 2>/dev/null
-kill $SWAYPID 2>/dev/null; sleep 1; kill -9 $SWAYPID 2>/dev/null
+# stop sway, then let its wrapper reap it and record SWAY-EXIT rc=0 before the
+# wrapper is killed — otherwise the rc file ends at sway=up and the clean
+# end-of-series exit is lost (measured: the wrapper was killed mid-reap).
+kill $SWAYPID 2>/dev/null
+_i=0; while kill -0 "$SWAYWRAP" 2>/dev/null && [ $_i -lt 5 ]; do sleep 1; _i=$((_i+1)); done
+kill -9 $SWAYPID 2>/dev/null
+[ -n "$SWAYWRAP" ] && kill $SWAYWRAP 2>/dev/null
+[ -n "$SWAYRDPID" ] && kill $SWAYRDPID 2>/dev/null
+rm -f "$SWAYERRF" 2>/dev/null
 rm -rf "$XR"
 echo "BATCH-DONE $P valid=$valid"
