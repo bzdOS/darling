@@ -984,6 +984,23 @@ sh build-freebsd/chrome-wl-run.sh <суффикс>   # из корня дере�
 # SNAP windows=…; смерть — SIGTRAP-AUDIT-DELIVER rip=0x…f378
 ```
 
+**Где стоим (2026-11-28, после влива int3-цепь + SIGBUS-OBJ-DUMP):** цепь
+self-kill обезврежена — `CHECK-SITE-INT3-RESUME` 2/2 прогонов до create
+(module_off=0x1e3a378, rip за 0x1e3a382), гость живёт 40 с вместо 11 с. Стена
+сместилась на vtable-вызов сразу за цепью: SIGBUS `code=3 BUS_OBJERR` на
+`ChromeFW+0x1e3a38c` — `callq *0x10(%rax)`, где `rax` = `movq (%rsi),%rax`
+(0x1e3a382), т.е. isa/vtable объекта по `rsi`. Дамп `SIGBUS-OBJ-DUMP`
+(`chrome-sr-postresume1.log`, git_head=9d58870f, mldr installed==build
+e3946d0a, GUARD-FAIL=0): rax=0x4376900053768 — мусор, не совпадает с
+heap-паттернами гостя; rbx=0x1380005cb40 — живой heap; rsi=0x844207c02
+(`<unknown>`, вне vmmap), первое слово rsi = 0x0004376900053768 = rax
+(подтверждает rax=*(rsi)). Повторные входы FATAL code=65543/65537 на addr=0x0.
+Объект: имя недоступно без символов (dSYM/breakpad нет, см. выше); известно —
+rax есть isa-слово объекта по rsi, и оно мусорное. Дисasm окна 0x1e39f00–
+0x1e3a3a0 — в сообщении коммита `mldr: SIGBUS-OBJ-DUMP`. dyld-44 сталл
+интермиттентный (1/3 в серии 3×, в этом прогоне create достигнут). Если из
+дампа виден фикс darling-стороны — он НЕ чинится здесь: назван и ждёт наряда.
+
 #### 9.4 Полезные артефакты
 - `tests/dlopen-probe-macho` + `/tmp/gen-all-extras.py` + `/tmp/gen-stub-frameworks.sh`
   — диагностика и авто-генерация re-export-обёрток/стабов для всех недостающих символов.
