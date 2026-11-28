@@ -136,6 +136,46 @@ static void probe_spawn(id self, unsigned long delay_s)
         dprintf(2, "ORDERFRONT-PROBE: series thread create failed delay=%lu\n", delay_s);
 }
 
+/* Window-visibility fix (vis1): Chromium's window CHECK (esi=0x107 at CFT+0x1e39ef3)
+ * waits for occlusion-visible in the state it caches from
+ * NSWindowDidChangeOcclusionStateNotification, and this AppKit never fills it:
+ * Chrome dies before any order-front API, so _isVisible stays NO and occlusionState
+ * (screen.c) reports 0. Mark the window visible at creation (setIsVisible: ->
+ * platformWindow showWindowWithoutActivation) and post the occlusion notification
+ * so Chrome's observer refreshes its cache; post again after
+ * setContentView:/makeFirstResponder: in case the observer attaches later than
+ * create. Main thread only: notification delivery is thread-bound and the window
+ * is created on the main thread. */
+static void occl_post(id self, const char *tag)
+{
+    id name = MSG(id, id, SEL, const char *)((id)objc_getClass("NSString"), S("stringWithUTF8String:"),
+                                             "NSWindowDidChangeOcclusionStateNotification");
+    if (name)
+        MSG(void, id, SEL, id)(self, S("postNotificationName:"), name);
+    dprintf(2, "OCCL-STATE: %s visible=%d occlusion=%lu windows=%lu\n", tag,
+            (int)MSG(signed char, id, SEL)(self, S("isVisible")),
+            MSG(unsigned long, id, SEL)(self, S("occlusionState")), window_count());
+}
+
+static void occl_mark_visible(id self)
+{
+    dprintf(2, "OCCL-STATE: mark pre visible=%d occlusion=%lu\n",
+            (int)MSG(signed char, id, SEL)(self, S("isVisible")),
+            MSG(unsigned long, id, SEL)(self, S("occlusionState")));
+    MSG(void, id, SEL, signed char)(self, S("setIsVisible:"), 1);
+    occl_post(self, "posted");
+}
+
+static int occl_reposted_content, occl_reposted_makefirst;
+
+static void occl_repost_once(id self, int *done, const char *tag)
+{
+    if (*done || self != probe_window)
+        return;
+    *done = 1;
+    occl_post(self, tag);
+}
+
 static void my_create(id self, SEL cmd)
 {
     say("NSSTART-PROBE: _createPlatformWindowOnMainThread enter\n");
@@ -154,6 +194,7 @@ static void my_create(id self, SEL cmd)
     if (!probe_t0_sec)
         probe_t0_sec = probe_now_sec();
     probe_window = self;
+    occl_mark_visible(self);
     probe_emit("create", self);
     probe_spawn(self, 5);
     probe_spawn(self, 30);
@@ -346,7 +387,7 @@ static void install_trace_hooks(void)
 }
 
 static void trh_setcontent(id self, SEL cmd, id v)
-{ show_caller("setContentView:", self); ((void (*)(id, SEL, id))tr_setcontent)(self, cmd, v); }
+{ show_caller("setContentView:", self); ((void (*)(id, SEL, id))tr_setcontent)(self, cmd, v); occl_repost_once(self, &occl_reposted_content, "repost-setcontent"); }
 
 static void trh_setdelegate(id self, SEL cmd, id v)
 { show_caller("setDelegate:", self); ((void (*)(id, SEL, id))tr_setdelegate)(self, cmd, v); }
@@ -394,7 +435,13 @@ static void trh_update(id self, SEL cmd)
 { show_caller("update", self); ((void (*)(id, SEL))tr_update)(self, cmd); }
 
 static char trh_makefirst(id self, SEL cmd, id r)
-{ show_caller("makeFirstResponder:", self); return ((char (*)(id, SEL, id))tr_makefirst)(self, cmd, r); }
+{
+    char rr;
+    show_caller("makeFirstResponder:", self);
+    rr = ((char (*)(id, SEL, id))tr_makefirst)(self, cmd, r);
+    occl_repost_once(self, &occl_reposted_makefirst, "repost-makefirst");
+    return rr;
+}
 
 static void trh_becomekey(id self, SEL cmd)
 { show_caller("becomeKeyWindow", self); ((void (*)(id, SEL))tr_becomekey)(self, cmd); }
