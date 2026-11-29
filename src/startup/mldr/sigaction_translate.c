@@ -420,7 +420,12 @@ sat_cft_image_off(uintptr_t rip, unsigned long long *off, uintptr_t *base)
         if (strncmp(b, cft_name, n) != 0 || b[n] != '\0')
             break;
         *off = (unsigned long long)(rip - s) + (unsigned long long)v[i].kve_offset;
-        *base = s;
+        /* base is the runtime load address, not the mapping start: kve_start
+         * maps file offset kve_offset, so rebasing rip_to from kve_start alone
+         * overshot the continuation by kve_offset (r4g4/r4g51: resume delta
+         * 0x1E3900A instead of 0xA, landing in unrelated code that freed a
+         * garbage pointer and aborted). */
+        *base = s - (uintptr_t)v[i].kve_offset;
         found = 1;
         break;
     }
