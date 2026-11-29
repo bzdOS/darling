@@ -5,6 +5,7 @@
 # Env: DARLING_SRC_DIR DARLING_OVERLAY DARLING_BUILD_DIR CHROME_APP. Starts its own sway (private 0700
 # XDG_RUNTIME_DIR, headless, pixman) for the batch and stops it afterwards. Runs without GUEST-EXEC are
 # invalid and repeated (up to 2N attempts). Prints chrome-run-summary.sh lines.
+[ -n "$CHROME_APP" ] || { echo "CHROME_APP unset" >&2; exit 2; }
 # exclusive run lock: one probe/Chrome run at a time; nested calls (DARLING_LOCK_HELD) do not re-lock
 if [ -z "$DARLING_LOCK_HELD" ]; then
 	: "${DARLING_BUILD_DIR:?}"
