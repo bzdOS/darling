@@ -106,6 +106,17 @@ static unsigned char i_fixed(id s, SEL c)
 static unsigned char i_no(id s, SEL c) { return 0; }
 static id i_self(id s, SEL c) { return s; }
 static id i_copy(id s, SEL c, void *zone) { return objc_msgSend(s, S("retain")); }
+/* -convertFont:toHaveTrait: answered nil from the no-op stub, and the browser's font path then freed a
+ * half-built font (malloc_report -> _free heap corruption, SIGABRT). Return a real font: the receiver
+ * when the argument is missing, else the argument, so the guest never sees nil and never frees garbage. */
+extern int dprintf(int, const char *, ...);
+static int conv_marked;
+static id i_convert_trait(id s, SEL c, id font, unsigned int trait)
+{
+    (void)trait;
+    if (!conv_marked) { conv_marked = 1; dprintf(2, "[appkit-font] convertFont:toHaveTrait: -> %s\n", font ? "arg" : "self"); }
+    return font ? font : s;
+}
 
 #define CM(sel, fn, types) class_replaceMethod(object_getClass(nsfont), S(sel), (IMP)fn, types)
 #define IM(sel, fn, types) class_replaceMethod(nsfont, S(sel), (IMP)fn, types)
@@ -154,6 +165,7 @@ static void try_add(void)
     IM("screenFont", i_self, "@16@0:8");
     IM("printerFont", i_self, "@16@0:8");
     IM("copyWithZone:", i_copy, "@24@0:8^v16");
+    IM("convertFont:toHaveTrait:", i_convert_trait, "@24@0:8@16I20");
     done = 1;
 }
 static id msg0(id o, const char *s) { return objc_msgSend(o, S(s)); }
