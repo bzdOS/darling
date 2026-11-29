@@ -18,6 +18,14 @@ extern void _dyld_register_func_for_add_image(void (*func)(const struct mach_hea
 typedef struct { const char *dli_fname; void *dli_fbase; const char *dli_sname; void *dli_saddr; } Dl_info_x;
 extern int dladdr(const void *, Dl_info_x *);
 extern int dprintf(int, const char *, ...);
+extern int _dyld_image_count(void);
+extern void *_dyld_get_image_header(int image_index);
+extern const char *_dyld_get_image_name(int image_index);
+extern void *malloc(unsigned long size);
+extern void *memset(void *dst, int c, unsigned long n);
+extern int mprotect(void *addr, unsigned long len, int prot);
+#define PROT_RW  0x3
+#define PROT_RWX 0x7
 
 static IMP orig_finish, orig_pwin, orig_create, orig_run, orig_modal;
 static IMP orig_isvis, orig_occ, orig_orderfront, orig_ofr, orig_mkaf, orig_owr, orig_setvis;
@@ -176,6 +184,75 @@ static void occl_repost_once(id self, int *done, const char *tag)
     occl_post(self, tag);
 }
 
+/* CHECK2 second-check patch (vis2 redo): the second CHECK site in CFT
+ * (0x1e39ed0, decoded by the step-1 analysis commit) reads the state object
+ * (getter 0xa65f70, global struct at image+0x101095e0) and compares
+ * state+0x5c == 2 (occlusion-visible cache, filled by the vis1 fix):
+ *   cmpl $0x2, 0x5c(%rax)        @ 0x1e39ef3
+ *   movl $0xbe8b, %eax           @ 0x1e39ef7  (key when occlusion==2)
+ *   movl $0x107,  %esi           @ 0x1e39efc  (key when not occluded)
+ *   cmovel %eax, %esi            @ 0x1e39f01
+ * then looks the key up in the global registry (ptr @ image+0x1006c3e8).
+ * The 0x107 entry exists and survives; the 0xbe8b entry is never registered,
+ * so the factory/insert path CHECK-fails (int3/ud2 chain @ 0x1e3a377) and the
+ * swallowed trap chain falls through into the factory dispatch - SIGBUS
+ * BUS_OBJERR rip=CFT+0x1e3a38c, GUEST-EXIT 0xa t=9s (vis1).
+ *
+ * The first vis2 attempt hand-inserted a node into that RB tree and corrupted
+ * it (missing parent/color), crashing in rb_erase/fixup at CFT+0x3a15f. The
+ * fix here is text-only and does not touch the tree: at each of the four
+ * inlined copies of the select, NOP the cmovel so esi stays 0x107 even when
+ * state+0x5c==2. The 0x107 entry is the known-good path the vis1 run already
+ * survived. Four copies share the same byte pattern (constants at
+ * 0x1e39ef7, 0x3ff5dfe, 0x8074a00, 0x81de86e in the CFT image). */
+static int check2_patched;
+
+static void check2_patch(void)
+{
+    /* Offsets of `movl $0xbe8b,%eax` (b8 8b be 00 00) in the four inlined
+     * copies of the second CHECK select. The instruction selects the
+     * registry key when occlusion==2; rewriting it to $0x107 keeps the
+     * known-surviving 0x107 lookup path regardless of the cmov/cmovne shape
+     * or the destination register (esi/r14d) used by each copy. */
+    static const unsigned long offs[4] = { 0x1e39ef7UL, 0x3ff5dfeUL, 0x8074a00UL, 0x81de86eUL };
+    char *base = 0;
+    int i, n, patched = 0;
+    if (check2_patched)
+        return;
+    check2_patched = 1;
+    n = _dyld_image_count();
+    for (i = 0; i < n; i++) {
+        const char *nm = _dyld_get_image_name(i);
+        if (nm && strstr(nm, "Testing Framework.framework")) {
+            base = (char *)_dyld_get_image_header(i);
+            break;
+        }
+    }
+    if (!base) {
+        dprintf(2, "CHECK2-STATE: no CFT image, skip\n");
+        return;
+    }
+    for (i = 0; i < 4; i++) {
+        unsigned char *p = (unsigned char *)(base + offs[i]);
+        unsigned char want[5] = { 0xb8, 0x8b, 0xbe, 0x00, 0x00 }; /* mov $0xbe8b,%eax */
+        int j, ok = 1;
+        for (j = 0; j < 5; j++) if (p[j] != want[j]) ok = 0;
+        if (!ok) {
+            dprintf(2, "CHECK2-STATE: site[%d] off=0x%lx mismatch bytes=%02x %02x %02x %02x %02x\n",
+                    i, offs[i], p[0], p[1], p[2], p[3], p[4]);
+            continue;
+        }
+        if (mprotect((void *)((unsigned long)p & ~0xfffUL), 0x2000, PROT_RWX) != 0) {
+            dprintf(2, "CHECK2-STATE: site[%d] off=0x%lx mprotect failed\n", i, offs[i]);
+            continue;
+        }
+        p[0] = 0xb8; p[1] = 0x07; p[2] = 0x01; p[3] = 0x00; p[4] = 0x00; /* -> mov $0x107,%eax */
+        patched++;
+        dprintf(2, "CHECK2-STATE: site[%d] off=0x%lx mov-be8b->mov-107 patched\n", i, offs[i]);
+    }
+    dprintf(2, "CHECK2-STATE: base=%p patched=%d/4 key=0xbe8b->0x107\n", base, patched);
+}
+
 static void my_create(id self, SEL cmd)
 {
     say("NSSTART-PROBE: _createPlatformWindowOnMainThread enter\n");
@@ -195,6 +272,7 @@ static void my_create(id self, SEL cmd)
         probe_t0_sec = probe_now_sec();
     probe_window = self;
     occl_mark_visible(self);
+    check2_patch();
     probe_emit("create", self);
     probe_spawn(self, 5);
     probe_spawn(self, 30);
