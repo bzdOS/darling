@@ -111,17 +111,26 @@ static id i_copy(id s, SEL c, void *zone) { return objc_msgSend(s, S("retain"));
  * heap corruption, SIGABRT). The manager is not a font: never return self. Return the argument font when there is
  * one, else an existing font, so the guest never sees nil and never frees garbage. One-shot progress marker. */
 extern int dprintf(int, const char *, ...);
-static int conv_marked;
+/* The one-shot marker proved the selector is dispatched (round 2); the r3e1 canon then stalled before
+ * NSApplication run with no marker at all, so the count matters: the first 24 calls print with their number
+ * and their answer, and the last line of a stalled run names the call the guest stopped at (or after). */
+static int conv_n;
+static void conv_mark(const char *who, id font, const char *dflt)
+{
+    if (conv_n >= 24) return;
+    conv_n++;
+    dprintf(2, "[appkit-font] #%d convertFont:toHaveTrait: (%s) -> %s\n", conv_n, who, font ? "arg" : dflt);
+}
 static id i_convert_trait(id s, SEL c, id font, unsigned int trait)
 {
     (void)trait;
-    if (!conv_marked) { conv_marked = 1; dprintf(2, "[appkit-font] convertFont:toHaveTrait: (NSFont) -> %s\n", font ? "arg" : "self"); }
+    conv_mark("NSFont", font, "self");
     return font ? font : s;
 }
 static id i_convert_trait_mgr(id s, SEL c, id font, unsigned int trait)
 {
     (void)s; (void)trait;
-    if (!conv_marked) { conv_marked = 1; dprintf(2, "[appkit-font] convertFont:toHaveTrait: (NSFontManager) -> %s\n", font ? "arg" : "Helvetica"); }
+    conv_mark("NSFontManager", font, "Helvetica");
     return font ? font : by_name("Helvetica", 13);
 }
 
