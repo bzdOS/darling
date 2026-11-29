@@ -73,6 +73,7 @@ PROV_LIBEXEC=${DARLING_INSTALLED_LIBEXEC:-/usr/local/libexec/darling/usr/libexec
 	# different probe than the one its PROVENANCE named (measured 24.11: three runs reported the
 	# fresh overlay md5 while the guest executed the morning copy).
 	echo "PROVENANCE appkitextras_staged=$(prov_md5 /tmp/darling-local-overlay/usr/lib/AppKitExtras.dylib)"
+	echo "PROVENANCE fonts_staged=$(prov_md5 /tmp/darling-local-overlay/usr/local/share/fonts/AnthropicSans.ttf)"
 	_GUARD_MLDR_B=$(prov_md5 "$DARLING_BUILD_DIR/dserver/mldr-real/mldr")
 	_GUARD_MLDR_I=$(prov_md5 "$PROV_LIBEXEC/mldr")
 	if [ "$_GUARD_MLDR_B" != "$_GUARD_MLDR_I" ] && [ "$_GUARD_MLDR_I" != "MISSING" ] && [ "$_GUARD_MLDR_B" != "MISSING" ]; then
@@ -196,7 +197,7 @@ esac
   DARLING_SRC_DIR="$DARLING_SRC_DIR" DARLING_OVERLAY="$DARLING_OVERLAY" \
   DARLING_BUILD_DIR="$DARLING_BUILD_DIR" CORE_DIR="$CORE_DIR" CORE_LIMIT_KB="$CORE_LIMIT_KB" DARLING_PREFIX="$DARLING_PREFIX" \
   DARLING_TEST_BINARY=chrome-macho \
-  DARLING_STAGING_TREES=System/Library/Frameworks:System/Library/PrivateFrameworks:usr/lib \
+  DARLING_STAGING_TREES=System/Library/Frameworks:System/Library/PrivateFrameworks:usr/lib:System/Library/Fonts:usr/local/share/fonts:usr/local/etc/fonts \
   $TL \
   XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" \
   DARLING_TEST_ARGS="$CHROME_ARGS" \
