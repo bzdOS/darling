@@ -37,6 +37,12 @@ darlingserver darlingserver-memaccess-serialize.patch
 darlingserver darlingserver-psynch-ring.patch
 darlingserver darlingserver-bsd-eintr-sign.patch
 cocotron cocotron-appkit-canInit-null.patch
+# cocotron-o2-colorspace-return-trace.patch: O2ColorSpaceCreateWithName logged entry only (CALLED:), so a
+# stalled run could not tell whether the last call returned or hung inside. Each return path now prints
+# RETURN: O2ColorSpaceCreateWithName <sRGB|P3|NULL> <ptr>; the last line before the semaphore_timedwait
+# -111 teardown names the call the guest stopped after (r3e1/r4e2: 0 [appkit-font] lines, font path not
+# entered, last marker O2ColorSpaceCreateWithName + CGDisplayRegisterReconfigurationCallback STUB).
+cocotron cocotron-o2-colorspace-return-trace.patch
 darlingserver darlingserver-vm-region-invalid-address.patch
 xnu xnu-mac-syscall-enopolicy.patch
 darlingserver darlingserver-mldr-path-env.patch

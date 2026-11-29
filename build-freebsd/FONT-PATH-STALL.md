@@ -58,3 +58,35 @@ would mean the font path is not entered at all.
 
 Repro: `sh build-freebsd/build-stub-data.sh --install` (recompiles the behaviours, installs
 `AppKitExtras.dylib`; md5 540755118087c44015b20436b0669f28 -> ad4575190daa9cfafc09fbde340b5f37).
+
+## Step 2 result (r4e2): the font path is not entered at all
+
+Canon on the counted-trace tip (`git_head=5bd23115a`, `overlay_appkitextras=ad4575190daa9cfafc09fbde340b5f37`):
+`sh build-freebsd/chrome-sr-batch.sh r4e2 1 120` -> `chrome-sr-r4e21.log`, GUEST-EXEC=4s, 125s,
+`RC=124`, `SNAP windows=0`, GUEST-EXIT status=0x100 t=120s.
+
+- **0 `[appkit-font]` lines**: `convertFont:toHaveTrait:` is never reached, so the font path is not
+  where the guest stops. The probe moves earlier in the stack (graphics/display init), not deeper
+  into the font code.
+- last guest markers: `HANGDUMP ... at=80s` (25268), then `STUB CGError
+  CGDisplayRegisterReconfigurationCallback` (x2) and 12x `CALLED: O2ColorSpaceCreateWithName`
+  (25270-25282), then `semaphore_timedwait failed (internally): -111` (25283, ETIMEDOUT).
+- death: `KILL-AUDIT pid=48476 sig=6 from libsystem_kernel.dylib+0x2d3e3` (abort), delivery fails
+  (`sigexc dserver_rpc_interrupt_enter failed code=-111`), `___simple_abort` ud2 fallthrough ->
+  `GUEST-EXIT status=0x100 t=120s`, `WRAPPER_RC=124`, `TIMEOUT=120s`. Same class as r3e1:
+  teardown-reentry at the 120 s boundary (wt44), not a genuine pre-timeout crash.
+- why vis4b1 reached ORDERFRONT and r3e1/r4e2 do not: vis4b1 aborted at 13 s on the font path
+  *after* the first window existed; with the font fix the guest no longer aborts there but never
+  enters `NSApplication run` — it stalls in graphics/display init (O2 color spaces + display
+  reconfiguration callback) and waits on a semaphore the stubbed display path never signals.
+
+## Step 3: move-earlier probe (this branch)
+
+`Onyx2D/O2ColorSpace.m` (patch `cocotron-o2-colorspace-return-trace.patch`): each return path of
+`O2ColorSpaceCreateWithName` prints `RETURN: O2ColorSpaceCreateWithName <sRGB|P3|NULL> <ptr>`, so
+the last line before the `semaphore_timedwait` teardown names whether the last O2 call returned
+(stall is after it, on the semaphore) or hung inside. Zero new information would mean the probe
+must move to the semaphore wait itself.
+
+Repro: `sh build-freebsd/build-gui.sh` (recompiles Onyx2D) then
+`sh build-freebsd/chrome-sr-batch.sh r4e3 1 120` -> `$DARLING_BUILD_DIR/chrome-sr-r4e31.log`.

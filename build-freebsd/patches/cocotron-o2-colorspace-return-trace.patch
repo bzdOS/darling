@@ -1,0 +1,23 @@
+diff --git a/Onyx2D/O2ColorSpace.m b/Onyx2D/O2ColorSpace.m
+index d1b260cc..d4f890a9 100644
+--- a/Onyx2D/O2ColorSpace.m
++++ b/Onyx2D/O2ColorSpace.m
+@@ -137,15 +137,18 @@ O2ColorSpaceRef O2ColorSpaceCreateWithName(CFStringRef name) {
+     if (CFStringCompare(name, kO2ColorSpaceSRGB, 0) == kCFCompareEqualTo) {
+         O2ColorSpaceRef cs = [[O2ColorSpace alloc] initWithDeviceRGB];
+         cs->_name = kO2ColorSpaceSRGB;
++        printf("RETURN: O2ColorSpaceCreateWithName sRGB %p\n", (void *)cs);
+         return cs;
+     }
+     if (CFStringCompare(name, kO2ColorSpaceDisplayP3, 0) == kCFCompareEqualTo) {
+         O2ColorSpaceRef cs = [[O2ColorSpace alloc] init];
+         cs->_type = kO2ColorSpaceModelRGB;
++        printf("RETURN: O2ColorSpaceCreateWithName P3 %p\n", (void *)cs);
+         return cs;
+     }
+     printf("unknown color space name\n");
+     CFShow(name);
++    printf("RETURN: O2ColorSpaceCreateWithName NULL\n");
+     return NULL;
+ }
+ 
