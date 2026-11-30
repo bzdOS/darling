@@ -2220,7 +2220,7 @@ mldr_linux_sysinfo(void *out)
  * output:   FreeBSD kernel retval (negative = -errno) or 0/positive on success
  * sideEffects: performs the requested kernel operation.
  */
-static long mldr_linux_fcntl(long fd, long cmd, long arg);
+static long mldr_linux_fcntl(long fd, long cmd, long arg, mcontext_t *mc);
 
 static long
 dispatch_linux_syscall_host_errno(unsigned int linux_nr,
@@ -3286,7 +3286,7 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          * source guest-socket-wait's socketpair leg needs. */
         return freebsd_raw_syscall(SYS_socketpair, a1, a2, a3, a4, 0, 0);
     case LINUX_SYS_fcntl:
-        return mldr_linux_fcntl(a1, a2, a3);
+        return mldr_linux_fcntl(a1, a2, a3, mc);
     case LINUX_SYS_eventfd: {
         /* FreeBSD has no eventfd(2) at all — no native counter-semantics fd
          * exists to translate this to. socketpair(2) gives back a real,
@@ -3820,11 +3820,13 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
  * purpose:  fcntl(2) for the guest. Command numbers, the file-status flag word and struct flock all differ
  *           between Linux and the host (Linux F_GETLK is 5 where the host's 5 is F_GETOWN; Linux O_NONBLOCK
  *           is 0x800 where the host's is 0x4), so a plain passthrough silently did something else.
- * input:    fd, Linux command, argument.
+ * input:    fd, Linux command, argument, and the mcontext of the trapping
+ *           thread (for the FCNTL-GETLK-PROBE caller name; NULL at call sites
+ *           that have none).
  * output:   result or -errno (host errno; the caller translates).
  */
 static long
-mldr_linux_fcntl(long fd, long cmd, long arg)
+mldr_linux_fcntl(long fd, long cmd, long arg, mcontext_t *mc)
 {
     enum { L_DUPFD = 0, L_GETFD = 1, L_SETFD = 2, L_GETFL = 3, L_SETFL = 4, L_GETLK = 5, L_SETLK = 6,
            L_SETLKW = 7, L_SETOWN = 8, L_GETOWN = 9, L_DUPFD_CLOEXEC = 1030 };
@@ -3863,6 +3865,35 @@ mldr_linux_fcntl(long fd, long cmd, long arg)
 
         if (lf == NULL)
             return -EFAULT;
+        /* START_FCNTL_GETLK_PROBE */
+        /* FCNTL-GETLK-PROBE: who reaches the GETLK writeback path, and what the
+         * guest's Linux struct flock holds on the way in. The r4g71 death is a
+         * SEGV_MAPERR at the writeback (mldr+0x2065e) whose fault address
+         * (0x28) does not match the stack read the disassembly shows, so the
+         * first question is whether this path is entered at all before the
+         * crash and with what fd/cmd/arg. Bounded: the first hits print in
+         * full, then every 256th, so a hot path cannot fill the log. */
+        {
+            static volatile unsigned int s_getlk_in_n;
+            unsigned int n = __atomic_add_fetch(&s_getlk_in_n, 1,
+                                                __ATOMIC_RELAXED);
+            if (n <= 8u || n % 256u == 0u) {
+                char cs[128];
+                const char *cn = (mc != NULL)
+                    ? mldr_describe_addr((uintptr_t)mc->mc_rip, cs, sizeof(cs))
+                    : "no-mc";
+                uint64_t w0 = 0, w1 = 0;
+                int ok0 = mldr_dump_read_guarded((uintptr_t)lf, &w0);
+                int ok1 = mldr_dump_read_guarded((uintptr_t)(lf + 8), &w1);
+                TRAPLOG(
+                    "[darling-mldr] FCNTL-GETLK-PROBE: n=%u caller=%s"
+                    " fd=%ld cmd=%ld arg=0x%lx lf_ok=%d%d"
+                    " lf[0..7]=0x%016llx lf[8..15]=0x%016llx\n",
+                    n, cn, fd, cmd, (unsigned long)arg, ok0, ok1,
+                    (unsigned long long)w0, (unsigned long long)w1);
+            }
+        }
+        /* END_FCNTL_GETLK_PROBE */
         memset(&hf, 0, sizeof(hf));
         lt = *(short *)(lf + 0);
         hf.l_type = (lt == 0) ? F_RDLCK : (lt == 1) ? F_WRLCK : F_UNLCK;
@@ -3870,6 +3901,26 @@ mldr_linux_fcntl(long fd, long cmd, long arg)
         hf.l_start = *(long *)(lf + 8);
         hf.l_len = *(long *)(lf + 16);
         r = freebsd_raw_syscall(SYS_fcntl, fd, hcmd, (long)&hf, 0, 0, 0);
+        /* START_FCNTL_GETLK_OUT */
+        /* FCNTL-GETLK-PROBE: the host struct flock as the kernel left it, and
+         * the result the writeback is about to turn into the guest's flock.
+         * r4g71 dies at the writeback, so the pair (what the kernel wrote,
+         * what the branch is about to store) is the evidence the triage could
+         * not get: it had the register file but not hf. */
+        {
+            static volatile unsigned int s_getlk_out_n;
+            unsigned int n = __atomic_add_fetch(&s_getlk_out_n, 1,
+                                                __ATOMIC_RELAXED);
+            if (n <= 8u || n % 256u == 0u)
+                TRAPLOG(
+                    "[darling-mldr] FCNTL-GETLK-PROBE-OUT: n=%u fd=%ld"
+                    " cmd=%ld r=%ld hf.l_type=%d hf.l_whence=%d"
+                    " hf.l_start=%lld hf.l_len=%lld hf.l_pid=%d\n",
+                    n, fd, cmd, r, (int)hf.l_type, (int)hf.l_whence,
+                    (long long)hf.l_start, (long long)hf.l_len,
+                    (int)hf.l_pid);
+        }
+        /* END_FCNTL_GETLK_OUT */
         if (r == 0 && cmd == L_GETLK) {
             *(short *)(lf + 0) = (hf.l_type == F_RDLCK) ? 0 : (hf.l_type == F_WRLCK) ? 1 : 2;
             *(short *)(lf + 2) = hf.l_whence;
@@ -5514,6 +5565,46 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
             addrs[naddrs++] = fpret[ri];
         mldr_vmmap_resolve_addrs(addrs, naddrs);
     }
+
+    /* START_SEGV_SITE_PROBE */
+    /* SEGV-SITE-PROBE: the r4g71 report pairs a faulting rip inside mldr's own
+     * text (mldr+0x2065e, the GETLK writeback) with fault addr 0x28, while the
+     * instruction at that rip reads a stack local (movzwl -0x2c(%rbp)) and
+     * rbp/rsp in the same dump are plausible. Both cannot be true of one
+     * instruction, so the pair itself is the suspect: either the rip is not
+     * where the fault happened, or the addr is not what the instruction
+     * touched. This prints the bytes at rip (is it really that instruction?),
+     * the word at rbp-0x2c the disassembly names (is the stack local
+     * readable?), and the same for rsp — all through the guarded reader, so a
+     * bad rbp reports unreadable instead of faulting inside the handler. */
+    if (signo == SIGSEGV) {
+        uint64_t ins[2] = { 0, 0 };
+        int iok0 = mldr_dump_read_guarded((uintptr_t)mc->mc_rip, &ins[0]);
+        int iok1 = mldr_dump_read_guarded((uintptr_t)mc->mc_rip + 8, &ins[1]);
+        uint64_t sl = 0, sl2 = 0;
+        int slok = mldr_dump_read_guarded((uintptr_t)(mc->mc_rbp - 0x2c), &sl);
+        int sl2ok = mldr_dump_read_guarded((uintptr_t)(mc->mc_rbp - 0x2c + 8),
+                                           &sl2);
+        uint64_t rs = 0;
+        int rsok = mldr_dump_read_guarded((uintptr_t)mc->mc_rsp, &rs);
+        char rips[256], rps[256], fps[256];
+        mldr_describe_addr((uintptr_t)mc->mc_rip, rips, sizeof(rips));
+        mldr_describe_addr((uintptr_t)mc->mc_rsp, rps, sizeof(rps));
+        mldr_describe_addr((uintptr_t)mc->mc_rbp, fps, sizeof(fps));
+        TRAPLOG(
+            "[darling-mldr] SEGV-SITE-PROBE: rip=0x%llx %s ok=%d%d"
+            " ins=%016llx %016llx\n"
+            "  rbp=0x%llx %s rsp=0x%llx %s\n"
+            "  [rbp-0x2c]=0x%016llx ok=%d  [rbp-0x24]=0x%016llx ok=%d"
+            "  [rsp]=0x%016llx ok=%d\n",
+            (unsigned long long)mc->mc_rip, rips, iok0, iok1,
+            (unsigned long long)ins[0], (unsigned long long)ins[1],
+            (unsigned long long)mc->mc_rbp, fps,
+            (unsigned long long)mc->mc_rsp, rps,
+            (unsigned long long)sl, slok, (unsigned long long)sl2, sl2ok,
+            (unsigned long long)rs, rsok);
+    }
+    /* END_SEGV_SITE_PROBE */
 
     /* DIAG (Chrome dyld-init crash hunt): backtrace_symbols on the live stack
      * identifies WHICH library the bad-jump frame lives in. */
