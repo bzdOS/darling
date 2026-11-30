@@ -153,6 +153,18 @@ add_definitions(
 
 set(CMAKE_AR "${CMAKE_BINARY_DIR}/src/external/cctools-port/cctools/ar/${APPLE_TARGET_TRIPLET_PRIMARY}-ar")
 set(CMAKE_RANLIB "${CMAKE_BINARY_DIR}/src/external/cctools-port/cctools/ar/${APPLE_TARGET_TRIPLET_PRIMARY}-ranlib")
+# FreeBSD port: the cctools ar/ranlib are prebuilt host tools outside the
+# cmake graph (build-host-tools/ar, see "Host tools are built separately"
+# above), same situation as ld64 in cmake/use_ld64.cmake; the in-tree
+# cctools ar is never built in this flow, so the CMAKE_BINARY_DIR paths
+# above are dead and every static archive step dies with code=127.
+# START_CCTOOLS_AR_HOST_STAGING
+set(_AR_HOST "${CMAKE_SOURCE_DIR}/build-host-tools/ar/${APPLE_TARGET_TRIPLET_PRIMARY}-ar")
+if(EXISTS "${_AR_HOST}")
+	set(CMAKE_AR "${_AR_HOST}")
+	set(CMAKE_RANLIB "${CMAKE_SOURCE_DIR}/build-host-tools/ar/${APPLE_TARGET_TRIPLET_PRIMARY}-ranlib")
+endif()
+# END_CCTOOLS_AR_HOST_STAGING
 #set(CMAKE_ASM_COMPILER "${CMAKE_BINARY_DIR}/src/external/cctools-port/cctools/as/${APPLE_TARGET_TRIPLET_PRIMARY}-as")
 
 # set macOS deployment version
