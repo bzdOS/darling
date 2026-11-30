@@ -1,0 +1,21 @@
+--- a/src/linux/platform.c
++++ b/src/linux/platform.c
+@@ -223,8 +223,16 @@
+             if (diag_len > 0)
+                 (void)write(2, diag, (size_t)diag_len);
+             dbg_puts("knote_copyout failed");
+-            /* XXX-FIXME: hard to handle this without losing events */
+-            abort();
++            /* The event is lost, the guest is not: report the failure to the caller
++             * (kevent64 -> -1 with errno), as posix_kevent_copyout does, instead of
++             * aborting the whole process. errno must be non-zero: the syscall wrapper
++             * turns a negative return into -errno, and errno == 0 would look like a
++             * timeout to the caller. */
++            if (diag_errno == 0)
++                diag_errno = EFAULT;
++            errno = diag_errno;
++            nret = -1;
++            break;
+         }
+ 
+         /* If an empty kevent structure is returned, the event is discarded. */

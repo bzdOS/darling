@@ -33,6 +33,13 @@ darlingserver darlingserver-shared-entry-adjacent.patch
 xnu xnu-thread-selfusage.patch
 cocotron cocotron-wayland-font-families.patch
 libkqueue libkqueue-copyout-diag.patch
+# libkqueue-kevent-copyout-no-abort.patch: linux_kevent_copyout aborted the process when a filter's
+# kf_copyout failed (the "hard to handle without losing events" XXX-FIXME). The guest died with SIGABRT
+# inside _linux_kevent_copyout (libSystem.B.dylib+0x8772) right after a mach trap reported a transport
+# -111, so one degraded dserver socket killed the window path. The event is lost either way; now the
+# failure is returned to the caller (kevent64 -> -1 with errno, non-zero so it is not read as a timeout),
+# the way posix_kevent_copyout already reports it. On top of libkqueue-copyout-diag.patch.
+libkqueue libkqueue-kevent-copyout-no-abort.patch
 darlingserver darlingserver-memaccess-serialize.patch
 darlingserver darlingserver-psynch-ring.patch
 darlingserver darlingserver-bsd-eintr-sign.patch
