@@ -1,6 +1,6 @@
-# Stub tool targets for when cctools-port is not built
-if(NOT TARGET lipo)
-    add_custom_target(lipo ALL COMMAND true)
+# Graph-free stub target for staged lipo wrapper.
+if(NOT TARGET lipo-tool)
+    add_custom_target(lipo-tool ALL COMMAND true)
 endif()
 if(NOT TARGET ranlib)
     add_custom_target(ranlib ALL COMMAND true)
@@ -25,7 +25,7 @@ function(add_darling_static_library name)
 
 	set_property(TARGET ${name} APPEND_STRING PROPERTY COMPILE_FLAGS " -B ${CMAKE_BINARY_DIR}/src/external/cctools-port/cctools/misc/")
 	set_property(TARGET ${name} APPEND_STRING PROPERTY LINK_FLAGS " -B ${CMAKE_BINARY_DIR}/src/external/cctools-port/cctools/misc/")
-	add_dependencies(${name} lipo)
+	add_dependencies(${name} lipo-tool)
 
 	if (BUILD_TARGET_64BIT AND NOT STATIC_LIB_32BIT_ONLY)
 		set_property(TARGET ${name} APPEND_STRING PROPERTY

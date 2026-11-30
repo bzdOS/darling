@@ -42,7 +42,7 @@ FUNCTION(add_darling_library name)
 	endif (DYLIB_CURRENT_VERSION)
 
 	set_property(TARGET ${name} APPEND_STRING PROPERTY COMPILE_FLAGS  " -B ${CMAKE_BINARY_DIR}/src/external/cctools-port/cctools/misc/")
-	add_dependencies(${name} lipo)
+	add_dependencies(${name} lipo-tool)
 
 	if (BUILD_TARGET_64BIT AND NOT DARLING_LIB_32BIT_ONLY)
 		set_property(TARGET ${name} APPEND_STRING PROPERTY COMPILE_FLAGS  " -arch ${APPLE_ARCH_64BIT}")
@@ -67,7 +67,7 @@ FUNCTION(make_fat)
 		set_property(TARGET ${ARGV} APPEND_STRING PROPERTY
 			LINK_FLAGS " -arch ${APPLE_ARCH_32BIT} -arch ${APPLE_ARCH_64BIT}")
 		foreach(tgt ${ARGV})
-			add_dependencies(${tgt} lipo)
+			add_dependencies(${tgt} lipo-tool)
 		endforeach(tgt)
 	elseif (BUILD_TARGET_32BIT)
 		set_property(TARGET ${ARGV} APPEND_STRING PROPERTY
@@ -75,7 +75,7 @@ FUNCTION(make_fat)
 		set_property(TARGET ${ARGV} APPEND_STRING PROPERTY
 			LINK_FLAGS " -arch ${APPLE_ARCH_32BIT}")
 		foreach(tgt ${ARGV})
-			add_dependencies(${tgt} lipo)
+			add_dependencies(${tgt} lipo-tool)
 		endforeach(tgt)
 	elseif (BUILD_TARGET_64BIT)
 		set_property(TARGET ${ARGV} APPEND_STRING PROPERTY
@@ -83,7 +83,7 @@ FUNCTION(make_fat)
 		set_property(TARGET ${ARGV} APPEND_STRING PROPERTY
 			LINK_FLAGS " -arch ${APPLE_ARCH_64BIT}")
 		foreach(tgt ${ARGV})
-			add_dependencies(${tgt} lipo)
+			add_dependencies(${tgt} lipo-tool)
 		endforeach(tgt)
 	endif (BUILD_TARGET_32BIT AND BUILD_TARGET_64BIT)
 ENDFUNCTION(make_fat)
@@ -178,7 +178,7 @@ function(add_darling_object_library name)
 	endforeach(f)
 
 	add_library(${name} OBJECT ${files})
-	add_dependencies(${name} lipo)
+	add_dependencies(${name} lipo-tool)
 	set_property(TARGET ${name} APPEND_STRING PROPERTY COMPILE_FLAGS " -B ${CMAKE_BINARY_DIR}/src/external/cctools-port/cctools/misc/")
 
 	if (BUILD_TARGET_32BIT AND NOT OBJECT_LIB_64BIT_ONLY)
