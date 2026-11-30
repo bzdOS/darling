@@ -18,15 +18,27 @@
 
 /* Control #117: because i386/_types.h is blocked above, this shim must supply
    the FULL set of types the SDK headers take from it — the base integer
-   typedefs and the __darwin_* derived ones. */
+   typedefs and the __darwin_* derived ones.
+   __int64_t/__uint64_t match FreeBSD sys/_types.h (long on LP64) so that when a
+   host tool later includes <sys/_types.h> the redefinition is to the SAME
+   scalar type (C11 permits it), not a conflicting 'long' vs 'long long'. */
 typedef signed char        __int8_t;
 typedef unsigned char      __uint8_t;
 typedef short              __int16_t;
 typedef unsigned short     __uint16_t;
 typedef int                __int32_t;
 typedef unsigned int       __uint32_t;
+#if __SIZEOF_LONG__ == 8
+typedef long               __int64_t;
+typedef unsigned long      __uint64_t;
+#elif __SIZEOF_LONG__ == 4
+__extension__
 typedef long long          __int64_t;
+__extension__
 typedef unsigned long long __uint64_t;
+#else
+#error unsupported long size
+#endif
 
 #ifndef __darwin_ptrdiff_t
 #ifdef __LP64__
@@ -51,15 +63,19 @@ typedef int                 __darwin_wint_t;
 typedef int                 __darwin_ct_rune_t;
 #endif
 
-#ifndef __mbstate_t
+#ifdef __APPLE__
+/* Darwin/SDK target: i386/_types.h is blocked, so supply __mbstate_t here.
+   A union is a distinct C type per definition, so this must NOT be defined on
+   the FreeBSD host target, where <sys/_types.h> provides it — two definitions
+   would be a conflicting redefinition even with an identical body. */
 typedef union {
     char        __mbstate8[128];
     long long   _mbstateL;
 } __mbstate_t;
-#endif
 #ifndef __darwin_mbstate_t
 typedef __mbstate_t         __darwin_mbstate_t;
 #endif
+#endif /* __APPLE__ */
 
 #ifndef __darwin_va_list
 typedef __builtin_va_list   __darwin_va_list;
