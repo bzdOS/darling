@@ -4,6 +4,9 @@ cmake_minimum_required(VERSION 3.13)
 
 add_definitions(-DHAVE_STDINT_H=1)
 add_definitions(-DPRIVATE)
+# CRGetCrashLogMessage.c provides the external definitions of the CrashReporterClient
+# stubs; the force-included freebsd_mig_compat.h must not inline them in this TU.
+add_definitions(-DDARLING_CR_HAS_EXTERNAL_DEFS)
 
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -nostdinc -D__DARWIN_UNIX03 -fPIC -w")
 set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -nostdlib -Wl,-bind_at_load")

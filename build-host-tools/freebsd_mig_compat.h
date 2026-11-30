@@ -215,6 +215,7 @@ void abort_with_payload(__uint32_t reason_namespace, __uint64_t reason_code, voi
 
 /* CrashReporterClient definitions — inlined to avoid -include <stdint.h> 
    from the flat SDK which pulls in unresolvable Darwin type chains */
+#ifndef DARLING_CR_HAS_EXTERNAL_DEFS
 #ifndef CRASHREPORTERCLIENT_H_
 #define CRASHREPORTERCLIENT_H_
 
@@ -248,6 +249,7 @@ extern struct crashreporter_annotations_t gCRAnnotations;
 }
 #endif
 #endif /* CRASHREPORTERCLIENT_H_ */
+#endif /* DARLING_CR_HAS_EXTERNAL_DEFS */
 
 /* mach_port_t is typically unsigned int on x86_64 */
 #ifndef _SYS__TYPES_MACH_PORT_T
