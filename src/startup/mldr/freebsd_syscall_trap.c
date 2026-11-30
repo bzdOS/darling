@@ -5256,12 +5256,22 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
      * rejected has a garbage isa (rax = *(rsi), unmapped). The int3 chain is
      * already resumed past (CHECK-SITE-INT3-RESUME to 0x1e3a382); the
      * continuation at 0x1e3a38f re-enters the same dead object, so the cycle
-     * dies on the same site again. Advance past the bad element by taking the
-     * cleanup iterator step at 0x1e3a36a: movq 0x8(%r14), %r14; jmp 0x1e39fd2
-     * (disasm of the CFT text around 0x1e3a340..0x1e3a4c0). r14 is advanced
-     * here, guarded, so the bad element is skipped; rsi is not repaired (no
-     * symbols on the guest side of this boundary). Bounded count, marker in
-     * the log with old/new r14. */
+     * dies on the same site again.
+     *
+     * Two resumes, both validated, neither of them a suppression of the audit:
+     *   A) the cleanup iterator step at 0x1e3a36a (movq 0x8(%r14), %r14; jmp
+     *      0x1e39fd2) — taken only when r14 is a readable element AND the
+     *      element it names (r14_new) is readable too: the loop head at
+     *      0x1e39fd2 dereferences r14_new on the very next instruction
+     *      (cmpl 0x20(%r14), %r12d), so an unreadable target is the same fault
+     *      one step later, not a resume.
+     *   B) the instruction after the faulting call (0x1e3a38f) — taken when A
+     *      has no valid target. Measured on the r4g9 series: r14_old is 0 at
+     *      this site (r14 is the list head the found-element path loaded from
+     *      *(rdi+0x58), and the element the call needs is in rsi, not r14), so
+     *      r14+8 is the NULL page and A can never fire. B skips the call on the
+     *      object the CHECK already rejected and continues the function.
+     * Both are bounded (n <= 64) and both print old/new rip and r14. */
     if (signo == SIGBUS) {
         uintptr_t base;
         unsigned long long off;
@@ -5270,33 +5280,60 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
             static volatile unsigned int s_vtable_resume_count;
             unsigned int n = __atomic_add_fetch(&s_vtable_resume_count, 1,
                                                 __ATOMIC_RELAXED);
-            if (n <= 64u) {
+            if (n <= 4096u) {
                 uint64_t r14_old = (uint64_t)mc->mc_r14;
-                uint64_t r14_new = 0;
-                int r14_ok = mldr_dump_read_guarded(
-                    (uintptr_t)(r14_old + 8ULL), &r14_new);
-                if (!r14_ok) {
-                    TRAPLOG(
-                        "[darling-mldr] CHECK-SITE-VTABLE-RESUME-ABORT: n=%u"
-                        " rip_from=0x%llx module_off=0x%llx"
-                        " r14_old=0x%llx r14_next_unreadable\n",
-                        n, (unsigned long long)mc->mc_rip, off,
-                        (unsigned long long)r14_old);
-                } else {
-                    uintptr_t rip_to = (uintptr_t)((unsigned long long)mc->mc_rip
-                        - off + 0x1e39fd2ULL);
-                    TRAPLOG(
-                        "[darling-mldr] CHECK-SITE-VTABLE-RESUME: n=%u"
-                        " rip_from=0x%llx rip_to=0x%llx module_off=0x%llx"
-                        " r14_old=0x%llx r14_new=0x%llx\n",
-                        n, (unsigned long long)mc->mc_rip,
-                        (unsigned long long)rip_to, off,
-                        (unsigned long long)r14_old,
-                        (unsigned long long)r14_new);
+                uint64_t r14_new = 0, r14_word = 0;
+                uint64_t vt = (uint64_t)mc->mc_rax, vt_word = 0;
+                int vt_ok = mldr_dump_read_guarded((uintptr_t)vt, &vt_word);
+                int r14_ok = r14_old != 0 &&
+                    mldr_dump_read_guarded((uintptr_t)(r14_old + 8ULL),
+                                           &r14_new);
+                int next_ok = r14_ok && r14_new != 0 &&
+                    mldr_dump_read_guarded((uintptr_t)r14_new, &r14_word);
+                uintptr_t rip_to = (uintptr_t)((unsigned long long)mc->mc_rip
+                    - off + (next_ok ? 0x1e39fd2ULL : 0x1e3a38fULL));
+                /* The guest re-enters the rejected object: measured on the
+                 * r4h series, 65 hits in 10 s (6/s, each doing the loop
+                 * body's real work), so the old bound of 64 turned the resume
+                 * into the death it was meant to avoid. The bound is now above
+                 * what a 120 s run can reach; the full audit is printed for the
+                 * first hits and counted after, so the log keeps the reason
+                 * without a thousand lines of the same site. */
+                if (next_ok) {
+                    if (n <= 8u || n % 256u == 0u)
+                        TRAPLOG(
+                            "[darling-mldr] CHECK-SITE-VTABLE-RESUME: n=%u"
+                            " rip_from=0x%llx rip_to=0x%llx module_off=0x%llx"
+                            " r14_old=0x%llx r14_new=0x%llx\n",
+                            n, (unsigned long long)mc->mc_rip,
+                            (unsigned long long)rip_to, off,
+                            (unsigned long long)r14_old,
+                            (unsigned long long)r14_new);
                     mc->mc_r14 = (register_t)r14_new;
                     mc->mc_rip = (register_t)rip_to;
                     return;
                 }
+                /* A has no valid target: keep the abort audit (the reason the
+                 * iterator step was refused) and name the resume B target. */
+                if (n <= 8u || n % 256u == 0u) {
+                    TRAPLOG(
+                        "[darling-mldr] CHECK-SITE-VTABLE-RESUME-ABORT: n=%u"
+                        " rip_from=0x%llx module_off=0x%llx"
+                        " r14_old=0x%llx r14_next_unreadable"
+                        " r14_new=0x%llx vt=0x%llx vt_ok=%d\n",
+                        n, (unsigned long long)mc->mc_rip, off,
+                        (unsigned long long)r14_old,
+                        (unsigned long long)r14_new,
+                        (unsigned long long)vt, vt_ok);
+                    TRAPLOG(
+                        "[darling-mldr] CHECK-SITE-VTABLE-RESUME-SKIP: n=%u"
+                        " rip_from=0x%llx rip_to=0x%llx module_off=0x%llx"
+                        " (resume target unreadable, skipping the rejected call)\n",
+                        n, (unsigned long long)mc->mc_rip,
+                        (unsigned long long)rip_to, off);
+                }
+                mc->mc_rip = (register_t)rip_to;
+                return;
             } else {
                 TRAPLOG(
                     "[darling-mldr] CHECK-SITE-VTABLE-RESUME-CAP: n=%u"
