@@ -194,6 +194,14 @@ add_subdirectory(external/libkqueue)
 # needs to come before libplatform because it generates mig headers that libplatform needs
 add_subdirectory(external/xnu/darling/src/libsystem_kernel)
 
+# port: the libsyscall mach error tables include <IOKit/IOReturn.h>,
+# <IOKit/usb/USB.h> and <IOKit/firewire/IOFireWireLib.h> (err_iokit.sub);
+# the flat SDK stages no IOKit framework, but the port carries all three
+# headers under build-host-tools/IOKit, so point the target at that root.
+# START_LIBSYSCALL_IOKIT_INCLUDE
+target_include_directories(libsyscall PRIVATE "${CMAKE_SOURCE_DIR}/build-host-tools")
+# END_LIBSYSCALL_IOKIT_INCLUDE
+
 add_subdirectory(external/libplatform)
 add_subdirectory(external/libpthread)
 add_subdirectory(external/libtrace)
