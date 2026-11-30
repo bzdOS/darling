@@ -1,6 +1,18 @@
 FUNCTION(use_ld64 target)
+	# FreeBSD port: ld64 is a prebuilt host tool outside the cmake graph
+	# (build-host-tools/ld64, see src/CMakeLists.txt "Host tools built separately");
+	# the in-tree cctools ld64 is never built here, so the historical
+	# CMAKE_BINARY_DIR paths are dead and every use_ld64 link dies with
+	# "invalid linker name in argument".
+	set(_LD64_BIN "${CMAKE_BINARY_DIR}/src/external/cctools-port/cctools/ld64/src/${APPLE_TARGET_TRIPLET_PRIMARY}-ld")
+	set(_LD64_DIR "${CMAKE_BINARY_DIR}/src/external/cctools-port/cctools/ld64/src/")
+	set(_LD64_HOST "${CMAKE_SOURCE_DIR}/build-host-tools/ld64/${APPLE_TARGET_TRIPLET_PRIMARY}-ld")
+	if(EXISTS "${_LD64_HOST}")
+		set(_LD64_BIN "${_LD64_HOST}")
+		set(_LD64_DIR "${CMAKE_SOURCE_DIR}/build-host-tools/ld64/")
+	endif()
 	set_property(TARGET ${target} APPEND_STRING PROPERTY
-		LINK_FLAGS " -fuse-ld=${CMAKE_BINARY_DIR}/src/external/cctools-port/cctools/ld64/src/${APPLE_TARGET_TRIPLET_PRIMARY}-ld ")
+		LINK_FLAGS " -fuse-ld=${_LD64_BIN} ")
 
 	if (COMPONENT_gui)
 		set(COCOTRON_FW_PATH "${CMAKE_BINARY_DIR}/src/external/cocotron")
@@ -11,7 +23,7 @@ FUNCTION(use_ld64 target)
 	endif()
 
 	set_property(TARGET ${target} APPEND_STRING PROPERTY
-		LINK_FLAGS " -B ${CMAKE_BINARY_DIR}/src/external/cctools-port/cctools/ld64/src/ \
+		LINK_FLAGS " -B ${_LD64_DIR} \
 -B ${CMAKE_BINARY_DIR}/src/external/cctools-port/cctools/misc/ \
 -target ${APPLE_TARGET_TRIPLET_PRIMARY} -Wl,-Z \
 -Wl,-sdk_version,${CMAKE_OSX_DEPLOYMENT_TARGET} \

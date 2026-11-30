@@ -122,6 +122,25 @@ if(EXISTS "${_PORT_BUILD_MIG}" AND NOT TARGET migexe)
 	add_custom_target(migcom DEPENDS ${CMAKE_BINARY_DIR}/build-mig)
 endif()
 
+# lipo: the in-tree cctools lipo executable depends on libSystem.B.dylib
+# (circular with the libSystem build itself), so the port stages an llvm-lipo
+# wrapper where clang's -B search paths expect lipo (make_fat in
+# cmake/darling_lib.cmake adds -B .../cctools-port/cctools/misc/). Without a
+# working lipo, a dual-arch `-c` compile leaves only the per-arch
+# X.o.<arch>.o files and every consumer linking the plain X.o fails with
+# "no such file or directory".
+find_program(LLVM_LIPO_EXE llvm-lipo)
+if(LLVM_LIPO_EXE)
+	set(_LIPO_STUB_DIR "${CMAKE_BINARY_DIR}/src/external/cctools-port/cctools/misc")
+	file(MAKE_DIRECTORY "${_LIPO_STUB_DIR}")
+	file(WRITE "${_LIPO_STUB_DIR}/lipo" "#!/bin/sh
+exec ${LLVM_LIPO_EXE} \"$@\"
+")
+	file(CHMOD "${_LIPO_STUB_DIR}/lipo"
+		FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
+			GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+endif()
+
 add_definitions(
 	-D__APPLE__
 	-D__DYNAMIC__
