@@ -97,20 +97,22 @@ file with the right name is enough to let that `#include` succeed.
   for anything that reads these constants directly outside that dead path,
   which is unaudited (AppKit is out of scope, per the SPEC).
 - `IO32BitDirectPixels` (sixth identifier, added 2026-12-01 for
-  `CGDirectDisplay.m:311` `return CFSTR(IO32BitDirectPixels);`) is **not**
-  reconstructed from memory: its value is copied verbatim from this repo's
-  own in-tree copy of the real Apple public header,
-  `src/external/IOKitUser/darling/include/IOKit/graphics/IOGraphicsTypes.h:62`
-  (`"--------RRRRRRRRGGGGGGGGBBBBBBBB"`, 8 ignored + 8 red + 8 green + 8
+  `CGDirectDisplay.m:311` `return CFSTR(IO32BitDirectPixels);`) and
+  `IO16BitDirectPixels` (seventh identifier, added 2026-12-01 for
+  `CGDirectDisplay.m:313` `return CFSTR(IO16BitDirectPixels);`, same
+  function two lines below) are **not** reconstructed from memory: their
+  values are copied verbatim from this repo's own in-tree copy of the
+  real Apple public header,
+  `src/external/IOKitUser/darling/include/IOKit/graphics/IOGraphicsTypes.h:61-62`
+  (`"-RRRRRGGGGGBBBBB"`, 1 ignored + 5 red + 6 green + 5 blue; and
+  `"--------RRRRRRRRGGGGGGGGBBBBBBBB"`, 8 ignored + 8 red + 8 green + 8
   blue). That path is a real 76 KB tracked file of the `IOKitUser`
   **submodule** (commit b164735, "stage IOKit headers in the SDK include
   path"), so a superproject `git grep` never searches it -- which is how
-  the identifier read as "defined nowhere". Still NOT VERIFIED: that
+  the identifiers read as "defined nowhere". Still NOT VERIFIED: that
   copy's fidelity to the SDK revision this port targets, and what
   consumers compare the returned pixel encoding against (AppKit, out of
-  scope, per the SPEC). `IO16BitDirectPixels` (`CGDirectDisplay.m:313`,
-  same function, two lines below) is deliberately **not** defined yet:
-  one identifier class per build measure.
+  scope, per the SPEC).
 - Checked 2026-12-01, the original five against that same in-tree copy
   (`sed -n '1585,1596p'` there): the three string keys match exactly; the
   two enum sentinels do **not** -- the real header has
