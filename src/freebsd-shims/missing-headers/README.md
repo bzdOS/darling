@@ -84,17 +84,40 @@ file with the right name is enough to let that `#include` succeed.
 
 ## Risk / not verified
 
-- `IOGraphicsTypes.h`'s five values (`kDisplayVendorID`,
+- `IOGraphicsTypes.h`'s first five values (`kDisplayVendorID`,
   `kDisplayProductID`, `kDisplaySerialNumber`,
   `kDisplayVendorIDUnknown`, `kDisplayProductIDGeneric`) are reconstructed
   from general knowledge of the public macOS `IOGraphicsTypes.h` API, **not
-  copied from any file in this repo** (none exists here to copy from) and
+  copied from any file in this repo** (none was known to exist here at the
+  time -- an in-tree copy has since been found, see the next bullet) and
   not verified against a real SDK header. If wrong, the practical impact is
   low: `CGDisplayIOServicePort()` (the only caller) never reaches the code
   that uses them, because `iokit_shim.c`'s `IOServiceGetMatchingServices()`
   always fails first (see that file's own comment) -- so this only matters
   for anything that reads these constants directly outside that dead path,
   which is unaudited (AppKit is out of scope, per the SPEC).
+- `IO32BitDirectPixels` (sixth identifier, added 2026-12-01 for
+  `CGDirectDisplay.m:311` `return CFSTR(IO32BitDirectPixels);`) is **not**
+  reconstructed from memory: its value is copied verbatim from this repo's
+  own in-tree copy of the real Apple public header,
+  `src/external/IOKitUser/darling/include/IOKit/graphics/IOGraphicsTypes.h:62`
+  (`"--------RRRRRRRRGGGGGGGGBBBBBBBB"`, 8 ignored + 8 red + 8 green + 8
+  blue). That path is a real 76 KB tracked file of the `IOKitUser`
+  **submodule** (commit b164735, "stage IOKit headers in the SDK include
+  path"), so a superproject `git grep` never searches it -- which is how
+  the identifier read as "defined nowhere". Still NOT VERIFIED: that
+  copy's fidelity to the SDK revision this port targets, and what
+  consumers compare the returned pixel encoding against (AppKit, out of
+  scope, per the SPEC). `IO16BitDirectPixels` (`CGDirectDisplay.m:313`,
+  same function, two lines below) is deliberately **not** defined yet:
+  one identifier class per build measure.
+- Checked 2026-12-01, the original five against that same in-tree copy
+  (`sed -n '1585,1596p'` there): the three string keys match exactly; the
+  two enum sentinels do **not** -- the real header has
+  `kDisplayVendorIDUnknown = 'unkn'` and `kDisplayProductIDGeneric =
+  0x717` (its lines 1588-1590), the shim has `0xFFFFFFFF` for both. Left
+  unchanged on purpose (not this change's class); the dead-path impact
+  assessment of the first bullet still applies.
 - `IOLLEvent.h`'s `NXEventData` is stubbed as an opaque 40-byte blob,
   matching the only concrete size constraint found in-tree
   (`CoreGraphicsPrivate.h:110`'s comment "type-dependent data: 40 bytes").
