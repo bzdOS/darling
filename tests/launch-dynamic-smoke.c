@@ -1192,7 +1192,27 @@ fprintf(stderr, "[launch] STAGE-STEP pre-dserver t=%lds\n", (long)(time(NULL) - 
          * (/usr/local/darling-overlay), which does not exist in this harness,
          * so /usr/lib/libSystem.B.dylib would never be found.
          */
-        setenv("DARLING_VCHROOT_PATH", od, 1);
+        /* START_BUILT_TREE_LAUNCHER
+         * contract: DARLING_BUILT_TREE=1 (darling.toml [env]) points the server
+         * at the built tree's vchroot (DARLING_VCHROOT) instead of the staging
+         * overlay od; any other value (including unset) keeps od. An empty
+         * DARLING_VCHROOT with the flag on is a setup error, not a fallback.
+         */
+        {
+            const char *use_built = getenv("DARLING_BUILT_TREE");
+            const char *built_vchroot = getenv("DARLING_VCHROOT");
+            if (use_built && use_built[0] == '1' && use_built[1] == '\0') {
+                if (!built_vchroot || !built_vchroot[0]) {
+                    fprintf(stderr, "DARLING_BUILT_TREE=1 but DARLING_VCHROOT is empty\n");
+                    _exit(1);
+                }
+                setenv("DARLING_VCHROOT_PATH", built_vchroot, 1);
+                printf("vchroot       : %s (built tree)\n", built_vchroot);
+            } else {
+                setenv("DARLING_VCHROOT_PATH", od, 1);
+            }
+        }
+        /* END_BUILT_TREE_LAUNCHER */
         /* DARLING_MLDR_PATH (darling.toml [env]): the mldr a guest execve/posix_spawn runs. Without it
          * darlingserver answers its compiled-in LIBEXEC path, an installed mldr that is not this build.
          * A value already in the environment wins; otherwise the mldr this launcher itself runs. */
@@ -1247,7 +1267,28 @@ fprintf(stderr, "[launch] STAGE-STEP pre-dserver t=%lds\n", (long)(time(NULL) - 
      *                           dyld itself resolves libSystem.B.dylib correctly.
      */
     setenv("__mldr_sockpath",       SOCK_PATH, 1);
-    setenv("__mldr_DYLD_ROOT_PATH", od, 1);
+    /* START_BUILT_TREE_DYLD
+     * contract: DARLING_BUILT_TREE=1 (darling.toml [env]) points mldr at the
+     * built tree's dyld root (DARLING_DYLD_ROOT) instead of the staging
+     * overlay od; any other value (including unset) keeps od. An empty
+     * DARLING_DYLD_ROOT with the flag on is a setup error, not a fallback.
+     */
+    {
+        const char *use_built = getenv("DARLING_BUILT_TREE");
+        const char *dyld_root = getenv("DARLING_DYLD_ROOT");
+        if (use_built && use_built[0] == '1' && use_built[1] == '\0') {
+            if (!dyld_root || !dyld_root[0]) {
+                fprintf(stderr, "DARLING_BUILT_TREE=1 but DARLING_DYLD_ROOT is empty\n");
+                cleanup();
+                return 1;
+            }
+            setenv("__mldr_DYLD_ROOT_PATH", dyld_root, 1);
+            printf("dyld root     : %s (built tree)\n", dyld_root);
+        } else {
+            setenv("__mldr_DYLD_ROOT_PATH", od, 1);
+        }
+    }
+    /* END_BUILT_TREE_DYLD */
 
     /* Chrome / dlopen-probe: inject darling-extras.dylib so the ~969 framework
      * symbols Chrome references but Darling's (stub/partial) frameworks don't

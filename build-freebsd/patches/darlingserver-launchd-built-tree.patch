@@ -1,0 +1,33 @@
+diff --git a/src/darlingserver.cpp b/src/darlingserver.cpp
+index 395f9cf..ed56235 100644
+--- a/src/darlingserver.cpp
++++ b/src/darlingserver.cpp
+@@ -268,7 +268,27 @@ void spawnLaunchd(const char* prefix)
+ 		initPath = DARLINGSERVER_INIT_PROCESS;
+ 	}
+ 
+-	setenv("__mldr_DYLD_ROOT_PATH", LIBEXEC_PATH, 1);
++	/* START_BUILT_TREE_SPAWNLAUNCHD
++	 * contract: DARLING_BUILT_TREE=1 (darling.toml [env]) boots launchd off
++	 * the built tree's dyld root (DARLING_DYLD_ROOT) instead of the installed
++	 * LIBEXEC overlay; any other value (including unset) keeps LIBEXEC_PATH.
++	 * An empty DARLING_DYLD_ROOT with the flag on is a setup error, not a
++	 * fallback: launchd would otherwise boot halfway and fail obscurely.
++	 */
++	{
++		const char* useBuilt = getenv("DARLING_BUILT_TREE");
++		const char* dyldRoot = getenv("DARLING_DYLD_ROOT");
++		if (useBuilt != NULL && useBuilt[0] == '1' && useBuilt[1] == '\0') {
++			if (dyldRoot == NULL || dyldRoot[0] == '\0') {
++				fprintf(stderr, "DARLING_BUILT_TREE=1 but DARLING_DYLD_ROOT is empty\n");
++				abort();
++			}
++			setenv("__mldr_DYLD_ROOT_PATH", dyldRoot, 1);
++		} else {
++			setenv("__mldr_DYLD_ROOT_PATH", LIBEXEC_PATH, 1);
++		}
++	}
++	/* END_BUILT_TREE_SPAWNLAUNCHD */
+ 	setenv("__mldr_sockpath", tmp.c_str(), 1);
+ 	// DARLING_MLDR_PATH (darling.toml [env], set by the launcher) names the mldr, as for a guest execve
+ 	// (call.cpp); without it launchd ran under the compiled-in installed mldr while every other guest ran the built one

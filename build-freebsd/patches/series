@@ -63,6 +63,8 @@ xnu xnu-dserver-rpc-send-retry-enobufs.patch
 darlingserver darlingserver-socket-rcvbuf.patch
 darlingserver darlingserver-abandon-stray-wait.patch
 darlingserver darlingserver-launchd-mldr-path-env.patch
+# darlingserver-launchd-built-tree.patch: DARLING_BUILT_TREE=1 (darling.toml [env]) boots launchd off the built tree's dyld root (DARLING_DYLD_ROOT) instead of the installed LIBEXEC overlay; 0/unset keeps LIBEXEC_PATH.
+darlingserver darlingserver-launchd-built-tree.patch
 # darlingserver-diag-ring-sigexc-events.patch: diagnostics only (diag ring events 3/8/9, per-thread table, checkin trace kind 15, outbox trace). The functional fixes live in the three patches after it:
 darlingserver darlingserver-diag-ring-sigexc-events.patch
 # darlingserver-push-reply-ack-sigpipe.patch: the server died of SIGPIPE when the client of a push_reply had already closed the read end of its synchronization pipe (DTrace: EPIPE on write at call.cpp:249, sig=13 from the server itself, proc-exit 1.2 ms later; clients then got ECONNREFUSED / -111 because the dead server left its socket file). The write now runs with SIGPIPE blocked on that thread (not SIG_IGN: it would be inherited by the guest processes), consumes the pending signal and reports the failure in the ring (kind 14 sub 8). Acceptance: 10 runs without the watchdog, debug, no -111.
