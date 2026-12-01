@@ -367,6 +367,7 @@ CG_FLAGS="${CG_FLAGS} -I${COCOTRON}/CoreText -I${COCOTRON}/CoreText/include -I${
 # build-order refactor; adding the include path is the minimal fix.
 CG_FLAGS="${CG_FLAGS} -I${COCOTRON}/AppKit/include"
 CG_FLAGS="${CG_FLAGS} -I${SRC}/src/freebsd-shims/missing-headers"
+CG_FLAGS="${CG_FLAGS} -I${SRC}/src/frameworks/ImageIO/include"
 CG_FLAGS="${CG_FLAGS} -I${SRC}/src/external/IOKitUser/darling/include"
 cg_objs=$(compile_component CoreGraphics "${CG}" CoreGraphics_sources "${CG_FLAGS}")
 mkdir -p "${STAGED_OVERLAY}/System/Library/Frameworks/CoreGraphics.framework/Versions/A"
