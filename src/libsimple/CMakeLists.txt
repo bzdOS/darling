@@ -32,8 +32,10 @@ else()
 		include
 	)
 
-	if (BUILD_TARGET_64BIT)
-		set_property(TARGET libsimple_darling APPEND_STRING PROPERTY COMPILE_FLAGS " -arch x86_64")
-		set_property(TARGET libsimple_darling APPEND_STRING PROPERTY LINK_FLAGS " -arch x86_64")
-	endif ()
+	# Contract: libsystem_kernel links as FAT (-arch i386 -arch x86_64) and
+	# pulls libsimple_darling in both slices; a single-arch static lib left
+	# the i386 kernel link with undefined _libsimple_*. make_fat is the
+	# canonical dual-arch helper: -arch ${APPLE_ARCH_32BIT} -arch ${APPLE_ARCH_64BIT}
+	# plus the -B lipo search dir the dual-arch compile needs.
+	make_fat(libsimple_darling)
 endif()
