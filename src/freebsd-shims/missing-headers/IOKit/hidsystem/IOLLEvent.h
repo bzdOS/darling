@@ -20,11 +20,44 @@
  * anywhere in this tree (outside the CoreGraphics/AppKit files actually
  * grepped for this task) reads/writes specific NXEventData fields, this
  * stub will not match and needs real field definitions.
+ *
+ * UPDATE (this change): CoreGraphics CGEventObjC.m reads
+ * _eventRecord->data.mouse.{buttonNumber,eventNum,pressure,click,subType},
+ * _eventRecord->data.mouseMove.{dx,dy,subType} and
+ * _eventRecord->data.scrollWheel.deltaAxis1. Add those members to the
+ * union so CGEventObjC.m compiles. Field names/types are inferred from
+ * usage in CGEventObjC.m only -- NOT VERIFIED against a real macOS SDK.
  */
 #ifndef BSDOS_SHIM_IOLLEVENT_H
 #define BSDOS_SHIM_IOLLEVENT_H
 
-typedef union {
+typedef struct NXEventMouse {
+	int buttonNumber;
+	int eventNum;
+	int pressure;
+	int click;
+	int subType;
+} NXEventMouse;
+
+typedef struct NXEventMouseMove {
+	int dx;
+	int dy;
+	int subType;
+} NXEventMouseMove;
+
+typedef struct NXEventScrollWheel {
+	int deltaAxis1;
+	int deltaAxis2;
+	int deltaAxis3;
+	int fixedPtDeltaAxis1;
+	int fixedPtDeltaAxis2;
+	int fixedPtDeltaAxis3;
+} NXEventScrollWheel;
+
+typedef union NXEventData {
+	NXEventMouse mouse;
+	NXEventMouseMove mouseMove;
+	NXEventScrollWheel scrollWheel;
 	unsigned char opaque[40];
 } NXEventData;
 
