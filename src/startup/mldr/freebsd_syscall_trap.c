@@ -3641,6 +3641,41 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             TRAPLOG("[darling-mldr] KILL-AUDIT: pid=%ld sig=%ld from %s\n",
                 (long)a1, (long)a2, kds);
         }
+        /* START_KILL_STACK_DUMP */
+        /* KILL-STACK: the ABORT-TRACE block names the register file and the
+         * raw ABORT-FRAME chain, but not what each frame IS; a recent run
+         * left the kill(0, SIGABRT) caller unnamed (frames 1-2 were bare
+         * numbers). Dump the guest stack AT the syscall trap, the same way
+         * the SIGBUS-OBJ-DUMP block does: every frame's return address is
+         * described by mldr_describe_addr (image+offset, mldr's own text
+         * included), and the stack window under rsp goes out through
+         * mldr_dump_guarded_stack so build-freebsd/decode-crash.py can scan
+         * the raw words as candidate return addresses. Guarded reads only:
+         * this runs inside the trap dispatch, and a fault here would replace
+         * the abort being diagnosed with a crash of the diagnostic. */
+        if (a2 == 6 /* Linux SIGABRT */ && (a1 == 0 || a1 == (long)getpid())) {
+            char ksite[256];
+            mldr_describe_addr((uintptr_t)mc->mc_rip, ksite, sizeof(ksite));
+            TRAPLOG("[darling-mldr] KILL-STACK: kill(%ld,%ld) trap rip=0x%llx at %s\n",
+                (long)a1, (long)a2, (unsigned long long)mc->mc_rip, ksite);
+            uintptr_t kfp = (uintptr_t)mc->mc_rbp;
+            for (int i = 1; i <= 16 && kfp != 0 && (kfp & 7) == 0; i++) {
+                uint64_t nfp = 0, kret = 0;
+                if (!mldr_dump_read_guarded(kfp, &nfp) ||
+                    !mldr_dump_read_guarded(kfp + 8, &kret) || kret == 0)
+                    break;
+                mldr_describe_addr((uintptr_t)kret, ksite, sizeof(ksite));
+                TRAPLOG("[darling-mldr] KILL-STACK: frame %d ret=0x%llx at %s\n",
+                    i, (unsigned long long)kret, ksite);
+                if (nfp <= kfp)
+                    break;
+                kfp = (uintptr_t)nfp;
+            }
+            mldr_dump_guarded_stack("kill stack dump at rsp",
+                                    (uintptr_t)mc->mc_rsp,
+                                    MLDR_STACK_DUMP_WORDS);
+        }
+        /* END_KILL_STACK_DUMP */
         if (a2 == 6 /* Linux SIGABRT */ && (a1 == 0 || a1 == (long)getpid())) {
             const char *e = getenv("MLDR_ABORT_TRACE");
             if (e != NULL && e[0] == '1')

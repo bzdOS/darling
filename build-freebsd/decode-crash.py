@@ -304,6 +304,54 @@ def main():
         print(f"\n{unresolved} of the stack words named no known image "
               f"(not listed above)")
 
+    # START_KILLSTACK_DECODE
+    # KILL-STACK section: mldr prints it unconditionally (TRAPLOG) at the
+    # guest kill(self, SIGABRT) syscall trap — the trap rip and each
+    # frame-pointer-chain return address, one line each. These are the top
+    # frames of the kill->abort chain the ABORT-FRAME lines carried as bare
+    # numbers: frame 0 is the guest's kill() site (a dyld-mapped image), the
+    # frames above it land in mldr's own text — the trampoline that invoked
+    # the guest handler. mldr's mapping is named by the fatal handler's
+    # vmmap lines ("vmmap: 0xX covers 0xLO: LO-HI r-xp PATH", an absolute
+    # host path); mldr is a non-PIE ET_EXEC, so a process address there IS
+    # the ELF link-time vaddr nm reports, and nearest() resolves it
+    # directly. Frame addresses below 0x1000000 (short hex) would never
+    # match the stack-dump word scan above, so this section is their only
+    # resolution path.
+    mldr_maps = []
+    _seen = set()
+    for m in re.finditer(r"vmmap: 0x[0-9a-fA-F]+ covers 0x[0-9a-fA-F]+:"
+                         r" ([0-9a-fA-F]+)-([0-9a-fA-F]+) r-xp (\S+)", text):
+        rng = (int(m.group(1), 16), int(m.group(2), 16), m.group(3))
+        if rng not in _seen and os.path.exists(rng[2]):
+            _seen.add(rng)
+            mldr_maps.append(rng)
+    kill_items = [("0", m.group(1)) for m in re.finditer(
+        r"KILL-STACK: kill\(-?\d+,-?\d+\) trap rip=(0x[0-9a-fA-F]+)", text)]
+    kill_items += [(m.group(1), m.group(2)) for m in re.finditer(
+        r"KILL-STACK: frame (\d+) ret=(0x[0-9a-fA-F]+)", text)]
+    kill_resolved = 0
+    for idx, hexaddr in kill_items:
+        addr = int(hexaddr, 16)
+        r = resolve(addr, segs, overlay, tests)
+        if r is None:
+            for lo, hi, p in mldr_maps:
+                if lo <= addr < hi:
+                    sym = nearest(p, addr)
+                    base = os.path.basename(p)
+                    r = f"{base} {sym}" if sym else f"{base}+{addr:#x}"
+                    break
+        if r:
+            print(f"  kill-frame {idx} {hexaddr}  {r}")
+            kill_resolved += 1
+        else:
+            print(f"  kill-frame {idx} {hexaddr}  unmapped (no image covers "
+                  f"this address)")
+    if kill_items:
+        print(f"\nkill-chain frames resolved to image+offset: "
+              f"{kill_resolved} of {len(kill_items)}")
+    # END_KILLSTACK_DECODE
+
     if not segs:
         print("\n(no DYLD_PRINT_SEGMENTS mappings in log; rerun with "
               "DYLD_DEBUG='DYLD_PRINT_SEGMENTS=1' for symbolized traces)")
