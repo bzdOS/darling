@@ -371,6 +371,12 @@ CG_FLAGS="${CG_FLAGS} -I${SRC}/src/freebsd-shims/missing-headers"
 CG_FLAGS="${CG_FLAGS} -I${SRC}/src/frameworks/ImageIO/include"
 CG_FLAGS="${CG_FLAGS} -I${SRC}/src/external/IOKitUser/darling/include"
 CG_FLAGS="${CG_FLAGS} -I${SRC}/src/frameworks/CoreServices/include"
+# Force-include the NXEventData shim (defines NXEventData union used by
+# CGEventObjC.m) and IOLLEvent.h (defines NX_* event constants) for every
+# CoreGraphics translation unit, since plain #include does not resolve
+# reliably under -nostdinc with the SDK_FLAT/usr/include path first.
+CG_FLAGS="${CG_FLAGS} -include NXEventData.h"
+CG_FLAGS="${CG_FLAGS} -include IOKit/hidsystem/IOLLEvent.h"
 cg_objs=$(compile_component CoreGraphics "${CG}" CoreGraphics_sources "${CG_FLAGS}")
 mkdir -p "${STAGED_OVERLAY}/System/Library/Frameworks/CoreGraphics.framework/Versions/A"
 # shellcheck disable=SC2086
