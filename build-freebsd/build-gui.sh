@@ -392,6 +392,12 @@ ld64.lld ${LD_FLAGS} -dylib \
 # persisted copy carry the same bytes; stage-gate.sh checks it (cgpatch=).
 python3 "$(dirname "$0")/cg-color-nullsafe.py" \
 	"${STAGED_OVERLAY}/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics" || exit 1
+# Provider version gate: ld64.lld writes LC_ID_DYLIB current/compat 0.0.0 unless the
+# link line sets them, and Chrome FW requires CoreGraphics compat >= 64.0.0. Set the
+# series wildcard (0xFFFFFFFF) on the staged link output so the staged and the
+# persisted copy carry the same bytes, as with cgpatch= above.
+python3 "$(dirname "$0")/patch-dylib-compat.py" \
+	"${STAGED_OVERLAY}/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics" || exit 1
 # Persist into $OVERLAY -- see the Onyx2D persist step above for why.
 mkdir -p "${OVERLAY}/System/Library/Frameworks/CoreGraphics.framework/Versions/A"
 cp "${STAGED_OVERLAY}/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics" \
