@@ -328,8 +328,9 @@ int mldr_trap_log_handlers = 1;
 #define LINUX_O_DIRECTORY 0x10000
 #define LINUX_O_CLOEXEC   0x80000
 
-/* Linux clockid_t values (uapi/linux/time.h) that differ from FreeBSD's
- * (sys/_clock_id.h) — CLOCK_REALTIME=0 coincides on both. */
+/* Linux clockid_t values (uapi/linux/time.h) — CLOCK_REALTIME=0 coincides
+ * on both OSes; the rest differ from FreeBSD's (sys/_clock_id.h). */
+#define LINUX_CLOCK_REALTIME 0
 #define LINUX_CLOCK_MONOTONIC 1
 #define LINUX_CLOCK_PROCESS_CPUTIME_ID 2
 #define LINUX_CLOCK_THREAD_CPUTIME_ID 3
@@ -1314,9 +1315,19 @@ translate_native_stat_to_linux(const struct stat *nst, struct linux_stat *out)
  * Recognising it needs this table — an fd carries no marker saying it came
  * from timerfd_create. Fixed-size and lock-free: it is written from the
  * syscall dispatch path, which runs inside the SIGILL handler.
+ *
+ * The clockid the guest asked for is stored with the fd: Linux timerfd_settime
+ * with TFD_TIMER_ABSTIME takes the deadline as an absolute time on that clock,
+ * so converting it to a relative EVFILT_TIMER delay must subtract "now" read on
+ * the same clock. EVFILT_TIMER itself runs on the monotonic clock, so a
+ * CLOCK_REALTIME timerfd still cannot observe wall-clock steps — only the
+ * ABSTIME conversion is made clock-correct here.
  */
 #define MLDR_MAX_TIMERFDS 32
-static int _mldr_timerfds[MLDR_MAX_TIMERFDS];
+static struct {
+    int fd;
+    int clockid; /* FreeBSD clock id (CLOCK_REALTIME / CLOCK_MONOTONIC / ...) */
+} _mldr_timerfds[MLDR_MAX_TIMERFDS];
 static int _mldr_timerfd_count;
 
 /*
@@ -1397,29 +1408,50 @@ static bool
 mldr_is_timerfd(int fd)
 {
     for (int i = 0; i < _mldr_timerfd_count; i++) {
-        if (_mldr_timerfds[i] == fd)
+        if (_mldr_timerfds[i].fd == fd)
             return true;
     }
     return false;
 }
 
 /*
+ * purpose:  Return the FreeBSD clock id recorded for a timerfd, so ABSTIME
+ *           deadlines are converted against the same clock the guest armed.
+ * input:    fd — a registered timerfd.
+ * output:   the stored clock id, or CLOCK_MONOTONIC if the fd is unknown.
+ * sideEffects: none.
+ */
+static int
+mldr_timerfd_clockid(int fd)
+{
+    for (int i = 0; i < _mldr_timerfd_count; i++) {
+        if (_mldr_timerfds[i].fd == fd)
+            return _mldr_timerfds[i].clockid;
+    }
+    return CLOCK_MONOTONIC;
+}
+
+/*
  * purpose:  Record / forget an fd as a timerfd.
- * input:    fd; add — true to record, false to forget (on close).
+ * input:    fd; clockid — FreeBSD clock id the guest requested (meaningful when
+ *           add is true); add — true to record, false to forget (on close).
  * output:   none.
  * sideEffects: mutates the registry.
  */
 static void
-mldr_timerfd_track(int fd, bool add)
+mldr_timerfd_track(int fd, int clockid, bool add)
 {
     if (add) {
-        if (!mldr_is_timerfd(fd) && _mldr_timerfd_count < MLDR_MAX_TIMERFDS)
-            _mldr_timerfds[_mldr_timerfd_count++] = fd;
+        if (!mldr_is_timerfd(fd) && _mldr_timerfd_count < MLDR_MAX_TIMERFDS) {
+            _mldr_timerfds[_mldr_timerfd_count].fd = fd;
+            _mldr_timerfds[_mldr_timerfd_count].clockid = clockid;
+            _mldr_timerfd_count++;
+        }
         return;
     }
 
     for (int i = 0; i < _mldr_timerfd_count; i++) {
-        if (_mldr_timerfds[i] == fd) {
+        if (_mldr_timerfds[i].fd == fd) {
             _mldr_timerfds[i] = _mldr_timerfds[--_mldr_timerfd_count];
             return;
         }
@@ -2258,7 +2290,7 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
     case LINUX_SYS_close:
         /* Drop any timerfd/eventfd registration first: fd numbers get reused,
          * and a stale entry would make an unrelated later fd behave as one. */
-        mldr_timerfd_track((int)a1, false);
+        mldr_timerfd_track((int)a1, 0, false);
         {
             int peer = mldr_eventfd_track((int)a1, -1, false);
             if (peer >= 0)
@@ -3007,14 +3039,21 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          * Linux. read() on it is intercepted (see LINUX_SYS_read) because the
          * kernel cannot serve a read from a kqueue.
          *
-         * clockid is dropped: EVFILT_TIMER runs on the monotonic clock, so a
-         * CLOCK_REALTIME timerfd will not observe wall-clock steps. Nothing
-         * here asks for that, and the alternative is failing the call.
+         * The guest clockid is recorded so TFD_TIMER_ABSTIME converts the
+         * deadline against the same clock. EVFILT_TIMER itself runs on the
+         * monotonic clock, so a CLOCK_REALTIME timerfd still cannot observe
+         * wall-clock steps; only the ABSTIME delta is made clock-correct.
          */
         {
+            long clockid = a1;
+            if (clockid == LINUX_CLOCK_MONOTONIC) {
+                clockid = CLOCK_MONOTONIC;
+            } else if (clockid == LINUX_CLOCK_REALTIME) {
+                clockid = CLOCK_REALTIME;
+            }
             long fd = freebsd_raw_syscall(SYS_kqueue, 0, 0, 0, 0, 0, 0);
             if (fd >= 0)
-                mldr_timerfd_track((int)fd, true);
+                mldr_timerfd_track((int)fd, (int)clockid, true);
             return fd;
         }
     case LINUX_SYS_timerfd_settime: {
@@ -3057,9 +3096,13 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
 
         if (flags & LINUX_TFD_TIMER_ABSTIME) {
             /* This sys/event.h has no NOTE_ABSTIME, so an absolute deadline
-             * has to be turned into a delay from now. */
+             * has to be turned into a delay from now. The guest deadline is
+             * expressed on the clock this timerfd was created with, so "now"
+             * must be read on that same clock; reading REALTIME for a
+             * MONOTONIC timerfd would clamp a valid uptime deadline to 1ns. */
             struct timespec now;
-            long r = freebsd_raw_syscall(SYS_clock_gettime, CLOCK_REALTIME,
+            int clockid = mldr_timerfd_clockid(fd);
+            long r = freebsd_raw_syscall(SYS_clock_gettime, clockid,
                                          (long)&now, 0, 0, 0, 0);
             if (r < 0)
                 return r;
