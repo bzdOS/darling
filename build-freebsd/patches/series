@@ -62,7 +62,8 @@ darlingserver darlingserver-lifetime-pipe.patch
 xnu xnu-dserver-rpc-send-retry-enobufs.patch
 darlingserver darlingserver-socket-rcvbuf.patch
 darlingserver darlingserver-abandon-stray-wait.patch
-darlingserver darlingserver-launchd-mldr-path-env.patch
+# darlingserver-launchd-mldr-path-env.patch: folded into darlingserver 18943d8 -- the execl lines are already in the submodule; its pre-context (a bare LIBEXEC setenv) was replaced by the launchd-built-tree block below, so it neither applies nor reverses.
+# darlingserver darlingserver-launchd-mldr-path-env.patch
 # darlingserver-launchd-built-tree.patch: DARLING_BUILT_TREE=1 (darling.toml [env]) boots launchd off the built tree's dyld root (DARLING_DYLD_ROOT) instead of the installed LIBEXEC overlay; 0/unset keeps LIBEXEC_PATH.
 darlingserver darlingserver-launchd-built-tree.patch
 # darlingserver-diag-ring-sigexc-events.patch: diagnostics only (diag ring events 3/8/9, per-thread table, checkin trace kind 15, outbox trace). The functional fixes live in the three patches after it:
@@ -116,3 +117,5 @@ darlingserver darlingserver-freebsd-vm-region.patch
 darlingserver darlingserver-null-task-context-dispose.patch
 # xnu-iokit-error-tables-skip.patch: mach/error_codes.c defines TARGET_OS_DRIVERKIT unconditionally: the port SDK stages no IOKit framework headers (IOReturn.h only exists under xnu/iokit/, usb/USB.h and firewire/IOFireWireLib.h exist nowhere in the tree), so the libkern/iokit error string tables cannot compile; skipping them nulls error systems 0x37/0x38 only, kern/ipc/unix tables intact — same shape as the real-tree libsyscall variant. Repro: ninja the mach/error_codes.c.o TU of libsyscall in the port build tree, fatal IOKit/IOReturn.h before, clean after.
 xnu xnu-iokit-error-tables-skip.patch
+# darlingserver-pthreadkill-log.patch: diagnostics only. A guest pthread_kill reaches the target through Thread::sendSignal, which tgkills on the guest's behalf, so the host kernel stamps darlingserver's own pid into si_pid and the signal looks like a server decision when it is a passthrough. Logs caller pid/tid, target tid and the guest-numbered signal under DARLING_TRAP_LOG.
+darlingserver darlingserver-pthreadkill-log.patch
