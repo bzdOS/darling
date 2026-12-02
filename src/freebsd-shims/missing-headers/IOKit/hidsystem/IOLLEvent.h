@@ -1,25 +1,28 @@
 /*
  * IOLLEvent.h -- shim replacement.
  *
- * See src/freebsd-shims/missing-headers/README.md: `IOKit/hidsystem/
- * IOLLEvent.h` is a dangling symlink into the uninitialized `IOHIDFamily`
- * submodule everywhere else in this repo.
- * CoreGraphics/include/CoreGraphics/CoreGraphicsPrivate.h #includes this
- * path directly (line 4) and uses exactly one identifier from it,
- * `NXEventData`, purely as a struct member type (CoreGraphicsPrivate.h:96,
- * `CGSEventRecordData data;`).
- *
- * The real definition of NXEventData lives in
- * IOKit/hidsystem/IOLLEEvent.h (two E) in IOKitUser, which is on the
- * -I path. Include it here so CoreGraphicsPrivate.h (and anything else
- * including this shim) gets NXEventData from the real header rather than
- * a duplicate stub. This avoids typedef redefinition when both this shim
- * and the real header end up in the same translation unit (e.g. via
- * -include force-include for NX_* constants).
+ * See src/freebsd-shims/missing-headers/README.md: dangling symlink in some
+ * trees. Prefer the real header if another include path provides it; fall
+ * back to a size-correct NXEventData so CoreGraphicsPrivate.h can embed it.
  */
 #ifndef BSDOS_SHIM_IOLLEVENT_H
 #define BSDOS_SHIM_IOLLEVENT_H
 
-#include <IOKit/hidsystem/IOLLEEvent.h>
+#if defined(__has_include_next)
+#  if __has_include_next(<IOKit/hidsystem/IOLLEvent.h>)
+#    include_next <IOKit/hidsystem/IOLLEvent.h>
+#    define BSDOS_SHIM_IOLLEVENT_FOUND 1
+#  endif
+#endif
+
+#ifndef BSDOS_SHIM_IOLLEVENT_FOUND
+   /* Real header may have been included already under a different path. */
+#  if !defined(_NXEVENTDATA_) && !defined(kNXEventDataVersion)
+#  define _NXEVENTDATA_
+typedef union {
+	unsigned char raw[40];
+} NXEventData;
+#  endif
+#endif
 
 #endif /* BSDOS_SHIM_IOLLEVENT_H */

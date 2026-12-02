@@ -399,7 +399,12 @@ cp "${STAGED_OVERLAY}/System/Library/Frameworks/CoreGraphics.framework/Versions/
 
 echo "=== [3/4] Stub frameworks (CoreData, QuartzCore) ==="
 # AppKit source references CoreData and QuartzCore classes. The real frameworks
-# have never been ported; build minimal stub dylibs so AppKit can link.
+# have never been ported; build minimal stub dylibs so AppKit can link. The
+# stub sources live in build-freebsd/stub-frameworks/ (not src/freebsd-shims/).
+STUBS="${SRC}/build-freebsd/stub-frameworks"
+mkdir -p "${BUILD}"
+# shellcheck disable=SC2086
+clang ${CLANG_BASE} ${SDK_SYSTEM_INCLUDES} ${SDK_INCLUDES} -I${SRC}/src/freebsd-shims/missing-headers -I${COCOTRON}/CoreGraphics/include -w -O0 -c "${STUBS}/CoreData.m" -o "${BUILD}/CoreData-stub.o"
 mkdir -p "${STAGED_OVERLAY}/System/Library/Frameworks/CoreData.framework/Versions/A"
 ld64.lld ${LD_FLAGS} -dylib \
 	-install_name /System/Library/Frameworks/CoreData.framework/Versions/A/CoreData \
@@ -408,6 +413,8 @@ ld64.lld ${LD_FLAGS} -dylib \
 	"${STAGED_OVERLAY}/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation" \
 	"${STAGED_OVERLAY}/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation" \
 	"${STAGED_OVERLAY}/usr/lib/libobjc.A.dylib" "${STAGED_OVERLAY}/usr/lib/libSystem.B.dylib"
+# shellcheck disable=SC2086
+clang ${CLANG_BASE} ${SDK_SYSTEM_INCLUDES} ${SDK_INCLUDES} -I${SRC}/src/freebsd-shims/missing-headers -I${COCOTRON}/CoreGraphics/include -I${COCOTRON}/CoreText/include -w -O0 -c "${STUBS}/QuartzCore.m" -o "${BUILD}/QuartzCore-stub.o"
 mkdir -p "${STAGED_OVERLAY}/System/Library/Frameworks/QuartzCore.framework/Versions/A"
 ld64.lld ${LD_FLAGS} -dylib \
 	-install_name /System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore \
@@ -424,6 +431,8 @@ mkdir -p "${OVERLAY}/System/Library/Frameworks/QuartzCore.framework/Versions/A"
 cp "${STAGED_OVERLAY}/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore" \
 	"${OVERLAY}/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore"
 
+# shellcheck disable=SC2086
+clang ${CLANG_BASE} ${SDK_SYSTEM_INCLUDES} ${SDK_INCLUDES} -I${SRC}/src/freebsd-shims/missing-headers -I${COCOTRON}/CoreGraphics/include -I${COCOTRON}/CoreText/include -w -O0 -c "${STUBS}/CoreText.m" -o "${BUILD}/CoreText-stub.o"
 mkdir -p "${STAGED_OVERLAY}/System/Library/Frameworks/CoreText.framework/Versions/A"
 ld64.lld ${LD_FLAGS} -dylib \
 	-install_name /System/Library/Frameworks/CoreText.framework/Versions/A/CoreText \
@@ -443,6 +452,21 @@ mkdir -p "${STAGED_OVERLAY}/System/Library/Frameworks/ImageIO.framework/Versions
 cp "${OVERLAY}/System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO" \
 	"${STAGED_OVERLAY}/System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO"
 
+# CoreImage: minimal stub for CIContext/CIImage symbols needed by AppKit link.
+clang ${CLANG_BASE} ${SDK_SYSTEM_INCLUDES} ${SDK_INCLUDES} -I${SRC}/src/freebsd-shims/missing-headers -w -O0 -c "${STUBS}/CoreImage.m" -o "${BUILD}/CoreImage-stub.o"
+mkdir -p "${STAGED_OVERLAY}/System/Library/Frameworks/CoreImage.framework/Versions/A"
+ld64.lld ${LD_FLAGS} -dylib \
+	-install_name /System/Library/Frameworks/CoreImage.framework/Versions/A/CoreImage \
+	-o "${STAGED_OVERLAY}/System/Library/Frameworks/CoreImage.framework/Versions/A/CoreImage" \
+	"${BUILD}/CoreImage-stub.o" \
+	"${STAGED_OVERLAY}/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation" \
+	"${STAGED_OVERLAY}/usr/lib/libobjc.A.dylib" "${STAGED_OVERLAY}/usr/lib/libSystem.B.dylib"
+mkdir -p "${OVERLAY}/System/Library/Frameworks/CoreImage.framework/Versions/A"
+cp "${STAGED_OVERLAY}/System/Library/Frameworks/CoreImage.framework/Versions/A/CoreImage" \
+	"${OVERLAY}/System/Library/Frameworks/CoreImage.framework/Versions/A/CoreImage"
+
+# shellcheck disable=SC2086
+clang ${CLANG_BASE} ${SDK_SYSTEM_INCLUDES} ${SDK_INCLUDES} -I${SRC}/src/freebsd-shims/missing-headers -w -O0 -c "${STUBS}/LaunchServices.m" -o "${BUILD}/LaunchServices-stub.o"
 mkdir -p "${STAGED_OVERLAY}/System/Library/Frameworks/LaunchServices.framework/Versions/A"
 ld64.lld ${LD_FLAGS} -dylib \
 	-install_name /System/Library/Frameworks/LaunchServices.framework/Versions/A/LaunchServices \
@@ -493,6 +517,7 @@ ld64.lld ${LD_FLAGS} -dylib \
 	"${STAGED_OVERLAY}/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore" \
 	"${STAGED_OVERLAY}/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText" \
 	"${STAGED_OVERLAY}/System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO" \
+	"${STAGED_OVERLAY}/System/Library/Frameworks/CoreImage.framework/Versions/A/CoreImage" \
 	"${STAGED_OVERLAY}/System/Library/Frameworks/LaunchServices.framework/Versions/A/LaunchServices" \
 	"${STAGED_OVERLAY}/System/Library/PrivateFrameworks/Onyx2D.framework/Versions/A/Onyx2D" \
 	"${STAGED_OVERLAY}/usr/lib/libobjc.A.dylib" "${STAGED_OVERLAY}/usr/lib/libSystem.B.dylib" \
