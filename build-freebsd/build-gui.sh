@@ -370,6 +370,7 @@ CG_FLAGS="${CG_FLAGS} -I${SRC}/src/frameworks/OpenGL/include"
 CG_FLAGS="${CG_FLAGS} -I${SRC}/src/freebsd-shims/missing-headers"
 CG_FLAGS="${CG_FLAGS} -I${SRC}/src/frameworks/ImageIO/include"
 CG_FLAGS="${CG_FLAGS} -I${SRC}/src/external/IOKitUser/darling/include"
+CG_FLAGS="${CG_FLAGS} -I${SRC}/src/frameworks/CoreServices/include"
 cg_objs=$(compile_component CoreGraphics "${CG}" CoreGraphics_sources "${CG_FLAGS}")
 mkdir -p "${STAGED_OVERLAY}/System/Library/Frameworks/CoreGraphics.framework/Versions/A"
 # shellcheck disable=SC2086
