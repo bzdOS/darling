@@ -94,10 +94,14 @@ while [ $valid -lt "$N" ] && [ $i -le $((N*3)) ]; do
 		fi
 	done ) &
 	SNAPW=$!
+	# PROVENANCE header, by content not position (the stage and the server may print before it is
+	# greped): the run must be traceable to the tree it executed; without it a stale overlay is
+	# indistinguishable from the branch's code.
+	echo "PROVENANCE git_head=$(git -C "$DARLING_SRC_DIR" rev-parse HEAD 2>/dev/null || echo unknown)" > "$LOG"
 	/usr/local/bin/sudo -n env DARLING_PREFIX="$DARLING_PREFIX" DARLING_SRC_DIR="$DARLING_SRC_DIR" DARLING_OVERLAY="$DARLING_OVERLAY" \
 	  DARLING_BUILD_DIR="$DARLING_BUILD_DIR" DARLING_TEST_BINARY="$PB" DARLING_KEEP_LOCAL=1 \
 	  DARLING_TEST_ARGS="$SU $SP $IW" $PROBE_ENV ${SL:+DSERVER_LOG_LEVEL=$SL} ${DSERVER_SOCKET_RCVBUF:+DSERVER_SOCKET_RCVBUF=$DSERVER_SOCKET_RCVBUF} $PROBE_EXTRA_ENV \
-	  $KT timeout -k 5 "$T" "$DARLING_BUILD_DIR/launch-dynamic" > "$LOG" 2>&1
+	  $KT timeout -k 5 "$T" "$DARLING_BUILD_DIR/launch-dynamic" >> "$LOG" 2>&1
 	rc=$?
 	kill "$SNAPW" 2>/dev/null; wait "$SNAPW" 2>/dev/null
 	END=$(date +%s); LM=$(stat -f %m "$LOG" 2>/dev/null || echo "$END")
