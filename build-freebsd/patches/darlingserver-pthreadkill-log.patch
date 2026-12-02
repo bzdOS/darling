@@ -1,0 +1,20 @@
+--- a/src/call.cpp
++++ b/src/call.cpp
+@@ -670,6 +670,17 @@
+ 	int code = 0;
+ 
+ 	if (auto targetThread = Thread::threadForPort(_body.thread_port)) {
++		if (getenv("DARLING_TRAP_LOG")) {
++			// diagnostic: a guest pthread_kill is a passthrough -- name the guest thread that issued it,
++			// because the host kernel records darlingserver's own pid as si_pid when we tgkill on its behalf
++			int callerPid = -1, callerTid = -1;
++			if (auto caller = _thread.lock()) {
++				callerTid = (int)caller->id();
++				if (auto callerProc = caller->process()) callerPid = (int)callerProc->id();
++			}
++			fprintf(stderr, "[dserver-pthreadkill] caller_pid=%d caller_tid=%d target_tid=%d signal=%d\n", callerPid, callerTid, (int)targetThread->id(), (int)_body.signal);
++			fflush(stderr);
++		}
+ 		try {
+ 			// the guest names the signal in Linux numbering (SIGUSR1 is 10 there, SIGBUS on a FreeBSD host);
+ 			// Thread::sendSignal hands it straight to the host kernel
