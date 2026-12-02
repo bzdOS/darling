@@ -222,6 +222,15 @@ SDK_INCLUDES="${SDK_INCLUDES} -I${COCOTRON}/../foundation/include -I${COCOTRON}/
 # reads like a missing framework but is only a missing flag.
 SDK_INCLUDES="${SDK_INCLUDES} -F${SDK_FLAT}/Frameworks"
 LD_FLAGS="-arch x86_64 -platform_version macos 10.10 10.10 -syslibroot ${STAGED_OVERLAY} -Z"
+# Provider versions for every framework linked below. ld64.lld writes
+# LC_ID_DYLIB current/compat 0.0.0 when the link line names neither, and Chrome
+# FW refuses the dlopen ("requires version X ... provides version 0.0.0") for
+# each such framework in turn. The series wildcard 65535.255.255 (raw
+# 0xFFFFFFFF) passes every Chrome gate and is the value build-imageio.sh and
+# patch-dylib-compat.py already use.
+# START_FW_VERSION_FLAGS
+FW_VERSION_FLAGS="-compatibility_version 65535.255.255 -current_version 65535.255.255"
+# END_FW_VERSION_FLAGS
 
 # Extract a CMake `set(<varname> ... )` list of source files, skipping
 # comments and commented-out entries, deduping (AppKit_sources genuinely
@@ -304,7 +313,7 @@ ONYX2D_FLAGS="${ONYX2D_FLAGS} -I/usr/local/include"
 onyx2d_objs=$(compile_component Onyx2D "${ONYX2D}" Onyx2D_sources "${ONYX2D_FLAGS}")
 mkdir -p "${STAGED_OVERLAY}/System/Library/PrivateFrameworks/Onyx2D.framework/Versions/A"
 # shellcheck disable=SC2086
-ld64.lld ${LD_FLAGS} -dylib \
+ld64.lld ${LD_FLAGS} ${FW_VERSION_FLAGS} -dylib \
 	-install_name /System/Library/PrivateFrameworks/Onyx2D.framework/Versions/A/Onyx2D \
 	-o "${STAGED_OVERLAY}/System/Library/PrivateFrameworks/Onyx2D.framework/Versions/A/Onyx2D" \
 	${onyx2d_objs} \
@@ -378,7 +387,7 @@ CG_FLAGS="${CG_FLAGS} -include IOKit/hidsystem/IOLLEEvent.h"
 cg_objs=$(compile_component CoreGraphics "${CG}" CoreGraphics_sources "${CG_FLAGS}")
 mkdir -p "${STAGED_OVERLAY}/System/Library/Frameworks/CoreGraphics.framework/Versions/A"
 # shellcheck disable=SC2086
-ld64.lld ${LD_FLAGS} -dylib \
+ld64.lld ${LD_FLAGS} ${FW_VERSION_FLAGS} -dylib \
 	-install_name /System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics \
 	-o "${STAGED_OVERLAY}/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics" \
 	${cg_objs} \
@@ -412,7 +421,7 @@ mkdir -p "${BUILD}"
 # shellcheck disable=SC2086
 clang ${CLANG_BASE} ${SDK_SYSTEM_INCLUDES} ${SDK_INCLUDES} -I${SRC}/src/freebsd-shims/missing-headers -I${COCOTRON}/CoreGraphics/include -w -O0 -c "${STUBS}/CoreData.m" -o "${BUILD}/CoreData-stub.o"
 mkdir -p "${STAGED_OVERLAY}/System/Library/Frameworks/CoreData.framework/Versions/A"
-ld64.lld ${LD_FLAGS} -dylib \
+ld64.lld ${LD_FLAGS} ${FW_VERSION_FLAGS} -dylib \
 	-install_name /System/Library/Frameworks/CoreData.framework/Versions/A/CoreData \
 	-o "${STAGED_OVERLAY}/System/Library/Frameworks/CoreData.framework/Versions/A/CoreData" \
 	"${BUILD}/CoreData-stub.o" \
@@ -422,7 +431,7 @@ ld64.lld ${LD_FLAGS} -dylib \
 # shellcheck disable=SC2086
 clang ${CLANG_BASE} ${SDK_SYSTEM_INCLUDES} ${SDK_INCLUDES} -I${SRC}/src/freebsd-shims/missing-headers -I${COCOTRON}/CoreGraphics/include -I${COCOTRON}/CoreText/include -w -O0 -c "${STUBS}/QuartzCore.m" -o "${BUILD}/QuartzCore-stub.o"
 mkdir -p "${STAGED_OVERLAY}/System/Library/Frameworks/QuartzCore.framework/Versions/A"
-ld64.lld ${LD_FLAGS} -dylib \
+ld64.lld ${LD_FLAGS} ${FW_VERSION_FLAGS} -dylib \
 	-install_name /System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore \
 	-o "${STAGED_OVERLAY}/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore" \
 	"${BUILD}/QuartzCore-stub.o" \
@@ -440,7 +449,7 @@ cp "${STAGED_OVERLAY}/System/Library/Frameworks/QuartzCore.framework/Versions/A/
 # shellcheck disable=SC2086
 clang ${CLANG_BASE} ${SDK_SYSTEM_INCLUDES} ${SDK_INCLUDES} -I${SRC}/src/freebsd-shims/missing-headers -I${COCOTRON}/CoreGraphics/include -I${COCOTRON}/CoreText/include -w -O0 -c "${STUBS}/CoreText.m" -o "${BUILD}/CoreText-stub.o"
 mkdir -p "${STAGED_OVERLAY}/System/Library/Frameworks/CoreText.framework/Versions/A"
-ld64.lld ${LD_FLAGS} -dylib \
+ld64.lld ${LD_FLAGS} ${FW_VERSION_FLAGS} -dylib \
 	-install_name /System/Library/Frameworks/CoreText.framework/Versions/A/CoreText \
 	-o "${STAGED_OVERLAY}/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText" \
 	"${BUILD}/CoreText-stub.o" \
@@ -461,7 +470,7 @@ cp "${OVERLAY}/System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO" \
 # CoreImage: minimal stub for CIContext/CIImage symbols needed by AppKit link.
 clang ${CLANG_BASE} ${SDK_SYSTEM_INCLUDES} ${SDK_INCLUDES} -I${SRC}/src/freebsd-shims/missing-headers -w -O0 -c "${STUBS}/CoreImage.m" -o "${BUILD}/CoreImage-stub.o"
 mkdir -p "${STAGED_OVERLAY}/System/Library/Frameworks/CoreImage.framework/Versions/A"
-ld64.lld ${LD_FLAGS} -dylib \
+ld64.lld ${LD_FLAGS} ${FW_VERSION_FLAGS} -dylib \
 	-install_name /System/Library/Frameworks/CoreImage.framework/Versions/A/CoreImage \
 	-o "${STAGED_OVERLAY}/System/Library/Frameworks/CoreImage.framework/Versions/A/CoreImage" \
 	"${BUILD}/CoreImage-stub.o" \
@@ -474,7 +483,7 @@ cp "${STAGED_OVERLAY}/System/Library/Frameworks/CoreImage.framework/Versions/A/C
 # shellcheck disable=SC2086
 clang ${CLANG_BASE} ${SDK_SYSTEM_INCLUDES} ${SDK_INCLUDES} -I${SRC}/src/freebsd-shims/missing-headers -w -O0 -c "${STUBS}/LaunchServices.m" -o "${BUILD}/LaunchServices-stub.o"
 mkdir -p "${STAGED_OVERLAY}/System/Library/Frameworks/LaunchServices.framework/Versions/A"
-ld64.lld ${LD_FLAGS} -dylib \
+ld64.lld ${LD_FLAGS} ${FW_VERSION_FLAGS} -dylib \
 	-install_name /System/Library/Frameworks/LaunchServices.framework/Versions/A/LaunchServices \
 	-o "${STAGED_OVERLAY}/System/Library/Frameworks/LaunchServices.framework/Versions/A/LaunchServices" \
 	"${BUILD}/LaunchServices-stub.o" \
@@ -512,7 +521,7 @@ AK_FLAGS="${AK_FLAGS} $(pkg-config --cflags freetype2 fontconfig 2>/dev/null)"
 ak_objs=$(compile_component AppKit "${AK}" AppKit_sources "${AK_FLAGS}")
 mkdir -p "${STAGED_OVERLAY}/System/Library/Frameworks/AppKit.framework/Versions/C"
 # shellcheck disable=SC2086
-ld64.lld ${LD_FLAGS} -dylib \
+ld64.lld ${LD_FLAGS} ${FW_VERSION_FLAGS} -dylib \
 	-install_name /System/Library/Frameworks/AppKit.framework/Versions/C/AppKit \
 	-o "${STAGED_OVERLAY}/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit" \
 	${ak_objs} \
