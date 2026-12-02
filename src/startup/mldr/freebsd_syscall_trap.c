@@ -2178,6 +2178,19 @@ mldr_abort_trace(const mcontext_t *mc)
     AP("[darling-mldr] ABORT-TRACE rip=0x%llx rsp=0x%llx rbp=0x%llx\n",
        (unsigned long long)mc->mc_rip, (unsigned long long)mc->mc_rsp,
        (unsigned long long)mc->mc_rbp);
+    /* Register state at abort point — rax = syscall number on ud2/syscall,
+     * rdi/rsi/rdx = first three args per x86-64 ABI, rest for diagnostic. */
+    AP("[darling-mldr] ABORT-REG rax=0x%llx rdi=0x%llx rsi=0x%llx rdx=0x%llx"
+       " r10=0x%llx r8=0x%llx r9=0x%llx rcx=0x%llx r11=0x%llx\n",
+       (unsigned long long)mc->mc_rax,
+       (unsigned long long)mc->mc_rdi,
+       (unsigned long long)mc->mc_rsi,
+       (unsigned long long)mc->mc_rdx,
+       (unsigned long long)mc->mc_r10,
+       (unsigned long long)mc->mc_r8,
+       (unsigned long long)mc->mc_r9,
+       (unsigned long long)mc->mc_rcx,
+       (unsigned long long)mc->mc_r11);
     AP("[darling-mldr] ABORT-FRAME 0 0x%llx\n", (unsigned long long)mc->mc_rip);
     uintptr_t fp = (uintptr_t)mc->mc_rbp;
     for (int i = 1; i < 32 && fp != 0 && (fp & 7) == 0; i++) {
