@@ -937,6 +937,47 @@ recover_macos_syscall_nr(const uint8_t *rip_ptr, const uint8_t *rsp_ptr)
 }
 #endif /* __x86_64__ */
 
+/* ── MSG_* flag translation (probe class a) ──────────────────────────────── */
+/* START_MSG_FLAGS_TRANSLATE */
+/* Values verified against headers, not memory:
+ *   macOS guest: src/external/xnu/bsd/sys/socket.h
+ *   Linux guest: src/external/xnu/darling/src/libsystem_kernel/emulation/
+ *                include/conversion/network/duct.h (LINUX_MSG_*)
+ *   host:        /usr/include/sys/socket.h (FreeBSD 15)
+ * macOS shares the low 0x1ff bits with the host (OOB 0x1 .. EOF 0x100, incl.
+ * DONTWAIT 0x80 and WAITALL 0x40); only MSG_NOSIGNAL moves (macOS 0x80000 ->
+ * host 0x20000), and the macOS-only bits (WAITSTREAM 0x200, FLUSH 0x400,
+ * HOLD 0x800, SEND 0x1000, HAVEMORE 0x2000, RCVMORE 0x4000, NEEDSA 0x10000)
+ * collide with host NOTIFICATION 0x2000 / NBIO 0x4000 / COMPAT 0x8000 /
+ * SOCALLBCK 0x10000, so they are dropped instead of passing a wrong host
+ * meaning through. */
+static int mldr_macos_msg_flags_to_bsd(int fl)
+{
+    int out = fl & 0x1ff;             /* OOB..EOF: identical */
+    if (fl & 0x80000) out |= 0x20000; /* MSG_NOSIGNAL */
+    return out;
+}
+
+/* Linux -> host: EOR 0x80->0x8, TRUNC 0x20->0x10, DONTWAIT 0x40->0x80,
+ * WAITALL 0x100->0x40, FIN 0x200->EOF 0x100, NOSIGNAL 0x4000->0x20000. The
+ * Linux-only bits (CTRUNC 0x8, PROXY 0x10, SYN 0x400, CONFIRM 0x800,
+ * RST 0x1000, ERRQUEUE 0x2000, MORE 0x8000, FASTOPEN, CMSG_CLOEXEC) have no
+ * host input meaning and are dropped. The CTRUNC pair (Linux 0x8 -> host
+ * 0x20) is recv-side output only — the recvmsg case already maps it back for
+ * the guest. */
+static int mldr_linux_msg_flags_to_bsd(int fl)
+{
+    int out = fl & 0x7;               /* OOB | PEEK | DONTROUTE: identical */
+    if (fl & 0x20)   out |= 0x10;     /* TRUNC */
+    if (fl & 0x40)   out |= 0x80;     /* DONTWAIT */
+    if (fl & 0x80)   out |= 0x8;      /* EOR */
+    if (fl & 0x100)  out |= 0x40;     /* WAITALL */
+    if (fl & 0x200)  out |= 0x100;    /* FIN -> EOF */
+    if (fl & 0x4000) out |= 0x20000;  /* NOSIGNAL */
+    return out;
+}
+/* END_MSG_FLAGS_TRANSLATE */
+
 /* ── macOS → FreeBSD syscall dispatcher ───────────────────────────────────── */
 
 /*
@@ -1072,6 +1113,23 @@ dispatch_macos_bsd_syscall(unsigned int macos_nr,
 
     case MACOS_SYS_accept:
         return freebsd_raw_syscall(SYS_accept, a1, a2, a3, 0, 0, 0);
+
+    /* macOS send/recv/sendto (101/102/133) reached the trap only via
+     * non-intercepted libsystem_kernel paths and fell to default ENOSYS
+     * (probe class a). send/recv map onto the six-arg host forms with a
+     * null address; sendto passes the guest sockaddr through — both sides
+     * are BSD-layout (sa_len first byte). */
+    case MACOS_SYS_send: /* send(s, buf, len, flags) */
+        return freebsd_raw_syscall(SYS_sendto, a1, a2, a3,
+            (long)mldr_macos_msg_flags_to_bsd((int)a4), 0, 0);
+
+    case MACOS_SYS_recv: /* recv(s, buf, len, flags) */
+        return freebsd_raw_syscall(SYS_recvfrom, a1, a2, a3,
+            (long)mldr_macos_msg_flags_to_bsd((int)a4), 0, 0);
+
+    case MACOS_SYS_sendto: /* sendto(s, buf, len, flags, to, tolen) */
+        return freebsd_raw_syscall(SYS_sendto, a1, a2, a3,
+            (long)mldr_macos_msg_flags_to_bsd((int)a4), a5, a6);
 
     case MACOS_SYS_select:
         return freebsd_raw_syscall(SYS_select, a1, a2, a3, a4, a5, 0);
@@ -3242,8 +3300,11 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          * these it would get ENOSYS there and return a negative out of the
          * receive path — turning a serviceable S2C request into a failed RPC.
          * The six-arg form is BSD-lineage; only the address needs translating
-         * (below). The flags are passed through (S2C replies use 0).
-         */
+         * (below). The flags carry Linux MSG_* values whose numbers collide
+         * with host ones (EOR/TRUNC/DONTWAIT/WAITALL/FIN/NOSIGNAL all sit on
+         * different bits — see mldr_linux_msg_flags_to_bsd), so they are
+         * translated; untranslated passthrough turned Linux MSG_DONTWAIT
+         * 0x40 into a meaningless host bit. */
         if (linux_nr == LINUX_SYS_sendto && a5 != 0 && (socklen_t)a6 > 2) {
             /* The destination is a Linux sockaddr_un (110 bytes, 2-byte family) of
              * the darlingserver RPC socket, which is the only thing the guest sends
@@ -3258,11 +3319,13 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             memcpy(fixed_addr.sun_path, (const char *)(long)a5 + 2, path_len);
             fixed_addr.sun_family = AF_UNIX;
             fixed_addr.sun_len = (unsigned char)(offsetof(struct sockaddr_un, sun_path) + path_len);
-            return freebsd_raw_syscall(SYS_sendto, a1, a2, a3, a4, (long)&fixed_addr, fixed_addr.sun_len);
+            return freebsd_raw_syscall(SYS_sendto, a1, a2, a3,
+                (long)mldr_linux_msg_flags_to_bsd((int)a4),
+                (long)&fixed_addr, fixed_addr.sun_len);
         }
         return freebsd_raw_syscall(
             (linux_nr == LINUX_SYS_sendto) ? SYS_sendto : SYS_recvfrom,
-            a1, a2, a3, a4, a5, a6);
+            a1, a2, a3, (long)mldr_linux_msg_flags_to_bsd((int)a4), a5, a6);
     case LINUX_SYS_connect: {
         /* gsw-bisect: the guest's connect() draws EAFNOSUPPORT at the
          * host-facing call while the overlay's sockaddr_fixup_from_bsd
