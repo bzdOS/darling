@@ -362,28 +362,98 @@ index 748d083..9346ad7 100644
 +	dtape_psynch_ring_rec(&e);
 +};
 diff --git a/duct-tape/src/thread.c b/duct-tape/src/thread.c
-index 629a9af..96d3702 100644
 --- a/duct-tape/src/thread.c
 +++ b/duct-tape/src/thread.c
-@@ -19,2 +19,4 @@
+@@ -16,6 +16,8 @@
+ #include <stdlib.h>
  
-+#include <darlingserver/duct-tape/psynch-ring.h>
+ #include <rtsig.h>
 +
++#include <darlingserver/duct-tape/psynch-ring.h>
+ 
  #define LINUX_ENOSYS 38
-@@ -2005,2 +2007,6 @@ thread_suspend(thread_t thread)
+ #define LINUX_EFAULT 14
+@@ -1996,72 +1998,80 @@
+ 
+ kern_return_t
+ thread_suspend(thread_t thread)
+ {
+ 	kern_return_t result = KERN_SUCCESS;
+ 
+ 	if (thread == THREAD_NULL || thread->task == kernel_task) {
+ 		return KERN_INVALID_ARGUMENT;
+ 	}
+ 
+ 	thread_mtx_lock(thread);
+ 
+ 	if (thread->active) {
+ 		if (thread->user_stop_count++ == 0) {
+ 			thread_hold(thread);
+ 		}
+ 	} else {
+ 		result = KERN_TERMINATED;
+ 	}
  
 +	if (dtape_psynch_ring_on & DTAPE_PSR_BIT(DTAPE_PSR_CLASS_SUSP)) {
 +		dtape_psynch_ring_note(DTAPE_PSR_OP_THREAD_SUSPEND, DTAPE_PSR_RES_DONE, (uint32_t)thread_tid(current_thread()),
 +			(uint32_t)thread->thread_id, thread->user_stop_count, (uint64_t)(uint32_t)thread->suspend_count | ((uint64_t)(uint32_t)result << 32));
 +	}
  	thread_mtx_unlock(thread);
-@@ -2037,2 +2043,6 @@ thread_resume(thread_t thread)
+ 
+ 	if (thread != current_thread() && result == KERN_SUCCESS) {
+ 		thread_wait(thread, FALSE);
+ 	}
+ 
+ 	return result;
+ }
+ 
+ kern_return_t
+ thread_resume(thread_t thread)
+ {
+ 	kern_return_t result = KERN_SUCCESS;
+ 
+ 	if (thread == THREAD_NULL || thread->task == kernel_task) {
+ 		return KERN_INVALID_ARGUMENT;
+ 	}
+ 
+ 	thread_mtx_lock(thread);
+ 
+ 	if (thread->active) {
+ 		if (thread->user_stop_count > 0) {
+ 			if (--thread->user_stop_count == 0) {
+ 				thread_release(thread);
+ 			}
+ 		} else {
+ 			result = KERN_FAILURE;
+ 		}
+ 	} else {
+ 		result = KERN_TERMINATED;
+ 	}
  
 +	if (dtape_psynch_ring_on & DTAPE_PSR_BIT(DTAPE_PSR_CLASS_SUSP)) {
 +		dtape_psynch_ring_note(DTAPE_PSR_OP_THREAD_RESUME, DTAPE_PSR_RES_DONE, (uint32_t)thread_tid(current_thread()),
 +			(uint32_t)thread->thread_id, thread->user_stop_count, (uint64_t)(uint32_t)thread->suspend_count | ((uint64_t)(uint32_t)result << 32));
 +	}
  	thread_mtx_unlock(thread);
+ 
+ 	return result;
+ }
+ 
+ // </copied>
+ 
+ // <copied from="xnu://7195.141.2/bsd/uxkern/ux_exception.c">
+ 
+ /*
+  * Translate Mach exceptions to UNIX signals.
+  *
+  * ux_exception translates a mach exception, code and subcode to
+  * a signal.  Calls machine_exception (machine dependent)
+  * to attempt translation first.
+  */
+ #ifdef __DARLING__
+ int
+ #else
+ static int
 diff --git a/src/server.cpp b/src/server.cpp
 index a646422..bf54917 100644
 --- a/src/server.cpp
