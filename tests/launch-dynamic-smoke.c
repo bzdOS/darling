@@ -591,6 +591,18 @@ static void cleanup_prefix(void) {
         usleep(100000);
     }
     if (i == 50) { fprintf(stderr, "darlingserver for %s still alive, prefix kept\n", g_prefix); return; }
+    {
+        /* DARLING_BUILT_TREE=1 also stages launchd at
+         * <DARLING_VCHROOT><prefix>/sbin/launchd (the path vchroot's expanded
+         * pre-check resolves); remove it with the prefix. */
+        const char *ub = getenv("DARLING_BUILT_TREE");
+        const char *uv = getenv("DARLING_VCHROOT");
+        if (ub && ub[0] == '1' && ub[1] == '\0' && uv && uv[0]) {
+            char vcmd[1400];
+            snprintf(vcmd, sizeof(vcmd), "rm -rf '%s%s'", uv, g_prefix);
+            (void)system(vcmd);
+        }
+    }
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", g_prefix);
     (void)system(cmd);
 }
@@ -1213,6 +1225,72 @@ fprintf(stderr, "[launch] STAGE-STEP pre-dserver t=%lds\n", (long)(time(NULL) - 
             }
         }
         /* END_BUILT_TREE_LAUNCHER */
+        /* START_BUILT_TREE_LAUNCHD
+         * contract: DARLING_BUILT_TREE=1 (darling.toml [env]) makes the stage
+         * stage the built launchd ($DARLING_OVERLAY/sbin/launchd) into the
+         * per-run prefix (<prefix>/sbin/launchd) before the server is exec'd:
+         * the server boots the init process through vchroot as
+         * <prefix> + "/sbin/launchd" (DARLINGSERVER_INIT_PROCESS) and the
+         * prefix ships none, so without the copy every built-tree run dies at
+         * vchroot's "Target executable not found". md5 of the copy goes on a
+         * PROVENANCE line so a run is traceable to the exact file it staged
+         * (compare with md5 of $DARLING_OVERLAY/sbin/launchd). Any other value
+         * (including unset) stages nothing. A missing source or a failed copy
+         * is a setup error, not a fallback.
+         */
+        {
+            const char *use_built = getenv("DARLING_BUILT_TREE");
+            const char *built_overlay = getenv("DARLING_OVERLAY");
+            if (use_built && use_built[0] == '1' && use_built[1] == '\0') {
+                char lsrc[1024], ldst[1080], lcmd[2300], md5line[512];
+                FILE *mf;
+                /* od already points at the local staging copy here (no sbin in
+                 * it); the built tree is named by DARLING_OVERLAY. */
+                if (!built_overlay || !built_overlay[0]) {
+                    fprintf(stderr, "DARLING_BUILT_TREE=1 but DARLING_OVERLAY is empty\n");
+                    _exit(1);
+                }
+                snprintf(lsrc, sizeof(lsrc), "%s/sbin/launchd", built_overlay);
+                snprintf(ldst, sizeof(ldst), "%s/sbin/launchd", PREFIX);
+                snprintf(lcmd, sizeof(lcmd),
+                         "mkdir -p '%s/sbin' && cp '%s' '%s'", PREFIX, lsrc, ldst);
+                if (system(lcmd) != 0 || stat(ldst, &st) < 0) {
+                    fprintf(stderr, "DARLING_BUILT_TREE=1 but %s is missing or not copyable\n", lsrc);
+                    _exit(1);
+                }
+                printf("launchd staged : %s\n", ldst);
+                /* The vchroot pre-check (access("<prefix>" "<init path>")) runs
+                 * as a guest process: mldr expands every guest path as
+                 * <vchroot root> + <path>, so the check resolves to
+                 * <DARLING_VCHROOT><prefix>/sbin/launchd (overlay/tmp is a
+                 * symlink to overlay/private/tmp), not to the plain prefix
+                 * path above. Stage the file there too, or the check fails
+                 * with "Target executable not found" despite the copy above. */
+                const char *built_vchroot = getenv("DARLING_VCHROOT");
+                if (built_vchroot && built_vchroot[0]) {
+                    char lvdst[1600];
+                    snprintf(lvdst, sizeof(lvdst), "%s%s/sbin/launchd", built_vchroot, PREFIX);
+                    snprintf(lcmd, sizeof(lcmd),
+                             "mkdir -p '%s' && cp '%s' '%s'", lvdst, lsrc, lvdst);
+                    if (system(lcmd) != 0 || stat(lvdst, &st) < 0) {
+                        fprintf(stderr, "DARLING_BUILT_TREE=1 but %s is not stageable\n", lvdst);
+                        _exit(1);
+                    }
+                }
+                snprintf(lcmd, sizeof(lcmd), "md5 -q '%s'", ldst);
+                mf = popen(lcmd, "r");
+                if (mf != NULL && fgets(md5line, sizeof(md5line), mf) != NULL) {
+                    md5line[strcspn(md5line, "\n")] = '\0';
+                    printf("PROVENANCE launchd_staged=%s\n", md5line);
+                } else {
+                    printf("PROVENANCE launchd_staged=UNKNOWN\n");
+                }
+                if (mf != NULL) pclose(mf);
+                { char dbg[1200]; snprintf(dbg,sizeof(dbg),"ls -la '%s/sbin' '%s' 2>&1; echo ---", PREFIX, ldst); system(dbg); }
+                fflush(stdout);
+            }
+        }
+        /* END_BUILT_TREE_LAUNCHD */
         /* DARLING_MLDR_PATH (darling.toml [env]): the mldr a guest execve/posix_spawn runs. Without it
          * darlingserver answers its compiled-in LIBEXEC path, an installed mldr that is not this build.
          * A value already in the environment wins; otherwise the mldr this launcher itself runs. */
