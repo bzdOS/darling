@@ -366,6 +366,7 @@ CG_FLAGS="${CG_FLAGS} -I${COCOTRON}/CoreText -I${COCOTRON}/CoreText/include -I${
 # though AppKit.dylib itself is built later. The alternative is a large
 # build-order refactor; adding the include path is the minimal fix.
 CG_FLAGS="${CG_FLAGS} -I${COCOTRON}/AppKit/include"
+CG_FLAGS="${CG_FLAGS} -I${SRC}/src/frameworks/OpenGL/include"
 CG_FLAGS="${CG_FLAGS} -I${SRC}/src/freebsd-shims/missing-headers"
 CG_FLAGS="${CG_FLAGS} -I${SRC}/src/frameworks/ImageIO/include"
 CG_FLAGS="${CG_FLAGS} -I${SRC}/src/external/IOKitUser/darling/include"
