@@ -35,8 +35,10 @@ typedef union NXEventDataUnion {
 	NXEventScrollWheel scrollWheel;
 } NXEventDataUnion;
 
-typedef struct NXEventData {
-	NXEventDataUnion data;
+typedef union NXEventData {
+	NXEventMouse mouse;
+	NXEventMouseMove mouseMove;
+	NXEventScrollWheel scrollWheel;
 } NXEventData;
 
 #endif /* BSDOS_SHIM_NXEVENTDATA_H */
