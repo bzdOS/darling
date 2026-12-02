@@ -698,6 +698,15 @@ sat_guest_handler_trampoline(int native_signo, siginfo_t *native_info,
         __atomic_store_n(&sat_sigtrap_inflight_si_code, native_info->si_code,
                          __ATOMIC_RELAXED);
     }
+    /* Probe: log the handler address and sa_flags that will be used for this
+     * signal delivery. Helps distinguish "registry bug (handler=_linux_syscall)"
+     * from "real handler called abort". */
+    TRAPLOG(
+        "[darling-mldr] SIGDELIVERY-PRE: signo=%d handler=%p"
+        " ent_sa_flags=0x%llx ent_valid=%d\n",
+        native_signo, handler,
+        (unsigned long long)ent->wire.sa_flags,
+        ent->valid ? 1 : 0);
     mldr_call_guest_handler((uintptr_t)((const ucontext_t *)native_uctx)->uc_mcontext.mc_rsp,
                             (ent->wire.sa_flags & SAT_LINUX_SA_ONSTACK) != 0,
                             sat_guest_call_run, &call);
