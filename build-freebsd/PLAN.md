@@ -1001,6 +1001,12 @@ rax есть isa-слово объекта по rsi, и оно мусорное.
 интермиттентный (1/3 в серии 3×, в этом прогоне create достигнут). Если из
 дампа виден фикс darling-стороны — он НЕ чинится здесь: назван и ждёт наряда.
 
+**Где стоим (2026-12-03):** dyld-SIGILL устранён, int3-цепь CHECK обезврежена, CHECK не срабатывает с 23.11 после заглушек IOPS; NULL-фронт (_OBJC_CLASS_$_* = 0x0, readClass SIGSEGV t≈37s) закрыт в тот же день — 0ee9ccf4cd, readClass-смертей 0 (smoke-chrome-macho-1203-064545.log:2156); ТЕКУЩИЙ ФРОНТ — следующая точка смерти: dlopen «FW image not found» → SIGABRT GUEST-EXIT 0x6 t≈7s, цитата из того же лога (район :2156):
+
+> dlopen //Frameworks/Google Chrome for Testing Framework.framework/Versions/154.0.8029.0/Google Chrome for Testing Framework: dlopen(//Frameworks/Google Chrome for Testing Framework.framework/Versions/154.0.8029.0/Google Chrome for Testing Framework, 261): image not found.
+
+Порядок открытых дефектов — по t смерти гостя, как в каноне раздела; 37s-стены больше нет.
+
 #### 9.4 Полезные артефакты
 - `tests/dlopen-probe-macho` + `/tmp/gen-all-extras.py` + `/tmp/gen-stub-frameworks.sh`
   — диагностика и авто-генерация re-export-обёрток/стабов для всех недостающих символов.
