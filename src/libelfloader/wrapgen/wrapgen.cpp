@@ -251,6 +251,21 @@ end_dyn:
 	munmap((void*) ehdr, length);
 }
 
+// START_WRAPGEN_TAILJUMP
+// Contract: for every exported function symbol of the host ELF, emit a
+// Mach-O trampoline that asks the C helper __elf_resolve() (which calls
+// _elfcalls->dlsym_fatal) for the native address and then tail-jumps to
+// it. The trampoline must leave the SysV argument state exactly as the
+// caller left it: rdi/rsi/rdx/rcx/r8/r9, xmm0-xmm7, al (variadic vector
+// count) and the stack arguments above the return address are saved
+// around the helper call and restored before the jump; nothing above the
+// entry rsp is ever written. The jump, not a return, transfers control,
+// so callers observe the native function's own return value. The
+// trampoline must not rely on .symbol_resolver / N_SYMBOL_RESOLVER dyld
+// support (dyld in this tree does not run resolvers: the exports trie has
+// no STUB_AND_RESOLVER flag, so a resolver-stub body would run on every
+// call and hand the caller a function address instead of a result).
+// END_WRAPGEN_TAILJUMP
 void generate_wrapper(std::ofstream& output, const char* soname, const std::set<std::string>& symbols)
 {
 	output << "#include <elfcalls.h>\n"
@@ -265,13 +280,64 @@ void generate_wrapper(std::ofstream& output, const char* soname, const std::set<
 	output << "__attribute__((destructor)) static void destructor() {\n"
 		"\t_elfcalls->dlclose_fatal(lib_handle);\n"
 		"}\n\n";
-	
+
+	// Resolve target for the asm trampolines. `used` is required: its only
+	// callers are raw asm strings, which the optimizer does not scan, so
+	// without it the definition could be dropped as dead code.
+	output << "__attribute__((used)) static void* __elf_resolve(const char* name) {\n"
+		"\treturn _elfcalls->dlsym_fatal(lib_handle, name);\n"
+		"}\n\n";
+
 	for (const std::string& sym : symbols)
 	{
-		output << "void* " << sym << "() {\n"
-			"\t__asm__(\".symbol_resolver _" << sym << "\");\n"
-			"\treturn _elfcalls->dlsym_fatal(lib_handle, \"" << sym << "\");\n"
-			"}\n\n";
+		// 184 bytes: 6 GPR saves (48) + 8 XMM saves (128) + 1 AL save and
+		// 7 bytes of padding (8). Entry rsp % 16 == 8 (return address), so
+		// subtracting 184 (== 8 mod 16) gives the 16-byte alignment the
+		// helper call requires.
+		output << "asm(\n"
+			"\".text\\n\"\n"
+			"\".globl _" << sym << "\\n\"\n"
+			"\"_" << sym << ":\\n\"\n"
+			"\"\\tsubq $184, %rsp\\n\"\n"
+			"\"\\tmovq %rdi, 0(%rsp)\\n\"\n"
+			"\"\\tmovq %rsi, 8(%rsp)\\n\"\n"
+			"\"\\tmovq %rdx, 16(%rsp)\\n\"\n"
+			"\"\\tmovq %rcx, 24(%rsp)\\n\"\n"
+			"\"\\tmovq %r8, 32(%rsp)\\n\"\n"
+			"\"\\tmovq %r9, 40(%rsp)\\n\"\n"
+			"\"\\tmovdqu %xmm0, 48(%rsp)\\n\"\n"
+			"\"\\tmovdqu %xmm1, 64(%rsp)\\n\"\n"
+			"\"\\tmovdqu %xmm2, 80(%rsp)\\n\"\n"
+			"\"\\tmovdqu %xmm3, 96(%rsp)\\n\"\n"
+			"\"\\tmovdqu %xmm4, 112(%rsp)\\n\"\n"
+			"\"\\tmovdqu %xmm5, 128(%rsp)\\n\"\n"
+			"\"\\tmovdqu %xmm6, 144(%rsp)\\n\"\n"
+			"\"\\tmovdqu %xmm7, 160(%rsp)\\n\"\n"
+			"\"\\tmovb %al, 176(%rsp)\\n\"\n"
+			"\"\\tleaq L" << sym << "_elfname(%rip), %rdi\\n\"\n"
+			"\"\\tcall ___elf_resolve\\n\"\n"
+			"\"\\tmovq 0(%rsp), %rdi\\n\"\n"
+			"\"\\tmovq 8(%rsp), %rsi\\n\"\n"
+			"\"\\tmovq 16(%rsp), %rdx\\n\"\n"
+			"\"\\tmovq 24(%rsp), %rcx\\n\"\n"
+			"\"\\tmovq 32(%rsp), %r8\\n\"\n"
+			"\"\\tmovq 40(%rsp), %r9\\n\"\n"
+			"\"\\tmovdqu 48(%rsp), %xmm0\\n\"\n"
+			"\"\\tmovdqu 64(%rsp), %xmm1\\n\"\n"
+			"\"\\tmovdqu 80(%rsp), %xmm2\\n\"\n"
+			"\"\\tmovdqu 96(%rsp), %xmm3\\n\"\n"
+			"\"\\tmovdqu 112(%rsp), %xmm4\\n\"\n"
+			"\"\\tmovdqu 128(%rsp), %xmm5\\n\"\n"
+			"\"\\tmovdqu 144(%rsp), %xmm6\\n\"\n"
+			"\"\\tmovdqu 160(%rsp), %xmm7\\n\"\n"
+			"\"\\tmovb 176(%rsp), %al\\n\"\n"
+			"\"\\taddq $184, %rsp\\n\"\n"
+			"\"\\tjmp *%rax\\n\"\n"
+			"\".section __TEXT,__cstring\\n\"\n"
+			"\"L" << sym << "_elfname:\\n\"\n"
+			"\"\\t.asciz \\\"" << sym << "\\\"\\n\"\n"
+			"\".text\\n\"\n"
+			");\n\n";
 	}
 	output << "asm(\".section __TEXT,__elfname\\n"
 		".private_extern ___elfname\\n"
