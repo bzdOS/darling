@@ -1,22 +1,27 @@
 /* Minimal QuartzCore stub — exports class pointers needed by AppKit link. */
 
-__asm(".globl _OBJC_CLASS_$_CALayer");
-__asm("_OBJC_CLASS_$_CALayer: .quad 0");
+#import <Foundation/Foundation.h>
 
-__asm(".globl _OBJC_METACLASS_$_CALayer");
-__asm("_OBJC_METACLASS_$_CALayer: .quad 0");
+@interface CALayer : NSObject
+@end
 
-__asm(".globl _OBJC_CLASS_$_CATransaction");
-__asm("_OBJC_CLASS_$_CATransaction: .quad 0");
+@implementation CALayer
+@end
 
-__asm(".globl _OBJC_METACLASS_$_CATransaction");
-__asm("_OBJC_METACLASS_$_CATransaction: .quad 0");
+@interface CATransaction : NSObject
+@end
 
-__asm(".globl _OBJC_CLASS_$_CAOpenGLLayer");
-__asm("_OBJC_CLASS_$_CAOpenGLLayer: .quad 0");
+@implementation CATransaction
+@end
 
-__asm(".globl _OBJC_METACLASS_$_CAOpenGLLayer");
-__asm("_OBJC_METACLASS_$_CAOpenGLLayer: .quad 0");
+@interface CAOpenGLLayer : NSObject
+@end
 
-__asm(".globl _OBJC_CLASS_$_CALayerContext");
-__asm("_OBJC_CLASS_$_CALayerContext: .quad 0");
+@implementation CAOpenGLLayer
+@end
+
+@interface CALayerContext : NSObject
+@end
+
+@implementation CALayerContext
+@end

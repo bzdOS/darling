@@ -1,19 +1,33 @@
 /* Minimal CoreData stub — exports class pointers needed by AppKit link. */
 
-/* Define symbols so ld64.lld can resolve cross-references.
- * At runtime these are nil; behaviors override with real implementations. */
+#import <Foundation/Foundation.h>
 
-__asm(".globl _OBJC_CLASS_$_NSFetchRequest");
-__asm("_OBJC_CLASS_$_NSFetchRequest: .quad 0");
+@interface NSFetchRequest : NSObject
+@end
 
-__asm(".globl _OBJC_CLASS_$_NSEntityDescription");
-__asm("_OBJC_CLASS_$_NSEntityDescription: .quad 0");
+@implementation NSFetchRequest
+@end
 
-__asm(".globl _OBJC_CLASS_$_NSManagedObjectContext");
-__asm("_OBJC_CLASS_$_NSManagedObjectContext: .quad 0");
+@interface NSEntityDescription : NSObject
+@end
 
-__asm(".globl _OBJC_CLASS_$_NSManagedObjectModel");
-__asm("_OBJC_CLASS_$_NSManagedObjectModel: .quad 0");
+@implementation NSEntityDescription
+@end
 
-__asm(".globl _OBJC_CLASS_$_NSPersistentStoreCoordinator");
-__asm("_OBJC_CLASS_$_NSPersistentStoreCoordinator: .quad 0");
+@interface NSManagedObjectContext : NSObject
+@end
+
+@implementation NSManagedObjectContext
+@end
+
+@interface NSManagedObjectModel : NSObject
+@end
+
+@implementation NSManagedObjectModel
+@end
+
+@interface NSPersistentStoreCoordinator : NSObject
+@end
+
+@implementation NSPersistentStoreCoordinator
+@end
