@@ -62,8 +62,12 @@ link = link.replace(" -Wl,-bind_at_load ", " -Wl,-bind_at_load -Wl,-S ", 1)
 assert " -Wl,-S " in link
 ld = src + "/build-host-tools/ld64/x86_64-apple-darwin20-ld"
 link = link.replace("-fuse-ld=" + [w for w in link.split() if w.startswith("-fuse-ld=")][0][9:], "-fuse-ld=" + ld)
-link = link.replace("-B " + [w for w in link.split() if w.startswith("/") and w.endswith("ld64/src/")][0],
-                    "-B " + src + "/build-host-tools/ld64/")
+# -B swap is conditional: the link line only carries an ld64/src/ -B path when
+# CMake still points the driver at the in-tree cctools linker; with build-host-tools
+# the -B already is <src>/build-host-tools/ld64/ and there is no word to match.
+_bs = [w for w in link.split() if w.startswith("/") and w.endswith("ld64/src/")]
+if _bs:
+    link = link.replace("-B " + _bs[0], "-B " + src + "/build-host-tools/ld64/")
 link = link.replace(" src/external/dyld/libsystem_dyld_firstpass.dylib ", " " + libdyld + " ")
 link = link.replace("src/libsimple-darling/liblibsimple_darling.a",
                     "src/libsimple-darling/CMakeFiles/libsimple_darling.dir/src/lock.c.o")
