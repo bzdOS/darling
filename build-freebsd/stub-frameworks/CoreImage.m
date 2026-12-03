@@ -8,23 +8,25 @@
 
 /* ---- Objective-C class pointers (AppKit link) ---- */
 
-__asm(".globl _OBJC_CLASS_$_CIContext");
-__asm("_OBJC_CLASS_$_CIContext: .quad 0");
+#import <Foundation/Foundation.h>
 
-__asm(".globl _OBJC_METACLASS_$_CIContext");
-__asm("_OBJC_METACLASS_$_CIContext: .quad 0");
+@interface CIContext : NSObject
+@end
 
-__asm(".globl _OBJC_CLASS_$_CIImage");
-__asm("_OBJC_CLASS_$_CIImage: .quad 0");
+@implementation CIContext
+@end
 
-__asm(".globl _OBJC_METACLASS_$_CIImage");
-__asm("_OBJC_METACLASS_$_CIImage: .quad 0");
+@interface CIImage : NSObject
+@end
 
-__asm(".globl _OBJC_CLASS_$_CIDetector");
-__asm("_OBJC_CLASS_$_CIDetector: .quad 0");
+@implementation CIImage
+@end
 
-__asm(".globl _OBJC_METACLASS_$_CIDetector");
-__asm("_OBJC_METACLASS_$_CIDetector: .quad 0");
+@interface CIDetector : NSObject
+@end
+
+@implementation CIDetector
+@end
 
 /* ---- CFStringRef detector constants (dyld audit of Chrome Framework) ----
  * CIDetectorTypeFace, CIDetectorTypeText, CIDetectorAccuracy,
