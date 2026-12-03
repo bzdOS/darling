@@ -2,7 +2,11 @@
 # imageio-run.sh - builds and runs tests/imageio-probe-macho in a live darling process with the deployed ImageIO and AppKit.
 # Prints two lines:
 #   IMAGEIO-DECODE pass|FAIL w= h= want=4x3 count= garbage=<null|obj>   (8-bit PNG decoded, size matches, garbage gives a NULL source)
-#   IMGREP-NULL pass|FAIL rc=<n> canInit=<0|1|none>                     (+[NSBitmapImageRep canInitWithData:] on garbage: NO, no crash, rc=0)
+#   IMGREP-NULL pass|FAIL rc=<n> canInit=<0|1>                          (+[NSBitmapImageRep canInitWithData:] on garbage: NO, no crash, rc=0)
+# When imageio-png-gen.sh succeeds, the probe FIRST decodes the scenario Chrome icon PNG and a generated
+# 1024x1024 8-bit RGBA PNG through the crash chain of the PNG SIGBUS (CGImageSourceCreateImageAtIndex and
+# -[NSImage initWithData:]); their "SCEN-R name=... via=..." lines and a PROVENANCE git_head line land in the
+# log named below, so a SIGBUS there is attributable by grep.
 # Usage: sh build-freebsd/probes/imageio-run.sh [wait-secs]   Env: DARLING_SRC_DIR DARLING_OVERLAY DARLING_BUILD_DIR
 # Only the darlingserver processes this run started are stopped (by pid).
 SRC="${DARLING_SRC_DIR:?}"; BD="${DARLING_BUILD_DIR:?}"; OD="${DARLING_OVERLAY:?}"; WAIT="${1:-90}"
@@ -13,8 +17,9 @@ cleanup() { rm -rf "$W"; }
 trap cleanup EXIT INT TERM HUP
 F1="IMAGEIO-DECODE FAIL"; F2="IMGREP-NULL FAIL"
 [ -d "$SDK_FLAT/usr/include" ] || { echo "$F1 [no flattened SDK]"; echo "$F2 [no flattened SDK]"; exit 1; }
+[ -d "$BD/imageio-png" ] && PNGGOUT=$(sh "$SRC/build-freebsd/probes/imageio-png-gen.sh" 2>/dev/null) || PNGGOUT=""
 clang -target x86_64-apple-macos10.12 -nostdinc -D__DARWIN_ONLY_UNIX_CONFORMANCE=1 -O1 -w \
-	-I"$SRC/tests/vendor/fakesdk" -I"$SDK_FLAT/usr/include" -c "$SRC/build-freebsd/probes/imageio-probe.c" -o "$W/probe.o" &&
+	-I"$SRC/tests/vendor/fakesdk" -I"$SDK_FLAT/usr/include" -I"$BD/imageio-png" -c "$SRC/build-freebsd/probes/imageio-probe.c" -o "$W/probe.o" &&
 ld64.lld -arch x86_64 -platform_version macos 10.12 10.12 -syslibroot "$OD" -Z -o "$SRC/tests/$T" "$W/probe.o" \
 	"$OD/System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO" \
 	"$OD/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit" \
@@ -24,9 +29,12 @@ ld64.lld -arch x86_64 -platform_version macos 10.12 10.12 -syslibroot "$OD" -Z -
 	"$OD/usr/lib/libicucore.A.dylib" "$OD/usr/lib/libSystem.B.dylib" 2>"$W/link.err" \
 	|| { echo "$F1 [build: $(tail -1 "$W/link.err")]"; echo "$F2 [build]"; exit 1; }
 LOG="$BD/imageio-probe-$(date +%m%d-%H%M%S).log"
+{	echo "PROVENANCE git_head=$(cd "$SRC" 2>/dev/null && git rev-parse HEAD 2>/dev/null || echo unknown) onyx2d_overlay=$(md5 -q "$OD/System/Library/PrivateFrameworks/Onyx2D.framework/Versions/A/Onyx2D" 2>/dev/null || echo unknown)"
+	[ -n "$PNGGOUT" ] && echo "$PNGGOUT" | sed 's/^/PROVENANCE /'
+} > "$LOG"
 PRE=" $(pgrep -x darlingserver | tr '\n' ' ') "
 ( sudo timeout -k 5 "$WAIT" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
-	$([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks:private/etc "$BD/launch-dynamic" > "$LOG" 2>&1 & )
+	$([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks:private/etc "$BD/launch-dynamic" >> "$LOG" 2>&1 & )
 i=0; while [ $i -lt "$WAIT" ]; do grep -qa "IMAGEIO-PROBE-DONE\|FATAL signal" "$LOG" 2>/dev/null && break; grep -qa "IMGREP-BEGIN" "$LOG" 2>/dev/null && [ $i -gt 20 ] && break; sleep 1; i=$((i+1)); done
 sleep 2
 for p in $(pgrep -x darlingserver); do case "$PRE" in *" $p "*) ;; *) sudo kill -9 "$p" 2>/dev/null;; esac; done
