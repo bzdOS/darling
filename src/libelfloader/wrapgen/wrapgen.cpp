@@ -316,6 +316,11 @@ void generate_wrapper(std::ofstream& output, const char* soname, const std::set<
 			"\"\\tmovb %al, 176(%rsp)\\n\"\n"
 			"\"\\tleaq L" << sym << "_elfname(%rip), %rdi\\n\"\n"
 			"\"\\tcall ___elf_resolve\\n\"\n"
+			// The jump target must leave %rax before %al is restored:
+			// rax's low byte IS the target's low byte, and restoring the
+			// caller's al directly would redirect the jump. r10 is an
+			// argument-free scratch register in the SysV ABI, safe here.
+			"\"\\tmovq %rax, %r10\\n\"\n"
 			"\"\\tmovq 0(%rsp), %rdi\\n\"\n"
 			"\"\\tmovq 8(%rsp), %rsi\\n\"\n"
 			"\"\\tmovq 16(%rsp), %rdx\\n\"\n"
@@ -332,7 +337,7 @@ void generate_wrapper(std::ofstream& output, const char* soname, const std::set<
 			"\"\\tmovdqu 160(%rsp), %xmm7\\n\"\n"
 			"\"\\tmovb 176(%rsp), %al\\n\"\n"
 			"\"\\taddq $184, %rsp\\n\"\n"
-			"\"\\tjmp *%rax\\n\"\n"
+			"\"\\tjmp *%r10\\n\"\n"
 			"\".section __TEXT,__cstring\\n\"\n"
 			"\"L" << sym << "_elfname:\\n\"\n"
 			"\"\\t.asciz \\\"" << sym << "\\\"\\n\"\n"
