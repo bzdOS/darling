@@ -235,7 +235,11 @@ fi
 
 CLANG_FLAGS="-target x86_64-apple-macos10.10 -nostdinc -w"
 CLANG_FLAGS="${CLANG_FLAGS} -I${ELFCALLS_DIR}"
-CLANG_FLAGS="${CLANG_FLAGS} -I${SDK_FLAT}/usr/include -I${SRC}/tests/vendor/fakesdk"
+# The tree's own OpenGL framework headers must come before tests/vendor/fakesdk:
+# the GL stub block below includes <OpenGL/CGLTypes.h> and <OpenGL/gl.h>, and
+# only these define CGL_EXPORT, CGLError, kCGL* and GLint. The fakesdk copies
+# define the types but not CGL_EXPORT, which fails the GL wrapper's compile.
+CLANG_FLAGS="${CLANG_FLAGS} -I${SDK_FLAT}/usr/include -I${SRC}/src/frameworks/OpenGL/include -I${SRC}/tests/vendor/fakesdk"
 CLANG_FLAGS="${CLANG_FLAGS} -I${SRC}/src/freebsd-shims/missing-headers"
 LD_FLAGS="-arch x86_64 -platform_version macos 10.10 10.10 -syslibroot ${STAGED_OVERLAY} -Z"
 
@@ -266,6 +270,7 @@ for name in ${WRAP_NAMES}; do
 	if [ "${name}" = "GL" ]; then
 		cat >> "${gen_c}" <<'EOF'
 #include <OpenGL/CGLTypes.h>
+#include <OpenGL/gl.h>
 CGL_EXPORT CGLError CGLLockContext(CGLContextObj ctx) { return kCGLNoError; }
 CGL_EXPORT CGLError CGLUnlockContext(CGLContextObj ctx) { return kCGLNoError; }
 CGL_EXPORT CGLError CGLChoosePixelFormat(const CGLPixelFormatAttribute *attribs, CGLPixelFormatObj *pix, GLint *npix) { if (pix) *pix = NULL; if (npix) *npix = 0; return kCGLBadPixelFormat; }
