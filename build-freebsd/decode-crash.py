@@ -286,6 +286,12 @@ def main():
     # crash_dump.c marks a slot it could not read as "(unreadable)", which
     # carries no hex word and so is naturally skipped here; the count of
     # slots that resolved to nothing is reported rather than hidden.
+    # START_STACK_WINDOW_DECODE
+    # The window itself was widened 80 -> 256 words and a second window
+    # ("guest caller stack dump at rbp=...") appended after it, so the
+    # caller frames the widened window exists for resolve LATE in the scan
+    # (the host signal-delivery frames resolve first). The old 40-shown cap
+    # cut exactly those: keep scanning up to 160 resolved words.
     dump = re.search(r"(?:guest )?stack dump at rsp=0x[0-9a-fA-F]+:\n(.*)", text, re.S)
     shown = 0
     if dump:
@@ -295,10 +301,11 @@ def main():
             if r:
                 print(f"  stack {m.group(0)}  {r}")
                 shown += 1
-                if shown >= 40:
+                if shown >= 160:
                     break
             else:
                 unresolved += 1
+    # END_STACK_WINDOW_DECODE
 
     if unresolved:
         print(f"\n{unresolved} of the stack words named no known image "

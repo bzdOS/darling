@@ -12,10 +12,23 @@
 
 #include <stdint.h>
 
-/* Words printed per dump. 80 is the count the unguarded walk this replaced
- * used, and it comfortably holds a Darwin x86_64 frame chain plus the
- * arguments pushed at the faulting call. */
-#define MLDR_STACK_DUMP_WORDS 80
+/* Words printed per dump. 80 was the count the unguarded walk this replaced
+ * used; it comfortably held a Darwin x86_64 frame chain plus the arguments
+ * pushed at the faulting call, but it was measured too short for the
+ * signal-delivery crashes: with rbp-rsp = 0x450 (measured, CFT-SEGV-CALLER-
+ * FRAMES.md) the window [rsp, rsp+632) ends below rbp, so the caller frames
+ * ABOVE rbp never appear in the dump. 256 words reaches 0x800 past rsp,
+ * which covers rbp plus 0x3b0 of caller frames for that measurement. */
+#define MLDR_STACK_DUMP_WORDS 256
+
+/* Words printed by the second crash-handler window, which starts AT rbp and
+ * walks UP into the caller frames. The rsp window above has to cross the
+ * whole signal-delivery region (host libthr + the handler's own frames)
+ * before it reaches the interrupted code; its size is a bet on how deep that
+ * region is in THIS crash. This window starts on the far side of it, so the
+ * caller chain is covered even when the delivery region is deeper than the
+ * rsp window (rbp itself can sit above rsp+0x800 in a wrecked context). */
+#define MLDR_CALLER_DUMP_WORDS 128
 
 /*
  * purpose:  Read one 8-byte word, refusing the read if it would fault.

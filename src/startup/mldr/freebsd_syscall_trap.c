@@ -5788,6 +5788,25 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
     mldr_dump_guarded_stack("guest stack dump at rsp",
                             (uintptr_t)mc->mc_rsp, MLDR_STACK_DUMP_WORDS);
 
+    /* START_CALLER_STACK_WINDOW */
+    /* Contract: the crash handler prints a SECOND guarded window starting at
+     * rbp, walking UP into the caller frames of the interrupted code.
+     * input:  mc->mc_rbp of the fatal ucontext, MLDR_CALLER_DUMP_WORDS words.
+     * output: `guest caller stack dump at rbp=0xADDR:` header plus one
+     *         `[gstack+NNN] 0xVVVV...` line per word (or `(unreadable)`),
+     *         the same shape decode-crash.py already parses.
+     * Why: the rsp window above has to cross the whole host signal-delivery
+     * region before it reaches the interrupted code, and in the measured
+     * rip=0x400000000 crash (rbp-rsp=0x450, CFT-SEGV-CALLER-FRAMES.md) the
+     * old 80-word window ended below rbp, so the caller chain was never
+     * captured. Starting at rbp puts the window on the far side of the
+     * delivery region regardless of how deep rsp sits. Instrumentation for
+     * the crash-log reader, not a diagnosis: it changes no behavior outside
+     * the crash path. */
+    mldr_dump_guarded_stack("guest caller stack dump at rbp",
+                            (uintptr_t)mc->mc_rbp, MLDR_CALLER_DUMP_WORDS);
+    /* END_CALLER_STACK_WINDOW */
+
     /* Chain to the guest's recorded disposition (handler), if any. */
     if ((signo == SIGSEGV || signo == SIGBUS || signo == SIGABRT) &&
         mldr_sat_chain_fatal(signo, info, uctx_void))
