@@ -442,3 +442,54 @@ sh build/ulock-bisect/step.sh halfB2b 600 \
   darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/fork.c \
   libsyscall/mach/mach_init.c
 ```
+
+## Bisect step 13 (new-file dial): both new-in-delta objects emptied + bsd_syscall_table dialled — death persists (new files exonerated)
+
+The two remaining suspects are **new** in the delta (no `95c2e60` blob), so
+they cannot be dialled with `git show`. They were emptied to a one-line comment
+(no symbols) and `bsd_syscall_table.c` was dialled to `95c2e60` (baseline has no
+`[381]`/`[482]` entries, so the link is clean) — the dylib is then as if neither
+new object existed. Relink 27, fresh staging, 600s.
+
+`chrome-wl-newboth.log`:
+```
+DYLIB newboth md5=7cc50deede580e035eb8ac88f1d740bc objects=27 reverted=1
+[darling-mldr] FATAL signal 4 (code=5) at addr=0x183932ee9237
+[launch] GUEST-EXIT pid=19191 status=0x4 t=28s
+WRAPPER_RC=132
+staged md5=7cc50deede580e035eb8ac88f1d740bc installed md5=7cc50deede580e035eb8ac88f1d740bc
+```
+
+md5 moved (`7cc5…`), death is the same `FATAL signal 4` / `WRAPPER_RC=132`
+(t=28s). **Both new files exonerated**: with `mac_syscall.c` and
+`thread_selfusage.c` emptied and `bsd_syscall_table.c` at baseline the death
+persists.
+
+## Bisect state after step 13: every delta object exonerated singly and in groups — the single-object model fails
+
+Dialled-and-cleared across steps 2–13 (each one run, fresh staging): the ulock
+pair (control), `___fork.S`, `mach_init.c`, `error_codes.c`, `simple.c`,
+`file_handle.c`, `workq_kernreturn.c`, `execve.c`, half A (`statfs`,
+`fstatfs`, `getxattr`, `fgetxattr`, `setxattr`, `sem_open`, `shm_open`,
+`sysctl`), half B1 (`sysctl_kern`, `sysctl_sysctl`, `posix_spawn`,
+`bsd_syscall_table`), half B2a (`sigexc`, `for-libelfloader`,
+`dserver-rpc-defs`), half B2b (`fork.c`+`mach_init.c`), and the new-file dial
+(`mac_syscall.c`+`thread_selfusage.c` emptied + `bsd_syscall_table` baseline).
+Every dial changed the dylib md5 and the `FATAL signal 4` / `WRAPPER_RC=132`
+death persisted.
+
+The single-object (and half-group) model therefore does **not** pin the culprit:
+no single delta object, and no half-group, carries the death alone. The next
+decisive test is the **all-baseline** relink — all 25 dialable objects at
+`95c2e60` plus the two new objects emptied (md5 `allbase`, running). If that
+survives >60s (or dies with the pre-refresh signal 11), the death needs several
+current objects at once (an interaction), and the bisect must switch to
+complement-subsets (dial all-but-one). If it still dies signal 4, the regression
+is not in these 27 objects at all (toolchain / non-delta object).
+
+Repro (pattern):
+```
+sh build/ulock-bisect/step.sh newboth 600 \
+  darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
+# (with mac_syscall.c and thread_selfusage.c emptied in the tree first)
+```
