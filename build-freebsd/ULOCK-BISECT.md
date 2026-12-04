@@ -614,8 +614,14 @@ The libsimple object is the strongest lead: the `.prev` dylib exports
 but **not** `_libsimple_lock_lock_slow`, while the current relink exports
 `_libsimple_lock_lock_slow` as a local (`t`) symbol at `0x809a0` — the
 contended-lock slow path entered the dylib only after `.prev`. The MIG
-regeneration adds 268 `___MIG_check__Reply__*` exports and the new-file dial
-removes 6 (`_sys_mac_syscall`, `_sys_thread_selfusage`,
+regeneration adds **265** `___MIG_check__Reply__*` symbols (measured 0 → 265,
+`llvm-nm`), and they are **local (`t`)**, not exports: the exported `T` surface
+goes 1331 → 1332 (net **+1**), while local `t` goes 725 → 1141 (+416). The
+mach_vm object alone carries **22** of the 265 MIG-check symbols and is
+byte-identical between the nov30 snapshot and current (md5 `92fcad0…`), so the
+MIG growth is **not** localized to mach_vm — it is spread across the regenerated
+MIG User/Server objects (task 61, mach_port 40, thread_act 30, …). The new-file
+dial removes 6 (`_sys_mac_syscall`, `_sys_thread_selfusage`,
 `_fork_failed_sockets`, `___darling_fork_failed_consume`,
 `_handle_hv_vmm_present`, `_handle_proc_translated`) — the export surface is
 not the `.prev` surface.
@@ -702,4 +708,101 @@ sh build-freebsd/relink-libsystem-kernel-objs.sh <outdir>   # (no args = curfull
 cp <outdir>/libsystem_kernel.dylib overlay/usr/lib/system/libsystem_kernel.dylib
 sh build-freebsd/chrome-wl-run.sh dial-libsimple 600 MLDR_ABORT_TRACE=1 DYLD_PRINT_SEGMENTS=1
 # staged md5 must equal installed md5; expect FATAL signal 4 / GUEST-EXIT status=0x4 / WRAPPER_RC=132
+```
+
+## Outside the set: prev vs cur dylib diff (content, not mtime)
+
+The mtime lens is exhausted (all three post-`.prev` objects closed: libsimple
+exonerated by dial, mach_vm and `rpc.c` byte-identical to their nov30 copies).
+This section takes the next candidate list from the **content** of the two
+dylibs: `build/mlp-relink/libsystem_kernel.dylib.prev` (md5 `2ad080…`, signal 11)
+vs the current full relink `build/bis-curfull/libsystem_kernel.dylib` (md5
+`aa2f2a…`, signal 4), outside the exonerated set (the 27-object delta of steps
+2–14 + libsimple `lock.c.o`).
+
+### Method
+
+`llvm-nm -S --defined-only` on both dylibs for the symbol sets; a relink of the
+current side with `ld64 -map` (`build/prev-cur-diff/cur.map`) for the
+symbol→object attribution and symbol sizes; then a per-symbol byte compare of
+`__text` (same-size bytes at each symbol's own address in each dylib). Artifacts:
+`build/prev-cur-diff/{prev.nm,cur.nm,cur.map,per-object.csv}`.
+
+### Symbol diff (prev → cur)
+
+| metric | value |
+| --- | --- |
+| defined symbols | prev 2218 → cur 2639 |
+| added | **387** (265 `___MIG_check__Reply__*` + 122 other) |
+| removed | **6** (`_sys_mac_syscall`, `_sys_thread_selfusage`, `_fork_failed_sockets`, `___darling_fork_failed_consume`, `_handle_hv_vmm_present`, `_handle_proc_translated`) |
+| common | 2203 |
+| common, changed address | 2203 (universal — `__text` shifts 0x1610→0xf80; layout, **not** evidence) |
+| common, changed **bytes** | **1940 symbols / 397242 bytes** |
+| exported `T` | 1331 → 1332 (net **+1**) |
+| local `t` | 725 → 1141 (+416, of which 265 MIG-check) |
+
+The ~4-byte diffs in the `.S.o` syscall stubs are the 32-bit relative
+`call`/`jmp` displacements (layout), not code changes; the ranking below counts
+only symbols with >8 differing bytes.
+
+### Attribution: object → changed bytes (non-exonerated, top)
+
+| object | subst bytes | subst syms | note |
+| --- | --- | --- | --- |
+| `emulation.dir/.../darlingserver/src/rpc.c.o` | 119918 | 161 | generated darlingserver RPC wrapper |
+| `libsyscall_64.dir/mach/task-x86_64-User.c.o` | 24529 | 61 | MIG User (61 MIG-check) |
+| `libsyscall_64.dir/mach/mach_port-x86_64-User.c.o` | 14433 | 40 | MIG User (40) |
+| `libsyscall_64.dir/mach/thread_act-x86_64-User.c.o` | 13720 | 30 | MIG User (30) |
+| `libsyscall.dir/wrappers/spawn/posix_spawn.c.o` | 11016 | 63 | non-delta spawn wrapper |
+| `libsyscall_64.dir/mach/mach_host-x86_64-User.c.o` | 10701 | 28 | MIG User (28) |
+| `libsyscall_64.dir/mach/host_priv-x86_64-User.c.o` | 10031 | 23 | MIG User (23) |
+| `libsyscall_64.dir/mach/mach_vm-x86_64-User.c.o` | 9578 | 22 | MIG User (22) — secondary |
+| `libsyscall_64.dir/mach/vm_map-x86_64-User.c.o` | 7599 | 17 | MIG User (17) |
+| `libsyscall.dir/wrappers/libproc/libproc.c.o` | 5231 | 57 | non-delta libproc wrapper |
+
+Crossed out (exonerated, still show diff): `simple.c.o` (8984 B), `obj10.o`
+`posix_spawn.c.o` (3314 B), `execve.c.o` (2857 B), libsimple `lock.c.o`
+(2566 B), `file_handle.c.o` (2037 B), `workq_kernreturn.c.o` (1832 B), and the
+rest of the 23 delta `objN.o`.
+
+### Ranked candidate list (proof per line)
+
+1. **`rpc.c.o`** — 119918 B / 161 syms. Top: `_dserver_rpc_hooks_receive_message`
+   (1957 B), `_dserver_rpc_explicit_kqchan_mach_port_open` (1788 B),
+   `_dserver_rpc_explicit_debug_list_messages` (1751 B). Disassembly of
+   `_dserver_rpc_explicit_checkin` differs (prev `subq $0x148,%rsp` vs cur
+   `subq $0x1b0,%rsp`) — a real recompile, not layout.
+2. **`task-x86_64-User.c.o`** — 24529 B / 61 syms. Top: `_task_swap_exception_ports`
+   (1099 B), `_task_get_exception_ports` (1022 B), `_task_get_exception_ports_info`
+   (905 B).
+3. **`mach_port-x86_64-User.c.o`** — 14433 B / 40 syms. Top:
+   `__kernelrpc_mach_port_peek` (654 B), `__kernelrpc_mach_port_get_attributes`
+   (589 B).
+4. **`thread_act-x86_64-User.c.o`** — 13720 B / 30 syms. Top:
+   `_thread_swap_exception_ports` (1098 B), `_thread_get_exception_ports`
+   (1023 B).
+5. **`posix_spawn.c.o` (wrappers/spawn)** — 11016 B / 63 syms. Top: `_posix_spawn`
+   (1369 B), `_posix_spawnattr_setmacpolicyinfo_np` (779 B).
+6. **`mach_host-x86_64-User.c.o`** — 10701 B / 28 syms. Top: `_host_info`
+   (578 B), `_host_statistics64` (576 B).
+7. **`host_priv-x86_64-User.c.o`** — 10031 B / 23 syms.
+8. **`mach_vm-x86_64-User.c.o`** — 9578 B / 22 syms (secondary; 22 MIG-check in
+   both post-`.prev` snapshots).
+9. **`vm_map-x86_64-User.c.o`** — 7599 B / 17 syms.
+10. **`libproc.c.o`** — 5231 B / 57 syms.
+
+### Verdict
+
+**The diff outside the exonerated set is NOT empty.** The largest content change
+is the generated darlingserver **`rpc.c.o`** (161 functions, ~120 KB), followed
+by the regenerated **MIG User/Server** objects (task, mach_port, thread_act,
+mach_host, host_priv, mach_vm, vm_map). These are the next dial candidates; the
+top of the list is `rpc.c.o`. Fixing is a separate task; this section only
+localizes.
+
+Repro:
+```
+# map + per-symbol byte diff (artifacts in $DARLING_BUILD_DIR/prev-cur-diff):
+sh "$DARLING_BUILD_DIR/prev-cur-diff/cur-link.sh"        # relink cur with -map
+python3 "$DARLING_BUILD_DIR/prev-cur-diff/final.py"      # prints per-object table
 ```
