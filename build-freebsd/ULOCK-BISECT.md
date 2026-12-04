@@ -386,3 +386,59 @@ sh build/ulock-bisect/step.sh halfB1 600 \
   darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c \
   darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
 ```
+
+## Bisect step 11 (half-split B2a): sigexc + for-libelfloader + dserver-rpc-defs dialled — death persists (B2a cleared)
+
+The dialable half of B2 (3 modified files dialled to `95c2e60`, relink 27,
+fresh staging, 600s): `sigexc.c` (linux_premigration/signal),
+`for-libelfloader.c` (linux_premigration/ext), `dserver-rpc-defs.c`
+(linux_premigration/resources).
+
+`chrome-wl-halfB2a.log`:
+```
+DYLIB halfB2a md5=318c7bbbb2ca682cb62e6e71092346cc objects=27 reverted=3
+[darling-mldr] FATAL signal 4 (code=5) at addr=0x3edfd06e9237
+[launch] GUEST-EXIT pid=90649 status=0x4 t=39s
+WRAPPER_RC=132
+staged md5=318c7bbbb2ca682cb62e6e71092346cc installed md5=318c7bbbb2ca682cb62e6e71092346cc
+```
+
+md5 moved (`318c…`), death is the same `FATAL signal 4` / `WRAPPER_RC=132`
+(t=39s). **B2a exonerated**: the culprit is in the last three never-cleared
+objects — `fork.c` (with `mach_init.c` as its link partner), and the two
+new-in-delta objects `mac_syscall.c`, `thread_selfusage.c`.
+
+Repro:
+```
+sh build/ulock-bisect/step.sh halfB2a 600 \
+  darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c \
+  darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/for-libelfloader.c \
+  darling/src/libsystem_kernel/emulation/src/linux_premigration/resources/dserver-rpc-defs.c
+```
+
+## Bisect step 12 (half-split B2b): fork.c + mach_init.c dialled together — death persists (fork.c exonerated)
+
+`fork.c` cannot be dialled alone (step 3 note: `mach_init.c` references
+`__darling_fork_failed_consume`, defined only in current `fork.c`), so the pair
+is dialled together to `95c2e60` (relink 27, fresh staging, 600s).
+
+`chrome-wl-halfB2b.log`:
+```
+DYLIB halfB2b md5=f044ff33e292dde467cd9c9facd511a0 objects=27 reverted=2
+[darling-mldr] FATAL signal 4 (code=5) at addr=0x1c47582e9237
+[launch] GUEST-EXIT pid=7394 status=0x4 t=27s
+WRAPPER_RC=132
+staged md5=f044ff33e292dde467cd9c9facd511a0 installed md5=f044ff33e292dde467cd9c9facd511a0
+```
+
+md5 moved (`f044…`), death is the same `FATAL signal 4` / `WRAPPER_RC=132`
+(t=27s). **`fork.c` exonerated** (with its `mach_init.c` partner). The culprit
+is now narrowed to the two objects that are **new in the delta** and so have no
+`95c2e60` baseline to dial to: `mac_syscall.c` and `thread_selfusage.c`.
+
+Repro:
+```
+sh build/ulock-bisect/step.sh halfB2b 600 \
+  darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/fork.c \
+  libsyscall/mach/mach_init.c
+```
