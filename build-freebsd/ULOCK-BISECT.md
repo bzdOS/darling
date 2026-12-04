@@ -638,3 +638,68 @@ sh build/ulock-bisect/step.sh curfull 600
 cp build/mlp-relink/libsystem_kernel.dylib.prev overlay/usr/lib/system/libsystem_kernel.dylib
 sh build-freebsd/chrome-wl-run.sh prevpair 600 MLDR_ABORT_TRACE=1 DYLD_PRINT_SEGMENTS=1
 ```
+
+## Outside the set: dial of the three non-delta candidates
+
+Each candidate was dialled to its pre-change state and one `chrome-wl-run.sh 600`
+run taken (fresh staging, `MLDR_ABORT_TRACE=1 DYLD_PRINT_SEGMENTS=1`). Verdict
+per dial: death disappears or changes to the `.prev`-like character
+(signal 11 / timeout) => carrier; same signal-4 / RC 132 => exonerated.
+
+### Dial 1 — libsimple `lock.c.o` (PRIME)
+
+Dial: removed the contended-lock slow path from `src/libsimple/src/lock.c`
+(`libsimple_lock_lock_slow` definition and its call site in
+`libsimple_condvar_wait`, replaced by `libsimple_lock_lock`), rebuilt the
+fat `lock.c.o`, relinked curfull (27 delta objects at current + dialled libsimple
+object), installed, fresh staging. Staged md5 matched installed md5.
+
+- DYLIB md5: `5c9ab17ec5616500a5b0036c2e9bfda6` (vs curfull `aa2f2a…`)
+- `[darling-mldr] FATAL signal 4 (code=5) at addr=0x35915aee9237`
+- `[launch] GUEST-EXIT pid=95743 status=0x4 t=48s`
+- `WRAPPER_RC=132`
+- `WRAPPER_DURATION=67s TIMEOUT=600s`
+- staged md5 = installed md5 = `5c9ab17ec5616500a5b0036c2e9bfda6`
+
+Result: death is the **same** signal-4 / RC-132 character (t=48s, comparable to
+the curfull band 26–48s). Removing the slow path did not clear or change the
+death. **libsimple `lock.c.o` is exonerated** as the sole carrier.
+
+### Dial 2 — `mach_vm-x86_64-User.c.o` (MIG regeneration)
+
+No pre-regeneration object is available on hand: the saved
+`build/ulock-bisect/mig-obj-nov30/mach_vm-x86_64-User.c.o` is byte-identical
+to the current object (md5 `92fcad081ea7e349d73a9132fc90ef85`), so a dial
+against it would not change the link. The object is present in the link line
+(`mach_vm-x86_64-User.c.o`) and exports 22 MIG-check symbols in both states.
+Dial not performed (no observable before/after). Secondary candidate only.
+
+### Dial 3 — `darlingserver/src/rpc.c.o`
+
+No pre-change object or source is available: `rpc.c` is produced by the
+`generate-rpc-wrapper` script during the build, and the only copies on hand
+(`build/src/.../rpc.c`, `build/dserver/generated-rpc/src/rpc.c`) are
+byte-identical (md5 `a9367b80f9704b86e0d891e761a9eef3`); emptying the file is
+overwritten by the generator. Dial not performed. Secondary candidate only.
+
+### Verdict of the dial
+
+Prime candidate (libsimple) is exonerated: its dial kept the death in the
+curfull character (signal 4, RC 132). The two secondary candidates could not be
+dialed with the artifacts on hand (no pre-change object). The signal-4 death is
+therefore **not pinned to any of the three** non-delta objects by direct
+measurement; the non-delta-object class (established by the all-baseline refutation
+in step 14) stands, and the next candidate list is taken from the remaining 846
+objects by mtime/cksum against the `.prev` era. The `.prev` dylib itself still
+dies with the different character (signal 11, t=50s, then 600s timeout,
+WRAPPER_RC=124), so the regression remains real and specific to the current
+build content.
+
+Repro (libsimple dial):
+```
+# remove slow path from src/libsimple/src/lock.c, rebuild lock.c.o, then:
+sh build-freebsd/relink-libsystem-kernel-objs.sh <outdir>   # (no args = curfull)
+cp <outdir>/libsystem_kernel.dylib overlay/usr/lib/system/libsystem_kernel.dylib
+sh build-freebsd/chrome-wl-run.sh dial-libsimple 600 MLDR_ABORT_TRACE=1 DYLD_PRINT_SEGMENTS=1
+# staged md5 must equal installed md5; expect FATAL signal 4 / GUEST-EXIT status=0x4 / WRAPPER_RC=132
+```
