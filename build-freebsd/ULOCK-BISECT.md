@@ -1376,3 +1376,120 @@ All non-fatal addresses are balanced lock/unlock. Fatal lock 0x3051f60047a0 has 
 
     grep -n "ULOCK-OP\|ULOCK-RECURSIVE\|fatal stack" "$DARLING_BUILD_DIR/chrome-wl-ulockophist2.log"
     # disassemble ChromeFW at 0x8eedc0, 0x8eee10, 0x161ce0 with llvm-objdump -d --start-address=... --stop-address=...
+## ulock first-call return path
+
+### Scope
+
+Branch `task/ulock-first-return` (base: local `pr-arm64` at `f05f93bce`). Static analysis only, no runs, no fix. Uses the existing `chrome-wl-ulockophist2.log` and `llvm-objdump` disassembly of the Chrome framework image.
+
+### (1) 0x8eee10 init path from `jne 0x8eee89` to all exits
+
+Disassembly (`llvm-objdump -d --start-address=0x8eee10 --stop-address=0x8eef60`):
+
+    8eee10: pushq %rbp; movq %rsp,%rbp; pushq %rbx; pushq %rax
+    8eee16: leaq 0xf777983(%rip),%rdi          ## 0x100667a0 lock word
+    8eee1d: callq 0xdbbf002                    ## os_unfair_lock_trylock stub
+    8eee22: testb %al,%al
+    8eee24: je 0x8eeedf                        ## trylock failed -> slow path
+    8eee2a: cmpb $0x1,0xf777973(%rip)          ## 0x100667a4 guard byte
+    8eee31: jne 0x8eee89                       ## guard != 1 -> init path (first call)
+    ; fast path (guard == 1): PRNG update, then unlock+ret
+    8eee33: movq 0xf777976(%rip),%rax          ## 0x100667b0
+    8eee3a: leaq 0xf77795f(%rip),%rdi          ## lock 0x100667a0
+    8eee41: movq 0xf777960(%rip),%rcx          ## 0x100667a8
+    ...
+    8eee7b: callq 0xdbbeffc                    ## os_unfair_lock_unlock stub
+    8eee80: movl %ebx,%eax
+    8eee82: addq $0x8,%rsp; popq %rbx; popq %rbp
+    8eee88: retq                               ## EXIT A (fast path)
+
+    ; init path (guard != 1), entered at 0x8eee89
+    8eee89: xorps %xmm0,%xmm0
+    8eee8c: movups %xmm0,0xf777915(%rip)       ## zero 0x100667a8/0x100667b0
+    8eee93: leaq -0x10(%rbp),%rdi
+    8eee97: movq $0x0,(%rdi)
+    8eee9e: movl $0x8,%esi
+    8eeea3: callq 0xdbbf2f6                    ## stub (getentropy/random-read, 8 bytes)
+    8eeea8: testl %eax,%eax
+    8eeeaa: jne 0x8eeef0                       ## error -> trap path
+    8eeeac: leaq -0x10(%rbp),%rdi
+    8eeeb0: movq (%rdi),%rax
+    8eeeb3: movq %rax,0xf7778ee(%rip)          ## store to 0x100667a8
+    8eeeba: movq $0x0,(%rdi)
+    8eeec1: movl $0x8,%esi
+    8eeec6: callq 0xdbbf2f6                    ## stub (second 8 bytes)
+    8eeecb: testl %eax,%eax
+    8eeecd: jne 0x8eeef3                       ## error -> trap path
+    8eeecf: movq -0x10(%rbp),%rax
+    8eeed3: movb $0x1,0xf7778ca(%rip)          ## set guard 0x100667a4 = 1
+    8eeeda: jmp 0x8eee3a                       ## -> PRNG+unlock+ret (EXIT A)
+
+    ; slow path (trylock failed)
+    8eeedf: leaq 0xf7778ba(%rip),%rdi          ## lock 0x100667a0
+    8eeee6: callq 0x161ce0                     ## spin-then-blocking lock helper
+    8eeeeb: jmp 0x8eee2a                       ## recheck guard
+
+    ; error traps
+    8eeef0: cc
+    8eeef1: ud2                                ## EXIT T1 (trap, no ret, no unlock)
+    8eeef3: cc
+    8eeef4: ud2                                ## EXIT T2 (trap, no ret, no unlock)
+
+All exits of 0x8eee10:
+
+| exit | pc | kind | passes unlock 0x8eee7b? | reachable on first call (guard was 0)? |
+|---|---:|---|---|---|
+| A | 0x8eee88 `retq` | normal return | yes (0x8eee7b on fast PRNG path) | yes, via init path `0x8eee89 -> ... -> 0x8eeeda jmp 0x8eee3a -> 0x8eee7b unlock -> 0x8eee88 ret` |
+| T1 | 0x8eeef1 `ud2` | trap | no | only if 0xdbbf2f6 returns error (jne 0x8eeeaa) |
+| T2 | 0x8eeef4 `ud2` | trap | no | only if second 0xdbbf2f6 returns error (jne 0x8eeecd) |
+
+There is no other `ret` in 0x8eee10..0x8eeef6. The slow path (0x8eeedf) does not return; it loops back to 0x8eee2a.
+
+### First-call return (guard byte was 0)
+
+Evidence: op-history shows `first_caller=0x3051e688ce22` (ChromeFW+0x8eee22) as the acquirer and no `ULOCK-OP op=unlock` for 0x3051f60047a0 in 202 ops; lock word at abort `0000000100000307 ... ok=1111 rdi=0x307`. The fatal stack shows the re-entry reached 0x8eee10 again (frame5 0x8eeeeb is inside 0x8eee10 slow path) and blocked in 0x161ce0.
+
+For the first call, guard byte at 0x100667a4 was 0, so control went `0x8eee31 jne 0x8eee89` -> init path. The init path sets guard to 1 (`0x8eeed3 movb $0x1,0xf7778ca(%rip)`) and jumps to `0x8eee3a`, which computes PRNG, reloads lock `rdi=0x100667a0` at 0x8eee3a, calls unlock stub at `0x8eee7b callq 0xdbbeffc`, then falls through to EXIT A `0x8eee88 retq`.
+
+A normal return from 0x8eee10 is therefore only possible through EXIT A, which *does* pass through unlock 0x8eee7b. The traps T1/T2 do not return. That contradicts "returned without unlock" unless: (a) the 0xdbbeffc stub did not perform `os_unfair_lock_unlock` on the lock (wrong stub binding / different symbol), or (b) control never reached 0x8eee7b because of an abnormal/non-return exit not visible as ud2 in this range, or (c) the return path went through 0x8eee7b but the unlock was elided by a non-instrumented implementation — ruled out by op-history (a) for `os_unfair_lock_unlock*` entry points, but *not* for a stub that jumps somewhere else. The disassembly shows `callq 0xdbbeffc <dyld_stub_binder+...>` (a stub), not a direct call to the instrumented unlock; stub target resolution is not proven here.
+
+**Output:** the init path's normal exit is EXIT A through unlock 0x8eee7b (cited above). A no-unlock normal return is not present in 0x8eee10's own control flow; the remaining candidate is stub `0xdbbeffc` target / binding.
+
+### (2) 0x8eedc0: what it does with two returns, who calls it
+
+Disassembly:
+
+    8eedc0: pushq %rbp; movq %rsp,%rbp; pushq %rbx; pushq %rax
+    8eedc6: callq 0x8eee10          ; first call
+    8eedcb: movl %eax,%ebx          ; save low 32 bits of 1st return
+    8eedcd: shlq $0x20,%rbx         ; move to high half
+    8eedd1: callq 0x8eee10          ; second call
+    8eedd6: movq 0xe8b433b(%rip),%rcx  ## 0xf1a3118
+    8eeddd: xorl %edx,%edx
+    8eeddf: subq (%rcx),%rdx
+    8eede2: movl %eax,%eax          ; zero-extend low 32 bits of 2nd return
+    8eede4: orq %rbx,%rax           ; pack: (ret1<<32) | ret2_low32
+    8eede7: movabsq $0x3fffffffff,%rcx
+    8eedf1: andq %rax,%rcx
+    8eedf4: andq %rdx,%rcx
+    ...
+    8eee04: orq %rcx,%rax
+    8eee07: addq $0x8,%rsp; popq %rbx; popq %rbp; retq
+
+It calls 0x8eee10 twice and packs the two 32-bit results into one 64-bit value (`ret1<<32 | ret2`), mixes with a value loaded from `*0xf1a3118` and masks, then returns. This matches a 64-bit random/value generator composed from two 32-bit outputs.
+
+Caller: fatal stack frame7 is `0x3051e7681f95` (ChromeFW+0x16e3f95 in the 0x3051e5f9e000 image). `nm --defined-only` shows only `_ChromeMain` for this stripped ChromeFW; no symbol maps near 0x16e3f95. The log provides no deeper named frame above frame7..12 (all `<unknown>` in ChromeFW). **I cannot name the caller of 0x8eedc0 from available log/symbol evidence; I do not guess.**
+
+### Verdict
+
+- 0x8eee10 normal exit is only EXIT A at 0x8eee88, and EXIT A passes through unlock stub call at 0x8eee7b before returning. No no-unlock normal return exists in 0x8eee10 control flow.
+- First call took init path (guard 0) and, if it returned normally, must have passed 0x8eee7b. Combined with op-history (a) showing no `os_unfair_lock_unlock` entry for 0x3051f60047a0 and lock word still owned, the remaining suspect is the `0xdbbeffc` stub target/binding (not the 0x8eee10 control flow). This step names the control-flow fact; stub target resolution is the next lens.
+- 0x8eedc0 packs two 0x8eee10 32-bit results into one 64-bit value. Its caller above ChromeFW+0x16e3f95 is unnamed in stripped symbols and unmapped in log; not guessed.
+
+### Repro
+
+    llvm-objdump -d --start-address=0x8eee10 --stop-address=0x8eef60 \
+      "$CHROME_FW/Versions/154.0.8029.0/Google Chrome for Testing Framework"
+    llvm-objdump -d --start-address=0x8eedc0 --stop-address=0x8eee10 \
+      "$CHROME_FW/Versions/154.0.8029.0/Google Chrome for Testing Framework"
+    grep -n "ULOCK-OP\|ULOCK-RECURSIVE\|fatal stack" "$DARLING_BUILD_DIR/chrome-wl-ulockophist2.log"
