@@ -1043,3 +1043,107 @@ llvm-objdump -d --start-address=0x8230 --stop-address=0x8240 "$D"
 # 3. anchor run that produces the log:
 sh "$DARLING_BUILD_DIR/ulock-bisect/step.sh" curfull2 600
 ```
+
+## ulock caller chain
+
+### Full fatal stack (anchor `chrome-wl-curfull2.log`)
+
+```
+[darling-mldr] fatal stack: signal=4 rip=0x65d5aaeb237 addr=0x65d5aaeb237
+[darling-mldr]   at libsystem_platform.dylib+0x8237 rip=0x65d5aaeb237
+[darling-mldr]   at libsystem_platform.dylib+0x257a rip=0x65d5aae557a
+[darling-mldr]   at libsystem_platform.dylib+0x2814 rip=0x65d5aae5814
+[darling-mldr]   at 0x65d5b8dfe42 <unknown> rip=0x65d5b8dfe42
+[darling-mldr]   at 0x65d5c06ceeb <unknown> rip=0x65d5c06ceeb
+[darling-mldr]   at 0x65d5c06cdd6 <unknown> rip=0x65d5c06cdd6
+[darling-mldr]   at 0x65d5ce61f95 <unknown> rip=0x65d5ce61f95
+[darling-mldr]   at 0x65d5cfe1286 <unknown> rip=0x65d5cfe1286
+[darling-mldr]   at 0x65d5cfe087e <unknown> rip=0x65d5cfe087e
+[darling-mldr]   at 0x65d5d8a8b91 <unknown> rip=0x65d5d8a8b91
+[darling-mldr]   at 0x65d5d8a89d2 <unknown> rip=0x65d5d8a89d2
+[darling-mldr]   at 0x65d5d8a8567 <unknown> rip=0x65d5d8a8567
+[darling-mldr]   at dyld+0x50f43 rip=0x828a22f43
+[darling-mldr]   at dyld+0x5129f rip=0x828a2329f
+[darling-mldr]   at dyld+0x36c54 rip=0x828a08c54
+[darling-mldr]   at dyld+0x32e24 rip=0x828a04e24
+[darling-mldr]   at dyld+0x32f39 rip=0x828a04f39
+[darling-mldr]   at dyld+0xa460 rip=0x8289dc460
+[darling-mldr]   at dyld+0x27511 rip=0x8289f9511
+[darling-mldr]   at libdyld.dylib+0x45f6 rip=0x65d5a9d55f6
+[darling-mldr]   at libdyld.dylib+0x448f rip=0x65d5a9d548f
+[darling-mldr]   at 0x82774679c <unknown> rip=0x82774679c
+[darling-mldr]   at libdyld.dylib+0xf9c1 rip=0x65d5a9e09c1
+[darling-mldr]   at 0x1 <unknown> rip=0x1
+```
+
+The same `+0x8237`/`+0x257a`/`+0x2814` frame set is reproduced by the curfull and allbase runs (three runs, three ASLR slides, one offset). The vmmap in the log maps every `0x65d5b8dfe42`..`0x65d5d8a8567` frame into the Chrome framework image at base `0x65d5b77e000`.
+
+### Per-frame symbolization (nearest symbol at or below offset, `llvm-nm --numeric-sort`)
+
+MD5 identity of the staged vs installed images used for symbolization:
+- `libsystem_platform.dylib` (staged == installed): `87f8705f5adfba1559b6ebbe562a45dc`
+- `dyld` (staged == installed): `b8df2a76420adc9c6bfbc36282cdc6f5`
+- `libdyld.dylib` (staged == installed): `fe6134f1efd662c7dbb8cbe7cf9a2945`
+- Chrome framework (single copy, no staged twin): `300eea749d6b20f379726418c7145146`
+
+| frame | module | offset | symbol (llvm-nm) | delta |
+|---|---|---|---|---|
+| 1 | libsystem_platform | 0x8237 | `__os_unfair_lock_recursive_abort` | +0x7 (ud2) |
+| 2 | libsystem_platform | 0x257a | `__os_unfair_lock_lock_slow` | +0xfa |
+| 3 | libsystem_platform | 0x2814 | `_os_unfair_lock_lock_with_options` | +0xc4 |
+| 4 | Chrome framework | 0x161e42 | `_ChromeMain` (only defined text symbol) | +0x15de62 |
+| 5 | Chrome framework | 0x8eeeeb | `_ChromeMain` | +0x8eaf0b |
+| 6 | Chrome framework | 0x8eedd6 | `_ChromeMain` | +0x8eadf6 |
+| 7 | Chrome framework | 0x16e3f95 | `_ChromeMain` | +0x16dffb5 |
+| 8 | Chrome framework | 0x1863286 | `_ChromeMain` | +0x185f2a6 |
+| 9 | Chrome framework | 0x186287e | `_ChromeMain` | +0x185e89e |
+| 10 | Chrome framework | 0x212ab91 | `_ChromeMain` | +0x2126bb1 |
+| 11 | Chrome framework | 0x212a9d2 | `_ChromeMain` | +0x21269f2 |
+| 12 | Chrome framework | 0x212a567 | `_ChromeMain` | +0x2126587 |
+| 13 | dyld | 0x50f43 | `ImageLoaderMachO::doModInitFunctions` | +0x713 |
+| 14 | dyld | 0x5129f | `ImageLoaderMachO::doInitialization` | +0x3f |
+| 15 | dyld | 0x36c54 | `ImageLoader::recursiveInitialization` | +0x394 |
+| 16 | dyld | 0x32e24 | `ImageLoader::processInitializers` | +0x134 |
+| 17 | dyld | 0x32f39 | `ImageLoader::runInitializers` | +0x89 |
+| 18 | dyld | 0xa460 | `dyld::runInitializers` | +0x60 |
+| 19 | dyld | 0x27511 | `_dlopen_internal` | +0x501 |
+| 20 | libdyld | 0x45f6 | `dlopen_internal` | +0x136 |
+| 21 | libdyld | 0x448f | `_dlopen` | +0x1f |
+| 22 | (unknown module) | 0x82774679c | (no vmmap entry captured) | — |
+| 23 | libdyld | 0xf9c1 | `_start` | +0x1 |
+| 24 | (unknown) | 0x1 | (no module) | — |
+
+The Chrome framework is stripped: `llvm-nm --defined-only` reports only three text symbols (`_ChromeMain`, `_ChromeAppModeStart_v8`, `_ChromeWebAppShortcutCopierMain`), so frames 4-12 cannot be named below `_ChromeMain`; the offsets are too large for that to be meaningful. The death is therefore not pinned to a named guest symbol by Step 1 alone.
+
+### Lock history (one instrumented run, `chrome-wl-ulockhist.log`)
+
+Instrumented build: `libsystem_platform.dylib` rebuilt from `src/external/libplatform/src/os/lock.c` with an acquirer-tracking table (record on lock, clear on unlock) and a `ULOCK-RECURSIVE` diagnostic printed to stderr before the ud2. Staged == installed md5 `3d0f262700a99bef61fb15b998df3bb7`. Death character preserved:
+
+    [darling-mldr] FATAL signal 4 (code=5) at addr=0x1aea020eb187
+    [launch] GUEST-EXIT pid=78017 status=0x4 t=27s
+    WRAPPER_RC=132
+
+Instrumented stderr line captured in the log:
+
+    ULOCK-RECURSIVE lock=0x1aea12f647a0 self=0x307 first_caller=0x1aea037ece22 current_caller=0x1aea020e5d39
+
+Interpretation:
+- the lock word is owned by thread `0x307` when the same thread re-enters `_os_unfair_lock_lock_slow` (rdi=0x307, the recursive-abort argument);
+- `first_caller=0x1aea037ece22` is the return address recorded at the first successful acquisition, i.e. the site that took the lock and did not release it. In the Chrome framework (base `0x1aea02efe000`) that is offset `0x8eee22`, inside the function beginning at `0x8eee10` (the `os_unfair_lock_lock` call is the `callq` at `0x8eee1d`, return address `0x8eee22`);
+- `current_caller=0x1aea020e5d39` is `libsystem_platform`'s own `_os_unfair_lock_lock_with_options+0xc9` (the caller of the slow path), not a guest site;
+- no intervening `_os_unfair_lock_unlock` cleared the entry for this lock address, so the first acquisition was never released before the recursive re-lock.
+
+### Verdict
+
+Step 1 alone does not name a guest symbol: the Chrome framework is stripped and frames 4-12 resolve only to `_ChromeMain`. The lock history (Step 2) supplies the missing fact: the lock is first acquired by the function at Chrome-framework offset `0x8eee10` (call site `0x8eee1d`, return `0x8eee22`), thread `0x307`, lock `0x1aea12f647a0`, and is re-locked by the same thread without an intervening unlock, producing `__os_unfair_lock_recursive_abort+0x7` (ud2 at `libsystem_platform+0x8237`). That function is also the one whose return address `0x8eeeeb` appears as frame 5 of the fatal stack, i.e. the recursive lock and the abort are in the same Chrome initializer path. The guest site is therefore localized to Chrome-framework offset `0x8eee10` (unnamed in the stripped binary); naming it beyond that offset requires an unstripped Chrome build or symbol file, which is not on hand.
+
+### Repro
+
+    # Step 1 symbolization on the anchor log:
+    #   fatal stack at sed -n '15194,15218p' chrome-wl-curfull2.log
+    # md5 identity:
+    md5 "$DARLING_OVERLAY/usr/lib/system/libsystem_platform.dylib" "$DARLING_BUILD_DIR/gui/staged-overlay/usr/lib/system/libsystem_platform.dylib"
+    # Step 2 instrumented run:
+    #   libsystem_platform rebuilt from lock.c with acquirer tracking; staged md5 3d0f2627...
+    sh "$DARLING_SRC_DIR/build-freebsd/chrome-wl-run.sh" ulockhist 300 MLDR_ABORT_TRACE=1 DYLD_PRINT_SEGMENTS=1
+    #   expect ULOCK-RECURSIVE line and FATAL signal 4 / GUEST-EXIT status=0x4 / WRAPPER_RC=132
