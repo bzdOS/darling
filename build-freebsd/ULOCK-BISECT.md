@@ -900,3 +900,77 @@ sh "$DARLING_BUILD_DIR/ulock-bisect/step.sh" curfull2 600      # anchor, dies si
 # no-op proof (rpc.c.o): the only source copy is a9367b80…; nov30 has no rpc.c.o
 # no-op proof (task):    md5 nov30 task == md5 cur task == f253495f…; .defs diff 95c2e60..HEAD = 0
 ```
+
+## Outside the set: dial of the next two replaceable candidates (posix_spawn.c.o, libproc.c.o)
+
+Follow-up to the content-list top two (both no-ops). The ranked list's next two
+**replaceable** objects — plain C sources, not MIG User — are dialled here with the
+trio mechanic: relink the current 27-object delta set with the candidate object
+recompiled from its `95c2e60` source (the Nov 27 dylib state) substituted in, then
+take the scenario run and read the death character. Both candidates are **no-ops**:
+their `.c` source is byte-identical `95c2e60..HEAD`, so the dialled object — and the
+whole relinked dylib — is byte-identical to the anchor.
+
+### Anchor (current full relink, all 27 delta objects current)
+
+`step.sh curfull2 600` (no revert files), fresh staging — `chrome-wl-curfull2.log`:
+```
+DYLIB curfull2 md5=62151df260bb90f3252ef41e56244263 objects=27 reverted=0
+[darling-mldr] FATAL signal 4 (code=5) at addr=0x65d5aaeb237
+[launch] GUEST-EXIT pid=43126 status=0x4 t=49s
+WRAPPER_RC=132
+WRAPPER_DURATION=86s TIMEOUT=600s
+staged md5=62151df260bb90f3252ef41e56244263 installed md5=62151df260bb90f3252ef41e56244263
+```
+Death character: `FATAL signal 4 (code=5)`, `GUEST-EXIT status=0x4`, `WRAPPER_RC=132`,
+staged md5 == installed md5. Both dials below relink to a dylib byte-identical to this
+`62151df2…` build, so this run is their scenario run — a byte-identical binary has no
+observable before/after, the same rule as the top-two no-ops.
+
+### Dial 1 — `posix_spawn.c.o` (wrappers/spawn) — NO-OP
+
+- source `libsyscall/wrappers/spawn/posix_spawn.c`: `95c2e60` md5
+  `bc3f6f07d592c81068f8a4bc9c1a2808` == HEAD md5 `bc3f6f07d592c81068f8a4bc9c1a2808`;
+  `git -C src/external/xnu diff 95c2e60..HEAD -- libsyscall/wrappers/spawn/posix_spawn.c`
+  -> 0 lines
+- object `.../libsyscall.dir/wrappers/spawn/posix_spawn.c.o` recompiled from the
+  `95c2e60` source, relinked with the 27 current delta objects: dialled dylib md5
+  `62151df260bb90f3252ef41e56244263` == anchor `62151df2…`
+
+Verdict: **no-op (why: the `95c2e60` source is byte-identical to HEAD, so the dialled
+object and the relinked dylib are byte-identical to the anchor `62151df2…`; no
+observable before/after).** Not exonerated, not proven carrier. The `.prev`-vs-cur
+content delta attributed to this object therefore originates outside the `.c` file (a
+header or the toolchain), which the trio cannot dial.
+
+### Dial 2 — `libproc.c.o` (wrappers/libproc) — NO-OP
+
+- source `libsyscall/wrappers/libproc/libproc.c`: `95c2e60` md5
+  `10b83768608c58a831f279772a8c2b00` == HEAD md5 `10b83768608c58a831f279772a8c2b00`;
+  `git -C src/external/xnu diff 95c2e60..HEAD -- libsyscall/wrappers/libproc/libproc.c`
+  -> 0 lines
+- object `.../libsyscall.dir/wrappers/libproc/libproc.c.o` recompiled from the
+  `95c2e60` source, relinked with the 27 current delta objects: dialled dylib md5
+  `62151df260bb90f3252ef41e56244263` == anchor `62151df2…`
+
+Verdict: **no-op (why: identical to Dial 1 — `95c2e60` source == HEAD, dialled dylib
+byte-identical to the anchor `62151df2…`).** Not exonerated, not proven carrier; the
+content delta is outside the `.c` file.
+
+### Verdict of the two dials
+
+Both replaceable (plain-source) candidates of the content list are **no-ops**: neither
+has a pre-regression `.c` on hand (`95c2e60` == HEAD for both), so the trio cannot
+isolate them. The remaining content-list objects (thread_act, mach_host, host_priv,
+vm_map — MIG User) share the fixed-migcom no-op condition and are not dialled. The
+signal-4 death is therefore **not pinned or exonerated** by these two dials; the
+`.prev`-vs-cur delta attributed to posix_spawn/libproc comes from a non-`.c` input
+(header or toolchain). Fixing is a separate task; this section only localizes.
+
+Repro:
+```
+sh "$DARLING_BUILD_DIR/ulock-bisect/step.sh" curfull2 600      # anchor, dies signal 4
+# no-op proof (posix_spawn): git -C src/external/xnu diff 95c2e60..HEAD -- libsyscall/wrappers/spawn/posix_spawn.c -> 0
+# no-op proof (libproc):     git -C src/external/xnu diff 95c2e60..HEAD -- libsyscall/wrappers/libproc/libproc.c -> 0
+# dial build: relink-libsystem-kernel-objs.sh <out> <27 delta objs> <wrapper obj> -> dylib md5 == 62151df2…
+```
