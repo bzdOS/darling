@@ -1147,3 +1147,100 @@ Step 1 alone does not name a guest symbol: the Chrome framework is stripped and 
     #   libsystem_platform rebuilt from lock.c with acquirer tracking; staged md5 3d0f2627...
     sh "$DARLING_SRC_DIR/build-freebsd/chrome-wl-run.sh" ulockhist 300 MLDR_ABORT_TRACE=1 DYLD_PRINT_SEGMENTS=1
     #   expect ULOCK-RECURSIVE line and FATAL signal 4 / GUEST-EXIT status=0x4 / WRAPPER_RC=132
+## ulock op-history
+
+### Instrumentation
+
+Branch `task/ulock-op-history` (base: local `pr-arm64` at `4ba0e1e58`). Extended the `ulockhist` acquirer table in `src/external/libplatform/src/os/lock.c` to log every `os_unfair_lock_lock/lock_with_options/trylock/unlock` (and `_no_tsd` variants) to stderr as:
+
+    ULOCK-OP op=<op> addr=<addr> tid=<tid> caller=<caller>
+
+Logging uses async-signal-safe `write(2)` (not `fprintf`) because stdio locks deadlock inside lock-path instrumentation. The `ULOCK-RECURSIVE` line (first_caller/current_caller) is retained. Built into `libsystem_platform.dylib`, staged == overlay md5 `3c3fadcb090d70006055175984c263d9`.
+
+### One instrumented run
+
+    env DARLING_SRC_DIR="$DARLING_SRC_DIR" DARLING_OVERLAY="$DARLING_OVERLAY" DARLING_BUILD_DIR="$DARLING_BUILD_DIR" \
+        CHROME_APP="$CHROME_APP" \
+        XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" DARLING_GUEST_EXPOSE="$XDG_RUNTIME_DIR" \
+        sh "$DARLING_SRC_DIR/build-freebsd/chrome-wl-run.sh" ulockophist2 300 MLDR_ABORT_TRACE=1 DYLD_ABORT_TRACE=1 DYLD_PRINT_SEGMENTS=1
+
+Log: `$DARLING_BUILD_DIR/chrome-wl-ulockophist2.log` (not committed; build artifact). Death character preserved:
+
+    [darling-mldr] FATAL signal 4 (code=5) at addr=0x3051e52eb1a7
+    [launch] GUEST-EXIT pid=63912 status=0x4 t=27s
+    WRAPPER_RC=132
+    WRAPPER_DURATION=77s TIMEOUT=300s
+
+`md5 staged==installed` (same path after copy): `3c3fadcb090d70006055175984c263d9`. Git head recorded in log provenance: `a47dbcfb184c3dd7eb33868ee1b908ed411617a3` (pre-ff-merge base; instrumented dylib built from this task branch's libplatform commit, see repro).
+
+### Full op sequence on fatal lock `0x3051f60047a0` (thread 0x307)
+
+Every `ULOCK-OP` line for addr `0x3051f60047a0` in the log, in order (grep `f60047a0`):
+
+    15360:ULOCK-OP op=trylock addr=0x00003051f60047a0 tid=0x0000000000000307 caller=0x00003051e688ce22
+    15361:ULOCK-OP op=trylock addr=0x00003051f60047a0 tid=0x0000000000000307 caller=0x00003051e688ce22
+    15362:ULOCK-OP op=trylock addr=0x00003051f60047a0 tid=0x0000000000000307 caller=0x00003051e60ffd05
+    15363:ULOCK-OP op=trylock addr=0x00003051f60047a0 tid=0x0000000000000307 caller=0x00003051e60ffd05
+    15364:ULOCK-OP op=trylock addr=0x00003051f60047a0 tid=0x0000000000000307 caller=0x00003051e60ffd05
+    15365:ULOCK-OP op=trylock addr=0x00003051f60047a0 tid=0x0000000000000307 caller=0x00003051e60ffd05
+    15366:ULOCK-OP op=trylock addr=0x00003051f60047a0 tid=0x0000000000000307 caller=0x00003051e60ffd05
+    15367:ULOCK-OP op=trylock addr=0x00003051f60047a0 tid=0x0000000000000307 caller=0x00003051e60ffd05
+    15368:ULOCK-OP op=trylock addr=0x00003051f60047a0 tid=0x0000000000000307 caller=0x00003051e60ffd05
+    15369:ULOCK-OP op=trylock addr=0x00003051f60047a0 tid=0x0000000000000307 caller=0x00003051e60ffd05
+    15370:ULOCK-OP op=lock    addr=0x00003051f60047a0 tid=0x0000000000000307 caller=0x00003051e60ffe42
+    15371:ULOCK-RECURSIVE lock=0x3051f60047a0 self=0x307 first_caller=0x3051e688ce22 current_caller=0x3051e52e5db7
+
+No `ULOCK-OP op=unlock addr=0x00003051f60047a0 ...` appears anywhere in the log (grep count for that addr is exactly the 12 lines above + stack/memory dump mentions of the value). There are 202 `ULOCK-OP` lines total in the log; all others are on different lock addresses and show balanced lock/unlock pairs.
+
+### Caller symbolization (Chrome framework base 0x3051e5f9e000)
+
+| op | caller | Chrome fw offset | note |
+|---|---|---:|---|
+| trylock | 0x3051e688ce22 | 0x8eee22 | same init site as prior `ulockhist` first_caller (ChromeFW+0x8eee10, call at 0x8eee1d) |
+| trylock | 0x3051e60ffd05 | 0x3201d05 | 8x, same thread |
+| lock (recursive) | 0x3051e60ffe42 | 0x161e42 | fatal-stack frame 4; enters slow path -> ud2 |
+
+Fatal stack (verbatim):
+
+    [darling-mldr] fatal stack: signal=4 rip=0x3051e52eb1a7 addr=0x3051e52eb1a7
+    [darling-mldr]   at libsystem_platform.dylib+0x81a7 rip=0x3051e52eb1a7
+    [darling-mldr]   at libsystem_platform.dylib+0x2ac0 rip=0x3051e52e5ac0
+    [darling-mldr]   at libsystem_platform.dylib+0x2db7 rip=0x3051e52e5db7
+    [darling-mldr]   at 0x3051e60ffe42 <unknown> rip=0x3051e60ffe42
+    [darling-mldr]   at 0x3051e688ceeb <unknown> rip=0x3051e688ceeb
+    [darling-mldr]   at 0x3051e688cdd6 <unknown> rip=0x3051e688cdd6
+    ...
+
+`+0x81a7` in this instrumented build is `__os_unfair_lock_recursive_abort+0x7` (`nm` shows `__os_unfair_lock_recursive_abort` at 0x81a0); the ud2/signal-4/code=5 character is preserved.
+
+### Verdict (lens selection)
+
+**(a) Honest recursion in Chrome init code as it executes on Darling — supported.** Evidence: the full op history for the fatal lock shows only `trylock`/`lock` from the same thread (0x307) and **no `unlock`** of that address in the entire 202-op log. The recursive `lock` comes from ChromeFW+0x161e42, while the first acquisition recorded for the lock is ChromeFW+0x8eee22 (the previously identified init site). The lock word remains owned by tid 0x307 at abort time (`lock word @0x3051f60047a0: 0000000100000307 ... ok=1111 rdi=0x307`). This rules out an unlock that happened but was missed by this instrumentation *inside this libsystem_platform image* (every lock/unlock entry point in os_unfair_lock is instrumented).
+
+**(b) Unlock missed by instrumentation (second unlock copy in another module) — not supported by this run.** No unlock for 0x3051f60047a0 observed; if another module unlocked the lock word directly, the lock word would not still be owned by 0x307. It is still owned.
+
+**(c) Lock-word address collision / reuse — not supported by this run.** No unlock/relock cycle on the address; the address is first seen as trylock by 0x8eee22 and stays owned until recursive abort. No evidence of address reuse.
+
+Next step (not done here): explain why Chrome init re-enters the 0x8eee10/0x161e42 path on the same lock under Darling (dyld init order / re-entry / run-once guard behavior) — fix-lens, separate task.
+
+### Repro
+
+    # Build instrumented libsystem_platform from task/ulock-op-history libplatform commit
+    git -C "$DARLING_SRC_DIR/src/external/libplatform" rev-parse HEAD  # 592d4ee...
+    ninja -C "$DARLING_BUILD_DIR" libsystem_platform.dylib
+    cp "$DARLING_BUILD_DIR/src/external/libplatform/libsystem_platform.dylib" \
+       "$DARLING_BUILD_DIR/gui/staged-overlay/usr/lib/system/libsystem_platform.dylib"
+    cp "$DARLING_BUILD_DIR/src/external/libplatform/libsystem_platform.dylib" \
+       "$DARLING_OVERLAY/usr/lib/system/libsystem_platform.dylib"
+    md5 "$DARLING_BUILD_DIR/gui/staged-overlay/usr/lib/system/libsystem_platform.dylib" \
+        "$DARLING_OVERLAY/usr/lib/system/libsystem_platform.dylib"  # expect 3c3fadcb...
+
+    # Run (needs Wayland socket exposed; chrome-wl-run.sh does not overwrite existing log)
+    env DARLING_SRC_DIR="$DARLING_SRC_DIR" DARLING_OVERLAY="$DARLING_OVERLAY" DARLING_BUILD_DIR="$DARLING_BUILD_DIR" \
+        CHROME_APP="$CHROME_APP" \
+        XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" DARLING_GUEST_EXPOSE="$XDG_RUNTIME_DIR" \
+        sh "$DARLING_SRC_DIR/build-freebsd/chrome-wl-run.sh" ulockophist2 300 \
+        MLDR_ABORT_TRACE=1 DYLD_ABORT_TRACE=1 DYLD_PRINT_SEGMENTS=1
+
+    # Verify
+    grep -n "ULOCK-OP\|ULOCK-RECURSIVE\|FATAL signal 4\|WRAPPER_RC" "$DARLING_BUILD_DIR/chrome-wl-ulockophist2.log"
