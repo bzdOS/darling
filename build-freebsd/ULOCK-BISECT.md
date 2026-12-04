@@ -1800,3 +1800,76 @@ a different site.
     # read the two fixup lines for slots base+0xf1a3100/0xf1a3108 and check:
     grep -ac ULOCKK-OP "$DARLING_BUILD_DIR/chrome-wl-fixkernel.log"       # 0
     grep -ac ULOCK-RECURSIVE "$DARLING_BUILD_DIR/chrome-wl-fixkernel.log" # 0
+
+## CFT check site 0x18c85b8 — disasm, strings, and the int3-to-ud2 death shape
+
+### Static context of the site (overlay copy of the framework)
+
+llvm-objdump --disassemble --start-address=0x18C8578 --stop-address=0x18C8600
+"Google Chrome for Testing Framework" (154.0.8029.0 mac-x64; stripped, nm gives
+3 exports, so every label is `_ChromeMain+…`):
+
+    18c85aa: movq  %r14, %rdi
+    18c85ad: callq 0xdbbefd8
+    18c85b2: callq 0x53258a0
+    18c85b7: int3
+    18c85b8: ud2                        <- the death site (module_off 0x18c85b8)
+    18c85ba: leaq 0xd66deb3(%rip), %rdi ## 0xef36474
+    18c85c1: leaq 0xd66dee2(%rip), %rsi ## 0xef364aa
+    18c85c8: xorl %eax, %eax
+    18c85ca: callq 0xdb69840
+
+The bytes at the two leaq targets are the libc++abi mutex strings
+"%s failed to acquire mutex" (0xef36474) and "%s failed to release mutex"
+(0xef364aa); the same region carries `__cxa_guard_release`, `__cxa_guard_abort`,
+`../../third_party/libc++abi/src/src/cxa_demangle.cpp` — the site sits in the
+framework's inlined libc++abi guard/mutex machinery. Function start is not
+recoverable (stripped, no local symbols); the preceding block (18c857b-18c8599,
+cmpb/jns on stack flags) is unrelated flow.
+
+### The death moment (chrome-wl-fixkernel.log; run git_head=040945aec — parent of
+### the current tip, ancestor-verified; the run predates the ff-merge of the
+### unlock-export fix)
+
+Framework base this run 0x20AA5E79E000 (fixups in the section above), so
+rip=0x20aa600665b8 = CFT+0x18c85b8.
+
+    [darling-mldr] SIGAUDIT-DELIVER: sig=5 rip=0x20aa600665b8 <unknown> si_code=1 si_addr=0x20aa600665b8
+    [darling-mldr] SIGTRAP-AUDIT-DELIVER: native SIGTRAP -> guest handler=0x20aa5d7b55d0 (libsystem_kernel.dylib+0x455d0) … rip=0x20aa600665b8
+    [darling-mldr] SIGTRAP-AUDIT-REGS: rax=0x100000000 rbx=0x7fffffdff940 … r14=0x12000025680 r15=0x30
+    [darling-mldr] SIGTRAP-AUDIT-CHAIN: #0 ret=0x20aa60c81616    # CFT+0x24e3616
+    [darling-mldr] SIGTRAP-AUDIT-CHAIN: #1 ret=0x20aa60c811bd    # CFT+0x24e31bd
+    [darling-mldr] SIGTRAP-AUDIT-CHAIN: #2 ret=0x20aa5e7a2217    # CFT+0x4217 (beside _ChromeMain 0x3fe0)
+    [darling-mldr] SIGTRAP-AUDIT-CHAIN: #3 ret=0x8274b07bd       # host/mldr region
+    [darling-mldr] SIGTRAP-AUDIT-CHAIN: #4 ret=0x20aa5d9e09c1    # libsystem_kernel+0x2309c1
+    [darling-mldr] SIGTRAP-AUDIT-DEFER-INSTALL: slot=5 resetter=tid=104385 … prev_handler=0x20aa5d7b55d0 depth=1
+    [darling-mldr] SIGTRAP-AUDIT-DEFERRED: disposition=guest-default slot=5 … depth=1
+    [darling-mldr] SIGTRAP-AUDIT-POST: disposition=sigreturn-default delivered_handler=0x20aa5d7b55d0 … rip_out=0x20aa600665b8
+    [darling-mldr] SIGTRAP-AUDIT-SWALLOW-SUPPRESS: disposition=guest-default slot=5 … inflight_si_code=1
+    [darling-mldr] CHECK-SITE-OUTSIDE: rip=0x20aa600665b8 module_off=0x18c85b8 (CFT ud2 outside resume window, no resume)
+    [darling-mldr] genuine SIGILL (ud2, not a patched trampoline) at 0x20aa600665b8 <unknown> rip=0x20aa600665b8 rax=0x100000000
+    [darling-mldr]   stack[14] 0x20aa5dc7c0c0 libobjc.A.dylib+0x480c0
+    [darling-mldr]   stack[74] 0x20aa5da62bb0 libdyld.dylib (data)+0x4bb0
+    [darling-mldr]   stack[88] 0x8291535e0 dyld+0x1415e0
+    [darling-mldr]   stack[97] 0x20aa5d9d74a5 libdyld.dylib+0x64a5 … stack[147] 0x20aa5d9e09c1 libdyld.dylib+0xf9c1
+    [darling-mldr] FATAL signal 4 (code=5) at addr=0x20aa600665b8
+    [launch] GUEST-EXIT pid=58587 status=0x4 t=52s
+    WRAPPER_RC=132
+
+Shape: the int3 at 18c85b7 fires (SIGTRAP, rip lands on the next byte, 18c85b8);
+the slot-5 guest handler is deferred-installed and reset (rt_sigaction(5) -> 0),
+the trap is swallowed by the re-entry machinery, and execution resumes INTO the
+paired ud2 — genuine SIGILL, fatal. Same mechanism as the +0x1E3A378 site.
+
+### Hypothesis (unproven)
+
+The site is the IMMEDIATE_CRASH tail of a libc++abi guard/mutex CHECK inside the
+framework: the failure-report block behind the ud2 passes the acquire/release
+mutex format strings to the log call, and the register shape at death
+(rax=0x100000000 — a two-dword, guard-state-like value) differs from the old
+site's esi-in-{0x107,0xbe8b} shape. Callers: CFT+0x4217 (beside ChromeMain) ->
+CFT+0x24e31bd -> CFT+0x24e3616 -> site, re-entry traversal through
+libobjc/libdyld/dyld — an init-band CHECK hit from the earliest framework
+bootstrap, not a renderer-band crash. Naming it needs the same owner artifact as
+before (dSYM/symbol file for this build, UUID 4C4C440955553144A170AD4644F310AD);
+locally the strip wall stands (llvm-symbolizer answers "ChromeMain ??:0:0").
