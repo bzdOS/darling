@@ -1244,3 +1244,135 @@ Next step (not done here): explain why Chrome init re-enters the 0x8eee10/0x161e
 
     # Verify
     grep -n "ULOCK-OP\|ULOCK-RECURSIVE\|FATAL signal 4\|WRAPPER_RC" "$DARLING_BUILD_DIR/chrome-wl-ulockophist2.log"
+## ulock re-entry caller
+
+### Scope
+
+Branch `task/ulock-reentry-caller` (base: local `pr-arm64` at `0f2c2cc80e`, ff-merged as requested). Analysis is from the existing `chrome-wl-ulockophist2.log` (no extra run; the fatal stack is 24 frames, not elided above 0x688cdd6 — it continues through dyld). No fix.
+
+### Artifacts read
+
+- `$DARLING_BUILD_DIR/chrome-wl-ulockophist2.log`: 15841 lines, 202 `ULOCK-OP`, 1 `ULOCK-RECURSIVE`, fatal stack + vmmap + DYLD_PRINT_SEGMENTS.
+- Chrome framework image (staged/overlay, same build): `.../Google Chrome for Testing Framework.framework/Versions/154.0.8029.0/Google Chrome for Testing Framework`, stripped (only `_ChromeMain` exported); disassembled with `llvm-objdump -d`.
+
+### Fatal stack (verbatim, log 15401+)
+
+    [darling-mldr] fatal stack: signal=4 rip=0x3051e52eb1a7 addr=0x3051e52eb1a7
+    [darling-mldr]   at libsystem_platform.dylib+0x81a7 rip=0x3051e52eb1a7
+    [darling-mldr]   at libsystem_platform.dylib+0x2ac0 rip=0x3051e52e5ac0
+    [darling-mldr]   at libsystem_platform.dylib+0x2db7 rip=0x3051e52e5db7
+    [darling-mldr]   at 0x3051e60ffe42 <unknown> rip=0x3051e60ffe42  (ChromeFW+0x161e42)
+    [darling-mldr]   at 0x3051e688ceeb <unknown> rip=0x3051e688ceeb  (ChromeFW+0x8eeeeb)
+    [darling-mldr]   at 0x3051e688cdd6 <unknown> rip=0x3051e688cdd6  (ChromeFW+0x8eedd6)
+    [darling-mldr]   at 0x3051e7681f95 <unknown> rip=0x3051e7681f95
+    [darling-mldr]   at 0x3051e7801286 <unknown> rip=0x3051e7801286
+    [darling-mldr]   at 0x3051e780087e <unknown> rip=0x3051e780087e
+    [darling-mldr]   at 0x3051e80c8b91 <unknown> rip=0x3051e80c8b91
+    [darling-mldr]   at 0x3051e80c89d2 <unknown> rip=0x3051e80c89d2
+    [darling-mldr]   at 0x3051e80c8567 <unknown> rip=0x3051e80c8567
+    [darling-mldr]   at dyld+0x50f43 rip=0x827a6ef43
+    ... dyld/libdyld tail ...
+
+Frame above 0x688cdd6 (frame 5) is 0x688ceeb = ChromeFW+0x8eeeeb, inside the same run-once init function 0x8eee10 (see disassembly). Frame 4 is 0x60ffe42 = ChromeFW+0x161e42, inside the spin-then-blocking-lock helper 0x161ce0. No elided Chrome frames above 0x688cdd6 in the printed stack; frame 7-12 continue in ChromeFW, frame 13 enters dyld.
+
+### Disassembly (llvm-objdump, ChromeFW)
+
+`0x8eedc0` — calls the run-once init twice:
+
+    8eedc0: pushq %rbp; movq %rsp,%rbp; pushq %rbx; pushq %rax
+    8eedc6: callq 0x8eee10 <_ChromeMain+0x8eae30>   ; 1st call, ret -> 0x8eedcb
+    8eedcb: movl %eax,%ebx; shlq $0x20,%rbx
+    8eedd1: callq 0x8eee10 <_ChromeMain+0x8eae30>   ; 2nd call, ret -> 0x8eedd6  <= frame 6
+    8eedd6: movq 0xe8b433b(%rip),%rcx  ## 0xf1a3118 ...
+    ...
+
+`0x8eee10` — run-once init guarded by lock at `0x100667a0` (guard byte at `0x100667a4`):
+
+    8eee10: pushq %rbp; movq %rsp,%rbp; pushq %rbx; pushq %rax
+    8eee16: leaq 0xf777983(%rip),%rdi  ## 0x100667a0
+    8eee1d: callq 0xdbbf002            ## os_unfair_lock_trylock stub
+    8eee22: testb %al,%al              ## <= first_caller / trylock return site
+    8eee24: je 0x8eeedf                ## on trylock fail -> spin/block path
+    8eee2a: cmpb $0x1,0xf777973(%rip)  ## guard 0x100667a4 == 1?
+    8eee31: jne 0x8eee89               ## not initialized -> init
+    ... fast PRNG path ...
+    8eee7b: callq 0xdbbeffc            ## os_unfair_lock_unlock stub
+    8eee80: movl %ebx,%eax; ... ret
+    ...
+    8eeedf: leaq 0xf7778ba(%rip),%rdi  ## 0x100667a0
+    8eeee6: callq 0x161ce0             ## spin-then-blocking-lock helper
+    8eeeeb: jmp 0x8eee2a               ## <= frame 5 (return site)
+
+`0x161ce0` — spin on `os_unfair_lock_trylock` then `os_unfair_lock_lock_with_options`:
+
+    161cfd: movq %rbx,%rdi
+    161d00: callq 0xdbbf002            ## trylock stub
+    161d05: testb %al,%al              ## <= 8x trylock callers in op log
+    161d07: jne 0x161e47               ## acquired -> ret
+    ... pause/spin backoff ...
+    161d38: jl 0x161cfd                ## spin loop
+    ... fallback ...
+    161e38: movl $0x50000,%esi         ## options
+    161e3d: callq 0xdbc0664            ## os_unfair_lock_lock_with_options stub
+    161e42: testb %r15b,%r15b          ## <= frame 4 (return site, never reached)
+
+### Full 202 ULOCK-OP (summary by caller/op; full sequence in log)
+
+Total 202 `ULOCK-OP` lines, all tid `0x307`. Grouped:
+
+    52 lock   0x00003051e4e675e5 (lib, not ChromeFW)
+    52 unlock 0x00003051e4e67600
+    12 lock   0x00003051e52d54a0
+    12 unlock 0x00003051e52d5511
+    12 lock   0x00003051e52d14a1
+    12 unlock 0x00003051e52d19fb
+    11 lock   0x00003051e52d5b86
+    11 unlock 0x00003051e52d5bbf
+     8 trylock 0x00003051e60ffd05  ChromeFW+0x161d05 (0x161ce0 spin)
+     3 lock   0x00003051e52cbb3c
+     3 unlock 0x00003051e52cbe6c
+     2 trylock 0x00003051e688ce22  ChromeFW+0x8eee22 (0x8eee10 init)
+     1 lock   0x00003051e52c35cb
+     1 unlock 0x00003051e52c362f
+     1 lock   0x00003051e4ed6f2c
+     1 unlock 0x00003051e4ed70df
+     1 lock   0x00003051e4ed7100
+     1 unlock 0x00003051e4ed7175
+     1 lock   0x00003051e52d1260
+     1 unlock 0x00003051e52d13e5
+     1 lock   0x00003051e52c0f30
+     1 unlock 0x00003051e52c11e0
+     1 trylock 0x00003051e7800864  ChromeFW+0x1862864 (different lock 0x3051f6004940)
+     1 lock   0x00003051e60ffe42  ChromeFW+0x161e42 (0x161ce0 blocking lock)
+
+All non-fatal addresses are balanced lock/unlock. Fatal lock 0x3051f60047a0 has no unlock.
+
+### Fatal lock sequence (addr 0x3051f60047a0, tid 0x307)
+
+    15360:ULOCK-OP op=trylock addr=0x00003051f60047a0 tid=0x0000000000000307 caller=0x00003051e688ce22  chrome+0x8eee22
+    15361:ULOCK-OP op=trylock addr=0x00003051f60047a0 tid=0x0000000000000307 caller=0x00003051e688ce22  chrome+0x8eee22
+    15362:ULOCK-OP op=trylock addr=0x00003051f60047a0 tid=0x0000000000000307 caller=0x00003051e60ffd05  chrome+0x161d05
+    15363:ULOCK-OP op=trylock addr=0x00003051f60047a0 tid=0x0000000000000307 caller=0x00003051e60ffd05  chrome+0x161d05
+    15364:ULOCK-OP op=trylock addr=0x00003051f60047a0 tid=0x0000000000000307 caller=0x00003051e60ffd05  chrome+0x161d05
+    15365:ULOCK-OP op=trylock addr=0x00003051f60047a0 tid=0x0000000000000307 caller=0x00003051e60ffd05  chrome+0x161d05
+    15366:ULOCK-OP op=trylock addr=0x00003051f60047a0 tid=0x0000000000000307 caller=0x00003051e60ffd05  chrome+0x161d05
+    15367:ULOCK-OP op=trylock addr=0x00003051f60047a0 tid=0x0000000000000307 caller=0x00003051e60ffd05  chrome+0x161d05
+    15368:ULOCK-OP op=trylock addr=0x00003051f60047a0 tid=0x0000000000000307 caller=0x00003051e60ffd05  chrome+0x161d05
+    15369:ULOCK-OP op=trylock addr=0x00003051f60047a0 tid=0x0000000000000307 caller=0x00003051e60ffd05  chrome+0x161d05
+    15370:ULOCK-OP op=lock    addr=0x00003051f60047a0 tid=0x0000000000000307 caller=0x00003051e60ffe42  chrome+0x161e42
+    15371:ULOCK-RECURSIVE lock=0x3051f60047a0 self=0x307 first_caller=0x3051e688ce22 current_caller=0x3051e52e5db7
+
+`first_caller` matches the 0x8eee22 trylock site (0x8eee10 run-once init). `current_caller` is libsystem_platform `_os_unfair_lock_lock_slow` path invoked by 0x161ce0 blocking lock.
+
+### Mechanism (evidence, not fix)
+
+1. **The lock is the run-once guard for ChromeFW 0x8eee10** (lock word at `0x100667a0`, guard byte at `0x100667a4`, PRNG state nearby). `0x8eee10` is called twice by `0x8eedc0` (0x8eedc6, 0x8eedd1).
+2. **First acquisition**: a trylock at 0x8eee22 (from 0x8eee10) is recorded as `first_caller` in the acquirer table and the lock word remains owned by tid 0x307 at abort (`ok=1111 rdi=0x307`). No `ULOCK-OP op=unlock` for 0x3051f60047a0 appears in the 202-op log.
+3. **Re-entry**: 0x8eee10 is entered again; the trylock at 0x8eee22 fails (lock already owned by self). It takes the slow path: calls 0x161ce0 (frame 5 = 0x8eeeeb), which spins on trylock (8x at 0x161d05) then calls `os_unfair_lock_lock_with_options` (frame 4 = 0x161e42) -> `_os_unfair_lock_lock_slow` detects `OS_ULOCK_IS_OWNER` and aborts with `ULOCK-RECURSIVE`.
+4. **Caller above 0x688cdd6**: frame 6 is 0x8eedd6, return from the *second* `callq 0x8eee10` in 0x8eedc0. Frame 5 is 0x8eeeeb, return from `callq 0x161ce0` inside 0x8eee10. This names the re-entry as: `0x8eedc0 -> 0x8eee10 (2nd call) -> 0x161ce0 -> blocking lock` while lock 0x100667a0 is still held by the same thread from a prior 0x8eee10 acquisition whose unlock never appears in the log.
+5. **Open point**: why the first 0x8eee10 acquisition did not release (no unlock logged) is not proven by this log alone. Possible causes include: re-entry into 0x8eee10 from init code called while holding the lock, or a non-`os_unfair_lock_unlock` release path not present (unlikely given lock word still owned), or first trylock logged but failed while lock was held by an uninstrumented path — but first_caller is 0x8eee22 and lock word is owned by tid 0x307, consistent with a real acquisition by 0x8eee10. A deeper trace (e.g. more of the 0x8eee10/0x8eedc0 call tree, or logging around 0xdbbeffc stub target) is needed to name the exact missing-unlock/2nd-entry trigger; this step names the mechanism boundary and the re-entry caller chain.
+
+### Repro
+
+    grep -n "ULOCK-OP\|ULOCK-RECURSIVE\|fatal stack" "$DARLING_BUILD_DIR/chrome-wl-ulockophist2.log"
+    # disassemble ChromeFW at 0x8eedc0, 0x8eee10, 0x161ce0 with llvm-objdump -d --start-address=... --stop-address=...
