@@ -806,3 +806,97 @@ Repro:
 sh "$DARLING_BUILD_DIR/prev-cur-diff/cur-link.sh"        # relink cur with -map
 python3 "$DARLING_BUILD_DIR/prev-cur-diff/final.py"      # prints per-object table
 ```
+
+## Outside the set: dial of the content-list top two (rpc.c.o, task-x86_64-User.c.o)
+
+Follow-up to the prev-vs-cur content diff. The ranked list's top two objects are
+dialled here. Both are **generated** objects, so the trio's "swap in the
+pre-change object" mechanic does not apply directly; the isolation method for a
+generated object is: obtain the pre-regression object and relink with it. Where
+no pre-regression object exists on hand, the dial is a **no-op** and the proof is
+the md5/git identity of the only available copy against the current one (there is
+no observable before/after, so no run is taken — same rule as the mach_vm/rpc.c
+no-ops above).
+
+### Anchor run (current full relink, all 27 delta objects current)
+
+`step.sh curfull2 600` (no revert files), fresh staging:
+
+- `chrome-wl-curfull2.log`:
+  ```
+  DYLIB curfull2 md5=62151df260bb90f3252ef41e56244263 objects=27 reverted=0
+  [darling-mldr] FATAL signal 4 (code=5) at addr=0x65d5aaeb237
+  [launch] GUEST-EXIT pid=43126 status=0x4 t=49s
+  WRAPPER_RC=132
+  WRAPPER_DURATION=86s TIMEOUT=600s
+  staged md5=62151df260bb90f3252ef41e56244263 installed md5=62151df260bb90f3252ef41e56244263
+  ```
+
+The current death character is unchanged: `FATAL signal 4 (code=5)`,
+`GUEST-EXIT status=0x4`, `WRAPPER_RC=132`, staged md5 == installed md5. Both
+no-op dials below leave the dylib byte-identical to this `62151df2…` build, so
+this run is their scenario run.
+
+### Dial 1 — `rpc.c.o` (generated darlingserver RPC wrapper) — NO-OP
+
+`rpc.c` is produced by the `generate-rpc-wrapper` script during the build; it has
+no pre-regression source on hand and emptying it is overwritten by the generator.
+The only source copy on hand is byte-identical to the current one, and the
+nov30 snapshot (`build/ulock-bisect/mig-obj-nov30/`) contains no `rpc.c.o` at
+all — there is no pre-change object to swap in.
+
+- source copies on hand: `build/dserver/generated-rpc/src/rpc.c`
+  md5 `a9367b80f9704b86e0d891e761a9eef3` (the only copy; the `build/src/...` path
+  is absent)
+- current objects: `emulation.dir/.../rpc.c.o` md5 `4800e5011fa9734d7e180af9e42ed90f`,
+  `mldr_dserver_rpc.dir/.../rpc.c.o` md5 `421569e68f7915246dbe4c456d2fbbb2`,
+  `mldr32_dserver_rpc.dir/.../rpc.c.o` md5 `496293eef70ce5a6b5aaa351c0410f4a`
+- nov30 `rpc.c.o`: **absent** from `mig-obj-nov30/`
+
+Verdict: **no-op (why: no pre-regression object or source on hand; the generated
+source is identical and the generator overwrites edits).** Not exonerated, not
+proven carrier — untestable with on-hand artifacts. The dialled dylib would be
+byte-identical to the anchor `62151df2…`, which dies `signal 4 / RC 132`.
+
+### Dial 2 — `task-x86_64-User.c.o` (MIG User) — NO-OP
+
+The MIG `.defs` are unchanged between the pre-refresh commit and HEAD
+(`git -C src/external/xnu diff --name-only 95c2e60..HEAD -- '*.defs'` -> 0
+files), and the nov30 object is byte-identical to the current one, so a relink
+from the current tree reproduces the same object — there is no pre-regression
+object to swap in. The content change vs `.prev` is the MIG-check regeneration
+(`___MIG_check__Reply__*`: `.prev` 0 -> cur 265, `llvm-nm`), which is a property
+of the prebuilt mig tool (`build-host-tools/migcom/migcom`, a fixed binary with
+no source in the tree); the pre-refresh mig is not on hand.
+
+- current object md5 `f253495fe8da3e705b2e53ee4c04bb67`
+  (`build/src/external/xnu/.../libsyscall_64.dir/mach/task-x86_64-User.c.o`)
+- nov30 copy md5 `f253495fe8da3e705b2e53ee4c04bb67` (`mig-obj-nov30/`) — **equal**
+- `.defs` changed 95c2e60..HEAD: 0; xnu files changed 95c2e60..HEAD: 3
+  (`simple.c`, `file_handle.c`, `workq_kernreturn.c`), none a mig source
+
+Verdict: **no-op (why: nov30 object == current object, `.defs` unchanged, and the
+only content delta vs `.prev` is the mig-tool MIG-check regeneration whose old
+tool is unavailable).** Not exonerated, not proven carrier — untestable with
+on-hand artifacts. The dialled dylib would be byte-identical to the anchor
+`62151df2…`, which dies `signal 4 / RC 132`.
+
+### Verdict of the two dials
+
+Both top-two candidates are **no-ops**: neither has a pre-regression object on
+hand (rpc.c.o has no pre-change source/object; task's nov30 object equals
+current and its `.defs` are unchanged). The signal-4 death is therefore **not
+pinned or exonerated** for either by direct measurement. The next candidates that
+**are** replaceable (plain source objects, dialable to `95c2e60` like the trio)
+are `posix_spawn.c.o` (wrappers/spawn, 11016 B / 63 syms) and `libproc.c.o`
+(wrappers/libproc, 5231 B / 57 syms); the remaining MIG User objects
+(mach_port, thread_act, mach_host, host_priv, vm_map) share task's no-op
+condition (fixed mig tool). Fixing is a separate task; this section only
+localizes.
+
+Repro:
+```
+sh "$DARLING_BUILD_DIR/ulock-bisect/step.sh" curfull2 600      # anchor, dies signal 4
+# no-op proof (rpc.c.o): the only source copy is a9367b80…; nov30 has no rpc.c.o
+# no-op proof (task):    md5 nov30 task == md5 cur task == f253495f…; .defs diff 95c2e60..HEAD = 0
+```
