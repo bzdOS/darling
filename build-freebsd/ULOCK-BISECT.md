@@ -314,3 +314,46 @@ Repro (pattern):
 ```
 sh build/ulock-bisect/step.sh kstatfs 600 darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/statfs.c
 ```
+
+## Bisect step 9 (half-split A): stat/fstatfs + xattr group + sem_open + shm_open + sysctl dialled — death persists (half A cleared)
+
+Per the dispatch the remaining ~18 never-dialled objects are now split into
+halves instead of one at a time. Half A (8 modified files dialled to `95c2e60`
+in one `step.sh`, relink 27, fresh staging, 600s):
+
+- `statfs.c`, `fstatfs.c` (stat group)
+- `getxattr.c`, `fgetxattr.c`, `setxattr.c` (xattr group)
+- `sem_open.c`, `shm_open.c` (wrapped)
+- `sysctl.c` (misc)
+
+`chrome-wl-halfA1.log`:
+```
+DYLIB halfA1 md5=1b46c8cbf0817ec32fb4db8f1222c141 objects=27 reverted=8
+[darling-mldr] FATAL signal 4 (code=5) at addr=0x390ad8ce9237
+[launch] GUEST-EXIT pid=22262 status=0x4 t=293s
+WRAPPER_RC=132
+staged md5=1b46c8cbf0817ec32fb4db8f1222c141 installed md5=1b46c8cbf0817ec32fb4db8f1222c141
+```
+
+The md5 moved (`1b46…` ≠ full-delta `7c46…`), so the 8 dials did change the
+dylib — the split is real. The death is the same `FATAL signal 4` /
+`WRAPPER_RC=132` (t=293s, much later than the 26–77s band but the same signal;
+the timing drifts, the signal does not). **Half A is exonerated**: the culprit
+is in the un-dialled half B — `sysctl_kern.c`, `sysctl_sysctl.c`, `fork.c`
+(+`mach_init.c` kept current for the link), `posix_spawn.c`,
+`bsd_syscall_table.c`, `sigexc.c`, `for-libelfloader.c`, `dserver-rpc-defs.c`,
+plus the two objects that are **new** in the delta and cannot be dialled to
+`95c2e60` (no baseline blob): `mac_syscall.c`, `thread_selfusage.c`.
+
+Repro:
+```
+sh build/ulock-bisect/step.sh halfA1 600 \
+  darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/statfs.c \
+  darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstatfs.c \
+  darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/getxattr.c \
+  darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/fgetxattr.c \
+  darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/setxattr.c \
+  darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/wrapped/sem_open.c \
+  darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/wrapped/shm_open.c \
+  darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/sysctl.c
+```
