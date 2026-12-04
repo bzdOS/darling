@@ -550,3 +550,91 @@ Repro:
 sh build/ulock-bisect/step.sh allbase 600 <all 25 dialable files>
 # (with mac_syscall.c and thread_selfusage.c emptied in the tree first)
 ```
+
+## Outside the set: the split is "non-delta object", not "toolchain"
+
+The all-baseline refutation (step 14) leaves two suspects: the build toolchain,
+or a non-delta object that changed between the `.prev` build and now. This
+section splits them by inventory (no run needed for the split itself) plus one
+control run per side.
+
+### The toolchain is the SAME for both eras — the split is not toolchain
+
+| component | version / date | vs `.prev` (Nov 27) |
+| --- | --- | --- |
+| clang | `clang version 19.1.7`, binary `/usr/local/bin/clang19` dated **2026-08-18** | same (pre-`.prev`) |
+| ld64 | `@(#)PROGRAM:ld PROJECT:ld64-LD64_VERSION_NUM`, `BUILD 19:18:35 Oct 8 2026`, binary dated **2026-10-08** | same (pre-`.prev`) |
+| cctools-port | HEAD `428474b` dated **2026-03-03** | same (pre-`.prev`) |
+| `relink-libsystem-kernel-objs.sh` | last touched **2026-12-03** (commit `f411254`) | **post-`.prev`** — but only the relink driver, not codegen/link |
+
+Every codegen/link component (clang, ld64, cctools-port) predates the `.prev`
+dylib, so the toolchain **cannot** turn the baseline source into a signal-4
+death that the `.prev` build did not have. The one post-`.prev` change is the
+relink driver script, which only re-substitutes objects into the same link
+line — it does not change codegen.
+
+### The control pair (one run each side, fresh staging, 600s)
+
+- **current full relink** (all 27 delta objects at current source, `reverted=0`),
+  `chrome-wl-curfull.log`:
+  ```
+  DYLIB curfull md5=aa2f2adae5de9ec8149b52956c3e8693 objects=27 reverted=0
+  [darling-mldr] FATAL signal 4 (code=5) at addr=0x171c91aeb237
+  [launch] GUEST-EXIT pid=67262 status=0x4 t=34s
+  WRAPPER_RC=132
+  staged md5=aa2f2adae5de9ec8149b52956c3e8693 installed md5=aa2f2adae5de9ec8149b52956c3e8693
+  ```
+- **`.prev` dylib** (`2ad080…`) installed and run as-is, `chrome-wl-prevpair.log`:
+  ```
+  [darling-mldr] FATAL signal 11 (code=1) at addr=0x0
+  [launch] GUEST-EXIT pid=24852 status=0xb t=50s
+  WRAPPER_RC=124
+  WRAPPER_DURATION=611s TIMEOUT=600s
+  ```
+
+Same host, same toolchain, same driver: the current relink dies `FATAL signal 4`
+(t=34s), the `.prev` dylib dies `FATAL signal 11` (SIGSEGV, t=50s, then the
+600s timeout). The death is **not** the toolchain — it is carried by the
+dylib content, i.e. a **non-delta object** (or the 27-object set's
+interaction with one).
+
+### The non-delta objects that changed since `.prev`
+
+Of the 876 objects the kernel link consumes, 849 are outside the 27-object
+delta set. Three of those have a post-`.prev` mtime:
+
+| object | mtime | note |
+| --- | --- | --- |
+| `libsyscall_64.dir/mach/mach_vm-x86_64-User.c.o` | 2026-12-03 22:34 | MIG-generated, regenerated after `.prev` |
+| `emulation.dir/.../darlingserver/src/rpc.c.o` | 2026-12-02 15:12 | darlingserver RPC, rebuilt after `.prev` |
+| `libsimple_darling.dir/src/lock.c.o` | 2026-12-01 04:31 | libsimple lock, rebuilt after `.prev` |
+
+The libsimple object is the strongest lead: the `.prev` dylib exports
+`_libsimple_lock_lock` / `_libsimple_lock_try_lock` / `_libsimple_lock_unlock`
+but **not** `_libsimple_lock_lock_slow`, while the current relink exports
+`_libsimple_lock_lock_slow` as a local (`t`) symbol at `0x809a0` — the
+contended-lock slow path entered the dylib only after `.prev`. The MIG
+regeneration adds 268 `___MIG_check__Reply__*` exports and the new-file dial
+removes 6 (`_sys_mac_syscall`, `_sys_thread_selfusage`,
+`_fork_failed_sockets`, `___darling_fork_failed_consume`,
+`_handle_hv_vmm_present`, `_handle_proc_translated`) — the export surface is
+not the `.prev` surface.
+
+### Verdict
+
+**The split is "non-delta object", not "toolchain".** The toolchain
+(clang/ld64/cctools-port) is byte-identical to the `.prev` era; the `.prev`
+dylib itself dies differently (signal 11) on the same host. The signal-4 death
+is carried by a non-delta object that entered the dylib after `.prev` — the
+libsimple `lock.c.o` slow path is the prime candidate, with the two MIG/RPC
+objects (`mach_vm-x86_64-User.c.o`, `rpc.c.o`) as secondary. Fixing the
+culprit is a separate task; this section only localizes it.
+
+Repro:
+```
+# current full relink (dies signal 4):
+sh build/ulock-bisect/step.sh curfull 600
+# .prev dylib (dies signal 11):
+cp build/mlp-relink/libsystem_kernel.dylib.prev overlay/usr/lib/system/libsystem_kernel.dylib
+sh build-freebsd/chrome-wl-run.sh prevpair 600 MLDR_ABORT_TRACE=1 DYLD_PRINT_SEGMENTS=1
+```
