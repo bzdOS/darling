@@ -493,3 +493,60 @@ sh build/ulock-bisect/step.sh newboth 600 \
   darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
 # (with mac_syscall.c and thread_selfusage.c emptied in the tree first)
 ```
+
+## Bisect step 14 (all-baseline): every delta object reverted — death persists (the delta set is exonerated as a whole)
+
+The decisive test: all 25 dialable objects dialled to `95c2e60` in one
+`step.sh` (the two new objects emptied, as in step 13), relink 27, fresh
+staging, 600s. This is the relink of the **entire** delta set at its pre-refresh
+source state.
+
+`chrome-wl-allbase.log`:
+```
+DYLIB allbase md5=aa2f2adae5de9ec8149b52956c3e8693 objects=27 reverted=25
+[darling-mldr] FATAL signal 4 (code=5) at addr=0x12f6f66eb237
+[launch] GUEST-EXIT pid=41461 status=0x4 t=34s
+WRAPPER_RC=132
+staged md5=aa2f2adae5de9ec8149b52956c3e8693 installed md5=aa2f2adae5de9ec8149b52956c3e8693
+```
+
+md5 `aa2f2a…` (a full-baseline relink, distinct from the pre-refresh `.prev`
+`2ad080…`). The death is the **same `FATAL signal 4` / `WRAPPER_RC=132`**
+(t=34s). **The entire 27-object delta set is exonerated as a whole**: reverting
+every delta object to its `95c2e60` source and relinking still produces the
+signal-4 death.
+
+## Conclusion: the regression is NOT in the libsystem_kernel refresh delta
+
+The task premise — "the signal-4 death is a regression of the dylib refresh
+delta (the 23 dirty xnu objects + simple/file_handle/workq/execve)" — is
+**falsified** by the all-baseline relink: with every one of the 27 delta objects
+at its `95c2e60` source (and the two new objects emptied) the relinked dylib
+(`aa2f2a…`) still dies `FATAL signal 4` / `WRAPPER_RC=132` at t=34s. No dial of
+any single object, half-group, or the whole set clears the death; the
+`dial-candidate → alive / complement → death` criterion has no candidate inside
+the delta set.
+
+The pre-refresh dylib kept as `.prev` (`2ad080…`) dies with a **different**
+signal (11, SIGSEGV), so the signal-4 death is real and specific to the current
+build — but it is carried by something **outside** the 27-object delta set. The
+relink holds the toolchain (clang / ld64 / cctools-port) and every non-delta
+object constant across all steps, so the remaining suspects are:
+
+1. the **build toolchain** (the `.prev` dylib was built before the current
+   clang/ld64; a codegen/link change could turn the baseline source into a
+   signal-4 death), or
+2. a **non-delta object** in the dylib that changed between the `.prev` build
+   and now (an object not in `delta-objects.txt`).
+
+Next step (a new task, not this bisect): build the dylib from the **`.prev`-era
+toolchain** (or diff the full object list of `.prev` vs the current relink) to
+split toolchain from non-delta object. This bisect's artifact — the subset
+scheme, the md5 table, and the all-baseline refutation — stands as the record
+that the delta set is not the culprit.
+
+Repro:
+```
+sh build/ulock-bisect/step.sh allbase 600 <all 25 dialable files>
+# (with mac_syscall.c and thread_selfusage.c emptied in the tree first)
+```
