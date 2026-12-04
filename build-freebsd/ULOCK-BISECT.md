@@ -1625,3 +1625,105 @@ Fix-lens consequence (next task, not done here): an unlock through EXIT A, if it
     grep -a -m1 'fixup: Google Chrome for Testing Framework:0x3f91ca341100' "$DARLING_BUILD_DIR/chrome-wl-ulockgotbind.log"
     grep -a -m1 'fixup: Google Chrome for Testing Framework:0x3f91ca341108' "$DARLING_BUILD_DIR/chrome-wl-ulockgotbind.log"
     nm -n "$DARLING_OVERLAY/usr/lib/system/libsystem_kernel.dylib" | grep os_unfair_lock
+
+## ulock kernel unlock op
+
+### Scope
+
+The GOT-binding verdict left the mechanism question: EXIT A (unlock call at
+ChromeFW+0x8eee7b, GOT slot base+0xf1a3100) binds to `libsystem_kernel+0x43660` —
+a second `_os_unfair_lock_unlock` invisible to the platform-only op-history.
+Does EXIT A execute on the fatal path, and does that implementation release
+the lock word?
+
+### Instrumentation
+
+Both weak stubs in libsystem_kernel's emulation that export
+`_os_unfair_lock_unlock` (`file_handle.c` and `workq_kernreturn.c`, each inside
+its START_UNFAIR_LOCK_WEAK block) now write one async-signal-safe line per
+entry, mirroring the libplatform op log:
+
+    ULOCKK-OP op=unlock addr=<addr> tid=<tid> caller=<caller> word=<word>
+
+`tid` is the lock word's owner field (the kernel TU has no platform TSD
+header); `word` is the raw 32-bit word at entry. xnu submodule commit
+`e81ced59d`, parent commit `876a6bd0e` (branch `task/ulock-kernel-unlock`).
+Both objects relinked via `relink-libsystem-kernel-objs.sh`; new dylib md5
+`58e92e5d38b2d103b102aaf6c35d0a5a` (staged == overlay == outdir; prior
+overlay build `62151df260bb90f3252ef41e56244263`). The export moved
+0x43660 → 0x43ff0 and now calls `__ulockk_op_log` (rdi=lock, rsi=return
+address).
+
+### What the target actually is (static, pre-instrumentation)
+
+The "second implementation" is an empty stub, twice over — both objects
+export the same no-op, and both sit on the link line:
+
+    void __attribute__((weak, visibility("default"))) os_unfair_lock_unlock(os_unfair_lock_t lock) {}
+
+(`file_handle.c` beside the saved-refs lock use, `workq_kernreturn.c` beside
+the workq lock use; the files' internal calls go through the same weak def.)
+Pre-instrumentation disasm: `_os_unfair_lock_unlock` 0x43660,
+`_os_unfair_lock_lock` 0x43670, each 10 bytes —
+`pushq %rbp; movq %rdi,-0x8(%rbp); popq %rbp; retq`. Neither touches the
+lock word.
+
+### One instrumented run
+
+Log `$DARLING_BUILD_DIR/chrome-wl-ulockkerunl.log` (not committed; build
+artifact). Provenance `git_head=876a6bd0e…`; framework base
+`__TEXT at 0x1213C8D9F000`. Death character preserved: `FATAL signal 4
+(code=5) at addr=0x1213c80ec1a7`, `GUEST-EXIT status=0x4 t=37s`,
+`WRAPPER_RC=132` — the curfull band.
+
+Exactly one `ULOCKK-OP` line in the whole log, and it is on the fatal lock
+(log line 15361):
+
+    ULOCKK-OP op=unlock addr=0x00001213d8e057a0 tid=0x0000000000000307 caller=0x00001213c968de80 word=0x00000307
+
+Full fatal-lock sequence (thread 0x307; lock 0x1213d8e057a0 = ChromeFW
+base+0xf0667a0, the same offset as the prior runs' `…47a0` tails):
+
+    ULOCK-OP  op=trylock addr=0x00001213d8e057a0 tid=0x307 caller=0x00001213c968de22   # base+0x8eee22, init site
+    ULOCKK-OP op=unlock addr=0x00001213d8e057a0 tid=0x307 caller=0x00001213c968de80 word=0x00000307  # base+0x8eee80, EXIT A
+    ULOCK-OP  op=trylock addr=0x00001213d8e057a0 tid=0x307 caller=0x00001213c968de22   # base+0x8eee22 again
+    ULOCK-OP  op=trylock … caller=0x00001213c8f00d05                                   # base+0x161d05, 8 times
+    ULOCK-OP  op=lock    addr=0x00001213d8e057a0 tid=0x307 caller=0x00001213c8f00e42   # base+0x161e42, re-entry
+    ULOCK-RECURSIVE lock=0x1213d8e057a0 self=0x307 first_caller=0x1213c968de22 current_caller=0x1213c80e6db7
+    [darling-mldr] lock word @0x1213d8e057a0: 0000000100000307 … (ok=1111 rdi=0x307)
+
+### Verdict
+
+Verdict (i) of the dispatch, completed by the static half: **EXIT A executes
+on the fatal path, and the kernel unlock cannot release the word — the bound
+target is an empty stub.** The word holds owner 0x307 already at unlock
+entry (`word=0x00000307`), the stub does nothing, and at death the word is
+the same `0000000100000307`. After the init-site trylock the lock is never
+released: the eight later trylocks fail silently (platform trylock returns
+locked), and the re-entry `lock` from ChromeFW+0x161e42 walks into
+`__os_unfair_lock_lock_slow` and dies in `__os_unfair_lock_recursive_abort+0x7`.
+The death mechanism is fully named: a Chrome init path unlocks through a GOT
+slot that dyld bound to a no-op weak export of libsystem_kernel, bypassing
+the real `_os_unfair_lock_unlock` in libsystem_platform (+0x2ec0) that every
+system image uses.
+
+Fix lens (separate task, not done here): stop exporting the kernel-side weak
+defs (hidden visibility, or drop the weak pair and let the TUs import the
+platform implementation like every other system image), so EXIT A binds to
+platform+0x2ec0 and the word is actually released.
+
+### Repro
+
+    # branch task/ulock-kernel-unlock (xnu e81ced59d, parent 876a6bd0e); dylib md5 58e92e5d…
+    env DARLING_SRC_DIR="$DARLING_SRC_DIR" DARLING_BUILD_DIR="$DARLING_BUILD_DIR" DARLING_OVERLAY="$DARLING_OVERLAY" \
+        sh "$DARLING_SRC_DIR/build-freebsd/relink-libsystem-kernel-objs.sh" \
+        "$DARLING_BUILD_DIR/ulock-bisect/step-ulockkern" \
+        src/external/xnu/darling/src/libsystem_kernel/emulation/CMakeFiles/emulation.dir/src/linux_premigration/ext/file_handle.c.o \
+        src/external/xnu/darling/src/libsystem_kernel/emulation/CMakeFiles/emulation.dir/src/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.c.o
+    cp "$DARLING_BUILD_DIR/ulock-bisect/step-ulockkern/libsystem_kernel.dylib" \
+       "$DARLING_OVERLAY/usr/lib/system/libsystem_kernel.dylib"
+    # private headless sway per the "ulock GOT binding" recipe, then one run:
+    env DARLING_SRC_DIR=… CHROME_APP=… XDG_RUNTIME_DIR="$XR" WAYLAND_DISPLAY="$WD" DARLING_GUEST_EXPOSE="$XR" \
+        sh "$DARLING_SRC_DIR/build-freebsd/chrome-wl-run.sh" ulockkerunl 300 \
+        MLDR_ABORT_TRACE=1 DYLD_ABORT_TRACE=1 DYLD_PRINT_SEGMENTS=1
+    grep -an 'ULOCKK-OP\|ULOCK-RECURSIVE\|FATAL signal 4\|WRAPPER_RC' "$DARLING_BUILD_DIR/chrome-wl-ulockkerunl.log"
