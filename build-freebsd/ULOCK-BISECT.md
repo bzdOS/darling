@@ -357,3 +357,32 @@ sh build/ulock-bisect/step.sh halfA1 600 \
   darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/wrapped/shm_open.c \
   darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/sysctl.c
 ```
+
+## Bisect step 10 (half-split B1): sysctl_kern + sysctl_sysctl + posix_spawn + bsd_syscall_table dialled — death persists (B1 cleared)
+
+Half of the un-dialled B set (4 modified files dialled to `95c2e60`, relink 27,
+fresh staging, 600s): `sysctl_kern.c`, `sysctl_sysctl.c` (sysctl helper), 
+`posix_spawn.c`, `bsd_syscall_table.c`.
+
+`chrome-wl-halfB1.log`:
+```
+DYLIB halfB1 md5=fce67ee51e617514bf886e2e7f2c3315 objects=27 reverted=4
+[darling-mldr] FATAL signal 4 (code=5) at addr=0x25a08fee9237
+[launch] GUEST-EXIT pid=61351 status=0x4 t=137s
+WRAPPER_RC=132
+staged md5=fce67ee51e617514bf886e2e7f2c3315 installed md5=fce67ee51e617514bf886e2e7f2c3315
+```
+
+md5 moved (`fce6…`), death is the same `FATAL signal 4` / `WRAPPER_RC=132`
+(t=137s). **B1 exonerated**: the culprit is in B2 — `sigexc.c`,
+`for-libelfloader.c`, `dserver-rpc-defs.c`, `fork.c` (+`mach_init.c` current),
+plus the two new-in-delta objects `mac_syscall.c`, `thread_selfusage.c`.
+
+Repro:
+```
+sh build/ulock-bisect/step.sh halfB1 600 \
+  darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c \
+  darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_sysctl.c \
+  darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c \
+  darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
+```
