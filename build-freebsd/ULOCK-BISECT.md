@@ -107,3 +107,210 @@ sh build/ulock-bisect/step.sh ctrl2 600 \
 
 Each prints the verdict lines and the staged/installed md5 quoted above. The
 run logs are `chrome-wl-ulockbis-with2.log` and `chrome-wl-ulockbis-ctrl2.log`.
+## Bisect step 2: `___fork.S` dialled — death persists (not the culprit)
+
+First dial attempt used a wrong path (`darling/src/.../___fork.S`); the file
+lives at `gen/bsdsyscalls/___fork.S` (it is **new** in the delta: `git cat-file
+-t 95c2e60:gen/bsdsyscalls/___fork.S` -> blob, but the path differs). The
+failed attempt truncated the working-tree file; restored from
+`build/xnu-cur/` (md5 `612b29d1be354dbf2eb54ecbc7e1c469`) before the real run.
+
+One `step.sh` (dial `gen/bsdsyscalls/___fork.S` to `95c2e60`, relink 27
+objects, fresh staging, 600s):
+
+- `chrome-wl-kfork2.log`:
+  ```
+  DYLIB kfork2 md5=34173613dfbc41b45df28943b3c281a6 objects=27 reverted=1
+  [darling-mldr] FATAL signal 4 (code=5) at addr=0x116225ce9237
+  [launch] GUEST-EXIT pid=96671 status=0x4 t=33s
+  WRAPPER_RC=132
+  staged md5=34173613dfbc41b45df28943b3c281a6 installed md5=34173613dfbc41b45df28943b3c281a6
+  ```
+
+`___fork.S` is **exonerated**: with it dialled to baseline the death is the
+same `FATAL signal 4` / `WRAPPER_RC=132` (t=33s). The dylib md5
+(`3417…`) equals row 4 of the md5 table (ulock pair + `___fork.S`), i.e. the
+dial changed the dylib but not the outcome.
+
+Next candidate: `fork.c`
+(`darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/fork.c`),
+then `mach_init.c`, `error_codes.c`, `simple.c`, … until a dial survives >60s.
+
+Repro:
+```
+sh build/ulock-bisect/step.sh kfork2 600 gen/bsdsyscalls/___fork.S
+```
+
+## Bisect step 3: `mach_init.c` dialled — death persists (not the culprit)
+
+One `step.sh` (dial `libsyscall/mach/mach_init.c` to `95c2e60`, relink 27
+objects, fresh staging, 600s). Note: `fork.c` **cannot** be dialled alone —
+`mach_init.c` references `__darling_fork_failed_consume`, defined only in the
+current `fork.c`; dialling `fork.c` alone fails the link
+(`Undefined symbols ... ___darling_fork_failed_consume`). So `fork.c` is
+reached only via a subset that keeps `mach_init.c` current, or together with
+the callers.
+
+- `chrome-wl-kmach.log`:
+  ```
+  DYLIB kmach md5=79280bbdb8e4edc645215ac6c707f999 objects=27 reverted=1
+  [darling-mldr] FATAL signal 4 (code=5) at addr=0x2e9599ae9237
+  [launch] GUEST-EXIT pid=68061 status=0x4 t=77s
+  WRAPPER_RC=132
+  staged md5=79280bbdb8e4edc645215ac6c707f999 installed md5=79280bbdb8e4edc645215ac6c707f999
+  ```
+
+`mach_init.c` is **exonerated**: dialled to baseline the death is the same
+`FATAL signal 4` / `WRAPPER_RC=132` (t=77s, even later than the 26–48s band —
+the timing drifts, the signal does not).
+
+Next candidate: `error_codes.c` (`libsyscall/mach/error_codes.c`), then
+`simple.c`, `file_handle.c`, `workq_kernreturn.c`, `execve.c`, the xattr/stat
+group, … A `fork.c` dial needs a paired subset (see note above).
+
+Repro:
+```
+sh build/ulock-bisect/step.sh kmach 600 libsyscall/mach/mach_init.c
+```
+
+## Bisect step 4: `error_codes.c` dialled — death persists (not the culprit)
+
+One `step.sh` (dial `libsyscall/mach/error_codes.c` to `95c2e60`, relink 27
+objects, fresh staging, 600s):
+
+- `chrome-wl-kerr.log`:
+  ```
+  DYLIB kerr md5=df611353f5f165b08b18ce68ee6c6b69 objects=27 reverted=1
+  [darling-mldr] FATAL signal 4 (code=5) at addr=0x3c6c628ec237
+  [launch] GUEST-EXIT pid=86342 status=0x4 t=27s
+  WRAPPER_RC=132
+  staged md5=df611353f5f165b08b18ce68ee6c6b69 installed md5=df611353f5f165b08b18ce68ee6c6b69
+  ```
+
+`error_codes.c` is **exonerated**: same `FATAL signal 4` / `WRAPPER_RC=132`
+(t=27s).
+
+Next candidate: `simple.c`
+(`darling/src/libsystem_kernel/emulation/src/common/simple.c`), then
+`file_handle.c`, `workq_kernreturn.c`, `execve.c`, … A `fork.c` dial needs a
+paired subset (step 3 note).
+
+Repro:
+```
+sh build/ulock-bisect/step.sh kerr 600 libsyscall/mach/error_codes.c
+```
+
+## Bisect step 5: `simple.c` dialled — death persists (not the culprit)
+
+One `step.sh` (dial `emulation/src/common/simple.c` to `95c2e60`, relink 27
+objects, fresh staging, 600s):
+
+- `chrome-wl-ksimple.log`:
+  ```
+  DYLIB ksimple md5=033587882e108f09e624ea850e23a911 objects=27 reverted=1
+  [darling-mldr] FATAL signal 4 (code=5) at addr=0x39e2b76e9237
+  [launch] GUEST-EXIT pid=5207 status=0x4 t=38s
+  WRAPPER_RC=132
+  staged md5=033587882e108f09e624ea850e23a911 installed md5=033587882e108f09e624ea850e23a911
+  ```
+
+`simple.c` is **exonerated**: same `FATAL signal 4` / `WRAPPER_RC=132` (t=38s).
+
+Next candidate: `file_handle.c`
+(`emulation/src/linux_premigration/ext/file_handle.c`), then
+`workq_kernreturn.c`, `execve.c`, … A `fork.c` dial needs a paired subset
+(step 3 note).
+
+Repro:
+```
+sh build/ulock-bisect/step.sh ksimple 600 darling/src/libsystem_kernel/emulation/src/common/simple.c
+```
+
+## Bisect step 6: `file_handle.c` dialled — dylib unchanged, death persists
+
+One `step.sh` (dial `emulation/src/linux_premigration/ext/file_handle.c` to
+`95c2e60`, relink 27 objects, fresh staging, 600s):
+
+- `chrome-wl-kfh.log`:
+  ```
+  DYLIB kfh md5=7c46713208f26f9ccb0803255d2da494 objects=27 reverted=1
+  [darling-mldr] FATAL signal 4 (code=5) at addr=0x2cac3f2e9237
+  [launch] GUEST-EXIT pid=21298 status=0x4 t=27s
+  WRAPPER_RC=132
+  staged md5=7c46713208f26f9ccb0803255d2da494 installed md5=7c46713208f26f9ccb0803255d2da494
+  ```
+
+Note the md5: `7c46…` is the **full-delta** md5 — dialling `file_handle.c`
+left the dylib byte-identical, so this object contributes nothing to the
+delta and is exonerated trivially. Same `FATAL signal 4` (t=27s).
+
+Next candidate: `workq_kernreturn.c`
+(`emulation/src/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.c`), then
+`execve.c`, … A `fork.c` dial needs a paired subset (step 3 note).
+
+Repro:
+```
+sh build/ulock-bisect/step.sh kfh 600 darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/file_handle.c
+```
+
+## Bisect step 7: `workq_kernreturn.c` dialled — dylib unchanged, death persists
+
+- `chrome-wl-kworkq.log`:
+  ```
+  DYLIB kworkq md5=7c46713208f26f9ccb0803255d2da494 objects=27 reverted=1
+  [darling-mldr] FATAL signal 4 (code=5) at addr=0x4a6732e9237
+  [launch] GUEST-EXIT pid=36831 status=0x4 t=37s
+  WRAPPER_RC=132
+  staged md5=7c46713208f26f9ccb0803255d2da494 installed md5=7c46713208f26f9ccb0803255d2da494
+  ```
+
+Same as step 6: md5 `7c46…` (full delta) — the dial changed nothing in the
+dylib; `workq_kernreturn.c` is exonerated trivially. Same `FATAL signal 4`
+(t=37s).
+
+Next candidate: `execve.c`
+(`emulation/src/xnu_syscall/bsd/impl/process/execve.c`), then the
+stat/xattr group, `sem_open.c`, `shm_open.c`, the sysctl group, … A `fork.c`
+dial needs a paired subset (step 3 note).
+
+Repro:
+```
+sh build/ulock-bisect/step.sh kworkq 600 darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.c
+```
+
+## Bisect step 8: `execve.c` dialled — dylib unchanged, death persists
+
+- `chrome-wl-kexec.log`:
+  ```
+  DYLIB kexec md5=7c46713208f26f9ccb0803255d2da494 objects=27 reverted=1
+  [darling-mldr] FATAL signal 4 (code=5) at addr=0x3e54598e9237
+  [launch] GUEST-EXIT pid=50278 status=0x4 t=28s
+  WRAPPER_RC=132
+  staged md5=7c46713208f26f9ccb0803255d2da494 installed md5=7c46713208f26f9ccb0803255d2da494
+  ```
+
+md5 `7c46…` again — the dial changed nothing; `execve.c` exonerated trivially.
+Same `FATAL signal 4` (t=28s).
+
+## Bisect state after step 8 (culprit not yet pinned)
+
+Dialled-and-cleared (death persists, each one run, fresh staging): the ulock
+pair (control, step «control pair»), `___fork.S` (3417…), `mach_init.c`
+(7928…), `error_codes.c` (df61…), `simple.c` (0335…), `file_handle.c`
+(7c46…), `workq_kernreturn.c` (7c46…), `execve.c` (7c46…).
+
+Not yet dialled: the stat group (`statfs.c`, `fstatfs.c`), the xattr group
+(`getxattr.c`, `fgetxattr.c`, `setxattr.c`), `sem_open.c`, `shm_open.c`, the
+sysctl group (`sysctl.c`, `sysctl_kern.c`, `sysctl_sysctl.c`),
+`thread_selfusage.c`, `mac_syscall.c`, `posix_spawn.c`, `sigexc.c`,
+`bsd_syscall_table.c`, `for-libelfloader.c`, `dserver-rpc-defs.c`, and
+`fork.c` (needs a paired subset — step 3 note).
+
+Next step: continue one-dial-at-a-time with the stat group
+(`statfs.c`); if the remaining singles keep the death, split the rest into
+subsets (half/half) per the dispatch.
+
+Repro (pattern):
+```
+sh build/ulock-bisect/step.sh kstatfs 600 darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/statfs.c
+```
