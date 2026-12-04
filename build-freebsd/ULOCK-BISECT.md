@@ -1534,7 +1534,7 @@ Decoded slot values: `0x800000000000001f` (unlock), `0x8000000000000020` (tryloc
 
 | call site (0x8eee10/ret) | stub | GOT slot | stub form | indirect symbol | resolved at runtime? |
 |---|---:|---:|---|---|---|
-| 0x8eee1d trylock | 0xdbbf002 | 0xf1a3100? no: 0xf1a3108 | `jmpq *0x15e4100(%rip)` | `_os_unfair_lock_trylock` | dyld load-time (non-lazy GOT) |
+| 0x8eee1d trylock | 0xdbbf002 | 0xf1a3108 | `jmpq *0x15e4100(%rip)` | `_os_unfair_lock_trylock` | dyld load-time (non-lazy GOT) |
 | 0x8eee7b unlock (EXIT A) | 0xdbbeffc | 0xf1a3100 | `jmpq *0x15e40fe(%rip)` | `_os_unfair_lock_unlock` | dyld load-time (non-lazy GOT) |
 | 0x8eeea3/0x8eeec6 getentropy | 0xdbbf2f6 | 0xf1a3520 | `jmpq *0x15e4224(%rip)` | `_getentropy` | dyld load-time (non-lazy GOT) |
 
@@ -1563,3 +1563,65 @@ Expected decision: if GOT slot resolves to instrumented libsystem_platform `_os_
     llvm-objdump --macho --indirect-symbols "$CHROME_FW" | grep os_unfair_lock
     nm -u "$CHROME_FW" | grep os_unfair_lock
     llvm-objdump -s -j __got "$CHROME_FW" | grep -B2 -A2 f1a3100
+
+## ulock GOT binding
+
+### Scope
+
+Branch `task/ulock-got-read` (base: local `pr-arm64` at `cde24876a`). One read-only run, no code change: the op-history run recipe plus `DYLD_PRINT_BINDINGS=1`. The guest dyld prints its live binds, which answers where the two GOT slots behind the 0x8eee1d trylock call and the 0x8eee7b unlock stub (EXIT A) actually point after load — the question the static step proved unresolvable from the file.
+
+### Run
+
+Log `$DARLING_BUILD_DIR/chrome-wl-ulockgotbind.log` (not committed; build artifact). Provenance: `git_head=cde24876a9e26aeadb8b5cb9333096b3de3aa1cb`, mldr build==installed `b36cf521d35c23329ba220e1424763c9`, instrumented libsystem_platform staged==overlay md5 `3c3fadcb090d70006055175984c263d9`. Death character preserved:
+
+    [darling-mldr] FATAL signal 4 (code=5) at addr=0x3f91ba4eb1a7
+    [launch] GUEST-EXIT pid=26819 status=0x4 t=53s
+    WRAPPER_RC=132
+
+### ChromeFW image base and slot fixups
+
+    dyld: loaded: <4C4C4409-5555-3144-A170-AD4644F310AD> //Frameworks/Google Chrome for Testing Framework.framework/Versions/154.0.8029.0/Google Chrome for Testing Framework
+                __TEXT at 0x3F91BB19E000->0x3F91CA340FFF with permissions r.x
+    dyld: fixup: Google Chrome for Testing Framework:0x3f91ca341100 = 0x3f91ba1b3660
+    dyld: fixup: Google Chrome for Testing Framework:0x3f91ca341108 = 0x3f91ba4e5dc0
+
+Slot arithmetic against base `0x3F91BB19E000`: `0x3f91ca341100 − base = 0xf1a3100` (unlock, stub `0xdbbeffc`, site 0x8eee7b EXIT A); `0x3f91ca341108 − base = 0xf1a3108` (trylock, stub `0xdbbf002`, site 0x8eee1d). This run's framework binds print as `dyld: fixup:` (chained fixups: 1,126,989 fixup lines vs 16,623 `bind` lines) — the empty `--bind` tables the static step saw are this mechanism, visible only in a live process.
+
+### Targets
+
+| GOT slot | call site | bound to (this run) | identity |
+|---|---|---|---|
+| base+0xf1a3100 (unlock) | 0x8eee7b EXIT A | `libsystem_kernel +0x43660` | `T _os_unfair_lock_unlock` exported by libsystem_kernel — a second, uninstrumented implementation |
+| base+0xf1a3108 (trylock) | 0x8eee1d | `libsystem_platform +0x2dc0` | `T _os_unfair_lock_trylock` in the op-history-instrumented libsystem_platform |
+| base+0xf1a3520 (getentropy) | 0x8eeea3/0x8eeec6 | ChromeFW itself `+0x45ba460` | resolves inside the framework; sanity check only |
+
+Cross-checks (same run):
+
+- libsystem_kernel `__TEXT at 0x3F91BA170000`; `0x3f91ba1b3660 − 0x3f91ba170000 = 0x43660` = nm `0000000000043660 T _os_unfair_lock_unlock` (exact). libsystem_kernel exports no `*trylock*` (nm grep empty) — consistent with the trylock slot landing in libsystem_platform.
+- libsystem_platform base `0x3F91BA4E3000` (fatal rip `0x3f91ba4eb1a7 = +0x81a7 = __os_unfair_lock_recursive_abort+0x7`, nm `0x81a0`): trylock target `+0x2dc0` = nm `_os_unfair_lock_trylock`; the platform unlock hook is `+0x2ec0` (`T _os_unfair_lock_unlock`), and the system images' own imports bind there (`dyld: bind: libsystem_c.dylib:0x3F91BA0FB730 … = 0x3F91BA4E5EC0`, `dyld: weak bind: libsystem_kernel.dylib:0x3F91BA1F90B0 … = 0x3F91BA4E5EC0`).
+- Exactly one slot in the whole process binds to `kernel+0x43660` (`grep -c '= 0x3f91ba1b3660'` = 1): ChromeFW's unlock slot. The bypass is unique to this import.
+
+### Verdict
+
+The stub-bypass question is closed: EXIT A's unlock stub does **not** reach the op-history-instrumented `_os_unfair_lock_unlock` in libsystem_platform (`+0x2ec0`) — it binds to the second implementation exported by libsystem_kernel (`+0x43660`). Method validated on the trylock slot, which does bind into the instrumented image (`+0x2dc0`). With the binds, the op-history picture is consistent: every unlock through this framework's stub runs kernel code invisible to platform-only instrumentation, so the 202-op log could only ever show trylocks for this path.
+
+Fix-lens consequence (next task, not done here): an unlock through EXIT A, if it executes, runs libsystem_kernel's implementation on the same lock word — it would release the word without any ULOCK-OP line. The re-entry run still died with the word owned by tid 0x307, so either EXIT A did not execute on the fatal path, or `kernel+0x43660` does not release this word. Naming which is the next measurement.
+
+### Repro
+
+    # one run, read-only; suffix must not exist (the script refuses duplicates).
+    # private headless sway, stopped by its exact pid afterwards (chrome-sr-batch start_sway recipe):
+    XR=$(mktemp -d /tmp/dh-xdg.XXXXXX) && chmod 700 "$XR" && export XDG_RUNTIME_DIR="$XR"
+    WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman sway --unsupported-gpu 2> "$XR/sway.err" &
+    SWAYPID=$!
+    WD=$(ls "$XR" | grep -E '^wayland-[0-9]+$' | head -1)
+    env DARLING_SRC_DIR="$DARLING_SRC_DIR" DARLING_OVERLAY="$DARLING_OVERLAY" DARLING_BUILD_DIR="$DARLING_BUILD_DIR" \
+        CHROME_APP="$CHROME_APP" \
+        XDG_RUNTIME_DIR="$XR" WAYLAND_DISPLAY="$WD" DARLING_GUEST_EXPOSE="$XR" \
+        sh "$DARLING_SRC_DIR/build-freebsd/chrome-wl-run.sh" ulockgotbind 300 \
+        MLDR_ABORT_TRACE=1 DYLD_ABORT_TRACE=1 DYLD_PRINT_SEGMENTS=1 DYLD_PRINT_BINDINGS=1
+    kill "$SWAYPID"; rm -rf "$XR"
+    # verify
+    grep -a -m1 'fixup: Google Chrome for Testing Framework:0x3f91ca341100' "$DARLING_BUILD_DIR/chrome-wl-ulockgotbind.log"
+    grep -a -m1 'fixup: Google Chrome for Testing Framework:0x3f91ca341108' "$DARLING_BUILD_DIR/chrome-wl-ulockgotbind.log"
+    nm -n "$DARLING_OVERLAY/usr/lib/system/libsystem_kernel.dylib" | grep os_unfair_lock
