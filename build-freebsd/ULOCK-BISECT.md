@@ -974,3 +974,72 @@ sh "$DARLING_BUILD_DIR/ulock-bisect/step.sh" curfull2 600      # anchor, dies si
 # no-op proof (libproc):     git -C src/external/xnu diff 95c2e60..HEAD -- libsyscall/wrappers/libproc/libproc.c -> 0
 # dial build: relink-libsystem-kernel-objs.sh <out> <27 delta objs> <wrapper obj> -> dylib md5 == 62151df2…
 ```
+
+## fault-site pinpoint: the signal-4 death is `__os_unfair_lock_recursive_abort+0x7`
+
+The death is named from the guest RIP the mldr already prints under
+`MLDR_ABORT_TRACE=1` — no diagnostic SIGILL/SIGTRAP run was needed. Every scenario
+log carries the RIP and a symbolic frame around its `FATAL signal 4` line, and the
+frame is in **libsystem_platform.dylib**, not libsystem_kernel: the death is the ud2
+of the os_unfair_lock recursive-lock abort.
+
+### Log citation (guest RIP)
+
+`chrome-wl-curfull2.log` (anchor `curfull2`, dies signal 4):
+```
+15167: [darling-mldr] genuine SIGILL (ud2, not a patched trampoline) at libsystem_platform.dylib+0x8237 rip=0x65d5aaeb237 rax=0x1
+15187: [darling-mldr] FATAL signal 4 (code=5) at addr=0x65d5aaeb237
+15189:   rip=0x0000065d5aaeb237  rax=0x0000000000000001  rbx=0x0000065d6b7e47a0
+15194: [darling-mldr] fatal stack: signal=4 rip=0x65d5aaeb237 addr=0x65d5aaeb237
+15195: [darling-mldr]   at libsystem_platform.dylib+0x8237 rip=0x65d5aaeb237
+15196: [darling-mldr]   at libsystem_platform.dylib+0x257a rip=0x65d5aae557a
+```
+The same `+0x8237` frame is in `chrome-wl-curfull.log` (rip=0x171c91aeb237) and
+`chrome-wl-allbase.log` (rip=0x12f6f66eb237): three runs, three ASLR slides, one
+offset. `rip − 0x8237` is page-aligned in all three (0x…ae3000, 0x…ae3000,
+0x…6e3000), so the module-relative offset is 0x8237 in every run.
+
+### Symbolization (llvm-nm + objdump on the staged dylib)
+
+The staged dylib is byte-identical to the overlay dylib it is copied from — md5
+`87f8705f5adfba1559b6ebbe562a45dc` for both
+`overlay/usr/lib/system/libsystem_platform.dylib` and
+`$DARLING_BUILD_DIR/gui/staged-overlay/usr/lib/system/libsystem_platform.dylib`.
+`llvm-nm --numeric-sort` puts the enclosing symbol at 0x8230:
+```
+0000000000008230 T __os_unfair_lock_recursive_abort
+0000000000008240 T __os_unfair_lock_unowned_abort
+```
+`0x8237 − 0x8230 = 0x7`, and `llvm-objdump -d` shows the byte at 0x8237 is the ud2:
+```
+0000000000008230 <__os_unfair_lock_recursive_abort>:
+    8230: 55              pushq %rbp
+    8231: 48 89 e5        movq  %rsp, %rbp
+    8234: 89 7d fc        movl  %edi, -0x4(%rbp)
+    8237: 0f 0b           ud2
+```
+The caller frame `+0x257a` is `__os_unfair_lock_lock_slow+0xfa`; the call site is
+`0x2575: callq 0x8230 <__os_unfair_lock_recursive_abort>` (return 0x257a). The lock
+argument `rdi=0x307` is the corrupted lock word the run logged
+(`lock word @0x65d6b7e47a0: 0000000100000307 …`).
+
+### Verdict
+
+**Death site: `__os_unfair_lock_recursive_abort+0x7` — the ud2 at
+`libsystem_platform.dylib+0x8237`, reached from `__os_unfair_lock_lock_slow+0xfa`.**
+Signal 4 (code=5) is that ud2: the os_unfair_lock recursive-lock / corruption abort,
+in libsystem_platform, not libsystem_kernel. The `+0x257a`/`+0x2814` frames and the
+libsystem_kernel frames above them (`+0x4847f`, `+0x3b7d6`) are the lock's callers,
+not the death. This localizes the death; it does not fix it.
+
+Repro:
+```
+# 1. guest RIP from any MLDR_ABORT_TRACE=1 scenario log:
+grep -n -m 3 'libsystem_platform.dylib+0x8237' "$DARLING_BUILD_DIR/chrome-wl-curfull2.log"
+# 2. symbolize on the staged dylib (byte-identical to overlay, md5 87f8705f…):
+D="$DARLING_BUILD_DIR/gui/staged-overlay/usr/lib/system/libsystem_platform.dylib"
+llvm-nm --numeric-sort "$D" | grep -E '^0*8[0-9a-f]{3} '
+llvm-objdump -d --start-address=0x8230 --stop-address=0x8240 "$D"
+# 3. anchor run that produces the log:
+sh "$DARLING_BUILD_DIR/ulock-bisect/step.sh" curfull2 600
+```
