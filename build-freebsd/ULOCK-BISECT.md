@@ -1493,3 +1493,73 @@ Caller: fatal stack frame7 is `0x3051e7681f95` (ChromeFW+0x16e3f95 in the 0x3051
     llvm-objdump -d --start-address=0x8eedc0 --stop-address=0x8eee10 \
       "$CHROME_FW/Versions/154.0.8029.0/Google Chrome for Testing Framework"
     grep -n "ULOCK-OP\|ULOCK-RECURSIVE\|fatal stack" "$DARLING_BUILD_DIR/chrome-wl-ulockophist2.log"
+## ulock stub target
+
+### Scope
+
+Branch `task/ulock-stub-target` (base: local `pr-arm64` at `7a9506a9a`). Static analysis only, no runs, no fix. Image: Chrome Framework (`Google Chrome for Testing Framework.framework/Versions/154.0.8029.0/Google Chrome for Testing Framework`).
+
+### (1) Stub disassembly and indirection
+
+`llvm-objdump -d` (__TEXT,__stubs, `S_SYMBOL_STUBS`, reserved1=2581, stub size=6):
+
+    dbbeffc: ff 25 fe 40 5e 01  jmpq *0x15e40fe(%rip)  ## 0xf1a3100 <__DATA_CONST,__got>
+    dbbf002: ff 25 00 41 5e 01  jmpq *0x15e4100(%rip)  ## 0xf1a3108 <__DATA_CONST,__got>
+    dbbf2f6: ff 25 24 42 5e 01  jmpq *0x15e4224(%rip)  ## 0xf1a3520 <__DATA_CONST,__got>
+
+All three are standard x86_64 Mach-O non-lazy GOT stubs: `jmpq *GOT_slot(%rip)`. No lazy stub helper (`__stub_helper`) in the call path; section type is `S_NON_LAZY_SYMBOL_POINTERS` for `__DATA_CONST,__got` (addr 0xf1a3000, size 0x50a8).
+
+`llvm-objdump --macho --indirect-symbols`:
+
+    0x000000000dbbeffc  1479 _os_unfair_lock_unlock
+    0x000000000dbbf002  1478 _os_unfair_lock_trylock
+    0x000000000dbbf2f6  1309 _getentropy
+
+`nm -u` confirms:
+
+                     U _getentropy
+                     U _os_unfair_lock_trylock
+                     U _os_unfair_lock_unlock
+
+GOT file contents (`llvm-objdump -s -j __got`, on-disk placeholders):
+
+    f1a3100 1f000000 00001080 20000000 00001080  ... unlock_got, trylock_got
+    f1a3520 a9000000 00001080                    ... getentropy_got
+
+Decoded slot values: `0x800000000000001f` (unlock), `0x8000000000000020` (trylock), `0x80000000000000a9` (getentropy) — high2=2, non-lazy bind placeholders (not runtime addresses).
+
+`llvm-objdump --macho --bind/--lazy-bind/--weak-bind` all returned empty tables for this image; symbol resolution metadata is present as indirect symbols/GOT placeholders, but not emitted in the bind-table forms this llvm-objdump produced.
+
+### (2) Table
+
+| call site (0x8eee10/ret) | stub | GOT slot | stub form | indirect symbol | resolved at runtime? |
+|---|---:|---:|---|---|---|
+| 0x8eee1d trylock | 0xdbbf002 | 0xf1a3100? no: 0xf1a3108 | `jmpq *0x15e4100(%rip)` | `_os_unfair_lock_trylock` | dyld load-time (non-lazy GOT) |
+| 0x8eee7b unlock (EXIT A) | 0xdbbeffc | 0xf1a3100 | `jmpq *0x15e40fe(%rip)` | `_os_unfair_lock_unlock` | dyld load-time (non-lazy GOT) |
+| 0x8eeea3/0x8eeec6 getentropy | 0xdbbf2f6 | 0xf1a3520 | `jmpq *0x15e4224(%rip)` | `_getentropy` | dyld load-time (non-lazy GOT) |
+
+The unlock stub's indirect symbol is `_os_unfair_lock_unlock` — the same symbol name whose implementation in `libsystem_platform.dylib` is hook-instrumented by op-history. Statistically, a normal dyld bind resolves this undefined import to libsystem_platform's exported `_os_unfair_lock_unlock`. That would mean the stub should reach the hooked implementation, not bypass it. **However, the final bound address is not present in the static file (GOT holds a bind placeholder), so static analysis cannot prove the runtime target is the instrumented libsystem_platform image rather than another export/interpose.**
+
+### (3) If statically unresolvable — minimal one-run measurement (not executed)
+
+Runtime target is **not statically resolvable** from this file alone (non-lazy GOT slot bound by dyld at load). Minimal one-run measurement, without patching code:
+
+1. Run with the existing instrumented libsystem_platform and `DYLD_PRINT_BINDINGS=1` (or `DYLD_PRINT_SEGMENTS=1` already used) plus a dyld bind trace if available in this environment; capture lines binding `_os_unfair_lock_unlock` in ChromeFW image. No code change.
+2. Or attach lldb/gdb to the live process after image load, before first 0x8eee10 return, and read the GOT slot: `x/gx 0x<image_base+0xf1a3100>`; compare to `nm` address of `_os_unfair_lock_unlock` in the loaded libsystem_platform. One run, read-only.
+3. Alternatively add a one-shot log in mldr/dyld bind path for that symbol (diagnostic only), not executed here.
+
+Expected decision: if GOT slot resolves to instrumented libsystem_platform `_os_unfair_lock_unlock`, stub-target lens is closed and the missing unlock is not a stub bypass; if it resolves elsewhere, that names the bypass target.
+
+### Verdict
+
+- Stubs 0xdbbeffc/0xdbbf002/0xdbbf2f6 are non-lazy GOT `jmpq *slot(%rip)` stubs; GOT slots are in `__DATA_CONST,__got` with bind placeholders, not runtime addresses.
+- Indirect symbols name `_os_unfair_lock_unlock`, `_os_unfair_lock_trylock`, `_getentropy` (all undefined imports). By symbol identity, unlock stub is *intended* to reach `_os_unfair_lock_unlock`; by static file content alone, runtime target is unproven.
+- Unlock-stub-bypass remains **unresolved statically**. Next minimal step is a one-run read-only GOT-slot/bind-trace measurement (not executed).
+
+### Repro
+
+    llvm-objdump -d --start-address=0xdbbeff0 --stop-address=0xdbbf020 "$CHROME_FW"
+    llvm-objdump -d --start-address=0xdbbf2e0 --stop-address=0xdbbf310 "$CHROME_FW"
+    llvm-objdump --macho --indirect-symbols "$CHROME_FW" | grep os_unfair_lock
+    nm -u "$CHROME_FW" | grep os_unfair_lock
+    llvm-objdump -s -j __got "$CHROME_FW" | grep -B2 -A2 f1a3100
