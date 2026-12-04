@@ -1727,3 +1727,76 @@ platform+0x2ec0 and the word is actually released.
         sh "$DARLING_SRC_DIR/build-freebsd/chrome-wl-run.sh" ulockkerunl 300 \
         MLDR_ABORT_TRACE=1 DYLD_ABORT_TRACE=1 DYLD_PRINT_SEGMENTS=1
     grep -an 'ULOCKK-OP\|ULOCK-RECURSIVE\|FATAL signal 4\|WRAPPER_RC' "$DARLING_BUILD_DIR/chrome-wl-ulockkerunl.log"
+
+## ulock kernel unlock export removed — EXIT A binds to platform, recursive abort gone
+
+### Change
+
+Branch `task/fix-kernel-unlock-export`: submodule xnu `6ec4c52` (on `e81ced59d`) deletes the
+START_UNFAIR_LOCK_WEAK blocks from both `file_handle.c` and `workq_kernreturn.c` — the empty
+weak-default `os_unfair_lock_lock`/`os_unfair_lock_unlock` stubs and the ULOCKK-OP probe that
+lived in them. The TUs' internal calls resolve through the `<os/lock.h>` declarations;
+libsystem_kernel no longer exports either symbol (nm of the relinked dylib: only
+`U _os_unfair_lock_lock`, `U _os_unfair_lock_unlock`). Platform `os/lock.c` untouched.
+
+Link: the relink script strict undefined policy rejects the two new imports — exactly
+`_os_unfair_lock_lock`/`_os_unfair_lock_unlock` referenced from `sys_name_to_handle`,
+`sys_handle_to_name`, `sys_getaudit_addr`, `sys_setaudit_addr`, `sys_workq_kernreturn` — so
+only those two are exempted on the link line with ld64 `-U` (edited into the step generated
+link.sh; a full-tree build will need the same two flags in the CMake link). Dylib md5
+`ec68aeffcee744d8f26358d05097786a` (outdir == overlay; prior `58e92e5d…`).
+
+### One instrumented run
+
+Log `$DARLING_BUILD_DIR/chrome-wl-fixkernel.log` (not committed; build artifact), one run,
+`DYLD_PRINT_BINDINGS=1`. Framework `__TEXT` base `0x20AA5E79E000`, platform `__TEXT` base
+`0x20AA5DAE3000` (addresses are per-run; the invariants are the offsets):
+
+    dyld: fixup: Google Chrome for Testing Framework:0x20aa6d941100 = 0x20aa5dae5ec0
+    # slot - base = 0xf1a3100 (EXIT A unlock) -> target - platform base = 0x2ec0 (_os_unfair_lock_unlock)
+    dyld: fixup: Google Chrome for Testing Framework:0x20aa6d941108 = 0x20aa5dae5dc0
+    # slot - base = 0xf1a3108 (trylock) -> target - platform base = 0x2dc0 (_os_unfair_lock_trylock)
+
+`grep -c ULOCKK-OP` = 0 — the kernel no longer participates. `ULOCK-RECURSIVE`: zero lines in
+the whole log; the fatal lock `base+0xf0667a0` was never touched this run. Death moved past
+the re-entry abort:
+
+    [darling-mldr] CHECK-SITE-OUTSIDE: rip=0x20aa600665b8 module_off=0x18c85b8 (CFT ud2 outside resume window, no resume)
+    [darling-mldr] genuine SIGILL (ud2, not a patched trampoline) at 0x20aa600665b8 <unknown> rip=0x20aa600665b8 rax=0x100000000
+    [darling-mldr] FATAL signal 4 (code=5) at addr=0x20aa600665b8
+    [launch] GUEST-EXIT pid=58587 status=0x4 t=52s
+    WRAPPER_RC=132
+
+### Verdict
+
+The fix lens of the "ulock kernel unlock op" section is confirmed: the EXIT A unlock slot
+binds to the real `_os_unfair_lock_unlock` in libsystem_platform (+0x2ec0), the stub bypass
+is gone, and the `__os_unfair_lock_recursive_abort` death (platform+0x81a7, t=37s in the
+step-8 run) no longer occurs — the run runs 15 s longer and dies in a different, later-band
+CHECK: a genuine ud2 inside the framework at ChromeFW+0x18C85B8. The front moves from the
+ulock re-entry death to a new unnamed CHECK site; the previously known CHECK (+0x1E3A378) is
+a different site.
+
+### Repro
+
+    # submodule branch task/fix-kernel-unlock-export (xnu 6ec4c52); superproject branch bumps the pointer
+    env DARLING_SRC_DIR=… DARLING_BUILD_DIR=… DARLING_OVERLAY=… \
+        sh "$DARLING_SRC_DIR/build-freebsd/relink-libsystem-kernel-objs.sh" \
+        "$DARLING_BUILD_DIR/ulock-bisect/step-fixkernel" \
+        src/external/xnu/darling/src/libsystem_kernel/emulation/CMakeFiles/emulation.dir/src/linux_premigration/ext/file_handle.c.o \
+        src/external/xnu/darling/src/libsystem_kernel/emulation/CMakeFiles/emulation.dir/src/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.c.o
+    # the link inside the script now fails by design (strict undefined policy); exempt exactly
+    # the two imports in the generated link.sh, then finish the link from the build dir:
+    sed -i "" "s/ -Wl,-bind_at_load -Wl,-S / -Wl,-bind_at_load -Wl,-S -Wl,-U,_os_unfair_lock_lock -Wl,-U,_os_unfair_lock_unlock /" \
+        "$DARLING_BUILD_DIR/ulock-bisect/step-fixkernel/link.sh"
+    cd "$DARLING_BUILD_DIR" && sh ulock-bisect/step-fixkernel/link.sh
+    # re-apply the script post-link version-field fixup (x86_64 -> dylib), then install:
+    cp "$DARLING_BUILD_DIR/ulock-bisect/step-fixkernel/libsystem_kernel.dylib" \
+       "$DARLING_OVERLAY/usr/lib/system/libsystem_kernel.dylib"
+    # private headless sway per the "ulock GOT binding" recipe, then one run:
+    env DARLING_SRC_DIR=… CHROME_APP=… XDG_RUNTIME_DIR="$XR" WAYLAND_DISPLAY="$WD" DARLING_GUEST_EXPOSE="$XR" \
+        sh "$DARLING_SRC_DIR/build-freebsd/chrome-wl-run.sh" fixkernel 300 \
+        MLDR_ABORT_TRACE=1 DYLD_ABORT_TRACE=1 DYLD_PRINT_SEGMENTS=1 DYLD_PRINT_BINDINGS=1
+    # read the two fixup lines for slots base+0xf1a3100/0xf1a3108 and check:
+    grep -ac ULOCKK-OP "$DARLING_BUILD_DIR/chrome-wl-fixkernel.log"       # 0
+    grep -ac ULOCK-RECURSIVE "$DARLING_BUILD_DIR/chrome-wl-fixkernel.log" # 0
