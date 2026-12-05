@@ -1007,6 +1007,8 @@ rax есть isa-слово объекта по rsi, и оно мусорное.
 
 Порядок открытых дефектов — по t смерти гостя, как в каноне раздела; 37s-стены больше нет.
 
+**Где стоим (2026-12-05):** транк после линзы-8 (1d2e53762b); смерть канона на ~121s = SEGV_ACCERR guard-page — стек-оверфлоу при повторном входе лог-пути abort→dladdr→dyld recursive mutex→psynch RPC, вложенность 2× по маркерам кадров (цитата: «recurs **2 times** between the SEGV line and the bottom of the stack», build-freebsd/DSERVER-LOG-REENTRY.md); в работе — guard-фикс `__simple_abort`.
+
 #### 9.4 Полезные артефакты
 - `tests/dlopen-probe-macho` + `/tmp/gen-all-extras.py` + `/tmp/gen-stub-frameworks.sh`
   — диагностика и авто-генерация re-export-обёрток/стабов для всех недостающих символов.
