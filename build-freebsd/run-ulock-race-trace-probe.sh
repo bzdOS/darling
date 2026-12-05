@@ -19,7 +19,7 @@ LOG="${BD}/ulock-race-trace-probe-$(date +%m%d-%H%M%S).log"
 echo "PROVENANCE git_head=$(git -C "${SRC}" rev-parse HEAD 2>/dev/null || echo unknown) overlay_libsystem_kernel_md5=$(md5 -q "${OD}/usr/lib/system/libsystem_kernel.dylib" 2>/dev/null || echo unknown) overlay_libsystem_platform_md5=$(md5 -q "${OD}/usr/lib/system/libsystem_platform.dylib" 2>/dev/null || echo unknown)" > "${LOG}"
 before=$(pgrep -x darlingserver | tr "\n" " ")
 ( sudo timeout -k 5 $((WAIT+30)) env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
-    "DARLING_TEST_BINARY=ulock-race-trace-probe-macho" "DARLING_TEST_ARGS=${MODE} ${ITERS}" DARLING_SMOKE_REFRESH=1 ${PROBE_ENV} \
+    "DARLING_TEST_BINARY=ulock-race-trace-probe-macho" "DARLING_TEST_ARGS=${MODE} ${ITERS}" "ULOCK_RT_MODE=${MODE}" "ULOCK_RT_ITERS=${ITERS}" DARLING_SMOKE_REFRESH=1 ${PROBE_ENV} \
     "${BD}/launch-dynamic" >>"${LOG}" 2>&1 & )
 i=0
 while [ "$i" -lt "$WAIT" ]; do
