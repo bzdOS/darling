@@ -84,7 +84,7 @@ The recursion is **Chromium FW's**, not a guest libSystem defect:
 ## Check
 
 ```
-# md5 of the log (unchanged):
+# sha256 of the log:
 sha256sum $DARLING_BUILD_DIR/chrome-wl-guardverify7.log
 # expected: f044fe6cc6edc7b066ca5e32dfab998906cefae8ec7cf03d0e06b7196afc25a4
 
