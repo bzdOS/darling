@@ -119,6 +119,18 @@ statically `_os_unfair_lock_unlock`) resolves at runtime to a target that never
 enters the wrapped export — and, since the word stayed owned, to a target that
 does not perform the unlock either.
 
+
+## Lens-12 (slot rebind, no general interposition rework)
+
+Named target (from lens-11 probe, commit 24f96970a, log `chrome-wl-lens11e1` rc=132):
+`slot_got=fw+0xf1a3100@... slot_value=0x...43660 stub=fw+0xdbbeffc target_mod=/usr/lib/system/libsystem_kernel.dylib target_sym=os_unfair_lock_unlock target_off=0x0000000000043660 class=foreign-export(libsystem_kernel)` (FW unlock never entered platform wrapper; 96 unlock ops total, 0 from FW range).
+
+Fix: on first FW caller, `__ulock_probe_unlock_slot` rewrites slot `fw+0xf1a3100` to `os_unfair_lock_unlock` (platform export) when the resolved target class is foreign, and logs `rebind=platform-os_unfair_lock_unlock@<addr>`. One slot, one mechanism; no general interposition rework. The slot lives in read-only `__DATA_CONST`, so the store `mprotect`s the one page holding the slot to RW, stores, and restores it to RO (lens-12b; without this the store faults — the first attempt segfaulted at the slot, rc=139, rebind never applied).
+
+AFTER measurement (harness): guardverify run `chrome-sr-lens12b1` (rebuilt+overlay-installed libsystem_platform, overlay md5 `38b7c320e43236ff1dd6ee74d594578a`), WRAPPER_RC=132 (SIGILL recursive abort, not the slot segfault), WRAPPER_DURATION=44s TIMEOUT=240s. The FW caller reached the probe and the rebind applied:
+`ULOCK-SLOT-TARGET first_fw_caller op=trylock ... slot_got=fw+0xf1a3100@0x... slot_value=0x...43660 target_mod=/usr/lib/system/libsystem_kernel.dylib target_sym=os_unfair_lock_unlock class=foreign-export(libsystem_kernel) rebind=platform-os_unfair_lock0x...`
+Goal measurement: unlock ops from the FW code range went from 0 (lens-11, 96 total) to 3792 of 7068 total (34 distinct FW callers) — FW unlock now enters the platform wrapper. rc=132 is not green (the recursive-lock re-entry is the next step's target, not this binding); the slot store no longer faults and the rebind is applied. Static confirmation: `chained-slot-peek.py` on the FW image reports `__DATA_CONST+0x100 BIND import[31] lib_ordinal=67 weak=0 name=_os_unfair_lock_unlock addend=0` (slot fw+0xf1a3100).
+
 ## Verdict
 
 The re-entry is **Darling-side, not a Chromium double-init**:
