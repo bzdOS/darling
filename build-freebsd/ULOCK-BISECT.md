@@ -1924,8 +1924,9 @@ From `chrome-wl-fixkernel2.log`:
 - `rax=0x100000000`: a 64-bit guard-state word with bit 32 set — the failed
   guard release result, not the small enum codes (0x107/0xbe8b) of the older site.
 - `r14=0x12000025680`: candidate guard object address (the static local's guard).
-- `r15=0x30`: thread/flags field matching the libobjc lock's owner tid 0x307's
-  low bits (0x30), consistent with the cross-thread unlock in section 1.
+- `r15=0x30`: thread/flags field equal to the libobjc lock owner tid 0x307
+  shifted right by 4 (0x307 >> 4 = 0x30), not its low bits — consistent with
+  the cross-thread unlock in section 1 (acquire tid 0xb03, release tid 0x307).
 - `rbx=0x7fffffdff940` / `rbp=0x7fffffdff9c0`: stack frame holding the guard
   pointer and the exception object unwound by `__Unwind_Resume`.
 
