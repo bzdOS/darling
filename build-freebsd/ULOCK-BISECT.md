@@ -2109,3 +2109,127 @@ enters the critical section while A still holds the lock, on 3/3 runs. The
 `ULF_NO_ERRNO` fix therefore did not leave the race unchanged — it exposed the
 futex/nowaiters or unlock-side defect the previous section left open. That is
 the next lens, now against a corrected runtime.
+
+## Lens-5 (05.12, runtime post-fix md5 a88d13b3): race trace — stub binding artifact, not a ulock waiter/wake defect
+
+Probe (no fix): `tests/src/ulock-race-trace-probe.c` + `build-freebsd/build-ulock-race-trace-probe.sh` / `run-ulock-race-trace-probe.sh`.
+It runs N iterations of the A-holds/B-contends os_unfair_lock race and prints per-event
+monotonic timestamps + the raw 32-bit lock word (`ULOCK-RT ... ev=... t=... word=0x...`).
+Two modes: `stub` calls the linked `os_unfair_lock_lock/unlock`; `real` resolves
+`_os_unfair_lock_lock/_unlock` from `/usr/lib/system/libsystem_platform.dylib` via dlopen+dlsym
+and calls the real implementation (the one that reaches `_os_unfair_lock_lock_slow` /
+`_os_unfair_lock_unlock_slow` and issues `__ulock_wait`/`__ulock_wake`).
+
+### Measurement (3 runs x 3 iterations, both modes)
+
+Runtime/overlay (PROVENANCE header in each log): `git_head=97260f3ebd90b9d5243eed257a127197149925bc`,
+`overlay_libsystem_kernel_md5=a88d13b382425228252f9415ba4c9fe4`,
+`overlay_libsystem_platform_md5=29ddebfb02e9f4e3675f25d2fa476a43` (original platform; instrumented
+platform md5=41a51e575d8ea73709e91be8ce4882bf used only to capture ULOCK-W, then restored).
+
+- `mode=stub` (linked symbols, default): `ULOCK-RT-VERDICT FAIL n=3 bad=3` on every run
+  (logs `ulock-race-trace-probe-1205-014521.log`, `...014632`, `...014700`, `...014741`, `...014827`;
+  re-confirmed with PROVENANCE `...-stub-r1-...` / run script). B reports `B-entered A-holds=1` while
+  the lock word stays `0x00000000` the whole time (never written). No `ULOCK-W` wait/wake lines for
+  the race word at all.
+- `mode=real` (libsystem_platform `_os_unfair_lock_*` via dlsym): `ULOCK-RT-VERDICT pass n=3 bad=0`
+  on 3/3 runs (`ulock-race-real-orig-r1/r2/r3` logs; also `ulock-race-trace-probe-1205-033306.log`).
+  The word transitions show real ownership: A takes it (`word=0x00000707`, owner tid A), B blocks and
+  enters only after A releases (`A-release word=0x00000706` -> B-enter `word=0x00000a02 A-holds=0`).
+
+### Why stub mode "races" (mechanism, named)
+
+The linked `os_unfair_lock_lock/unlock` resolve to libsystem_kernel's exported weak stubs, not the
+real libplatform implementation:
+
+```
+$ nm -gU .../usr/lib/system/libsystem_kernel.dylib | grep os_unfair_lock
+0000000000043e00 T _os_unfair_lock_lock
+0000000000043df0 T _os_unfair_lock_unlock
+```
+
+Disassembly of the stub (objdump, libsystem_kernel.dylib): `push %rbp; mov %rsp,%rbp; mov %rdi,-0x8(%rbp); pop %rbp; ret`
+(no atomic, no store to the lock word, no `__ulock_wait`/`__ulock_wake`). So "lock" is a no-op: the
+word remains 0, A never publishes ownership, and B's "lock" also no-ops and enters immediately — which
+the probe records as `B-entered A-holds=1`. This is a binding/stub artifact, not mutual-exclusion
+failure inside the real unfair-lock algorithm.
+
+Confirming bind of the probe: `nm -u tests/ulock-race-trace-probe-macho` -> `U _os_unfair_lock_lock` / `U _os_unfair_lock_unlock`
+(undefined; resolved at load to the kernel stub). The real implementation lives in libsystem_platform
+(`nm -gU .../libsystem_platform.dylib` exports `_os_unfair_lock_lock/_unlock` and contains
+`_os_unfair_lock_lock_slow` / `__ulock_wait` / `__ulock_wake`).
+
+### Per-call __ulock_wait/__ulock_wake trace (real implementation)
+
+To satisfy the per-call trace requirement the real platform slow path (source
+`src/external/libplatform/src/os/lock.c`) was instrumented to emit one async-signal-safe line per
+`__ulock_wait`/`__ulock_wake` (`ULOCK-W t=<ns> op=wait|wake|unlock-fast addr=... tid=... ret=... word=... caller=...`)
+and rebuilt as a temporary libsystem_platform.dylib (md5 41a51e5...), installed over the overlay for
+the trace runs only, then restored to the original (md5 29ddebfb...). Trace of the race word
+(`addr=0x0000000826e920c0`, one iteration, log `ulock-race-trace-probe-real-1205-031124.log`):
+
+```
+ULOCK-W t=251653708977000 op=unlock-fast addr=...820c0 tid=...0707 ret=0  word=0x0000000000000706 caller=...0b74   (A unlock slow-path entry / fast xchg logged)
+ULOCK-W t=251653709937000 op=wake        addr=...820c0 tid=...0707 ret=0  word=0x0000000000000706 caller=...45c6   (__ulock_wake)
+ULOCK-W t=251653710050000 op=wait        addr=...820c0 tid=...1403 ret=1  word=0x0000000000000706 caller=...3773   (B __ulock_wait returned 1 = waiter woke)
+ULOCK-W t=251653712447000 op=unlock-fast addr=...820c0 tid=...1403 ret=0  word=0x0000000000001402 caller=...0ce3   (B unlock)
+ULOCK-W t=251653713383000 op=wake        addr=...820c0 tid=...1403 ret=0  word=0x0000000000001402 caller=...45c6
+```
+
+Ordering against the RT events: B's `__ulock_wait` returns `ret=1` (woken, not -EAGAIN/fake-timeout)
+only after A's `__ulock_wake` (`ret=0`), and B's `B-enter` (t=251653711160000, word=0x00001402) comes
+after that wait return — i.e. B enters because A unlocked+woke it, not by spuriously acquiring.
+
+### Source citations (candidates a/b, post-apply-patches)
+
+`sys_ulock_wait` (`src/external/xnu/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wait.c`):
+
+```c
+op = operation & XNU_UL_OPCODE_MASK;
+if (op == XNU_UL_COMPARE_AND_WAIT || op == XNU_UL_UNFAIR_LOCK)
+{
+    ret = LINUX_SYSCALL(__NR_futex, addr, FUTEX_WAIT | FUTEX_PRIVATE_FLAG,
+        value, (timeout != 0) ? & ts : NULL);
+    // unlike ulock_wait(), futex(FUTEX_WAIT) does not return how many
+    // other threads are now (still) waiting for the lock.
+    // This hack makes userspace believe that there are other pending threads
+    // and always take the slow path, which is the safe thing to do if we are unsure.
+    if (ret == 0 || ret == -LINUX_EAGAIN)
+        ret = 1;
+}
+...
+if (ret < 0)
+{
+    // ULF_NO_ERRNO: ... return -errno untouched; without the flag the stub turns it into errno and -1.
+    ret = errno_linux_to_bsd(ret);
+}
+return ret;
+```
+
+`sys_ulock_wake` (`.../psynch/ulock_wake.c`): returns `0` on success (`ret >= 0 -> ret = 0`), maps
+errors via `errno_linux_to_bsd`; no `__ulock_wake` is skipped by this layer (it always issues FUTEX_WAKE).
+
+Unlock fast/slow path (`src/external/libplatform/src/os/lock.c`, `_os_unfair_lock_unlock` /
+`_os_unfair_lock_unlock_slow`): unlock does an atomic xchg of the word to `OS_LOCK_NO_OWNER` then
+returns immediately on the uncontended fast path (`if (likely(current == self)) return;`). It calls
+`_os_unfair_lock_unlock_slow` -> `__ulock_wake(UL_UNFAIR_LOCK | ULF_NO_ERRNO, l, 0)` only when the
+word carried waiters/was not the plain owner value. This is the standard design (wake only when
+contended) — consistent with the trace (wake emitted on the contended iteration, ret=0).
+
+### Reconcile / verdict
+
+- Candidate (a) "futex/nowaiters fake-waiter makes waiter spuriously acquire": **not observed**.
+  In the real-implementation trace `__ulock_wait` returns `ret=1` only after a matching `__ulock_wake`
+  ret=0, and B never enters while A holds (pass 3/3 x 3 runs). The fake-waiter (`ret==0||-EAGAIN -> 1`)
+  exists in source but did not manifest as a bad acquire in this probe.
+- Candidate (b) "unlock fast path issues no __ulock_wake so waiter hangs/misbehaves": **not the cause
+  of the reported race**. Contended unlock did issue `__ulock_wake` (ret=0) and the waiter woke.
+- The reported `B-entered A-holds=1` on 3/3 (lens-4 / post-fix note) reproduces ONLY when the lock
+  resolves to libsystem_kernel's no-op weak stubs (mode=stub, word stays 0x0, no ULOCK-W). With the real
+  libsystem_platform implementation the race does not reproduce (pass 3/3 x 3 runs).
+
+**Named mechanism:** the observed "race" is an os_unfair_lock symbol-binding defect (calls bind to
+libsystem_kernel empty stubs that never write the lock word), not a futex/nowaiters or wake-missing
+defect in the ulock wait/wake path. Next lens should target why the guest binds os_unfair_lock to the
+kernel stubs instead of libsystem_platform (symbol resolution / two-level namespace / weak-export
+ordering), and re-run the race probe against the real bound symbol in the Chrome process context.
