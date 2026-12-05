@@ -119,6 +119,16 @@ statically `_os_unfair_lock_unlock`) resolves at runtime to a target that never
 enters the wrapped export — and, since the word stayed owned, to a target that
 does not perform the unlock either.
 
+
+## Lens-12 (slot rebind, no general interposition rework)
+
+Named target (from lens-11 probe, commit 24f96970a, log `chrome-wl-lens11e1` rc=132):
+`slot_got=fw+0xf1a3100@... slot_value=0x...43660 stub=fw+0xdbbeffc target_mod=/usr/lib/system/libsystem_kernel.dylib target_sym=os_unfair_lock_unlock target_off=0x0000000000043660 class=foreign-export(libsystem_kernel)` (FW unlock never entered platform wrapper; 96 unlock ops total, 0 from FW range).
+
+Fix: on first FW caller, `__ulock_probe_unlock_slot` rewrites slot `fw+0xf1a3100` to `os_unfair_lock_unlock` (platform export) when the resolved target class is foreign, and logs `rebind=platform-os_unfair_lock_unlock@<addr>`. One slot, one mechanism; no general interposition rework.
+
+AFTER measurement (harness): guardverify run attempted this turn with rebuilt+overlay-installed libsystem_platform (`chrome-wl-lens12-lens12.log`, WRAPPER_RC=139, WRAPPER_DURATION=55s TIMEOUT=240s) did not reach the FW unlock probe point (no `ULOCK-SLOT-TARGET` / no `ULOCK-RECURSIVE` line; ended Segmentation fault before FW-range caller). Runtime AFTER quote deferred to next guardverify run that reaches the FW caller. Static confirmation: `chained-slot-peek.py` on the FW image reports `__DATA_CONST+0x100 BIND import[31] lib_ordinal=67 weak=0 name=_os_unfair_lock_unlock addend=0` (slot fw+0xf1a3100). rc=132/139 is not treated as green; measurement pending.
+
 ## Verdict
 
 The re-entry is **Darling-side, not a Chromium double-init**:
