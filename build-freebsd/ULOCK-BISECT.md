@@ -2233,3 +2233,92 @@ libsystem_kernel empty stubs that never write the lock word), not a futex/nowait
 defect in the ulock wait/wake path. Next lens should target why the guest binds os_unfair_lock to the
 kernel stubs instead of libsystem_platform (symbol resolution / two-level namespace / weak-export
 ordering), and re-run the race probe against the real bound symbol in the Chrome process context.
+
+## Lens-6 (05.12, runtime git_head 4b7b20c74): WHY the guest binds os_unfair_lock to the kernel stub — umbrella reexport order, not weak-vs-strong
+
+### The probe run (PROVENANCE in the log header, by content)
+
+Both runs used `build-freebsd/run-ulock-race-trace-probe.sh` with `PROBE_ENV="DYLD_PRINT_BINDINGS=1"`,
+one iteration each. PROVENANCE line (grep by content, `grep -a PROVENANCE <log>`):
+
+```
+PROVENANCE git_head=4b7b20c74807bb2a088768744818df20297ac091 overlay_libsystem_kernel_md5=a88d13b382425228252f9415ba4c9fe4 overlay_libsystem_platform_md5=29ddebfb02e9f4e3675f25d2fa476a43
+```
+
+Logs: `build/ulock-race-trace-probe-1205-080415.log` (mode=stub, `ULOCK-RT-VERDICT FAIL n=1 bad=1`),
+`build/ulock-race-trace-probe-1205-080508.log` (mode=real, `ULOCK-RT-VERDICT pass n=1 bad=0`).
+
+### Bind trace: the probe binds to the kernel stub, the system libs bind to platform
+
+`grep -a 'bind:.*os_unfair_lock' <log>` (stub run; the real run shows the same two probe lines —
+the probe's *linked* symbols bind to kernel in both modes, real mode only bypasses them via dlsym):
+
+```
+dyld: bind: libsystem_c.dylib:0xB2425EFB720 = libsystem_platform.dylib:_os_unfair_lock_lock, *0xB2425EFB720 = 0xB24262B2940
+dyld: bind: libsystem_c.dylib:0xB2425EFB730 = libsystem_platform.dylib:_os_unfair_lock_unlock, *0xB2425EFB730 = 0xB24262B3650
+dyld: bind: ulock-race-trace-probe-macho:0x8272E1008 = libsystem_kernel.dylib:_os_unfair_lock_unlock, *0x8272E1008 = 0xB2425FB3DF0
+dyld: bind: ulock-race-trace-probe-macho:0x8272E1010 = libsystem_kernel.dylib:_os_unfair_lock_lock, *0x8272E1010 = 0xB2425FB3E00
+dyld: lazy bind: libsystem_pthread.dylib:0xB24262A8240 = libsystem_platform.dylib:_os_unfair_lock_lock_with_options, ...
+```
+
+So the *same* symbol `_os_unfair_lock_lock` resolves to **libsystem_platform** for `libsystem_c` /
+`libsystem_pthread`, but to **libsystem_kernel** for the probe. The difference is the reference, not the
+symbol: the probe links the umbrella `libSystem.B.dylib` and its undefined symbols are `(from libSystem)`,
+while libsystem_c/pthread carry a direct two-level reference `(from libsystem_platform)`:
+
+```
+$ llvm-nm -m tests/ulock-race-trace-probe-macho | grep os_unfair_lock
+                 (undefined) external _os_unfair_lock_lock (from libSystem)
+                 (undefined) external _os_unfair_lock_unlock (from libSystem)
+$ llvm-nm -m overlay/usr/lib/system/libsystem_c.dylib | grep os_unfair_lock_lock
+                 (undefined) external _os_unfair_lock_lock (from libsystem_platform)
+```
+
+### Named mechanism: umbrella reexport order puts the weak kernel stub first
+
+`libSystem.B.dylib` reexports **both** libs, kernel before platform (`llvm-otool -L libSystem.B.dylib`,
+numbered by `grep -n reexport`):
+
+```
+11:	/usr/lib/system/libsystem_kernel.dylib (..., reexport)
+23:	/usr/lib/system/libsystem_platform.dylib (..., reexport)
+```
+
+A two-level reference *to the umbrella* is resolved by walking the umbrella's reexport list in order and
+taking the first image that defines the symbol. Kernel is reexport #11, platform #23, so the umbrella
+lookup hits kernel first. The kernel definition is a **weak external** no-op stub, the platform one a
+strong external real implementation:
+
+```
+$ llvm-nm -m overlay/usr/lib/system/libsystem_kernel.dylib | grep _os_unfair_lock_lock
+0000000000043e00 (__TEXT,__text) weak external _os_unfair_lock_lock
+$ llvm-nm -m overlay/usr/lib/system/libsystem_platform.dylib | grep -E '_os_unfair_lock_(lock|unlock)$'
+0000000000001940 (__TEXT,__text) external _os_unfair_lock_lock
+0000000000002650 (__TEXT,__text) external _os_unfair_lock_unlock
+```
+
+Weak-vs-strong does **not** save the probe here: the two-level lookup through the umbrella stops at the
+first reexport that defines the name (kernel), so the weak stub wins over the later strong platform
+definition. libsystem_c/pthread escape it only because their reference names platform directly, bypassing
+the umbrella order. The stub body is the no-op seen in lens-5 (`push rbp; mov rdi,-8(rbp); pop rbp; ret`,
+no store to the lock word), which is why mode=stub leaves `word=0x0` and reports `B-entered A-holds=1`.
+
+### Reconcile with lens-5 (stub FAIL 3/3 / real pass 3/3)
+
+- mode=stub `FAIL n=1 bad=1` (word stays `0x00000000`, `B-enter A-holds=1`): the probe's linked
+  `_os_unfair_lock_lock/unlock` bound to `libsystem_kernel.dylib` (trace above) — the no-op stub.
+- mode=real `pass n=1 bad=0` (word `0x00000707` -> `0x00000706` -> `0x00000a02`, `B-enter A-holds=0`):
+  the probe resolved the real `libsystem_platform` `_os_unfair_lock_*` via dlopen+dlsym, bypassing the
+  umbrella order; real ownership transitions, no spurious acquire.
+- This is the same split lens-5 measured 3/3 x 3 runs; lens-6 adds the *cause* of the stub bind (umbrella
+  reexport order + weak kernel stub), which lens-5 left as the open "next lens" question.
+
+### What to fix (NOT done in this branch)
+
+The defect is the umbrella `libSystem.B.dylib` reexport order (kernel weak stub exported before the real
+libsystem_platform), which makes any umbrella-linked guest bind os_unfair_lock to the no-op stub. Candidate
+fixes (for a later branch, not here): reorder the umbrella reexport so libsystem_platform precedes
+libsystem_kernel, or drop/retire the kernel weak `_os_unfair_lock_*` stub so the umbrella lookup falls
+through to platform, or link guests that need the real lock directly against libsystem_platform. The
+accept-gate stays red on purpose: this branch only names the mechanism and cites the bind, it does not
+change the reexport order or the stub.
