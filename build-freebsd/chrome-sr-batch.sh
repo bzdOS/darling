@@ -79,6 +79,7 @@ fi
 export DARLING_GUEST_DEV=${DARLING_GUEST_DEV-null:zero:urandom} DARLING_GUEST_EXPOSE=$XR DARLING_GUEST_MKDIR=/wlprofile DARLING_GUEST_COPY="$RUN/page.html=/wlpage/page.html${CHROME_SR_COPY:+:$CHROME_SR_COPY}"
 export CHROME_ARGS="--no-sandbox --user-data-dir=/wlprofile --disable-gpu --no-first-run --no-default-browser-check --disable-background-networking --disable-component-update --disable-sync --disable-breakpad ${CHROME_EXTRA_ARGS} file:///wlpage/page.html"
 export CHROME_LOG_PREFIX=chrome-sr
+. "$DARLING_SRC_DIR/build-freebsd/tmp-run-sweep.sh"
 valid=0; i=1
 while [ $valid -lt "$N" ] && [ $i -le $((2*N)) ]; do
 	# disk guard: stop between runs at >= SERIES_DISK_STOP (default 85) % root use

@@ -29,4 +29,5 @@ dsp_new() {
 	trap dsp_reap EXIT
 	trap 'dsp_reap; exit 130' INT
 	trap 'dsp_reap; exit 143' TERM
+	trap 'dsp_reap; exit 129' HUP
 }
