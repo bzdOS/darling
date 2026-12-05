@@ -1947,3 +1947,125 @@ libobjc lock word at `0x2fb8720960d8` is in a corrupted cross-thread state
 libobjc owner thread. Naming the exact static local and proving the propagation
 requires an unstripped CFT build (dSYM for UUID 4C4C440955553144A170AD4644F310AD)
 or a run that dereferences r14 — both blocked by the strip wall today.
+
+## ulock trap probe
+
+Lens-4 (probe, no fix). Question left open by lens-3: how did thread 0x307 get
+past `runtimeLock.lock()` without owning the word `0x2fb8720960d8` (acquire tid
+0xb03 / release tid 0x307)? Head hypothesis: `os_unfair_lock_lock_slow` falls
+through after an `__ulock_wait` failure and returns "success" without acquiring.
+This section measures that under the mldr trap and quotes the source path.
+
+### The probe (host, no VM)
+
+`tests/src/ulock-trap-probe.c` (built by `build-freebsd/build-ulock-trap-probe.sh`
+into `tests/ulock-trap-probe-macho`, run by `build-freebsd/run-ulock-trap-probe.sh`
+under `launch-dynamic`). Two measurements:
+
+1. direct `__ulock_wait` / `__ulock_wake` with `ULF_NO_ERRNO` on a word already
+   held (value `0x0badc0de`, non-`NO_OWNER`), wait timeout 40 ms;
+2. two-thread race: A holds an `os_unfair_lock`, B calls `os_unfair_lock_lock()`;
+   the probe snapshots `A_holds` the instant B's `lock()` returns.
+
+Measured output (`build/ulock-trap-probe-1205-010809.log`, identical on the run
+before it, `...-010733.log`):
+
+    ULOCK-TRAP begin
+    ULOCK-TRAP direct-wait-held bad rc=-1 errno=2108
+    ULOCK-TRAP direct-wake-held ok rc=0 errno=0
+    ULOCK-TRAP A-locking
+    ULOCK-TRAP A-holds
+    ULOCK-TRAP B-calling-lock
+    ULOCK-TRAP A-released
+    ULOCK-TRAP B-entered A-holds=0
+    ULOCK-TRAP race-B-entered-during-hold ok rc=1 errno=0
+    ULOCK-TRAP-VERDICT FAIL n=3 bad=1
+
+Reading: B did **not** enter while A held the lock — it blocked, A released, then
+B entered (`A-holds=0`). The simple race is correct, so the head hypothesis
+("lock_slow returns success without acquiring") is **not reproduced**. The one
+failing check is the direct `__ulock_wait` return: `rc=-1 errno=2108`, not the
+negative errno `ULF_NO_ERRNO` promises.
+
+### Where the 2108 comes from (source)
+
+`src/external/xnu/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wait.c`:
+
+    54: if (ret < 0)
+    55: {
+    56:     ret = errno_linux_to_bsd(ret);
+    57:     if (no_errno)
+    58:         ret &= ~0x800;
+    59: }
+
+`errno_linux_to_bsd(-ETIMEDOUT)` returns **-60** (negative). `-60 & ~0x800` in
+two's complement clears bit 11 of a negative number, i.e. subtracts 2048:
+`-60 -> -2108`. The `&= ~0x800` was meant to strip a `0x800` tag from a
+*positive* tagged errno; applied to the negative value it corrupts it.
+`2108 = 0x83C = ETIMEDOUT(60) | 0x800`; the bad-op arm returns
+`-(EINVAL|0x800) = -2070` (`2070 = 0x816 = 22 | 0x800`) — both magnitudes are
+what the probe saw in `errno`. The `__ulock_wait` stub
+(`src/external/xnu/gen/bsdsyscalls/___ulock_wait.S`) then runs `cerror_nocancel`
+unconditionally, so the negative return becomes `rc=-1` + `errno=<magnitude>`
+regardless of `ULF_NO_ERRNO` — which is why the probe reads `rc=-1`, not `-2108`.
+
+### What lock_slow does with that return (source)
+
+`src/external/libplatform/src/os/lock.c` `_os_unfair_lock_lock_slow`:
+
+    594: int ret = __ulock_wait(UL_UNFAIR_LOCK | ULF_NO_ERRNO | options,
+    595:         l, current, 0);
+    596: if (unlikely(ret < 0)) {
+    597:     switch (-ret) {
+    598:     case EINTR:
+    599:     case EFAULT:
+    600:         continue;
+    601:     case EOWNERDEAD:
+    602:         _os_unfair_lock_corruption_abort(current);
+    603:         break;
+    604:     default:
+    605:         __LIBPLATFORM_INTERNAL_CRASH__(-ret, "ulock_wait failure");
+    606:     }
+    607: }
+
+With the measured `ret = -1`, `-ret = 1 = EPERM`, which is none of
+EINTR/EFAULT/EOWNERDEAD, so it takes `default` -> `__LIBPLATFORM_INTERNAL_CRASH__`
+(a crash, message `ulock_wait failure`). An `__ulock_wait` error return therefore
+**crashes** the slow path; it does **not** fall through to a silent acquire. The
+"returns success without acquiring" mechanism is refuted by the source, and the
+probe's clean handoff confirms the happy path is intact.
+
+### Missing translations (the head's premise, corrected)
+
+`git grep -niE 'ulock|wait2' -- src/startup/mldr` -> 0 lines; the trap
+(`src/startup/mldr/freebsd_syscall_trap.c`) has no `515`/`516`/`544` arm, so the
+macOS BSD ulock syscalls are not translated in mldr:
+
+| number | name | in mldr trap |
+| --- | --- | --- |
+| 515 | `SYS_ulock_wait` | absent |
+| 516 | `SYS_ulock_wake` | absent |
+| 544 | `SYS_ulock_wait2` | absent |
+
+But they are **not** unhandled: `__ulock_wait` reaches
+`sys_ulock_wait`/`sys_ulock_wake` in libsystem_kernel's emulation layer (the
+`2108`/`2070` magnitudes above are produced there, not by an `ENOSYS` from the
+trap — an `ENOSYS` would read `errno=78`). "Absent from the mldr trap" is the
+FreeBSD design (syscalls emulated in userspace), not the corruption. The defect
+that matters is the `ULF_NO_ERRNO` handling in that emulation layer
+(`ulock_wait.c:58`, `ulock_wake.c` same shape, and the unconditional
+`cerror_nocancel` in `___ulock_wait.S`).
+
+### Named mechanism and what is left
+
+Named: the corruption is **not** `lock_slow` returning success after an
+`__ulock_wait` failure — that path crashes (`lock.c:605`). The measured,
+reproducible defect is the `ULF_NO_ERRNO` contract break: `__ulock_wait` returns
+`rc=-1 errno=2108` (held word, timed) / `errno=2070` (bad op) instead of a
+negative errno, from `ret &= ~0x800` on a negative value plus unconditional
+`cerror`. Left open: the acquire-0xb03/release-0x307 pair is not produced by this
+path (the two-thread race is correct), so the next lens must look at the
+futex/nowaiters protocol — the `ret == 0 || ret == -EAGAIN -> ret = 1`
+fake-waiter hack in `sys_ulock_wait` and the fast-unlock path in
+`os_unfair_lock_unlock` that issues no `__ulock_wake` — or at the unlock side,
+not at the lock_slow failure arm.
