@@ -2069,3 +2069,43 @@ futex/nowaiters protocol — the `ret == 0 || ret == -EAGAIN -> ret = 1`
 fake-waiter hack in `sys_ulock_wait` and the fast-unlock path in
 `os_unfair_lock_unlock` that issues no `__ulock_wake` — or at the unlock side,
 not at the lock_slow failure arm.
+
+### Reconcile with the series (the 17.11 patch was not in the runtime)
+
+The `ULF_NO_ERRNO` fix (`e7509e61b`, 17.11) sits in `build-freebsd/patches/series`
+line 26 (`xnu-ulock-wait-no-errno.patch`), but the overlay `libsystem_kernel`
+executed the **pre-patch** code: the 05.12 01:08Z run read `rc=-1 errno=2108`.
+Cause (named by measurement, not by report): the overlay dylib
+(`usr/lib/system/libsystem_kernel.dylib`, md5 `ec68aeffcee744d8f26358d05097786a`,
+Dec 4 17:59) was built without the patch applied to the xnu submodule working
+tree — `grep 'ret &= ~0x800'` still matched `ulock_wait.c:58`, and
+`apply-patches.sh` had not been run against `src/external/xnu` for that build.
+The series is applied by `build-freebsd/apply-patches.sh` (called from
+`build-all.sh`, `build-darlingserver.sh`, `build-mldr-only.sh`,
+`build-stub-data.sh`); the libsystem_kernel rebuild path
+(`relink-libsystem-kernel-dirty.sh`) does **not** call it — it relinks from
+whatever the submodule tree holds. So a patch that is in `series` but not
+applied to the tree is invisible to the relink.
+
+Fix delivered by the standard path: `apply-patches.sh` applied the ulock patch
+(`APPLIED xnu-ulock-wait-no-errno.patch`; `ulock_wait.c` now returns `-EINVAL`
+and drops `ret &= ~0x800`; `___ulock_wait.S` gains the x86_64 `ULF_NO_ERRNO`
+stub), then `relink-libsystem-kernel-dirty.sh INSTALL=1` rebuilt
+`libsystem_kernel` from the changed objects (incl. `ulock_wait.c.o` and
+`___ulock_wait.S.o`) and installed it over the overlay (new md5
+`a88d13b382425228252f9415ba4c9fe4`). Note: `apply-patches.sh` exits 1 on three
+pre-existing folded patches (`xnu-dserver-rpc-recv-validate`,
+`xnu-thread-selfusage`, `xnu-mac-syscall-enopolicy`) whose files are already in
+the tree with drifted context; they are unrelated to ulock and do not block the
+relink, but they do abort `build-all.sh` at its `apply-patches.sh || exit 1`
+gate.
+
+Re-measured after the fix (PROVENANCE in the log head):
+`run-ulock-noerrno-probe.sh` -> `ULOCK-VERDICT pass n=4 bad=0`, the timeout
+cases read `rc=-60 errno=0` (was `rc=-1 errno=2108`). The trap probe's direct
+`__ulock_wait` check now reads `ok rc=-60 errno=0`, but its two-thread **race**
+check flipped to `bad`: `B-entered A-holds=1` (was `A-holds=0`), i.e. B now
+enters the critical section while A still holds the lock, on 3/3 runs. The
+`ULF_NO_ERRNO` fix therefore did not leave the race unchanged — it exposed the
+futex/nowaiters or unlock-side defect the previous section left open. That is
+the next lens, now against a corrected runtime.
