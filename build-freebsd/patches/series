@@ -14,7 +14,6 @@ darlingserver darlingserver-skip-fork-wait.patch
 darlingserver darlingserver-task-info-flavor.patch
 darlingserver darlingserver-thread-suspend-lock.patch
 objc4 objc4-realized-rw-size.patch
-xnu xnu-dserver-rpc-recv-validate.patch
 xnu xnu-fork-failure.patch
 xnu xnu-sysctl-hv-vmm-proc-translated.patch
 xnu xnu-sysctl-string-nul.patch
@@ -30,7 +29,6 @@ cocotron cocotron-wayland-event-wait.patch
 darlingserver darlingserver-dead-client.patch
 darlingserver darlingserver-sigexc-keep-wakeup.patch
 darlingserver darlingserver-shared-entry-adjacent.patch
-xnu xnu-thread-selfusage.patch
 cocotron cocotron-wayland-font-families.patch
 libkqueue libkqueue-copyout-diag.patch
 # libkqueue-kevent-copyout-no-abort.patch: linux_kevent_copyout aborted the process when a filter's
@@ -51,7 +49,6 @@ cocotron cocotron-appkit-canInit-null.patch
 # entered, last marker O2ColorSpaceCreateWithName + CGDisplayRegisterReconfigurationCallback STUB).
 cocotron cocotron-o2-colorspace-return-trace.patch
 darlingserver darlingserver-vm-region-invalid-address.patch
-xnu xnu-mac-syscall-enopolicy.patch
 darlingserver darlingserver-mldr-path-env.patch
 darlingserver darlingserver-exec-checkin-main-thread.patch
 xnu xnu-posix-spawn-cloexec-no-proc.patch
