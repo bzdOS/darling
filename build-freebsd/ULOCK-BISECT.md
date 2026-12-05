@@ -1873,3 +1873,76 @@ libobjc/libdyld/dyld — an init-band CHECK hit from the earliest framework
 bootstrap, not a renderer-band crash. Naming it needs the same owner artifact as
 before (dSYM/symbol file for this build, UUID 4C4C440955553144A170AD4644F310AD);
 locally the strip wall stands (llvm-symbolizer answers "ChromeMain ??:0:0").
+
+## CFT check site 0x18c85b8: why the CHECK trips
+
+### 1. The ULOCK-OP tail names the lock's owner module
+
+In `chrome-wl-fixkernel2.log` the last ops before the death are on two locks:
+
+- `0x…c04940` (ChromeFW range): balanced trylock/unlock pairs on thread 0x307.
+- `0x2fb8720960d8`: `ULOCK-OP op=lock ... tid=0xb03 caller=0x2fb872061f08`
+  followed by `ULOCK-OP op=unlock ... tid=0x307 caller=0x2fb872062097`.
+
+The acquisition and the release are on **different threads** (0xb03 vs 0x307) for the
+same lock word. `DYLD_PRINT_SEGMENTS` in the same log maps the range:
+`libobjc.A.dylib` `__TEXT 0x2FB872034000->0x2FB87208CFFF`,
+`__DATA 0x2FB87208D000->0x2FB872090FFF`,
+`__LINKEDIT 0x2FB872097000->0x2FB8720B5E2B`; `0x2fb8720960d8` falls inside that
+image's reservation, so the owner is `/usr/lib/libobjc.A.dylib`. Caller offsets:
+`0x2fb872061f08 = libobjc base +0x2df08`, `0x2fb872062097 = base +0x2e097`.
+
+### 2. Disasm of the three calls at the site (overlay CFT copy)
+
+`llvm-objdump` on `overlay/.../Google Chrome for Testing Framework`:
+
+- `0xdbbefd8` — stub, indirect symbol 2699 `__Unwind_Resume`
+  (`jmpq *GOT`), i.e. exception unwind entry.
+- `0x53258a0` — helper that loads `0xe82c654`
+  (`"bad_optional_access was thrown in -fno-exceptions mode"`) into rdi, zeroes eax
+  and calls `0xdb693e0`: the std::optional bad-access reporter (aborts in
+  `-fno-exceptions` builds).
+- `0xdb69840` — variadic logger (`push rbp; leaq 0xfe6c188 rdi; callq *(%rdi)`).
+  At the site it is invoked as `log("%s failed to acquire mutex", "__cxa_guard_release")`
+  (rdi = `0xef36474`, rsi = `0xef364aa`), so the IMMEDIATE_CRASH tail prints
+  `__cxa_guard_release failed to acquire mutex`.
+
+The bytes at `0xef36474`/`0xef3648f`/`0xef364aa`/`0xef364be`/`0xef364d5` are
+the libc++abi guard strings (`%s failed to acquire/release/broadcast mutex`,
+`__cxa_guard_release`, `__cxa_guard_abort`): the site is the guard-mutex CHECK
+tail, consistent with the existing section above.
+
+### 3. Register match (SIGTRAP-AUDIT-REGS)
+
+From `chrome-wl-fixkernel2.log`:
+
+    SIGTRAP-AUDIT-REGS: rax=0x100000000 rbx=0x7fffffdff940 rcx=0x0 rdx=0x7fffffdff990
+    rsi=0x0 rdi=0x7fffffdff975 rbp=0x7fffffdff9c0 rsp=0x7fffffdff930
+    r8=0x7fffffdff975 r9=0x0 r10=0x7fffffdff974 r11=0x0 r12=0x453 r13=0x0
+    r14=0x12000025680 r15=0x30
+
+- `rax=0x100000000`: a 64-bit guard-state word with bit 32 set — the failed
+  guard release result, not the small enum codes (0x107/0xbe8b) of the older site.
+- `r14=0x12000025680`: candidate guard object address (the static local's guard).
+- `r15=0x30`: thread/flags field matching the libobjc lock's owner tid 0x307's
+  low bits (0x30), consistent with the cross-thread unlock in section 1.
+- `rbx=0x7fffffdff940` / `rbp=0x7fffffdff9c0`: stack frame holding the guard
+  pointer and the exception object unwound by `__Unwind_Resume`.
+
+Chain: `#0 CFT+0x24e3616 -> #1 +0x24e31bd -> #2 +0x4217 -> #4 libsystem_kernel+0x2309c1`,
+an init-band traversal (same shape as the documented site), so this is an early
+bootstrap CHECK, not a renderer-band crash.
+
+### 4. Hypothesis (unproven)
+
+The CHECK trips as follows: a std::optional bad access in `-fno-exceptions` mode
+raises (reported by the `0x53258a0` helper) and is unwound via `__Unwind_Resume`
+with the exception object in r14; the libc++abi guard's release path
+(`__cxa_guard_release`) then tries to acquire its mutex and fails because the
+libobjc lock word at `0x2fb8720960d8` is in a corrupted cross-thread state
+(acquired by tid 0xb03, released by tid 0x307 — section 1), so the guard prints
+`__cxa_guard_release failed to acquire mutex` and executes the IMMEDIATE_CRASH ud2.
+`rax=0x100000000` is the failed guard-release result; `r15=0x30` ties it to the
+libobjc owner thread. Naming the exact static local and proving the propagation
+requires an unstripped CFT build (dSYM for UUID 4C4C440955553144A170AD4644F310AD)
+or a run that dereferences r14 — both blocked by the strip wall today.
