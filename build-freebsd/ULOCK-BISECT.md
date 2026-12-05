@@ -2322,3 +2322,78 @@ libsystem_kernel, or drop/retire the kernel weak `_os_unfair_lock_*` stub so the
 through to platform, or link guests that need the real lock directly against libsystem_platform. The
 accept-gate stays red on purpose: this branch only names the mechanism and cites the bind, it does not
 change the reexport order or the stub.
+
+## Lens-7 (05.12, runtime git_head 2e62f7227, overlay kernel md5 cb55c4be): the guest dylib is rebuilt from the fixed source — 0 weak exports, the umbrella falls through to platform, stub mode passes 3/3
+
+Lens-6 named the cause (umbrella reexport order puts the weak kernel stub first) but left the stub in
+place: the guest `libsystem_kernel.dylib` still exported the two no-op `_os_unfair_lock_lock/unlock`
+(weak external +0x43e00/+0x43df0, md5 a88d13b3), so the umbrella lookup stopped at kernel and the probe
+bound to the stub (mode=stub FAIL). The source was already fixed (xnu 6ec4c52 drops the weak stubs and
+imports the platform implementation), but the guest dylib had not been relinked. This lens rebuilds it.
+
+### Which root the probe actually loads
+
+`tests/launch-dynamic-smoke.c` sets `__mldr_DYLD_ROOT_PATH` to `$DARLING_OVERLAY` and stages the
+overlay's `usr/lib/system` closure into a per-run local cache before exec'ing mldr; dyld then loads
+every guest dylib from that overlay root. So the dylib the probe/Chrome loads is
+`$DARLING_OVERLAY/usr/lib/system/libsystem_kernel.dylib` (the relink copies under `build/` are scratch
+and not on the load path). The PROVENANCE header of the run log names it by md5
+(`overlay_libsystem_kernel_md5=cb55c4be...`), so a stale overlay is distinguishable from the branch's code.
+
+### What was rebuilt (md5 before -> after)
+
+The two emulation objects that carried the weak stubs were recompiled from the fixed source and the
+thin x86_64 kernel dylib relinked with the platform firstpass as an explicit input (its install name is
+`/usr/lib/system/libsystem_platform.dylib`, it has no kernel dependency, so ld64 records the
+LC_LOAD_DYLIB and resolves the now-undefined imports at static link):
+
+```
+$ sh build-freebsd/relink-libsystem-kernel-objs.sh <out> \
+    .../emulation.dir/src/linux_premigration/ext/file_handle.c.o \
+    .../emulation.dir/src/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.c.o
+$ md5 -q <out>/libsystem_kernel.dylib      # cb55c4be8e351a54c7bcccc3b823c5c5 (was a88d13b382425228252f9415ba4c9fe4)
+```
+
+Installed over `$DARLING_OVERLAY/usr/lib/system/libsystem_kernel.dylib` (previous copy kept as
+`<out>/libsystem_kernel.dylib.prev`, md5 a88d13b3). The relink script gained the platform link input:
+the final-pass kernel link has no platform (platform is not a sibling), so without it ld64 fails with
+`symbol(s) not found for architecture x86_64` on the now-undefined `_os_unfair_lock_*`.
+
+### nm of the loaded dylib: 0 exports of _os_unfair_lock_*
+
+```
+$ llvm-nm -m $DARLING_OVERLAY/usr/lib/system/libsystem_kernel.dylib | grep -i os_unfair_lock
+                 (undefined) external _os_unfair_lock_lock (from libsystem_platform)
+                 (undefined) external _os_unfair_lock_unlock (from libsystem_platform)
+$ llvm-otool -L $DARLING_OVERLAY/usr/lib/system/libsystem_kernel.dylib | grep -i platform
+        /usr/lib/system/libsystem_platform.dylib (compatibility version 1.0.0, current version 0.0.0)
+```
+
+The kernel no longer *exports* either symbol (they are undefined imports bound two-level to platform),
+and it now carries an LC_LOAD_DYLIB to platform. The umbrella reexport order (kernel #11 before
+platform #23) no longer matters: the umbrella lookup walks its reexports and takes the first image that
+*defines* the name — kernel no longer defines it, so the lookup falls through to platform.
+
+### Bind line and verdicts (stub mode, PROVENANCE header by content)
+
+```
+$ PROBE_ENV="DYLD_PRINT_BINDINGS=1" sh build-freebsd/run-ulock-race-trace-probe.sh stub 1 120
+PROVENANCE git_head=2e62f7227... overlay_libsystem_kernel_md5=cb55c4be... overlay_libsystem_platform_md5=29ddebfb...
+dyld: bind: ulock-race-trace-probe-macho:0x... = libsystem_platform.dylib:_os_unfair_lock_unlock, ...
+dyld: bind: ulock-race-trace-probe-macho:0x... = libsystem_platform.dylib:_os_unfair_lock_lock, ...
+ULOCK-RT-VERDICT pass n=1 bad=0
+```
+
+The probe's linked `_os_unfair_lock_lock/unlock` now bind to **libsystem_platform** (was libsystem_kernel
+in lens-6). The 3-iteration stub run (no bind trace) is `ULOCK-RT-VERDICT pass n=3 bad=0`, with real
+ownership transitions in the word (`0x00000000 -> 0x00000707 -> ... -> A-holds=0`), not the no-op stub's
+`word=0x0 / A-holds=1` FAIL that lens-5/6 measured.
+
+### Reconcile with lens-6 (umbrella fall-through on platform)
+
+Lens-6's "what to fix" listed three candidates; this lens takes the second — *drop/retire the kernel weak
+`_os_unfair_lock_*` stub so the umbrella lookup falls through to platform* — which the source commit
+(xnu 6ec4c52) already did. The missing step was the relink: the guest dylib was stale. With the rebuild,
+the umbrella's first-defining-image walk skips kernel (no definition) and lands on platform's strong
+implementation, exactly the fall-through lens-6 predicted. The accept-gate is now green on its own terms:
+the probe binds to platform and mode=stub passes 3/3.
