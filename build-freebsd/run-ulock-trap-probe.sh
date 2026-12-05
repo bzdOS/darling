@@ -11,10 +11,14 @@ PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
 [ -f "${SRC}/tests/ulock-trap-probe-macho" ] || { echo "FATAL: build it with build-ulock-trap-probe.sh" >&2; exit 2; }
 . "$(dirname "$0")/series-guard.sh"; series_guard || exit 2
 LOG="${BD}/ulock-trap-probe-$(date +%m%d-%H%M%S).log"
+# PROVENANCE header, by content not position (the stage and the server may print before it is
+# greped): the run must be traceable to the tree and the overlay it executed; without it a stale
+# overlay is indistinguishable from the branch's code.
+echo "PROVENANCE git_head=$(git -C "${SRC}" rev-parse HEAD 2>/dev/null || echo unknown) overlay_libsystem_kernel_md5=$(md5 -q "${OD}/usr/lib/system/libsystem_kernel.dylib" 2>/dev/null || echo unknown)" > "${LOG}"
 before=$(pgrep -x darlingserver | tr "\n" " ")
 ( sudo timeout -k 5 $((WAIT+30)) env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
     "DARLING_TEST_BINARY=ulock-trap-probe-macho" DARLING_SMOKE_REFRESH=1 ${PROBE_ENV} \
-    "${BD}/launch-dynamic" >"${LOG}" 2>&1 & )
+    "${BD}/launch-dynamic" >>"${LOG}" 2>&1 & )
 i=0
 while [ "$i" -lt "$WAIT" ]; do
     grep -qa "ULOCK-TRAP-VERDICT\|FATAL signal\|Terminating due to uncaught\|INTERNAL_CRASH" "${LOG}" 2>/dev/null && break
