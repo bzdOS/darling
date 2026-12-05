@@ -60,6 +60,18 @@ link = link.replace("-o " + target, "-o " + out + "/libsystem_kernel.x86_64")
 # UUID is a hash of the file; strip debug stabs so equal inputs give a byte-identical dylib
 link = link.replace(" -Wl,-bind_at_load ", " -Wl,-bind_at_load -Wl,-S ", 1)
 assert " -Wl,-S " in link
+# The weak _os_unfair_lock_lock/unlock stubs were dropped from the kernel TUs (xnu 6ec4c52): the
+# emulation objects now carry them as undefined imports, resolved to libsystem_platform. The final-pass
+# kernel link has no platform input (platform is not a sibling), so the link fails with "symbol(s) not
+# found for architecture x86_64". Link the platform firstpass explicitly (its install name is
+# /usr/lib/system/libsystem_platform.dylib, it has no kernel dependency): ld64 then records the
+# LC_LOAD_DYLIB and resolves the imports at static link, and dyld binds them to the real platform
+# implementation at load. The firstpass path is taken from the -dylib_file redirection already on the line.
+import re as _re
+_m = _re.search(r"-Wl,-dylib_file,/usr/lib/system/libsystem_platform\.dylib:([^ ]+)", link)
+if _m and _m.group(1) not in link.split():
+    link = link.replace(" -shared ", " -shared " + _m.group(1) + " ", 1)
+    assert _m.group(1) in link.split()
 ld = src + "/build-host-tools/ld64/x86_64-apple-darwin20-ld"
 link = link.replace("-fuse-ld=" + [w for w in link.split() if w.startswith("-fuse-ld=")][0][9:], "-fuse-ld=" + ld)
 # -B swap is conditional: the link line only carries an ld64/src/ -B path when
