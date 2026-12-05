@@ -124,8 +124,12 @@ static int race_once(int iter)
 int main(int argc, char **argv)
 {
 	int iters = 3;
+	const char *env_mode = getenv("ULOCK_RT_MODE");
+	const char *env_iters = getenv("ULOCK_RT_ITERS");
+	const char *mode = (argc > 1) ? argv[1] : (env_mode ? env_mode : "stub");
+	if (env_iters) iters = atoi(env_iters);
 
-	if (argc > 1 && strcmp(argv[1], "real") == 0) {
+	if (strcmp(mode, "real") == 0) {
 		void *h = dlopen("/usr/lib/system/libsystem_platform.dylib",
 			RTLD_NOW | RTLD_NOLOAD);
 		if (!h) h = dlopen("/usr/lib/system/libsystem_platform.dylib", RTLD_NOW);
@@ -140,7 +144,8 @@ int main(int argc, char **argv)
 	} else {
 		p_lock = os_unfair_lock_lock;
 		p_unlock = os_unfair_lock_unlock;
-		if (argc > 1) iters = atoi(argv[1]);
+		if (argc > 1 && strcmp(argv[1], "stub") != 0) iters = atoi(argv[1]);
+		g_mode = "stub";
 	}
 	if (iters < 1) iters = 1;
 
