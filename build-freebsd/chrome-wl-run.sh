@@ -51,6 +51,50 @@ LOG=$DARLING_BUILD_DIR/${CHROME_LOG_PREFIX:-chrome-wl}-$S.log
 [ -e "$LOG" ] && { echo "exists $LOG"; exit 1; }
 . "$DARLING_SRC_DIR/build-freebsd/dserver-prefix.sh"
 dsp_new || exit 1
+# Contract: the owned launcher tree is killed and the per-run prefix is
+# reaped when this script is killed (timeout/TERM/INT/HUP).
+# START_OWNED_TEARDOWN
+# Owned teardown: if this script is killed (timeout/TERM/INT/HUP) the background
+# launcher subtree (sudo -> timeout -> launch-dynamic -> darlingserver -> mldr)
+# must not outlive us, and the per-run prefix must be removed. dsp_new installs
+# prefix-only traps; override them with one that also kills our owned tree.
+# Idempotent: dsp_reap no-ops once DARLING_PREFIX is cleared.
+_chrome_descendants() {
+	_cd=$1
+	for _cc in $(pgrep -P "$_cd" 2>/dev/null); do
+		echo "$_cc"
+		_chrome_descendants "$_cc"
+	done
+}
+_chrome_cleanup() {
+	_cb=${BGP:-}
+	if [ -n "$_cb" ] && kill -0 "$_cb" 2>/dev/null; then
+		_ctree=$(_chrome_descendants "$_cb")
+		_call="$_cb $_ctree"
+		for _cp in $_call; do /usr/local/bin/sudo -n kill -TERM "$_cp" 2>/dev/null; done
+		_ci=0
+		while [ "$_ci" -lt 20 ]; do
+			_cleft=0
+			for _cp in $_call; do ps -p "$_cp" >/dev/null 2>&1 && _cleft=$((_cleft+1)); done
+			[ "$_cleft" -eq 0 ] && break
+			sleep 0.1; _ci=$((_ci+1))
+		done
+		for _cp in $_call; do ps -p "$_cp" >/dev/null 2>&1 && /usr/local/bin/sudo -n kill -KILL "$_cp" 2>/dev/null; done
+		wait "$_cb" 2>/dev/null
+	fi
+	# stop log readers (writer side closed by BGP exit); FIFOs removed below
+	[ -n "${RDP:-}" ] && kill "$RDP" 2>/dev/null
+	[ -n "${RDP2:-}" ] && kill "$RDP2" 2>/dev/null
+	[ -n "${RDP:-}" ] && wait "$RDP" 2>/dev/null
+	[ -n "${RDP2:-}" ] && wait "$RDP2" 2>/dev/null
+	[ -n "${FIFO:-}" ] && rm -f "$FIFO" "$FIFO2"
+	dsp_reap
+}
+trap _chrome_cleanup EXIT
+trap '_chrome_cleanup; exit 130' INT
+trap '_chrome_cleanup; exit 143' TERM
+trap '_chrome_cleanup; exit 129' HUP
+# END_OWNED_TEARDOWN
 START=$(date +%s)
 # Provenance header: a run whose binaries cannot be named is not evidence. Every batch log names the
 # installed mldr and darlingserver by md5 plus the source HEAD, and repeats the build binaries that

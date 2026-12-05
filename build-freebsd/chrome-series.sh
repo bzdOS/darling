@@ -149,6 +149,11 @@ series_pidwait() {
 trap leftover_report EXIT
 export CHROME_EXTRA_ARGS; P=${1:?}; N=${2:?}; T=${3:-120}
 : "${DARLING_SRC_DIR:?}" "${DARLING_BUILD_DIR:?}"
+# disk guard: one threshold, refuse to start at >= SERIES_DISK_MAX (default DARLING_DISK_MAX, else 85) % root use
+# (the batch loop stops at the same value, SERIES_DISK_STOP default 85, see chrome-sr-batch.sh)
+DISK_USE=$(df -P / | awk 'NR==2{gsub("%","",$5); print $5+0}')
+[ "$DISK_USE" -ge "${SERIES_DISK_MAX:-${DARLING_DISK_MAX:-85}}" ] && { echo "SERIES-ABORT reason=disk use=${DISK_USE}%"; exit 1; }
+. "$DARLING_SRC_DIR/build-freebsd/tmp-run-sweep.sh"
 # CHROME_APP default: the CfT bundle (without it every run is invalid, valid=0); a path that does not exist aborts loudly
 CHROME_APP=${CHROME_APP:-$(dirname "$DARLING_BUILD_DIR")/chrome-cft/chrome-mac-x64/Google Chrome for Testing.app}; export CHROME_APP
 . "$DARLING_SRC_DIR/build-freebsd/series-count.sh"
@@ -156,7 +161,6 @@ if [ ! -d "$CHROME_APP" ]; then
 	_l="SERIES-ABORT reason=chrome-app path=\"$CHROME_APP\""; echo "$_l"
 	series_summary_write "$DARLING_BUILD_DIR" "$P" "$N" "$_l"; exit 1
 fi
-: "${DARLING_SRC_DIR:?}" "${DARLING_BUILD_DIR:?}"
 # Core files (a Mach core can be 14 GB): sudo resets the core limit to 0, so chrome-wl-run.sh runs the guest via
 # core-wrap.sh, which sets ulimit -c to CORE_LIMIT_KB (default and maximum 2 GiB) and cds to CORE_DIR
 # (default $DARLING_BUILD_DIR/cores; kern.corefile %N.core lands in the cwd). At exit only the newest core is
@@ -175,10 +179,6 @@ STAGE_GATE_KEEPONE=1 sh "$DARLING_SRC_DIR/build-freebsd/stage-gate.sh" || exit 1
 if [ -n "$EXPECT_MLDR_MD5" ] && [ "$EXPECT_MLDR_MD5" != "$M" ]; then
 	echo "GATE FAIL: expected mldr md5 $EXPECT_MLDR_MD5, installed $M"; exit 1
 fi
-# disk guard: one threshold, refuse to start at >= SERIES_DISK_MAX (default DARLING_DISK_MAX, else 85) % root use
-# (the batch loop stops at the same value, SERIES_DISK_STOP default 85, see chrome-sr-batch.sh)
-DISK_USE=$(df -P / | awk 'NR==2{gsub("%","",$5); print $5+0}')
-[ "$DISK_USE" -ge "${SERIES_DISK_MAX:-${DARLING_DISK_MAX:-85}}" ] && { echo "SERIES-ABORT reason=disk use=${DISK_USE}%"; exit 1; }
 # was a foreground call; now background + wait by pid (the batch's own per-run timeouts still apply, this is the outer bound)
 SERIES_PIDWAIT_MAX=${SERIES_PIDWAIT_MAX:-$((N*(T+600)+600))}
 sh "$DARLING_SRC_DIR/build-freebsd/chrome-sr-batch.sh" "$P" "$N" "$T" &
