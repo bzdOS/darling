@@ -1,0 +1,70 @@
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wait.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wait.c
+@@ -8,6 +8,12 @@
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/conversion/duct_errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++/* START_ULOCK_RET_PROBE_INC */
++// Diagnostic only (lens-17): raw-return logging on the unfair-lock front.
++// No behaviour change.
++#include <darling/emulation/common/simple.h>
++#include <darling/emulation/other/mach/lkm.h>
++/* END_ULOCK_RET_PROBE_INC */
+ 
+ struct timespec
+ {
+@@ -38,6 +44,19 @@
+ 	{
+ 		ret = LINUX_SYSCALL(__NR_futex, addr, FUTEX_WAIT | FUTEX_PRIVATE_FLAG,
+ 			value, (timeout != 0) ? & ts : NULL);
++/* START_ULOCK_RET_PROBE_WAIT */
++		{
++			/* PROBE lens-17: log wait return on the post-nul unfair-lock word */
++			unsigned long _a = (unsigned long)addr;
++			if ((op == XNU_UL_UNFAIR_LOCK) || (_a == 0x000031f121c05940UL))
++			{
++				char _b[160];
++				__simple_sprintf(_b, "ULOCK-PROBE wait op=0x%x addr=%p val=0x%llx to=%u noerr=%d raw=%d\n",
++					operation, addr, (unsigned long long)value, timeout, (int)no_errno, ret);
++				lkm_call(0x1028, _b);
++			}
++		}
++/* END_ULOCK_RET_PROBE_WAIT */
+ 
+ 		// unlike ulock_wait(), futex(FUTEX_WAIT) does not return how many
+ 		// other threads are now (still) waiting for the lock.
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wake.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wake.c
+@@ -8,6 +8,12 @@
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++/* START_ULOCK_RET_PROBE_INC */
++// Diagnostic only (lens-17): raw-return logging on the unfair-lock front.
++// No behaviour change.
++#include <darling/emulation/common/simple.h>
++#include <darling/emulation/other/mach/lkm.h>
++/* END_ULOCK_RET_PROBE_INC */
+ 
+ long sys_ulock_wake(uint32_t operation, void* addr, uint64_t wake_value)
+ {
+@@ -32,6 +38,19 @@
+ 
+ 		ret = LINUX_SYSCALL(__NR_futex, addr, FUTEX_WAKE | FUTEX_PRIVATE_FLAG,
+ 			value);
++/* START_ULOCK_RET_PROBE_WAKE */
++		{
++			/* PROBE lens-17: log wake return on the post-nul unfair-lock word */
++			unsigned long _a = (unsigned long)addr;
++			if ((op == XNU_UL_UNFAIR_LOCK) || (_a == 0x000031f121c05940UL))
++			{
++				char _b[160];
++				__simple_sprintf(_b, "ULOCK-PROBE wake op=0x%x addr=%p noerr=%d raw=%d\n",
++					operation, addr, (int)no_errno, ret);
++				lkm_call(0x1028, _b);
++			}
++		}
++/* END_ULOCK_RET_PROBE_WAKE */
+ 	}
+ 	else
+ 		return no_errno ? -(EINVAL | 0x800) : -EINVAL;
