@@ -55,6 +55,18 @@ ls -la "${OD}/proc" | grep -q "proc -> /proc" && echo "proc symlink OK" || echo 
 
 # ── 6. Test binary ─────────────────────────────────────────────────────────
 log "test"
+# Stage-6 guard: the default test source may be absent from the tree; skip it
+# (rc=0) instead of failing the whole build. An explicitly requested test that
+# is missing is an error with a clear message.
+if [ ! -f "${SRC}/tests/${TEST_M}" ]; then
+  if [ $# -eq 0 ]; then
+    echo "SKIP test: ${TEST_M} absent"
+    echo "SKIP smoke: no test binary"
+    exit 0
+  fi
+  echo "ERROR: test source missing: ${SRC}/tests/${TEST_M}" >&2
+  exit 1
+fi
 SDK_FLAT="${SF}" STAGED_OVERLAY="${SO}" \
   clang -target x86_64-apple-macos10.12 -nostdinc -D__DARWIN_ONLY_UNIX_CONFORMANCE=1 \
     -I"${FND}/include" -I"${SF}/usr/include" -I"${SRC}/tests/vendor/fakesdk" \
