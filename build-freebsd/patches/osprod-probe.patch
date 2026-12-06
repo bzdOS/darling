@@ -1,0 +1,53 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
+index bd9cdc2..c6e098a 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
+@@ -326,8 +326,48 @@ sysctl_handler(handle_usrstack64)
+ 	return 0;
+ }
+ 
++/* START_OSPRODUCTVERSION_PROBE */
++// Diagnostic only (lens-14): log every kern.osproductversion query on the trap
++// path -- the caller's requested buffer length, the emulated host value, and the
++// bytes left in the guest buffer after copyout. No behaviour change.
++static void __osprod_probe_emit(unsigned long req_len, const char* host,
++		unsigned long host_len, char* out, unsigned long out_len)
++{
++	char line[512];
++	char hex[120];
++	const char* h = "0123456789abcdef";
++	unsigned long dump;
++	int i;
++	if (out == NULL)
++		dump = 0;
++	else
++		dump = req_len;
++	if (dump > 48)
++		dump = 48;
++	for (i = 0; i < (int)dump; i++)
++	{
++		unsigned char b = (unsigned char)out[i];
++		hex[i * 2] = h[b >> 4];
++		hex[i * 2 + 1] = h[b & 0xf];
++	}
++	hex[dump * 2] = '\0';
++	__simple_snprintf(line, sizeof(line),
++		"OSPROD-PROBE req_len=%lu host=\"%s\" host_strlen=%lu out_len=%lu buf_hex=%s\n",
++		req_len, host, host_len, out_len, hex);
++	__simple_fprintf(2, "%s", line);
++}
++/* END_OSPRODUCTVERSION_PROBE */
++
+ static sysctl_handler(handle_osproductversion) {
++	/* START_OSPRODUCTVERSION_PROBE */
++	unsigned long req_len = oldlen ? *oldlen : 0;
++	unsigned long host_len = __simple_strlen(EMULATED_OSPRODUCTVERSION);
++	/* END_OSPRODUCTVERSION_PROBE */
+ 	copyout_string(EMULATED_OSPRODUCTVERSION, (char*)old, oldlen);
++	/* START_OSPRODUCTVERSION_PROBE */
++	__osprod_probe_emit(req_len, EMULATED_OSPRODUCTVERSION, host_len,
++		(char*)old, oldlen ? *oldlen : 0);
++	/* END_OSPRODUCTVERSION_PROBE */
+ 	return 0;
+ };
+ 
