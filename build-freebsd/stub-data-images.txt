@@ -1,0 +1,70 @@
+# stub-data-images.txt -- the stub images this tree ships, one overlay-relative install
+# path per line. check-data-as-code.py --list-stubs prints these (resolved under the
+# overlay), and build-stub-data.sh re-emits them, so the set does not depend on the
+# shape of whatever image is installed right now: an image replaced by a real
+# implementation (ImageIO) stays a stub of the tree.
+# Refresh deliberately with check-data-as-code.py --write-stub-list; hand-add a tree
+# stub the shape scan cannot see.
+/System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate
+/System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices
+/System/Library/Frameworks/AudioToolbox.framework/Versions/A/AudioToolbox
+/System/Library/Frameworks/AudioUnit.framework/Versions/A/AudioUnit
+/System/Library/Frameworks/CFNetwork.framework/Versions/A/CFNetwork
+/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon
+/System/Library/Frameworks/Cocoa.framework/Versions/A/Cocoa
+/System/Library/Frameworks/CoreAudio.framework/Versions/A/CoreAudio
+/System/Library/Frameworks/CoreData.framework/Versions/A/CoreData
+/System/Library/Frameworks/CoreImage.framework/Versions/A/CoreImage
+/System/Library/Frameworks/CoreMIDI.framework/Versions/A/CoreMIDI
+/System/Library/Frameworks/CoreMedia.framework/Versions/A/CoreMedia
+/System/Library/Frameworks/CoreMediaIO.framework/Versions/A/CoreMediaIO
+/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices
+/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText
+/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo
+/System/Library/Frameworks/DiskArbitration.framework/Versions/A/DiskArbitration
+/System/Library/Frameworks/ForceFeedback.framework/Versions/A/ForceFeedback
+/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface
+/System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO
+/System/Library/Frameworks/LaunchServices.framework/Versions/A/LaunchServices
+/System/Library/Frameworks/MediaAccessibility.framework/Versions/A/MediaAccessibility
+/System/Library/Frameworks/Metal.framework/Versions/A/Metal
+/System/Library/Frameworks/MetalKit.framework/Versions/A/MetalKit
+/System/Library/Frameworks/Network.framework/Versions/A/Network
+/System/Library/Frameworks/OpenDirectory.framework/Versions/A/OpenDirectory
+/System/Library/Frameworks/OpenGL.framework/Versions/A/OpenGL
+/System/Library/Frameworks/Quartz.framework/Versions/A/Quartz
+/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore
+/System/Library/Frameworks/Security.framework/Versions/A/Security
+/System/Library/Frameworks/ServiceManagement.framework/Versions/A/ServiceManagement
+/System/Library/Frameworks/VideoToolbox.framework/Versions/A/VideoToolbox
+/usr/lib/AVFoundationExtras.dylib
+/usr/lib/AppKitExtras.dylib
+/usr/lib/AuthenticationServicesExtras.dylib
+/usr/lib/CoreAudioExtras.dylib
+/usr/lib/CoreBluetoothExtras.dylib
+/usr/lib/CoreFoundationExtras.dylib
+/usr/lib/CoreGraphicsExtras.dylib
+/usr/lib/CoreTextExtras.dylib
+/usr/lib/FoundationExtras.dylib
+/usr/lib/GameControllerExtras.dylib
+/usr/lib/IOBluetoothExtras.dylib
+/usr/lib/IOKitExtras.dylib
+/usr/lib/LSysX.dylib
+/usr/lib/MediaPlayerExtras.dylib
+/usr/lib/MetalExtras.dylib
+/usr/lib/QuartzCoreExtras.dylib
+/usr/lib/SystemConfigurationExtras.dylib
+/usr/lib/UniformTypeIdentifiersExtras.dylib
+/usr/lib/UserNotificationsExtras.dylib
+/usr/lib/VisionExtras.dylib
+/usr/lib/cg-supl.dylib
+/usr/lib/darling-extras.dylib
+/usr/lib/libcups.2.dylib
+/usr/lib/libpmenergy.dylib
+/usr/lib/libpmsample.dylib
+/usr/lib/libsandbox.1.dylib
+/usr/lib/suppl.dylib
+/usr/lib/system/libquarantine.dylib
+/usr/lib/system/libsystem_dnssd.dylib
+/usr/lib/system/libsystem_duct.dylib
+/usr/lib/system/libsystem_sandbox.dylib

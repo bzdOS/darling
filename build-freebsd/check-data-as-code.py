@@ -29,16 +29,21 @@ A consumer names its provider by load path (dyld ignores the install id), so a s
 is matched by its path under the overlay, or by the path after `=` in --stub FILE=PATH
 (for a freshly built image that is not installed yet).
 
-Stubs: every Mach-O dylib under <overlay>/usr/lib and
-<overlay>/System/Library/{Frameworks,PrivateFrameworks} whose file is at most
-256 KiB and whose exported code symbols average at most 48 bytes (stub shaped) or
-whose name is a generated wrapper (*Extras.dylib, suppl.dylib, cg-supl.dylib),
-plus every path given with --stub. Backups (*.bak, *.pre-*, *.baseline-*, ...)
-are skipped. Consumers: every --consumer path, plus every overlay image of the
-same scan that loads a stub.
+Stubs: the images the TREE declares in stub-data-images.txt (this script's directory),
+resolved under <overlay>, plus every path given with --stub. The list is not a scan
+of the overlay on purpose: a stub image whose installed copy is replaced by a real
+one (e.g. ImageIO when the real framework is installed) is still a stub of this
+tree, so the list -- and what build-stub-data re-emits -- is the same on every host.
+An image whose installed copy is absent from this overlay is skipped; the tree list
+alone decides which images are stubs. --write-stub-list refreshes the tree list from
+the current overlay (declared list plus every image the old shape scan finds), so a
+new stub is recorded in the tree deliberately. Backups (*.bak, *.pre-*,
+*.baseline-*, ...) are skipped. Consumers: every --consumer path, plus every overlay
+image that loads a stub.
 
 Usage: check-data-as-code.py --overlay DIR [--consumer PATH ...] [--stub FILE[=LOADPATH] ...]
-                             [--allow FILE] [--list-stubs]
+                             [--allow FILE] [--stub-list FILE] [--list-stubs]
+                             [--write-stub-list FILE]
 Exit 1 and the list of offenders on any violation.
 """
 import argparse
@@ -61,6 +66,18 @@ LC_DYLD_CHAINED_FIXUPS = 0x80000034
 
 SKIP_NAME = re.compile(r"\.(bak|orig|old|save)$|\.bak|\.pre-|\.baseline-|\.objc\.|~$")
 NONLAZY_GOT = ("__got", "__auth_got", "__la_symbol_ptr", "__nl_symbol_ptr", "__auth_ptr")
+# the tree's stub set: install paths, one per line, committed in the repo. It, not the
+# installed image's shape, decides what is a stub (see the module docstring).
+STUB_LIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stub-data-images.txt")
+STUB_LIST_HEAD = """\
+# stub-data-images.txt -- the stub images this tree ships, one overlay-relative install
+# path per line. check-data-as-code.py --list-stubs prints these (resolved under the
+# overlay), and build-stub-data.sh re-emits them, so the set does not depend on the
+# shape of whatever image is installed right now: an image replaced by a real
+# implementation (ImageIO) stays a stub of the tree.
+# Refresh deliberately with check-data-as-code.py --write-stub-list; hand-add a tree
+# stub the shape scan cannot see.
+"""
 
 
 def run(*a):
@@ -182,6 +199,42 @@ def discover_stubs(overlay):
         if generated or (avg is not None and avg <= 48):
             stubs[p] = syms
     return stubs
+
+
+def tree_stub_images(overlay, list_file=STUB_LIST):
+    """The stub images the tree declares in list_file, resolved under the overlay.
+
+    The shape of the installed image is not consulted: only presence (an image the
+    overlay does not have cannot be rebuilt here) plus Mach-O and backup filters. That
+    keeps the list identical on every host after a stub is replaced by a real image.
+    """
+    out = []
+    try:
+        with open(list_file) as f:
+            lines = f.readlines()
+    except OSError:
+        return out
+    for l in lines:
+        rel = l.strip()
+        if not rel or rel.startswith("#"):
+            continue
+        p = os.path.join(overlay, rel.lstrip("/"))
+        if os.path.islink(p) or not os.path.isfile(p) or SKIP_NAME.search(os.path.basename(p)):
+            continue
+        if not is_macho(p):
+            continue
+        out.append(p)
+    return sorted(out)
+
+
+def write_stub_list(path, overlay, list_file=STUB_LIST):
+    """Write the tree stub list: the declared list plus every image the shape scan finds."""
+    paths = set(tree_stub_images(overlay, list_file)) | set(discover_stubs(overlay))
+    with open(path, "w") as f:
+        f.write(STUB_LIST_HEAD)
+        for p in sorted(paths):
+            f.write("/" + os.path.relpath(p, overlay) + "\n")
+    return 0
 
 
 def all_macho(overlay):
@@ -314,7 +367,11 @@ def main():
     ap.add_argument("--consumer", action="append", default=[])
     ap.add_argument("--stub", action="append", default=[])
     ap.add_argument("--allow")
+    ap.add_argument("--stub-list", default=STUB_LIST,
+                    help="the tree's stub set (default: stub-data-images.txt next to this script)")
     ap.add_argument("--list-stubs", action="store_true")
+    ap.add_argument("--write-stub-list", metavar="FILE",
+                    help="write the tree stub list (declared set plus the shape scan) to FILE and exit")
     ap.add_argument("--emit-data", help="write every offending symbol name to FILE (generators read it)")
     ap.add_argument("--no-discover", action="store_true")
     a = ap.parse_args()
@@ -341,7 +398,12 @@ def main():
             if f and not f[0].startswith("#"):
                 allow[f[0]] = f[1].strip() if len(f) > 1 else ""
 
-    stubs = {} if a.no_discover else discover_stubs(ov)
+    if a.write_stub_list:
+        return write_stub_list(a.write_stub_list, ov, a.stub_list)
+
+    # the list of stubs is the tree's (stub-data-images.txt), never a scan of the overlay:
+    # an image replaced by a real one is still a stub here and is re-emitted again
+    stubs = {} if a.no_discover else {p: nm_defined(p) for p in tree_stub_images(ov, a.stub_list)}
     loadpath = {}   # stub file -> the path consumers load it by (dyld uses the path, not the id)
     for spec in a.stub:
         p, _, lp = spec.partition("=")
