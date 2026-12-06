@@ -26,7 +26,7 @@
 +				char _b[160];
 +				__simple_sprintf(_b, "ULOCK-PROBE wait op=0x%x addr=%p val=0x%llx to=%u noerr=%d raw=%d\n",
 +					operation, addr, (unsigned long long)value, timeout, (int)no_errno, ret);
-+				lkm_call(0x1028, _b);
++				__simple_printf("%s", _b);
 +			}
 +		}
 +/* END_ULOCK_RET_PROBE_WAIT */
@@ -61,7 +61,7 @@
 +				char _b[160];
 +				__simple_sprintf(_b, "ULOCK-PROBE wake op=0x%x addr=%p noerr=%d raw=%d\n",
 +					operation, addr, (int)no_errno, ret);
-+				lkm_call(0x1028, _b);
++				__simple_printf("%s", _b);
 +			}
 +		}
 +/* END_ULOCK_RET_PROBE_WAKE */
