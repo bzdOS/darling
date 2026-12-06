@@ -1,0 +1,58 @@
+diff --git a/src/os/lock.c b/src/os/lock.c
+index 5a4162b..508110a 100644
+--- a/src/os/lock.c
++++ b/src/os/lock.c
+@@ -594,12 +594,53 @@ _retry:
+ 		}
+ 		int ret = __ulock_wait(UL_UNFAIR_LOCK | ULF_NO_ERRNO | options,
+ 				l, current, 0);
++		/* START_ULOCK_LENS20_PROBE */
++		{
++			char _b[192];
++			int _n = 0;
++			const char *_p = "ULOCK-L20 wait-ret addr=0x";
++			while (*_p) _b[_n++] = *_p++;
++			__ulock_write_u64_hex(_b + _n, (unsigned long long)(uintptr_t)l); _n += 16;
++			_p = " cur=0x"; while (*_p) _b[_n++] = *_p++;
++			__ulock_write_u64_hex(_b + _n, (unsigned long long)current); _n += 16;
++			_p = " raw="; while (*_p) _b[_n++] = *_p++;
++			{
++				int _v = ret; char _tmp[16]; int _ti = 0; unsigned int _uv;
++				if (_v < 0) { _b[_n++] = '-'; _uv = (unsigned int)(-_v); } else _uv = (unsigned int)_v;
++				if (_uv == 0) _tmp[_ti++] = '0';
++				else { while (_uv) { _tmp[_ti++] = '0' + (_uv % 10); _uv /= 10; } }
++				while (_ti--) _b[_n++] = _tmp[_ti];
++			}
++			_p = " self=0x"; while (*_p) _b[_n++] = *_p++;
++			__ulock_write_u64_hex(_b + _n, (unsigned long long)self); _n += 16;
++			_b[_n++] = '\n';
++			(void)write(2, _b, (size_t)_n);
++		}
++		/* END_ULOCK_LENS20_PROBE */
+ 		if (unlikely(ret < 0)) {
+ 			switch (-ret) {
+ 			case EINTR:
+ 			case EFAULT:
+ 				continue;
+ 			case EOWNERDEAD:
++				/* START_ULOCK_LENS20_PROBE */
++				{
++					char _b[192];
++					int _n = 0;
++					const char *_p = "ULOCK-L20 ownerdead addr=0x";
++					while (*_p) _b[_n++] = *_p++;
++					__ulock_write_u64_hex(_b + _n, (unsigned long long)(uintptr_t)l); _n += 16;
++					_p = " cur=0x"; while (*_p) _b[_n++] = *_p++;
++					__ulock_write_u64_hex(_b + _n, (unsigned long long)current); _n += 16;
++					_p = " raw="; while (*_p) _b[_n++] = *_p++;
++					{ int _v = ret; char _tmp[16]; int _ti = 0; unsigned int _uv;
++					  if (_v < 0) { _b[_n++] = '-'; _uv = (unsigned int)(-_v); } else _uv = (unsigned int)_v;
++					  if (_uv == 0) _tmp[_ti++] = '0'; else { while (_uv) { _tmp[_ti++] = '0' + (_uv % 10); _uv /= 10; } }
++					  while (_ti--) _b[_n++] = _tmp[_ti]; }
++					_b[_n++] = '\n';
++					(void)write(2, _b, (size_t)_n);
++				}
++				/* END_ULOCK_LENS20_PROBE */
+ 				_os_unfair_lock_corruption_abort(current);
+ 				break;
+ 			default:
