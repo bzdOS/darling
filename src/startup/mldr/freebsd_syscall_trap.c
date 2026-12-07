@@ -334,6 +334,10 @@ int mldr_trap_log_handlers = 1;
 #define LINUX_CLOCK_MONOTONIC 1
 #define LINUX_CLOCK_PROCESS_CPUTIME_ID 2
 #define LINUX_CLOCK_THREAD_CPUTIME_ID 3
+#define LINUX_CLOCK_MONOTONIC_RAW 4
+#define LINUX_CLOCK_REALTIME_COARSE 5
+#define LINUX_CLOCK_MONOTONIC_COARSE 6
+#define LINUX_CLOCK_BOOTTIME 7
 
 /* Linux arch_prctl(2) op codes (uapi/asm/prctl.h) */
 #define LINUX_ARCH_SET_GS 0x1001
@@ -665,6 +669,69 @@ mldr_open_flags_linux_to_freebsd(long linux_flags)
     if (linux_flags & LINUX_O_CLOEXEC)   freebsd_flags |= O_CLOEXEC;
 
     return freebsd_flags;
+}
+
+/*
+ * purpose:  Translate a Linux clockid(2) value to the FreeBSD clock id of the
+ *           same semantics. Checked against the host header
+ *           /usr/include/sys/_clock_id.h and clock_gettime(2), NOT against
+ *           number identity: above 0 the two OSes number the clocks apart, and
+ *           raw Linux 4..7 therefore names FreeBSD's own, different clocks
+ *           (4 CLOCK_MONOTONIC, 5 CLOCK_UPTIME, 6 undefined -> EINVAL,
+ *           7 CLOCK_UPTIME_PRECISE).
+ *
+ *           Linux ids (uapi/linux/time.h; the same values sit in-tree in
+ *           src/external/xnu/darling/src/libsystem_kernel/emulation/include/
+ *           linux_premigration/ext/sys/timerfd.h) map by meaning:
+ *             0 CLOCK_REALTIME          -> CLOCK_REALTIME        (both 0)
+ *             1 CLOCK_MONOTONIC         -> CLOCK_MONOTONIC       (host 4)
+ *             2 CLOCK_PROCESS_CPUTIME_ID-> CLOCK_PROCESS_CPUTIME_ID (host 15)
+ *             3 CLOCK_THREAD_CPUTIME_ID -> CLOCK_THREAD_CPUTIME_ID (host 14)
+ *             4 CLOCK_MONOTONIC_RAW     -> CLOCK_MONOTONIC       (host 4):
+ *                same clock class — monotonic, never wall time, not settable
+ *                from userspace; FreeBSD has no separately numbered
+ *                unadjusted/RAW sibling and the host header defines no Linux
+ *                name for this one, so the plain monotonic clock is the
+ *                nearest semantic match.
+ *             5 CLOCK_REALTIME_COARSE   -> CLOCK_REALTIME_COARSE: the host
+ *                header defines that Linux name as an alias of
+ *                CLOCK_REALTIME_FAST (host 10) — wall clock at hardclock-tick
+ *                granularity, which is what "coarse" means.
+ *             6 CLOCK_MONOTONIC_COARSE  -> CLOCK_MONOTONIC_COARSE, the
+ *                header's alias of CLOCK_MONOTONIC_FAST (host 12).
+ *             7 CLOCK_BOOTTIME          -> CLOCK_BOOTTIME: the host header
+ *                defines it as an alias of CLOCK_MONOTONIC, and
+ *                clock_gettime(2) groups it with the clocks that keep
+ *                counting while the system is suspended — the timescale
+ *                Linux 7 asks for. Pass-through would instead land on host 7
+ *                = CLOCK_UPTIME_PRECISE, a "while the machine is running"
+ *                uptime clock.
+ *
+ *           Everything outside 0..7 (Linux 8/9 *_ALARM, 11 TAI, dynamic
+ *           timer ids) has no counterpart established here and answers -1 so
+ *           the caller fails with EINVAL: pass-through is not an option,
+ *           because the FreeBSD number space overlaps those values with real
+ *           clocks (host 11 is CLOCK_MONOTONIC_PRECISE) and would read a
+ *           different clock without an error.
+ * input:    linux_clockid — clockid as the guest passed it.
+ * output:   FreeBSD clock id as numbered by sys/_clock_id.h, or -1 when no
+ *           counterpart exists.
+ * sideEffects: none.
+ */
+static long
+mldr_clockid_linux_to_freebsd(long linux_clockid)
+{
+    switch (linux_clockid) {
+    case LINUX_CLOCK_REALTIME:           return CLOCK_REALTIME;             /* Linux 0 = host 0 */
+    case LINUX_CLOCK_MONOTONIC:          return CLOCK_MONOTONIC;            /* Linux 1 -> host 4 */
+    case LINUX_CLOCK_PROCESS_CPUTIME_ID: return CLOCK_PROCESS_CPUTIME_ID;    /* Linux 2 -> host 15 */
+    case LINUX_CLOCK_THREAD_CPUTIME_ID:  return CLOCK_THREAD_CPUTIME_ID;    /* Linux 3 -> host 14 */
+    case LINUX_CLOCK_MONOTONIC_RAW:      return CLOCK_MONOTONIC;            /* Linux 4 -> host 4 */
+    case LINUX_CLOCK_REALTIME_COARSE:    return CLOCK_REALTIME_COARSE;      /* Linux 5 -> host 10 */
+    case LINUX_CLOCK_MONOTONIC_COARSE:   return CLOCK_MONOTONIC_COARSE;     /* Linux 6 -> host 12 */
+    case LINUX_CLOCK_BOOTTIME:           return CLOCK_BOOTTIME;             /* Linux 7 -> host 4 */
+    default:                             return -1;
+    }
 }
 
 /*
@@ -2431,16 +2498,16 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         return freebsd_raw_syscall(SYS_readlink, a1, a2, a3, 0, 0, 0);
     case LINUX_SYS_clock_gettime: {
         /* clock_gettime(clockid, *tp) — struct timespec is the same layout
-         * on both OSes; only the clockid VALUE needs translating for the
-         * ids we've actually seen requested so far. */
-        long clockid = a1;
-        if (clockid == LINUX_CLOCK_MONOTONIC) {
-            clockid = CLOCK_MONOTONIC;
-        } else if (clockid == LINUX_CLOCK_PROCESS_CPUTIME_ID) {
-            clockid = CLOCK_PROCESS_CPUTIME_ID; /* Linux 2 = FreeBSD 15 */
-        } else if (clockid == LINUX_CLOCK_THREAD_CPUTIME_ID) {
-            clockid = CLOCK_THREAD_CPUTIME_ID; /* Linux 3 = FreeBSD 14; raw 3 is EINVAL (thread_selfusage returned 0) */
-        }
+         * on both OSes; only the clockid VALUE needs translating, and it does
+         * for every id 0..7 (mldr_clockid_linux_to_freebsd). Passing the raw
+         * Linux value through sent 4/5/7 to FreeBSD's own
+         * CLOCK_MONOTONIC/CLOCK_UPTIME/CLOCK_UPTIME_PRECISE and 6 to an
+         * undefined id. Anything the translator has no counterpart for must
+         * fail here instead of reaching the host under a FreeBSD number that
+         * means yet another clock. */
+        long clockid = mldr_clockid_linux_to_freebsd(a1);
+        if (clockid < 0)
+            return -EINVAL;
         return freebsd_raw_syscall(SYS_clock_gettime, clockid, a2, 0, 0, 0, 0);
     }
     case LINUX_SYS_gettimeofday:
@@ -3110,18 +3177,19 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          * Linux. read() on it is intercepted (see LINUX_SYS_read) because the
          * kernel cannot serve a read from a kqueue.
          *
-         * The guest clockid is recorded so TFD_TIMER_ABSTIME converts the
-         * deadline against the same clock. EVFILT_TIMER itself runs on the
-         * monotonic clock, so a CLOCK_REALTIME timerfd still cannot observe
-         * wall-clock steps; only the ABSTIME delta is made clock-correct.
+         * The clockid is translated to the host id (same helper as
+         * clock_gettime above) and recorded with the fd, so
+         * TFD_TIMER_ABSTIME converts the deadline against the clock the guest
+         * actually asked for — Linux 4..7 stored raw would name FreeBSD's
+         * CLOCK_MONOTONIC/CLOCK_UPTIME/... instead. EVFILT_TIMER itself runs
+         * on the monotonic clock, so a CLOCK_REALTIME timerfd still cannot
+         * observe wall-clock steps; only the ABSTIME delta is made
+         * clock-correct.
          */
         {
-            long clockid = a1;
-            if (clockid == LINUX_CLOCK_MONOTONIC) {
-                clockid = CLOCK_MONOTONIC;
-            } else if (clockid == LINUX_CLOCK_REALTIME) {
-                clockid = CLOCK_REALTIME;
-            }
+            long clockid = mldr_clockid_linux_to_freebsd(a1);
+            if (clockid < 0)
+                return -EINVAL; /* no counterpart — Linux also rejects these */
             long fd = freebsd_raw_syscall(SYS_kqueue, 0, 0, 0, 0, 0, 0);
             if (fd >= 0)
                 mldr_timerfd_track((int)fd, (int)clockid, true);
