@@ -426,6 +426,41 @@ static int epoll_deadpipe_set(int kq, int fd, int on)
     return 0;
 }
 
+/* epoll registrations that asked for EPOLLRDHUP (Linux 0x2000). kqueue has no
+ * distinct half-close filter: the condition shows up as EV_EOF on the
+ * EVFILT_READ event, so EPOLLRDHUP is registered as EVFILT_READ interest and
+ * this table remembers that epoll_wait should surface it as EPOLLRDHUP (and
+ * not only as EPOLLHUP). Cleared on EPOLL_CTL_DEL and on a MOD that drops the
+ * bit. */
+static struct { int kq, fd; } epoll_rdhup[64];
+static int epoll_rdhup_n;
+
+static int epoll_rdhup_get(int kq, int fd)
+{
+    for (int i = 0; i < epoll_rdhup_n; i++)
+        if (epoll_rdhup[i].kq == kq && epoll_rdhup[i].fd == fd)
+            return 1;
+    return 0;
+}
+
+static int epoll_rdhup_set(int kq, int fd, int on)
+{
+    for (int i = 0; i < epoll_rdhup_n; i++)
+        if (epoll_rdhup[i].kq == kq && epoll_rdhup[i].fd == fd) {
+            if (!on)
+                epoll_rdhup[i] = epoll_rdhup[--epoll_rdhup_n];
+            return 0;
+        }
+    if (!on)
+        return 0;
+    if (epoll_rdhup_n == 64)
+        return -1;
+    epoll_rdhup[epoll_rdhup_n].kq = kq;
+    epoll_rdhup[epoll_rdhup_n].fd = fd;
+    epoll_rdhup_n++;
+    return 0;
+}
+
 /* Linux struct sigaltstack: {void *ss_sp; int ss_flags; size_t ss_size;} */
 struct mldr_linux_sigaltstack {
     void *ss_sp;
@@ -2888,9 +2923,11 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         return freebsd_raw_syscall(SYS_kqueue, 0, 0, 0, 0, 0, 0);
     case LINUX_SYS_epoll_ctl: {
         /* Translate onto the kqueue fd LINUX_SYS_epoll_create1 handed back
-         * above. Only EPOLLIN/EPOLLOUT are translated (the only readiness
-         * bits this codebase's socket/notification setup registers) —
-         * anything else is silently dropped rather than rejected, matching
+         * above. EPOLLIN, EPOLLOUT and EPOLLRDHUP are translated (the
+         * readiness bits this codebase's socket/notification setup
+         * registers); EPOLLRDHUP is registered as EVFILT_READ interest and
+         * remembered so epoll_wait can surface a half-close as EPOLLRDHUP.
+         * Other bits are silently dropped rather than rejected, matching
          * this file's general stance of covering the calls actually seen
          * in practice over a from-scratch semantic redesign. */
         struct linux_epoll_event {
@@ -2899,7 +2936,11 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         } __attribute__((packed));
 
         enum { LINUX_EPOLL_CTL_ADD = 1, LINUX_EPOLL_CTL_DEL = 2, LINUX_EPOLL_CTL_MOD = 3 };
-        enum { LINUX_EPOLLIN = 0x001, LINUX_EPOLLOUT = 0x004 };
+        enum {
+            LINUX_EPOLLIN    = 0x001,
+            LINUX_EPOLLOUT   = 0x004,
+            LINUX_EPOLLRDHUP = 0x2000,
+        };
 
         int epfd = (int)a1;
         int op = (int)a2;
@@ -2914,18 +2955,26 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         } else {
             if (ev == NULL)
                 return -EFAULT;
-            /* ADD and MOD both map to EV_ADD — kevent(2) upserts registrations. */
-            if (ev->events & LINUX_EPOLLIN)
+            /* ADD and MOD both map to EV_ADD — kevent(2) upserts registrations.
+             * EPOLLRDHUP rides on EVFILT_READ: kqueue reports a peer
+             * half-close as EV_EOF on the read filter, there is no separate
+             * half-close filter to register. */
+            if (ev->events & (LINUX_EPOLLIN | LINUX_EPOLLRDHUP))
                 EV_SET(&kev[n++], fd, EVFILT_READ, EV_ADD, 0, 0, (void *)(uintptr_t)ev->data);
             if (ev->events & LINUX_EPOLLOUT)
                 EV_SET(&kev[n++], fd, EVFILT_WRITE, EV_ADD, 0, 0, (void *)(uintptr_t)ev->data);
+            if (epoll_rdhup_set(epfd, fd,
+                    (ev->events & LINUX_EPOLLRDHUP) != 0) < 0)
+                return -ENOMEM;
         }
 
         if (n == 0)
             return 0;
 
-        if (op == LINUX_EPOLL_CTL_DEL)
+        if (op == LINUX_EPOLL_CTL_DEL) {
             epoll_deadpipe_set(epfd, fd, 0);
+            epoll_rdhup_set(epfd, fd, 0);
+        }
 
         long r = freebsd_raw_syscall(SYS_kevent, epfd, (long)kev, n, 0, 0, 0);
         if (r < 0 && op == LINUX_EPOLL_CTL_DEL)
@@ -2961,10 +3010,11 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             uint64_t data;
         } __attribute__((packed));
         enum {
-            LINUX_EPOLLIN  = 0x001,
-            LINUX_EPOLLOUT = 0x004,
-            LINUX_EPOLLERR = 0x008,
-            LINUX_EPOLLHUP = 0x010,
+            LINUX_EPOLLIN    = 0x001,
+            LINUX_EPOLLOUT   = 0x004,
+            LINUX_EPOLLERR   = 0x008,
+            LINUX_EPOLLHUP   = 0x010,
+            LINUX_EPOLLRDHUP = 0x2000,
         };
 
         int epfd = (int)a1;
@@ -3036,9 +3086,16 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
 
             /* EV_EOF is a state flag on a live event, not an error; EV_ERROR
              * carries the failure in kev.data. Both have direct epoll
-             * counterparts that callers already handle. */
-            if (kev[i].flags & EV_EOF)
+             * counterparts that callers already handle. EV_EOF on the read
+             * filter also means the peer closed its write half: a caller that
+             * registered EPOLLRDHUP expects that bit, Linux reports EPOLLHUP
+             * only for the fully-closed case. */
+            if (kev[i].flags & EV_EOF) {
                 events |= LINUX_EPOLLHUP;
+                if (kev[i].filter == EVFILT_READ &&
+                    epoll_rdhup_get(epfd, (int)kev[i].ident))
+                    events |= LINUX_EPOLLRDHUP;
+            }
             if (kev[i].flags & EV_ERROR)
                 events |= LINUX_EPOLLERR;
 
