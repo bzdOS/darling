@@ -1,8 +1,6 @@
-diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wait.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wait.c
-index f26ec28..8795ffc 100644
 --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wait.c
 +++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wait.c
-@@ -49,13 +49,14 @@ long sys_ulock_wait(uint32_t operation, void* addr, uint64_t value, uint32_t tim
+@@ -49,13 +49,14 @@
  			ret = 1;
  	}
  	else
@@ -20,8 +18,6 @@ index f26ec28..8795ffc 100644
  	}
  
  	return ret;
-diff --git a/gen/bsdsyscalls/___ulock_wait.S b/gen/bsdsyscalls/___ulock_wait.S
-index df201ce..31cb32f 100644
 --- a/gen/bsdsyscalls/___ulock_wait.S
 +++ b/gen/bsdsyscalls/___ulock_wait.S
 @@ -5,7 +5,30 @@
@@ -56,3 +52,8 @@ index df201ce..31cb32f 100644
  MI_ENTRY_POINT(___ulock_wait)
  SYSCALL_NONAME(ulock_wait, 4, cerror_nocancel)
  ret
+@@ -15,4 +38,3 @@
+ #endif
+ 
+ #endif
+-

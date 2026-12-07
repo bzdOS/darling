@@ -13,7 +13,7 @@
  
  struct timespec
  {
-@@ -38,6 +44,19 @@
+@@ -38,6 +44,35 @@
  	{
  		ret = LINUX_SYSCALL(__NR_futex, addr, FUTEX_WAIT | FUTEX_PRIVATE_FLAG,
  			value, (timeout != 0) ? & ts : NULL);
@@ -30,9 +30,37 @@
 +			}
 +		}
 +/* END_ULOCK_RET_PROBE_WAIT */
++
++		/* START_ULOCK_OWNERDEAD_NOERR */
++		/*
++		 * XNU ulock_wait returns EOWNERDEAD (105) only when the owner thread
++		 * port cannot be resolved (sys_ulock.c: owner_name == MACH_PORT_DEAD ?
++		 * ESRCH : EOWNERDEAD), and libplatform treats -EOWNERDEAD from
++		 * __ulock_wait as unfair-lock corruption (lock.c: case EOWNERDEAD ->
++		 * _os_unfair_lock_corruption_abort). Linux FUTEX_WAIT has no owner-
++		 * death concept for plain/unfair waits; a spuriously surfaced owner-
++		 * dead error would abort a live lock. Map owner-dead to a normal wake
++		 * (0 -> ret=1 below) so the waiter re-checks the lock word in userspace.
++		 * Guard both Linux and already-mapped BSD EOWNERDEAD values (105).
++		 */
++		if (ret == -LINUX_EOWNERDEAD || ret == -105)
++			ret = 0;
++		/* END_ULOCK_OWNERDEAD_NOERR */
  
  		// unlike ulock_wait(), futex(FUTEX_WAIT) does not return how many
  		// other threads are now (still) waiting for the lock.
+@@ -57,6 +92,11 @@
+ 		// syscall stub hands that value back untouched; without the flag the stub turns it into
+ 		// errno and -1.
+ 		ret = errno_linux_to_bsd(ret);
++		/* START_ULOCK_OWNERDEAD_NOERR_BSD */
++		/* Same owner-dead guard for a value that became BSD EOWNERDEAD after mapping. */
++		if (ret == -105)
++			ret = 0;
++		/* END_ULOCK_OWNERDEAD_NOERR_BSD */
+ 	}
+ 
+ 	return ret;
 --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wake.c
 +++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wake.c
 @@ -8,6 +8,12 @@
