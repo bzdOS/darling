@@ -45,6 +45,12 @@
 # The log is never overwritten. WRAPPER_RC and WRAPPER_DURATION are the last
 # lines; a timeout kill is reported as rc 124 and proves nothing by itself.
 S=$1; T=$2; shift 2
+# Export caller-passed NAME=val positional arguments as env vars so they are
+# available both for the PROVENANCE header (line ~126) and for the sudo/env
+# block that passes them into the guest (line ~262). Without this,
+# MLDR_ABORT_TRACE passed via CHROME_SR_EXTRA in chrome-sr-batch.sh would be
+# absent from the provenance print and only visible as a leftover positional arg.
+for _p in "$@"; do case "$_p" in *=*) eval "export $_p"; esac; done
 : "${DARLING_SRC_DIR:?}" "${DARLING_OVERLAY:?}" "${DARLING_BUILD_DIR:?}"
 : "${CHROME_APP:?}" "${XDG_RUNTIME_DIR:?}" "${WAYLAND_DISPLAY:?}"
 LOG=$DARLING_BUILD_DIR/${CHROME_LOG_PREFIX:-chrome-wl}-$S.log
