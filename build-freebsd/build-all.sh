@@ -37,6 +37,38 @@ log "mldr"
 sudo DARLING_BUILD_DIR="${BD}" sh "${SRC}/build-freebsd/build-mldr-only.sh" 2>&1 | tail -2
 echo "mldr OK"
 
+# START_BUILD_PREREQS
+# Contract: after the mldr step, build-dtape then build-darlingserver (dtape first;
+# darlingserver links libdtape.a), ensure $BD/bundle-principal-class-test/sdk-flat
+# from the vendor tarball when absent, and stage the slot overlay from the lower
+# overlay when AppKitExtras.dylib is missing and DARLING_LOWER_OVERLAY is set.
+# ── 2b. duct-tape + darlingserver (prereq chain; dtape first: darlingserver links libdtape.a) ──
+log "dtape"
+sudo DARLING_BUILD_DIR="${BD}" DARLING_SRC_DIR="${SRC}" sh "${SRC}/build-freebsd/build-dtape.sh"
+echo "dtape OK"
+log "darlingserver"
+sudo DARLING_BUILD_DIR="${BD}" DARLING_SRC_DIR="${SRC}" sh "${SRC}/build-freebsd/build-darlingserver.sh"
+echo "darlingserver OK"
+
+# ── 2c. sdk-flat (idempotent; required by bitmap/bootstrap probe scripts) ──
+log "sdk-flat"
+SDK_FLAT="${BD}/bundle-principal-class-test/sdk-flat"
+if [ ! -d "${SDK_FLAT}/Frameworks" ]; then
+	if [ -f "${SRC}/tests/vendor/macosx-sdk-flat.tar.gz" ]; then
+		mkdir -p "${SDK_FLAT}"
+		tar xzf "${SRC}/tests/vendor/macosx-sdk-flat.tar.gz" -C "${SDK_FLAT}"
+	else
+		echo "WARN: macosx-sdk-flat.tar.gz missing; bitmap/bootstrap probes will fail [no flattened SDK]"
+	fi
+fi
+[ -d "${SDK_FLAT}/Frameworks" ] && echo "sdk-flat OK (${SDK_FLAT})" || echo "WARN: sdk-flat not available"
+
+# ── 2d. overlay stage from the lower overlay (env-gated) ──
+if [ ! -f "${OD}/usr/lib/AppKitExtras.dylib" ] && [ -n "${DARLING_LOWER_OVERLAY:-}" ]; then
+rsync -a "${DARLING_LOWER_OVERLAY}/" "${OD}/"
+fi
+# END_BUILD_PREREQS
+
 # ── 3. Foundation ──────────────────────────────────────────────────────────
 log "Foundation"
 sh "${SRC}/build-freebsd/build-foundation-only.sh" 2>&1 | tail -2
