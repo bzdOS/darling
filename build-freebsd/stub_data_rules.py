@@ -223,6 +223,53 @@ def is_injected_data_shadow(name):
     return bool(INJECTED_DATA_SHADOW.match(name))
 
 
+# Symbols with a noreturn contract: a stub that "returns" makes the caller fall through into
+# unrelated code (measured: _abort stub returning let the throw helper's tail run into Chrome code).
+# Generators emit an immediate trap instead of `xorl %eax,%eax; retq` for these names.
+# Keep this set explicit (name-based), not heuristic: only names whose contract is noreturn.
+# START_NORETURN_STUBS
+NORETURN_STUBS = frozenset({
+    "_abort",
+    "__abort",
+    "___abort",
+    "__exit",
+    "__Exit",
+    "_exit",
+    "____Exit",
+    "___pthread_exit",
+    "__pthread_exit",
+    "_pthread_exit",
+    "___assert_rtn",
+    "___stack_chk_fail",
+    "___chk_fail",
+    "__assert_rtn",
+    "__os_unfair_lock_corruption_abort",
+    "__os_unfair_lock_recursive_abort",
+    "__os_unfair_lock_unowned_abort",
+    "__ZSt9terminatev",
+    "__cxa_bad_cast",
+    "__libc_fatal",
+    "_err",
+    "__err",
+    "_errc",
+    "__errc",
+    "_errx",
+    "__errx",
+    "_verr",
+    "__verr",
+    "_verrc",
+    "__verrc",
+    "_verrx",
+    "__verrx",
+})
+# END_NORETURN_STUBS
+
+
+def is_noreturn_stub(name):
+    """True when a generated text stub for name must trap instead of returning."""
+    return name in NORETURN_STUBS
+
+
 # Contract: data_asm emits NON_STRING_VALUES bytes for a listed non-string constant
 # instead of zero fill (the name counts as retyped, so a stub that already carries it
 # is rebuilt); every other name keeps the old zero-filled or CFString emission.
@@ -288,6 +335,16 @@ _NSCT_METHODS = (
     "- (void)getCharacters:(unsigned short *)buffer range:(NSRange)range"
     " { unsigned long i; for (i = 0; i < range.length; i++) buffer[i] = 0; }\n")
 EXTRAS = {"NSConstantDictionary": (_NSCT_PRELUDE, _NSCT_IVARS, _NSCT_METHODS)}
+
+
+def noreturn_stub_asm(name):
+    """Assembly for a noreturn stub: immediate trap (ud2), no return.
+
+    Used instead of `xorl %eax,%eax; retq` for symbols whose contract never returns,
+    so a call reaches the symbol's own trap site rather than falling through into
+    unrelated code.
+    """
+    return [".text", ".globl " + name, ".p2align 4", name + ":", "    ud2", "1:  jmp 1b"]
 
 
 # Contract: classes_m emits the seven root-class methods every stub class gets; a class

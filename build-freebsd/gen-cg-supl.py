@@ -287,8 +287,11 @@ def main():
             out += R.data_asm(name, strings=True)
             n_data += 1
         else:
-            out += [f".text", f".globl {name}", f"{name}:",
-                    "    xorl %eax, %eax", "    ret"]
+            if R.is_noreturn_stub(name):
+                out += R.noreturn_stub_asm(name)
+            else:
+                out += [f".text", f".globl {name}", f"{name}:",
+                        "    xorl %eax, %eax", "    ret"]
             n_text += 1
     if classes:
         out.append(R.EMPTY_CACHE_S)
