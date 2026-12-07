@@ -45,13 +45,18 @@
  * All types are declared by hand so that the compiler never needs to consult
  * host-specific headers (which contain FreeBSD .symver directives).
  *
- * Two variants, both run under one live dserver:
+ * Three variants, all run under one live dserver:
  *   A (baseline): the waiter locks and unlocks a FREE mutex; main signals it.
  *     The waiter is not parked, so this only exercises the happy path.
  *   B: main locks the mutex and HOLDS it; the waiter blocks on the lock and
  *     really parks in psynch_mutexwait; main sends pthread_kill(waiter,
  *     SIGUSR1) to the parked thread and prints the code/errno before and
  *     after delivery; then unlock + join.
+ *   C (dead channel): like B, but the waiter prints
+ *     "PSYNCH_PROBE_C waiter parked" on stderr right before it blocks and
+ *     "PSYNCH_PROBE_C waiter resumed code=..." right after the lock returns.
+ *     The run wrapper watches the log for the parking marker and SIGKILLs
+ *     darlingserver, so the pthread_kill is sent over a dead RPC channel.
  * Expected reproduction line for the defect (dserver_rpc_sigprocess returns
  * host ECONNREFUSED to a parked thread): PSYNCH_PROBE_SIGFAIL code=-111 (ECONNREFUSED=61)
  */
@@ -94,9 +99,31 @@ extern int	fprintf(FILE *, const char *, ...);
 extern char	*strerror(int);
 extern void	(*signal(int, void (*)(int)))(int);
 
+/* struct timespec / CLOCK_MONOTONIC — source: SDK/usr/include/time.h and
+ * sys/time.h: struct timespec { time_t tv_sec; long tv_nsec; };
+ * CLOCK_MONOTONIC is 6 on Darwin. */
+struct timespec { long tv_sec; long tv_nsec; };
+#define CLOCK_MONOTONIC	6
+extern int	clock_gettime(int, struct timespec *);
+
+/* Busy-wait without sleeping: usleep goes through the RPC channel, so after
+ * dserver is killed it never returns. clock_gettime is answered locally. */
+static void busy_wait_ms(long ms) {
+	struct timespec t0, t;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	for (;;) {
+		long elapsed;
+		clock_gettime(CLOCK_MONOTONIC, &t);
+		elapsed = (t.tv_sec - t0.tv_sec) * 1000 + (t.tv_nsec - t0.tv_nsec) / 1000000;
+		if (elapsed >= ms)
+			return;
+	}
+}
+
 /* Test globals */
 static pthread_mutex_t mtx_a = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t mtx_b = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t mtx_c = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t waiter;
 
 /* Variant A (baseline) waiter: lock/unlock a free mutex, then exit. */
@@ -114,6 +141,20 @@ static void *waiter_b(void *arg) {
 	pthread_mutex_lock(&mtx_b);
 	fprintf(__stderrp, "PSYNCH_PROBE_B waiter: mutex lock returned\n");
 	pthread_mutex_unlock(&mtx_b);
+	return NULL;
+}
+
+/* Variant C waiter: like B, but announces the park and the resume so the run
+ * wrapper can kill darlingserver while this thread is parked in
+ * psynch_mutexwait. */
+static void *waiter_c(void *arg) {
+	int code;
+	(void)arg;
+	fprintf(__stderrp, "PSYNCH_PROBE_C waiter parked\n");
+	code = pthread_mutex_lock(&mtx_c);
+	fprintf(__stderrp, "PSYNCH_PROBE_C waiter resumed code=%d\n", code);
+	if (code == 0)
+		pthread_mutex_unlock(&mtx_c);
 	return NULL;
 }
 
@@ -188,6 +229,49 @@ int main(void) {
 	pthread_join(waiter, &rval);
 
 	printf("PSYNCH_PROBE_B_DONE\n");
+
+	/* ---- Variant C: dead channel -- the wrapper kills dserver on the
+	 * parking marker, so this pthread_kill goes over a dead RPC channel ---- */
+	printf("PSYNCH_PROBE_C starting (main holds mutex, waiter parks, wrapper kills dserver)\n");
+
+	signal(SIGUSR1, sigusr1_handler);
+	pthread_mutex_lock(&mtx_c);
+
+	if (pthread_create(&waiter, NULL, waiter_c, NULL) != 0) {
+		fprintf(__stderrp, "C: failed to create waiter thread: %s\n", strerror(errno));
+		pthread_mutex_unlock(&mtx_c);
+		return 1;
+	}
+
+	/* 1 s, not B's 100 ms: the wrapper polls the log every 200 ms and then
+	 * SIGKILLs dserver, so the channel must be given time to actually die
+	 * before pthread_kill is sent. Busy-wait, not usleep: usleep goes
+	 * through the RPC channel and would never return once dserver is dead
+	 * (measured: the guest hung before printing the pre-kill line). */
+	busy_wait_ms(1000);
+
+	errno = 0;
+	fprintf(__stderrp, "PSYNCH_PROBE_C main: pre-kill errno=%d\n", errno);
+
+	code = pthread_kill(waiter, SIGUSR1);
+	err = errno;
+
+	fprintf(__stderrp, "PSYNCH_PROBE_C main: post-kill code=%d errno=%d\n", code, err);
+	printf("PSYNCH_PROBE_C post-kill code=%d errno=%d (%s)\n", code, err, strerror(err));
+
+	if (code != 0) {
+		printf("PSYNCH_PROBE_SIGFAIL code=%d (ECONNREFUSED=%d)\n", code, ECONNREFUSED);
+		/* The channel is dead: unlock/join would only hang on it. */
+		printf("PSYNCH_PROBE_C_DONE\n");
+		printf("PSYNCH_PROBE_FINISHED\n");
+		return 0;
+	}
+	printf("PSYNCH_PROBE_C_OK\n");
+
+	pthread_mutex_unlock(&mtx_c);
+	pthread_join(waiter, &rval);
+
+	printf("PSYNCH_PROBE_C_DONE\n");
 	printf("PSYNCH_PROBE_FINISHED\n");
 	return 0;
 }
