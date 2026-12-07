@@ -122,6 +122,7 @@
 #include <sys/mman.h> /* mprotect — #198 raw-syscall trampoline patching */
 #include <dirent.h> /* native struct dirent — #198 getdents64 translation */
 #include <sys/resource.h> /* struct rlimit, getrlimit/setrlimit — #198 prlimit64 translation */
+#include <sys/wait.h> /* WNOHANG/WUNTRACED/WCONTINUED, WCOREFLAG — wait4 translation */
 #include <sys/event.h> /* kqueue — epoll_create1 stand-in, see LINUX_SYS_epoll_create1 */
 #include <sys/umtx.h> /* _umtx_op — futex translation, see LINUX_SYS_futex */
 #include <sys/mount.h> /* native struct statfs — statfs/fstatfs translation */
@@ -820,6 +821,116 @@ mldr_linux_signo_to_freebsd(int linux_signo)
     return r < 0 ? 0 : r;
 }
 
+/* ── wait4 status / option translation ────────────────────────────────────── */
+
+/*
+ * purpose:  Re-encode a FreeBSD wait4 status word for the guest ABI.
+ *
+ *           FreeBSD host <sys/wait.h>: WIFEXITED is (x & 0177) == 0 and
+ *           WEXITSTATUS is x >> 8; WIFSIGNALED is (x & 0177) != 0177 && != 0 &&
+ *           x != 0x13 with WTERMSIG = x & 0177; WCOREDUMP is x & WCOREFLAG
+ *           (0200, the kernel ORs it in before exiting: kern_ucoredump.c
+ *           "sig |= WCOREFLAG"); WIFSTOPPED is (x & 0177) == 0177 with
+ *           WSTOPSIG = x >> 8; WIFCONTINUED is "x == 0x13", i.e. a bare SIGCONT,
+ *           built by the kernel as "cont ? SIGCONT : W_STOPCODE(p->p_xsig)".
+ *
+ *           Darwin's <sys/wait.h> (xnu) carries the same bits for the
+ *           terminated and stopped words — union wait is w_Termsig:7,
+ *           w_Coredump:1, w_Retcode:8 and w_Stopval:8, w_Stopsig:8 — and the
+ *           same WCOREFLAG, but spells the continued word W_STOPCODE(SIGCONT),
+ *           i.e. 0x137f, and its kernel emits "status = W_STOPCODE(SIGCONT)".
+ *           A bare 0x13 matches none of Darwin's WIF* macros, so it has to be
+ *           re-spelled; the signalled and stopped signal numbers need no
+ *           translation because FreeBSD and Darwin share numbers 1..31
+ *           (SIGSTOP 17, SIGCONT 19, SIGCHLD 20 in both).
+ *
+ *           Linux keeps the same exit word (code in bits 8-15), the same
+ *           signalled word (signal in bits 0-6, core bit 0x80) and the same
+ *           stopped word (low byte 0x7f, stop signal in bits 8-15) — the host
+ *           linuxulator rebuilds exactly those in kern_wait6's caller — but
+ *           its continued word is 0xffff, not 0x13, and its signal numbers
+ *           diverge from FreeBSD above 15 (Linux SIGBUS 7 / SIGCHLD 17, etc.),
+ *           so the signal embedded in the word goes through the signo table.
+ *
+ * input:    host_status — the int the FreeBSD kernel wrote for wait4.
+ * output:   the same event in the guest ABI's encoding.
+ * sideEffects: none.
+ */
+static int
+mldr_wait_status_to_darwin(int host_status)
+{
+    /* FreeBSD's only continued word is a bare SIGCONT; Darwin spells the same
+     * event W_STOPCODE(SIGCONT). Terminated/stopped words pass through: same
+     * layout and same signal numbers on both BSDs. */
+    if ((host_status & 0xffff) == SIGCONT)
+        return (SIGCONT << 8) | 0x7f;
+    return host_status & 0xffff;
+}
+
+static int
+mldr_wait_status_to_linux(int host_status)
+{
+    int low, sig;
+
+    host_status &= 0xffff;
+    low = host_status & 0x7f;
+
+    /* FreeBSD continued word (bare SIGCONT) -> Linux's 0xffff, the same
+     * mapping the host linuxulator makes (linux_misc.c: tmpstat = 0xffff). */
+    if (host_status == SIGCONT)
+        return 0xffff;
+    if (low == 0x7f) {                  /* stopped: stop signal in bits 8-15 */
+        sig = bsdos_signo_host_to_guest((host_status >> 8) & 0xff);
+        if (sig < 0)
+            sig = (host_status >> 8) & 0xff;
+        return (host_status & 0xff) | ((sig & 0xff) << 8);
+    }
+    if (low == 0)                       /* exited: exit code in bits 8-15 */
+        return host_status & 0xff00;
+    /* signalled: terminating signal in bits 0-6, core dump bit 0x80 kept */
+    sig = bsdos_signo_host_to_guest(low);
+    if (sig < 0)
+        sig = low;
+    return (host_status & 0xff80) | (sig & 0x7f);
+}
+
+/*
+ * purpose:  Translate guest wait4 option bits to the host's.
+ *
+ *           WNOHANG (1) and WUNTRACED (2) are the same in Linux, Darwin and
+ *           FreeBSD; the continued bit is not: Linux WCONTINUED is 0x8, Darwin
+ *           WCONTINUED is 0x10, FreeBSD WCONTINUED is 4. Passed through, a
+ *           Darwin guest's 0x10 lands on the host's WEXITED, and a Linux
+ *           guest's 0x8 on the host's WNOWAIT — either way the continued
+ *           status this file now re-encodes would never be returned. On Linux
+ *           wait4 0x8 is not even the host's continued bit (FreeBSD 4), so it
+ *           must be mapped explicitly too.
+ *
+ *           Linux-only bits with no FreeBSD wait4 counterpart (__WCLONE,
+ *           __WALL, __WNOTHREAD) are dropped: mldr's children are ordinary
+ *           host processes, so their distinction is not observable here.
+ *
+ * input:    guest_options — the third argument of the guest's wait4;
+ *           guest_is_linux — 1 for the Linux ABI, 0 for the Darwin ABI.
+ * output:   the FreeBSD wait4 option bits.
+ * sideEffects: none.
+ */
+static long
+mldr_wait_options_to_freebsd(long guest_options, int guest_is_linux)
+{
+    int guest = (int)guest_options;
+    int host = guest & (WNOHANG | WUNTRACED);
+
+    if (guest_is_linux) {
+        if (guest & 0x8)    /* Linux WCONTINUED */
+            host |= WCONTINUED;
+    } else {
+        if (guest & 0x10)   /* Darwin WCONTINUED */
+            host |= WCONTINUED;
+    }
+    return host;
+}
+
 /* ── raw FreeBSD syscall helper ────────────────────────────────────────────── */
 
 /*
@@ -1125,8 +1236,17 @@ dispatch_macos_bsd_syscall(unsigned int macos_nr,
     case MACOS_SYS_setpgid:
         return freebsd_raw_syscall(SYS_setpgid, a1, a2, 0, 0, 0, 0);
 
-    case MACOS_SYS_wait4:
-        return freebsd_raw_syscall(SYS_wait4, a1, a2, a3, a4, 0, 0);
+    case MACOS_SYS_wait4: {
+        /* The FreeBSD kernel writes its own status word and option bits; both
+         * differ from Darwin's continued encoding, so translate around the
+         * call. The kernel's copyout has already validated the guest pointer:
+         * a bad one returns -EFAULT and nothing here runs. */
+        long r = freebsd_raw_syscall(SYS_wait4, a1, a2,
+                                     mldr_wait_options_to_freebsd(a3, 0), a4, 0, 0);
+        if (r > 0 && a2 != 0)
+            *(int *)a2 = mldr_wait_status_to_darwin(*(int *)a2);
+        return r;
+    }
 
     /* ── file descriptors ───────────────────────────────────────────── */
     case MACOS_SYS_read:
@@ -3757,8 +3877,15 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             long r = freebsd_raw_syscall(SYS_thr_self, (long)&tid, 0, 0, 0, 0, 0);
             return (r < 0) ? r : tid;
         }
-    case LINUX_SYS_wait4:
-        return freebsd_raw_syscall(SYS_wait4, a1, a2, a3, a4, 0, 0);
+    case LINUX_SYS_wait4: {
+        /* Same as the Darwin case above, with Linux's continued word (0xffff)
+         * and Linux signal numbering. */
+        long r = freebsd_raw_syscall(SYS_wait4, a1, a2,
+                                     mldr_wait_options_to_freebsd(a3, 1), a4, 0, 0);
+        if (r > 0 && a2 != 0)
+            *(int *)a2 = mldr_wait_status_to_linux(*(int *)a2);
+        return r;
+    }
     case LINUX_SYS_kill:
         if (a2 == 4 || a2 == 5 || a2 == 6) {
             char kds[96];
