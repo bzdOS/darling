@@ -1,0 +1,114 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/common/simple.h b/darling/src/libsystem_kernel/emulation/include/common/simple.h
+index 0a9cf4b..ee24345 100644
+--- a/darling/src/libsystem_kernel/emulation/include/common/simple.h
++++ b/darling/src/libsystem_kernel/emulation/include/common/simple.h
+@@ -44,6 +44,12 @@ void __simple_abort(void);
+ __attribute__((noreturn))
+ void __simple_abort_note(const char* what, long code);
+ 
++// Prints a raw-write backtrace of the calling thread to fd 2, each frame with its
++// module base and name resolved through dladdr. Used to name the guest initiator of
++// an abort before the PthreadKill MIG request is sent; the line survives the death
++// of the RPC channel (the sigexc_note precedent). `what` is a short tag.
++void __simple_backtrace_note(const char* what);
++
+ CPP_EXTERN_END
+ 
+ #endif // LINUX_DEBUG_H
+diff --git a/darling/src/libsystem_kernel/emulation/src/common/simple.c b/darling/src/libsystem_kernel/emulation/src/common/simple.c
+index 468afc2..2f65645 100644
+--- a/darling/src/libsystem_kernel/emulation/src/common/simple.c
++++ b/darling/src/libsystem_kernel/emulation/src/common/simple.c
+@@ -585,6 +585,60 @@ void __simple_abort_note(const char* what, long code) {
+ 	__simple_abort();
+ };
+ 
++// Minimal Dl_info / dladdr so this freestanding file needs no dlfcn.h. libdyld is
++// loaded before libsystem_kernel (it is the loader), so the undefined reference
++// resolves at load time like dyld_stub_binder does.
++typedef struct __simple_dl_info {
++	const char* dli_fname;
++	void* dli_fbase;
++	const char* dli_sname;
++	void* dli_saddr;
++} __simple_Dl_info;
++extern int dladdr(const void* addr, __simple_Dl_info* info);
++
++__attribute__ ((visibility ("default")))
++__attribute__((optimize("no-omit-frame-pointer")))
++void __simple_backtrace_note(const char* what) {
++	char buf[256];
++	int len;
++
++	len = __simple_sprintf(buf, "ABORT-CALLER: %s backtrace:\n", what ? what : "(?)");
++	if (len > 0)
++		LINUX_SYSCALL(__NR_write, 2, buf, len);
++
++	// Frame-pointer walk: [fp] is the caller's fp, [fp+8] the return address into
++	// the caller. This function and sys_pthread_kill carry no-omit-frame-pointer, so
++	// the chain is intact at least up to the libc abort caller.
++	void** fp = (void**)__builtin_frame_address(0);
++	int depth = 0;
++	while (fp && depth < 32) {
++		void* ret = fp[1];
++		if (!ret)
++			break;
++
++		const char* name = "?";
++		void* base = NULL;
++		__simple_Dl_info info;
++		if (dladdr(ret, &info)) {
++			if (info.dli_fname)
++				name = info.dli_fname;
++			base = info.dli_fbase;
++		}
++
++		len = __simple_sprintf(buf, "ABORT-CALLER: #%d addr=%p base=%p module=%s\n",
++			depth, ret, base, name);
++		if (len > 0)
++			LINUX_SYSCALL(__NR_write, 2, buf, len);
++
++		void** next = (void**)fp[0];
++		// A frame record must move strictly up the stack, else stop (corrupt chain).
++		if (next <= fp)
++			break;
++		fp = next;
++		depth++;
++	}
++};
++
+ __attribute__ ((visibility ("default")))
+ void __simple_abort(void) {
+ 	sys_kill(sys_getpid(), SIGABRT, 1);
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/pthread_kill.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/pthread_kill.c
+index cc2bed7..15e3ce2 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/pthread_kill.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/pthread_kill.c
+@@ -1,6 +1,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/pthread_kill.h>
+ 
+ #include <sys/errno.h>
++#include <sys/signal.h>
+ #include <stddef.h>
+ 
+ #include <darling/emulation/common/base.h>
+@@ -10,8 +11,19 @@
+ 
+ #include <darlingserver/rpc.h>
+ 
++// no-omit-frame-pointer: __simple_backtrace_note walks this frame to name the
++// abort initiator; the relink canon recompiles with the tree's -O3 command, so the
++// attribute (not the CMake flag) is what keeps the chain intact there.
++__attribute__((optimize("no-omit-frame-pointer")))
+ long sys_pthread_kill(int thread_port, int sig)
+ {
++	// Name the guest initiator of an abort before the MIG request is sent: the
++	// server delivers the SIGABRT back to us (PthreadKill::processCall), so the
++	// thread that asked to die is the one running here. Raw-write backtrace only
++	// for SIGABRT; other signals (the 65 watchdog) would just flood the log.
++	if (sig == SIGABRT)
++		__simple_backtrace_note("pthread_kill");
++
+ 	int ret = dserver_rpc_pthread_kill(thread_port, signum_bsd_to_linux(sig));
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);

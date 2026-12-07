@@ -36,13 +36,21 @@ SITE of a transport-degraded RPC exchange, not a lock or memory bug of its own.
 ## What the probe did
 
 1. Refreshed the guest dylib. The overlay's
-   `usr/lib/system/libsystem_kernel.dylib` was a Nov 27 build that predated
-   the committed abort-path instrumentation; the runs above died through its
-   OLD quiet `___simple_abort` (getpid/kill/ud2, reason printed to fd 1 where
-   it could be lost). Rebuilt via
-   `build-freebsd/relink-libsystem-kernel-dirty.sh` (all 23 dirty xnu objects,
-   thin x86_64, post-link fixups, installed into the overlay; previous copy
-   kept as `<outdir>/libsystem_kernel.dylib.prev`). The current dylib:
+    `usr/lib/system/libsystem_kernel.dylib` was a Nov 27 build that predated
+    the abort-path instrumentation; the runs above died through its OLD quiet
+    `___simple_abort` (getpid/kill/ud2, reason printed to fd 1 where it could
+    be lost). Rebuilt via `build-freebsd/relink-libsystem-kernel-dirty.sh`
+    (all 23 dirty xnu objects, thin x86_64, post-link fixups, installed into
+    the overlay; previous copy kept as `<outdir>/libsystem_kernel.dylib.prev`).
+    The instrumentation itself — every `___simple_abort` site naming itself
+    and the failing status, the marker raw-written to fd 2, the
+    `__simple_backtrace_note` caller trace, the dladdr top-frame resolve, and
+    the mach traps returning `mach_trap_transport_failed` instead of aborting —
+    is carried by THIS branch as `build-freebsd/patches/xnu-abort-*.patch`
+    (5 patches, series entries with comments; exported verbatim from the xnu
+    clone commits where they were developed). A trunk-built overlay dylib has
+    none of it; the probe block's PROVENANCE line names the md5 of the dylib
+    it actually ran. The current dylib:
    - `_mach_msg_overwrite_trap_impl` no longer aborts — it calls
      `_mach_trap_transport_failed` and returns the error (verified by
      disassembly: no `___simple_abort` call left in the mach trap);

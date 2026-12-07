@@ -118,6 +118,13 @@ PROV_LIBEXEC=${DARLING_INSTALLED_LIBEXEC:-/usr/local/libexec/darling/usr/libexec
 	# fresh overlay md5 while the guest executed the morning copy).
 	echo "PROVENANCE appkitextras_staged=$(prov_md5 /tmp/darling-local-overlay/usr/lib/AppKitExtras.dylib)"
 	echo "PROVENANCE fonts_staged=$(prov_md5 /tmp/darling-local-overlay/usr/local/share/fonts/AnthropicSans.ttf)"
+	# Abort-probe env record: the run is only probe evidence when the guest actually
+	# got MLDR_ABORT_TRACE and DYLD_PRINT_SEGMENTS (they reach the guest only when set
+	# in this wrapper's environment; a ud2 death prints nothing either way, so without
+	# this line the log cannot prove they were set).
+	# START_PROV_ABORT_ENV
+	echo "PROVENANCE env_mldr_abort_trace=${MLDR_ABORT_TRACE:-unset} env_dyld_print_segments=${DYLD_PRINT_SEGMENTS:-unset}"
+	# END_PROV_ABORT_ENV
 	_GUARD_MLDR_B=$(prov_md5 "$DARLING_BUILD_DIR/dserver/mldr-real/mldr")
 	_GUARD_MLDR_I=$(prov_md5 "$PROV_LIBEXEC/mldr")
 	if [ "$_GUARD_MLDR_B" != "$_GUARD_MLDR_I" ] && [ "$_GUARD_MLDR_I" != "MISSING" ] && [ "$_GUARD_MLDR_B" != "MISSING" ]; then

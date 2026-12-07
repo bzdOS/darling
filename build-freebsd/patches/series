@@ -14,6 +14,32 @@ darlingserver darlingserver-skip-fork-wait.patch
 darlingserver darlingserver-task-info-flavor.patch
 darlingserver darlingserver-thread-suspend-lock.patch
 objc4 objc4-realized-rw-size.patch
+# The five xnu-abort-* patches are the guest abort-path instrumentation (family D probe): they were
+# developed as local commits in the xnu clone and are exported here verbatim so the branch carries
+# them (a trunk-built overlay has none of it; the overlay dylib that runs it is produced by
+# relink-libsystem-kernel-dirty.sh from this series-applied tree). Order = original commit order;
+# they precede the entries that share files with them (dserver-rpc-defs.c, sigexc.c below).
+# xnu-abort-mach-trap-transport.patch: mach trap sites no longer abort on a degraded dserver
+# transport — _mach_msg_overwrite_trap_impl and friends return the error via
+# mach_trap_transport_failed (MACH_SEND_INVALID_TYPE-encoded), so a dead RPC channel surfaces as an
+# error return, not a silent sig-6 kill; psynch keeps aborting (the only remaining family D site).
+xnu xnu-abort-mach-trap-transport.patch
+# xnu-abort-note-raw-write.patch: every __simple_abort site in libsystem_kernel names itself and
+# the failing status (__simple_abort_note(what, code)) and the note is raw-written to fd 2 through
+# _linux_syscall — printf/kprintf ride the same server RPC that just failed, so their output is
+# lost before the abort lands (the postb-1 psynch reason line was lost exactly that way).
+xnu xnu-abort-note-raw-write.patch
+# xnu-abort-backtrace-raw-write.patch: __simple_backtrace_note(what) — raw-write backtrace of the
+# abort caller's return addresses (16 frames) before PthreadKill, so a kill-based abort names its
+# caller even when mldr's own KILL-STACK cannot.
+xnu xnu-abort-backtrace-raw-write.patch
+# xnu-abort-backtrace-dladdr.patch: the backtrace resolver keeps only the top frame and resolves it
+# via dladdr (module+offset) — full-frame dladdr walks took the RPC on the abort path.
+xnu xnu-abort-backtrace-dladdr.patch
+# xnu-abort-marker-module.patch: the raw-write marker gains "ABORT-MARKER: abortor module=%s
+# offset=0x%lx" — the aborting image and offset, printed by ___simple_abort itself.
+xnu xnu-abort-marker-module.patch
+xnu xnu-dserver-rpc-recv-validate.patch
 xnu xnu-fork-failure.patch
 xnu xnu-sysctl-hv-vmm-proc-translated.patch
 xnu xnu-sysctl-string-nul.patch

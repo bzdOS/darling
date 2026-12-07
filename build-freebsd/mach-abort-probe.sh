@@ -2,11 +2,17 @@
 # mach-abort-probe.sh LOG - append the MACH-ABORT-PROBE block for the first
 # abort-style death of a chrome-wl run log. Two kinds, in order of preference:
 #  (1) a guest abort: mldr KILL-AUDIT sig=6 (the guest reached ___simple_abort
-#      and its kill; family D). The abort moment is already in the log: the
-#      guest's libsystem_kernel ___simple_abort raw-writes the reason to fd 2
-#      (ABORT-MARKER lines -- they do not depend on the RPC being alive,
-#      unlike the old ___simple_printf-to-fd-1 notes family D runs lost), and
-#      mldr's kill trap prints KILL-AUDIT/KILL-STACK unconditionally.
+#      and its kill; family D). The abort moment is already in the log WHEN the
+#      overlay dylib carries the abort-path instrumentation of
+#      build-freebsd/patches/xnu-abort-*.patch: the guest's libsystem_kernel
+#      ___simple_abort then raw-writes the reason to fd 2 (ABORT-MARKER lines --
+#      they do not depend on the RPC being alive, unlike the old
+#      ___simple_printf-to-fd-1 notes family D runs lost) and mldr's kill trap
+#      prints KILL-AUDIT/KILL-STACK unconditionally. The darling trunk by
+#      itself carries NONE of that instrumentation: the dylib must be relinked
+#      from the series-applied xnu tree (relink-libsystem-kernel-dirty.sh,
+#      INSTALL=1). Without it the reason lines are absent and the block reports
+#      "none" -- it does not imply trunk prints them.
 #  (2) a ud2 abort death: mldr "FATAL signal 4" from a Darwin abort routine
 #      (e.g. __os_unfair_lock_recursive_abort). These never call kill, so the
 #      kill trap and MLDR_ABORT_TRACE cannot see them; the FATAL block +
@@ -18,9 +24,9 @@
 # darlingserver, a different process the guest cannot see -- the tie is a
 # log-line window, stated as such, not a causal claim).
 # The run itself must have DYLD_PRINT_SEGMENTS=1 (dyld: Mapping lines feed the
-# decoders). Env: DARLING_SRC_DIR, DARLING_OVERLAY required; CHROME_APP
-# optional (enables guest-abort-symbolize.sh; without it the decode step notes
-# it was skipped).
+# decoders) and, for kill-based deaths, MLDR_ABORT_TRACE=1. Env: DARLING_SRC_DIR,
+# DARLING_OVERLAY required; CHROME_APP optional (enables
+# guest-abort-symbolize.sh; without it the decode step notes it was skipped).
 # Appends the block to LOG and prints it. Exit 0: block written; 1: no abort
 # and no FATAL signal in the log (nothing to probe); 2: usage/IO error.
 set -u
@@ -81,8 +87,18 @@ else
 	GASST=0
 fi
 
+# PROVENANCE of the probe itself: the tree the block is generated from and the
+# md5 of the overlay dylib that actually ran the guest (the instrumentation the
+# reason lines depend on lives in that dylib, not in the trunk -- see header).
+# START_PROBE_PROVENANCE
+GH=$(git -C "$SRC" rev-parse HEAD 2>/dev/null || echo unknown)
+_p() { [ -f "$1" ] && { md5 -q "$1" 2>/dev/null || md5sum "$1" 2>/dev/null | cut -d' ' -f1; } || echo MISSING; }
+LSKMD5=$(_p "$OV/usr/lib/system/libsystem_kernel.dylib")
+# END_PROBE_PROVENANCE
+
 BLK=$(cat <<EOF
 MACH-ABORT-PROBE BEGIN (first ${KIND}-style death; appended post-run by mach-abort-probe.sh)
+PROVENANCE git_head=${GH} overlay_lsk=${LSKMD5}
 log $L
 death L$N $HDR
 reason (guest raw-write, fd 2, see header):

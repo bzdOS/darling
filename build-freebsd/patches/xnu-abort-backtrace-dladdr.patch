@@ -1,0 +1,62 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/common/simple.c b/darling/src/libsystem_kernel/emulation/src/common/simple.c
+index 2f65645..a787e8d 100644
+--- a/darling/src/libsystem_kernel/emulation/src/common/simple.c
++++ b/darling/src/libsystem_kernel/emulation/src/common/simple.c
+@@ -608,34 +608,40 @@ void __simple_backtrace_note(const char* what) {
+ 
+ 	// Frame-pointer walk: [fp] is the caller's fp, [fp+8] the return address into
+ 	// the caller. This function and sys_pthread_kill carry no-omit-frame-pointer, so
+-	// the chain is intact at least up to the libc abort caller.
++	// the chain is intact at least up to the libc abort caller. Collect first, then
++	// print: dladdr on the huge guest framework costs ~2 s per call, enough to push
++	// the abort past the wrapper timeout, so resolve only the first and the top frame
++	// and print the rest raw (the head maps them by address against the named base).
++	void* frames[16];
++	int n = 0;
+ 	void** fp = (void**)__builtin_frame_address(0);
+-	int depth = 0;
+-	while (fp && depth < 32) {
++	while (fp && n < 16) {
+ 		void* ret = fp[1];
+ 		if (!ret)
+ 			break;
++		frames[n++] = ret;
++		void** next = (void**)fp[0];
++		// A frame record must move strictly up the stack, else stop (corrupt chain).
++		if (next <= fp)
++			break;
++		fp = next;
++	}
+ 
++	for (int i = 0; i < n; i++) {
+ 		const char* name = "?";
+ 		void* base = NULL;
+-		__simple_Dl_info info;
+-		if (dladdr(ret, &info)) {
+-			if (info.dli_fname)
+-				name = info.dli_fname;
+-			base = info.dli_fbase;
++		if (i == 0 || i == n - 1) {
++			__simple_Dl_info info;
++			if (dladdr(frames[i], &info)) {
++				if (info.dli_fname)
++					name = info.dli_fname;
++				base = info.dli_fbase;
++			}
+ 		}
+-
+ 		len = __simple_sprintf(buf, "ABORT-CALLER: #%d addr=%p base=%p module=%s\n",
+-			depth, ret, base, name);
++			i, frames[i], base, name);
+ 		if (len > 0)
+ 			LINUX_SYSCALL(__NR_write, 2, buf, len);
+-
+-		void** next = (void**)fp[0];
+-		// A frame record must move strictly up the stack, else stop (corrupt chain).
+-		if (next <= fp)
+-			break;
+-		fp = next;
+-		depth++;
+ 	}
+ };
+ 
