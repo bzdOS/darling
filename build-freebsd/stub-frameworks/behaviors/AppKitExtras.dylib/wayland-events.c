@@ -275,21 +275,30 @@ static void hook_current(void)
     hooked = orig_current != 0;
 }
 
-/* Only AppKit itself can make NSDisplay appear: do nothing for the other images (the callback runs for every image a
- * thread loads). */
+/* The image add-callback fires for every dyld image including bundle-loaded ones like Wayland.backend.
+ * Hook NSDisplay+currentDisplay once AppKit appears (that method retries try_add on each call), and after
+ * AppKit is armed, also directly check for WaylandDisplay/WaylandWindow classes because CFBundle runtime
+ * loads may not trigger ObjC registration at the right time for these probe functions to catch. */
 static void on_image(const struct mach_header *mh, long slide)
 {
     Dl_info_x di;
     static int armed; /* set once AppKit itself was seen: its classes may be registered a moment later, retry then */
     (void)slide;
-    if (hooked)
-        return;
     if (!armed) {
         if (!dladdr(mh, &di) || !di.dli_fname || !strstr(di.dli_fname, "AppKit.framework/Versions/C/AppKit"))
             return;
         armed = 1;
+        hook_current();
+    } else if (!done && !hooked) {
+        /* Once armed but still not hooked, try again — NSDisplay might have appeared
+         * via CFBundle load since we last checked. */
+        hook_current();
     }
-    hook_current();
+    /* After armed, try to patch the backend regardless of hooked state:
+     * CFBundle runtime loads may register classes at unpredictable times,
+     * so we check here as a safety net. */
+    if (armed && !done)
+        try_add();
 }
 
 __attribute__((constructor)) static void appkit_extras_wayland_events(void)
