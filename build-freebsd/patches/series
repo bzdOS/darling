@@ -32,7 +32,6 @@ objc4 objc4-realized-rw-size.patch
 # caller even when mldr's own KILL-STACK cannot.
 # xnu-abort-backtrace-dladdr.patch: the backtrace resolver keeps only the top frame and resolves it
 # via dladdr (module+offset) — full-frame dladdr walks took the RPC on the abort path.
-xnu xnu-abort-backtrace-dladdr.patch
 # xnu-abort-marker-module.patch: the raw-write marker gains "ABORT-MARKER: abortor module=%s
 # offset=0x%lx" — the aborting image and offset, printed by ___simple_abort itself.
 xnu xnu-fork-failure.patch
@@ -40,15 +39,10 @@ xnu xnu-sysctl-hv-vmm-proc-translated.patch
 xnu xnu-sysctl-string-nul.patch
 xnu xnu-emu-shm-sem-flags.patch
 configd configd-sc-stubs-sane-values.patch
-darlingserver darlingserver-resume-pending-wakeup.patch
 darlingserver darlingserver-s2c-mmap-guest-flags.patch
-darlingserver darlingserver-send-peer-gone.patch
-xnu xnu-ulock-wait-no-errno.patch
 xnu xnu-ulock-ret-probe.patch
-darlingserver darlingserver-guest-errno-signo.patch
 xnu xnu-statfs-no-mounts.patch
 cocotron cocotron-wayland-event-wait.patch
-darlingserver darlingserver-dead-client.patch
 darlingserver darlingserver-sigexc-keep-wakeup.patch
 darlingserver darlingserver-shared-entry-adjacent.patch
 cocotron cocotron-wayland-font-families.patch
@@ -86,7 +80,6 @@ darlingserver darlingserver-abandon-stray-wait.patch
 # darlingserver-launchd-built-tree.patch: DARLING_BUILT_TREE=1 (darling.toml [env]) boots launchd off the built tree's dyld root (DARLING_DYLD_ROOT) instead of the installed LIBEXEC overlay; 0/unset keeps LIBEXEC_PATH.
 darlingserver darlingserver-launchd-built-tree.patch
 # darlingserver-diag-ring-sigexc-events.patch: diagnostics only (diag ring events 3/8/9, per-thread table, checkin trace kind 15, outbox trace). The functional fixes live in the three patches after it:
-darlingserver darlingserver-diag-ring-sigexc-events.patch
 # darlingserver-push-reply-ack-sigpipe.patch: the server died of SIGPIPE when the client of a push_reply had already closed the read end of its synchronization pipe (DTrace: EPIPE on write at call.cpp:249, sig=13 from the server itself, proc-exit 1.2 ms later; clients then got ECONNREFUSED / -111 because the dead server left its socket file). The write now runs with SIGPIPE blocked on that thread (not SIG_IGN: it would be inherited by the guest processes), consumes the pending signal and reports the failure in the ring (kind 14 sub 8). Acceptance: 10 runs without the watchdog, debug, no -111.
 darlingserver darlingserver-push-reply-ack-sigpipe.patch
 # darlingserver-sigexc-coalesce.patch: livelock kind A fix. A suspend signal is in the handler mask, so the next suspend stayed pending and re-entered the handler right after sigreturn, before the worker ran user code (progress=0). While a suspend signal handler is in flight no further signal is sent (ring kind 6); the handler parks at thread_suspended or at interrupt_exit (kind 7). The exit variant of the wait loop is a copy placed away from darlingserver-thread-suspend-lock.patch so the two patches stay independent.
@@ -97,8 +90,6 @@ darlingserver darlingserver-dtape-clock-monotonic-freebsd.patch
 ../.. startup-timerfd-condvar-monotonic.patch
 # mldr-sig65-unblock-count.patch: unblock the native real-time signals 65/66 at trap setup (the guest sigexc_setup2 cannot name them in its 8-byte mask) and count trampoline entries for 65/66 (printed as [sig65-count] only when DARLING_SIG65_COUNT is set in the guest environment), to compare with ring kind 5 (signals sent) and kind 14 (watchdog re-sends).
 ../.. mldr-sig65-unblock-count.patch
-# xnu-sigexc-setup2-no-shift64.patch (verified: guest libsystem_kernel relinked with relink-libsystem-kernel-dirty.sh, sigexc_setup2 is empty in the binary, sig-reentry 3/3 and busy info 1 pass): sigexc_setup2 built its unblock mask with 1ull << 64 (undefined; SIGHUP on x86); signals 65/66 are not expressible in the guest 8-byte mask, mldr unblocks them natively. Not rebuilt into the guest libsystem_kernel in the probe runs (compile-only change).
-xnu xnu-sigexc-setup2-no-shift64.patch
 # mldr-traplog-nostdio.patch: PROBE_TRAP_LOG with blocking stdio output (fprintf(stderr) under the FILE lock) deadlocks with thread_suspend: the suspended thread keeps the stderr lock, the suspender blocks on it and never sends thread_resume (host state of the hung runs: suspender and watchdog in do_lock_umutex, worker in recvmsg). The hot-path trap-log lines (sendmsg/recvmsg/kprintf-text/sigprocmask) are now written lock-free with write(2). Other fprintf(stderr) under DARLING_TRAP_LOG remain: do not use a trap-log run as an acceptance run of the suspend fix unless the run was made with this patch; acceptance runs: debug without PROBE_TRAP_LOG.
 ../.. mldr-traplog-nostdio.patch
 # mldr-rpc-socket-close-order.patch: __mldr_close_rpc_socket released the fd number (socket_bitmap_put) before unlinking /tmp/darling-mldr-<pid>-<fd>; a new thread could take the number, bind the same name and then lose it to the late unlink.
@@ -118,7 +109,6 @@ libxpc libxpc-stub-files.patch
 ncurses ncurses-stub-files.patch
 xnu xnu-stub-files.patch
 # xnu-sigexc-continue-on-rpc-fail.patch: sigexc_handler/sigrt_handler aborted the process on any nonzero dserver_rpc_interrupt_enter/exit, thread_suspended or s2c_perform result. wt44 died exactly there: Chrome ImmediateCrash raised SIGTRAP, the guest's interrupt RPC was degraded (migprobe recv-fail 0x10004005 burst), the printf warning goes through the same dead RPC so it never reached the log, and __simple_abort landed as the ud2 SIGILL at libsystem_kernel+0x28c2a (___simple_abort) with a signal=6 teardown reentry storm. enter is the one RPC designed to tolerate degradation (generate-rpc-wrappers.py), so the handlers now log the code with a raw write(2) (sigexc_note — RPC-free) and continue: enter/exit failures skip only the bookkeeping, a failed sigprocess forwards the signal to the installed app handler, a failed thread_suspended/s2c returns without touching the ucontext. Generated from the worktree state with the series applied (only the sigexc.c hunks of this change are in the patch; the unrelated local sigexc.c deltas stay worktree-only).
-xnu xnu-sigexc-continue-on-rpc-fail.patch
 # mldr-traplog-nostdio-rest.patch: the remaining fprintf(stderr) trap-log/diagnostic lines in the handler paths (dispatch_*, signal and trap handlers, crash handler, sat_guest_handler_trampoline, mldr_dump_guarded_stack) become TRAPLOG(...) (trap_log.h: vsnprintf into a stack buffer, one write(2); no FILE lock, no malloc). Generated by build-freebsd/traplog-convert.py on the state with the whole series applied, so it is listed last. Left on stdio on purpose: init/setup/exit-time lines (loader, mldr.c, mldr_plant_traps, patch_one_signature, mldr_patch_linux_raw_syscalls, mldr_setup_thread_signal_stack, setup_macos_syscall_trap, mldr_sig65_report).
 ../.. mldr-traplog-nostdio-rest.patch
 # mldr-linux-sysinfo.patch: Linux syscall 99 (sysinfo) in dispatch_linux_syscall, explicit 112-byte x86-64 layout; uptime from CLOCK_UPTIME, loads/totalram/freeram from sysctl, mem_unit 1, other fields 0; no stdio/malloc (runs in the SIGILL handler). It served kern.boottime (handle_boottime in sysctl_kern.c), which got ENOSYS. Last, on top of mldr-traplog-nostdio-rest.patch (same file).
