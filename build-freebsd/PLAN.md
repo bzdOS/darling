@@ -971,7 +971,7 @@ queue — гонка, в of-серии шторма нет (у аварии др
 потеря сигнала 65 через PT_DETACH; SIGPIPE сервера; дубли SIGILL (~850 → 10–27).
 Стена «wl_surface не создаётся» снята: поверхность создаётся и конфигурируется.
 
-**Первый шаг фронтира:** после влива dyld-фикса — устранить причину genuine
+**Первый шаг фронтира (исполнено 08.12, см. «Где стоим (08.12)»):** после влива dyld-фикса — устранить причину genuine
 SIGILL (ud2, not a patched trampoline) at dyld+0xe6bda (`chrome-wl-dytrm-m5.log:98`)
 и цепочку `dserver_rpc_explicit_interrupt_enter: BAD SEND STATUS: -111`
 (`chrome-wl-dytrm-m5.log:221`), затем повторить приёмочный прогон после влива и
@@ -1008,6 +1008,8 @@ rax есть isa-слово объекта по rsi, и оно мусорное.
 Порядок открытых дефектов — по t смерти гостя, как в каноне раздела; 37s-стены больше нет.
 
 **Где стоим (2026-12-05):** транк после линзы-8 (1d2e53762b); смерть канона на ~121s = SEGV_ACCERR guard-page — стек-оверфлоу при повторном входе лог-пути abort→dladdr→dyld recursive mutex→psynch RPC, вложенность 2× по маркерам кадров (цитата: «recurs **2 times** between the SEGV line and the bottom of the stack», build-freebsd/DSERVER-LOG-REENTRY.md); в работе — guard-фикс `__simple_abort`.
+
+**Где стоим (08.12):** транк несёт noreturn-стабы (генератор check-data-as-code: _abort и прочие noreturn-символы — немедленная ловушка ud2/int3 вместо ret) и влитые пробы psynch-маркера code=-111 (доставка сигнала потоку, припаркованному в psynch_mutexwait). Фронт — ветка с явным логированием отказа sigprocess при чекине (на приёмке); за ней — канон-прогон на новом транке и перемер гейта окна (кадр окна не двигался с 29.11).
 
 #### 9.4 Полезные артефакты
 - `tests/dlopen-probe-macho` + `/tmp/gen-all-extras.py` + `/tmp/gen-stub-frameworks.sh`
