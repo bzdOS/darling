@@ -616,6 +616,32 @@ static void mldr_tlb_d(struct mldr_tlb *t, long v) {
 static void mldr_tlb_mem(struct mldr_tlb *t, const char *m, int len) { for (int i = 0; i < len && t->n < 300; i++) t->b[t->n++] = m[i]; }
 static void mldr_tlb_emit(struct mldr_tlb *t) { t->b[t->n++] = '\n'; (void)!write(2, t->b, (size_t)t->n); }
 
+/* START_SOCK_DOMAIN_TYPE_TRANSLATE */
+/* Linux socket type flags (packed in type arg): SOCK_CLOEXEC=02000000, SOCK_NONBLOCK=00004000 */
+#define LINUX_SOCK_CLOEXEC  0x80000
+#define LINUX_SOCK_NONBLOCK 0x800
+#define LINUX_SOCK_TYPE_MASK 0xf
+
+static long mldr_socket_domain_linux_to_freebsd(long domain)
+{
+    switch (domain) {
+    case 1:  return AF_UNIX;
+    case 2:  return AF_INET;
+    case 10: return AF_INET6;
+    default: return -1; /* not translated */
+    }
+}
+
+static long mldr_socket_type_linux_to_freebsd(long linux_type)
+{
+    long base = linux_type & LINUX_SOCK_TYPE_MASK;
+    long out = base;
+    if (linux_type & LINUX_SOCK_NONBLOCK) out |= SOCK_NONBLOCK;
+    if (linux_type & LINUX_SOCK_CLOEXEC)  out |= SOCK_CLOEXEC;
+    return out;
+}
+/* END_SOCK_DOMAIN_TYPE_TRANSLATE */
+
 /* sockaddr bridge for bind(2) and connect(2). The guest hands over a Linux
  * layout address (2-byte family, then the payload); FreeBSD wants a 1-byte
  * length, a 1-byte family and the same payload. Passed through unchanged,
@@ -2994,11 +3020,19 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          * which forwards here; a run showed exactly two "unhandled Linux
          * syscall 7" lines — the probe's main and spawned poll legs. */
         return freebsd_raw_syscall(SYS_poll, a1, a2, a3, 0, 0, 0);
-    case LINUX_SYS_socket:
-        /* AF_UNIX/AF_INET/AF_INET6 and SOCK_STREAM/SOCK_DGRAM share the same
-         * numeric values on Linux and FreeBSD (both trace back to 4.4BSD),
-         * same as MACOS_SYS_socket above — plain passthrough. */
-        return freebsd_raw_syscall(SYS_socket, a1, a2, a3, 0, 0, 0);
+    case LINUX_SYS_socket: {
+        /* AF_UNIX/AF_INET share numeric values (1/2) but AF_INET6 does NOT
+         * (Linux 10, FreeBSD 28). Type-flag bits also differ: Linux
+         * SOCK_NONBLOCK=0x800/SOCK_CLOEXEC=0x80000 vs FreeBSD
+         * SOCK_NONBLOCK=0x20000000/SOCK_CLOEXEC=0x10000000. Translate known
+         * families and the two flag bits; unknown families pass through. */
+        /* START_SOCKET_TRANSLATE */
+        long dom = mldr_socket_domain_linux_to_freebsd(a1);
+        long bsd_dom = (dom < 0) ? a1 : dom;
+        long bsd_type = mldr_socket_type_linux_to_freebsd(a2);
+        return freebsd_raw_syscall(SYS_socket, bsd_dom, bsd_type, a3, 0, 0, 0);
+        /* END_SOCKET_TRANSLATE */
+    }
     case LINUX_SYS_shutdown:
         /* shutdown(fd, how): SHUT_RD/SHUT_WR/SHUT_RDWR are 0/1/2 on both
          * Linux and FreeBSD, plain passthrough. Crashpad's child-port
@@ -3641,14 +3675,16 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         return freebsd_raw_syscall(SYS_listen, a1, a2, 0, 0, 0, 0);
     case LINUX_SYS_accept:
         return freebsd_raw_syscall(SYS_accept, a1, a2, a3, 0, 0, 0);
-    case LINUX_SYS_socketpair:
-        /* The guest's overlay sys_socketpair forwards here (LINUX 53) and
-         * drew ENOSYS before this case existed — the reason the guest had
-         * no in-process AF_UNIX source at all. FreeBSD socketpair(2) takes
-         * the same four arguments and writes the two fds straight into the
-         * caller's array, which is the same address space. This is the
-         * source guest-socket-wait's socketpair leg needs. */
-        return freebsd_raw_syscall(SYS_socketpair, a1, a2, a3, a4, 0, 0);
+    case LINUX_SYS_socketpair: {
+        /* Same family/flag mismatch as socket(): translate domain (AF_INET6
+         * 10->28) and SOCK_CLOEXEC/SOCK_NONBLOCK type bits. */
+        /* START_SOCKETPAIR_TRANSLATE */
+        long dom = mldr_socket_domain_linux_to_freebsd(a1);
+        long bsd_dom = (dom < 0) ? a1 : dom;
+        long bsd_type = mldr_socket_type_linux_to_freebsd(a2);
+        return freebsd_raw_syscall(SYS_socketpair, bsd_dom, bsd_type, a3, a4, 0, 0);
+        /* END_SOCKETPAIR_TRANSLATE */
+    }
     case LINUX_SYS_fcntl:
         return mldr_linux_fcntl(a1, a2, a3, mc);
     case LINUX_SYS_eventfd: {
