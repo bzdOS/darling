@@ -97,6 +97,11 @@ def compile_behaviors(img_name, work):
                 run("clang", "-target", "x86_64-apple-macos10.12", "-O1", "-fno-stack-protector",
                     "-c", os.path.join(bdir, fn), "-o", bo, check=True)
                 objs.append(bo)
+            elif fn.endswith(".m"):
+                bo = os.path.join(work, img_name + "." + fn + ".o")
+                run("clang", "-target", "x86_64-apple-macos10.12", "-O1", "-fobjc-runtime=macosx-10.12",
+                    "-c", os.path.join(bdir, fn), "-o", bo, check=True)
+                objs.append(bo)
     return objs
 
 
