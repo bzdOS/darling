@@ -56,7 +56,7 @@ for _p in "$@"; do case "$_p" in *=*) eval "export $_p"; esac; done
 LOG=$DARLING_BUILD_DIR/${CHROME_LOG_PREFIX:-chrome-wl}-$S.log
 [ -e "$LOG" ] && { echo "exists $LOG"; exit 1; }
 
-# Stage guard (defect #804 class): a full overlay copy (186M+) can exceed the
+# Stage guard (overlay-stage timeout class): a full overlay copy (186M+) can exceed the
 # run timeout and kill pax mid-stage, leaving a partial local overlay and no
 # GUEST-EXEC. Before launching, refuse with a named reason when a full stage is
 # likely and the timeout is too small. Incremental: when DARLING_KEEP_LOCAL is
