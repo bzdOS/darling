@@ -55,6 +55,66 @@ for _p in "$@"; do case "$_p" in *=*) eval "export $_p"; esac; done
 : "${CHROME_APP:?}" "${XDG_RUNTIME_DIR:?}" "${WAYLAND_DISPLAY:?}"
 LOG=$DARLING_BUILD_DIR/${CHROME_LOG_PREFIX:-chrome-wl}-$S.log
 [ -e "$LOG" ] && { echo "exists $LOG"; exit 1; }
+
+# Stage guard (defect #804 class): a full overlay copy (186M+) can exceed the
+# run timeout and kill pax mid-stage, leaving a partial local overlay and no
+# GUEST-EXEC. Before launching, refuse with a named reason when a full stage is
+# likely and the timeout is too small. Incremental: when DARLING_KEEP_LOCAL is
+# not set but the local overlay sentinel exists and the overlay size+mtime match
+# the last staged marker, auto-promote to KEEP_LOCAL=1 (skip-if-unchanged by
+# size/mtime; launch-dynamic's own per-tree md5 marker check is the content
+# guard). A "full stage" is needed when sentinel is missing, refresh requested,
+# or size/mtime changed.
+_LOCAL="${DARLING_LOCAL_OVERLAY:-/tmp/darling-local-overlay}"
+_OVERLAY_SZ_KB=$(du -sk "$DARLING_OVERLAY" 2>/dev/null | awk '{print $1+0}')
+_OVERLAY_MTIME=$(stat -f '%m' "$DARLING_OVERLAY" 2>/dev/null || stat -c '%Y' "$DARLING_OVERLAY" 2>/dev/null || echo 0)
+_SZ_MARKER="$DARLING_BUILD_DIR/.stage-overlay-size-kb"
+_MTIME_MARKER="$DARLING_BUILD_DIR/.stage-overlay-mtime"
+_FULL_STAGE=0
+if [ "${DARLING_SMOKE_REFRESH:-}" = 1 ]; then
+	_FULL_STAGE=1; _FULL_STAGE_WHY="DARLING_SMOKE_REFRESH=1 forces full restage"
+elif [ ! -f "$_LOCAL/usr/lib/libSystem.B.dylib" ]; then
+	_FULL_STAGE=1; _FULL_STAGE_WHY="local overlay sentinel missing ($_LOCAL/usr/lib/libSystem.B.dylib)"
+elif [ "${DARLING_KEEP_LOCAL:-}" != 1 ]; then
+	_OLD_SZ=$(cat "$_SZ_MARKER" 2>/dev/null)
+	_OLD_MT=$(cat "$_MTIME_MARKER" 2>/dev/null)
+	if [ -n "$_OLD_SZ" ] && [ "$_OLD_SZ" = "$_OVERLAY_SZ_KB" ] && [ "$_OLD_MT" = "$_OVERLAY_MTIME" ] && [ -d "$_LOCAL/usr/lib" ]; then
+		export DARLING_KEEP_LOCAL=1
+		_STAGE_AUTO_KEEP="STAGE-GUARD keep-local auto (overlay size/mtime unchanged ${_OVERLAY_SZ_KB}KB mtime=${_OVERLAY_MTIME})"
+		echo "$_STAGE_AUTO_KEEP" >&2
+	else
+		_FULL_STAGE=1; _FULL_STAGE_WHY="DARLING_KEEP_LOCAL not set and overlay size/mtime changed (now=${_OVERLAY_SZ_KB}KB/${_OVERLAY_MTIME} prev=${_OLD_SZ:-none}/${_OLD_MT:-none})"
+	fi
+fi
+# Measured full-copy time (seconds) is recorded by this wrapper after a run that
+# performed a full stage; timeout floor = measured * 2. Fallback when unknown:
+# 1s per 2MB of overlay, minimum 120s (conservative for 186M+ over virtiofs).
+_STAGE_MEASURE="$DARLING_BUILD_DIR/.stage-full-seconds"
+_MEASURED=""
+[ -f "$_STAGE_MEASURE" ] && _MEASURED=$(awk '/^[0-9]+$/{print $1; exit}' "$_STAGE_MEASURE" 2>/dev/null)
+_EST_STAGE_T=$((_OVERLAY_SZ_KB / 2048))
+[ "$_EST_STAGE_T" -lt 120 ] && _EST_STAGE_T=120
+if [ -n "$_MEASURED" ] && [ "$_MEASURED" -gt 0 ] 2>/dev/null; then
+	_MIN_STAGE_T=$((_MEASURED * 2))
+	# never go below size-based estimate (a stale/small measurement must not
+	# undercut the guard; the defect was a 60s timeout vs 186M+ copy)
+	[ "$_MIN_STAGE_T" -lt "$_EST_STAGE_T" ] && _MIN_STAGE_T=$_EST_STAGE_T
+	_MIN_STAGE_SRC="max(measured-full-copy=${_MEASURED}s*2,estimate=${_EST_STAGE_T}s)"
+else
+	_MIN_STAGE_T=$_EST_STAGE_T
+	_MIN_STAGE_SRC="estimate-overlay=${_OVERLAY_SZ_KB}KB/2048(min120)"
+fi
+# Guard only when a full stage is likely AND the overlay is large enough that
+# the copy can overrun a short timeout. Small overlays (<64M) keep old behavior.
+if [ "$_FULL_STAGE" -eq 1 ] && [ "$_OVERLAY_SZ_KB" -gt 65536 ] && [ "$T" -lt "$_MIN_STAGE_T" ] 2>/dev/null; then
+	_msg="STAGE-GUARD FAIL reason=full-stage-needed but timeout-too-small overlay_kb=$_OVERLAY_SZ_KB timeout_s=$T min_timeout_s=$_MIN_STAGE_T ($_MIN_STAGE_SRC) why=$_FULL_STAGE_WHY"
+	echo "$_msg" >&2
+	echo "$_msg" >> "$LOG"
+	exit 2
+fi
+export _FULL_STAGE _STAGE_MEASURE _STAGE_T0_MARKER
+_STAGE_T0_MARKER=$(date +%s)
+
 . "$DARLING_SRC_DIR/build-freebsd/dserver-prefix.sh"
 dsp_new || exit 1
 # Contract: the owned launcher tree is killed and the per-run prefix is
@@ -145,6 +205,7 @@ PROV_LIBEXEC=${DARLING_INSTALLED_LIBEXEC:-/usr/local/libexec/darling/usr/libexec
 	# this line the log cannot prove they were set).
 	# START_PROV_ABORT_ENV
 	echo "PROVENANCE env_mldr_abort_trace=${MLDR_ABORT_TRACE:-unset} env_dyld_print_segments=${DYLD_PRINT_SEGMENTS:-unset}"
+	[ -n "${_STAGE_AUTO_KEEP:-}" ] && echo "$_STAGE_AUTO_KEEP"
 	# END_PROV_ABORT_ENV
 	_GUARD_MLDR_B=$(prov_md5 "$DARLING_BUILD_DIR/dserver/mldr-real/mldr")
 	_GUARD_MLDR_I=$(prov_md5 "$PROV_LIBEXEC/mldr")
@@ -335,5 +396,26 @@ if [ -n "$DSERVER_DIAG_RING" ] && $SUDO test -f "$RING"; then
 	$SUDO cat "$RING" | python3 "$DARLING_SRC_DIR/build-freebsd/diag-ring-decode.py" /dev/stdin > "$BASE-diag-ring.log" 2>&1
 fi
 dsp_reap
+_END=$(date +%s)
+_DUR=$((_END - START))
+# Record measured full-stage time so next run can compute timeout floor =
+# measured*2. Use pre-dserver/GUEST-EXEC (staging finished) as completion marker.
+# A killed-mid-stage run (no pre-dserver/GUEST-EXEC) must NOT record a partial time.
+_STAGE_DONE=$(grep -aE '(STAGE-STEP pre-dserver|GUEST-EXEC pid=)' "$LOG" 2>/dev/null | tail -1 | sed 's/.*t=\([0-9]*\)s.*/\1/')
+if [ -z "$_STAGE_DONE" ]; then
+	_STAGE_DONE=""
+fi
+if [ "${_FULL_STAGE:-0}" -eq 1 ] && [ -n "${_STAGE_MEASURE:-}" ]; then
+	if [ -n "$_STAGE_DONE" ] && [ "$_STAGE_DONE" -gt 0 ] 2>/dev/null; then
+		echo "$_STAGE_DONE" > "$_STAGE_MEASURE"
+		echo "STAGE-MEASURE recorded_full_stage_s=$_STAGE_DONE file=$_STAGE_MEASURE" >> "$LOG"
+	fi
+fi
+# Record overlay size+mtime marker after a completed stage (any successful staging
+# pass that reached a STAGE-STEP means local overlay is coherent for this overlay).
+if [ -n "$_STAGE_DONE" ] && [ "$_STAGE_DONE" -gt 0 ] 2>/dev/null && [ -n "${_OVERLAY_SZ_KB:-}" ]; then
+	echo "$_OVERLAY_SZ_KB" > "$DARLING_BUILD_DIR/.stage-overlay-size-kb"
+	echo "${_OVERLAY_MTIME:-0}" > "$DARLING_BUILD_DIR/.stage-overlay-mtime"
+fi
 echo "WRAPPER_RC=$RC" >> "$LOG"
-echo "WRAPPER_DURATION=$(( $(date +%s) - START ))s TIMEOUT=${T}s" >> "$LOG"
+echo "WRAPPER_DURATION=${_DUR}s TIMEOUT=${T}s" >> "$LOG"
