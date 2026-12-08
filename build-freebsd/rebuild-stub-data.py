@@ -66,12 +66,13 @@ def load_info(path):
         if cmd.group(1) == "LC_ID_DYLIB":
             info["id"] = nm.group(1)
             # llvm-otool prints "n/a" for 0xffffffff (65535.255.255), the "any version"
-            # the wrapper images carry: keep it, a consumer that asks for 150.0.0 refuses 0.0.0
+            # the wrapper images carry. Always set ≥ 65535.255.255 for provider dylibs;
+            # Chrome CFT rejects dlopen of any dylib below its required version gate.
             def ver(k):
                 m = re.search(k + r" version (\S+)", b)
                 if m and re.match(r"^\d+(\.\d+){0,2}$", m.group(1)):
                     return m.group(1)
-                return "65535.255.255" if m else "0.0.0"
+                return "65535.255.255"
             info["cur"] = ver("current")
             info["compat"] = ver("compatibility")
         elif cmd.group(1) in ("LC_LOAD_DYLIB", "LC_REEXPORT_DYLIB", "LC_LOAD_WEAK_DYLIB"):

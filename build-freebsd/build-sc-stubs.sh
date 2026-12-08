@@ -9,7 +9,8 @@ export PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
 W="$BD/sc-stubs"; mkdir -p "$W"
 clang -target x86_64-apple-macos10.12 -O1 -w -fconstant-cfstrings -c "$SRC/build-freebsd/stub-frameworks/SystemConfigurationExtras.c" -o "$W/sc.o"
 ld64.lld -dylib -arch x86_64 -platform_version macos 10.12 10.12 -undefined dynamic_lookup -syslibroot "$OD" \
-  -install_name /usr/lib/SystemConfigurationExtras.dylib -current_version 1.0.0 -compatibility_version 1.0.0 \
+  -install_name /usr/lib/SystemConfigurationExtras.dylib \
+  -compatibility_version 65535.255.255 -current_version 65535.255.255 \
   -o "$W/SystemConfigurationExtras.dylib" "$W/sc.o" \
   "$OD/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation" "$OD/usr/lib/libSystem.B.dylib" 2>/dev/null
 cp "$W/SystemConfigurationExtras.dylib" "$OD/usr/lib/SystemConfigurationExtras.dylib"

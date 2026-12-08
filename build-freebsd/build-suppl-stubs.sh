@@ -80,13 +80,17 @@ for pair in "suppl:/usr/lib/supl.dylib" "cg-supl:/usr/lib/suppl.dylib"; do
     [ "$name" = cg-supl ] || for x in $(echo "$EXTRA" | tr : " "); do REEXPORTS="${REEXPORTS} -reexport_library ${x}"; done
     NEEDCF="-needed_library $CFW"
     [ "$name" = cg-supl ] && NEEDCF=""
+    # Set compatibility/current versions past Chrome's gate; 0.0.0 was the
+    # cause of dyld rejecting dlopen ("requires version 45.0.0 ... provides 0.0.0").
+    # 65535.255.255 (0xFFFFFFFF) is the series' provider convention.
     ld64.lld -dylib -arch x86_64 -platform_version macos 10.12 10.12 \
         -undefined dynamic_lookup \
         ${NEEDCF} \
         -syslibroot "${OVERLAY}" \
         ${REEXPORTS} \
-        -install_name "$install" -current_version 0.0.0 \
-        -compatibility_version 0.0.0 \
+        -install_name "$install" \
+        -compatibility_version 65535.255.255 \
+        -current_version 65535.255.255 \
         -o "${OUT}/${name}.dylib" ${OBJS}
     file "${OUT}/${name}.dylib"
     # Fail the build if any body has a pc-relative reference that leaves it.

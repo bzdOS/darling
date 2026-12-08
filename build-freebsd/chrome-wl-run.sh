@@ -124,6 +124,21 @@ PROV_LIBEXEC=${DARLING_INSTALLED_LIBEXEC:-/usr/local/libexec/darling/usr/libexec
 	# fresh overlay md5 while the guest executed the morning copy).
 	echo "PROVENANCE appkitextras_staged=$(prov_md5 /tmp/darling-local-overlay/usr/lib/AppKitExtras.dylib)"
 	echo "PROVENANCE fonts_staged=$(prov_md5 /tmp/darling-local-overlay/usr/local/share/fonts/AnthropicSans.ttf)"
+	# Build-time gate result: every stability-dylib in overlay must have compat/current ≥ Chrome's gate.
+	# First patch any found at 0.0.0; then verify none remain. This records both outcomes in the log.
+	_GUARD_PATCHER="$DARLING_SRC_DIR/build-freebsd/patch-overlay-dylibs.py"
+	if [ -f "$_GUARD_PATCHER" ] && [ -d "$DARLING_OVERLAY" ]; then
+		python3 "$_GUARD_PATCHER" "$DARLING_OVERLAY" 2>&1 | tail -1
+	else
+		echo "PROVENANCE GUARD WARNING: patcher $_GUARD_PATCHER or overlay $DARLING_OVERLAY not found"
+	fi
+	_GUARD_VERS="$DARLING_SRC_DIR/build-freebsd/check-overlay-dylib-versions.py"
+	if [ -f "$_GUARD_VERS" ] && [ -d "$DARLING_OVERLAY" ]; then
+		_python3=$(command -v python3) && PYTHON="$_python3" || PYTHON=python3
+		$PYTHON "$_GUARD_VERS" "$DARLING_OVERLAY" --min-major 45 --min-minor 0 2>&1
+	else
+		echo "PROVENANCE guard_version_check skipped: $_GUARD_VERS or $DARLING_OVERLAY missing"
+	fi
 	# Abort-probe env record: the run is only probe evidence when the guest actually
 	# got MLDR_ABORT_TRACE and DYLD_PRINT_SEGMENTS (they reach the guest only when set
 	# in this wrapper's environment; a ud2 death prints nothing either way, so without
@@ -136,11 +151,6 @@ PROV_LIBEXEC=${DARLING_INSTALLED_LIBEXEC:-/usr/local/libexec/darling/usr/libexec
 	if [ "$_GUARD_MLDR_B" != "$_GUARD_MLDR_I" ] && [ "$_GUARD_MLDR_I" != "MISSING" ] && [ "$_GUARD_MLDR_B" != "MISSING" ]; then
 		echo "GUARD-FAIL mldr installed $_GUARD_MLDR_I != build $_GUARD_MLDR_B — rebuild mldr or sync installed copy (explicit reject, not silent stale)"
 	fi
-	_GUARD_APPKIT="$DARLING_OVERLAY/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"
-	if [ -f "$_GUARD_APPKIT" ]; then
-		python3 "$DARLING_SRC_DIR/build-freebsd/patch-dylib-compat.py" "$_GUARD_APPKIT" 2>&1 | grep -E "0xffffffff|already" && echo "GUARD AppKit compat checked (patched if was 0.0.0)" || true
-	fi
-	unset _GUARD_APPKIT
 } > "$LOG"
 SUDO=${CHROME_SR_SUDO:-/usr/local/bin/sudo -n}
 LAUNCH=${CHROME_SR_LAUNCH:-$DARLING_BUILD_DIR/launch-dynamic}
