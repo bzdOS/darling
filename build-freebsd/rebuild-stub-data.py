@@ -196,6 +196,14 @@ def main():
         # hand written behaviour (stub-frameworks/behaviors/<image file name>/*.c) replaces the
         # generic no-op for the names it defines; it is compiled and linked into the image
         behaviors = compile_behaviors(os.path.basename(path), a.work)
+        # classes already provided by a hand-written behaviour must not be re-emitted by
+        # classes_m (that would be a duplicate symbol at link time)
+        behavior_classes = set()
+        for bo in behaviors:
+            for n in exports(bo):
+                m = re.match(r"^_OBJC_(?:CLASS|METACLASS)_\$_(.+)$", n)
+                if m:
+                    behavior_classes.add(m.group(1))
         shadow = []
         if os.path.basename(path) in INJECTED:
             real = behavior_names(a.work, skip=os.path.basename(path))
@@ -212,7 +220,7 @@ def main():
                 defined |= set(exports(bo))
             funcs = [n for n in funcs if n not in defined]
             datas = [n for n in datas if n not in defined]
-        classes = R.class_names(ex)
+        classes = [c for c in R.class_names(ex) if c not in behavior_classes]
         # a class with an EXTRAS entry gets its ivars from the .m (classes_m): its _OBJC_IVAR_$_<class>.* names
         # are emitted there, so they are not data objects of the .s as well (duplicate symbol at link)
         in_m = tuple("_OBJC_IVAR_$_%s." % c for c in classes if c in R.EXTRAS)
