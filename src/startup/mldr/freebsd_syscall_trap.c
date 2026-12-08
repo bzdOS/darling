@@ -3039,11 +3039,31 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          * handshake shuts down the read side of its socketpair end and
          * CHECKs the result. */
         return freebsd_raw_syscall(SYS_shutdown, a1, a2, 0, 0, 0, 0);
-    case LINUX_SYS_setsockopt:
-        /* SOL_SOCKET and the common SO_ / IPPROTO_TCP option numbers this
-         * codebase actually uses also share values with FreeBSD, same
-         * BSD lineage as socket() above. */
-        return freebsd_raw_syscall(SYS_setsockopt, a1, a2, a3, a4, a5, 0);
+    case LINUX_SYS_setsockopt: {
+        /* Linux SOL_SOCKET/option numbers differ from FreeBSD (e.g. Linux
+         * SOL_SOCKET=1 is FreeBSD IPPROTO_ICMP; SO_KEEPALIVE 9!=8,
+         * SO_REUSEADDR 2!=4). Mirror the getsockopt translation: map Linux
+         * SOL_SOCKET=1 and the common options to FreeBSD values; a BSD level
+         * (0xffff, from macOS-side callers) and non-SOL_SOCKET levels pass
+         * through as before. */
+        /* START_SETSOCKOPT_TRANSLATE */
+        long level = a2, opt = a3;
+        if (level == 1) {
+            level = SOL_SOCKET;
+            switch (a3) {
+            case 30: opt = SO_ACCEPTCONN; break;
+            case 3:  opt = SO_TYPE; break;
+            case 4:  opt = SO_ERROR; break;
+            case 7:  opt = SO_SNDBUF; break;
+            case 8:  opt = SO_RCVBUF; break;
+            case 2:  opt = SO_REUSEADDR; break;
+            case 9:  opt = SO_KEEPALIVE; break;
+            default: return -ENOPROTOOPT;
+            }
+        }
+        return freebsd_raw_syscall(SYS_setsockopt, a1, level, opt, a4, a5, 0);
+        /* END_SETSOCKOPT_TRANSLATE */
+    }
     case LINUX_SYS_getsockopt: {
         /* libkqueue (built with the Linux socket constants) asks every socket it
          * registers getsockopt(fd, SOL_SOCKET=1, SO_ACCEPTCONN=30); left as ENOSYS,
