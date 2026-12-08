@@ -35,6 +35,10 @@ CFStringRef kSecAttrTokenIDSecureEnclave;
 CFStringRef kSecAttrType;
 CFStringRef kSecCFErrorResourceAltered;
 CFStringRef kSecCFErrorResourceMissing;
+/* START_SEC_KSECCFERROR_CODEDOMAIN */
+CFStringRef kSecCFErrorCode;
+CFStringRef kSecCFErrorDomain;
+/* END_SEC_KSECCFERROR_CODEDOMAIN */
 CFStringRef kSecClass;
 CFStringRef kSecClassCertificate;
 CFStringRef kSecClassGenericPassword;
@@ -105,6 +109,8 @@ static const struct { CFStringRef *slot; const char *val; } kvals[] = {
     { &kSecAttrType, "type" },
     { &kSecCFErrorResourceAltered, "kSecCFErrorResourceAltered" },
     { &kSecCFErrorResourceMissing, "kSecCFErrorResourceMissing" },
+    { &kSecCFErrorCode, "kSecCFErrorCode" },
+    { &kSecCFErrorDomain, "kSecCFErrorDomain" },
     { &kSecClass, "class" },
     { &kSecClassCertificate, "cert" },
     { &kSecClassGenericPassword, "genp" },
