@@ -42,6 +42,12 @@ configd configd-sc-stubs-sane-values.patch
 darlingserver darlingserver-s2c-mmap-guest-flags.patch
 xnu xnu-ulock-ret-probe.patch
 xnu xnu-statfs-no-mounts.patch
+# xnu-kernel-link-platform-strong-sibling.patch: libsystem_kernel names _os_unfair_lock_lock/unlock
+# (from its emulation TUs) as undefined imports, but libsystem_platform was only a -dylib_file redirect,
+# not a link input, so the kernel link died "Undefined symbols ... symbol(s) not found". platform is now a
+# STRONG_SIBLING (linked in the firstpass, as system_c does), which resolves them and records the
+# LC_LOAD_DYLIB; dyld binds them to the real platform implementation at load.
+xnu xnu-kernel-link-platform-strong-sibling.patch
 cocotron cocotron-wayland-event-wait.patch
 darlingserver darlingserver-sigexc-keep-wakeup.patch
 darlingserver darlingserver-shared-entry-adjacent.patch
