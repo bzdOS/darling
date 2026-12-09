@@ -1,0 +1,25 @@
+cg-dlsym-probe (step 6, resolver-side lens) — guest dlopen/dlsym probe
+
+PROVENANCE
+  git_head=4a146b9bf (pr-arm64 base for this probe branch)
+  mldr_build=md5:3ddb6ae38f81fb9da16cfbc6be92ef28 (slot-1 build/launch-dynamic)
+  src=$SRC  build=$BUILD  overlay=$OVERLAY
+  run: launch-dynamic, DARLING_TEST_BINARY=cg-dlsym-probe-macho, DARLING_STAGING_TREES=System/Library/Frameworks:System/Library/PrivateFrameworks:usr/lib
+  log: $BUILD/cg-dlsym-probe-1209-022554.log
+  guest exit: status=0x0 t=10s (graceful dserver exit)
+
+Observed (key lines)
+  DLOPEN lib=Onyx2D ok=1 handle=0x7fb218177ff0
+  DLOPEN lib=CoreGraphics ok=1 handle=0x7fb21817d0e0
+  DLSYM lib=CoreGraphics sym=_kCGColorSpaceITUR_2100_PQ ok=0 err=dlsym(0x7fb21817d0e0, _kCGColorSpaceITUR_2100_PQ): symbol not found
+  DLSYM lib=CoreGraphics sym=_CGColorSpaceCreateDeviceRGB ok=0 err=dlsym(0x7fb21817d0e0, _CGColorSpaceCreateDeviceRGB): symbol not found
+  DLOPEN lib=CoreGraphicsExtras ok=0 path=/System/Library/PrivateFrameworks/CoreGraphicsExtras.framework/Versions/A/CoreGraphicsExtras err=image not found
+  DLOPEN lib=CoreGraphicsExtras ok=1 handle=0x7fb21817d6e0 (loaded from /usr/lib/CoreGraphicsExtras.dylib fallback)
+  DLSYM lib=CoreGraphicsExtras sym=_kCGColorSpaceITUR_2100_PQ ok=0 err=dlsym(0x7fb21817d6e0, _kCGColorSpaceITUR_2100_PQ): symbol not found
+
+Notes
+  - CoreGraphics dlopen(RTLD_NOW) failed first with "Library not loaded: /System/Library/PrivateFrameworks/Onyx2D.framework/Versions/A/Onyx2D"; after preloading Onyx2D (RTLD_NOW|RTLD_GLOBAL) CoreGraphics dlopen succeeded.
+  - With staging trees including PrivateFrameworks, Onyx2D preload succeeded and CG loaded; dlsym still returned "symbol not found" for both PQ and CGColorSpaceCreateDeviceRGB.
+  - This means dlsym lookup fails for a known-exported CG function too (not PQ-specific), under the same staged image that trie-probe verified (TRIE_HAS, 585/585).
+
+VERDICT: letter=c class=both-fail (PQ fail + CGColorSpaceCreateDeviceRGB fail via dlsym on dlopen-loaded CoreGraphics; extras PQ also fail). Runtime did not fall over; probe exited 0.
