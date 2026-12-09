@@ -1,21 +1,20 @@
-STEP 0
+STEP 0 (branch task/cg-lazybind-fix, base commit 344fb10eb6c6343b0841d482848b2f80e45d583c)
 WORKDIR: $SRC
 
 checked commands:
 - git rev-parse --abbrev-ref HEAD  => task/cg-lazybind-fix
 - git rev-parse HEAD              => 344fb10eb6c6343b0841d482848b2f80e45d583c
-- git status --short              => many modified/untracked in external/* (from prior tree state); no task-specific edits yet
-- git submodule status --recursive (truncated in output shown)
+- git status --short              => many modified/untracked entries under external/* from prior tree state; no task code edits for lazybind beyond this note
+- git submodule status --recursive (truncated in run output)
 
 REPORTED FATAL (observed):
 $ cd $SRC && git submodule status --recursive | sed -n '1,120p'
-... (ends with)
+... (output truncated) ...
 fatal: no submodule mapping found in .gitmodules for path 'src/external/dyld'
 
-CONTEXT (from git submodule status excerpt):
-- src/external/dyld shows as modified in status list earlier? observed lines include: " M src/external/dyld" in git status --short and submodule listing around dyld shows: "73e70754dedb70fc14a1708a11246a52114ba9b3 src/external/dyld (remotes/origin/pr-arm64-3-g73e7075)" followed later by the fatal line about missing mapping for src/external/dyld in .gitmodules? (exact order in pasted output shows the fatal after printing several entries).
+CONTEXT (excerpt):
+- submodule listing included dyld earlier; final line reports missing submodule mapping for src/external/dyld in .gitmodules.
 
-PER TASK INSTRUCTION (STEP 0 branch):
-"If fatal dyld/минусы — класс чинится отдельно: в отчёт точный текст, коммита нет, только статика (цитаты обеих сторон + ожидаемая строка)."
-
-EXPECTED (from task text): clean/known state for step 0; this fatal indicates submodule mapping/state issue class — not fixed in this step; no code commit made for lazybind implementation in this turn beyond note.
+NOTES:
+- This is treated as a submodule mapping/state environment issue for this slot; no lazybind implementation committed in this step, only this static note.
+- After the slot/submodule state is corrected, repeat STEP 0 and proceed per dispatch (implementation + updated note as required).
