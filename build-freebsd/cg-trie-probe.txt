@@ -1,0 +1,31 @@
+CoreGraphics exports-trie probe (static, no guest run)
+
+Target: _kCGColorSpaceITUR_2100_PQ (data symbol, S)
+Dylib: staged CoreGraphics.framework/Versions/A/CoreGraphics (slot-1 overlay; same md5 as main overlay: d2e44b424e36ed190a9b65809c463251, 192672 bytes)
+
+(1) Load path in ns91 log: guest path only
+  "dyld: loaded: <4C4C4485-5555-3144-A178-7F4CBAA9B2FC> /System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"
+Log gives no host-side mapping; probe ran on the slot-1 overlay copy (same md5 as main overlay) — not guessing a different file.
+
+(2) Export format (load commands):
+  LC_DYLD_INFO_ONLY  cmdsize 48  (export_off=0x1caf8 export_size=12400/0x3070)
+  No LC_DYLD_EXPORTS_TRIE command; no LC_DYLD_CHAINED_FIXUPS.
+
+(3) Exports-trie walk (trie parser over the file):
+  trie export_off=117496 export_size=12400
+  trie_names=585  nm -g non-U=585 (match)
+
+  _kCGColorSpaceITUR_2100_PQ  present=True  flags=0  (kind=regular, not-weak, not-reexport)
+  _kCGColorSpaceITUR_2100_HLG present=True  flags=0
+
+  Control symbols (ordinal-3 CG imports, known to bind historically) present in trie:
+  _CGColorSpaceCreateDeviceRGB flags=0
+  _CGMainDisplayID            flags=0
+  _CGContextDrawImage         flags=0
+  _CGColorSpaceCreateWithName flags=0
+
+  chrome-trie-emulator.py (dyld2-faithful path walk) for _kCGColorSpaceITUR_2100_PQ:
+  nodes visited 9, max depth 8, deepest node 0x000992 depth 7 inside trie (end 0x3070).
+  "VERDICT: PASS -- every read stayed inside the trie"
+
+VERDICT: TRIE_HAS (flags=0, regular data export) — symbol is present in LC_DYLD_INFO_ONLY exports-trie (585/585 vs nm -g), dyld2-faithful walk PASS; trie is not missing the symbol. STOP (resolver-side lens).
