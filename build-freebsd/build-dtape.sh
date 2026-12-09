@@ -108,7 +108,7 @@ clang -o "${MIGBUILD}/migcom" \
   "${MIGBUILD}/xtracemig.o" \
   "${MIGBUILD}/parser.o" "${MIGBUILD}/lexer.o"
 
-echo "migcom: $(${MIGBUILD}/migcom --version 2>&1 || echo 'built')"
+echo "migcom: built"
 
 # Generate build-mig shell wrapper (what cmake's migexe target would produce)
 # build-mig wraps migcom: adds CC and correct invocation
@@ -357,6 +357,7 @@ DTFLAGS="\
   -I${DT}/xnu/EXTERNAL_HEADERS \
   -I${DT}/xnu \
   -I${DT}/include \
+  -I${DT}/pthread \
   -I${DT}/internal-include \
   -I${DS}/include \
   -I${DS}/internal-include \
