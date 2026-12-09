@@ -1,0 +1,102 @@
+CoreGraphics bind-time resolver probe (static, no code change)
+
+Goal: explain why dyld bind-time lookup fails with
+  "Symbol not found: _kCGColorSpaceITUR_2100_PQ
+   Referenced from: .../Google Chrome for Testing Framework.framework/.../Google Chrome for Testing Framework
+   Expected in: /System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"
+while the loaded CoreGraphics export trie contains the symbol (TRIE_HAS, step 3) and the loaded host file
+is the same trie-verified image (same, step 4).
+
+(1) Guest loader identity (ns91 log PROVENANCE / run lines)
+  PROVENANCE mldr_installed=803cab4c89e653c6204fd1f4b0a06066 mldr_build=803cab4c89e653c6204fd1f4b0a06066
+  PROVENANCE darlingserver_installed=3e925171f68ff6751102f8d002e5b288 darlingserver_build=66bf70dbc94119373946d8d8952a9e53
+  launcher: $BUILD/dserver/mldr-real/mldr /tmp/darling-local-overlay/chrome-macho
+  guest dyld load (log): "Cannot open /usr/local/libexec/darling/usr/lib/dyld: No such file or directory"
+    then mldr runs; dyld messages "dyld: loaded: ..." / "dyld: warning..." present (dyld2 in-process loader).
+  host dyld binary (staged): /usr/lib/dyld (overlay/local-overlay) size 5221712 md5 b8df2a76420adc9c6bfbc36282cdc6f5
+  dyld source in tree (dyld2): src/external/dyld/src/ (ImageLoader*.cpp, dyld2.cpp, dyldStartup.S).
+
+(2) Static bind path (dyld2, as in src/external/dyld/src/)
+
+Importer (Chrome Framework, the dlopen target):
+  LC_DYLD_CHAINED_FIXUPS (version 0, imports_format=1 DYLD_CHAINED_IMPORT, symbols_format=0, imports_count=2696).
+  import #228: name=_kCGColorSpaceITUR_2100_PQ  lib_ordinal=3  weak=0
+               lib = /usr/lib/CoreGraphicsExtras.dylib   (Chrome dep ordinal 3)
+  import #233: name=_kCGColorSpaceITUR_2100_HLG lib_ordinal=3  weak=0 (same lib)
+
+Export provider (CoreGraphics.framework dylib, the "Expected in" image):
+  LC_DYLD_INFO_ONLY export_off=117496 export_size=12400 (no LC_DYLD_EXPORTS_TRIE/CHAINED_FIXUPS).
+  trie walk (file bytes) resolves _kCGColorSpaceITUR_2100_PQ -> terminal node_off=2469, flags=0,
+    kind=regular (EXPORT_SYMBOL_FLAGS_KIND_REGULAR), addr(image offset)=0x15af8 (__DATA, non-zero).
+  also _kCGColorSpaceITUR_2100_HLG flags=0 addr=0x15b00; _CGColorSpaceCreateDeviceRGB flags=0 addr=0x18b0.
+  => export present, flags=0 (not weak/abs/reexport), non-zero image offset.
+
+Lookup chain (code citations):
+  - ImageLoaderMachOCompressed::resolve() [ImageLoaderMachOCompressed.cpp:~828-860]
+      two-level (non-flat, non-weak-lookup): targetImage = libImage(libraryOrdinal-1);
+      then resolveTwolevel(..., targetImage, this, ordinal, ...).
+  - ImageLoaderMachOCompressed::resolveTwolevel() [~750-783]
+      "if ( definedInImage->findExportedSymbolAddress(context, symbolName, requestorImage,
+              requestorOrdinalOfDef, runResolver, foundIn, &address) ) return address;"
+      else (non-weak) -> throwSymbolNotFound(..., this->getPath(), versMismatch, definedInImage->getPath());
+      NOTE: "Expected in" prints definedInImage->getPath() (the ordinal's resolved image), not the importer.
+  - ImageLoader::findExportedSymbolAddress() [ImageLoader.cpp:315-327]
+      "const Symbol* sym = this->findExportedSymbol(symbolName, true, foundIn);
+       if (sym != NULL) { *address = (*foundIn)->getExportedSymbolAddress(sym,...); return true; } return false;"
+  - ImageLoaderMachO::findExportedSymbol() [ImageLoaderMachO.cpp:1677-1705]
+      findShallowExportedSymbol(name,foundIn) in self, then re-exported libs.
+  - ImageLoaderMachOCompressed::findShallowExportedSymbol() [ImageLoaderMachOCompressed.cpp:~476-520]
+      reads trie (fDyldInfo export_off/size else fExportsTrie), trieWalk(start,end,symbol);
+      on found: reads flags; if REEXPORT follows reexport (ordinal/name) else returns node as Symbol*.
+  - ImageLoaderMachOCompressed::exportedSymbolAddress() [~534-575]
+      reads flags; EXPORT_SYMBOL_FLAGS_KIND_REGULAR -> returns read_uleb128(node) + (uintptr_t)fMachOData
+      (or runs stub/resolver if STUB_AND_RESOLVER). No rejection for flags==0 / non-zero addr.
+  - ImageLoader::trieWalk() [ImageLoader.cpp:1831-1905] byte-for-byte standard dyld2 trie walk (prefix match
+      over edges, nodeOffset descent); returns terminal node pointer or NULL.
+
+(3) Discrepancy (trie contains symbol; bind lookup reports not found)
+
+Observed failure (ns91 log):
+  dlopen .../Google Chrome for Testing Framework: ... Symbol not found: _kCGColorSpaceITUR_2100_PQ
+    Referenced from: .../Google Chrome for Testing Framework (which was built for Mac OS X 13.0)
+    Expected in: /System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics
+
+Facts that constrain the miss:
+  - Export exists in the EXPECTED-IN image trie: _kCGColorSpaceITUR_2100_PQ flags=0 kind=regular
+    imageOffset=0x15af8, terminalSize=4, trieWalk path '_'/'kCG'/'Color'/'Space'/'ITUR_'/'2'/'100_'/'PQ' -> node 2469.
+    (confirmed by direct trie walk of the same staged dylib bytes; step 3 also TRIE_HAS 585/585.)
+  - The host file loaded is the same bytes (md5 d2e44b424e36ed190a9b65809c463251, step 4) -> not a stale/different file.
+  - The importer binds ordinal 3 = /usr/lib/CoreGraphicsExtras.dylib (chained import #228), but the throw reports
+    "Expected in: .../CoreGraphics.framework/Versions/A/CoreGraphics" = definedInImage->getPath(). That means the
+    libImage resolved for ordinal 3 is the CoreGraphics.framework image (path), not the Extras dylib path.
+  - CoreGraphicsExtras.dylib (overlay, 11032 B, md5 8f3d327720e72aae8e3b1f4792c4c39f, LC_ID_DYLIB empty,
+    LC_LOAD_DYLIB deps: CoreFoundation.framework, CoreGraphics.framework) also exports _kCGColorSpaceITUR_2100_PQ
+    flags=0 (export_count 37); it is NOT seen as a "dyld: loaded:" line in ns91 (only CoreGraphics.framework is).
+  - So definedInImage (by path) is CoreGraphics.framework — which DOES contain the symbol. Therefore the miss is
+    not "symbol absent from that image's trie" and not "wrong-file" (step 4). The remaining resolver-side candidates:
+      (a) the ImageLoader actually consulted for ordinal 3 is NOT the CoreGraphics.framework image object whose bytes
+          contain the symbol (ordinal/libImage resolution or Extras->framework aliasing yields a different ImageLoader
+          object / a CoreGraphics image whose export-trie source pointers are not the expected ones), so trieWalk runs
+          over a different/misconfigured trie range and returns NULL; OR
+      (b) trieWalk over this image's in-memory trie rejects the terminal (less likely: same bytes, standard walk);
+      (c) findShallowExportedSymbol returns NULL because fDyldInfo/fExportsTrie/fLinkEditBase state is wrong for that
+          loaded image (export_off/size/trie base mismatch) even though the on-disk bytes are correct.
+    Candidate (a)/(c) are consistent with "Expected in CoreGraphics.framework" (path) while the symbol is present in
+    CoreGraphics.framework bytes: a path-correct but state-wrong ImageLoader (or a wrong ImageLoader bound to ordinal 3
+    whose path string coincidentally reports CoreGraphics) would fail lookup despite valid on-disk trie.
+
+Expected probe output (if a live instrumented run were performed, NOT run here): a dyld-side trace at
+resolveTwolevel/findShallowExportedSymbol for symbol "_kCGColorSpaceITUR_2100_PQ" printing
+  definedInImage=<ptr> path=<path> fDyldInfo=<ptr> export_off=<n> export_size=<n> trieWalk=<found|null> foundIn=<path>
+to distinguish (a)/(c): trieWalk NULL + wrong export_off/size/base => (c); trieWalk NULL over correct range => (b);
+definedInImage path != CoreGraphics.framework bytes object => (a). Live run deferred (no instrumented dyld build/run
+in this probe; no code change).
+
+VERDICT: BIND_MISS: dyld2 resolveTwolevel() (ImageLoaderMachOCompressed.cpp) throws "Symbol not found" for
+_kCGColorSpaceITUR_2100_PQ because findExportedSymbolAddress() -> findShallowExportedSymbol() -> trieWalk()
+returns NULL on the ordinal-3 definedInImage reported as /System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics,
+even though that dylib's on-disk LC_DYLD_INFO_ONLY export trie contains the symbol (flags=0, regular, addr=0x15af8, 585/585);
+most plausible cause is ordinal-3/libImage resolving to a CoreGraphics ImageLoader whose trie state (fDyldInfo/export_off/fLinkEditBase)
+does not match the on-disk trie (candidate c), or an ordinal/image identity mismatch via CoreGraphicsExtras.dylib
+(ordinal 3 names Extras, Extras not logged as loaded, Extras also exports symbol) (candidate a). Instrumented dyld
+trace needed to pick (a) vs (c); no fix applied.
