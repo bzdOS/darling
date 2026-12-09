@@ -118,14 +118,57 @@ while read -r name gitlink asha nfiles; do
 		needs_restore=1
 	fi
 	if [ "$needs_restore" = "1" ]; then
-		[ -n "$SUBMODULE_SNAPSHOT_DIR" ] || { echo "FAIL $name (submodule is empty/stale: set SUBMODULE_SNAPSHOT_DIR to the snapshot directory)"; rc=1; continue; }
-		a="$SUBMODULE_SNAPSHOT_DIR/$name.tar"
-		[ -f "$a" ] || { echo "FAIL $name (no $a)"; rc=1; continue; }
-		[ "$(sha "$a")" = "$asha" ] || { echo "FAIL $name (archive sha256 differs from lock)"; rc=1; continue; }
-		# overwrite stale content, preserving .git
-		find "$d" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
-		tar -xf "$a" -C "$d" || { echo "FAIL $name (unpack)"; rc=1; continue; }
-		echo "RESTORED $name ($nfiles files, gitlink $gitlink)"
+		restored=0
+		# 1) preferred: verified offline snapshot tar (original restore path)
+		if [ -n "$SUBMODULE_SNAPSHOT_DIR" ]; then
+			a="$SUBMODULE_SNAPSHOT_DIR/$name.tar"
+			if [ -f "$a" ] && [ "$(sha "$a")" = "$asha" ]; then
+				# overwrite stale content, preserving .git
+				find "$d" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+				if tar -xf "$a" -C "$d" 2>/dev/null; then
+					echo "RESTORED $name ($nfiles files, gitlink $gitlink)"
+					restored=1
+				else
+					echo "WARN $name (tar unpack failed; falling back to git reset)"
+				fi
+			else
+				[ -f "$a" ] && echo "WARN $name (archive sha256 differs from lock; falling back to git reset)"
+			fi
+		fi
+		# 2) no usable tar: reset stale/patched worktree content from git to the recorded
+		#    gitlink, using local objects or the file-transport mirror (same sources as gitdir_repair)
+		if [ "$restored" = "0" ]; then
+			gr_relp="src/external/$name"
+			if ! git -C "$d" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+				if [ -n "$SUBMODULE_MIRROR_SRC" ] && [ -d "$SUBMODULE_MIRROR_SRC/.git/modules/$gr_relp" ]; then
+					mkdir -p "$(dirname "$SRC/.git/modules/$gr_relp")"
+					if [ ! -e "$SRC/.git/modules/$gr_relp/HEAD" ]; then
+						rm -rf "$SRC/.git/modules/$gr_relp" 2>/dev/null || true
+						cp -R "$SUBMODULE_MIRROR_SRC/.git/modules/$gr_relp" "$SRC/.git/modules/$gr_relp" 2>/dev/null || true
+					fi
+				fi
+				git -C "$SRC" -c protocol.file.allow=always submodule update --init --force -- "$gr_relp" >/dev/null 2>&1 || true
+			fi
+			if git -C "$d" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+				if ! git -C "$d" cat-file -e "${gitlink}^{commit}" >/dev/null 2>&1; then
+					git -C "$SRC" -c protocol.file.allow=always submodule update --init --force -- "$gr_relp" >/dev/null 2>&1 || true
+				fi
+				# discard stale/patched tracked content and materialize the recorded gitlink
+				git -C "$d" reset --hard "$gitlink" >/dev/null 2>&1 || true
+				git -C "$d" checkout -f "$gitlink" >/dev/null 2>&1 || true
+				if git -C "$d" cat-file -e "${gitlink}^{commit}" >/dev/null 2>&1 && [ "$(git -C "$d" rev-parse HEAD 2>/dev/null)" = "$gitlink" ]; then
+					echo "GIT-RESET $name to gitlink $gitlink (content restored from git/mirror, no valid tar)"
+					restored=1
+				fi
+			fi
+		fi
+		# 3) terminal failure only when neither a valid tar nor git objects can restore content;
+		#    the original FAIL string is preserved for the empty-snapshot/unavailable-objects negative test
+		if [ "$restored" = "0" ]; then
+			echo "FAIL $name (submodule is empty/stale: set SUBMODULE_SNAPSHOT_DIR to the snapshot directory)"
+			rc=1
+			continue
+		fi
 	fi
 	if tree_sums "$d" | cmp -s - "$BF/$name.files.sha256"; then [ -n "$QUIET" ] || echo "OK $name"; else echo "DIFF $name (tree differs from $name.files.sha256; nothing touched)"; rc=1; fi
 done < "$LOCK"
