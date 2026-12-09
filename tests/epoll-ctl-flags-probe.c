@@ -1,40 +1,46 @@
 /*
- * epoll_ctl_flags_probe.c — probe for epoll_ctl flags/mod semantics (step 1, no fix).
+ * epoll_ctl_flags_probe.c — probe for epoll_ctl flags/mod semantics.
  *
- * Guest-side (Linux ABI, runs under mldr trap) probe:
+ * Guest-side (Linux ABI, runs under mldr trap) probe, built against the local
+ * shim in tests/shim/sys/epoll.h (the guest __linux_* entry points):
  *   1) epoll_create1(0)
  *   2) pipe(); write 1 byte to pipe[1] (makes pipe[0] readable)
  *   3) epoll_ctl(ADD, pipe[0], EPOLLIN|EPOLLET|EPOLLRDHUP)   -- ET+RDHUP requested
  *   4) epoll_wait -> expect EPOLLIN (readable)
  *   5) drain 1 byte; epoll_wait(timeout=0) -> expect 0 (ET: no re-report without new data)
  *      [on broken trap EV_CLEAR not set => level-triggered kqueue re-reports => BUG]
- *   6) epoll_ctl(MOD, pipe[0], EPOLLIN)  -- drop EPOLLOUT wasn't asked, but also drop RDHUP/ET
- *      then check: write-side pipe[1] is writable; register interest was only IN.
- *      With broken MOD (upsert only, no EV_DELETE of WRITE): if we had ADDed WRITE earlier
- *      it would linger. So do a second subcase:
- *   6b) epoll_ctl(ADD, pipe[1], EPOLLIN|EPOLLOUT) on write end, confirm EPOLLOUT reported,
- *       then epoll_ctl(MOD, pipe[1], EPOLLIN) only, epoll_wait -> expect NO EPOLLOUT.
+ *   5b) ET/LT discriminator: write 2 bytes, epoll_wait (expect EPOLLIN),
+ *      epoll_wait again with no read in between: level-triggered re-reports
+ *      EPOLLIN, edge-triggered reports nothing (EV_CLEAR cleared it, and no
+ *      new data arrived). No read may sit between the two waits: a read on
+ *      the pipe re-activates the knote (pipe_read's pipeselwakeup) and both
+ *      modes would report again. Step 5 alone cannot tell them apart:
+ *      write 1 then read 1 leaves the buffer empty.
+ *   6b) ADD pipe[1] EPOLLIN|EPOLLOUT, confirm EPOLLOUT is reported,
+ *       then MOD pipe[1] EPOLLIN only, epoll_wait -> expect NO EPOLLOUT.
  *       [on broken trap WRITE filter stays registered => EPOLLOUT still reported => BUG]
  *   7) RDHUP: close pipe[1] (peer write half), epoll_wait on pipe[0] ->
- *      expect EPOLLRDHUP|EPOLLHUP|EPOLLIN (EOF). On broken trap RDHUP bit not tracked
- *      and not surfaced => EPOLLRDHUP missing => BUG.
+ *      expect EPOLLRDHUP|EPOLLHUP|EPOLLIN (EOF).
  *
- * Build (Linux, static): cc -static -O2 -Wall -o epoll_ctl_flags_probe epoll_ctl_flags_probe.c
- * Run under mldr: ./mldr ./epoll_ctl_flags_probe
+ * Build: sh build-freebsd/build-epoll-ctl-flags-probe.sh
+ * Run under mldr: DARLING_TEST_BINARY=epoll-ctl-flags-probe-macho launch-dynamic
  *
- * Expected on CURRENT (broken) trap (static analysis, run deferred):
- *   ADD pipe[0] EPOLLIN|EPOLLET|EPOLLRDHUP -> ok (but EPOLLET/RDHUP silently dropped)
- *   wait1 events=0x1 (EPOLLIN only)          -- RDHUP not requested in effect
- *   drain+wait2 events=0x1 (EPOLLIN again)    -- BUG: level-triggered, EV_CLEAR missing
+ * Expected on CURRENT (broken) trap (measured 2026-12-09, live guest run):
+ *   ADD pipe[0] EPOLLIN|EPOLLET|EPOLLRDHUP -> ok (but EPOLLET dropped)
+ *   wait1 events=0x1 (EPOLLIN only)
+ *   wait2-after-drain-ET-expect0 rc=0 events=0x0  -- the empty buffer hides LT:
+ *       both modes report nothing, which is why 5b exists
+ *   wait2c-no-read-ET-expect0 rc=1 events=0x1      -- BUG: level-triggered, EV_CLEAR missing
  *   ADD pipe[1] EPOLLIN|EPOLLOUT -> ok; wait3 has EPOLLOUT
  *   MOD pipe[1] EPOLLIN only -> ok (but WRITE filter not removed, upsert-only)
- *   wait4 events includes EPOLLOUT             -- BUG: WRITE still registered
- *   close peer; wait5 events=0x11 (EPOLLIN|EPOLLHUP) -- BUG: EPOLLRDHUP(0x2000) missing
+ *   wait4 events=0x4                           -- BUG: WRITE still registered
+ *   close peer; wait5 events=0x2011 (IN|HUP|RDHUP) -- RDHUP guard: 0x2000 must stay
  *
- * Expected AFTER fix:
- *   wait2 events=0x0 (ET: no re-report)
- *   wait4 events has no EPOLLOUT
- *   wait5 events includes 0x2000 EPOLLRDHUP
+ * Expected AFTER fix (measured 2026-12-09, live guest run):
+ *   wait2-after-drain-ET-expect0 rc=0 events=0x0
+ *   wait2c-no-read-ET-expect0 rc=0 events=0x0
+ *   wait4-p1-after-MOD-no-OUT-expect0 rc=0 events=0x0
+ *   wait5 keeps 0x2000 (EPOLLRDHUP) and wait3 stays 0x4 (EPOLLOUT)
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -42,7 +48,6 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/epoll.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 static void pd(const char *tag, int rc, uint32_t ev) {
@@ -77,6 +82,26 @@ int main(void) {
     memset(&out, 0, sizeof(out));
     rc = epoll_wait(ep, &out, 1, 0);
     pd("wait2-after-drain-ET-expect0", rc, rc == 1 ? out.events : 0);
+
+    /* ET/LT discriminator: 2 bytes in, then two waits with NO read between
+     * them. LT re-reports EPOLLIN; ET does not (EV_CLEAR consumed the edge,
+     * and no new data arrived). A read here would re-activate the knote
+     * (pipe_read's pipeselwakeup) and hide the difference. */
+    char two[2] = { 'a', 'b' };
+    if (write(p[1], two, 2) != 2) perror("write2");
+    memset(&out, 0, sizeof(out));
+    rc = epoll_wait(ep, &out, 1, 0);
+    pd("wait2b-after-write2-expect-IN", rc, rc == 1 ? out.events : 0);
+    memset(&out, 0, sizeof(out));
+    rc = epoll_wait(ep, &out, 1, 0);
+    pd("wait2c-no-read-ET-expect0", rc, rc == 1 ? out.events : 0);
+    if (read(p[0], &r, 1) != 1) perror("read");
+    if (read(p[0], &r, 1) != 1) perror("read"); /* drain */
+
+    /* Consume whatever the reads above left queued, so the MOD subcase only
+     * sees its own registration. */
+    while (epoll_wait(ep, &out, 1, 0) == 1)
+        ;
 
     /* MOD subcase: WRITE must be removable */
     memset(&ev, 0, sizeof(ev));

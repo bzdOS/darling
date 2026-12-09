@@ -462,6 +462,55 @@ static int epoll_rdhup_set(int kq, int fd, int on)
     return 0;
 }
 
+/* START_EPOLL_REG_TABLE */
+/*
+ * purpose:  Remember the event mask of the last epoll_ctl ADD/MOD per
+ *           (kqueue, fd), so a MOD can replace the registration set instead
+ *           of only upserting into it: kevent EV_ADD updates filters that are
+ *           still requested, but never removes one whose bits left the set
+ *           (a MOD from IN|OUT to IN kept EPOLLOUT firing, measured live).
+ *           It also carries EPOLLET/EPOLLONESHOT into the filter's flags on
+ *           every re-add.
+ * input:    kq, fd — the epoll fd (a kqueue fd) and the watched fd;
+ *           events — the guest's requested mask, 0 removes the entry.
+ * output:   0, or -1 when the 64-entry table is full.
+ * sideEffects: none outside the table. A stale entry only matters if the fd
+ *           number is reused on the same kqueue, which the next ADD
+ *           overwrites.
+ */
+static struct { int kq, fd; uint32_t events; } epoll_reg[64];
+static int epoll_reg_n;
+
+static uint32_t *epoll_reg_find(int kq, int fd)
+{
+    for (int i = 0; i < epoll_reg_n; i++)
+        if (epoll_reg[i].kq == kq && epoll_reg[i].fd == fd)
+            return &epoll_reg[i].events;
+    return NULL;
+}
+
+static int epoll_reg_set(int kq, int fd, uint32_t events)
+{
+    for (int i = 0; i < epoll_reg_n; i++)
+        if (epoll_reg[i].kq == kq && epoll_reg[i].fd == fd) {
+            if (events == 0)
+                epoll_reg[i] = epoll_reg[--epoll_reg_n];
+            else
+                epoll_reg[i].events = events;
+            return 0;
+        }
+    if (events == 0)
+        return 0;
+    if (epoll_reg_n == 64)
+        return -1;
+    epoll_reg[epoll_reg_n].kq = kq;
+    epoll_reg[epoll_reg_n].fd = fd;
+    epoll_reg[epoll_reg_n].events = events;
+    epoll_reg_n++;
+    return 0;
+}
+/* END_EPOLL_REG_TABLE */
+
 /* Linux struct sigaltstack: {void *ss_sp; int ss_flags; size_t ss_size;} */
 struct mldr_linux_sigaltstack {
     void *ss_sp;
@@ -3101,9 +3150,18 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          * readiness bits this codebase's socket/notification setup
          * registers); EPOLLRDHUP is registered as EVFILT_READ interest and
          * remembered so epoll_wait can surface a half-close as EPOLLRDHUP.
-         * Other bits are silently dropped rather than rejected, matching
-         * this file's general stance of covering the calls actually seen
-         * in practice over a from-scratch semantic redesign. */
+         * EPOLLET becomes EV_CLEAR and EPOLLONESHOT becomes EV_ONESHOT on the
+         * filter. Other bits are silently dropped rather than rejected,
+         * matching this file's general stance of covering the calls actually
+         * seen in practice over a from-scratch semantic redesign.
+         *
+         * MOD replaces the registration set instead of upserting into it
+         * (see epoll_reg above): a filter whose bits left the set is deleted,
+         * and a change of the ET/ONESHOT flags forces a delete + re-add,
+         * because EV_ADD on an existing knote never updates EV_CLEAR or
+         * EV_ONESHOT (kqueue_register keeps kn_flags). A MOD also re-adds the
+         * filters that stayed, which is what re-arms an EPOLLONESHOT
+         * registration after an event. */
         struct linux_epoll_event {
             uint32_t events;
             uint64_t data;
@@ -3111,61 +3169,107 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
 
         enum { LINUX_EPOLL_CTL_ADD = 1, LINUX_EPOLL_CTL_DEL = 2, LINUX_EPOLL_CTL_MOD = 3 };
         enum {
-            LINUX_EPOLLIN    = 0x001,
-            LINUX_EPOLLOUT   = 0x004,
-            LINUX_EPOLLRDHUP = 0x2000,
+            LINUX_EPOLLIN      = 0x001,
+            LINUX_EPOLLOUT     = 0x004,
+            LINUX_EPOLLRDHUP   = 0x2000,
+            LINUX_EPOLLONESHOT = 0x40000000,
+            LINUX_EPOLLET      = 0x80000000,
         };
 
         int epfd = (int)a1;
         int op = (int)a2;
         int fd = (int)a3;
         struct linux_epoll_event *ev = (struct linux_epoll_event *)a4;
-        struct kevent kev[2];
-        int n = 0;
 
         if (op == LINUX_EPOLL_CTL_DEL) {
-            EV_SET(&kev[n++], fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-            EV_SET(&kev[n++], fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
-        } else {
-            if (ev == NULL)
-                return -EFAULT;
-            /* ADD and MOD both map to EV_ADD — kevent(2) upserts registrations.
-             * EPOLLRDHUP rides on EVFILT_READ: kqueue reports a peer
-             * half-close as EV_EOF on the read filter, there is no separate
-             * half-close filter to register. */
-            if (ev->events & (LINUX_EPOLLIN | LINUX_EPOLLRDHUP))
-                EV_SET(&kev[n++], fd, EVFILT_READ, EV_ADD, 0, 0, (void *)(uintptr_t)ev->data);
-            if (ev->events & LINUX_EPOLLOUT)
-                EV_SET(&kev[n++], fd, EVFILT_WRITE, EV_ADD, 0, 0, (void *)(uintptr_t)ev->data);
-            if (epoll_rdhup_set(epfd, fd,
-                    (ev->events & LINUX_EPOLLRDHUP) != 0) < 0)
-                return -ENOMEM;
-        }
-
-        if (n == 0)
-            return 0;
-
-        if (op == LINUX_EPOLL_CTL_DEL) {
+            struct kevent kev[2];
+            EV_SET(&kev[0], fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+            EV_SET(&kev[1], fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
             epoll_deadpipe_set(epfd, fd, 0);
             epoll_rdhup_set(epfd, fd, 0);
+            epoll_reg_set(epfd, fd, 0);
+            /* Deleting a filter that was never added is a no-op; the two
+             * deletes go out one at a time so a missing one cannot abort
+             * the other (a failed changelist element stops the rest). */
+            (void)freebsd_raw_syscall(SYS_kevent, epfd, (long)&kev[0], 1, 0, 0, 0);
+            (void)freebsd_raw_syscall(SYS_kevent, epfd, (long)&kev[1], 1, 0, 0, 0);
+            return 0;
         }
 
-        long r = freebsd_raw_syscall(SYS_kevent, epfd, (long)kev, n, 0, 0, 0);
-        if (r < 0 && op == LINUX_EPOLL_CTL_DEL)
-            return 0; /* deleting a filter that was never added is a no-op */
-        if (r == -EPIPE && n == 1 && kev[0].filter == EVFILT_WRITE) {
+        if (ev == NULL)
+            return -EFAULT;
+
+        uint32_t want = ev->events & (LINUX_EPOLLIN | LINUX_EPOLLOUT |
+                                      LINUX_EPOLLRDHUP | LINUX_EPOLLET |
+                                      LINUX_EPOLLONESHOT);
+        uint32_t *oldp = epoll_reg_find(epfd, fd);
+        uint32_t old = oldp ? *oldp : 0;
+
+        int want_read  = (want & (LINUX_EPOLLIN | LINUX_EPOLLRDHUP)) != 0;
+        int want_write = (want & LINUX_EPOLLOUT) != 0;
+        int old_read   = (old & (LINUX_EPOLLIN | LINUX_EPOLLRDHUP)) != 0;
+        int old_write  = (old & LINUX_EPOLLOUT) != 0;
+        int flags_changed = ((old ^ want) & (LINUX_EPOLLET | LINUX_EPOLLONESHOT)) != 0;
+
+        int extra = 0;
+        if (want & LINUX_EPOLLET)      extra |= EV_CLEAR;
+        if (want & LINUX_EPOLLONESHOT) extra |= EV_ONESHOT;
+
+        /* A MOD re-adds what stayed (re-arm); an ADD only upserts. */
+        int drop_read  = old_read  && (!want_read  || flags_changed);
+        int drop_write = old_write && (!want_write || flags_changed);
+        int add_read   = want_read  && (op == LINUX_EPOLL_CTL_MOD || !old_read  || flags_changed);
+        int add_write  = want_write && (op == LINUX_EPOLL_CTL_MOD || !old_write || flags_changed);
+
+        struct kevent kev;
+        /* Bookkeeping first: if a table is full, fail before the kqueue is
+         * touched. The tables record intent, so an entry whose kevent below
+         * fails is corrected by the next MOD (which always re-adds). */
+        if (epoll_reg_set(epfd, fd, want) < 0)
+            return -ENOMEM;
+        if (epoll_rdhup_set(epfd, fd, (want & LINUX_EPOLLRDHUP) != 0) < 0)
+            return -ENOMEM;
+        if (!want_write)
+            epoll_deadpipe_set(epfd, fd, 0);
+
+        if (drop_read) {
+            EV_SET(&kev, fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+            (void)freebsd_raw_syscall(SYS_kevent, epfd, (long)&kev, 1, 0, 0, 0);
+        }
+        if (drop_write) {
+            EV_SET(&kev, fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
+            (void)freebsd_raw_syscall(SYS_kevent, epfd, (long)&kev, 1, 0, 0, 0);
+        }
+
+        long r = 0;
+        if (add_read) {
+            EV_SET(&kev, fd, EVFILT_READ, EV_ADD | extra, 0, 0, (void *)(uintptr_t)ev->data);
+            r = freebsd_raw_syscall(SYS_kevent, epfd, (long)&kev, 1, 0, 0, 0);
+        }
+        if (r >= 0 && add_write) {
+            EV_SET(&kev, fd, EVFILT_WRITE, EV_ADD | extra, 0, 0, (void *)(uintptr_t)ev->data);
+            r = freebsd_raw_syscall(SYS_kevent, epfd, (long)&kev, 1, 0, 0, 0);
+        }
+        if (r == -EPIPE && add_write) {
             /* Write end of a pipe whose reader is gone: FreeBSD refuses
              * EVFILT_WRITE with EPIPE, Linux registers it and reports
              * EPOLLOUT|EPOLLERR at once (crashpad's child_port_handshake
              * watches the pipe this way; the refusal became a guest kevent
              * EBADF). EVFILT_READ on that end fires at once with EV_EOF;
              * epoll_wait reports it as EPOLLOUT|EPOLLERR. */
-            EV_SET(&kev[0], fd, EVFILT_READ, EV_ADD, 0, 0, (void *)(uintptr_t)ev->data);
-            r = freebsd_raw_syscall(SYS_kevent, epfd, (long)kev, 1, 0, 0, 0);
+            EV_SET(&kev, fd, EVFILT_READ, EV_ADD, 0, 0, (void *)(uintptr_t)ev->data);
+            r = freebsd_raw_syscall(SYS_kevent, epfd, (long)&kev, 1, 0, 0, 0);
             if (r >= 0 && epoll_deadpipe_set(epfd, fd, 1) < 0)
                 r = -ENOMEM;
         }
-        return (r < 0) ? r : 0;
+
+        if (r < 0) {
+            /* The kqueue kept its old registration: put the recorded set
+             * back so the next MOD diffs against reality, not intent. */
+            epoll_reg_set(epfd, fd, old);
+            return r;
+        }
+        return 0;
     }
     case LINUX_SYS_epoll_wait: {
         /*
