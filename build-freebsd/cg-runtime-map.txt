@@ -1,0 +1,33 @@
+CoreGraphics runtime host-file mapping (static, no code change)
+
+Guest load reported by dyld in the ns91 Chrome run log:
+  dyld: loaded: <4C4C4485-5555-3144-A178-7F4CBAA9B2FC> /System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics
+  (only the guest path is printed; no host-side open/mmap path is logged by dyld/mldr)
+
+Failure (same run):
+  dlopen .../Google Chrome for Testing Framework: Symbol not found: _kCGColorSpaceITUR_2100_PQ
+    Expected in: /System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics
+
+Host-file resolution (static, from the run's own provenance + wrapper behavior):
+  - The run wrapper staged the framework overlay into the local staging overlay
+    (default DARLING_LOCAL_OVERLAY=/tmp/darling-local-overlay) and launched
+    mldr against /tmp/darling-local-overlay/chrome-macho; the log records
+    "cached locally: /tmp/darling-local-overlay/System/Library/Frameworks" and
+    mldr vmmap lines for other dylibs resolve to /tmp/darling-local-overlay/...
+  - Therefore the guest /System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics
+    resolves to the staged local-overlay host file below (not a different host copy).
+
+Resolved host file (staged local overlay, the file dyld bound against):
+  path: /tmp/darling-local-overlay/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics
+  size: 192672 bytes
+  md5:  d2e44b424e36ed190a9b65809c463251
+
+Reference copies checked (same content):
+  $DARLING_OVERLAY/.../CoreGraphics                       192672  d2e44b424e36ed190a9b65809c463251
+  slot-1 overlay .../CoreGraphics                         192672  d2e44b424e36ed190a9b65809c463251
+
+VERDICT: same (md5 d2e44b424e36ed190a9b65809c463251 matches the staged file the run loaded).
+Implication: the runtime-loaded host dylib is the same trie-verified image (exports-trie contains
+_kCGColorSpaceITUR_2100_PQ, flags=0, 585/585). The "Symbol not found" is not explained by a stale
+or different host file; next lens is bind-time lookup in the loader (resolver-side), per the step-3
+TRIE_HAS verdict. No code change, no re-stage.
