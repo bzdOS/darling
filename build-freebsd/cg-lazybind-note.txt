@@ -1,5 +1,5 @@
 STEP 0 (branch task/cg-lazybind-fix, base commit 344fb10eb6c6343b0841d482848b2f80e45d583c)
-WORKDIR: $SRC
+WORKDIR: <worker-tree>
 
 checked commands:
 - git rev-parse --abbrev-ref HEAD  => task/cg-lazybind-fix
@@ -8,7 +8,7 @@ checked commands:
 - git submodule status --recursive (truncated in run output)
 
 REPORTED FATAL (observed):
-$ cd $SRC && git submodule status --recursive | sed -n '1,120p'
+$ cd <worker-tree> && git submodule status --recursive | sed -n '1,120p'
 ... (output truncated) ...
 fatal: no submodule mapping found in .gitmodules for path 'src/external/dyld'
 
