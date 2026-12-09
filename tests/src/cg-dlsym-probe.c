@@ -9,14 +9,22 @@
 #include <stdio.h>
 #include <stdint.h>
 
-static void probe_sym(void *h, const char *lib, const char *name)
+/* dlsym() takes the C name and prepends '_' itself (dyld dlsym_internal:
+ * underscoredName[0]='_'; strcpy(&underscoredName[1], symbolName)). The
+ * caller here names the Mach-O symbol as it appears in the library
+ * (_kCGColorSpaceITUR_2100_PQ), so strip exactly that one loader prefix
+ * before the call; passing the underscored name searches for "__kCG...". */
+static int probe_sym(void *h, const char *lib, const char *name)
 {
-	void *p = dlsym(h, name);
+	const char *cname = (name[0] == '_') ? name + 1 : name;
+	void *p = dlsym(h, cname);
 	if (p) {
 		printf("DLSYM lib=%s sym=%s ok=1 ptr=%p\n", lib, name, p);
+		return 1;
 	} else {
 		const char *e = dlerror();
 		printf("DLSYM lib=%s sym=%s ok=0 err=%s\n", lib, name, e ? e : "(null)");
+		return 0;
 	}
 }
 
@@ -55,14 +63,8 @@ int main(void)
 		}
 	} else {
 		printf("DLOPEN lib=CoreGraphics ok=1 handle=%p\n", cg);
-		dlerror();
-		void *p = dlsym(cg, pq);
-		if (p) { cg_pq = 1; printf("DLSYM lib=CoreGraphics sym=%s ok=1 ptr=%p\n", pq, p); }
-		else { const char *e = dlerror(); printf("DLSYM lib=CoreGraphics sym=%s ok=0 err=%s\n", pq, e ? e : "(null)"); }
-		dlerror();
-		p = dlsym(cg, ctrl);
-		if (p) { cg_ctrl = 1; printf("DLSYM lib=CoreGraphics sym=%s ok=1 ptr=%p\n", ctrl, p); }
-		else { const char *e = dlerror(); printf("DLSYM lib=CoreGraphics sym=%s ok=0 err=%s\n", ctrl, e ? e : "(null)"); }
+		cg_pq = probe_sym(cg, "CoreGraphics", pq);
+		cg_ctrl = probe_sym(cg, "CoreGraphics", ctrl);
 	}
 
 	extras = dlopen(extras_path, RTLD_NOW);
@@ -76,11 +78,13 @@ int main(void)
 		printf("DLOPEN lib=CoreGraphicsExtras ok=0 path=%s err=%s\n", extras_flat, e2 ? e2 : "(null)");
 	} else {
 		printf("DLOPEN lib=CoreGraphicsExtras ok=1 handle=%p\n", extras);
-		dlerror();
-		void *p = dlsym(extras, pq);
-		if (p) { ex_pq = 1; printf("DLSYM lib=CoreGraphicsExtras sym=%s ok=1 ptr=%p\n", pq, p); }
-		else { const char *e = dlerror(); printf("DLSYM lib=CoreGraphicsExtras sym=%s ok=0 err=%s\n", pq, e ? e : "(null)"); }
+		ex_pq = probe_sym(extras, "CoreGraphicsExtras", pq);
 	}
+
+	/* second-image control: is dlsym broken for every image or only CG?
+	 * _O2AffineTransformMake is a known Onyx2D export (nm: T 0xd70). */
+	if (onyx)
+		probe_sym(onyx, "Onyx2D", "_O2AffineTransformMake");
 
 	if (cg_pq) {
 		printf("VERDICT letter=a class=identity (PQ dlsym ok via CoreGraphics; extras_pq=%d)\n", ex_pq);
