@@ -49,12 +49,14 @@
  
  		// unlike ulock_wait(), futex(FUTEX_WAIT) does not return how many
  		// other threads are now (still) waiting for the lock.
-@@ -57,6 +92,11 @@
- 		// syscall stub hands that value back untouched; without the flag the stub turns it into
- 		// errno and -1.
+@@ -57,6 +92,12 @@
+ 	{
  		ret = errno_linux_to_bsd(ret);
+ 		if (no_errno)
+ 			ret &= ~0x800;
 +		/* START_ULOCK_OWNERDEAD_NOERR_BSD */
-+		/* Same owner-dead guard for a value that became BSD EOWNERDEAD after mapping. */
++		/* Same owner-dead guard for a value that became BSD EOWNERDEAD after mapping
++		 * (the no_errno mask above runs first, so the BSD value is matched as is). */
 +		if (ret == -105)
 +			ret = 0;
 +		/* END_ULOCK_OWNERDEAD_NOERR_BSD */
