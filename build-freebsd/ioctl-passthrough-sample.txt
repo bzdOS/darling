@@ -1,0 +1,175 @@
+ioctl-passthrough sample (step 1, static, no code change, no live run)
+
+PROVENANCE
+  git_head=81b0dcbee (branch sits on pr-arm64 base 81b0dcbee after ff + rebase)
+  scope=static grep sample of guest-side ioctl(2) call sites and the
+        _IO/_IOR/_IOW/_IOWR codes they issue; host side read from
+        /usr/include/sys/{ioccom.h,ioccom,filio.h,ttycom.h,sockio.h,dtrace.h}
+  method=guest quote + guest macro definition (tree) -> numeric code;
+        host answer from FreeBSD headers for the SAME numeric code
+  запуск отложен: no guest/host probe executed, ENOTTY vs success is a
+        header-level prediction, not an observed return
+
+(1) Passthrough under test (host side of the number, static)
+  src/startup/mldr/freebsd_syscall_trap.c:2766
+    case LINUX_SYS_ioctl:
+        return freebsd_raw_syscall(SYS_ioctl, a1, a2, a3, 0, 0, 0);
+  src/startup/mldr/freebsd_syscall_trap.c:1312
+    case MACOS_SYS_ioctl:
+        return freebsd_raw_syscall(SYS_ioctl, a1, a2, a3, 0, 0, 0);
+  => request code a2 reaches the host kernel unchanged, both dispatch classes.
+
+(2) Table: code issued by guest code -> expected host answer
+
+  A. Linux-encoded codes (guest-side syscall-emulation helpers, in-tree)
+
+  code      guest site (quote)                         guest meaning at the call site
+  0x5401    .../emulation/src/xnu_syscall/bsd/helper/
+            ioctl/termios.c:45 "*retval = __real_ioctl(fd, LINUX_TCGETS, &in);"
+            termios.h:223 "#define LINUX_TCGETS 0x5401"        read termios struct
+  0x5402    termios.c:132 "__real_ioctl(fd, LINUX_TCSETS, &out);"
+            termios.h:224 "#define LINUX_TCSETS 0x5402"        write termios struct
+  0x5413    termios.c:209 "__real_ioctl(fd, LINUX_TIOCGWINSZ, arg);"
+            termios.h:241 "#define LINUX_TIOCGWINSZ 0x5413"    get window size
+  0x5414    termios.c:214 "__real_ioctl(fd, LINUX_TIOCSWINSZ, arg);"
+            termios.h:242 "#define LINUX_TIOCSWINSZ 0x5414"    set window size
+  0x5411    termios.c:271 "__real_ioctl(fd, 0x00005411, arg);" output queue length
+  0x540E    termios.c:300 "__real_ioctl(fd, LINUX_TIOCSCTTY, arg);"
+            termios.h:236 "#define LINUX_TIOCSCTTY 0x540E"     become controlling tty
+  0x40045431 termios.c:277 "__real_ioctl(fd, LINUX_TIOCSPTLCK, &unlock);"
+            termios.h:377 "#define LINUX_TIOCSPTLCK LINUX_IOW('T', 0x31, int)"
+                                                               lock/unlock pty
+  0x80045430 termios.c:285 "__real_ioctl(fd, LINUX_TIOCGPTN, &ptyno);"
+            termios.h:378 "#define LINUX_TIOCGPTN LINUX_IOR('T', 0x30, unsigned int)"
+                                                               get pty number
+  0x541B    .../helper/ioctl/filio.c:116 "*retval = __real_ioctl(fd, 0x541B, arg);"
+            conversion/ioctl/termios.h:249 "#define LINUX_FIONREAD 0x541B"
+                                                               bytes readable
+  0x5421    filio.c:84  "__real_ioctl(fd, 0x5421, arg);"       set/clear O_NONBLOCK
+  0x5452    filio.c:92  "__real_ioctl(fd, 0x5452, arg);"       async i/o (SIGIO)
+  0x5451    filio.c:100 "__real_ioctl(fd, 0x5451, arg);"       set FD_CLOEXEC
+  0x5450    filio.c:108 "__real_ioctl(fd, 0x5450, arg);"       clear FD_CLOEXEC
+  0x8903    filio.c:124 "__real_ioctl(fd, 0x8903, arg);"       get socket owner
+  0x8901    filio.c:132 "__real_ioctl(fd, 0x8901, arg);"       set socket owner
+  0x2000746F termios.c:219 "__real_ioctl(fd, LINUX_TIOCSTOP, NULL);"
+            termios.h:266 "#define LINUX_TIOCSTOP LINUX_IO('t', 111)"
+                                                               stop output (^S)
+  0x2000746E termios.c:224 "__real_ioctl(fd, LINUX_TIOCSTART, NULL);"
+            termios.h:267 "#define LINUX_TIOCSTART LINUX_IO('t', 110)"
+                                                               start output (^Q)
+
+  host answer for the SAME number (FreeBSD headers):
+  0x5401/0x5402/0x5413/0x5414/0x5411/0x540E/0x541B/0x5421/0x5452/0x5451/0x5450:
+      /usr/include/sys/ioccom.h:61-66 every FreeBSD command is built as
+      _IOC(IOC_VOID|IOC_OUT|IOC_IN, ...) with IOC_VOID=0x20000000,
+      IOC_OUT=0x40000000, IOC_IN=0x80000000 -> bits 31..29 are never 0;
+      these codes have bits 31..29 == 0 and define no FreeBSD command
+      (grep of /usr/include/sys/*.h for the bare hex finds nothing)
+      => ENOTTY
+  0x40045431, 0x80045430 (group 'T', nr 0x31/0x30): FreeBSD 'T'-group
+      commands are nrs {1,2,3,5,6,11,12,89,90,101}
+      (/usr/include/sys/{ptio.h,soundcard.h,snoop.h,tiio.h,aac_ioctl.h});
+      49 and 48 absent => ENOTTY
+  0x8903, 0x8901 (command group byte 0x89): no FreeBSD header defines an
+      ioctl group 0x89 (grep -E "_IO[RW]*\(" 0x89 match set empty) => ENOTTY
+  0x2000746F => /usr/include/sys/ttycom.h:106 "#define TIOCSTOP _IO('t', 111)"
+      same number, same meaning (stop output) => same
+  0x2000746E => /usr/include/sys/ttycom.h:105 "#define TIOCSTART _IO('t', 110)"
+      same number, same meaning (start output) => same
+
+  B. macOS/BSD-encoded codes (guest libraries, quoted with both definitions)
+
+  0x40087468  site: src/external/dyld/src/dyld_usage.cpp:89
+                "if (ioctl(1, TIOCGWINSZ, &size) != -1)"
+              guest def: src/external/xnu/bsd/sys/ttycom.h:153
+                "#define TIOCGWINSZ _IOR('t', 104, struct winsize)"
+              host def: /usr/include/sys/ttycom.h:87
+                "#define TIOCGWINSZ _IOR('t', 104, struct winsize)"
+              => same number, same meaning => same
+  0x80087467  site: src/external/libc/util/pty.c:96
+                "(void) ioctl(slave, TIOCSWINSZ, (char *)winp);"
+              guest: xnu/bsd/sys/ttycom.h:153 "#define TIOCSWINSZ _IOW('t', 103, struct winsize)"
+              host:  /usr/include/sys/ttycom.h:86 same line => same
+  0x20007461  site: src/external/libc/util/login_tty.c:45
+                "if (ioctl(fd, TIOCSCTTY, (char *)NULL) == -1)"
+              guest: xnu/bsd/sys/ttycom.h:160 "#define TIOCSCTTY _IO('t', 97)"
+              host:  /usr/include/sys/ttycom.h:79 same => same
+  0x4004667A  site: src/external/libc/gen/FreeBSD/isatty.c:50
+                "if(ioctl(fd, FIODTYPE, &type) != -1)"
+              guest: xnu/bsd/sys/filio.h:82 "#define FIODTYPE _IOR('f', 122, int)"
+              host:  /usr/include/sys/filio.h:51 same => same
+  0x40047463  site: src/external/libc/emulated/tcgetsid.c:36
+                "if (ioctl(fildes, TIOCGSID, (char *)&sid) < 0)"
+              guest: xnu/bsd/sys/ioctl_compat.h:202 "#define TIOCGSID _IOR('t', 99, int)"
+              host:  /usr/include/sys/ttycom.h:81 same => same
+  0x40047307  site: src/external/libc/net/FreeBSD/sockatmark.c:33
+                "if (ioctl(s, SIOCATMARK, &atmark) == -1)"
+              guest: xnu/bsd/sys/sockio.h:76 "#define SIOCATMARK _IOR('s', 7, int)"
+              host:  /usr/include/sys/sockio.h:42 same => same
+  0x20007454  site: src/external/libc/stdlib/grantpt.c:57
+                "return ioctl(fd, TIOCPTYGRANT);"
+              guest: xnu/bsd/sys/ttycom.h:180 "#define TIOCPTYGRANT _IO('t', 84)"
+              host:  no ('t',84) in /usr/include/sys (tty 't'-group nrs:
+                     0,1,2,8-22,26-28,86,87,89-91,94,96-127) => ENOTTY
+  0x40807453  site: src/external/libc/stdlib/grantpt.c:110
+                "error = ioctl(fd, TIOCPTYGNAME, ptsnamebuf);"
+              guest: xnu/bsd/sys/ttycom.h:181
+                     "#define TIOCPTYGNAME _IOC(IOC_OUT, 't', 83, 128)"
+              host:  no ('t',83) => ENOTTY
+  0x20007452  site: src/external/libc/stdlib/grantpt.c:145
+                "return ioctl(fd, TIOCPTYUNLK);"
+              guest: xnu/bsd/sys/ttycom.h:182 "#define TIOCPTYUNLK _IO('t', 82)"
+              host:  no ('t',82) => ENOTTY
+  0x80086804  site: src/external/dyld/src/dyld2.cpp:734
+                "if ( ioctl(fd, DTRACEHIOC_ADDDOF, &val) != -1 )"
+              guest: xnu/bsd/sys/dtrace.h:1578
+                     "#define DTRACEHIOC_ADDDOF _IOW('h', 4, user_addr_t)"
+                     (the #else branch :1575 gives 0x64746803,
+                      group byte still 'h')
+              host:  /usr/include/sys/dtrace.h:1424
+                     "#define DTRACEHIOC_ADDDOF _IOWR('z', 3, dof_helper_t)"
+                     (non-illumos branch); FreeBSD defines no 'h'-group ioctl
+                     (grep _IO[RW]*('h' in /usr/include/sys = empty) => ENOTTY
+  0x20006802  site: src/external/dyld/src/dyld2.cpp:762
+                "ioctl(fd, DTRACEHIOC_REMOVE, registrationID);"
+              guest: xnu/bsd/sys/dtrace.h:1577 "#define DTRACEHIOC_REMOVE _IO('h', 2)"
+              host:  /usr/include/sys/dtrace.h:1423
+                     "#define DTRACEHIOC_REMOVE _IOW('z', 2, int)" => ENOTTY
+  ('t',81)    site: src/external/libdispatch/src/firehose/firehose_server.c:222
+                "if (ioctl(server_config.fs_kernel_fd, LOGFLUSHED, &push_reply) < 0)"
+              guest: xnu/libkern/firehose/ioctl_private.h:31
+                     "#define LOGFLUSHED _IOW('t', 81, firehose_push_reply_t)"
+              host:  no ('t',81) in FreeBSD 't' group => ENOTTY
+  ('t',79)    site: src/external/libdispatch/src/firehose/firehose_server.c:800
+                "while (ioctl(fd, LOGBUFFERMAP, &fb_map) < 0)"
+              guest: xnu/libkern/firehose/ioctl_private.h:41
+                     "#define LOGBUFFERMAP _IOR('t', 79, firehose_buffer_map_info_t)"
+              host:  no ('t',79) => ENOTTY
+
+(3) Not counted (kept out of the table on purpose)
+  - src/external/ncurses: CONS_MOUSECTL (lib_mouse.c:293) and 'ichr'
+    (ncurses/tty/tty_update.c:338) have no definition in the tree (they come
+    from the build-time configure header), so there is no guest side to quote;
+    IOCTL_WINSIZE resolves to TIOCGWINSZ (ncurses/tinfo/lib_setup.c:95),
+    already counted as 0x40087468.
+  - src/external/libdispatch/src/event/event_epoll.c:531
+    "ioctl((int)dmn->dmn_ident, writer ? SIOCOUTQ : SIOCINQ, &n)" and
+    src/external/libkqueue/src/linux/{read,write}.c (FIONREAD/TIOCOUTQ):
+    the macros resolve from the host/SDK headers at build time, no guest
+    definition in the tree -> code value not established statically.
+  - src/external/configd (SIOCGIFXMEDIA, SIOCGIFBOND, SIOCSIFVLAN, ...):
+    macOS-only socket ioctls, definitions not present in the populated part
+    of the tree; and no per-site host answer without the build's header set.
+  - Whether the emulation helpers above (xnu/darling .../helper/ioctl) are on
+    the live path next to the mldr trap: not measured (static step).
+
+VERDICT: PASS-через-passthrough=30 кодов, из них ENOTTY=22, чужой-смысл=0, тот-же-смысл=8.
+  (ENOTTY: все 15 Linux-кодов без битов направления + 0x40045431, 0x80045430,
+   0x8903, 0x8901 + macOS-специфичные TIOCPTYGRANT/TIOCPTYGNAME/TIOCPTYUNLK,
+   DTRACEHIOC_ADDDOF/DTRACEHIOC_REMOVE, LOGFLUSHED, LOGBUFFERMAP = 22;
+   тот-же-смысл: TIOCSTOP, TIOCSTART (Linux-коды, совпавшие с FreeBSD
+   по построению) + 6 macOS/BSD-кодов, чья FreeBSD-определение идентично;
+   чужой-смысл: ни один отобранный код не попал на существующую в FreeBSD
+   команду с другим смыслом.)
+  Запуск отложен: выводы о ENOTTY/успехе — предсказание по заголовкам,
+  живым прогоном не подтверждено.
