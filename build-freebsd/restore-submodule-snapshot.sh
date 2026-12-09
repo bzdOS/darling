@@ -98,15 +98,14 @@ submodule_gitdir_guard() {
 	return $bad
 }
 
-# run gitdir repair before snapshot restore (idempotent)
-gitdir_repair
-submodule_gitdir_guard || rc=1
-
 tree_sums() { # prints "<sha256> <path>" sorted for all files of dir $1 (without .git)
 	( cd "$1" && find . -path ./.git -prune -o \( -type f -o -type l \) -print | LC_ALL=C sort | sed 's|^\./||' | while IFS= read -r f; do
 		printf '%s %s\n' "$(sha "$f")" "$f"; done )
 }
 rc=0
+# run gitdir repair before snapshot restore (idempotent)
+gitdir_repair
+submodule_gitdir_guard || rc=1
 while read -r name gitlink asha nfiles; do
 	case "$name" in ''|'#'*) continue ;; esac
 	d="$EXT/$name"
