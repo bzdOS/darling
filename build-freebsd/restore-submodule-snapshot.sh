@@ -1,8 +1,8 @@
 #!/bin/sh
 # restore-submodule-snapshot.sh - restore snapshot-only submodules (see submodule-snapshots.lock).
-# For each lock entry: if the submodule directory is empty (no files besides .git), verify the archive
-# sha256 against the lock and unpack it; if it already has files, only compare with <name>.files.sha256
-# and report; existing copies are never overwritten. Env: SUBMODULE_SNAPSHOT_DIR (directory holding
+# For each lock entry: if the submodule directory is empty or its content differs from <name>.files.sha256,
+# verify the archive sha256 against the lock and unpack it (overwriting stale content, preserving .git);
+# if content already matches, only report OK. Env: SUBMODULE_SNAPSHOT_DIR (directory holding
 # <name>.tar, needed only when a submodule is empty), QUIET=1 (no OK lines), DARLING_SRC_DIR, PATCH_EXT_DIR. Exit 1 on any mismatch/error.
 SRC="${DARLING_SRC_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 BF="$SRC/build-freebsd"
@@ -21,11 +21,20 @@ while read -r name gitlink asha nfiles; do
 	case "$name" in ''|'#'*) continue ;; esac
 	d="$EXT/$name"
 	[ -d "$d" ] || mkdir -p "$d" || { echo "FAIL $name (cannot create $d)"; rc=1; continue; }
+	# freshness: restore when empty OR when existing content differs from the lock's expected sums
+	needs_restore=0
 	if [ -z "$(find "$d" -mindepth 1 -maxdepth 1 ! -name .git | head -1)" ]; then
-		[ -n "$SUBMODULE_SNAPSHOT_DIR" ] || { echo "FAIL $name (submodule is empty: set SUBMODULE_SNAPSHOT_DIR to the snapshot directory)"; rc=1; continue; }
+		needs_restore=1
+	elif ! tree_sums "$d" | cmp -s - "$BF/$name.files.sha256"; then
+		needs_restore=1
+	fi
+	if [ "$needs_restore" = "1" ]; then
+		[ -n "$SUBMODULE_SNAPSHOT_DIR" ] || { echo "FAIL $name (submodule is empty/stale: set SUBMODULE_SNAPSHOT_DIR to the snapshot directory)"; rc=1; continue; }
 		a="$SUBMODULE_SNAPSHOT_DIR/$name.tar"
 		[ -f "$a" ] || { echo "FAIL $name (no $a)"; rc=1; continue; }
 		[ "$(sha "$a")" = "$asha" ] || { echo "FAIL $name (archive sha256 differs from lock)"; rc=1; continue; }
+		# overwrite stale content, preserving .git
+		find "$d" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
 		tar -xf "$a" -C "$d" || { echo "FAIL $name (unpack)"; rc=1; continue; }
 		echo "RESTORED $name ($nfiles files, gitlink $gitlink)"
 	fi
