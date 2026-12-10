@@ -140,13 +140,13 @@ static const mldr_const_xlate_entry mldr_xlate_msg_flag[9] = {
 };
 
 static const mldr_const_xlate_entry mldr_xlate_open_flag[7] = {
-	{ "LINUX_O_CREAT", 64, NULL, "O_CREAT", 0, NULL, "drop_bit", "linux_to_freebsd" },
-	{ "LINUX_O_EXCL", 128, NULL, "O_EXCL", 0, NULL, "drop_bit", "linux_to_freebsd" },
-	{ "LINUX_O_TRUNC", 512, NULL, "O_TRUNC", 0, NULL, "drop_bit", "linux_to_freebsd" },
-	{ "LINUX_O_APPEND", 1024, NULL, "O_APPEND", 0, NULL, "drop_bit", "linux_to_freebsd" },
-	{ "LINUX_O_NONBLOCK", 2048, NULL, "O_NONBLOCK", 0, NULL, "drop_bit", "linux_to_freebsd" },
-	{ "LINUX_O_DIRECTORY", 65536, NULL, "O_DIRECTORY", 0, NULL, "drop_bit", "linux_to_freebsd" },
-	{ "LINUX_O_CLOEXEC", 524288, NULL, "O_CLOEXEC", 0, NULL, "drop_bit", "linux_to_freebsd" },
+	{ "LINUX_O_CREAT", 64, NULL, "O_CREAT", 512, NULL, "drop_bit", "linux_to_freebsd" },
+	{ "LINUX_O_EXCL", 128, NULL, "O_EXCL", 2048, NULL, "drop_bit", "linux_to_freebsd" },
+	{ "LINUX_O_TRUNC", 512, NULL, "O_TRUNC", 1024, NULL, "drop_bit", "linux_to_freebsd" },
+	{ "LINUX_O_APPEND", 1024, NULL, "O_APPEND", 8, NULL, "drop_bit", "linux_to_freebsd" },
+	{ "LINUX_O_NONBLOCK", 2048, NULL, "O_NONBLOCK", 4, NULL, "drop_bit", "linux_to_freebsd" },
+	{ "LINUX_O_DIRECTORY", 65536, NULL, "O_DIRECTORY", 131072, NULL, "drop_bit", "linux_to_freebsd" },
+	{ "LINUX_O_CLOEXEC", 524288, NULL, "O_CLOEXEC", 1048576, NULL, "drop_bit", "linux_to_freebsd" },
 };
 
 static const mldr_const_xlate_entry mldr_xlate_rlimit[10] = {
