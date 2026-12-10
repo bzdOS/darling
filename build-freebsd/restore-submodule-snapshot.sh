@@ -217,18 +217,20 @@ restore_nested_submodules() {
 	done
 }
 
-rc=0
-# Run gitdir repair before snapshot restore (idempotent)
-gitdir_repair
-submodule_gitdir_guard || rc=1
+# Main restore function (can be called separately)
+restore_snapshots() {
+	rc=0
+	# Run gitdir repair before snapshot restore (idempotent)
+	gitdir_repair
+	submodule_gitdir_guard || rc=1
 
-# Collect submodule names that have patches in the series (exclude ../.. which is main repo)
-PATCHED_SUBMODULES=""
-if [ -f "$BF/patches/series" ]; then
-	PATCHED_SUBMODULES=$(grep -v '^#' "$BF/patches/series" | awk '$1 != "../.." {print $1}' | sort -u | tr '\n' ' ')
-fi
+	# Collect submodule names that have patches in the series (exclude ../.. which is main repo)
+	PATCHED_SUBMODULES=""
+	if [ -f "$BF/patches/series" ]; then
+		PATCHED_SUBMODULES=$(grep -v '^#' "$BF/patches/series" | awk '$1 != "../.." {print $1}' | sort -u | tr '\n' ' ')
+	fi
 
-while read -r name gitlink asha nfiles; do
+	while read -r name gitlink asha nfiles; do
 	case "$name" in ''|'#'*) continue ;; esac
 	d="$EXT/$name"
 	[ -d "$d" ] || mkdir -p "$d" || { echo "FAIL $name (cannot create $d)"; rc=1; continue; }
@@ -310,9 +312,18 @@ while read -r name gitlink asha nfiles; do
 		fi
 	fi
 	if tree_sums_ok "$d" "$BF/$name.files.sha256"; then [ -n "$QUIET" ] || echo "OK $name"; else echo "DIFF $name (tree differs from $name.files.sha256; nothing touched)"; rc=1; fi
-done < "$LOCK"
+	done < "$LOCK"
 
-# Restore nested submodules (third-party, no snapshot archives)
-restore_nested_submodules "$SRC" "$SRC/.gitmodules" ""
+	# Restore nested submodules (third-party, no snapshot archives)
+	restore_nested_submodules "$SRC" "$SRC/.gitmodules" ""
 
-exit $rc
+	return $rc
+}
+
+# If not sourced, run the main restore
+case "${0##*/}" in
+	restore-submodule-snapshot.sh)
+		restore_snapshots
+		exit $?
+		;;
+esac
