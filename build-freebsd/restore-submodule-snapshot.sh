@@ -192,9 +192,15 @@ restore_nested_submodules() {
 				local _abs
 				case "$_gd" in /*) _abs="$_gd" ;; *) _abs="$sub_dir/$_gd" ;; esac
 				if [ -n "$_abs" ] && { [ ! -d "$_abs" ] || [ ! -e "$_abs/HEAD" ]; }; then
-					rm -rf "$_abs" 2>/dev/null || true
+				# Recreate HEAD in place instead of deleting the (possibly populated) gitdir,
+				# so existing objects are preserved and the submodule can be repaired.
+				if [ -d "$_abs" ]; then
+					git init -q "$_abs" >/dev/null 2>&1 || true
+					echo "REINITED nested $full_path gitdir $_abs"
+				else
 					echo "DROPPED nested $full_path empty gitdir $_abs"
 				fi
+			fi
 			fi
 			# Try to copy mirror gitdir for nested submodule
 			local parent_rel=$(echo "$root" | sed "s|^$SRC/src/external/||")
@@ -212,10 +218,11 @@ restore_nested_submodules() {
 			if ! git -C "$sub_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1 && [ -n "$gitlink" ] \
 				&& git -C "$root" cat-file -e "${gitlink}^{commit}" >/dev/null 2>&1; then
 				local _pbase=$(git -C "$root" rev-parse --absolute-git-dir)/modules/$p
-				if mkdir -p "$_pbase" 2>/dev/null && git init -q "$_pbase" 2>/dev/null; then
-					git -C "$_pbase" config core.worktree "$sub_dir" 2>/dev/null
-					rm -rf "$sub_dir/.git" 2>/dev/null
+				# Only link to an already-populated gitdir; never create an empty one.
+				if [ -d "$_pbase/objects" ] && [ -n "$(ls -A "$_pbase/objects" 2>/dev/null)" ]; then
+					rm -f "$sub_dir/.git" 2>/dev/null || true
 					printf 'gitdir: %s\n' "$_pbase" > "$sub_dir/.git"
+					git -C "$_pbase" config core.worktree "$sub_dir" 2>/dev/null || true
 					echo "LINKED nested $full_path gitdir $_pbase (parent holds $gitlink)"
 				fi
 			fi
