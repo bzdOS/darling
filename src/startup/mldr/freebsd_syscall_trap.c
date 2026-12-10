@@ -98,6 +98,7 @@
 #ifdef DARLING_FREEBSD
 
 #include "freebsd_syscall_trap.h"
+#include "mldr-const-lookup.h"
 
 #include <sys/extattr.h>
 #include <sys/types.h>
@@ -832,17 +833,22 @@ mldr_open_flags_linux_to_freebsd(long linux_flags)
 static long
 mldr_clockid_linux_to_freebsd(long linux_clockid)
 {
-    switch (linux_clockid) {
-    case LINUX_CLOCK_REALTIME:           return CLOCK_REALTIME;             /* Linux 0 = host 0 */
-    case LINUX_CLOCK_MONOTONIC:          return CLOCK_MONOTONIC;            /* Linux 1 -> host 4 */
-    case LINUX_CLOCK_PROCESS_CPUTIME_ID: return CLOCK_PROCESS_CPUTIME_ID;    /* Linux 2 -> host 15 */
-    case LINUX_CLOCK_THREAD_CPUTIME_ID:  return CLOCK_THREAD_CPUTIME_ID;    /* Linux 3 -> host 14 */
-    case LINUX_CLOCK_MONOTONIC_RAW:      return CLOCK_MONOTONIC;            /* Linux 4 -> host 4 */
-    case LINUX_CLOCK_REALTIME_COARSE:    return CLOCK_REALTIME_COARSE;      /* Linux 5 -> host 10 */
-    case LINUX_CLOCK_MONOTONIC_COARSE:   return CLOCK_MONOTONIC_COARSE;     /* Linux 6 -> host 12 */
-    case LINUX_CLOCK_BOOTTIME:           return CLOCK_BOOTTIME;             /* Linux 7 -> host 4 */
-    default:                             return -1;
+    /* START_CLOCKID_XLATE
+     * contract: the pairs come from the const-schema table mldr_xlate_clockid
+     * (one schema, const-schema.toml); a clockid without a counterpart
+     * returns -1 so the caller fails with EINVAL - an explicit error, never a
+     * silent pass-through (the FreeBSD number space overlaps the Linux one on
+     * other clocks). */
+    const mldr_const_xlate_entry *e;
+    size_t i;
+
+    for (i = 0; i < sizeof(mldr_xlate_clockid) / sizeof(mldr_xlate_clockid[0]); i++) {
+        e = &mldr_xlate_clockid[i];
+        if (strtol(e->src_value, NULL, 0) == linux_clockid)
+            return e->dst_value[0] ? strtol(e->dst_value, NULL, 0) : -1;
     }
+    return -1;
+    /* END_CLOCKID_XLATE */
 }
 
 /*

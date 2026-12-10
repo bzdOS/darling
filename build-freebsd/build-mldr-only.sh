@@ -57,6 +57,7 @@ include_directories(
   \${SRC}/startup/mldr/include
   \${SRC}/startup/xlate
   \${SRC}/startup/mldr
+  \${SRC}/../build-freebsd/const-schema
   \${DRPC}/include
   \${DS}/include
   \${CMAKE_BINARY_DIR}

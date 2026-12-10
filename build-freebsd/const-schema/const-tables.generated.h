@@ -45,7 +45,7 @@ static const mldr_const_xlate_entry mldr_xlate_epoll_event[10] = {
 	{ "EVFILT_WRITE", "", "LINUX_EPOLLOUT", "4", "drop_bit", "freebsd_to_linux" },
 	{ "EV_ERROR", "", "LINUX_EPOLLERR", "8", "drop_bit", "freebsd_to_linux" },
 	{ "EV_EOF", "", "LINUX_EPOLLHUP", "16", "drop_bit", "freebsd_to_linux" },
-	{ "EV_EOF_RDHUP_REGISTERED_READ", "", "LINUX_EPOLLRDHUP", "8192", "drop_bit", "freebsd_to_linux" },
+	{ "EV_EOF_RDHUP_REGISTERED_READ", "", "LINUX_EPOLLRDHUP", "8192", "drop_bit no-local-src(EV_EOF_RDHUP_REGISTERED_READ)", "freebsd_to_linux" },
 };
 
 static const mldr_const_xlate_entry mldr_xlate_epoll_op[3] = {
@@ -88,7 +88,7 @@ static const mldr_const_xlate_entry mldr_xlate_futex_op[6] = {
 	{ "LINUX_FUTEX_WAKE", "1", "UMTX_OP_WAKE_PRIVATE", "", "error(ENOSYS)", "linux_to_freebsd" },
 	{ "LINUX_FUTEX_WAIT_BITSET", "9", "UMTX_OP_WAIT_UINT_PRIVATE", "", "error(ENOSYS)", "linux_to_freebsd" },
 	{ "LINUX_FUTEX_WAKE_BITSET", "10", "UMTX_OP_WAKE_PRIVATE", "", "error(ENOSYS)", "linux_to_freebsd" },
-	{ "LINUX_FUTEX_PRIVATE_FLAG", "128", "masked_from_op", "", "drop_bit", "linux_to_freebsd" },
+	{ "LINUX_FUTEX_PRIVATE_FLAG", "128", "masked_from_op", "", "drop_bit no-local-src(masked_from_op)", "linux_to_freebsd" },
 	{ "LINUX_FUTEX_CLOCK_REALTIME", "256", "CLOCK_REALTIME", "", "passthrough", "linux_to_freebsd" },
 };
 
@@ -248,7 +248,7 @@ static const mldr_const_xlate_entry mldr_xlate_signal[37] = {
 	{ "SIGSEGV", "", "", "", "none", "freebsd_to_linux" },
 	{ "SIGSYS", "", "", "", "none", "freebsd_to_linux" },
 	{ "SIGABRT", "", "", "", "none", "freebsd_to_linux" },
-	{ "SAT_RT_FIRST..SAT_RT_LAST", "65..126", "sat_registry_slot", "SAT_RT_SLOT0 + (signo - SAT_RT_FIRST)", "error(EINVAL)", "linux_to_freebsd" },
+	{ "SAT_RT_FIRST..SAT_RT_LAST", "65..126", "sat_registry_slot", "SAT_RT_SLOT0 + (signo - SAT_RT_FIRST)", "error(EINVAL) no-local-src(sat_registry_slot)", "linux_to_freebsd" },
 };
 
 static const mldr_const_xlate_entry mldr_xlate_sigprocmask_how[3] = {
@@ -404,7 +404,7 @@ static const mldr_const_xlate_entry mldr_xlate_syscall_nr[129] = {
 };
 
 static const mldr_const_xlate_entry mldr_xlate_timerfd_flag[1] = {
-	{ "LINUX_TFD_TIMER_ABSTIME", "1", "abstime_to_delay", "", "error(EINVAL)", "linux_to_freebsd" },
+	{ "LINUX_TFD_TIMER_ABSTIME", "1", "abstime_to_delay", "", "error(EINVAL) no-local-src(abstime_to_delay)", "linux_to_freebsd" },
 };
 
 static const mldr_const_xlate_entry mldr_xlate_ucontext_field[21] = {
