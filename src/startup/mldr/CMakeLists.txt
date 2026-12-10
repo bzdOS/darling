@@ -37,6 +37,19 @@ endif()
 target_compile_options(mldr PRIVATE -pthread)
 target_link_options(mldr PRIVATE -pthread)
 
+# const-schema: the translation tables are generated from ONE schema
+# (build-freebsd/const-schema/const-schema.toml). This fails the build when the
+# committed generated header differs from the schema render, or when a
+# dst-side constant disagrees with the platform headers (/usr/include).
+find_package(Python3 QUIET COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+	add_custom_target(const_schema_check ALL
+		COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/build-freebsd/const-schema/gen-from-schema.py --check
+		COMMENT "Verifying mldr constant tables against const-schema.toml"
+		VERBATIM)
+	add_dependencies(mldr const_schema_check)
+endif()
+
 target_link_libraries(mldr PRIVATE -lrt -ldl mldr_dserver_rpc -lm)
 
 install(TARGETS mldr DESTINATION libexec/darling/usr/libexec/darling)
