@@ -152,6 +152,15 @@ while read -r name gitlink asha nfiles; do
 			if git -C "$d" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
 				if ! git -C "$d" cat-file -e "${gitlink}^{commit}" >/dev/null 2>&1; then
 					git -C "$SRC" -c protocol.file.allow=always submodule update --init --force -- "$gr_relp" >/dev/null 2>&1 || true
+					# still absent: fetch the pinned sha straight from the mirror (or the
+					# submodule's upstream) into its own object base, so the reset below has a tree
+					if ! git -C "$d" cat-file -e "${gitlink}^{commit}" >/dev/null 2>&1; then
+						for _gsrc in "${SUBMODULE_MIRROR_SRC:-}/.git/modules/$gr_relp" "$(git -C "$d" config --get remote.origin.url 2>/dev/null)"; do
+							[ -n "$_gsrc" ] || continue
+							git -C "$d" -c protocol.file.allow=always fetch -q --no-tags "$_gsrc" "$gitlink" >/dev/null 2>&1 || continue
+							git -C "$d" cat-file -e "${gitlink}^{commit}" >/dev/null 2>&1 && break
+						done
+					fi
 				fi
 				# discard stale/patched tracked content and materialize the recorded gitlink
 				git -C "$d" reset --hard "$gitlink" >/dev/null 2>&1 || true
