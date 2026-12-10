@@ -221,6 +221,13 @@ rc=0
 # Run gitdir repair before snapshot restore (idempotent)
 gitdir_repair
 submodule_gitdir_guard || rc=1
+
+# Collect submodule names that have patches in the series (exclude ../.. which is main repo)
+PATCHED_SUBMODULES=""
+if [ -f "$BF/patches/series" ]; then
+	PATCHED_SUBMODULES=$(grep -v '^#' "$BF/patches/series" | awk '$1 != "../.." {print $1}' | sort -u | tr '\n' ' ')
+fi
+
 while read -r name gitlink asha nfiles; do
 	case "$name" in ''|'#'*) continue ;; esac
 	d="$EXT/$name"
@@ -252,39 +259,47 @@ while read -r name gitlink asha nfiles; do
 		fi
 		# 2) No usable tar: reset stale/patched worktree content from git to the recorded
 		#    gitlink, using local objects or the file-transport mirror (same sources as gitdir_repair)
+		#    Skip git reset for submodules that have patches - they need the tar archive
+		#    because the manifest expects patched content, not the bare gitlink.
 		if [ "$restored" = "0" ]; then
-			gr_relp="src/external/$name"
-			if ! git -C "$d" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-				if [ -n "$SUBMODULE_MIRROR_SRC" ] && [ -d "$SUBMODULE_MIRROR_SRC/.git/modules/$gr_relp" ]; then
-					mkdir -p "$(dirname "$SRC/.git/modules/$gr_relp")"
-					if [ ! -e "$SRC/.git/modules/$gr_relp/HEAD" ]; then
-						rm -rf "$SRC/.git/modules/$gr_relp" 2>/dev/null || true
-						cp -R "$SUBMODULE_MIRROR_SRC/.git/modules/$gr_relp" "$SRC/.git/modules/$gr_relp" 2>/dev/null || true
+			case " $PATCHED_SUBMODULES " in *" $name "*)
+				echo "WARN $name (has patches, requires valid snapshot tar; skipping git reset fallback)"
+				;;
+			*)
+				gr_relp="src/external/$name"
+				if ! git -C "$d" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+					if [ -n "$SUBMODULE_MIRROR_SRC" ] && [ -d "$SUBMODULE_MIRROR_SRC/.git/modules/$gr_relp" ]; then
+						mkdir -p "$(dirname "$SRC/.git/modules/$gr_relp")"
+						if [ ! -e "$SRC/.git/modules/$gr_relp/HEAD" ]; then
+							rm -rf "$SRC/.git/modules/$gr_relp" 2>/dev/null || true
+							cp -R "$SUBMODULE_MIRROR_SRC/.git/modules/$gr_relp" "$SRC/.git/modules/$gr_relp" 2>/dev/null || true
+						fi
 					fi
-				fi
-				git -C "$SRC" -c protocol.file.allow=always submodule update --init --force -- "$gr_relp" >/dev/null 2>&1 || true
-			fi
-			if git -C "$d" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-				if ! git -C "$d" cat-file -e "${gitlink}^{commit}" >/dev/null 2>&1; then
 					git -C "$SRC" -c protocol.file.allow=always submodule update --init --force -- "$gr_relp" >/dev/null 2>&1 || true
-					# Still absent: fetch the pinned sha straight from the mirror (or the
-					# submodule's upstream) into its own object base, so the reset below has a tree
+				fi
+				if git -C "$d" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
 					if ! git -C "$d" cat-file -e "${gitlink}^{commit}" >/dev/null 2>&1; then
-						for _gsrc in "${SUBMODULE_MIRROR_SRC:-}/.git/modules/$gr_relp" "$(git -C "$d" config --get remote.origin.url 2>/dev/null)"; do
-							[ -n "$_gsrc" ] || continue
-							git -C "$d" -c protocol.file.allow=always fetch -q --no-tags "$_gsrc" "$gitlink" >/dev/null 2>&1 || continue
-							git -C "$d" cat-file -e "${gitlink}^{commit}" >/dev/null 2>&1 && break
-						done
+						git -C "$SRC" -c protocol.file.allow=always submodule update --init --force -- "$gr_relp" >/dev/null 2>&1 || true
+						# Still absent: fetch the pinned sha straight from the mirror (or the
+						# submodule's upstream) into its own object base, so the reset below has a tree
+						if ! git -C "$d" cat-file -e "${gitlink}^{commit}" >/dev/null 2>&1; then
+							for _gsrc in "${SUBMODULE_MIRROR_SRC:-}/.git/modules/$gr_relp" "$(git -C "$d" config --get remote.origin.url 2>/dev/null)"; do
+								[ -n "$_gsrc" ] || continue
+								git -C "$d" -c protocol.file.allow=always fetch -q --no-tags "$_gsrc" "$gitlink" >/dev/null 2>&1 || continue
+								git -C "$d" cat-file -e "${gitlink}^{commit}" >/dev/null 2>&1 && break
+							done
+						fi
+					fi
+					# Discard stale/patched tracked content and materialize the recorded gitlink
+					git -C "$d" reset --hard "$gitlink" >/dev/null 2>&1 || true
+					git -C "$d" checkout -f "$gitlink" >/dev/null 2>&1 || true
+					if git -C "$d" cat-file -e "${gitlink}^{commit}" >/dev/null 2>&1 && [ "$(git -C "$d" rev-parse HEAD 2>/dev/null)" = "$gitlink" ]; then
+						echo "GIT-RESET $name to gitlink $gitlink (content restored from git/mirror, no valid tar)"
+						restored=1
 					fi
 				fi
-				# Discard stale/patched tracked content and materialize the recorded gitlink
-				git -C "$d" reset --hard "$gitlink" >/dev/null 2>&1 || true
-				git -C "$d" checkout -f "$gitlink" >/dev/null 2>&1 || true
-				if git -C "$d" cat-file -e "${gitlink}^{commit}" >/dev/null 2>&1 && [ "$(git -C "$d" rev-parse HEAD 2>/dev/null)" = "$gitlink" ]; then
-					echo "GIT-RESET $name to gitlink $gitlink (content restored from git/mirror, no valid tar)"
-					restored=1
-				fi
-			fi
+				;;
+		esac
 		fi
 		# 3) Terminal failure only when neither a valid tar nor git objects can restore content;
 		#    The original FAIL string is preserved for the empty-snapshot/unavailable-objects negative test
