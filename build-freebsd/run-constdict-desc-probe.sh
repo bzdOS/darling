@@ -37,7 +37,7 @@ PROBE_ARG="${2:-}"
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
 export PATH DARLING_SRC_DIR="$SRC" DARLING_OVERLAY="$OD" DARLING_BUILD_DIR="$BD"
 
-LOG="${BD}/constdict-desc-probe-$(date +%m%d-%H%M%S).log"
+LOG="${BD}/constdict-desc-probe.log"
 echo "LOG=$LOG"
 
 # Stop a leftover server BY PID: print what the pid is, then kill it.

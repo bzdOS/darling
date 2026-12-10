@@ -15,7 +15,7 @@ clang -target x86_64-apple-macos10.12 -nostdinc -D__DARWIN_ONLY_UNIX_CONFORMANCE
 	-I"$SRC/tests/vendor/fakesdk" -I"$SDK_FLAT/usr/include" -c "$SRC/tests/src/syscall482-probe.c" -o "$W/probe.o" &&
 ld64.lld -arch x86_64 -platform_version macos 10.12 10.12 -syslibroot "$OD" -Z -o "$SRC/tests/$T" "$W/probe.o" "$OD/usr/lib/libSystem.B.dylib" 2>"$W/link.err" \
 	|| { echo "$F0 bad=[build: $(tail -1 "$W/link.err")]"; exit 1; }
-LOG="$BD/syscall482-probe-$(date +%m%d-%H%M%S).log"
+LOG="$BD/syscall482-probe.log"
 . "$(dirname "$0")/probe-launch.sh"
 probe_launch "$LOG" "$WAIT" "S482-SUMMARY\|FATAL signal" sudo timeout -k 5 "$WAIT" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	$([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) "$BD/launch-dynamic"

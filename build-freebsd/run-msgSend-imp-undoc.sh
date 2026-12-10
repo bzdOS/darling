@@ -30,7 +30,7 @@ TEST="objc-msgSend-imp-undoc-macho"
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
 export PATH
 
-LOG="${BD}/msgSend-imp-undoc-$(date +%m%d-%H%M%S).log"
+LOG="${BD}/msgSend-imp-undoc.log"
 echo "LOG=$LOG"
 
 stop_server() {

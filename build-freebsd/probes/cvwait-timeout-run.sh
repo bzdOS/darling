@@ -10,7 +10,7 @@ PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
 [ -f "${SRC}/tests/cvwait-timeout-probe-macho" ] || { echo "FATAL: build it with probes/cvwait-timeout-build.sh" >&2; exit 2; }
 . "$(dirname "$0")/../series-guard.sh"; series_guard || exit 2
 XDG=$(mktemp -d /tmp/cvwait-timeout-xdg.XXXXXX); chmod 700 "$XDG"
-LOG="${BD}/cvwait-timeout-probe-$(date +%m%d-%H%M%S).log"
+LOG="${BD}/cvwait-timeout-probe.log"
 before=$(pgrep -x darlingserver | tr "\n" " ")
 ( sudo timeout -k 5 $((WAIT+30)) env XDG_RUNTIME_DIR="$XDG" "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
     "DARLING_TEST_BINARY=cvwait-timeout-probe-macho" DARLING_SMOKE_REFRESH=1 "${BD}/launch-dynamic" >"${LOG}" 2>&1 & )

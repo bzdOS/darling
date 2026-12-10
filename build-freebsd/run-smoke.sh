@@ -36,7 +36,7 @@ export PATH DARLING_SRC_DIR DARLING_OVERLAY DARLING_BUILD_DIR
 [ -f "${DARLING_BUILD_DIR}/launch-dynamic" ] || { echo "FATAL: ${DARLING_BUILD_DIR}/launch-dynamic missing" >&2; exit 1; }
 [ -f "${SRC}/tests/${TEST}" ] || { echo "FATAL: test binary ${SRC}/tests/${TEST} missing" >&2; exit 1; }
 
-LOG="${DARLING_BUILD_DIR}/smoke-${TEST}-$(date +%m%d-%H%M%S).log"
+LOG="${DARLING_BUILD_DIR}/smoke-${TEST}.log"
 
 # Only processes this script starts are stopped (by pid); pre-existing servers are left alone.
 DS_BEFORE=$(pgrep -x darlingserver | tr "\n" " ")

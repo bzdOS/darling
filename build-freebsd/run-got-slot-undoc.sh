@@ -29,7 +29,7 @@ TEST="objc-got-slot-undoc-macho"
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
 export PATH
 
-LOG="${BD}/got-slot-undoc-$(date +%m%d-%H%M%S).log"
+LOG="${BD}/got-slot-undoc.log"
 echo "LOG=$LOG"
 
 stop_server() {

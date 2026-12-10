@@ -17,7 +17,7 @@ clang -target x86_64-apple-macos10.12 -nostdinc -D__DARWIN_ONLY_UNIX_CONFORMANCE
 	-I"$SRC/tests/vendor/fakesdk" -I"$SDK_FLAT/usr/include" -c "$SRC/tests/src/sc-chrome-bind-probe.c" -o "$W/probe.o" &&
 ld64.lld -arch x86_64 -platform_version macos 10.12 10.12 -syslibroot "$OD" -Z -o "$SRC/tests/$T" "$W/probe.o" "$OD/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation" "$OD/usr/lib/IOKitExtras.dylib" "$OD/usr/lib/libobjc.A.dylib" "$OD/usr/lib/libicucore.A.dylib" "$OD/usr/lib/libSystem.B.dylib" 2>/dev/null \
 	|| { echo "SCBIND RESULT FAIL (build)"; exit 1; }
-LOG="$BD/sc-chrome-bind-check-$(date +%m%d-%H%M%S).log"
+LOG="$BD/sc-chrome-bind-check.log"
 . "$(dirname "$0")/probe-launch.sh"
 probe_launch "$LOG" "$WAIT" "SCBIND DONE\|FATAL signal" sudo timeout -k 5 120 env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	DARLING_SMOKE_REFRESH=1 "$BD/launch-dynamic"

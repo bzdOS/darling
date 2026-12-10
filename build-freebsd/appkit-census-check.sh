@@ -13,7 +13,7 @@ trap cleanup EXIT INT TERM HUP
 clang -target x86_64-apple-macos10.12 -O1 -w -ffreestanding -c "$SRC/tests/src/appkit-census-probe.c" -o "$W/akcprobe.o" &&
 ld64.lld -arch x86_64 -platform_version macos 10.12 10.12 -syslibroot "$OD" -Z -o "$SRC/tests/$T" "$W/akcprobe.o" "$OD/usr/lib/libSystem.B.dylib" "$OD/usr/lib/libobjc.A.dylib" -needed_library "$OD/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation" -needed_library "$OD/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation" -needed_library "$OD/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit" -needed_library "$OD/usr/lib/AppKitExtras.dylib" -needed_library "$OD/usr/lib/CoreFoundationExtras.dylib" -needed_library "$OD/usr/lib/FoundationExtras.dylib" -needed_library "$OD/usr/lib/UniformTypeIdentifiersExtras.dylib" 2>"$W/akcprobe.ld.err" \
 	|| { echo "AKC RESULT FAIL (build: compile or link error)"; exit 1; }
-LOG="$BD/appkit-census-check-$(date +%m%d-%H%M%S).log"
+LOG="$BD/appkit-census-check.log"
 . "$(dirname "$0")/probe-launch.sh"
 probe_launch "$LOG" "$WAIT" "AKC DONE\|FATAL signal" sudo timeout -k 5 120 env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	DARLING_SMOKE_REFRESH=1 DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks:private/ "$BD/launch-dynamic"

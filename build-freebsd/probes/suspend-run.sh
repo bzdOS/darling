@@ -48,8 +48,7 @@ FREEMB=$(( ($(sysctl -n vm.stats.vm.v_free_count) + $(sysctl -n vm.stats.vm.v_in
 [ "$FREEMB" -ge 6144 ] || { echo "$LABEL fail mem-${FREEMB}MiB"; exit 3; }
 SWP=$(swapinfo | awk '$1=="Total"{gsub("%","",$5); print $5}'); [ "${SWP:-100}" -lt 25 ] || { echo "$LABEL fail swap-${SWP}pct"; exit 3; }
 [ -f "${SRC}/tests/${BIN}" ] || { echo "FATAL: build it with probes/suspend-build.sh" >&2; exit 2; }
-TS=$(date +%m%d-%H%M%S)
-LOG="${BD}/suspend-${KIND}-${TS}.log"; DUMP="${BD}/suspend-${KIND}-${TS}.dump"
+LOG="${BD}/suspend-${KIND}.log"; DUMP="${BD}/suspend-${KIND}.dump"
 XR=$(mktemp -d /tmp/suspend-${KIND}-xdg.XXXXXX) || { echo "FATAL: mktemp" >&2; exit 2; }
 chmod 700 "$XR"
 XDG_RUNTIME_DIR="$XR" WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman \

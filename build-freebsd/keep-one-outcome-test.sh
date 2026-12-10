@@ -30,10 +30,10 @@ fi
 
 # --- 2. --apply-check on a fake tree: removable candidate -> ok, and nothing is deleted
 R="$T/fake"; mkdir -p "$R/build" "$R/backup"
-echo x >"$R/build/stale.log"; touch -t 202001010000 "$R/build/stale.log"
+echo x >"$R/build/stale.png"; touch -t 202001010000 "$R/build/stale.png"
 out=$(KEEPONE_ROOT="$R" sh "$HERE/keep-one-check.sh" --apply-check 2>/dev/null); rc=$?
 [ $rc = 0 ] && case "$out" in "KEEP-ONE apply-check ok paths=1") true;; *) false;; esac; ck applycheck-ok $?
-[ -f "$R/build/stale.log" ]; ck applycheck-deletes-nothing $?
+[ -f "$R/build/stale.png" ]; ck applycheck-deletes-nothing $?
 
 # --- 3. the three gate outcomes, --apply-check stubbed
 GATE_DIR="$HERE"

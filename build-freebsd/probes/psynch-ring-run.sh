@@ -14,8 +14,7 @@ WAIT="${1:-180}"
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
 [ -f "${SRC}/tests/psynch-ring-probe-macho" ] || { echo "FATAL: build it with probes/psynch-ring-build.sh" >&2; exit 2; }
 . "$(dirname "$0")/../series-guard.sh"; series_guard || exit 2
-TS=$(date +%m%d-%H%M%S)
-LOG="${BD}/psynch-ring-probe-${TS}.log"; DUMP="${BD}/psynch-ring-probe-${TS}.dump"
+LOG="${BD}/psynch-ring-probe.log"; DUMP="${BD}/psynch-ring-probe.dump"
 before=$(pgrep -x darlingserver | tr "\n" " ")
 ( sudo timeout -k 5 $((WAIT+30)) env DSERVER_PSYNCH_RING=1 DSERVER_PSYNCH_RING_SIZE=16384 "DSERVER_PSYNCH_RING_CLASSES=${PSYNCH_RING_CLASSES:-7}" "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
     "DARLING_TEST_BINARY=psynch-ring-probe-macho" $([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) "${BD}/launch-dynamic" >"${LOG}" 2>&1 & )

@@ -24,7 +24,7 @@ ld64.lld -arch x86_64 -platform_version macos 10.12 10.12 -syslibroot "$OD" -Z -
 	"$OD/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation" "$OD/usr/lib/libobjc.A.dylib" \
 	"$OD/usr/lib/libicucore.A.dylib" "$OD/usr/lib/libSystem.B.dylib" $(cat "$W/const-objc-table.h.libs") 2>/dev/null \
 	|| { echo "CONST-OBJC-VERDICT FAIL n=0 bad=1 [build]"; exit 1; }
-LOG="$BD/const-objc-check-$(date +%m%d-%H%M%S).log"
+LOG="$BD/const-objc-check.log"
 . "$(dirname "$0")/probe-launch.sh"
 probe_launch "$LOG" "$WAIT" "CONSTOBJC DONE\|FATAL signal" sudo timeout -k 5 "$WAIT" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	DARLING_SMOKE_REFRESH=1 DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks:private/etc "$BD/launch-dynamic"

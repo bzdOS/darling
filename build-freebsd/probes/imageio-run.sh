@@ -28,7 +28,7 @@ ld64.lld -arch x86_64 -platform_version macos 10.12 10.12 -syslibroot "$OD" -Z -
 	"$OD/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation" "$OD/usr/lib/libobjc.A.dylib" \
 	"$OD/usr/lib/libicucore.A.dylib" "$OD/usr/lib/libSystem.B.dylib" 2>"$W/link.err" \
 	|| { echo "$F1 [build: $(tail -1 "$W/link.err")]"; echo "$F2 [build]"; exit 1; }
-LOG="$BD/imageio-probe-$(date +%m%d-%H%M%S).log"
+LOG="$BD/imageio-probe.log"
 {	echo "PROVENANCE git_head=$(cd "$SRC" 2>/dev/null && git rev-parse HEAD 2>/dev/null || echo unknown) onyx2d_overlay=$(md5 -q "$OD/System/Library/PrivateFrameworks/Onyx2D.framework/Versions/A/Onyx2D" 2>/dev/null || echo unknown)"
 	[ -n "$PNGGOUT" ] && echo "$PNGGOUT" | sed 's/^/PROVENANCE /'
 } > "$LOG"

@@ -4,8 +4,8 @@
 # Env: DARLING_SRC_DIR DARLING_OVERLAY DARLING_BUILD_DIR; PROBE_TRAP_LOG=1 turns the guest trap log on.
 # PROBE_EXTRA_ENV="A=1 B=2" adds env to the guest run. PROBE_BINARY=<tests/ name> runs another probe binary.
 # PROBE_SERVER_LOG=<level> (or CHROME_SR_SERVER_LOG) starts darlingserver with DSERVER_LOG_LEVEL=<level> and saves
-# its log as PREFIX-<MMDD-HHMMSS>-dserver.txt (last 100 MB) for a failed run only, to catch the server dropping its socket (-111).
-# Logs: $DARLING_BUILD_DIR/PREFIX-<MMDD-HHMMSS>.log (the <kind>-MMDD-HHMMSS form keep-one-check.sh counts as probe logs), never overwritten. A run without GUEST-EXEC (never reached the
+# its log as PREFIX-dserver.txt (last 100 MB) for a failed run only, to catch the server dropping its socket (-111).
+# Logs: $DARLING_BUILD_DIR/PREFIX.log, overwritten on each run. A run without GUEST-EXEC (never reached the
 # guest, e.g. slow staging) is INVALID and not counted. One line per run, then a SUMMARY line.
 # A timed-out run (rc 124/137) is counted as one of two different events (the "progress=" value is not a
 # liveness signal; it stays 0 in passing runs): stall_progress0 when the guest wrote nothing (no new
@@ -43,16 +43,15 @@ KT=; [ -n "$PROBE_KTRACE" ] && KT="ktrace -i -t cs -f $DARLING_BUILD_DIR/$P-ktr.
 . "$DARLING_SRC_DIR/build-freebsd/dserver-prefix.sh"
 ok=0; bad=0; valid=0; i=1; th=0; st=0; STALL=${PROBE_STALL_S:-60}
 while [ $valid -lt "$N" ] && [ $i -le $((N*3)) ]; do
-	STAMP=$(date +%m%d-%H%M%S); LOG=$DARLING_BUILD_DIR/$P-$STAMP.log
-	[ -e "$LOG" ] && { echo "exists $LOG"; exit 1; }
+	LOG=$DARLING_BUILD_DIR/$P.log
 	dsp_new || exit 1
 	START=$(date +%s)
 	# Host-state snapshot of a stalled guest process (before the timeout kill): when the run log has been quiet for PROBE_SNAP_S seconds
 	# (default 30) the watcher writes procstat -kk / -t and ps -H of every guest process (match: the probe binary name) to
-	# PREFIX-<stamp>-procstat.txt, once. It shows whether the whole process is stopped (SIGSTOP, task_suspend hitting the wrong thread) or
+	# PREFIX-procstat.txt, once. It shows whether the whole process is stopped (SIGSTOP, task_suspend hitting the wrong thread) or
 	# where each thread sits (kernel wait channel, sigsuspend). Nothing is written when the log never goes quiet.
-	SNAP="$DARLING_BUILD_DIR/$P-$STAMP-procstat.txt"
-	GONE="$DARLING_BUILD_DIR/$P-$STAMP-srvgone.txt"
+	SNAP="$DARLING_BUILD_DIR/$P-procstat.txt"
+	GONE="$DARLING_BUILD_DIR/$P-srvgone.txt"
 	( _sp=
 	  while :; do
 		sleep 2
@@ -116,28 +115,28 @@ while [ $valid -lt "$N" ] && [ $i -le $((N*3)) ]; do
 	case "$rc" in 0) r0=$((r0+1));; 3) r3=$((r3+1));; 124) r124=$((r124+1));; 137) r137=$((r137+1));; *) rx=$((rx+1));; esac
 	# The server's stderr is inherited by the run log: on a failed run keep its own lines (exit messages, lifetime pipe) next to it
 	if [ "$rc" != 0 ]; then
-		grep -a '^darlingserver\|Server exited\|lifetime pipe\|^\[dserver\|^dserver' "$LOG" > "$DARLING_BUILD_DIR/$P-$STAMP-server-stderr.txt" 2>/dev/null
-		[ -s "$DARLING_BUILD_DIR/$P-$STAMP-server-stderr.txt" ] || echo "(no server stderr lines in the run log)" > "$DARLING_BUILD_DIR/$P-$STAMP-server-stderr.txt"
+		grep -a '^darlingserver\|Server exited\|lifetime pipe\|^\[dserver\|^dserver' "$LOG" > "$DARLING_BUILD_DIR/$P-server-stderr.txt" 2>/dev/null
+		[ -s "$DARLING_BUILD_DIR/$P-server-stderr.txt" ] || echo "(no server stderr lines in the run log)" > "$DARLING_BUILD_DIR/$P-server-stderr.txt"
 	fi
 	# server log only for a failed run (rc != 0): a passing run's log is never written, so it costs no disk.
 	# PROBE_SERVER_LOG_HEAD=1: also the first 100 MB (start of a suspend/resume loop the tail has lost); the whole log from the start is always saved as -dserver-full.txt (cap PROBE_SERVER_LOG_MAX)
 	if [ -n "$SL" ] && [ "$rc" != 0 ]; then
-		/usr/local/bin/sudo -n tail -c 100000000 "$DARLING_PREFIX/private/var/log/dserver.log" > "$DARLING_BUILD_DIR/$P-$STAMP-dserver.txt" 2>/dev/null
+		/usr/local/bin/sudo -n tail -c 100000000 "$DARLING_PREFIX/private/var/log/dserver.log" > "$DARLING_BUILD_DIR/$P-dserver.txt" 2>/dev/null
 		# the whole log from its start (up to PROBE_SERVER_LOG_MAX bytes, default 1000000000): the start of a stuck thread
 		# (its checkin) is not in the 100 MB tail
-		/usr/local/bin/sudo -n head -c "${PROBE_SERVER_LOG_MAX:-1000000000}" "$DARLING_PREFIX/private/var/log/dserver.log" > "$DARLING_BUILD_DIR/$P-$STAMP-dserver-full.txt" 2>/dev/null
-		[ -n "$PROBE_SERVER_LOG_HEAD" ] && /usr/local/bin/sudo -n head -c 100000000 "$DARLING_PREFIX/private/var/log/dserver.log" > "$DARLING_BUILD_DIR/$P-$STAMP-dserver-head.txt" 2>/dev/null
+		/usr/local/bin/sudo -n head -c "${PROBE_SERVER_LOG_MAX:-1000000000}" "$DARLING_PREFIX/private/var/log/dserver.log" > "$DARLING_BUILD_DIR/$P-dserver-full.txt" 2>/dev/null
+		[ -n "$PROBE_SERVER_LOG_HEAD" ] && /usr/local/bin/sudo -n head -c 100000000 "$DARLING_PREFIX/private/var/log/dserver.log" > "$DARLING_BUILD_DIR/$P-dserver-head.txt" 2>/dev/null
 	fi
 	# PROBE-HANG or timeout: one HANG-CLASS line per thread from the diag ring (needs DSERVER_DIAG_RING in PROBE_EXTRA_ENV):
 	# saved_reply=yes is livelock kind A, saved_reply=no kind B. Appended to the run log, before the prefix is reaped.
 	RING="$DARLING_PREFIX/private/var/log/dserver-diag-ring.bin"
-	# Every run with a ring: keep it as PREFIX-<stamp>-ring.bin and append a RING-COUNTS line (k8/k9 > 0: the ring is written).
+	# Every run with a ring: keep it as PREFIX-ring.bin and append a RING-COUNTS line (k8/k9 > 0: the ring is written).
 	if /usr/local/bin/sudo -n test -f "$RING"; then
-		/usr/local/bin/sudo -n cat "$RING" > "$DARLING_BUILD_DIR/$P-$STAMP-ring.bin" 2>/dev/null
-		python3 "$DARLING_SRC_DIR/build-freebsd/diag-ring-decode.py" --counts "$DARLING_BUILD_DIR/$P-$STAMP-ring.bin" >> "$LOG" 2>&1
+		/usr/local/bin/sudo -n cat "$RING" > "$DARLING_BUILD_DIR/$P-ring.bin" 2>/dev/null
+		python3 "$DARLING_SRC_DIR/build-freebsd/diag-ring-decode.py" --counts "$DARLING_BUILD_DIR/$P-ring.bin" >> "$LOG" 2>&1
 		# SUSPEND-BALANCE: every suspender round is either signalled (kind 5) or coalesced into a signal already in flight
 		# (kind 6): requested = signalled + coalesced must equal the rounds the suspender completed; resent = watchdog re-sends (kind 14)
-		python3 "$DARLING_SRC_DIR/build-freebsd/diag-ring-decode.py" --hang-class "$DARLING_BUILD_DIR/$P-$STAMP-ring.bin" 2>/dev/null | grep -a '^HANG-CLASS-SUSP-TOTAL' | head -1 \
+		python3 "$DARLING_SRC_DIR/build-freebsd/diag-ring-decode.py" --hang-class "$DARLING_BUILD_DIR/$P-ring.bin" 2>/dev/null | grep -a '^HANG-CLASS-SUSP-TOTAL' | head -1 \
 		  | awk -v rounds="$(sed -n 's/^suspender done rounds=\([0-9]*\).*/\1/p' "$LOG" | head -1)" '{ for (i = 1; i <= NF; i++) { split($i, kv, "="); v[kv[1]] = kv[2] }
 		      req = v["signalled5"] + v["held6"]; print "SUSPEND-BALANCE rounds=" (rounds == "" ? "none" : rounds) " signalled=" v["signalled5"] " coalesced=" v["held6"] " requested=" req " balanced=" ((rounds != "" && req == rounds) ? "yes" : "no") }' >> "$LOG"
 	fi
@@ -172,7 +171,7 @@ while [ $valid -lt "$N" ] && [ $i -le $((N*3)) ]; do
 		# durable one-line-per-run summary (keep-one never removes probe-summary.tsv)
 		PS=$DARLING_BUILD_DIR/probe-summary.tsv
 		[ -f "$PS" ] || printf 'stem\ttimestamp\trc\tclass\tsuspends\tSIGILL-DUP\tattach_windows\thanded_back_total\thanded_back_split\n' > "$PS"
-		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$P-$STAMP" "$(date +%Y-%m-%dT%H:%M:%S)" "$rc" "$v" \
+		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$P" "$(date +%Y-%m-%dT%H:%M:%S)" "$rc" "$v" \
 		  "$(sed -n 's/^sig-reentry-probe: suspends=\([0-9]*\).*/\1/p' "$LOG" | head -1)" \
 		  "$(sed -n 's/^\[sigill-dup\] dups=//p' "$LOG" | tail -1)" \
 		  "$(sed -n 's/^MEMACCESS-ATTACH windows=\([0-9]*\).*/\1/p' "$LOG" | head -1)" \

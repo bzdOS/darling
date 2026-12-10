@@ -15,7 +15,7 @@ trap cleanup EXIT INT TERM HUP
 clang -target x86_64-apple-macos10.12 -O1 -w -ffreestanding -c "$SRC/tests/src/sandbox-chrome-bind-probe.c" -o "$W/sbxprobe.o" &&
 ld64.lld -arch x86_64 -platform_version macos 10.12 10.12 -syslibroot "$OD" -Z -o "$SRC/tests/$T" "$W/sbxprobe.o" "$OD/usr/lib/libsandbox.1.dylib" "$OD/usr/lib/libSystem.B.dylib" 2>/dev/null \
 	|| { echo "SBXBIND RESULT FAIL (build: undefined sandbox symbol or compile error)"; exit 1; }
-LOG="$BD/sandbox-chrome-bind-check-$(date +%m%d-%H%M%S).log"
+LOG="$BD/sandbox-chrome-bind-check.log"
 . "$(dirname "$0")/probe-launch.sh"
 probe_launch "$LOG" "$WAIT" "SBXBIND DONE\|FATAL signal" sudo timeout -k 5 120 env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	DARLING_SMOKE_REFRESH=1 "$BD/launch-dynamic"

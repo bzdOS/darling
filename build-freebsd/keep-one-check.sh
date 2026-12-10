@@ -14,8 +14,8 @@
 # own pathname expansion (from build-freebsd/ the globs hit the probe sources and 12 phantom dirs appeared, 22.11).
 # Env: KEEPONE_ROOT (default: parent of DARLING_BUILD_DIR; one of the two is required)  KEEPONE_MAX_GB (default 14)
 #      KEEPONE_ALLOW  extra build/ dir names (space separated globs) that are not experiment dirs
-#      KEEPONE_ALLOW_FILES  extra top-level build/ file globs never candidates; a glob matching suspend-<kind>-<stamp>.log or .dump
-#                           (e.g. suspend-cv-1117-133903.*) protects that pair and it does not count toward the limit below
+#      KEEPONE_ALLOW_FILES  extra top-level build/ file globs never candidates; a glob matching suspend-<kind>.log or .dump
+#                           (e.g. suspend-cv.*) protects that pair and it does not count toward the limit below
 #      KEEPONE_SUSPEND_KEEP (default 3)  newest complete log+dump pairs kept per suspend-(rwlock|mutex|cv) kind; older ones are candidates
 # Checks:
 #  (series files under 1 KB are aborted starts and are not counted as series)
@@ -145,8 +145,8 @@ owner() {
 # inodes open in a live process on the build filesystem
 OPEN=" $(timeout 60 fstat -f "$B" 2>/dev/null | awk 'NR>1 && $6 ~ /^[0-9]+$/ {print $6}' | sort -u | tr '\n' ' ')"
 
-# probe runner logs and traces (run-*-probe.sh): <kind>-MMDD-HHMMSS.log, -ktrace.out and -ring.bin (diag ring); handled in 1d only
-is_probe() { printf '%s\n' "$1" | grep -Eq '^[a-z][a-z0-9-]*-[0-9]{4}-[0-9]{6}(\.log|-ktrace\.out|-ring\.bin|-dserver\.txt|-dserver-full\.txt|-dserver-head\.txt|-procstat\.txt|-srvgone\.txt|-server-stderr\.txt)$'; }
+# probe runner logs and traces (run-*-probe.sh): <kind>.log (or the old <kind>-MMDD-HHMMSS.log), -ktrace.out and -ring.bin (diag ring); handled in 1d only
+is_probe() { printf '%s\n' "$1" | grep -Eq '^[a-z][a-z0-9-]*(-[0-9]{4}-[0-9]{6})?(\.log|-ktrace\.out|-ring\.bin|-dserver\.txt|-dserver-full\.txt|-dserver-head\.txt|-procstat\.txt|-srvgone\.txt|-server-stderr\.txt)$'; }
 # Old sig-reentry-probe-run.sh naming (before <kind>-MMDD-HHMMSS): <prefix><run>-<i>.log and
 # <prefix><run>-<i>-dserver[-head].txt, for the runner prefixes used on this tree. All of them are probe candidates.
 PROBE_OLD_PREFIXES="cancelrpc abold abnew cnt sigre"
@@ -173,11 +173,11 @@ if [ -d "$B" ]; then
 	done >>"$T"
 fi
 
-# ---- 1b. suspend-(rwlock|mutex|cv) log+dump pairs: keep the newest $SKEEP complete pairs per kind (by stamp in the name) ----
+# ---- 1b. suspend-(rwlock|mutex|cv) log+dump pairs: keep the newest $SKEEP complete pairs per kind (by name) ----
 if [ -d "$B" ]; then
 	for k in rwlock mutex cv; do
 		_n=0
-		for st in $(cd "$B" && ls -p | grep -E "^suspend-$k-[0-9]+-[0-9]+\.(log|dump)\$" | sed -E 's/\.(log|dump)$//' | sort -ur); do
+		for st in $(cd "$B" && ls -p | grep -E "^suspend-$k\.(log|dump)\$" | sed -E 's/\.(log|dump)$//' | sort -ur); do
 			_k=0; set -f; for g in $KEEP_FILES; do case "$st.log" in $g) _k=1;; esac; case "$st.dump" in $g) _k=1;; esac; done; set +f
 			[ $_k = 1 ] && continue
 			if [ -f "$B/$st.log" ] && [ -f "$B/$st.dump" ]; then _n=$((_n+1)); [ $_n -le "$SKEEP" ] && continue; fi
@@ -204,11 +204,11 @@ if [ -d "$B" ]; then
 	done >>"$T"
 fi
 
-# ---- 1d. probe runner artifacts (<stem> = <kind>-MMDD-HHMMSS: .log, -ktrace.out, -ring.bin, -dserver.txt, -dserver-full.txt,
-# -dserver-head.txt, -procstat.txt). A diag ring is 128 MB, so the retention is by run, not by file:
+# ---- 1d. probe runner artifacts (<stem> = <kind>: .log, -ktrace.out, -ring.bin, -dserver.txt, -dserver-full.txt,
+# -dserver-head.txt, -procstat.txt, -srvgone.txt, -server-stderr.txt). A diag ring is 128 MB, so the retention is by run, not by file:
 #   - the newest KEEPONE_RECENT_RUNS (default 5) runs of ANY kind are never removed (all artifacts of the stem: log, ring,
 #     procstat, srvgone, server-stderr, ...), regardless of age or the rules below, which apply only beyond them. A run is a
-#     stem <kind>-MMDD-HHMMSS; "newest" is by its MMDD-HHMMSS part, not file mtime;
+#     stem <kind> (the old <kind>-MMDD-HHMMSS form is also recognized); "newest" is by file mtime, not by the name;
 #   - stems listed in KEEPONE_KEEP_STEMS (default "nw10-1122-002606": evidence kept on purpose) are always kept;
 #   - a FAILED run (its <stem>-dserver.txt or <stem>-procstat.txt exists) is kept for the newest KEEPONE_FAILED_KEEP (default 4) failed
 #     runs, older failed runs are candidates;
@@ -218,10 +218,11 @@ if [ -d "$B" ]; then
 	_seen=""; _dec=""; _fn=0; _kn=0
 	_keepstems="${KEEPONE_KEEP_STEMS-nw10-1122-002606}"
 	_failkeep="${KEEPONE_FAILED_KEEP:-4}"; _kindkeep="${KEEPONE_KINDS_KEEP:-8}"
-	# newest KEEPONE_RECENT_RUNS stems of any kind, by the MMDD-HHMMSS part of the stem
-	_recent=" $(cd "$B" && ls -p | grep -v / | while read -r _x; do is_probe "$_x" && printf '%s\n' "$_x"; done \
-		| sed -E 's/^(.*-([0-9]{4}-[0-9]{6}))(\.log|-ktrace\.out|-ring\.bin|-dserver(-full|-head)?\.txt|-procstat\.txt|-srvgone\.txt|-server-stderr\.txt)$/\2 \1/' \
-		| sort -u | sort -r | head -n "${KEEPONE_RECENT_RUNS:-5}" | cut -d' ' -f2 | tr '\n' ' ')"
+	# newest KEEPONE_RECENT_RUNS stems of any kind, by file mtime (newest first)
+	_recent=" $(cd "$B" && ls -t -p | grep -v / | while read -r _x; do is_probe "$_x" && printf '%s\n' "$_x"; done \
+		| sed -E 's/(\.log|-ktrace\.out|-ring\.bin|-dserver(-full|-head)?\.txt|-procstat\.txt|-srvgone\.txt|-server-stderr\.txt)$//' \
+		| awk '!seen[$0]++' \
+		| head -n "${KEEPONE_RECENT_RUNS:-5}" | tr '\n' ' ')"
 	for f in $(cd "$B" && ls -t -p | grep -v /); do
 		if is_probe_old "$f"; then
 			case "$OPEN" in *" $(stat -f %i "$B/$f") "*) continue;; esac

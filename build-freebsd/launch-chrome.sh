@@ -36,7 +36,7 @@ WAIT_SECS="${WAIT_SECS:-60}"
 #   for every candidate spelling of the framework path in one run).
 TEST_BIN="${TEST_BIN:-chrome-macho}"
 
-LOG="${BD}/smoke-chrome-$(date +%m%d-%H%M%S).log"
+LOG="${BD}/smoke-chrome.log"
 echo "LOG=$LOG"
 
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"

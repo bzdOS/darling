@@ -9,7 +9,7 @@
 SRC="${DARLING_SRC_DIR:?}"; BD="${DARLING_BUILD_DIR:?}"; OD="${DARLING_OVERLAY:?}"; WAIT="${1:-60}"
 export PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
 T=cg-databind-probe-macho
-LOG="$BD/cg-databind-probe-$(date +%m%d-%H%M%S).log"
+LOG="$BD/cg-databind-probe.log"
 [ -f "$SRC/tests/$T" ] || { echo "FATAL: build it with build-cg-databind-probe.sh" >&2; exit 2; }
 {
     echo "PROVENANCE git_head=$(git -C "$SRC" rev-parse HEAD) mldr_installed=$(md5 -q /usr/local/libexec/darling/usr/libexec/darling/mldr 2>/dev/null) mldr_build=$(md5 -q "$BD/dserver/mldr-real/mldr") src=$SRC bd=$BD ovl=$OD"

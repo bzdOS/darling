@@ -9,7 +9,7 @@ WAIT="${1:-120}"
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
 [ -f "${SRC}/tests/ulock-noerrno-probe-macho" ] || { echo "FATAL: build it with build-ulock-noerrno-probe.sh" >&2; exit 2; }
 . "$(dirname "$0")/series-guard.sh"; series_guard || exit 2
-LOG="${BD}/ulock-noerrno-probe-$(date +%m%d-%H%M%S).log"
+LOG="${BD}/ulock-noerrno-probe.log"
 # PROVENANCE header, by content not position (the stage and the server may print before it is
 # greped): the run must be traceable to the tree and the overlay it executed; without it a stale
 # overlay is indistinguishable from the branch's code.

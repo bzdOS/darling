@@ -15,7 +15,7 @@ PATH="/usr/local/bin/:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PAT
 . "$(dirname "$0")/series-guard.sh"; series_guard || exit 2
 . "${SRC}/build-freebsd/dserver-prefix.sh"
 dsp_new || exit 2
-LOG="${BD}/dserver-survive-probe-$(date +%m%d-%H%M%S).log"
+LOG="${BD}/dserver-survive-probe.log"
 : > "$LOG"
 n=0; nbad=0; bad=""
 chk() { n=$((n+1)); if [ "$2" = ok ]; then :; else nbad=$((nbad+1)); bad="${bad}$1,"; fi; echo "SURVIVE-T $1 $2 $3" >> "$LOG"; }

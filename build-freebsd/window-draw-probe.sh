@@ -43,7 +43,7 @@ SWAYPID=$!
 i=0; while [ ! -S "$XR/wayland-1" ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
 WD=$(ls "$XR" | grep -E "^wayland-[0-9]+$" | head -1)
 [ -n "$WD" ] || { kill $SWAYPID; rm -rf "$RUN"; fail "sway did not start"; }
-LOG=$BD/window-draw-probe-$(date +%m%d-%H%M%S).log; PNG=${LOG%.log}.png; rm -f "$LOG" "$PNG"
+LOG=$BD/window-draw-probe.log; PNG=${LOG%.log}.png; rm -f "$LOG" "$PNG"
 . "$(dirname "$0")/probe-launch.sh"
 probe_sweep_run_dirs
 : > "$LOG"

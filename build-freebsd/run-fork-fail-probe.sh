@@ -10,7 +10,7 @@ WAIT="${1:-60}"
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
 [ -f "${SRC}/tests/fork-fail-probe-macho" ] || { echo "FATAL: build it with build-fork-fail-probe.sh" >&2; exit 2; }
 . "$(dirname "$0")/series-guard.sh"; series_guard || exit 2
-LOG="${BD}/fork-fail-probe-$(date +%m%d-%H%M%S).log"
+LOG="${BD}/fork-fail-probe.log"
 before=$(pgrep -x darlingserver | tr "\n" " ")
 # PROBE_KTRACE=<points> (letters only, e.g. cnf): trace the launcher and every guest process inside sudo
 KT=; [ -n "${PROBE_KTRACE:-}" ] && KT="ktrace -i -t ${PROBE_KTRACE} -f ${LOG%.log}-ktrace.out"

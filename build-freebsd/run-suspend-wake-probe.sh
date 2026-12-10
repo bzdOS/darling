@@ -14,7 +14,7 @@ if [ -z "$DARLING_LOCK_HELD" ]; then
     rc=$?; [ $rc -eq 75 ] && { echo "SUSPEND-WAKE-VERDICT fail n=0 stalls=0 (lock busy)"; exit 2; }
     exit $rc
 fi
-LOG="${BD}/suspend-wake-probe-$(date +%m%d-%H%M%S).log"
+LOG="${BD}/suspend-wake-probe.log"
 before=$(pgrep -x darlingserver | tr "\n" " ")
 ( sudo timeout -k 5 $((WAIT+30)) env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
     "DARLING_TEST_BINARY=suspend-wake-probe-macho" DARLING_SMOKE_REFRESH=1 ${PROBE_ENV} \

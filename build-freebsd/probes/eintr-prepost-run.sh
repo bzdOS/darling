@@ -26,8 +26,7 @@ FREEMB=$(( ($(sysctl -n vm.stats.vm.v_free_count) + $(sysctl -n vm.stats.vm.v_in
 [ "$FREEMB" -ge 6144 ] || { echo "EINTR-PREPOST-VERDICT fail mem-${FREEMB}MiB"; exit 3; }
 SWP=$(swapinfo | awk '$1=="Total"{gsub("%","",$5); print $5}'); [ "${SWP:-100}" -lt 25 ] || { echo "EINTR-PREPOST-VERDICT fail swap-${SWP}pct"; exit 3; }
 [ -f "${SRC}/tests/eintr-prepost-probe-macho" ] || { echo "FATAL: build it with probes/eintr-prepost-build.sh" >&2; exit 2; }
-TS=$(date +%m%d-%H%M%S)
-LOG="${BD}/eintr-prepost-${TS}.log"; DUMP="${BD}/eintr-prepost-${TS}.dump"
+LOG="${BD}/eintr-prepost.log"; DUMP="${BD}/eintr-prepost.dump"
 before=$(pgrep -x darlingserver | tr "\n" " ")
 ( sudo timeout -k 5 $((WAIT+60)) env DSERVER_PSYNCH_RING=1 "DSERVER_PSYNCH_RING_SIZE=${PSYNCH_RING_SIZE:-65536}" "DSERVER_PSYNCH_RING_CLASSES=${PSYNCH_RING_CLASSES:-1}" "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
     "DARLING_TEST_BINARY=eintr-prepost-probe-macho" DARLING_SMOKE_REFRESH=1 "${BD}/launch-dynamic" >"${LOG}" 2>&1 & )
