@@ -63,16 +63,52 @@ if [ "$CHECK" = 0 ] && [ -z "$SNAP" ]; then
 	exit 2
 fi
 
+# START_GITLINK_FETCH
+# Contract: makes the gitlink commit $2 of submodule $1 readable by setting GITLINK_OBJDIR
+# (exported: git archive below runs with it as GIT_OBJECT_DIRECTORY). Looks in the submodule's
+# own object base first; when the commit is absent there, fetches it from the local mirror
+# ($SUBMODULE_MIRROR_SRC/.git/modules/src/external/<name>, file transport) or from the submodule's
+# own upstream URL, into a temporary object repository shared with the submodule's base
+# (GIT_ALTERNATE_OBJECT_DIRECTORIES). FAIL is reserved for "no source has the object".
+# input:  $1 submodule name, $2 gitlink sha
+# output: 0 when readable (GITLINK_OBJDIR set), 1 with a FAIL line otherwise
+# sideEffects: writes only under a mktemp dir in $TMPDIR
+gitlink_objects() {
+	_gn=$1; _gs=$2
+	GITLINK_OBJDIR=""
+	_gd="$EXT/$_gn"
+	if git -C "$_gd" cat-file -e "${_gs}^{commit}" 2>/dev/null; then return 0; fi
+	_gtmp=$(mktemp -d "${TMPDIR:-/tmp}/gitlink-obj.XXXXXX") || { echo "FAIL $_gn (mktemp)"; return 1; }
+	git init -q --bare "$_gtmp/repo" >/dev/null 2>&1 || { rm -rf "$_gtmp"; echo "FAIL $_gn (git init)"; return 1; }
+	_galt="$(git --git-dir="$_gd/.git" rev-parse --git-path objects 2>/dev/null)"
+	for _gsrc in "${SUBMODULE_MIRROR_SRC:-}/.git/modules/src/external/$_gn" "$(git -C "$_gd" config --get remote.origin.url 2>/dev/null)"; do
+		[ -n "$_gsrc" ] || continue
+		if GIT_OBJECT_DIRECTORY="$_gtmp/repo/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$_galt" \
+		   git -C "$_gtmp/repo" -c protocol.file.allow=always fetch -q --no-tags "$_gsrc" "$_gs" 2>/dev/null; then
+			if GIT_OBJECT_DIRECTORY="$_gtmp/repo/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$_galt" git cat-file -e "${_gs}^{commit}" 2>/dev/null; then
+				GITLINK_OBJDIR="$_gtmp/repo/objects"
+				export GITLINK_OBJDIR
+				return 0
+			fi
+		fi
+	done
+	rm -rf "$_gtmp"
+	echo "FAIL $_gn (gitlink $_gs not in objects and no mirror/upstream source has it)"
+	return 1
+}
+# END_GITLINK_FETCH
+
 # START_BUILD_LOCKED_TREE
 # Contract: materializes the locked tree of submodule $1 at gitlink $2 into $3:
-# git archive of the commit, then every series patch for that submodule in series order.
+# git archive of the commit (from its own objects or the fetched gitlink objects), then every
+# series patch for that submodule in series order.
 # input:  $1 submodule name, $2 gitlink, $3 empty scratch dir
 # output: 0 when the tree is complete, 1 (with a reason on stdout) otherwise
-# sideEffects: writes only inside $3
+# sideEffects: writes only inside $3 (object fetch: see gitlink_objects)
 build_locked_tree() {
 	_n=$1; _gl=$2; _w=$3
-	git -C "$EXT/$_n" cat-file -e "${_gl}^{commit}" 2>/dev/null || { echo "FAIL $_n (gitlink $_gl not in objects)"; return 1; }
-	git -C "$EXT/$_n" archive "$_gl" | tar -x -C "$_w" || { echo "FAIL $_n (git archive extract)"; return 1; }
+	gitlink_objects "$_n" "$_gl" || return 1
+	GIT_OBJECT_DIRECTORY="$GITLINK_OBJDIR" git -C "$EXT/$_n" archive "$_gl" | tar -x -C "$_w" || { echo "FAIL $_n (git archive extract)"; return 1; }
 	while read -r _sub _pt; do
 		case "$_sub" in ''|'#'*|'../..') continue ;; esac
 		[ "$_sub" = "$_n" ] || continue
