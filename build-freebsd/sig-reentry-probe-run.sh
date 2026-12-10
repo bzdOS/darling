@@ -146,6 +146,12 @@ while [ $valid -lt "$N" ] && [ $i -le $((N*3)) ]; do
 			/usr/local/bin/sudo -n cat "$RING" | python3 "$DARLING_SRC_DIR/build-freebsd/diag-ring-decode.py" --hang-class /dev/stdin >> "$LOG" 2>&1
 		else echo "HANG-CLASS none (no diag ring; set DSERVER_DIAG_RING)" >> "$LOG"; fi
 	fi
+	# the built-tree stage also stages launchd at the vchroot-expanded
+	# copy of the prefix (overlay/tmp is a symlink to overlay/private/tmp);
+	# remove it while the prefix is still set, before dsp_reap clears it
+	if [ "$DARLING_BUILT_TREE" = "1" ] && [ -n "$DARLING_VCHROOT" ]; then
+		/usr/local/bin/sudo -n rm -rf "$DARLING_VCHROOT$DARLING_PREFIX"
+	fi
 	dsp_reap
 	d=$(( $(date +%s) - START ))
 	if ! grep -aq 'GUEST-EXEC' "$LOG"; then
