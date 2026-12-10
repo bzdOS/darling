@@ -770,17 +770,22 @@ static void mldr_cmsg_convert(void *ctl, size_t total, int to_bsd)
 static long
 mldr_open_flags_linux_to_freebsd(long linux_flags)
 {
+    /* START_OPEN_FLAG_XLATE
+     * contract: the flag pairs come from the const-schema table
+     * mldr_xlate_open_flag (one schema, const-schema.toml). Each pair is a bit:
+     * when the guest set the Linux bit, the FreeBSD bit is added to the result.
+     * The access mode (low two bits) passes through unchanged. */
     long freebsd_flags = linux_flags & 0x3; /* O_RDONLY/O_WRONLY/O_RDWR */
+    const mldr_const_xlate_entry *e;
+    size_t i;
 
-    if (linux_flags & LINUX_O_CREAT)     freebsd_flags |= O_CREAT;
-    if (linux_flags & LINUX_O_EXCL)      freebsd_flags |= O_EXCL;
-    if (linux_flags & LINUX_O_TRUNC)     freebsd_flags |= O_TRUNC;
-    if (linux_flags & LINUX_O_APPEND)    freebsd_flags |= O_APPEND;
-    if (linux_flags & LINUX_O_NONBLOCK)  freebsd_flags |= O_NONBLOCK;
-    if (linux_flags & LINUX_O_DIRECTORY) freebsd_flags |= O_DIRECTORY;
-    if (linux_flags & LINUX_O_CLOEXEC)   freebsd_flags |= O_CLOEXEC;
-
+    for (i = 0; i < sizeof(mldr_xlate_open_flag) / sizeof(mldr_xlate_open_flag[0]); i++) {
+        e = &mldr_xlate_open_flag[i];
+        if ((linux_flags & mldr_xlate_src_value(e)) != 0)
+            freebsd_flags |= mldr_xlate_dst_value(e);
+    }
     return freebsd_flags;
+    /* END_OPEN_FLAG_XLATE */
 }
 
 /*
@@ -844,8 +849,8 @@ mldr_clockid_linux_to_freebsd(long linux_clockid)
 
     for (i = 0; i < sizeof(mldr_xlate_clockid) / sizeof(mldr_xlate_clockid[0]); i++) {
         e = &mldr_xlate_clockid[i];
-        if (strtol(e->src_value, NULL, 0) == linux_clockid)
-            return e->dst_value[0] ? strtol(e->dst_value, NULL, 0) : -1;
+        if (mldr_xlate_src_value(e) == linux_clockid)
+            return mldr_xlate_dst_value(e);
     }
     return -1;
     /* END_CLOCKID_XLATE */

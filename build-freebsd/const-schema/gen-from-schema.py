@@ -33,14 +33,17 @@ HEADER = """\
  * Do not edit by hand: change the schema and re-run the generator.
  */
 
-/* One translated constant pair. Values are kept as the schema wrote them:
- * a decimal literal, a header constant name, or "" when that side has no value
- * (one-way record, e.g. a bit only FreeBSD has). */
+/* One translated constant pair. A numeric schema value is emitted as the
+ * integer field (the compiler folds it); a symbolic value (a header name or
+ * an expression) is kept as text in the matching *_expr field, with the
+ * integer field 0. */
 typedef struct {
 \tconst char *src_const;
-\tconst char *src_value;
+\tlong src_value;
+\tconst char *src_expr;
 \tconst char *dst_const;
-\tconst char *dst_value;
+\tlong dst_value;
+\tconst char *dst_expr;
 \tconst char *fallback;
 \tconst char *direction;
 } mldr_const_xlate_entry;
@@ -98,14 +101,14 @@ def group_by_domain(entries):
     return doms
 
 
-def c_int(v):
-    """A schema value as a C string literal: integers as decimal text, names
-    kept verbatim, empty stays empty (one-way record: no value on that side)."""
-    if v == "" or v is None:
-        return '""'
+def c_value(v):
+    """(integer field, expression field) for one schema value: a number goes
+    into the integer field, a name or expression into the text field."""
     if isinstance(v, int):
-        return '"%d"' % v
-    return '"%s"' % v.replace('"', '\\"')
+        return str(v), "NULL"
+    if v == "" or v is None:
+        return "0", "NULL"
+    return "0", '"%s"' % v.replace('"', '\\"')
 
 
 def render(schema_path):
@@ -135,10 +138,11 @@ def render(schema_path):
         n = len(rows)
         out.append("static const mldr_const_xlate_entry mldr_xlate_%s[%d] = {\n" % (dom, n))
         for e in rows:
+            sv, sx = c_value(e["src_value"])
+            dv, dx = c_value(e["dst_value"])
             out.append(
-                '\t{ "%s", %s, %s, %s, "%s", "%s" },\n'
-                % (e["src_const"], c_int(e["src_value"]),
-                   c_int(e["dst_const"]), c_int(e["dst_value"]),
+                '\t{ "%s", %s, %s, "%s", %s, %s, "%s", "%s" },\n'
+                % (e["src_const"], sv, sx, e["dst_const"], dv, dx,
                    e["fallback"], e["direction"])
             )
         out.append("};\n\n")

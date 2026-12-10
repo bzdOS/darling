@@ -6,38 +6,30 @@
  * the translated value: no table is written by hand any more.
  *
  * START_CONST_LOOKUP
- * contract: mldr_xlate_lookup finds the pair by src_const and, when want_dst
- * is non-empty, only accepts a pair whose dst_const is that name. It returns
- * the dst_value as written in the schema, or returns_fallback when the pair is
- * absent (the caller keeps its own error/drop behaviour on that sentinel).
+ * contract: mldr_xlate_src_value / mldr_xlate_dst_value return a record's
+ * numeric side: the integer field when the schema wrote a number, else the
+ * value of the symbolic expression field (parsed with strtol). A record with
+ * neither returns 0 - callers that translate by name check the fields
+ * themselves.
  * END_CONST_LOOKUP
  */
 #ifndef MLDR_CONST_LOOKUP_H
 #define MLDR_CONST_LOOKUP_H
 
+#include <stdlib.h>
+
 #include "const-tables.generated.h"
 
-#define MLDR_XLATE_NONE (-0x7fffffffL)
-
 static inline long
-mldr_xlate_lookup(const mldr_const_xlate_entry *tab, size_t n,
-    const char *src_const, const char *want_dst, long returns_fallback)
+mldr_xlate_src_value(const mldr_const_xlate_entry *e)
 {
-	for (size_t i = 0; i < n; i++) {
-		if (strcmp(tab[i].src_const, src_const) != 0)
-			continue;
-		if (want_dst != NULL && want_dst[0] != '\0'
-		    && strcmp(tab[i].dst_const, want_dst) != 0)
-			continue;
-		if (tab[i].dst_value[0] == '\0')
-			return returns_fallback;
-		return strtol(tab[i].dst_value, NULL, 0);
-	}
-	return returns_fallback;
+	return e->src_expr ? strtol(e->src_expr, NULL, 0) : e->src_value;
 }
 
-#define MLDR_XLATE(tab, src_const, want_dst, fallback) \
-	mldr_xlate_lookup(tab, sizeof(tab) / sizeof((tab)[0]), \
-	    src_const, want_dst, fallback)
+static inline long
+mldr_xlate_dst_value(const mldr_const_xlate_entry *e)
+{
+	return e->dst_expr ? strtol(e->dst_expr, NULL, 0) : e->dst_value;
+}
 
 #endif
