@@ -77,7 +77,17 @@ gitlink_objects() {
 	_gn=$1; _gs=$2
 	GITLINK_OBJDIR=""
 	_gd="$EXT/$_gn"
-	if git -C "$_gd" cat-file -e "${_gs}^{commit}" 2>/dev/null; then return 0; fi
+	# Commit present in the submodule's own object base: record its objdir
+	# (an empty GITLINK_OBJDIR here is the defect this guards against).
+	if git -C "$_gd" cat-file -e "${_gs}^{commit}" 2>/dev/null; then
+		GITLINK_OBJDIR="$(git -C "$_gd" rev-parse --git-path objects 2>/dev/null)"
+		case "$GITLINK_OBJDIR" in /*) ;; *) GITLINK_OBJDIR="$_gd/$GITLINK_OBJDIR" ;; esac
+		if [ -z "$GITLINK_OBJDIR" ] || [ ! -d "$GITLINK_OBJDIR" ]; then
+			echo "FAIL $_gn (objdir)"; return 1
+		fi
+		export GITLINK_OBJDIR
+		return 0
+	fi
 	_gtmp=$(mktemp -d "${TMPDIR:-/tmp}/gitlink-obj.XXXXXX") || { echo "FAIL $_gn (mktemp)"; return 1; }
 	git init -q --bare "$_gtmp/repo" >/dev/null 2>&1 || { rm -rf "$_gtmp"; echo "FAIL $_gn (git init)"; return 1; }
 	_galt="$(git --git-dir="$_gd/.git" rev-parse --git-path objects 2>/dev/null)"
@@ -108,7 +118,12 @@ gitlink_objects() {
 build_locked_tree() {
 	_n=$1; _gl=$2; _w=$3
 	gitlink_objects "$_n" "$_gl" || return 1
-	GIT_OBJECT_DIRECTORY="$GITLINK_OBJDIR" git -C "$EXT/$_n" archive "$_gl" | tar -x -C "$_w" || { echo "FAIL $_n (git archive extract)"; return 1; }
+	if [ -z "$GITLINK_OBJDIR" ]; then echo "FAIL $_n (objdir)"; return 1; fi
+	if [ -n "$GITLINK_OBJDIR" ]; then
+		GIT_OBJECT_DIRECTORY="$GITLINK_OBJDIR" git -C "$EXT/$_n" archive "$_gl" | tar -x -C "$_w" || { echo "FAIL $_n (git archive extract)"; return 1; }
+	else
+		git -C "$EXT/$_n" archive "$_gl" | tar -x -C "$_w" || { echo "FAIL $_n (git archive extract)"; return 1; }
+	fi
 	while read -r _sub _pt; do
 		case "$_sub" in ''|'#'*|'../..') continue ;; esac
 		[ "$_sub" = "$_n" ] || continue
