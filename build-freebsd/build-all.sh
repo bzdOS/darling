@@ -19,7 +19,7 @@ TEST_M="${TEST%-macho}.m"
 export PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
 
 B="${BD}/real-macho"
-SF="${B}/sdk-flat"
+SF="${BD}/bundle-principal-class-test/sdk-flat"
 SO="${B}/staged-overlay"
 CF="${SRC}/src/external/corefoundation"
 FND="${SRC}/src/external/foundation"

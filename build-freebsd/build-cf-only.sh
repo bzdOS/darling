@@ -9,7 +9,7 @@ SRC="${DARLING_SRC_DIR:-${SCRIPT_DIR}}"
 BUILD="${DARLING_BUILD_DIR:?set DARLING_BUILD_DIR to your build dir}/real-macho"
 OVERLAY="${DARLING_OVERLAY:?set DARLING_OVERLAY to your overlay dir}"
 STAGED_OVERLAY="${BUILD}/staged-overlay"
-SDK_FLAT="${BUILD}/sdk-flat"
+SDK_FLAT="${DARLING_BUILD_DIR}/bundle-principal-class-test/sdk-flat"
 CF="${SRC}/src/external/corefoundation"
 
 CLANG_FLAGS="-target x86_64-apple-macos10.12 -nostdinc -D__DARWIN_ONLY_UNIX_CONFORMANCE=1"
