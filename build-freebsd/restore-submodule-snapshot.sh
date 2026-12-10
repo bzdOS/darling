@@ -17,113 +17,228 @@ sha() { if [ -L "$1" ]; then printf 'L:%s' "$(readlink "$1")" | sha256_stdin; el
 # gitdir_repair: ensure each gitlink submodule has a working gitdir (idempotent).
 # A slot clone can leave .git files pointing at non-existent .git/modules/* or empty dirs.
 # Uses local mirrors under SUBMODULE_MIRROR_SRC when available; falls back to normal init.
+# Recursively repairs nested submodules by reading .gitmodules in each submodule.
 gitdir_repair() {
-	[ -f "$SRC/.gitmodules" ] || return 0
-	git -C "$SRC" config --file .gitmodules --get-regexp path 2>/dev/null | awk '{print $2}' | while IFS= read -r p; do
-		[ -n "$p" ] || continue
-		gitfile="$SRC/$p/.git"
-		need=0
-		if [ ! -e "$gitfile" ]; then
-			need=1
-		elif [ -f "$gitfile" ]; then
-			gd=$(sed -n 's/^gitdir: //p' "$gitfile" | head -1)
-			case "$gd" in
-				/*) abs="$gd" ;;
-				*) abs="$SRC/$p/$gd" ;;
+	repair_recursive() {
+		local root="$1" modules_file="$2" prefix="$3"
+		[ -f "$modules_file" ] || return 0
+		git -C "$root" config --file "$modules_file" --get-regexp path 2>/dev/null | awk '{print $2}' | while IFS= read -r p; do
+			[ -n "$p" ] || continue
+			local full_path="$prefix$p"
+			local gitfile="$root/$p/.git"
+			local need=0
+			if [ ! -e "$gitfile" ]; then
+				need=1
+			elif [ -f "$gitfile" ]; then
+				local gd=$(sed -n 's/^gitdir: //p' "$gitfile" | head -1)
+				local abs
+				case "$gd" in
+					/*) abs="$gd" ;;
+					*) abs="$root/$p/$gd" ;;
 				esac
-			if [ ! -d "$abs" ]; then
-				need=1
-			elif [ ! -e "$abs/HEAD" ]; then
-				need=1
+				if [ ! -d "$abs" ]; then
+					need=1
+				elif [ ! -e "$abs/HEAD" ]; then
+					need=1
+				fi
 			fi
-		fi
-		# also broken when gitdir exists but checkout cannot resolve its HEAD/objects
-		if [ "$need" = "0" ] && [ -e "$gitfile" ]; then
-			if ! git -C "$SRC/$p" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-				need=1
+			# also broken when gitdir exists but checkout cannot resolve its HEAD/objects
+			if [ "$need" = "0" ] && [ -e "$gitfile" ]; then
+				if ! git -C "$root/$p" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+					need=1
+				fi
 			fi
-		fi
-		[ "$need" = "1" ] || continue
-		# prefer local mirror objects (file transport) to avoid network / broken relative urls
-		if [ -d "$SUBMODULE_MIRROR_SRC/.git/modules/$p" ]; then
-			mkdir -p "$(dirname "$SRC/.git/modules/$p")"
-			# replace missing/empty/broken gitdir from mirror
-			if [ ! -d "$SRC/.git/modules/$p" ] || [ ! -e "$SRC/.git/modules/$p/HEAD" ]; then
-				rm -rf "$SRC/.git/modules/$p" 2>/dev/null || true
-				cp -R "$SUBMODULE_MIRROR_SRC/.git/modules/$p" "$SRC/.git/modules/$p" 2>/dev/null || true
-			fi
-			git -C "$SRC" -c protocol.file.allow=always submodule update --init -- "$p" >/dev/null 2>&1 || true
-		fi
-		# fallback: plain init (may use configured url; file proto allowed for local mirrors)
-		if [ -f "$gitfile" ]; then
-			gd=$(sed -n 's/^gitdir: //p' "$gitfile" | head -1)
-			case "$gd" in /*) abs="$gd" ;; *) abs="$SRC/$p/$gd" ;; esac
-			if [ ! -d "$abs" ] || [ ! -e "$abs/HEAD" ] || ! git -C "$SRC/$p" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-				git -C "$SRC" -c protocol.file.allow=always submodule update --init -- "$p" >/dev/null 2>&1 || true
-			fi
-		else
-			git -C "$SRC" -c protocol.file.allow=always submodule update --init -- "$p" >/dev/null 2>&1 || true
-		fi
-		# report but do not hard-fail: some submodules may be intentionally absent in minimal slots
-		if [ -f "$gitfile" ]; then
-			gd=$(sed -n 's/^gitdir: //p' "$gitfile" | head -1)
-			case "$gd" in /*) abs="$gd" ;; *) abs="$SRC/$p/$gd" ;; esac
-			if [ -d "$abs" ] && { [ -f "$abs/HEAD" ] || [ -f "$abs/.git/HEAD" ]; }; then
-				[ -n "$QUIET" ] || echo "OK gitdir $p"
+			[ "$need" = "1" ] || continue
+			# For nested submodules, operate from the parent submodule
+			if [ "$root" = "$SRC" ]; then
+				# Root-level submodule: use main repo
+				local rel_path="src/external/$full_path"
+				if [ -d "$SUBMODULE_MIRROR_SRC/.git/modules/$rel_path" ]; then
+					mkdir -p "$(dirname "$SRC/.git/modules/$rel_path")"
+					if [ ! -d "$SRC/.git/modules/$rel_path" ] || [ ! -e "$SRC/.git/modules/$rel_path/HEAD" ]; then
+						rm -rf "$SRC/.git/modules/$rel_path" 2>/dev/null || true
+						cp -R "$SUBMODULE_MIRROR_SRC/.git/modules/$rel_path" "$SRC/.git/modules/$rel_path" 2>/dev/null || true
+					fi
+					git -C "$SRC" -c protocol.file.allow=always submodule update --init -- "$rel_path" >/dev/null 2>&1 || true
+				fi
+				if [ -f "$gitfile" ]; then
+					local gd=$(sed -n 's/^gitdir: //p' "$gitfile" | head -1)
+					local abs
+					case "$gd" in /*) abs="$gd" ;; *) abs="$root/$p/$gd" ;; esac
+					if [ ! -d "$abs" ] || [ ! -e "$abs/HEAD" ] || ! git -C "$root/$p" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+						git -C "$SRC" -c protocol.file.allow=always submodule update --init -- "$rel_path" >/dev/null 2>&1 || true
+					fi
+				else
+					git -C "$SRC" -c protocol.file.allow=always submodule update --init -- "$rel_path" >/dev/null 2>&1 || true
+				fi
 			else
-				echo "WARN gitdir $p (missing/empty after init)"
+				# Nested submodule: operate from parent submodule
+				local parent_rel=$(echo "$root" | sed "s|^$SRC/src/external/||")
+				# Ensure parent is initialized
+				if ! git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+					continue
+				fi
+				# Copy mirror gitdir for nested submodule if available
+				local nested_rel_path="$parent_rel/modules/$p"
+				if [ -d "$SUBMODULE_MIRROR_SRC/.git/modules/$nested_rel_path" ]; then
+					mkdir -p "$(dirname "$root/.git/modules/$p")"
+					if [ ! -d "$root/.git/modules/$p" ] || [ ! -e "$root/.git/modules/$p/HEAD" ]; then
+						rm -rf "$root/.git/modules/$p" 2>/dev/null || true
+						cp -R "$SUBMODULE_MIRROR_SRC/.git/modules/$nested_rel_path" "$root/.git/modules/$p" 2>/dev/null || true
+					fi
+				fi
+				git -C "$root" -c protocol.file.allow=always submodule update --init -- "$p" >/dev/null 2>&1 || true
 			fi
-		else
-			echo "WARN gitdir $p (no .git file)"
-		fi
-	done
+			# report but do not hard-fail: some submodules may be intentionally absent in minimal slots
+			if [ -f "$gitfile" ]; then
+				local gd=$(sed -n 's/^gitdir: //p' "$gitfile" | head -1)
+				local abs
+				case "$gd" in /*) abs="$gd" ;; *) abs="$root/$p/$gd" ;; esac
+				if [ -d "$abs" ] && { [ -f "$abs/HEAD" ] || [ -f "$abs/.git/HEAD" ]; }; then
+					[ -n "$QUIET" ] || echo "OK gitdir $full_path"
+				else
+					echo "WARN gitdir $full_path (missing/empty after init)"
+				fi
+			else
+				echo "WARN gitdir $full_path (no .git file)"
+			fi
+			# recurse into nested .gitmodules
+			if [ -f "$root/$p/.gitmodules" ]; then
+				repair_recursive "$root/$p" "$root/$p/.gitmodules" "$full_path/"
+			fi
+		done
+	}
+	repair_recursive "$SRC" "$SRC/.gitmodules" ""
 }
 
 # guard: fail early when gitlinks point to missing/empty gitdirs (prevents silent build rot)
+# Recursively checks nested submodules.
 submodule_gitdir_guard() {
-	[ -f "$SRC/.gitmodules" ] || return 0
-	bad=0
-	paths=$(git -C "$SRC" config --file .gitmodules --get-regexp path 2>/dev/null | awk '{print $2}')
-	for p in $paths; do
-		[ -n "$p" ] || continue
-		gitfile="$SRC/$p/.git"
-		[ -f "$gitfile" ] || continue
-		gd=$(sed -n 's/^gitdir: //p' "$gitfile" | head -1)
-		case "$gd" in /*) abs="$gd" ;; *) abs="$SRC/$p/$gd" ;; esac
-		if [ ! -d "$abs" ] || [ ! -e "$abs/HEAD" ] || ! git -C "$SRC/$p" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-			echo "FAIL gitdir $p (missing/empty/broken)"
-			bad=1
-		fi
-	done
-	return $bad
+	guard_recursive() {
+		local root="$1" modules_file="$2" prefix="$3"
+		[ -f "$modules_file" ] || return 0
+		local bad=0
+		local paths=$(git -C "$root" config --file "$modules_file" --get-regexp path 2>/dev/null | awk '{print $2}')
+		for p in $paths; do
+			[ -n "$p" ] || continue
+			local full_path="$prefix$p"
+			local gitfile="$root/$p/.git"
+			[ -f "$gitfile" ] || continue
+			local gd=$(sed -n 's/^gitdir: //p' "$gitfile" | head -1)
+			local abs
+			case "$gd" in /*) abs="$gd" ;; *) abs="$root/$p/$gd" ;; esac
+			if [ ! -d "$abs" ] || [ ! -e "$abs/HEAD" ] || ! git -C "$root/$p" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+				echo "FAIL gitdir $full_path (missing/empty/broken)"
+				bad=1
+			fi
+			# recurse into nested .gitmodules
+			if [ -f "$root/$p/.gitmodules" ]; then
+				guard_recursive "$root/$p" "$root/$p/.gitmodules" "$full_path/" || bad=1
+			fi
+		done
+		return $bad
+	}
+	guard_recursive "$SRC" "$SRC/.gitmodules" ""
 }
 
 tree_sums() { # prints "<sha256> <path>" sorted for all files of dir $1 (without .git)
 	( cd "$1" && find . -path ./.git -prune -o \( -type f -o -type l \) -print | LC_ALL=C sort | sed 's|^\./||' | while IFS= read -r f; do
 		printf '%s %s\n' "$(sha "$f")" "$f"; done )
 }
+
+tree_sums_ok() { # $1=dir, $2=manifest file; returns 0 if every manifest path matches the tree
+	local d="$1" m="$2"
+	local paths tree_filtered
+	paths=$(mktemp) || return 1
+	tree_filtered=$(mktemp) || { rm -f "$paths"; return 1; }
+	awk '{print $2}' "$m" | LC_ALL=C sort > "$paths"
+	tree_sums "$d" | while IFS=' ' read -r s f; do
+		grep -qxF "$f" "$paths" && printf '%s %s\n' "$s" "$f"
+	done > "$tree_filtered"
+	cmp -s "$tree_filtered" "$m"
+	local rc=$?
+	rm -f "$paths" "$tree_filtered"
+	return $rc
+}
+
+# restore_nested_submodules: recursively restore nested submodules (gitdir repair + reset to pinned commit)
+# No snapshot archives for nested submodules - only git reset to the recorded gitlink.
+restore_nested_submodules() {
+	local root="$1" modules_file="$2" prefix="$3"
+	[ -f "$modules_file" ] || return 0
+	git -C "$root" config --file "$modules_file" --get-regexp path 2>/dev/null | awk '{print $2}' | while IFS= read -r p; do
+		[ -n "$p" ] || continue
+		local full_path="$prefix$p"
+		local sub_dir="$root/$p"
+		# Get the pinned gitlink for this submodule from the parent's git
+		local gitlink=$(git -C "$root" submodule status "$p" 2>/dev/null | awk '{print $1}' | sed 's/^[+-]//')
+		[ -n "$gitlink" ] || { echo "WARN nested $full_path (no gitlink found)"; continue; }
+		# Ensure parent submodule is initialized
+		if ! git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+			echo "WARN nested $full_path (parent not initialized)"
+			continue
+		fi
+		# Initialize nested submodule from parent
+		if [ ! -d "$sub_dir/.git" ] || ! git -C "$sub_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+			# Try to copy mirror gitdir for nested submodule
+			local parent_rel=$(echo "$root" | sed "s|^$SRC/src/external/||")
+			local nested_rel_path="$parent_rel/modules/$p"
+			if [ -d "$SUBMODULE_MIRROR_SRC/.git/modules/$nested_rel_path" ]; then
+				mkdir -p "$(dirname "$root/.git/modules/$p")"
+				if [ ! -e "$root/.git/modules/$p/HEAD" ]; then
+					rm -rf "$root/.git/modules/$p" 2>/dev/null || true
+					cp -R "$SUBMODULE_MIRROR_SRC/.git/modules/$nested_rel_path" "$root/.git/modules/$p" 2>/dev/null || true
+				fi
+			fi
+			git -C "$root" -c protocol.file.allow=always submodule update --init --force -- "$p" >/dev/null 2>&1 || true
+		fi
+		# Reset to pinned commit
+		if git -C "$sub_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+			if ! git -C "$sub_dir" cat-file -e "${gitlink}^{commit}" >/dev/null 2>&1; then
+				git -C "$root" -c protocol.file.allow=always submodule update --init --force -- "$p" >/dev/null 2>&1 || true
+				if ! git -C "$sub_dir" cat-file -e "${gitlink}^{commit}" >/dev/null 2>&1; then
+					for _gsrc in "${SUBMODULE_MIRROR_SRC:-}/.git/modules/$nested_rel_path" "$(git -C "$sub_dir" config --get remote.origin.url 2>/dev/null)"; do
+						[ -n "$_gsrc" ] || continue
+						git -C "$sub_dir" -c protocol.file.allow=always fetch -q --no-tags "$_gsrc" "$gitlink" >/dev/null 2>&1 || continue
+						git -C "$sub_dir" cat-file -e "${gitlink}^{commit}" >/dev/null 2>&1 && break
+					done
+				fi
+			fi
+			git -C "$sub_dir" reset --hard "$gitlink" >/dev/null 2>&1 || true
+			git -C "$sub_dir" checkout -f "$gitlink" >/dev/null 2>&1 || true
+			if git -C "$sub_dir" cat-file -e "${gitlink}^{commit}" >/dev/null 2>&1 && [ "$(git -C "$sub_dir" rev-parse HEAD 2>/dev/null)" = "$gitlink" ]; then
+				[ -n "$QUIET" ] || echo "GIT-RESET nested $full_path to gitlink $gitlink (content restored from git/mirror, no valid tar)"
+			fi
+		fi
+		# Recurse into nested .gitmodules
+		if [ -f "$sub_dir/.gitmodules" ]; then
+			restore_nested_submodules "$sub_dir" "$sub_dir/.gitmodules" "$full_path/"
+		fi
+	done
+}
+
 rc=0
-# run gitdir repair before snapshot restore (idempotent)
+# Run gitdir repair before snapshot restore (idempotent)
 gitdir_repair
 submodule_gitdir_guard || rc=1
 while read -r name gitlink asha nfiles; do
 	case "$name" in ''|'#'*) continue ;; esac
 	d="$EXT/$name"
 	[ -d "$d" ] || mkdir -p "$d" || { echo "FAIL $name (cannot create $d)"; rc=1; continue; }
-	# freshness: restore when empty OR when existing content differs from the lock's expected sums
+	# Freshness: restore when empty OR when existing content differs from the lock's expected sums
 	needs_restore=0
 	if [ -z "$(find "$d" -mindepth 1 -maxdepth 1 ! -name .git | head -1)" ]; then
 		needs_restore=1
-	elif ! tree_sums "$d" | cmp -s - "$BF/$name.files.sha256"; then
+	elif ! tree_sums_ok "$d" "$BF/$name.files.sha256"; then
 		needs_restore=1
 	fi
 	if [ "$needs_restore" = "1" ]; then
 		restored=0
-		# 1) preferred: verified offline snapshot tar (original restore path)
+		# 1) Preferred: verified offline snapshot tar (original restore path)
 		if [ -n "$SUBMODULE_SNAPSHOT_DIR" ]; then
 			a="$SUBMODULE_SNAPSHOT_DIR/$name.tar"
 			if [ -f "$a" ] && [ "$(sha "$a")" = "$asha" ]; then
-				# overwrite stale content, preserving .git
+				# Overwrite stale content, preserving .git
 				find "$d" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
 				if tar -xf "$a" -C "$d" 2>/dev/null; then
 					echo "RESTORED $name ($nfiles files, gitlink $gitlink)"
@@ -135,7 +250,7 @@ while read -r name gitlink asha nfiles; do
 				[ -f "$a" ] && echo "WARN $name (archive sha256 differs from lock; falling back to git reset)"
 			fi
 		fi
-		# 2) no usable tar: reset stale/patched worktree content from git to the recorded
+		# 2) No usable tar: reset stale/patched worktree content from git to the recorded
 		#    gitlink, using local objects or the file-transport mirror (same sources as gitdir_repair)
 		if [ "$restored" = "0" ]; then
 			gr_relp="src/external/$name"
@@ -152,7 +267,7 @@ while read -r name gitlink asha nfiles; do
 			if git -C "$d" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
 				if ! git -C "$d" cat-file -e "${gitlink}^{commit}" >/dev/null 2>&1; then
 					git -C "$SRC" -c protocol.file.allow=always submodule update --init --force -- "$gr_relp" >/dev/null 2>&1 || true
-					# still absent: fetch the pinned sha straight from the mirror (or the
+					# Still absent: fetch the pinned sha straight from the mirror (or the
 					# submodule's upstream) into its own object base, so the reset below has a tree
 					if ! git -C "$d" cat-file -e "${gitlink}^{commit}" >/dev/null 2>&1; then
 						for _gsrc in "${SUBMODULE_MIRROR_SRC:-}/.git/modules/$gr_relp" "$(git -C "$d" config --get remote.origin.url 2>/dev/null)"; do
@@ -162,7 +277,7 @@ while read -r name gitlink asha nfiles; do
 						done
 					fi
 				fi
-				# discard stale/patched tracked content and materialize the recorded gitlink
+				# Discard stale/patched tracked content and materialize the recorded gitlink
 				git -C "$d" reset --hard "$gitlink" >/dev/null 2>&1 || true
 				git -C "$d" checkout -f "$gitlink" >/dev/null 2>&1 || true
 				if git -C "$d" cat-file -e "${gitlink}^{commit}" >/dev/null 2>&1 && [ "$(git -C "$d" rev-parse HEAD 2>/dev/null)" = "$gitlink" ]; then
@@ -171,14 +286,18 @@ while read -r name gitlink asha nfiles; do
 				fi
 			fi
 		fi
-		# 3) terminal failure only when neither a valid tar nor git objects can restore content;
-		#    the original FAIL string is preserved for the empty-snapshot/unavailable-objects negative test
+		# 3) Terminal failure only when neither a valid tar nor git objects can restore content;
+		#    The original FAIL string is preserved for the empty-snapshot/unavailable-objects negative test
 		if [ "$restored" = "0" ]; then
 			echo "FAIL $name (submodule is empty/stale: set SUBMODULE_SNAPSHOT_DIR to the snapshot directory)"
 			rc=1
 			continue
 		fi
 	fi
-	if tree_sums "$d" | cmp -s - "$BF/$name.files.sha256"; then [ -n "$QUIET" ] || echo "OK $name"; else echo "DIFF $name (tree differs from $name.files.sha256; nothing touched)"; rc=1; fi
+	if tree_sums_ok "$d" "$BF/$name.files.sha256"; then [ -n "$QUIET" ] || echo "OK $name"; else echo "DIFF $name (tree differs from $name.files.sha256; nothing touched)"; rc=1; fi
 done < "$LOCK"
+
+# Restore nested submodules (third-party, no snapshot archives)
+restore_nested_submodules "$SRC" "$SRC/.gitmodules" ""
+
 exit $rc

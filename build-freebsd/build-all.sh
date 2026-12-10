@@ -4,8 +4,8 @@
 #
 # Usage: sh build-freebsd/build-all.sh [test-binary]
 # Flags: set CFDBG=1 MLDRTACE=1 etc as env vars (forwarded to smoke).
-
 set -e
+set -o pipefail
 # apply build-freebsd/patches/series to the submodule trees (idempotent; fails the build on conflict)
 sh "$(dirname "$0")/apply-patches.sh" || exit 1
 
