@@ -13,7 +13,14 @@ rc=0
 if [ -z "${SUBMODULE_SNAPSHOT_DIR:-}" ] && [ -d "$SRC/../submodule-snapshots" ]; then
 	export SUBMODULE_SNAPSHOT_DIR="$SRC/../submodule-snapshots"
 fi
-QUIET=1 DARLING_SRC_DIR="$SRC" PATCH_EXT_DIR="$EXT" sh "$SRC/build-freebsd/restore-submodule-snapshot.sh" || rc=1
+# START_APPLY_RESTORE
+rr=0
+QUIET=1 DARLING_SRC_DIR="$SRC" PATCH_EXT_DIR="$EXT" sh "$SRC/build-freebsd/restore-submodule-snapshot.sh" || rr=$?
+if [ "$rr" -ne 0 ]; then
+	echo "RESTORE-FAIL rc=$rr"
+	rc=1
+fi
+# END_APPLY_RESTORE
 # A patch may be applied while a LATER patch of the same submodule shifted its context, so its own
 # reverse --check fails. Detect that: copy the working-tree files touched by the submodule's patches into a
 # scratch dir and reverse the series from the end; every patch that reverses in that chain is ALREADY applied.

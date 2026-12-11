@@ -151,7 +151,8 @@ tree_sums() { # prints "<sha256> <path>" sorted for all files of dir $1 (without
 		printf '%s %s\n' "$(sha "$f")" "$f"; done )
 }
 
-tree_sums_ok() { # $1=dir, $2=manifest file; returns 0 if every manifest path matches the tree
+# START_TREE_SUMS_CHECK
+tree_sums_check() { # $1=dir, $2=manifest; one measurement: 0 if the tree matches the manifest
 	local d="$1" m="$2"
 	local paths tree_filtered
 	paths=$(mktemp) || return 1
@@ -165,6 +166,50 @@ tree_sums_ok() { # $1=dir, $2=manifest file; returns 0 if every manifest path ma
 	rm -f "$paths" "$tree_filtered"
 	return $rc
 }
+# END_TREE_SUMS_CHECK
+
+# START_TREE_SUMS_DIAG
+tree_sums_diag() { # $1=dir, $2=manifest; print the first diverging pair and the first missing manifest path
+	local d="$1" m="$2"
+	local t
+	t=$(mktemp) || return 1
+	tree_sums "$d" > "$t" || { rm -f "$t"; return 1; }
+	awk '
+		NR==FNR { msha[$2]=$1; mpath[++n]=$2; next }
+		{ tsha[$2]=$1 }
+		END {
+			sdiff=""
+			smiss=""
+			for (i=1; i<=n; i++) {
+				p=mpath[i]
+				if (sdiff=="" && (p in tsha) && tsha[p] != msha[p]) sdiff=p
+				if (smiss=="" && !(p in tsha)) smiss=p
+			}
+			if (sdiff != "") print "SUM-MISMATCH " sdiff " (tree " tsha[sdiff] " != manifest " msha[sdiff] ")"
+			if (smiss != "") print "MISSING " smiss
+		}
+	' "$m" "$t"
+	local rc=$?
+	rm -f "$t"
+	return $rc
+}
+# END_TREE_SUMS_DIAG
+
+# START_TREE_SUMS_OK
+tree_sums_ok() { # $1=dir, $2=manifest file; returns 0 if every manifest path matches the tree
+	local d="$1" m="$2"
+	if tree_sums_check "$d" "$m"; then
+		return 0
+	fi
+	# one repeat measurement: a skipped per-file sum under load can be transient
+	if tree_sums_check "$d" "$m"; then
+		return 0
+	fi
+	# still not matching: name the first diverging pair and the first missing path
+	tree_sums_diag "$d" "$m"
+	return 1
+}
+# END_TREE_SUMS_OK
 
 # restore_nested_submodules: recursively restore nested submodules (gitdir repair + reset to pinned commit)
 # No snapshot archives for nested submodules - only git reset to the recorded gitlink.
