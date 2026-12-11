@@ -27,6 +27,11 @@ PDIR="$BF/patches"
 EXT="${PATCH_EXT_DIR:-$SRC/src/external}"
 LOCK="$BF/submodule-snapshots.lock"
 SNAP="${SUBMODULE_SNAPSHOT_DIR:-}"
+
+# non-interactive git/ssh: gate runs must never block on tty prompts or network auth
+export GIT_TERMINAL_PROMPT=0
+GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes}"
+export GIT_SSH_COMMAND
 [ -f "$LOCK" ] || { echo "FATAL: no lock at $LOCK" >&2; exit 1; }
 
 CHECK=0
@@ -91,17 +96,21 @@ gitlink_objects() {
 	_gtmp=$(mktemp -d "${TMPDIR:-/tmp}/gitlink-obj.XXXXXX") || { echo "FAIL $_gn (mktemp)"; return 1; }
 	git init -q --bare "$_gtmp/repo" >/dev/null 2>&1 || { rm -rf "$_gtmp"; echo "FAIL $_gn (git init)"; return 1; }
 	_galt="$(git --git-dir="$_gd/.git" rev-parse --git-path objects 2>/dev/null)"
-	for _gsrc in "${SUBMODULE_MIRROR_SRC:-}/.git/modules/src/external/$_gn" "$(git -C "$_gd" config --get remote.origin.url 2>/dev/null)"; do
-		[ -n "$_gsrc" ] || continue
-		if GIT_OBJECT_DIRECTORY="$_gtmp/repo/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$_galt" \
-		   git -C "$_gtmp/repo" -c protocol.file.allow=always fetch -q --no-tags "$_gsrc" "$_gs" 2>/dev/null; then
-			if GIT_OBJECT_DIRECTORY="$_gtmp/repo/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$_galt" git cat-file -e "${_gs}^{commit}" 2>/dev/null; then
-				GITLINK_OBJDIR="$_gtmp/repo/objects"
-				export GITLINK_OBJDIR
-				return 0
+	if [ -z "${SUBMODULE_MIRROR_SRC:-}" ]; then
+		[ -n "${_SUBMOD_NET_SKIP_REPORTED:-}" ] || { echo "no submodule mirror set, network fetch skipped" >&2; _SUBMOD_NET_SKIP_REPORTED=1; }
+	else
+		for _gsrc in "${SUBMODULE_MIRROR_SRC}/.git/modules/src/external/$_gn" "$(git -C "$_gd" config --get remote.origin.url 2>/dev/null)"; do
+			[ -n "$_gsrc" ] || continue
+			if GIT_OBJECT_DIRECTORY="$_gtmp/repo/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$_galt" \
+			   timeout 90 git -C "$_gtmp/repo" -c protocol.file.allow=always fetch -q --no-tags "$_gsrc" "$_gs" 2>/dev/null; then
+				if GIT_OBJECT_DIRECTORY="$_gtmp/repo/objects" GIT_ALTERNATE_OBJECT_DIRECTORIES="$_galt" git cat-file -e "${_gs}^{commit}" 2>/dev/null; then
+					GITLINK_OBJDIR="$_gtmp/repo/objects"
+					export GITLINK_OBJDIR
+					return 0
+				fi
 			fi
-		fi
-	done
+		done
+	fi
 	rm -rf "$_gtmp"
 	echo "FAIL $_gn (gitlink $_gs not in objects and no mirror/upstream source has it)"
 	return 1

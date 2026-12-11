@@ -34,7 +34,7 @@ echo "CF OK"
 
 # ── 2. mldr (macOS→FreeBSD open-flags translation, MLDRTACE, open_nocancel) ─
 log "mldr"
-sudo DARLING_BUILD_DIR="${BD}" sh "${SRC}/build-freebsd/build-mldr-only.sh" 2>&1 | tail -2
+sudo GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes}" DARLING_BUILD_DIR="${BD}" sh "${SRC}/build-freebsd/build-mldr-only.sh" 2>&1 | tail -2
 echo "mldr OK"
 
 # START_BUILD_PREREQS

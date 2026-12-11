@@ -10,6 +10,11 @@ EXT="${PATCH_EXT_DIR:-$SRC/src/external}"
 LOCK="$BF/submodule-snapshots.lock"
 # local mirror source for gitdir repair (file transport); override for tests
 SUBMODULE_MIRROR_SRC="${SUBMODULE_MIRROR_SRC:-${DARLING_MIRROR_SRC:-}}"
+
+# non-interactive git/ssh: gate runs must never block on tty prompts or network auth
+export GIT_TERMINAL_PROMPT=0
+GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes}"
+export GIT_SSH_COMMAND
 sha256_file() { if command -v sha256 >/dev/null 2>&1; then sha256 -q "$1"; else sha256sum "$1" | awk '{print $1}'; fi; }
 sha256_stdin() { if command -v sha256 >/dev/null 2>&1; then sha256 -q; else sha256sum | awk '{print $1}'; fi; }
 sha() { if [ -L "$1" ]; then printf 'L:%s' "$(readlink "$1")" | sha256_stdin; else sha256_file "$1"; fi; }
@@ -235,11 +240,15 @@ restore_nested_submodules() {
 			if ! git -C "$sub_dir" cat-file -e "${gitlink}^{commit}" >/dev/null 2>&1; then
 				git -C "$root" -c protocol.file.allow=always submodule update --init --force -- "$p" >/dev/null 2>&1 || true
 				if ! git -C "$sub_dir" cat-file -e "${gitlink}^{commit}" >/dev/null 2>&1; then
-					for _gsrc in "${SUBMODULE_MIRROR_SRC:-}/.git/modules/$nested_rel_path" "$(git -C "$sub_dir" config --get remote.origin.url 2>/dev/null)"; do
-						[ -n "$_gsrc" ] || continue
-						git -C "$sub_dir" -c protocol.file.allow=always fetch -q --no-tags "$_gsrc" "$gitlink" >/dev/null 2>&1 || continue
-						git -C "$sub_dir" cat-file -e "${gitlink}^{commit}" >/dev/null 2>&1 && break
-					done
+					if [ -z "${SUBMODULE_MIRROR_SRC:-}" ]; then
+						[ -n "${_SUBMOD_NET_SKIP_REPORTED:-}" ] || { echo "no submodule mirror set, network fetch skipped"; _SUBMOD_NET_SKIP_REPORTED=1; }
+					else
+						for _gsrc in "${SUBMODULE_MIRROR_SRC}/.git/modules/$nested_rel_path" "$(git -C "$sub_dir" config --get remote.origin.url 2>/dev/null)"; do
+							[ -n "$_gsrc" ] || continue
+							timeout 90 git -C "$sub_dir" -c protocol.file.allow=always fetch -q --no-tags "$_gsrc" "$gitlink" >/dev/null 2>&1 || continue
+							git -C "$sub_dir" cat-file -e "${gitlink}^{commit}" >/dev/null 2>&1 && break
+						done
+					fi
 				fi
 			fi
 			git -C "$sub_dir" reset --hard "$gitlink" >/dev/null 2>&1 || true
@@ -323,11 +332,15 @@ restore_snapshots() {
 						# Still absent: fetch the pinned sha straight from the mirror (or the
 						# submodule's upstream) into its own object base, so the reset below has a tree
 						if ! git -C "$d" cat-file -e "${gitlink}^{commit}" >/dev/null 2>&1; then
-							for _gsrc in "${SUBMODULE_MIRROR_SRC:-}/.git/modules/$gr_relp" "$(git -C "$d" config --get remote.origin.url 2>/dev/null)"; do
-								[ -n "$_gsrc" ] || continue
-								git -C "$d" -c protocol.file.allow=always fetch -q --no-tags "$_gsrc" "$gitlink" >/dev/null 2>&1 || continue
-								git -C "$d" cat-file -e "${gitlink}^{commit}" >/dev/null 2>&1 && break
-							done
+							if [ -z "${SUBMODULE_MIRROR_SRC:-}" ]; then
+								[ -n "${_SUBMOD_NET_SKIP_REPORTED:-}" ] || { echo "no submodule mirror set, network fetch skipped"; _SUBMOD_NET_SKIP_REPORTED=1; }
+							else
+								for _gsrc in "${SUBMODULE_MIRROR_SRC}/.git/modules/$gr_relp" "$(git -C "$d" config --get remote.origin.url 2>/dev/null)"; do
+									[ -n "$_gsrc" ] || continue
+									timeout 90 git -C "$d" -c protocol.file.allow=always fetch -q --no-tags "$_gsrc" "$gitlink" >/dev/null 2>&1 || continue
+									git -C "$d" cat-file -e "${gitlink}^{commit}" >/dev/null 2>&1 && break
+								done
+							fi
 						fi
 					fi
 					# Discard stale/patched tracked content and materialize the recorded gitlink
