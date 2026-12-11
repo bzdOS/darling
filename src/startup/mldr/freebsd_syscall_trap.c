@@ -4550,7 +4550,20 @@ mldr_linux_fcntl(long fd, long cmd, long arg, mcontext_t *mc)
         /* END_FCNTL_GETLK_PROBE */
         memset(&hf, 0, sizeof(hf));
         lt = *(short *)(lf + 0);
-        hf.l_type = (lt == 0) ? F_RDLCK : (lt == 1) ? F_WRLCK : F_UNLCK;
+        /* START_FLOCK_TYPE_XLATE */
+        {
+            const mldr_const_xlate_entry *fe;
+            size_t fi;
+            hf.l_type = F_UNLCK; /* default_value(F_UNLCK) */
+            for (fi = 0; fi < sizeof(mldr_xlate_flock_type) / sizeof(mldr_xlate_flock_type[0]); fi++) {
+                fe = &mldr_xlate_flock_type[fi];
+                if (mldr_xlate_src_value(fe) == lt) {
+                    hf.l_type = mldr_xlate_dst_value(fe);
+                    break;
+                }
+            }
+        }
+        /* END_FLOCK_TYPE_XLATE */
         hf.l_whence = *(short *)(lf + 2);
         hf.l_start = *(long *)(lf + 8);
         hf.l_len = *(long *)(lf + 16);
@@ -4576,7 +4589,21 @@ mldr_linux_fcntl(long fd, long cmd, long arg, mcontext_t *mc)
         }
         /* END_FCNTL_GETLK_OUT */
         if (r == 0 && cmd == L_GETLK) {
-            *(short *)(lf + 0) = (hf.l_type == F_RDLCK) ? 0 : (hf.l_type == F_WRLCK) ? 1 : 2;
+            /* START_FLOCK_TYPE_REVERSE_XLATE */
+            {
+                const mldr_const_xlate_entry *fe;
+                size_t fi;
+                short linux_lt = 2; /* default UNLCK */
+                for (fi = 0; fi < sizeof(mldr_xlate_flock_type) / sizeof(mldr_xlate_flock_type[0]); fi++) {
+                    fe = &mldr_xlate_flock_type[fi];
+                    if (mldr_xlate_dst_value(fe) == hf.l_type) {
+                        linux_lt = (short)mldr_xlate_src_value(fe);
+                        break;
+                    }
+                }
+                *(short *)(lf + 0) = linux_lt;
+            }
+            /* END_FLOCK_TYPE_REVERSE_XLATE */
             *(short *)(lf + 2) = hf.l_whence;
             *(long *)(lf + 8) = hf.l_start;
             *(long *)(lf + 16) = hf.l_len;
