@@ -119,4 +119,14 @@ else
     echo "Freshly built binary is at: ${MLDR_TMP_BUILD}/mldr" >&2
     exit 1
 fi
-ls -lh "${MLDR_REAL_BUILD}/mldr"
+# Sync the installed runtime copy so canon guard compares build==installed (same bits).
+INSTALLED_MLDR="${DARLING_INSTALLED_LIBEXEC:-/usr/local/libexec/darling/usr/libexec/darling}/mldr"
+if install -m 755 "${MLDR_REAL_BUILD}/mldr" "$INSTALLED_MLDR" 2>/dev/null; then
+    echo "Installed mldr to $INSTALLED_MLDR"
+elif su -m root -c "install -m 755 '${MLDR_REAL_BUILD}/mldr' '$INSTALLED_MLDR'"; then
+    echo "Installed mldr to $INSTALLED_MLDR (root)"
+else
+    echo "FATAL: could not sync installed mldr to $INSTALLED_MLDR" >&2
+    exit 1
+fi
+ls -lh "${MLDR_REAL_BUILD}/mldr" "$INSTALLED_MLDR"

@@ -132,6 +132,15 @@ leftover_report() {
 	[ "$LEFT" -eq 0 ] || _rc=1
 	# stale mldr RPC sockets of dead pids (older than 30 min); live ones are kept
 	sh "$DARLING_SRC_DIR/build-freebsd/keep-one-check.sh" --clean-sockets 2>&1 || true
+	# unconditional guard block (every canon run, any outcome)
+	_prov_libexec=${DARLING_INSTALLED_LIBEXEC:-/usr/local/libexec/darling/usr/libexec/darling}
+	_mi=$( [ -f "$_prov_libexec/mldr" ] && (md5 -q "$_prov_libexec/mldr" 2>/dev/null || md5sum "$_prov_libexec/mldr" 2>/dev/null | cut -d' ' -f1) || echo MISSING )
+	_mldr_path="${MLDR:-${DARLING_BUILD_DIR:+$DARLING_BUILD_DIR/dserver/mldr-real/mldr}}"
+	_mb=$( [ -n "$_mldr_path" ] && [ -f "$_mldr_path" ] && (md5 -q "$_mldr_path" 2>/dev/null || md5sum "$_mldr_path" 2>/dev/null | cut -d' ' -f1) || echo MISSING )
+	echo "PROVENANCE mldr_installed=$_mi mldr_build=$_mb"
+	if [ -n "$_mi" ] && [ "$_mi" = "$_mb" ]; then echo "CHECK mldr_installed==mldr_build yes ($_mi)"; _gfc=0; else echo "CHECK mldr_installed==mldr_build no (installed=$_mi build=$_mb)"; _gfc=1; fi
+	echo "CHECK GUARD-FAIL count=$_gfc"
+	echo "=== END ==="
 	echo "SERIES-EXIT rc=$_rc pid=$$"
 	exit $_rc
 }
