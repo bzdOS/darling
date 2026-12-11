@@ -533,22 +533,49 @@ mldr_linux_sigaltstack(const void *ssp, void *ossp)
     if (oss != NULL) {
         oss->ss_sp = (void *)h->g_sp;
         oss->ss_size = h->g_size;
-        oss->ss_flags = (h->g_sp == 0 ? LINUX_SS_DISABLE : (h->g_flags & LINUX_SS_DISABLE))
-                        | (on ? LINUX_SS_ONSTACK : 0);
+        /* START_SIGALTSTACK_XLATE
+         * contract: the flag pairs come from the const-schema table
+         * mldr_xlate_sigaltstack (one schema, const-schema.toml);
+         * LINUX_SS_ONSTACK mirrors `on`, LINUX_SS_DISABLE mirrors an unset or
+         * disabled guest stack. */
+        oss->ss_flags = 0;
+        for (size_t oi = 0; oi < sizeof(mldr_xlate_sigaltstack) / sizeof(mldr_xlate_sigaltstack[0]); oi++) {
+            const mldr_const_xlate_entry *oe = &mldr_xlate_sigaltstack[oi];
+            long guest_flag = mldr_xlate_src_value(oe);
+            long host_flag = mldr_xlate_dst_value(oe);
+            if (guest_flag == LINUX_SS_ONSTACK) {
+                if (on)
+                    oss->ss_flags |= (int)guest_flag;
+            } else if (guest_flag == LINUX_SS_DISABLE) {
+                if (h->g_sp == 0 || (h->g_flags & host_flag))
+                    oss->ss_flags |= (int)guest_flag;
+            }
+        }
+        /* END_SIGALTSTACK_XLATE */
     }
     if (ss != NULL) {
+        /* START_SIGALTSTACK_IN_XLATE
+         * contract: the guest-side SS_DISABLE value comes from the const-schema
+         * table mldr_xlate_sigaltstack (one schema, const-schema.toml). */
+        long guest_disable = LINUX_SS_DISABLE;
+        for (size_t ii = 0; ii < sizeof(mldr_xlate_sigaltstack) / sizeof(mldr_xlate_sigaltstack[0]); ii++) {
+            const mldr_const_xlate_entry *ie = &mldr_xlate_sigaltstack[ii];
+            if (strcmp(ie->src_const, "LINUX_SS_DISABLE") == 0)
+                guest_disable = mldr_xlate_src_value(ie);
+        }
         if (on)
             return -EPERM;
         int fl = ss->ss_flags & ~0x80000000 /* SS_AUTODISARM */;
-        if (fl & ~LINUX_SS_DISABLE)
+        if (fl & ~guest_disable)
             return -EINVAL;
-        if (fl & LINUX_SS_DISABLE) {
-            h->g_sp = 0; h->g_size = 0; h->g_flags = LINUX_SS_DISABLE;
+        if (fl & guest_disable) {
+            h->g_sp = 0; h->g_size = 0; h->g_flags = guest_disable;
         } else {
             if (ss->ss_size < 2048)
                 return -ENOMEM;
             h->g_sp = (uintptr_t)ss->ss_sp; h->g_size = ss->ss_size; h->g_flags = 0;
         }
+        /* END_SIGALTSTACK_IN_XLATE */
     }
     return 0;
 }
@@ -945,12 +972,23 @@ mldr_linux_signo_to_freebsd(int linux_signo)
 static int
 mldr_wait_status_to_darwin(int host_status)
 {
-    /* FreeBSD's only continued word is a bare SIGCONT; Darwin spells the same
-     * event W_STOPCODE(SIGCONT). Terminated/stopped words pass through: same
-     * layout and same signal numbers on both BSDs. */
-    if ((host_status & 0xffff) == SIGCONT)
-        return (SIGCONT << 8) | 0x7f;
+    /* START_WAIT_STATUS_DARWIN_XLATE
+     * contract: the continued-word spelling comes from the const-schema table
+     * mldr_xlate_wait_status (one schema, const-schema.toml) for the
+     * freebsd_to_darwin direction. Terminated/stopped words pass through:
+     * same layout and same signal numbers on both BSDs. */
+    const mldr_const_xlate_entry *e;
+    size_t i;
+
+    for (i = 0; i < sizeof(mldr_xlate_wait_status) / sizeof(mldr_xlate_wait_status[0]); i++) {
+        e = &mldr_xlate_wait_status[i];
+        if (strcmp(e->direction, "freebsd_to_darwin") != 0)
+            continue;
+        if ((host_status & 0xffff) == mldr_xlate_src_value(e))
+            return (int)mldr_xlate_dst_value(e);
+    }
     return host_status & 0xffff;
+    /* END_WAIT_STATUS_DARWIN_XLATE */
 }
 
 static int
@@ -961,10 +999,24 @@ mldr_wait_status_to_linux(int host_status)
     host_status &= 0xffff;
     low = host_status & 0x7f;
 
+    /* START_WAIT_STATUS_LINUX_XLATE
+     * contract: the continued word comes from the const-schema table
+     * mldr_xlate_wait_status (one schema, const-schema.toml) for the
+     * freebsd_to_linux direction; the remaining words are rebuilt as below. */
+    const mldr_const_xlate_entry *ce;
+    size_t ci;
+
+    for (ci = 0; ci < sizeof(mldr_xlate_wait_status) / sizeof(mldr_xlate_wait_status[0]); ci++) {
+        ce = &mldr_xlate_wait_status[ci];
+        if (strcmp(ce->direction, "freebsd_to_linux") != 0)
+            continue;
+        if (host_status == mldr_xlate_src_value(ce))
+            return (int)mldr_xlate_dst_value(ce);
+    }
+    /* END_WAIT_STATUS_LINUX_XLATE */
+
     /* FreeBSD continued word (bare SIGCONT) -> Linux's 0xffff, the same
      * mapping the host linuxulator makes (linux_misc.c: tmpstat = 0xffff). */
-    if (host_status == SIGCONT)
-        return 0xffff;
     if (low == 0x7f) {                  /* stopped: stop signal in bits 8-15 */
         sig = bsdos_signo_host_to_guest((host_status >> 8) & 0xff);
         if (sig < 0)
@@ -1004,17 +1056,27 @@ mldr_wait_status_to_linux(int host_status)
 static long
 mldr_wait_options_to_freebsd(long guest_options, int guest_is_linux)
 {
+    /* START_WAIT_OPTION_XLATE
+     * contract: the option bits come from the const-schema table
+     * mldr_xlate_wait_option (one schema, const-schema.toml); the direction
+     * field picks the ABI's WCONTINUED value, and a guest bit with no host
+     * counterpart is dropped (mldr's children are ordinary host processes). */
     int guest = (int)guest_options;
-    int host = guest & (WNOHANG | WUNTRACED);
+    int host = 0;
+    const char *want = guest_is_linux ? "linux_to_freebsd" : "darwin_to_freebsd";
+    const mldr_const_xlate_entry *e;
+    size_t i;
 
-    if (guest_is_linux) {
-        if (guest & 0x8)    /* Linux WCONTINUED */
-            host |= WCONTINUED;
-    } else {
-        if (guest & 0x10)   /* Darwin WCONTINUED */
-            host |= WCONTINUED;
+    for (i = 0; i < sizeof(mldr_xlate_wait_option) / sizeof(mldr_xlate_wait_option[0]); i++) {
+        e = &mldr_xlate_wait_option[i];
+        if (strcmp(e->direction, "bidirectional") != 0 &&
+            strcmp(e->direction, want) != 0)
+            continue;
+        if ((guest & mldr_xlate_src_value(e)) != 0)
+            host |= mldr_xlate_dst_value(e);
     }
     return host;
+    /* END_WAIT_OPTION_XLATE */
 }
 
 /* ── raw FreeBSD syscall helper ────────────────────────────────────────────── */
@@ -1266,14 +1328,26 @@ static int mldr_macos_msg_flags_to_bsd(int fl)
  * the guest. */
 static int mldr_linux_msg_flags_to_bsd(int fl)
 {
-    int out = fl & 0x7;               /* OOB | PEEK | DONTROUTE: identical */
-    if (fl & 0x20)   out |= 0x10;     /* TRUNC */
-    if (fl & 0x40)   out |= 0x80;     /* DONTWAIT */
-    if (fl & 0x80)   out |= 0x8;      /* EOR */
-    if (fl & 0x100)  out |= 0x40;     /* WAITALL */
-    if (fl & 0x200)  out |= 0x100;    /* FIN -> EOF */
-    if (fl & 0x4000) out |= 0x20000;  /* NOSIGNAL */
+    /* START_MSG_FLAGS_XLATE
+     * contract: the bit pairs come from the const-schema table
+     * mldr_xlate_msg_flag (one schema, const-schema.toml); a Linux bit that
+     * the host has no input meaning for is simply not in the table and is
+     * dropped. The low OOB|PEEK|DONTROUTE bits are identical on both sides
+     * and stay a pass-through mask. */
+    int out = fl & 0x7;
+    const mldr_const_xlate_entry *e;
+    size_t i;
+
+    for (i = 0; i < sizeof(mldr_xlate_msg_flag) / sizeof(mldr_xlate_msg_flag[0]); i++) {
+        e = &mldr_xlate_msg_flag[i];
+        if (strcmp(e->direction, "linux_to_freebsd") != 0)
+            continue;
+        if (mldr_xlate_src_value(e) > 0x7 &&
+            (fl & mldr_xlate_src_value(e)) != 0)
+            out |= mldr_xlate_dst_value(e);
+    }
     return out;
+    /* END_MSG_FLAGS_XLATE */
 }
 /* END_MSG_FLAGS_TRANSLATE */
 
@@ -3867,23 +3941,26 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         if (a1 != 0) {
             return -ESRCH;
         }
-        static const int resource_map[] = {
-            /* Linux index -> FreeBSD RLIMIT_* */
-            RLIMIT_CPU,      /* 0 */
-            RLIMIT_FSIZE,    /* 1 */
-            RLIMIT_DATA,     /* 2 */
-            RLIMIT_STACK,    /* 3 */
-            RLIMIT_CORE,     /* 4 */
-            RLIMIT_RSS,      /* 5 */
-            RLIMIT_NPROC,    /* 6 */
-            RLIMIT_NOFILE,   /* 7 */
-            RLIMIT_MEMLOCK,  /* 8 */
-            RLIMIT_AS,       /* 9 */
-        };
-        if (a2 >= (long)(sizeof(resource_map) / sizeof(resource_map[0]))) {
+        /* START_RLIMIT_XLATE
+         * contract: the Linux index -> FreeBSD RLIMIT pairs come from the
+         * const-schema table mldr_xlate_rlimit (one schema,
+         * const-schema.toml); an index without a counterpart answers -EINVAL,
+         * never a pass-through (the two number spaces disagree above 0). */
+        const mldr_const_xlate_entry *re;
+        size_t ri;
+        int freebsd_resource = -1;
+
+        for (ri = 0; ri < sizeof(mldr_xlate_rlimit) / sizeof(mldr_xlate_rlimit[0]); ri++) {
+            re = &mldr_xlate_rlimit[ri];
+            if (mldr_xlate_src_value(re) == a2) {
+                freebsd_resource = (int)mldr_xlate_dst_value(re);
+                break;
+            }
+        }
+        if (freebsd_resource < 0) {
             return -EINVAL;
         }
-        int freebsd_resource = resource_map[a2];
+        /* END_RLIMIT_XLATE */
         struct rlimit rl;
         if (a4 != 0) {
             if (getrlimit(freebsd_resource, &rl) < 0) {
