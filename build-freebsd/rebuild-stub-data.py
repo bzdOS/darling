@@ -267,6 +267,12 @@ def main():
                 cmd += ["-reexport_library" if k == "LC_REEXPORT_DYLIB" else "-needed_library", ov + n]
         if behaviors:
             cmd += ["-undefined", "dynamic_lookup", "-bind_at_load"]
+        if behaviors or any(R.is_string_const(n) for n in datas):
+            # the overlay is the SDK root: dependencies re-export by install name
+            # (Foundation -> CoreFoundation, libSystem -> libsystem_*), so the linker
+            # must resolve those names under it, whether the image carries string
+            # constants or only hand written behaviour classes.
+            cmd += ["-syslibroot", ov]
         if any(R.is_string_const(n) for n in datas):
             # the CFString isa is bound two-level to CoreFoundation itself, never by flat lookup
             # CoreFoundation goes FIRST: the linker binds the isa to the first input that defines it,
