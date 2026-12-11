@@ -10,6 +10,9 @@ PDIR="$SRC/build-freebsd/patches"
 EXT="${PATCH_EXT_DIR:-$SRC/src/external}"
 rc=0
 # snapshot-only submodules (file, glut): restore when empty, silent when present and matching
+if [ -z "${SUBMODULE_SNAPSHOT_DIR:-}" ] && [ -d "$SRC/../submodule-snapshots" ]; then
+	export SUBMODULE_SNAPSHOT_DIR="$SRC/../submodule-snapshots"
+fi
 QUIET=1 DARLING_SRC_DIR="$SRC" PATCH_EXT_DIR="$EXT" sh "$SRC/build-freebsd/restore-submodule-snapshot.sh" || rc=1
 # A patch may be applied while a LATER patch of the same submodule shifted its context, so its own
 # reverse --check fails. Detect that: copy the working-tree files touched by the submodule's patches into a
