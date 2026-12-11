@@ -24,6 +24,7 @@
 /System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo
 /System/Library/Frameworks/DiskArbitration.framework/Versions/A/DiskArbitration
 /System/Library/Frameworks/ForceFeedback.framework/Versions/A/ForceFeedback
+/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation
 /System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface
 /System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO
 /System/Library/Frameworks/LaunchServices.framework/Versions/A/LaunchServices
