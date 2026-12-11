@@ -701,12 +701,23 @@ static void mldr_tlb_emit(struct mldr_tlb *t) { t->b[t->n++] = '\n'; (void)!writ
 
 static long mldr_socket_domain_linux_to_freebsd(long domain)
 {
-    switch (domain) {
-    case 1:  return AF_UNIX;
-    case 2:  return AF_INET;
-    case 10: return AF_INET6;
-    default: return -1; /* not translated */
+    /* START_SOCKET_DOMAIN_XLATE */
+    const mldr_const_xlate_entry *e;
+    size_t i;
+    for (i = 0; i < sizeof(mldr_xlate_socket_domain) / sizeof(mldr_xlate_socket_domain[0]); i++) {
+        e = &mldr_xlate_socket_domain[i];
+        if (mldr_xlate_src_value(e) == domain) {
+            /* empty dst_value → resolve the dst_const name at compile time */
+            if (e->dst_expr != NULL)
+                return mldr_xlate_dst_value(e);
+            if (strcmp(e->dst_const, "AF_UNIX") == 0) return AF_UNIX;
+            if (strcmp(e->dst_const, "AF_INET") == 0) return AF_INET;
+            if (strcmp(e->dst_const, "AF_INET6") == 0) return AF_INET6;
+            return mldr_xlate_dst_value(e);
+        }
     }
+    return -1; /* not translated */
+    /* END_SOCKET_DOMAIN_XLATE */
 }
 
 static long mldr_socket_type_linux_to_freebsd(long linux_type)
@@ -4256,25 +4267,36 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          * SIGCHLD 17 vs 20, SIGSTOP 19 vs 17, ...), so the bits are remapped
          * per signal rather than copied as a word.
          */
-        enum { LINUX_SIG_BLOCK = 0, LINUX_SIG_UNBLOCK = 1, LINUX_SIG_SETMASK = 2 };
-
         int linux_how = (int)a1;
         const uint64_t *lin_set = (const uint64_t *)a2;
         uint64_t *lin_oldset = (uint64_t *)a3;
         int freebsd_how;
 
-        switch (linux_how) {
-        case LINUX_SIG_BLOCK:   freebsd_how = SIG_BLOCK;   break;
-        case LINUX_SIG_UNBLOCK: freebsd_how = SIG_UNBLOCK; break;
-        case LINUX_SIG_SETMASK: freebsd_how = SIG_SETMASK; break;
-        default:
-            /* Only meaningful when there is no set to apply; Linux allows a
-             * query-only call with set == NULL and any how. */
-            if (lin_set != NULL)
-                return -EINVAL;
-            freebsd_how = SIG_BLOCK;
-            break;
+        /* START_SIGPROCMASK_HOW_XLATE */
+        {
+            const mldr_const_xlate_entry *he;
+            size_t hi;
+            int found = 0;
+            for (hi = 0; hi < sizeof(mldr_xlate_sigprocmask_how) / sizeof(mldr_xlate_sigprocmask_how[0]); hi++) {
+                he = &mldr_xlate_sigprocmask_how[hi];
+                if (mldr_xlate_src_value(he) == linux_how) {
+                    if (strcmp(he->dst_const, "SIG_BLOCK") == 0) freebsd_how = SIG_BLOCK;
+                    else if (strcmp(he->dst_const, "SIG_UNBLOCK") == 0) freebsd_how = SIG_UNBLOCK;
+                    else if (strcmp(he->dst_const, "SIG_SETMASK") == 0) freebsd_how = SIG_SETMASK;
+                    else freebsd_how = SIG_BLOCK;
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found) {
+                /* Only meaningful when there is no set to apply; Linux allows a
+                 * query-only call with set == NULL and any how. */
+                if (lin_set != NULL)
+                    return -EINVAL;
+                freebsd_how = SIG_BLOCK;
+            }
         }
+        /* END_SIGPROCMASK_HOW_XLATE */
 
         sigset_t nset, oset;
         sigemptyset(&nset);
