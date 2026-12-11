@@ -54,6 +54,20 @@ done < "${BUILD}/foundation_sources.txt"
 obj="${BUILD}/found-build/freebsd-shims_foundation_url_stubs.o"
 clang ${FOUND_FLAGS} -w -O0 -c "${SRC}/src/freebsd-shims/foundation_url_stubs.m" -o "${obj}"
 found_objs="${found_objs} ${obj}"
+# START_FOUNDATION_BEHAVIOR
+# Contract: stub-frameworks/behaviors/Foundation/*.m are classes a consumer binds two-level to
+# Foundation.framework (NSConstantIntegerNumber); the copy in FoundationExtras.dylib is not consulted
+# for that bind. They are linked into the real Foundation image here, never through
+# rebuild-stub-data.py: Foundation is a real implementation, and that tool re-emits every export as a
+# stub (measured on the installed image: 263 functions, 685 data objects and 247 ObjC classes
+# replaced, 2664072 -> 468912 bytes).
+for b in "${SRC}/build-freebsd/stub-frameworks/behaviors/Foundation"/*.m; do
+	[ -f "$b" ] || continue
+	obj="${BUILD}/found-build/behavior_$(basename "$b").o"
+	clang ${FOUND_FLAGS} -w -O1 -c "$b" -o "${obj}"
+	found_objs="${found_objs} ${obj}"
+done
+# END_FOUNDATION_BEHAVIOR
 
 mkdir -p "${STAGED_OVERLAY}/System/Library/Frameworks/Foundation.framework/Versions/C"
 # Foundation reexports CoreFoundation (as src/external/foundation/CMakeLists.txt does): macOS binaries bind
