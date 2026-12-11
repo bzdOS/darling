@@ -140,6 +140,17 @@ def read_file(path):
     return pairs
 
 
+def stub_image_bases(path):
+    bases = set()
+    if os.path.exists(path):
+        with open(path) as f:
+            for l in f:
+                l = l.strip()
+                if l and not l.startswith("#"):
+                    bases.add(os.path.basename(l))
+    return bases
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--bin", action="append", required=True,
@@ -148,6 +159,11 @@ def main():
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--write", metavar="FILE")
     g.add_argument("--check", metavar="FILE")
+    ap.add_argument("--stub-images", default=os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                    "stub-data-images.txt"),
+                    help="in --check: pairs expected in these tree stub images must be "
+                         "provided by their image; pairs of any other image are the real "
+                         "framework residue and never fail the check")
     a = ap.parse_args()
 
     strong, weak = compute(a.bin, a.root)
@@ -164,15 +180,18 @@ def main():
 
     had = set(read_file(a.check))
     now = set(strong)
+    stubs = stub_image_bases(a.stub_images) if os.path.exists(a.stub_images) else set()
+    lost = sorted((c, i) for c, i in (now & had) if i in stubs)
     new = sorted(now - had)
-    still = sorted(now & had)
-    if new:
-        print("INVENTORY-DRIFT fail new-missing=%d still-missing=%d weak-missing=%d" % (
-            len(new), len(still), len(weak)))
-        for c, i in new[:10]:
-            print("NEW-MISSING %s (from %s)" % (c, i))
+    if new or lost:
+        print("INVENTORY-DRIFT fail new-missing=%d stub-lost=%d weak-missing=%d" % (
+            len(new), len(lost), len(weak)))
+        for c, i in (new + lost)[:10]:
+            print("NEW-MISSING %s (from %s)" % (c, i) if (c, i) in new
+                  else "STUB-LOST %s (from %s)" % (c, i))
         return 1
-    print("INVENTORY-DRIFT pass classes=%d missing=0 weak-missing=%d" % (len(had), len(weak)))
+    print("INVENTORY-DRIFT pass classes=%d stub-lost=0 weak-missing=%d" % (
+        len(had), len(weak)))
     return 0
 
 
