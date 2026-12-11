@@ -9,6 +9,7 @@
 /System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices
 /System/Library/Frameworks/AudioToolbox.framework/Versions/A/AudioToolbox
 /System/Library/Frameworks/AudioUnit.framework/Versions/A/AudioUnit
+/System/Library/Frameworks/AVFoundation.framework/Versions/A/AVFoundation
 /System/Library/Frameworks/CFNetwork.framework/Versions/A/CFNetwork
 /System/Library/Frameworks/Carbon.framework/Versions/A/Carbon
 /System/Library/Frameworks/Cocoa.framework/Versions/A/Cocoa
