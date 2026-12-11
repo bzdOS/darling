@@ -93,10 +93,48 @@ def is_macho(path):
         return False
 
 
+FAT_MAGIC = 0xCAFEBABE
+FAT_MAGIC_64 = 0xCAFEBABF
+CPU_TYPE_X86_64 = 0x01000007
+
+
+def thin_slice(d):
+    """Offset of the x86_64 slice inside a universal (fat) Mach-O buffer, else 0.
+
+    A fat image starts with a big-endian fat header, not a mach header; reading
+    ncmds at offset 16 of it walks garbage load commands and ends in a
+    struct.error (the libSystem.B.dylib crash). Only the host slice is
+    interesting here: the load commands of other architectures name their own
+    libraries.
+    """
+    if len(d) < 8:
+        return 0
+    magic = struct.unpack_from(">I", d, 0)[0]
+    if magic == FAT_MAGIC:
+        nfat, entry, wide = struct.unpack_from(">I", d, 4)[0], 8, False
+    elif magic == FAT_MAGIC_64:
+        nfat, entry, wide = struct.unpack_from(">I", d, 4)[0], 8, True
+    else:
+        return 0
+    for i in range(nfat):
+        if wide:
+            cpu, _sub, off = struct.unpack_from(">iiQ", d, entry + i * 32)[0:3]
+        else:
+            cpu, _sub, off = struct.unpack_from(">iiI", d, entry + i * 20)[0:3]
+        if cpu == CPU_TYPE_X86_64:
+            return off
+    return 0
+
+
 def header(path):
     """(install_id, [(kind, name)], [segments], [sections]) from the load commands."""
     with open(path, "rb") as f:
         d = f.read(1 << 20)
+    # START_FAT_HEADER
+    # contract: a universal image is parsed through its host (x86_64) slice;
+    # a thin image is parsed from offset 0 as before.
+    d = d[thin_slice(d):]
+    # END_FAT_HEADER
     ncmds = struct.unpack_from("<I", d, 16)[0]
     ident, libs, segs, sects = None, [], [], []
     off = 32
