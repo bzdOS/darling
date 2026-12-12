@@ -124,6 +124,8 @@ echo "=== IOKit shim ==="
 mkdir -p "${BUILD}/obj"
 clang ${CLANG_FLAGS} -w -O0 -c "${SRC}/src/freebsd-shims/iokit_shim.c" \
 	-o "${BUILD}/obj/iokit_shim.o"
+clang ${CLANG_FLAGS} -w -O0 -c "${SRC}/src/freebsd-shims/iokit_shim_generated.c" \
+	-o "${BUILD}/obj/iokit_shim_generated.o"
 
 mkdir -p "${STAGED_OVERLAY}/System/Library/Frameworks/IOKit.framework/Versions/A"
 # shellcheck disable=SC2086
@@ -132,6 +134,7 @@ ld64.lld ${LD_FLAGS} -dylib \
 	-compatibility_version 1.0.0 -current_version 275.0.0 \
 	-o "${STAGED_OVERLAY}/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit" \
 	"${BUILD}/obj/iokit_shim.o" \
+	"${BUILD}/obj/iokit_shim_generated.o" \
 	"${STAGED_OVERLAY}/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation" \
 	"${STAGED_OVERLAY}/usr/lib/libSystem.B.dylib"
 chmod 755 "${STAGED_OVERLAY}/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit"
