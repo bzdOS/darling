@@ -291,7 +291,7 @@ no_slide:
 					// fixed-signature raw-syscall trampolines (syscall -> ud2)
 					// right after mapping its executable content, while we
 					// still know exactly which range came from the dylinker.
-					/* START_BSDOS_X86_976_WRITE_PROBE */
+					/* START_WRITE_PROBE_LIBPLATFORM_MAP */
 					if (expect_dylinker && (useprot & PROT_EXEC))
 						mldr_patch_linux_raw_syscalls((void*)addr, seg->filesize);
 
@@ -333,7 +333,7 @@ no_slide:
 								_pname, (void*)slide, (void*)addr, (unsigned long long)seg->filesize);
 						}
 					}
-					/* END_BSDOS_X86_976_WRITE_PROBE */
+					/* END_WRITE_PROBE_LIBPLATFORM_MAP */
 #endif
 				}
 

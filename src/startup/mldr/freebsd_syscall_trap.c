@@ -4730,12 +4730,12 @@ patch_one_signature(uint8_t *base, size_t size,
 
     for (size_t i = 0; i + sig_len <= size; i++) {
         if (memcmp(base + i, sig, sig_len) == 0) {
-            /* START_BSDOS_X86_976_WRITE_PROBE */
+            /* START_WRITE_PROBE_LIBPLATFORM_PATCH */
             fprintf(stderr,
                 "[mldr-write-probe] phase=patch write=%s image_base=%p site=%p off_in_image=0x%zx bytes_before=%02x %02x\n",
                 name, (void*)base, (void*)(base + i + syscall_off), (size_t)(i + syscall_off),
                 base[i + syscall_off], base[i + syscall_off + 1]);
-            /* END_BSDOS_X86_976_WRITE_PROBE */
+            /* END_WRITE_PROBE_LIBPLATFORM_PATCH */
             base[i + syscall_off]     = 0x0f;
             base[i + syscall_off + 1] = 0x0b; /* ud2 */
             if (_mldr_ud2_site_count < MLDR_MAX_UD2_SITES)
@@ -6322,7 +6322,7 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
             (unsigned long long)sl, slok, (unsigned long long)sl2, sl2ok,
             (unsigned long long)rs, rsok);
 
-        /* START_BSDOS_X86_976_WRITE_PROBE */
+        /* START_WRITE_PROBE_LIBPLATFORM_CRASH */
         /* Dump libsystem_platform+0x32ba at crash to confirm corruption phase/state. */
         for (int _pi = 0; _pi < _mldr_image_count; _pi++) {
             const char *_nm = _mldr_images[_pi].name;
@@ -6351,7 +6351,7 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
                 break;
             }
         }
-        /* END_BSDOS_X86_976_WRITE_PROBE */
+        /* END_WRITE_PROBE_LIBPLATFORM_CRASH */
     }
     /* END_SEGV_SITE_PROBE */
 
