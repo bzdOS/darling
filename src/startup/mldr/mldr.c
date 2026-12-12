@@ -84,13 +84,13 @@ int __dserver_process_lifetime_pipe_fd = -1;
 // Additionally, mldr providers access to native platforms libdl.so APIs (ELF loader).
 
 #if defined(__x86_64__) || defined(__aarch64__)
-static void load64(int fd, bool expect_dylinker, struct load_results* lr);
+static void load64(int fd, const char* path, bool expect_dylinker, struct load_results* lr);
 #endif
 #ifdef __x86_64__
 static void reexec32(char** argv);
 #endif
-static void load32(int fd, bool expect_dylinker, struct load_results* lr);
-static void load_fat(int fd, cpu_type_t cpu, bool expect_dylinker, char** argv, struct load_results* lr);
+static void load32(int fd, const char* path, bool expect_dylinker, struct load_results* lr);
+static void load_fat(int fd, const char* path, cpu_type_t cpu, bool expect_dylinker, char** argv, struct load_results* lr);
 static void load(const char* path, cpu_type_t cpu, bool expect_dylinker, char** argv, struct load_results* lr);
 static int native_prot(int prot);
 static void setup_space(struct load_results* lr, bool is_64_bit);
@@ -389,7 +389,7 @@ void load(const char* path, cpu_type_t forced_arch, bool expect_dylinker, char**
 	{
 #if defined(__x86_64__) || defined(__aarch64__)
 		lseek(fd, 0, SEEK_SET);
-		load64(fd, expect_dylinker, lr);
+		load64(fd, path, expect_dylinker, lr);
 #else
 		abort();
 #endif
@@ -398,7 +398,7 @@ void load(const char* path, cpu_type_t forced_arch, bool expect_dylinker, char**
 	{
 #if !__x86_64__
 		lseek(fd, 0, SEEK_SET);
-		load32(fd, expect_dylinker, lr);
+		load32(fd, path, expect_dylinker, lr);
 #else
 		// Re-run self as mldr32
 		reexec32(argv);
@@ -407,7 +407,7 @@ void load(const char* path, cpu_type_t forced_arch, bool expect_dylinker, char**
 	else if (magic == FAT_MAGIC || magic == FAT_CIGAM)
 	{
 		lseek(fd, 0, SEEK_SET);
-		load_fat(fd, forced_arch, expect_dylinker, argv, lr);
+		load_fat(fd, path, forced_arch, expect_dylinker, argv, lr);
 	}
 	else
 	{
@@ -418,7 +418,7 @@ void load(const char* path, cpu_type_t forced_arch, bool expect_dylinker, char**
 	close(fd);
 }
 
-static void load_fat(int fd, cpu_type_t forced_arch, bool expect_dylinker, char** argv, struct load_results* lr) {
+static void load_fat(int fd, const char* path, cpu_type_t forced_arch, bool expect_dylinker, char** argv, struct load_results* lr) {
 	struct fat_header fhdr;
 	struct fat_arch best_arch = {0};
 	int bpref_index = -1;
@@ -515,13 +515,13 @@ static void load_fat(int fd, cpu_type_t forced_arch, bool expect_dylinker, char*
 
 	if (best_arch.cputype & CPU_ARCH_ABI64) {
 #if defined(__x86_64__) || defined(__aarch64__)
-		load64(fd, expect_dylinker, lr);
+		load64(fd, path, expect_dylinker, lr);
 #else
 		abort();
 #endif
 	} else {
 #if !__x86_64__
-		load32(fd, expect_dylinker, lr);
+		load32(fd, path, expect_dylinker, lr);
 #else
 		// Re-run self as mldr32
 		reexec32(argv);
