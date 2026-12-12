@@ -15,7 +15,10 @@ framework sources, and the inventory keeps them on record.
 --check verifies the tree against the inventory: every stub-capable pair (an
 image listed in stub-data-images.txt) must be defined in behaviors/<image>/ --
 byte-exact with the current template when the file carries the generator's
-marker (DRIFT otherwise), or a hand written file (covered, no content check).
+marker (DRIFT otherwise), or a hand written file (covered, no content check,
+matched by the @implementation the file carries, not by its file name). A
+class defined by more than one source of the same image is a problem
+(DUPLICATE-CLASS): the image would fail to link with duplicate symbols.
 Exit status is the verdict: STUB-DRIFT pass targets=N problems=0, else fail.
 """
 import argparse
@@ -101,15 +104,31 @@ def main():
     pairs = read_inventory(a.inventory)
     stub_bases = stub_image_bases(a.stub_images)
     have = {}
+    impl = {}
     for d in sorted(os.listdir(a.behaviors)):
         bd = os.path.join(a.behaviors, d)
         if os.path.isdir(bd):
             for fn in sorted(os.listdir(bd)):
                 # one implementation per class regardless of file-name case: the
                 # hand written stubs predate the generator's CamelCase names
-                have[(d, fn.lower())] = os.path.join(bd, fn)
+                spath = os.path.join(bd, fn)
+                have[(d, fn.lower())] = spath
+                # what an image exports is the class a source defines, not the
+                # file name: hand written stubs carry any file name
+                # (AVFoundation/avrendersync.m), so scan @implementation
+                try:
+                    with open(spath) as f:
+                        sbody = f.read()
+                except (OSError, UnicodeDecodeError):
+                    continue
+                for m in re.finditer(r"@implementation\s+(\w+)", sbody):
+                    impl.setdefault((d, m.group(1).lower()), []).append(spath)
 
     targets, covered, residue, problems = [], [], [], []
+    for (d, c), ps in sorted(impl.items()):
+        if len(ps) > 1:
+            problems.append("DUPLICATE-CLASS %s defines %s in %s and %s" % (
+                d, c, os.path.basename(ps[0]), os.path.basename(ps[1])))
     for cls, image in pairs:
         img = os.path.basename(image)
         path = have.get((img, cls.lower() + ".m")) or have.get((img, cls.lower() + ".c"))
@@ -121,6 +140,10 @@ def main():
             continue
         want = TEMPLATE % {"cls": cls, "image": img, "anchor": anchor(cls, img)}
         if not path:
+            impl_paths = impl.get((img, cls.lower()))
+            if impl_paths:
+                covered.append((cls, img, impl_paths[0]))
+                continue
             if a.write:
                 os.makedirs(os.path.join(a.behaviors, img), exist_ok=True)
                 path = os.path.join(a.behaviors, img, cls + ".m")
@@ -144,6 +167,10 @@ def main():
             len(targets), len(covered), len(residue)))
         for cls, img in residue:
             print("RESIDUE %s (from %s: not a tree stub image)" % (cls, img))
+        if problems:
+            for p in problems[:10]:
+                print(p)
+            return 1
         return 0
 
     if problems:
