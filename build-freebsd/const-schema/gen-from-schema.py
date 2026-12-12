@@ -5,9 +5,23 @@ tables from ONE schema (const-schema.toml) and verify the generated output.
 Usage:
   gen-from-schema.py [--schema F] [--out F]            render to F (default: generated header)
   gen-from-schema.py --check [--schema F] [--out F]    verify:
-        (1) the committed generated file equals a fresh render (generated == schema)
-        (2) every dst-side constant resolves in the platform headers (/usr/include)
+        (1) the committed generated file equals a fresh render (generated ==
+            schema); the documentation fallback field is compared modulo the
+            declaration-only no-local-src markers
+        (2) every entry is counted and every named side is accounted for: a
+            side either has a value, or its name resolves in the platform
+            headers, or it is declared empty on purpose with a no-local-src
+            marker - an unmarked host-side name that resolves nowhere is an
+            error
+        (3) every host-side constant resolves in the platform headers and its
+            header value equals the schema integer
   gen-from-schema.py --list-domains                   print domain -> entry count
+
+At render time a symbolic value that /usr/include defines is resolved to its
+integer on the host side; a symbolic value the headers do not define must be
+marked no-local-src in the fallback field (a Darling-internal name), and fails
+the render with a named list otherwise. The no-local-src markers are schema
+declarations only: the rendered fallback keeps its runtime text.
 
 Exit codes: 0 ok, 1 mismatch/broken entry, 2 usage or schema parse error.
 
@@ -101,20 +115,80 @@ def group_by_domain(entries):
     return doms
 
 
-def c_value(v):
+def c_value(v, resolved=None):
     """(integer field, expression field) for one schema value: a number goes
-    into the integer field, a name or expression into the text field."""
+    into the integer field; a name the platform headers define is resolved to
+    its integer; any other non-empty text stays in the expression field."""
     if isinstance(v, int):
         return str(v), "NULL"
     if v == "" or v is None:
         return "0", "NULL"
+    if resolved is not None:
+        return str(resolved), "NULL"
+    return "0", '"%s"' % v.replace('"', '\\"')
+
+
+def has_no_local_src(e, side, token):
+    """An entry side whose value names a symbol neither /usr/include nor the
+    schema can give a number is declared in the fallback field as
+    no-local-src(<token>) (the name) or no-local-src(<side>) (the whole side).
+    The marker is the declaration; an unmarked side is an error."""
+    fb = e.get("fallback") or ""
+    return ("no-local-src(%s)" % token in fb) or ("no-local-src(%s)" % side in fb)
+
+
+def host_side(direction):
+    """The side of a pair that is the FreeBSD platform ABI, i.e. the side whose
+    names /usr/include defines. A guest-side name must NEVER be substituted
+    from the host headers: Linux AF_INET6 is 10 where the host header says 28,
+    Linux SIGBUS is 7 where the host says 10 - resolving those would replace
+    the guest value with a different signal/family. In this schema the dst side
+    is the FreeBSD side of a bidirectional pair (mc_r8, O_NONBLOCK, F_RDLCK)."""
+    if direction in ("linux_to_freebsd", "darwin_to_freebsd"):
+        return "dst"
+    if direction in ("freebsd_to_linux", "freebsd_to_darwin"):
+        return "src"
+    return "dst"  # bidirectional: the dst side is the FreeBSD side
+
+
+def strip_markers(fb):
+    """The no-local-src(...) declarations are schema-side declarations, not
+    runtime fallback semantics: the rendered table carries the fallback text
+    exactly as it reads without them (a consumer may parse that field)."""
+    return re.sub(r"\s*no-local-src\([^)]*\)", "", fb or "")
+
+
+def side_value(e, side, unresolved):
+    """(integer field, expression field) for one side of an entry.
+
+    Integer schema value -> itself. Symbolic value on the host side -> its
+    /usr/include integer when the headers define it. Symbolic value with no
+    header integer -> kept as the expression field ONLY when the entry side is
+    declared no-local-src; otherwise the id is collected in `unresolved` and the
+    render fails after a full pass with every offending id named."""
+    v = e[side + "_value"]
+    name = e.get(side + "_const") or ""
+    if isinstance(v, int):
+        return str(v), "NULL"
+    if v == "" or v is None:
+        return "0", "NULL"
+    if side == host_side(e["direction"]):
+        got = resolve_header_const(v)
+        if got is not None:
+            try:
+                return str(int(got, 0)), "NULL"
+            except ValueError:
+                pass
+    if not has_no_local_src(e, side, v):
+        unresolved.append("%s (%s_value=%r)" % (e["id"], side, v))
     return "0", '"%s"' % v.replace('"', '\\"')
 
 
 def render(schema_path):
     # START_CONST_SCHEMA_RENDER
-    # contract: one typed C table per schema domain; every field is a string
-    # literal so integer, header-name and empty values stay lossless.
+    # contract: one typed C table per schema domain; every value is emitted as
+    # a compile-time integer when the schema or the platform headers give one,
+    # and the no-local-src entries keep their symbolic text.
     # END_CONST_SCHEMA_RENDER
     doc = load_toml(schema_path)
     entries = doc.get("entry", [])
@@ -131,19 +205,28 @@ def render(schema_path):
             sys.stderr.write("gen-from-schema: BROKEN %s\n" % p)
         die("%d broken schema record(s)" % len(problems), 1)
 
+    unresolved = []
+    rendered = []
+    for e in entries:
+        sv, sx = side_value(e, "src", unresolved)
+        dv, dx = side_value(e, "dst", unresolved)
+        rendered.append((e, sv, sx, dv, dx))
+    if unresolved:
+        for u in unresolved:
+            sys.stderr.write("gen-from-schema: UNRESOLVABLE %s\n" % u)
+        die("%d symbolic value(s) resolve nowhere in %s and are not marked "
+            "no-local-src" % (len(unresolved), INCLUDE_DIR), 1)
+
     out = [HEADER]
     out.append("/* %d records, %d domains */\n\n" % (len(entries), len(group_by_domain(entries))))
     for dom in sorted(group_by_domain(entries)):
-        rows = group_by_domain(entries)[dom]
-        n = len(rows)
-        out.append("static const mldr_const_xlate_entry mldr_xlate_%s[%d] = {\n" % (dom, n))
-        for e in rows:
-            sv, sx = c_value(e["src_value"])
-            dv, dx = c_value(e["dst_value"])
+        rows = [r for r in rendered if r[0]["domain"] == dom]
+        out.append("static const mldr_const_xlate_entry mldr_xlate_%s[%d] = {\n" % (dom, len(rows)))
+        for e, sv, sx, dv, dx in rows:
             out.append(
                 '\t{ "%s", %s, %s, "%s", %s, %s, "%s", "%s" },\n'
                 % (e["src_const"], sv, sx, e["dst_const"], dv, dx,
-                   e["fallback"], e["direction"])
+                   strip_markers(e.get("fallback")), e["direction"])
             )
         out.append("};\n\n")
     out.append(FOOTER)
@@ -179,22 +262,33 @@ def resolve_header_const(name, includes=None):
     return None
 
 
-def check_dst(doc):
-    """Resolve every dst-side constant in the platform headers."""
-    checked = same = mismatch = absent = 0
+def check_host(doc):
+    """Resolve every host-side constant in the platform headers and compare it
+    with the schema value. A host-side name the headers do not define is
+    counted absent and is only accepted when the entry is declared
+    no-local-src. Guest-side names are never checked against the host headers
+    (Linux AF_INET6 is 10, the host says 28)."""
+    checked = same = mismatch = absent = declared = 0
     bad = []
+    undeclared = []
     seen = set()
     for e in doc.get("entry", []):
-        name = e.get("dst_const") or ""
+        side = host_side(e["direction"])
+        name = e.get(side + "_const") or ""
         if not name or name in seen:
             continue
         seen.add(name)
         checked += 1
         got = resolve_header_const(name)
         if got is None:
-            absent += 1
+            if has_no_local_src(e, side, name):
+                declared += 1
+            else:
+                absent += 1
+                undeclared.append("%s: %s resolves nowhere in %s and is not marked no-local-src"
+                                  % (e["id"], name, INCLUDE_DIR))
             continue
-        want = e.get("dst_value")
+        want = e.get(side + "_value")
         if want == "":
             same += 1
             continue
@@ -202,19 +296,69 @@ def check_dst(doc):
             val = int(got, 0)
         except ValueError:
             val = got
+        if isinstance(want, str):
+            try:
+                want = int(want, 0)
+            except ValueError:
+                pass
         if val == want:
             same += 1
         else:
             mismatch += 1
             bad.append("%s: schema %r, header %r" % (name, want, got))
     return {"checked": checked, "same": same, "mismatch": mismatch,
-            "absent": absent, "bad": bad}
+            "absent": absent, "declared": declared, "bad": bad,
+            "undeclared": undeclared}
+
+
+def check_complete(doc):
+    """Every entry is counted and every named side is accounted for: a side
+    with a value is complete, a side with no name is structurally absent, a
+    name /usr/include defines is known, and everything else on the host side
+    must be declared empty on purpose with a no-local-src marker. A named guest
+    side with no value is a by-name translation, not a host-ABI claim. Counts
+    ALL entries (the schema size), so a silently skipped record cannot hide."""
+    entries = doc.get("entry", [])
+    complete = valued = absent = declared = known = guest = undeclared = 0
+    bad = []
+    for e in entries:
+        host = host_side(e["direction"])
+        ok = True
+        for side in ("src", "dst"):
+            v = e.get(side + "_value")
+            if isinstance(v, int) or (isinstance(v, str) and v != ""):
+                valued += 1
+                continue
+            name = e.get(side + "_const") or ""
+            if not name:
+                absent += 1
+            elif has_no_local_src(e, side, name):
+                declared += 1
+            elif side != host:
+                guest += 1
+            elif resolve_header_const(name) is not None:
+                known += 1
+            else:
+                ok = False
+                bad.append("%s: host %s side names %r, which resolves nowhere "
+                           "in %s, with no no-local-src marker"
+                           % (e["id"], side, name, INCLUDE_DIR))
+        if ok:
+            complete += 1
+        else:
+            undeclared += 1
+    return {"entries": len(entries), "complete": complete, "valued": valued,
+            "absent": absent, "declared": declared, "known": known,
+            "guest": guest, "undeclared": undeclared, "bad": bad}
 
 
 def cmd_check(schema_path, out_path):
     # START_CONST_SCHEMA_CHECK
-    # contract: rc 0 only when the committed file equals a fresh render AND
-    # every dst constant matches the platform headers (/usr/include).
+    # contract: rc 0 only when the committed file equals a fresh render (the
+    # documentation fallback field compared modulo the declaration-only
+    # no-local-src markers), every named entry side is accounted for (all
+    # entries counted), and every host-side constant the headers define matches
+    # the schema integer.
     # END_CONST_SCHEMA_CHECK
     fresh = render(schema_path)
     rc = 0
@@ -225,24 +369,34 @@ def cmd_check(schema_path, out_path):
         sys.stderr.write("gen-from-schema: generated file missing: %s\n" % out_path)
         have = None
         rc = 1
-    if have is not None and have != fresh:
+    if have is not None and strip_markers(have) != strip_markers(fresh):
         sys.stderr.write("gen-from-schema: generated file differs from schema render: %s\n" % out_path)
         import difflib
-        diff = list(difflib.unified_diff(have.splitlines(), fresh.splitlines(),
+        diff = list(difflib.unified_diff(strip_markers(have).splitlines(),
+                                        strip_markers(fresh).splitlines(),
                                         "on-disk", "from-schema", n=1, lineterm=""))
         for line in diff[:20]:
             sys.stderr.write(line + "\n")
         rc = 1
     doc = load_toml(schema_path)
-    dst = check_dst(doc)
-    print("include-check dst: checked=%d same=%d mismatch=%d absent=%d"
-          % (dst["checked"], dst["same"], dst["mismatch"], dst["absent"]))
-    for line in dst["bad"]:
+    comp = check_complete(doc)
+    print("schema-check: entries=%d complete=%d valued=%d absent=%d declared=%d header-known=%d guest-by-name=%d undeclared=%d"
+          % (comp["entries"], comp["complete"], comp["valued"],
+             comp["absent"], comp["declared"], comp["known"],
+             comp["guest"], comp["undeclared"]))
+    for line in comp["bad"]:
+        sys.stderr.write("gen-from-schema: EMPTY-UNDECLARED %s\n" % line)
+    if comp["undeclared"]:
+        rc = 1
+    host = check_host(doc)
+    print("include-check host: checked=%d same=%d mismatch=%d absent=%d declared-no-local-src=%d"
+          % (host["checked"], host["same"], host["mismatch"], host["absent"],
+             host["declared"]))
+    for line in host["bad"]:
         sys.stderr.write("gen-from-schema: HEADER-MISMATCH %s\n" % line)
-    # A dst constant that exists in the schema but resolves nowhere in the
-    # headers is only an error for host-ABI domains; compat-internal names are
-    # expected to live in Darling's own compat headers.
-    if dst["mismatch"]:
+    for line in host["undeclared"]:
+        sys.stderr.write("gen-from-schema: HEADER-UNDECLARED %s\n" % line)
+    if host["mismatch"] or host["absent"]:
         rc = 1
     if rc == 0:
         print("gen-from-schema: OK")
