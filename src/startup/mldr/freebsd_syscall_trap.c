@@ -5623,10 +5623,19 @@ sigill_handler_inner(int signo, siginfo_t *info, void *uctx_void)
                             }
                             if (match && base[sizeof("Google Chrome for Testing Framework") - 1] == '\0') {
                                 unsigned long long image_off = (unsigned long long)((uintptr_t)mc->mc_rip - s) + (unsigned long long)v[i].kve_offset;
-                                if (image_off >= 0x1e39fb0ULL && image_off < 0x1e3a382ULL) {
+                                if ((image_off >= 0x1e39fb0ULL && image_off < 0x1e3a382ULL) ||
+                                    (image_off >= 0x25d5960ULL && image_off < 0x25d5975ULL)) {
                                     unsigned int n = __atomic_add_fetch(&s_check_site_resume_count, 1, __ATOMIC_RELAXED);
-                                    if (n <= 8u) {
-                                        unsigned long long rip_to = (unsigned long long)mc->mc_rip - image_off + 0x1e39f09ULL;
+                                    if (n <= 16u) {
+                                        /* New site (0x25d596f) resumes to its own success path
+                                         * (0x25d595e: movq %rbx,%rdi; ...; jmp 0xdbbefea), not to the
+                                         * older site's pointer-deref target (0x1e39f09). */
+                                        unsigned long long resume_target;
+                                        if (image_off >= 0x25d5960ULL && image_off < 0x25d5975ULL)
+                                            resume_target = 0x25d595eULL;
+                                        else
+                                            resume_target = 0x1e39f09ULL;
+                                        unsigned long long rip_to = (unsigned long long)mc->mc_rip - image_off + resume_target;
                                         TRAPLOG("[darling-mldr] CHECK-SITE-RESUME: n=%u rip_from=0x%llx rip_to=0x%llx module_off=0x%llx\n",
                                             n, (unsigned long long)mc->mc_rip, rip_to, image_off);
                                         mc->mc_rip = (register_t)rip_to;
