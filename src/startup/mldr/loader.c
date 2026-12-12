@@ -291,8 +291,49 @@ no_slide:
 					// fixed-signature raw-syscall trampolines (syscall -> ud2)
 					// right after mapping its executable content, while we
 					// still know exactly which range came from the dylinker.
+					/* START_BSDOS_X86_976_WRITE_PROBE */
 					if (expect_dylinker && (useprot & PROT_EXEC))
 						mldr_patch_linux_raw_syscalls((void*)addr, seg->filesize);
+
+					/* write-probe-log: snapshot libsystem_platform text
+					 * probe point (+0x32ba, fileoff 0x42ba in staged image) right after
+					 * mmap (pre-dyld fixups) and after patch to localize first corruption phase. */
+					{
+						extern char *strstr(const char*, const char*);
+						const char *_pname = (path != NULL) ? path : "";
+						if (strstr(_pname, "libsystem_platform.dylib") != NULL &&
+						    (useprot & PROT_EXEC) && seg->fileoff == 0 && seg->filesize > 0x3300) {
+							volatile unsigned char *probe = (volatile unsigned char*)(addr + 0x32ba);
+							unsigned char ondisk[16];
+							memset(ondisk, 0, sizeof(ondisk));
+							int cmp = -1;
+							off_t cur = lseek(fd, 0, SEEK_CUR);
+							if (lseek(fd, (off_t)(seg->fileoff + fat_offset + 0x32ba), SEEK_SET) != (off_t)-1) {
+								ssize_t rr = read(fd, ondisk, 16);
+								if (rr == 16) {
+									cmp = 0;
+									for (int _i = 0; _i < 16; _i++) { if (ondisk[_i] != probe[_i]) { cmp = 1; break; } }
+								}
+							}
+							if (cur != (off_t)-1) lseek(fd, cur, SEEK_SET);
+							fprintf(stderr,
+								"[mldr-write-probe] phase=post-map-pre-fixups image=%s base=%p seg_vm=0x%lx seg_fileoff=0x%llx probe_vm=%p probe_off=0x32ba "
+								"mem=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x "
+								"disk=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x cmp=%d\n",
+								_pname, (void*)slide, (unsigned long)seg->vmaddr, (unsigned long long)seg->fileoff,
+								(void*)probe,
+								probe[0],probe[1],probe[2],probe[3],probe[4],probe[5],probe[6],probe[7],
+								probe[8],probe[9],probe[10],probe[11],probe[12],probe[13],probe[14],probe[15],
+								ondisk[0],ondisk[1],ondisk[2],ondisk[3],ondisk[4],ondisk[5],ondisk[6],ondisk[7],
+								ondisk[8],ondisk[9],ondisk[10],ondisk[11],ondisk[12],ondisk[13],ondisk[14],ondisk[15],
+								cmp);
+						}
+						if (expect_dylinker && (useprot & PROT_EXEC)) {
+							fprintf(stderr, "[mldr-write-probe] phase=post-patch image=%s base=%p addr=%p size=0x%llx\n",
+								_pname, (void*)slide, (void*)addr, (unsigned long long)seg->filesize);
+						}
+					}
+					/* END_BSDOS_X86_976_WRITE_PROBE */
 #endif
 				}
 

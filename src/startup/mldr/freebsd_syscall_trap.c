@@ -4730,6 +4730,12 @@ patch_one_signature(uint8_t *base, size_t size,
 
     for (size_t i = 0; i + sig_len <= size; i++) {
         if (memcmp(base + i, sig, sig_len) == 0) {
+            /* START_BSDOS_X86_976_WRITE_PROBE */
+            fprintf(stderr,
+                "[mldr-write-probe] phase=patch write=%s image_base=%p site=%p off_in_image=0x%zx bytes_before=%02x %02x\n",
+                name, (void*)base, (void*)(base + i + syscall_off), (size_t)(i + syscall_off),
+                base[i + syscall_off], base[i + syscall_off + 1]);
+            /* END_BSDOS_X86_976_WRITE_PROBE */
             base[i + syscall_off]     = 0x0f;
             base[i + syscall_off + 1] = 0x0b; /* ud2 */
             if (_mldr_ud2_site_count < MLDR_MAX_UD2_SITES)
@@ -6315,6 +6321,37 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
             (unsigned long long)mc->mc_rsp, rps,
             (unsigned long long)sl, slok, (unsigned long long)sl2, sl2ok,
             (unsigned long long)rs, rsok);
+
+        /* START_BSDOS_X86_976_WRITE_PROBE */
+        /* Dump libsystem_platform+0x32ba at crash to confirm corruption phase/state. */
+        for (int _pi = 0; _pi < _mldr_image_count; _pi++) {
+            const char *_nm = _mldr_images[_pi].name;
+            const char *_bn = _nm;
+            for (const char *_p = _nm; *_p; _p++) if (*_p == '/') _bn = _p + 1;
+            if (strncmp(_bn, "libsystem_platform.dylib", 24) == 0) {
+                uintptr_t _pa = _mldr_images[_pi].base + 0x32ba;
+                unsigned char _pb[16]; int _pok = 1;
+                for (int _bi = 0; _bi < 16; _bi++) {
+                    uint64_t _w = 0;
+                    if (!mldr_dump_read_guarded(_pa + _bi, &_w) && _bi == 0) { _pok = 0; break; }
+                    /* read byte-wise via guarded 8-byte then extract */
+                }
+                /* read 16 bytes as two u64 */
+                uint64_t _w0 = 0, _w1 = 0;
+                int _ok0 = mldr_dump_read_guarded(_pa, &_w0);
+                int _ok1 = mldr_dump_read_guarded(_pa + 8, &_w1);
+                if (_ok0) memcpy(_pb, &_w0, 8); else memset(_pb, 0, 8);
+                if (_ok1) memcpy(_pb + 8, &_w1, 8); else memset(_pb + 8, 0, 8);
+                TRAPLOG("[mldr-write-probe] phase=crash image=%s base=0x%llx probe=0x%llx off=0x32ba "
+                        "bytes=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x ok=%d%d\n",
+                        _nm, (unsigned long long)_mldr_images[_pi].base, (unsigned long long)_pa,
+                        _pb[0],_pb[1],_pb[2],_pb[3],_pb[4],_pb[5],_pb[6],_pb[7],
+                        _pb[8],_pb[9],_pb[10],_pb[11],_pb[12],_pb[13],_pb[14],_pb[15],
+                        _ok0,_ok1);
+                break;
+            }
+        }
+        /* END_BSDOS_X86_976_WRITE_PROBE */
     }
     /* END_SEGV_SITE_PROBE */
 
