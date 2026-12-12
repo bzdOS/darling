@@ -54,6 +54,25 @@ for _p in "$@"; do case "$_p" in *=*) eval "export $_p"; esac; done
 : "${DARLING_SRC_DIR:?}" "${DARLING_OVERLAY:?}" "${DARLING_BUILD_DIR:?}"
 : "${CHROME_APP:?}" "${XDG_RUNTIME_DIR:?}" "${WAYLAND_DISPLAY:?}"
 LOG=$DARLING_BUILD_DIR/${CHROME_LOG_PREFIX:-chrome-wl}-$S.log
+# START_LOG_ROTATE
+# Rotate previous full logs of this chrome-* series before starting a new run:
+# compress other plain .log files for the same prefix into .log.1.gz (skip if
+# target exists), then keep only 3 newest .gz rotated logs for the prefix.
+_CHROME_LOG_PREFIX="${CHROME_LOG_PREFIX:-chrome-wl}"
+for _old in "$DARLING_BUILD_DIR"/${_CHROME_LOG_PREFIX}-*.log; do
+	[ -f "$_old" ] || continue
+	[ "$_old" = "$LOG" ] && continue
+	_ts=$(date -u +%Y%m%d%H%M%S 2>/dev/null || echo 0)
+	_gz="${_old}.${_ts}.gz"
+	gzip -c "$_old" > "$_gz" && rm -f "$_old"
+done
+# prune rotated gz logs older than 3 (newest kept) for this prefix
+_n=0
+for _gz in $(ls -1t "$DARLING_BUILD_DIR"/${_CHROME_LOG_PREFIX}-*.log.*.gz 2>/dev/null); do
+	_n=$((_n+1))
+	[ "$_n" -gt 3 ] && rm -f "$_gz"
+done
+# END_LOG_ROTATE
 [ -e "$LOG" ] && { echo "exists $LOG"; exit 1; }
 
 # Stage guard (overlay-stage timeout class): a full overlay copy (186M+) can exceed the
