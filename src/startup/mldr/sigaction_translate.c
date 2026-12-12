@@ -436,9 +436,12 @@ sat_cft_image_off(uintptr_t rip, unsigned long long *off, uintptr_t *base)
 /*
  * purpose:  Decide whether a SIGTRAP's reported rip is one past an int3 of
  *           the CFT ImmediateCrash chain and compute the continuation.
- * output:   1 and *rip_to = base + 0x1e3a382 (one past the chain's last
- *           ud2 at 0x1e3a380), *off = module offset of the reported rip,
- *           when rip is in [base+0x1e3a378, base+0x1e3a382); 0 otherwise.
+ * output:   1 and *rip_to set to the continuation, *off = module offset of
+ *           the reported rip, when rip is in one of the known CFT CHECK
+ *           windows; 0 otherwise.
+ * windows:  [0x1e3a378, 0x1e3a382) -> base + 0x1e3a382 (chain tail);
+ *           [0x327bf2c, 0x327bf2d)  -> base + 0x327bf33 (success path
+ *           past the store at 0x327bf2c).
  */
 static int
 sat_cft_check_site_resume(uintptr_t rip, uintptr_t *rip_to,
@@ -447,10 +450,15 @@ sat_cft_check_site_resume(uintptr_t rip, uintptr_t *rip_to,
     uintptr_t base;
     if (!sat_cft_image_off(rip, off, &base))
         return 0;
-    if (*off < 0x1e3a378ULL || *off >= 0x1e3a382ULL)
-        return 0;
-    *rip_to = base + 0x1e3a382ULL;
-    return 1;
+    if (*off >= 0x1e3a378ULL && *off < 0x1e3a382ULL) {
+        *rip_to = base + 0x1e3a382ULL;
+        return 1;
+    }
+    if (*off >= 0x327bf2cULL && *off < 0x327bf2dULL) {
+        *rip_to = base + 0x327bf33ULL;
+        return 1;
+    }
+    return 0;
 }
 
 static void
@@ -524,7 +532,7 @@ sat_guest_handler_trampoline(int native_signo, siginfo_t *native_info,
                 ((ucontext_t *)native_uctx)->uc_mcontext.mc_rip = (register_t)rip_to;
                 if (n <= 8u)
                     TRAPLOG(
-                        "[darling-mldr] CHECK-SITE-INT3-RESUME: n=%u"
+                        "[darling-mldr] CHECK-SITE-RESUME: n=%u"
                         " rip_from=0x%llx rip_to=0x%llx module_off=0x%llx\n",
                         n, (unsigned long long)rip,
                         (unsigned long long)rip_to, off);
@@ -879,20 +887,20 @@ sat_sigtrap_death_watchdog(int signo, siginfo_t *info, void *uctx)
      * chain that is already resumed past). */
     if (info != NULL && si_code == TRAP_BRKPT &&
         (uintptr_t)info->si_addr == (uintptr_t)uc->uc_mcontext.mc_rip) {
+        uintptr_t orig_rip = (uintptr_t)uc->uc_mcontext.mc_rip;
         uintptr_t rip_to;
         unsigned long long off;
-        if (sat_cft_check_site_resume((uintptr_t)uc->uc_mcontext.mc_rip,
-                                      &rip_to, &off)) {
+        if (sat_cft_check_site_resume(orig_rip, &rip_to, &off)) {
             unsigned int n = __atomic_add_fetch(&sat_check_site_int3_count, 1,
                                                 __ATOMIC_RELAXED);
             __atomic_store_n(&sat_check_site_recent, 1, __ATOMIC_RELAXED);
             ((ucontext_t *)uctx)->uc_mcontext.mc_rip = (register_t)rip_to;
             if (n <= 8u)
                 TRAPLOG(
-                    "[darling-mldr] CHECK-SITE-INT3-RESUME: n=%u"
+                    "[darling-mldr] CHECK-SITE-RESUME: n=%u"
                     " rip_from=0x%llx rip_to=0x%llx module_off=0x%llx"
                     " (via watchdog)\n",
-                    n, (unsigned long long)uc->uc_mcontext.mc_rip,
+                    n, (unsigned long long)orig_rip,
                     (unsigned long long)rip_to, off);
             return;
         }
