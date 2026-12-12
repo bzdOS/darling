@@ -441,8 +441,11 @@ sat_cft_image_off(uintptr_t rip, unsigned long long *off, uintptr_t *base)
  *           windows; 0 otherwise.
  * windows:  [0x1e3a378, 0x1e3a382) -> base + 0x1e3a382 (chain tail);
  *           [0x327bf2c, 0x327bf2d)  -> base + 0x327bf33 (success path
- *           past the store at 0x327bf2c).
+ *           past the store at 0x327bf2c);
+ *           [0x3f6ea84, 0x3f6ea85)  -> base + 0x3f6ea57 (success path
+ *           past the cmp/jne CHECK at 0x3f6ea52).
  */
+/* START_CFT_CHECK_SITE_RESUME */
 static int
 sat_cft_check_site_resume(uintptr_t rip, uintptr_t *rip_to,
                           unsigned long long *off)
@@ -458,8 +461,13 @@ sat_cft_check_site_resume(uintptr_t rip, uintptr_t *rip_to,
         *rip_to = base + 0x327bf33ULL;
         return 1;
     }
+    if (*off >= 0x3f6ea84ULL && *off < 0x3f6ea85ULL) {
+        *rip_to = base + 0x3f6ea57ULL;
+        return 1;
+    }
     return 0;
 }
+/* END_CFT_CHECK_SITE_RESUME */
 
 static void
 sat_guest_handler_trampoline(int native_signo, siginfo_t *native_info,
