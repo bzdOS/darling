@@ -164,6 +164,23 @@ while IFS= read -r line; do
 	tree_sums "$work" > "$work.sums" || { echo "FAIL $name (tree_sums)"; rc=1; rm -rf "$work" "$work.sums"; printf '%s\n' "$line" >> "$newlock"; continue; }
 	count=$(wc -l < "$work.sums" | tr -d ' ')
 	if [ "$CHECK" = 1 ]; then
+		# START_LOCK_ARCHIVE_CHECK
+		# Contract: in check mode, when the archive dir holds <name>.tar, the lock line's archive
+		# sha256 and file count must match it. A series/gitlink change regenerates the sums but
+		# leaves the lock line stale, and restore then dies on a sha mismatch far from the cause.
+		# input:  $name, $oldsha, $oldcount, $count, $SNAP (archive dir)
+		# output: 0 when the lock line matches (or no archive to compare), 1 with a FAIL line otherwise
+		if [ -n "$SNAP" ] && [ -f "$SNAP/$name.tar" ]; then
+			tarsha=$(sha "$SNAP/$name.tar")
+			if [ "$tarsha" != "$oldsha" ] || [ "$count" != "$oldcount" ]; then
+				echo "FAIL $name (lock archive $oldsha/$oldcount != $SNAP/$name.tar $tarsha/$count; regenerate the snapshot)"
+				rc=1
+				rm -rf "$work" "$work.sums"
+				printf '%s\n' "$line" >> "$newlock"
+				continue
+			fi
+		fi
+		# END_LOCK_ARCHIVE_CHECK
 		if cmp -s "$work.sums" "$sums"; then
 			echo "OK $name ($count files)"
 		else
