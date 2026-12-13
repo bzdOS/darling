@@ -211,6 +211,41 @@ tree_sums_ok() { # $1=dir, $2=manifest file; returns 0 if every manifest path ma
 }
 # END_TREE_SUMS_OK
 
+# START_RESTORE_DRIFT_GUARD
+# dirty_tracked DIR: 0 when DIR has uncommitted changes to tracked files. Untracked glue
+# ('??' lines) is not drift: it never enters a commit and must not block a restore.
+dirty_tracked() {
+	local out
+	out=$(git -C "$1" status --porcelain 2>/dev/null) || return 1
+	[ -n "$(printf '%s\n' "$out" | grep -v '^??')" ] || return 1
+	return 0
+}
+
+# drift_backup NAME DIR BDIR: keep the uncommitted content of DIR before a snapshot
+# overwrite. The archive is read back and compared file by file before it is trusted;
+# <name>.tar.drift-bak is the first name, a timestamped one when it is already taken.
+# Prints the archive path and returns 0 when a verified backup is in place, 1 when the
+# archive could not be written or verified (the caller must then refuse the overwrite).
+drift_backup() {
+	local name="$1" d="$2" bdir="$3" arc chk f
+	mkdir -p "$bdir" || return 1
+	arc="$bdir/$name.tar.drift-bak"
+	[ -e "$arc" ] && arc="$arc.$(date -u +%Y%m%dT%H%M%SZ)"
+	chk=$(mktemp -d) || return 1
+	if ! tar -cf "$arc" -C "$d" --exclude ./.git . 2>/dev/null || ! tar -xf "$arc" -C "$chk" 2>/dev/null; then
+		rm -rf "$chk"; rm -f "$arc"; return 1
+	fi
+	if ! ( cd "$chk" && find . -path ./.git -prune -o \( -type f -o -type l \) -print ) | while IFS= read -r f; do
+		cmp -s "$chk/$f" "$d/$f" || { echo "DRIFT-BACKUP-MISMATCH $name $f" >&2; exit 1; }
+	done; then
+		rm -rf "$chk"; rm -f "$arc"; return 1
+	fi
+	rm -rf "$chk"
+	printf '%s\n' "$arc"
+	return 0
+}
+# END_RESTORE_DRIFT_GUARD
+
 # restore_nested_submodules: recursively restore nested submodules (gitdir repair + reset to pinned commit)
 # No snapshot archives for nested submodules - only git reset to the recorded gitlink.
 restore_nested_submodules() {
@@ -339,6 +374,18 @@ restore_snapshots() {
 		if [ -n "$SUBMODULE_SNAPSHOT_DIR" ]; then
 			a="$SUBMODULE_SNAPSHOT_DIR/$name.tar"
 			if [ -f "$a" ] && [ "$(sha "$a")" = "$asha" ]; then
+				# Drift guard: never overwrite uncommitted tracked work silently. A dirty
+				# lock submodule gets a verified drift backup first; no backup, no overwrite.
+				if dirty_tracked "$d"; then
+					dbak=$(drift_backup "$name" "$d" "${SUBMODULE_DRIFT_BAK_DIR:-$SUBMODULE_SNAPSHOT_DIR}")
+					if [ -n "$dbak" ]; then
+						echo "WARN $name (dirty tracked work; backed up to $dbak before snapshot restore)"
+					else
+						echo "RESTORE-FAIL $name (dirty tracked work; drift backup failed, snapshot NOT unpacked)"
+						rc=1
+						continue
+					fi
+				fi
 				# Overwrite stale content, preserving .git
 				find "$d" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
 				if tar -xf "$a" -C "$d" 2>/dev/null; then
@@ -389,6 +436,17 @@ restore_snapshots() {
 						fi
 					fi
 					# Discard stale/patched tracked content and materialize the recorded gitlink
+					# Drift guard on this path too: a reset --hard throws uncommitted work away.
+					if dirty_tracked "$d"; then
+						dbak=$(drift_backup "$name" "$d" "${SUBMODULE_DRIFT_BAK_DIR:-$SUBMODULE_SNAPSHOT_DIR}")
+						if [ -n "$dbak" ]; then
+							echo "WARN $name (dirty tracked work; backed up to $dbak before git reset)"
+						else
+							echo "RESTORE-FAIL $name (dirty tracked work; drift backup failed, git reset NOT run)"
+							rc=1
+							continue
+						fi
+					fi
 					git -C "$d" reset --hard "$gitlink" >/dev/null 2>&1 || true
 					git -C "$d" checkout -f "$gitlink" >/dev/null 2>&1 || true
 					if git -C "$d" cat-file -e "${gitlink}^{commit}" >/dev/null 2>&1 && [ "$(git -C "$d" rev-parse HEAD 2>/dev/null)" = "$gitlink" ]; then
