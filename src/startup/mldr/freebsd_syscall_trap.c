@@ -6067,6 +6067,25 @@ mldr_cft_image_off(uintptr_t rip, unsigned long long *off, uintptr_t *base)
     return found;
 }
 
+/* START_CRASH_REENTRY_GUARD */
+/* Contract: at most one fatal dump per thread. A fatal signal that interrupts
+ * another fatal dump (or a re-delivery that follows one) must not print a
+ * second full FATAL: the first trace is the one worth keeping, and a dump taken
+ * while mldr is itself in a trap handler corrupts the delivery state it
+ * interrupts. Slot = tid & 63 (no TLS: guest threads rewrite fsbase); the claim
+ * is one atomic exchange, no locks or stdio in the handler. */
+static volatile int mldr_crash_taken[64];
+
+static int
+mldr_crash_claim(void)
+{
+    long tid = 0;
+    freebsd_raw_syscall(SYS_thr_self, (long)&tid, 0, 0, 0, 0, 0);
+    return __atomic_exchange_n(&mldr_crash_taken[(int)(tid & 63)], 1,
+                               __ATOMIC_ACQ_REL) == 0;
+}
+/* END_CRASH_REENTRY_GUARD */
+
 static void
 crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
 {
@@ -6166,6 +6185,15 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
         }
     }
 
+    if (!mldr_crash_claim()) {
+        char mk[] = "[darling-mldr] duplicate fatal suppressed signal=000\n";
+        int sn = signo > 999 ? 999 : (signo < 0 ? 0 : signo);
+        mk[sizeof(mk) - 3] = '0' + sn % 10;
+        mk[sizeof(mk) - 4] = '0' + (sn / 10) % 10;
+        mk[sizeof(mk) - 5] = '0' + sn / 100;
+        freebsd_raw_syscall(SYS_write, 2, (long)mk, (long)(sizeof(mk) - 1), 0, 0, 0);
+        _exit(128 + signo);
+    }
     {
         char mk[] = "[darling-mldr] CRASH-HANDLER-ENTER signal=000\n";
         int sn = signo > 999 ? 999 : (signo < 0 ? 0 : signo);
@@ -6457,8 +6485,18 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
 
     /* Chain to the guest's recorded disposition (handler), if any. */
     if ((signo == SIGSEGV || signo == SIGBUS || signo == SIGABRT) &&
-        mldr_sat_chain_fatal(signo, info, uctx_void))
-        return;
+        mldr_sat_chain_fatal(signo, info, uctx_void)) {
+        /* START_CRASH_EARLY_EXIT */
+        /* The guest handler ran. On this path its edits to the translated
+         * Linux ucontext are not written back, so resuming can only re-execute
+         * the faulting instruction and dump again; a re-delivered signal lands
+         * inside mldr's own trap path instead (ns16: FATAL#4 in the recvmsg
+         * traplog, FATAL#5 after it). One full dump is the trace: exit with the
+         * conventional 128+signo. A handler that leaves by siglongjmp never
+         * returns here. */
+        _exit(128 + signo);
+        /* END_CRASH_EARLY_EXIT */
+    }
 
     /* Re-raise as default action so the process terminates with correct signal */
     struct sigaction sa_dfl = { .sa_handler = SIG_DFL };
