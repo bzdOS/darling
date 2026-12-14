@@ -130,6 +130,13 @@ while :; do
 	sleep 5
 done
 echo "WINDOW-OPEN $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+git -C "$SRC" fetch /opt/darling/src pr-arm64
+git -C "$SRC" merge --ff-only FETCH_HEAD || {
+	trunk_sha=$(git -C /opt/darling/src rev-parse pr-arm64)
+	slot_sha=$(git -C "$SRC" rev-parse HEAD)
+	echo "SLOT-SYNC-FAIL trunk=$trunk_sha slot=$slot_sha"
+	exit 1
+}
 echo "PROVENANCE git_head=$(git -C "$SRC" rev-parse HEAD) slot=$(basename "$SLOT_DIR")"
 sh "$SRC/build-freebsd/chrome-series.sh" "$PREFIX" 1 "$T"
 RC=$?
