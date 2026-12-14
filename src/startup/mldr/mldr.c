@@ -274,6 +274,31 @@ int main(int argc, char** argv, char** envp)
 		}
 	}
 
+	{
+		static const char objc_fork_safety[] = "OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES";
+		const size_t objc_name_len = sizeof("OBJC_DISABLE_INITIALIZE_FORK_SAFETY=") - 1;
+		size_t objc_idx = (size_t)-1;
+		for (size_t i = 0; i < mldr_load_results.envc; ++i) {
+			if (mldr_load_results.envp[i] &&
+			    strncmp(mldr_load_results.envp[i], "OBJC_DISABLE_INITIALIZE_FORK_SAFETY=", objc_name_len) == 0) {
+				objc_idx = i;
+				break;
+			}
+		}
+		if (objc_idx != (size_t)-1) {
+			mldr_load_results.envp[objc_idx] = (char*)objc_fork_safety;
+		} else {
+			char **new_envp = (char**)__builtin_alloca((mldr_load_results.envc + 2) * sizeof(char*));
+			size_t j = 0;
+			for (size_t i = 0; i < mldr_load_results.envc; ++i)
+				new_envp[j++] = mldr_load_results.envp[i];
+			new_envp[j++] = (char*)objc_fork_safety;
+			new_envp[j] = NULL;
+			mldr_load_results.envp = new_envp;
+			mldr_load_results.envc = j - 1;
+		}
+	}
+
 	if (mldr_load_results._32on64)
 		setup_stack32(filename, &mldr_load_results);
 	else
