@@ -722,11 +722,30 @@ static long mldr_socket_domain_linux_to_freebsd(long domain)
 
 static long mldr_socket_type_linux_to_freebsd(long linux_type)
 {
+    /* START_SOCKET_TYPE_XLATE
+     * contract: flag bits come from the const-schema table mldr_xlate_socket_type
+     * (one schema, const-schema.toml). The base type (low nibble) passes through;
+     * unknown flag bits are dropped (same as before). */
     long base = linux_type & LINUX_SOCK_TYPE_MASK;
     long out = base;
-    if (linux_type & LINUX_SOCK_NONBLOCK) out |= SOCK_NONBLOCK;
-    if (linux_type & LINUX_SOCK_CLOEXEC)  out |= SOCK_CLOEXEC;
+    const mldr_const_xlate_entry *e;
+    size_t i;
+
+    for (i = 0; i < sizeof(mldr_xlate_socket_type) / sizeof(mldr_xlate_socket_type[0]); i++) {
+        e = &mldr_xlate_socket_type[i];
+        if (strcmp(e->direction, "linux_to_freebsd") != 0)
+            continue;
+        if ((linux_type & mldr_xlate_src_value(e)) != 0) {
+            long bv = mldr_xlate_dst_value(e);
+            if (e->dst_const != NULL && e->dst_const[0] != '\0') {
+                if (strcmp(e->dst_const, "SOCK_NONBLOCK") == 0) bv = SOCK_NONBLOCK;
+                else if (strcmp(e->dst_const, "SOCK_CLOEXEC") == 0) bv = SOCK_CLOEXEC;
+            }
+            out |= bv;
+        }
+    }
     return out;
+    /* END_SOCKET_TYPE_XLATE */
 }
 /* END_SOCK_DOMAIN_TYPE_TRANSLATE */
 
