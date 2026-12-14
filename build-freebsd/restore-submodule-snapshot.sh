@@ -3,11 +3,15 @@
 # For each lock entry: if the submodule directory is empty or its content differs from <name>.files.sha256,
 # verify the archive sha256 against the lock and unpack it (overwriting stale content, preserving .git);
 # if content already matches, only report OK. Env: SUBMODULE_SNAPSHOT_DIR (directory holding
-# <name>.tar, needed only when a submodule is empty), QUIET=1 (no OK lines), DARLING_SRC_DIR, PATCH_EXT_DIR. Exit 1 on any mismatch/error.
+# <name>.tar, needed only when a submodule is empty), QUIET=1 (no OK lines), DARLING_SRC_DIR, PATCH_EXT_DIR.
+# Positional arguments are submodule names: with none every lock record is walked, with names only
+# the matching records (and nested paths under them) are repaired/unpacked/reset. Exit 1 on any mismatch/error.
 SRC="${DARLING_SRC_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 BF="$SRC/build-freebsd"
 EXT="${PATCH_EXT_DIR:-$SRC/src/external}"
 LOCK="$BF/submodule-snapshots.lock"
+# positional filter: empty = every lock record, otherwise only the named records
+FILTER_NAMES=""
 # local mirror source for gitdir repair (file transport); override for tests
 SUBMODULE_MIRROR_SRC="${SUBMODULE_MIRROR_SRC:-${DARLING_MIRROR_SRC:-}}"
 
@@ -30,6 +34,7 @@ gitdir_repair() {
 		git -C "$root" config --file "$modules_file" --get-regexp path 2>/dev/null | awk '{print $2}' | while IFS= read -r p; do
 			[ -n "$p" ] || continue
 			local full_path="$prefix$p"
+			name_selected "${full_path%%/*}" || continue
 			local gitfile="$root/$p/.git"
 			local need=0
 			if [ ! -e "$gitfile" ]; then
@@ -211,6 +216,18 @@ tree_sums_ok() { # $1=dir, $2=manifest file; returns 0 if every manifest path ma
 }
 # END_TREE_SUMS_OK
 
+# START_RESTORE_NAME_FILTER
+# name_selected NAME: 0 when NAME is one of the positional names, or when no name was
+# given. An unselected record is never unpacked, reset or reported.
+name_selected() {
+	[ -z "$FILTER_NAMES" ] && return 0
+	case " $FILTER_NAMES " in
+	*" $1 "*) return 0 ;;
+	esac
+	return 1
+}
+# END_RESTORE_NAME_FILTER
+
 # START_RESTORE_DRIFT_GUARD
 # dirty_tracked DIR: 0 when DIR has uncommitted changes to tracked files. Untracked glue
 # ('??' lines) is not drift: it never enters a commit and must not block a restore.
@@ -254,6 +271,7 @@ restore_nested_submodules() {
 	git -C "$root" config --file "$modules_file" --get-regexp path 2>/dev/null | awk '{print $2}' | while IFS= read -r p; do
 		[ -n "$p" ] || continue
 		local full_path="$prefix$p"
+		name_selected "${full_path%%/*}" || continue
 		local sub_dir="$root/$p"
 		# Get the pinned gitlink for this submodule from the parent's git.
 		# submodule status reads the child gitdir, so it prints nothing when that
@@ -346,6 +364,7 @@ restore_nested_submodules() {
 
 # Main restore function (can be called separately)
 restore_snapshots() {
+	FILTER_NAMES="$*"
 	rc=0
 	# Run gitdir repair before snapshot restore (idempotent)
 	gitdir_repair
@@ -359,6 +378,7 @@ restore_snapshots() {
 
 	while read -r name gitlink asha nfiles; do
 	case "$name" in ''|'#'*) continue ;; esac
+	name_selected "$name" || continue
 	d="$EXT/$name"
 	[ -d "$d" ] || mkdir -p "$d" || { echo "FAIL $name (cannot create $d)"; rc=1; continue; }
 	# Freshness: restore when empty OR when existing content differs from the lock's expected sums
@@ -477,7 +497,7 @@ restore_snapshots() {
 # If not sourced, run the main restore
 case "${0##*/}" in
 	restore-submodule-snapshot.sh)
-		restore_snapshots
+		restore_snapshots "$@"
 		exit $?
 		;;
 esac
