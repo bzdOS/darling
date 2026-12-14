@@ -299,6 +299,8 @@ int main(int argc, char** argv, char** envp)
 		}
 	}
 
+	fprintf(stderr, "mldr: forced OBJC_DISABLE_INITIALIZE_FORK_SAFURE=YES pid=%ld\n", (long)getpid());
+
 	if (mldr_load_results._32on64)
 		setup_stack32(filename, &mldr_load_results);
 	else
