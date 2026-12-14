@@ -28,9 +28,16 @@ awk -v l="$LOAD" -v m="$MAX" 'BEGIN{exit !(l<m)}' || pf_fail "load $LOAD >= max 
 # 3b. disk: two iostat -x samples of the VM disk. Fail ("stop") when both exceed MSW_STOP ms per write;
 # fail ("not start") when the last one has ms/w >= MSW_START or qlen > QLEN_MAX.
 # Settle: after a build the device can stay busy for a while; retry until it cools or the ceiling is hit.
+# START_DISK_SETTLE
+# A single ms/w sample over DSTOP is not a fail: a build flush can hold the disk
+# for one sample (measured 280,1082 > 200 at 20:00, the retry 45 s later passed).
+# Re-sample up to DSTOP_TRIES times, DSTOP_SLEEP apart; fail only when every one
+# is over DSTOP. The threshold itself is not raised.
 if [ "${PREFLIGHT_DISK:-1}" != 0 ]; then
 	DDEV=${PREFLIGHT_DISK_DEV:-vtbd0}; DSTART=${PREFLIGHT_DISK_MSW_START:-50}; DQ=${PREFLIGHT_DISK_QLEN_MAX:-4}; DSTOP=${PREFLIGHT_DISK_MSW_STOP:-200}
+	DSTRIES=${PREFLIGHT_DISK_STOP_TRIES:-3}; DSLEEP=${PREFLIGHT_DISK_STOP_SLEEP:-5}
 	DCEIL=${PREFLIGHT_DISK_SETTLE_MAX_SEC:-180}; DWAIT=${PREFLIGHT_DISK_SETTLE_SLEEP:-20}; _dattempt=0; _dstart_ts=$(date +%s)
+	_over=0
 	while :; do
 		_dattempt=$((_dattempt+1))
 		# first report of iostat is the since-boot average: take 3 reports and use the 2nd and 3rd
@@ -38,9 +45,15 @@ if [ "${PREFLIGHT_DISK:-1}" != 0 ]; then
 		set -- $DS
 		[ $# -eq 4 ] || pf_fail "disk $DDEV: no iostat sample"
 		if awk -v a="$1" -v b="$3" -v m="$DSTOP" 'BEGIN{exit !(a+0>m && b+0>m)}'; then
-			echo "PREFLIGHT try $_dattempt ms/w=$3 qlen=$4 stop"
-			pf_fail "disk $DDEV ms/w $1,$3 > stop $DSTOP twice"
+			_over=$((_over+1))
+			echo "PREFLIGHT try $_dattempt ms/w=$3 qlen=$4 stop ($_over/$DSTRIES)"
+			if [ "$_over" -ge "$DSTRIES" ]; then
+				pf_fail "disk $DDEV ms/w $1,$3 > stop $DSTOP $_over times in a row"
+			fi
+			sleep "$DSLEEP"
+			continue
 		fi
+		_over=0
 		if awk -v w="$3" -v q="$4" -v m="$DSTART" -v x="$DQ" 'BEGIN{exit (w+0>=m || q+0>x)}'; then
 			echo "PREFLIGHT try $_dattempt ms/w=$3 qlen=$4 pass"
 			DISKMSG=" disk $DDEV ms/w=$3 qlen=$4 tries=$_dattempt"
@@ -52,6 +65,7 @@ if [ "${PREFLIGHT_DISK:-1}" != 0 ]; then
 		sleep "$DWAIT"
 	done
 fi
+# END_DISK_SETTLE
 # 4. quick probe
 if [ "${PREFLIGHT_PROBE:-1}" != 0 ]; then
 	: "${DARLING_SRC_DIR:?}" "${DARLING_OVERLAY:?}"

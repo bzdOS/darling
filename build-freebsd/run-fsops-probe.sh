@@ -24,5 +24,6 @@ for p in $(pgrep -x darlingserver); do
     case " $before " in *" $p "*) ;; *) sudo kill -9 "$p" 2>/dev/null ;; esac
 done
 for g in $(pgrep -f "mldr-real/mldr .*fsops-probe-macho"); do sudo kill -9 "$g" 2>/dev/null; done
-if grep -qa "^FSOPS-VERDICT" "$LOG"; then grep -a "^FSOPS-T .* BAD\|^FSOPS-INFO" "$LOG" | head -12; grep -a "^FSOPS-VERDICT" "$LOG" | head -1; grep -qa "^FSOPS-VERDICT pass" "$LOG"; exit $?
-else echo "FSOPS-VERDICT FAIL n=0 bad=? [no verdict: $(grep -aE "FATAL signal|Terminating due to uncaught" "$LOG" | head -1 | cut -c1-120)] log=$LOG"; exit 1; fi
+. "$(dirname "$0")/fsops-verdict-report.sh"
+fsops_verdict_report "$LOG"
+exit $?
