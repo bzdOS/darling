@@ -445,7 +445,9 @@ sat_cft_image_off(uintptr_t rip, unsigned long long *off, uintptr_t *base)
  *           [0x3f6ea84, 0x3f6ea85)  -> base + 0x3f6ea57 (success path
  *           past the cmp/jne CHECK at 0x3f6ea52);
  *           [0x31fff2c, 0x31fff2d)  -> base + 0x31fff26 (success path
- *           past the testb/je CHECK at 0x31fff24).
+ *           past the testb/je CHECK at 0x31fff24);
+ *           [0x344cbb9, 0x344cbba)  -> base + 0x344cbbe (success path
+ *           past the int3/ud2 pair after the tail call at 0x344cbb0).
  */
 /* START_CFT_CHECK_SITE_RESUME */
 static int
@@ -469,6 +471,10 @@ sat_cft_check_site_resume(uintptr_t rip, uintptr_t *rip_to,
     }
     if (*off >= 0x31fff2cULL && *off < 0x31fff2dULL) {
         *rip_to = base + 0x31fff26ULL;
+        return 1;
+    }
+    if (*off >= 0x344cbb9ULL && *off < 0x344cbbaULL) {
+        *rip_to = base + 0x344cbbeULL;
         return 1;
     }
     return 0;
