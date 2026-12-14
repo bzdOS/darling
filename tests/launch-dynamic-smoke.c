@@ -1037,6 +1037,34 @@ fprintf(stderr, "[launch] STAGE-STEP binary t=%lds\n", (long)(time(NULL) - launc
                 }
                 /* END_HIDE_CRASHPAD_HELPER */
 
+                /* START_CRASHPAD_HANDLER_STUB
+                 * purpose:  keep the crash reporter off without the real helper.
+                 *           No switch or environment variable turns crashpad
+                 *           off in this build: --disable-breakpad,
+                 *           --disable-crash-reporter and CHROME_HEADLESS=1 are
+                 *           already in argv and crashpad still forks. With the
+                 *           helper hidden, crashpad's posix_spawnp fails and
+                 *           CHECKs (spawn_subprocess.cc:222) before the
+                 *           handler start can fail gracefully. An immediate-
+                 *           exit stand-in at the same path makes the spawn
+                 *           succeed; the handshake then fails and Chrome
+                 *           carries on without a handler.
+                 * input:    fw_dst -- the staged framework directory.
+                 * output:   none.
+                 * sideEffects: writes the stand-in in the staged overlay only
+                 *           (the bundle on disk is not touched). */
+                {
+                    char stub_cmd[1400];
+                    snprintf(stub_cmd, sizeof(stub_cmd),
+                             "if [ ! -e '%s/Helpers/chrome_crashpad_handler' ] && "
+                             "[ -x '%s/usr/bin/true' ]; then "
+                             "cp '%s/usr/bin/true' '%s/Helpers/chrome_crashpad_handler' && "
+                             "chmod 755 '%s/Helpers/chrome_crashpad_handler'; fi",
+                             fw_dst, LOCAL_OVERLAY, LOCAL_OVERLAY, fw_dst, fw_dst);
+                    (void)system(stub_cmd);
+                }
+                /* END_CRASHPAD_HANDLER_STUB */
+
                 /* A stale /tmp/Frameworks directory (left over from an old
                  * hand-staging) shadows the symlink we're about to create
                  * and gets in the way of Chrome's "@loader_path/../Frameworks"
