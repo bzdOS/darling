@@ -363,6 +363,14 @@ sat_guest_call_run(void *p)
 static volatile int sat_sigtrap_delivery_depth;
 static volatile int sat_sigtrap_death_pending;
 static volatile int sat_sigtrap_swallow_suppressed;
+/* START_SWALLOW_CAUSE
+ * Why the last suppressed SI_USER re-raise was swallowed: 1 when only the
+ * in-flight delivery depth held it (the guest explicitly asked to die), 2
+ * when a CHECK-site resume was already past and swallowing is correct. The
+ * POST path reads it to decide between suppressing and completing the
+ * default action. */
+static volatile int sat_sigtrap_swallow_check_site;
+/* END_SWALLOW_CAUSE */
 static void *sat_sigtrap_prev_handler;
 static void sat_sigtrap_death_watchdog(int signo, siginfo_t *info, void *uctx);
 
@@ -833,12 +841,25 @@ sat_guest_handler_trampoline(int native_signo, siginfo_t *native_info,
                                                   __ATOMIC_ACQ_REL);
             int swallowed = __atomic_exchange_n(&sat_sigtrap_swallow_suppressed, 0,
                                                 __ATOMIC_ACQ_REL);
+            int swallow_check_site = __atomic_exchange_n(
+                &sat_sigtrap_swallow_check_site, 0, __ATOMIC_ACQ_REL);
             /* SI_USER re-raise racing a CHECK-site resume: the disposition
              * was reset to DFL in flight, but the trap chain it belonged to
              * is already resumed past — swallowing beats an honest death. */
             if (!swallowed && inflight_si == 0x10001 &&
-                __atomic_exchange_n(&sat_check_site_recent, 0, __ATOMIC_ACQ_REL))
+                __atomic_exchange_n(&sat_check_site_recent, 0, __ATOMIC_ACQ_REL)) {
                 swallowed = 1;
+                swallow_check_site = 1;
+            }
+            /* START_SWALLOW_CAUSE_DECIDE
+             * Suppressed ONLY because the delivery was in flight, and the
+             * delivered trap was not a resumed CHECK point: the guest reset
+             * SIGTRAP to DFL and re-raised, an explicit death request.
+             * Complete the default action here instead of letting the crash
+             * path run on to a later trap (ns21/ns22: 0x344cbb9). */
+            if (swallowed && !swallow_check_site)
+                swallowed = 0;
+            /* END_SWALLOW_CAUSE_DECIDE */
             if (swallowed) {
                 TRAPLOG(
                     "[darling-mldr] SIGTRAP-AUDIT-SWALLOW-SUPPRESS: disposition=%s slot=5 resetter=%s prev_handler=%p inflight_si_code=%d\n",
@@ -934,6 +955,42 @@ sat_sigtrap_note_resetter(void)
         end[-1] = '\0';
 }
 
+/* START_TRAP_REGS_LOG
+ * purpose:  Print the interrupted thread's full register set on one line.
+ * input:    tag -- marker name; uc -- the signal context.
+ * output:   none (one TRAPLOG line).
+ * why:      the trap's SIGTRAP-AUDIT-REGS line is compared against the death's
+ *           registers to tell whether trap and death are the same thread and
+ *           context (the check the DEATH marker could not answer before).
+ */
+static void
+sat_log_trap_regs(const char *tag, const ucontext_t *uc)
+{
+    TRAPLOG(
+        "[darling-mldr] %s: rax=0x%llx rbx=0x%llx rcx=0x%llx rdx=0x%llx"
+        " rsi=0x%llx rdi=0x%llx rbp=0x%llx rsp=0x%llx"
+        " r8=0x%llx r9=0x%llx r10=0x%llx r11=0x%llx"
+        " r12=0x%llx r13=0x%llx r14=0x%llx r15=0x%llx\n",
+        tag,
+        (unsigned long long)uc->uc_mcontext.mc_rax,
+        (unsigned long long)uc->uc_mcontext.mc_rbx,
+        (unsigned long long)uc->uc_mcontext.mc_rcx,
+        (unsigned long long)uc->uc_mcontext.mc_rdx,
+        (unsigned long long)uc->uc_mcontext.mc_rsi,
+        (unsigned long long)uc->uc_mcontext.mc_rdi,
+        (unsigned long long)uc->uc_mcontext.mc_rbp,
+        (unsigned long long)uc->uc_mcontext.mc_rsp,
+        (unsigned long long)uc->uc_mcontext.mc_r8,
+        (unsigned long long)uc->uc_mcontext.mc_r9,
+        (unsigned long long)uc->uc_mcontext.mc_r10,
+        (unsigned long long)uc->uc_mcontext.mc_r11,
+        (unsigned long long)uc->uc_mcontext.mc_r12,
+        (unsigned long long)uc->uc_mcontext.mc_r13,
+        (unsigned long long)uc->uc_mcontext.mc_r14,
+        (unsigned long long)uc->uc_mcontext.mc_r15);
+}
+/* END_TRAP_REGS_LOG */
+
 /* Installed by mldr_sys_rt_sigaction in place of SIG_DFL/IGN for Linux
  * signal 5. Async-signal-safe per the trap-log lane: TRAPLOG only, then
  * the honest native-default re-raise. When a guest handler resets SIGTRAP to
@@ -992,6 +1049,7 @@ sat_sigtrap_death_watchdog(int signo, siginfo_t *info, void *uctx)
                 (unsigned long long)uc->uc_mcontext.mc_rdi,
                 (unsigned long long)uc->uc_mcontext.mc_r14,
                 si_code);
+            sat_log_trap_regs("SIGTRAP-AUDIT-TERMINAL-REGS", uc);
             struct sigaction sa_guest;
             memset(&sa_guest, 0, sizeof(sa_guest));
             sa_guest.sa_handler = (cur == SAT_LINUX_SIG_IGN) ? SIG_IGN : SIG_DFL;
@@ -1009,6 +1067,13 @@ sat_sigtrap_death_watchdog(int signo, siginfo_t *info, void *uctx)
     if (si_code == 0x10001 &&
         (depth > 0 ||
          __atomic_load_n(&sat_check_site_recent, __ATOMIC_RELAXED))) {
+        /* START_SWALLOW_CAUSE_RECORD
+         * Record WHY before clearing: only a swallow armed by a CHECK-site
+         * resume may stay swallowed in POST. */
+        __atomic_store_n(&sat_sigtrap_swallow_check_site,
+                         __atomic_load_n(&sat_check_site_recent, __ATOMIC_RELAXED),
+                         __ATOMIC_RELEASE);
+        /* END_SWALLOW_CAUSE_RECORD */
         __atomic_store_n(&sat_check_site_recent, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&sat_sigtrap_swallow_suppressed, 1, __ATOMIC_RELEASE);
         TRAPLOG(
@@ -1022,14 +1087,18 @@ sat_sigtrap_death_watchdog(int signo, siginfo_t *info, void *uctx)
         return;
     }
 
+    long tid = 0;
+    (void)sat_raw_syscall(SYS_thr_self, (long)&tid, 0, 0, 0, 0, 0);
     TRAPLOG(
         "[darling-mldr] SIGTRAP-AUDIT-DEATH: disposition=%s slot=5"
-        " resetter=%s prev_handler=%p rip=0x%llx si_code=%d si_pid=%lld depth=%d\n",
+        " resetter=%s prev_handler=%p tid=%ld rip=0x%llx si_code=%d si_pid=%lld depth=%d\n",
         disp, sat_sigtrap_resetter_buf, sat_sigtrap_prev_handler,
+        tid,
         (unsigned long long)uc->uc_mcontext.mc_rip,
         si_code,
         info != NULL ? (long long)info->si_pid : 0,
         depth);
+    sat_log_trap_regs("SIGTRAP-AUDIT-DEATH-REGS", uc);
     {
         struct sigaction sa_dfl;
         memset(&sa_dfl, 0, sizeof(sa_dfl));
