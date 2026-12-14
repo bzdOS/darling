@@ -7,7 +7,9 @@
 # Env: SLOT_DIR  slot root (default: the current directory); SRC=$SLOT_DIR/src, BD=$SLOT_DIR/build, OD=$SLOT_DIR/overlay
 #      PREFIX    series prefix (the second argument of a full run too; default canon1012o)
 #      DISK_DEV  disk for the window check (default vtbd0)
-#      CHROME_APP, PREFLIGHT_*  passed through to the series as before
+#      CHROME_APP  the staged CfT app bundle (default /opt/darling/chrome-cft/...); a missing path is
+#                  refused before the disk window is awaited, so a series number is never spent on it
+#      PREFLIGHT_*  passed through to the series as before
 # The summary counters are grepped from the INTERNAL chrome-sr-<prefix><N>.log of the same run, never from the
 # wrapper log: CSR=CHECK-SITE-RESUME, DEATH=SIGTRAP-AUDIT-DEATH, DELIVER=SIGTRAP-AUDIT-DELIVER. A wrapper log
 # whose own numbers disagree gets MISMATCH-CSR / MISMATCH-DEATH / MISMATCH-DELIVER.
@@ -105,7 +107,12 @@ if [ "$SUM_ONLY" = 1 ]; then
 fi
 
 export DARLING_SRC_DIR="$SRC" DARLING_BUILD_DIR="$BD" DARLING_OVERLAY="$OD"
-export CHROME_APP=${CHROME_APP:-"/tmp/chrome-cft/chrome-mac-x64/Google Chrome for Testing.app"}
+export CHROME_APP=${CHROME_APP:-"/opt/darling/chrome-cft/chrome-mac-x64/Google Chrome for Testing.app"}
+if [ ! -d "$CHROME_APP" ]; then
+	echo "SERIES-ABORT reason=chrome-app path=\"$CHROME_APP\" (set CHROME_APP to the staged CfT bundle)"
+	echo "CANON-EXIT rc=1 $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+	exit 1
+fi
 export PREFLIGHT_DISK_DEV=$DEV PREFLIGHT_DISK_MSW_START=$MSW_MAX PREFLIGHT_DISK_QLEN_MAX=$QLEN_MAX PREFLIGHT_DISK_MSW_STOP=200
 exec >>"$LOG" 2>&1
 echo "WAITER start $(date -u +%Y-%m-%dT%H:%M:%SZ) ceiling=${CEIL_MIN}min window=ms/w<$MSW_MAX qlen<=$QLEN_MAX x$STREAK_NEED prefix=$PREFIX pid=$$"
