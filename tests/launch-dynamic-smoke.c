@@ -1021,6 +1021,22 @@ fprintf(stderr, "[launch] STAGE-STEP binary t=%lds\n", (long)(time(NULL) - launc
                     printf("Chrome framework already staged (DARLING_SMOKE_REFRESH=1 to re-stage)\n");
                 }
 
+                /* START_HIDE_CRASHPAD_HELPER
+                 * The stand must not spawn the crashpad helper at all: hide it
+                 * in the staged overlay copy only (the bundle on disk is not
+                 * touched). Idempotent, and it runs even when staging was
+                 * skipped, so a kept overlay is covered too. */
+                {
+                    char hide_cmd[1400];
+                    snprintf(hide_cmd, sizeof(hide_cmd),
+                             "if [ -e '%s/Helpers/chrome_crashpad_handler' ]; then "
+                             "mv '%s/Helpers/chrome_crashpad_handler' "
+                             "'%s/Helpers/chrome_crashpad_handler.stand-hidden'; fi",
+                             fw_dst, fw_dst, fw_dst);
+                    (void)system(hide_cmd);
+                }
+                /* END_HIDE_CRASHPAD_HELPER */
+
                 /* A stale /tmp/Frameworks directory (left over from an old
                  * hand-staging) shadows the symlink we're about to create
                  * and gets in the way of Chrome's "@loader_path/../Frameworks"
