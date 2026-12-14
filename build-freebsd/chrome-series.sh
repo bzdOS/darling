@@ -192,6 +192,7 @@ if [ -n "$EXPECT_MLDR_MD5" ] && [ "$EXPECT_MLDR_MD5" != "$M" ]; then
 fi
 # was a foreground call; now background + wait by pid (the batch's own per-run timeouts still apply, this is the outer bound)
 SERIES_PIDWAIT_MAX=${SERIES_PIDWAIT_MAX:-$((N*(T+600)+600))}
+export OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
 sh "$DARLING_SRC_DIR/build-freebsd/chrome-sr-batch.sh" "$P" "$N" "$T" &
 BP=$!
 series_pidwait "$BP" "$SERIES_PIDWAIT_MAX" || { echo "SERIES-PIDWAIT-TIMEOUT pid=$BP after=${SERIES_PIDWAIT_MAX}s"; kill -TERM "$BP" 2>/dev/null; sleep 5; kill -KILL "$BP" 2>/dev/null; }
