@@ -5695,14 +5695,19 @@ sigill_handler_inner(int signo, siginfo_t *info, void *uctx_void)
                                         else
                                             resume_target = 0x1e39f09ULL;
                                         unsigned long long rip_to = (unsigned long long)mc->mc_rip - image_off + resume_target;
-                                        TRAPLOG("[darling-mldr] CHECK-SITE-RESUME: n=%u rip_from=0x%llx rip_to=0x%llx module_off=0x%llx\n",
+                                        if (mldr_resume_target_is_continuation((uintptr_t)rip_to)) {
+                                            TRAPLOG("[darling-mldr] CHECK-SITE-RESUME: n=%u rip_from=0x%llx rip_to=0x%llx module_off=0x%llx\n",
+                                                n, (unsigned long long)mc->mc_rip, rip_to, image_off);
+                                            mc->mc_rip = (register_t)rip_to;
+                                            free(v);
+                                            return;
+                                        }
+                                        TRAPLOG("[darling-mldr] CHECK-SITE-REFUSE: n=%u rip_from=0x%llx rip_to=0x%llx module_off=0x%llx (target is padding or a prologue, no resume)\n",
                                             n, (unsigned long long)mc->mc_rip, rip_to, image_off);
-                                        mc->mc_rip = (register_t)rip_to;
-                                        free(v);
-                                        return;
+                                    } else {
+                                        TRAPLOG("[darling-mldr] CHECK-SITE-RESUME-CAP: n=%u rip=0x%llx module_off=0x%llx\n",
+                                            n, (unsigned long long)mc->mc_rip, image_off);
                                     }
-                                    TRAPLOG("[darling-mldr] CHECK-SITE-RESUME-CAP: n=%u rip=0x%llx module_off=0x%llx\n",
-                                        n, (unsigned long long)mc->mc_rip, image_off);
                                 } else {
                                     TRAPLOG("[darling-mldr] CHECK-SITE-OUTSIDE: rip=0x%llx module_off=0x%llx (CFT ud2 outside resume window, no resume)\n",
                                         (unsigned long long)mc->mc_rip, image_off);

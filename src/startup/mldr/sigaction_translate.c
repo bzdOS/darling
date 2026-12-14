@@ -433,51 +433,93 @@ sat_cft_image_off(uintptr_t rip, unsigned long long *off, uintptr_t *base)
     return found;
 }
 
+/* START_RESUME_TARGET_CONTINUATION */
+/*
+ * purpose:  Decide whether a CHECK-site resume target is a real
+ *           continuation of the interrupted code and not alignment padding
+ *           or the prologue of the next function.
+ * input:    to — the address execution would resume at.
+ * output:   1 when the bytes at `to` can begin a continuation instruction;
+ *           0 for nop/int3/ud2 padding and for a function prologue
+ *           (endbr64, push %rbp, mov %rbp,%rsp, sub $imm,%rsp).
+ * why:      measured 14.12 (ns19b1 :200952): resume 0x344cbb9 -> 0x344cbbe
+ *           landed on `66 90` (nop) right before `push %rbp; mov %rsp,%rbp`
+ *           at 0x344cbc0; the next function then ran on the interrupted
+ *           context's registers and retained the SEL "delegate" as an id
+ *           (SIGSEGV in _objc_retain, addr=0x6167656c6580).
+ */
+int
+mldr_resume_target_is_continuation(uintptr_t to)
+{
+    const uint8_t *p = (const uint8_t *)to;
+    uint8_t b0 = p[0], b1 = p[1], b2 = p[2], b3 = p[3];
+
+    /* padding: nop (90, 66 90, 0f 1f..), int3 (cc), ud2 (0f 0b) */
+    if (b0 == 0x90 || b0 == 0xcc)
+        return 0;
+    if (b0 == 0x0f && (b1 == 0x0b || b1 == 0x1f))
+        return 0;
+    if (b0 == 0x66 && (b1 == 0x90 || (b1 == 0x0f && b2 == 0x1f)))
+        return 0;
+
+    /* prologue: endbr64, push %rbp, mov %rbp,%rsp, sub $imm,%rsp */
+    if (b0 == 0xf3 && b1 == 0x0f && b2 == 0x1e && b3 == 0xfa)
+        return 0;
+    if (b0 == 0x55)
+        return 0;
+    if (b0 == 0x48 && b1 == 0x89 && b2 == 0xe5)
+        return 0;
+    if (b0 == 0x48 && b1 == 0x83 && b2 == 0xec)
+        return 0;
+    if (b0 == 0x48 && b1 == 0x81 && b2 == 0xec)
+        return 0;
+
+    return 1;
+}
+/* END_RESUME_TARGET_CONTINUATION */
+
 /*
  * purpose:  Decide whether a SIGTRAP's reported rip is one past an int3 of
  *           the CFT ImmediateCrash chain and compute the continuation.
  * output:   1 and *rip_to set to the continuation, *off = module offset of
  *           the reported rip, when rip is in one of the known CFT CHECK
- *           windows; 0 otherwise.
+ *           windows AND the target is a real continuation
+ *           (mldr_resume_target_is_continuation); -1 when rip is in a
+ *           known window but the target is padding/a prologue (no resume);
+ *           0 otherwise.
  * windows:  [0x1e3a378, 0x1e3a382) -> base + 0x1e3a382 (chain tail);
  *           [0x327bf2c, 0x327bf2d)  -> base + 0x327bf33 (success path
  *           past the store at 0x327bf2c);
  *           [0x3f6ea84, 0x3f6ea85)  -> base + 0x3f6ea57 (success path
  *           past the cmp/jne CHECK at 0x3f6ea52);
  *           [0x31fff2c, 0x31fff2d)  -> base + 0x31fff26 (success path
- *           past the testb/je CHECK at 0x31fff24);
- *           [0x344cbb9, 0x344cbba)  -> base + 0x344cbbe (success path
- *           past the int3/ud2 pair after the tail call at 0x344cbb0).
+ *           past the testb/je CHECK at 0x31fff24).
+ *           The former window [0x344cbb9, 0x344cbba) -> 0x344cbbe is gone
+ *           (14.12): its target is nop padding before the next function's
+ *           prologue, not a success path.
  */
 /* START_CFT_CHECK_SITE_RESUME */
 static int
 sat_cft_check_site_resume(uintptr_t rip, uintptr_t *rip_to,
                           unsigned long long *off)
 {
-    uintptr_t base;
+    uintptr_t base, to;
     if (!sat_cft_image_off(rip, off, &base))
         return 0;
-    if (*off >= 0x1e3a378ULL && *off < 0x1e3a382ULL) {
-        *rip_to = base + 0x1e3a382ULL;
-        return 1;
-    }
-    if (*off >= 0x327bf2cULL && *off < 0x327bf2dULL) {
-        *rip_to = base + 0x327bf33ULL;
-        return 1;
-    }
-    if (*off >= 0x3f6ea84ULL && *off < 0x3f6ea85ULL) {
-        *rip_to = base + 0x3f6ea57ULL;
-        return 1;
-    }
-    if (*off >= 0x31fff2cULL && *off < 0x31fff2dULL) {
-        *rip_to = base + 0x31fff26ULL;
-        return 1;
-    }
-    if (*off >= 0x344cbb9ULL && *off < 0x344cbbaULL) {
-        *rip_to = base + 0x344cbbeULL;
-        return 1;
-    }
-    return 0;
+    if (*off >= 0x1e3a378ULL && *off < 0x1e3a382ULL)
+        to = base + 0x1e3a382ULL;
+    else if (*off >= 0x327bf2cULL && *off < 0x327bf2dULL)
+        to = base + 0x327bf33ULL;
+    else if (*off >= 0x3f6ea84ULL && *off < 0x3f6ea85ULL)
+        to = base + 0x3f6ea57ULL;
+    else if (*off >= 0x31fff2cULL && *off < 0x31fff2dULL)
+        to = base + 0x31fff26ULL;
+    else
+        return 0;
+    if (!mldr_resume_target_is_continuation(to))
+        return -1;
+    *rip_to = to;
+    return 1;
 }
 /* END_CFT_CHECK_SITE_RESUME */
 
@@ -545,7 +587,8 @@ sat_guest_handler_trampoline(int native_signo, siginfo_t *native_info,
         if (si_code == TRAP_BRKPT && (uintptr_t)si_addr == (uintptr_t)rip) {
             uintptr_t rip_to;
             unsigned long long off;
-            if (sat_cft_check_site_resume((uintptr_t)rip, &rip_to, &off)) {
+            int rs = sat_cft_check_site_resume((uintptr_t)rip, &rip_to, &off);
+            if (rs > 0) {
                 unsigned int n = __atomic_add_fetch(&sat_check_site_int3_count, 1,
                                                     __ATOMIC_RELAXED);
                 __atomic_store_n(&sat_check_site_recent, 1, __ATOMIC_RELAXED);
@@ -558,6 +601,12 @@ sat_guest_handler_trampoline(int native_signo, siginfo_t *native_info,
                         (unsigned long long)rip_to, off);
                 return;
             }
+            if (rs < 0)
+                TRAPLOG(
+                    "[darling-mldr] CHECK-SITE-REFUSE: rip_from=0x%llx"
+                    " module_off=0x%llx (resume target is padding or a"
+                    " prologue, no resume)\n",
+                    (unsigned long long)rip, off);
         }
         /* Control #148 step 27: the handler pointers were raw, so the DELIVER
          * line could not say which image the handler lives in (diag4181:
@@ -910,7 +959,8 @@ sat_sigtrap_death_watchdog(int signo, siginfo_t *info, void *uctx)
         uintptr_t orig_rip = (uintptr_t)uc->uc_mcontext.mc_rip;
         uintptr_t rip_to;
         unsigned long long off;
-        if (sat_cft_check_site_resume(orig_rip, &rip_to, &off)) {
+        int rs = sat_cft_check_site_resume(orig_rip, &rip_to, &off);
+        if (rs > 0) {
             unsigned int n = __atomic_add_fetch(&sat_check_site_int3_count, 1,
                                                 __ATOMIC_RELAXED);
             __atomic_store_n(&sat_check_site_recent, 1, __ATOMIC_RELAXED);
@@ -922,6 +972,32 @@ sat_sigtrap_death_watchdog(int signo, siginfo_t *info, void *uctx)
                     " (via watchdog)\n",
                     n, (unsigned long long)orig_rip,
                     (unsigned long long)rip_to, off);
+            return;
+        }
+        if (rs < 0) {
+            /* Terminal trap: the CHECK site has no real continuation (the
+             * removed 0x344cbb9 window resumed on nop padding before the
+             * next function's prologue). Do not substitute the guest's
+             * rip: name the trap with its thread and registers, then
+             * deliver the ORIGINAL signal to the guest's disposition. */
+            long tid = 0;
+            (void)sat_raw_syscall(SYS_thr_self, (long)&tid, 0, 0, 0, 0, 0);
+            TRAPLOG(
+                "[darling-mldr] SIGTRAP-AUDIT-TERMINAL: tid=%ld rip=0x%llx"
+                " rax=0x%llx rsi=0x%llx rdi=0x%llx r14=0x%llx si_code=%d\n",
+                tid,
+                (unsigned long long)uc->uc_mcontext.mc_rip,
+                (unsigned long long)uc->uc_mcontext.mc_rax,
+                (unsigned long long)uc->uc_mcontext.mc_rsi,
+                (unsigned long long)uc->uc_mcontext.mc_rdi,
+                (unsigned long long)uc->uc_mcontext.mc_r14,
+                si_code);
+            struct sigaction sa_guest;
+            memset(&sa_guest, 0, sizeof(sa_guest));
+            sa_guest.sa_handler = (cur == SAT_LINUX_SIG_IGN) ? SIG_IGN : SIG_DFL;
+            sigaction(signo, &sa_guest, NULL);
+            if (cur != SAT_LINUX_SIG_IGN)
+                raise(signo);
             return;
         }
     }
