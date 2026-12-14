@@ -811,14 +811,34 @@ static void mldr_cmsg_convert(void *ctl, size_t total, int to_bsd)
         if (len < 16 || off + len > total)
             return;
         if (to_bsd) {
+            /* START_CMSG_LEVEL_XLATE (const-schema mldr_xlate_msg_flag) */
+            const mldr_const_xlate_entry *e;
+            size_t i;
+            int out_level = level;
+            for (i = 0; i < sizeof(mldr_xlate_msg_flag) / sizeof(mldr_xlate_msg_flag[0]); i++) {
+                e = &mldr_xlate_msg_flag[i];
+                if (strcmp(e->direction, "linux_to_freebsd") != 0) continue;
+                if (strcmp(e->src_const, "SOL_SOCKET") != 0) continue;
+                if (level == (int)mldr_xlate_src_value(e)) { out_level = (int)mldr_xlate_dst_value(e); break; }
+            }
             *(uint32_t *)h = (uint32_t)len;
-            *(int *)(h + 4) = (level == 1) ? 0xffff : level;
+            *(int *)(h + 4) = out_level;
             *(int *)(h + 8) = type;
             *(int *)(h + 12) = 0;
         } else {
+            const mldr_const_xlate_entry *e;
+            size_t i;
+            int out_level = level;
+            for (i = 0; i < sizeof(mldr_xlate_msg_flag) / sizeof(mldr_xlate_msg_flag[0]); i++) {
+                e = &mldr_xlate_msg_flag[i];
+                if (strcmp(e->direction, "freebsd_to_linux") != 0) continue;
+                if (strcmp(e->src_const, "SOL_SOCKET") != 0) continue;
+                if (level == (int)mldr_xlate_src_value(e)) { out_level = (int)mldr_xlate_dst_value(e); break; }
+            }
             *(uint64_t *)h = len;
-            *(int *)(h + 8) = (level == 0xffff) ? 1 : level;
+            *(int *)(h + 8) = out_level;
             *(int *)(h + 12) = type;
+            /* END_CMSG_LEVEL_XLATE */
         }
         off += (len + 7) & ~(size_t)7;
     }
@@ -1344,9 +1364,23 @@ recover_macos_syscall_nr(const uint8_t *rip_ptr, const uint8_t *rsp_ptr)
  * meaning through. */
 static int mldr_macos_msg_flags_to_bsd(int fl)
 {
-    int out = fl & 0x1ff;             /* OOB..EOF: identical */
-    if (fl & 0x80000) out |= 0x20000; /* MSG_NOSIGNAL */
+    /* START_MACOS_MSG_FLAGS_XLATE
+     * contract: bit pairs come from const-schema table mldr_xlate_msg_flag
+     * (direction darwin_to_freebsd). Low 0x1ff bits are identical and pass
+     * through; macOS-only bits with no host meaning are dropped. */
+    int out = fl & 0x1ff;
+    const mldr_const_xlate_entry *e;
+    size_t i;
+
+    for (i = 0; i < sizeof(mldr_xlate_msg_flag) / sizeof(mldr_xlate_msg_flag[0]); i++) {
+        e = &mldr_xlate_msg_flag[i];
+        if (strcmp(e->direction, "darwin_to_freebsd") != 0)
+            continue;
+        if ((fl & mldr_xlate_src_value(e)) != 0)
+            out |= mldr_xlate_dst_value(e);
+    }
     return out;
+    /* END_MACOS_MSG_FLAGS_XLATE */
 }
 
 /* Linux -> host: EOR 0x80->0x8, TRUNC 0x20->0x10, DONTWAIT 0x40->0x80,
