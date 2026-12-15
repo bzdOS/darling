@@ -4,6 +4,10 @@
 #                             cd to CORE_DIR (kern.corefile %N.core lands in the cwd) and exec CMD.
 #                             Run it INSIDE sudo: sudo resets the limit to 0.
 #   core-wrap.sh prune        keep only the newest *.core in CORE_DIR, delete the rest, print a CORES line.
+#                             Freshness: a newest core older than the run start is NOT reported as kept
+#                             (kept=none ... reason=core-not-from-this-run), so an old core can never pass
+#                             for this run's evidence. The run start is CORE_SINCE (epoch) when given, else
+#                             the $CORE_DIR/.run-start stamp written by `core-wrap.sh run`.
 : "${CORE_DIR:?}"
 L=${CORE_LIMIT_KB:-2097152}
 case "$L" in ''|*[!0-9]*) L=2097152 ;; esac
@@ -11,15 +15,35 @@ case "$L" in ''|*[!0-9]*) L=2097152 ;; esac
 case "$1" in
 run)
 	shift; mkdir -p "$CORE_DIR" || exit 1
+	# START_RUN_STAMP
+	# the run start, for prune's freshness check: a core older than it is from an earlier run
+	date +%s > "$CORE_DIR/.run-start" 2>/dev/null
+	# END_RUN_STAMP
 	ulimit -c "$L" || exit 1
 	cd "$CORE_DIR" || exit 1
 	exec "$@" ;;
 prune)
-	n=0; kept=""
+	# START_PRUNE_FRESH
+	# keep only the newest core, and call it kept only when it is not older than the run start
+	n=0; kept=""; newest=""; newest_mt=0
+	since=${CORE_SINCE:-}
+	[ -n "$since" ] || since=$(cat "$CORE_DIR/.run-start" 2>/dev/null)
+	case "$since" in ''|*[!0-9]*) since=0 ;; esac
 	for f in $(ls -t "$CORE_DIR"/*.core 2>/dev/null); do
 		n=$((n+1))
-		if [ $n -eq 1 ]; then kept="$f ($(du -h "$f" | cut -f1))"; else rm -f "$f" 2>/dev/null || sudo -n rm -f "$f"; fi
+		if [ $n -eq 1 ]; then
+			newest="$f"
+			newest_mt=$(stat -f '%m' "$f" 2>/dev/null || stat -c '%Y' "$f" 2>/dev/null || echo 0)
+			if [ "$since" -eq 0 ] || [ "$newest_mt" -ge "$since" ]; then
+				kept="$f ($(du -h "$f" | cut -f1))"
+			fi
+		else
+			rm -f "$f" 2>/dev/null || sudo -n rm -f "$f"
+		fi
 	done
-	echo "CORES found=$n kept=${kept:-none} dir=$CORE_DIR limit_kb=$L" ;;
+	stale=""
+	[ $n -gt 0 ] && [ -z "$kept" ] && stale=" stale=$newest mtime=$newest_mt since=$since reason=core-not-from-this-run"
+	# END_PRUNE_FRESH
+	echo "CORES found=$n kept=${kept:-none}${stale} dir=$CORE_DIR limit_kb=$L" ;;
 *) echo "usage: core-wrap.sh run CMD... | prune" >&2; exit 2 ;;
 esac

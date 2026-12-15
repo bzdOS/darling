@@ -372,13 +372,49 @@ esac
   $KT timeout -k 5 "$T" "$LAUNCH"; echo $? > "$RCF" ) > "$FIFO" 2> "$FIFO2" &
 BGP=$!
 # Hang dump: CHROME_SR_DUMP_LEAD seconds (default 40) before the timeout, if the run is still alive, run
-# ds-microthreads-dump.sh on the server pid and guest-threads-snapshot.sh on the guest pid. Both pids come from the
-# launcher's own log lines ("[launch] DSERVER pid=" and "GUEST-EXEC pid="), no process search.
-# CHROME_SR_DUMP=0 disables. Results: <log base>-dsdump.txt and -guest.txt.
+# ds-microthreads-dump.sh on the server pid and guest-threads-snapshot.sh on the process that carries Chrome's
+# work. The server pid comes from the launcher's own log line ("[launch] DSERVER pid="); the guest pid is picked
+# from the dserver microthread registry dump, not from the last "GUEST-EXEC pid=" line (that is the launcher
+# wrapper: one sleeping thread, absent from the registry). The wrapper pid is only a fallback, and the source is
+# written to the log and to -guest.txt. CHROME_SR_DUMP=0 disables. Results: <log base>-dsdump.txt and -guest.txt.
 LEAD=${CHROME_SR_DUMP_LEAD:-40}
 [ "$LEAD" -lt "$T" ] || LEAD=$((T-1))
 DUMPED=0
 SEGVP=""
+# START_CARRIER_PICK
+# Contract: carrier_pick DSDDUMP_FILE [WRAPPER_PID] -> one line "pid source threads" on stdout.
+#   The registry dump's "=== Thread ... pid=N ... state=..." lines are counted per pid; the pid with the
+#   most registry threads wins, a pid with a running thread breaks a tie, a pid that is not a live process
+#   is skipped. source=dsdump-registry then. With no usable registry entry source=wrapper-fallback and the
+#   wrapper pid is returned, so the caller still snapshots something and says plainly what it was.
+carrier_pick() {
+	_f=$1; _w=${2:-}
+	if [ -s "$_f" ]; then
+		_cand=$(awk '
+			/^=== Thread / {
+				pid = ""; st = ""
+				for (i = 1; i <= NF; i++) {
+					if ($i ~ /^pid=/) pid = substr($i, 5)
+					else if ($i ~ /^state=/) st = substr($i, 7)
+				}
+				if (pid !~ /^[0-9]+$/ || pid + 0 <= 0) next
+				cnt[pid]++
+				if (st ~ /^running/) run[pid]++
+			}
+			END { for (p in cnt) print p, cnt[p], run[p] + 0 }' "$_f" | sort -k2,2nr -k3,3nr)
+		while read -r _p _n _r; do
+			[ -n "$_p" ] || continue
+			if ps -p "$_p" >/dev/null 2>&1; then
+				echo "$_p dsdump-registry $_n"
+				return 0
+			fi
+		done <<EOF
+$_cand
+EOF
+	fi
+	[ -n "$_w" ] && echo "$_w wrapper-fallback 0"
+}
+# END_CARRIER_PICK
 # CHROME_SR_SEGV=1: once the launcher logs GUEST-EXEC pid=, guest-segv-catch.sh attaches to that pid (dtrace probe on that pid; no ptrace) and writes <log base>-segv.txt ending in a SEGV-VERDICT line. Off by default; the guest is otherwise unchanged.
 while kill -0 $BGP 2>/dev/null; do
 	if [ -z "$SEGVP" ] && [ "${CHROME_SR_SEGV:-0}" = 1 ]; then
@@ -391,11 +427,22 @@ while kill -0 $BGP 2>/dev/null; do
 	if [ $DUMPED -eq 0 ] && [ "${CHROME_SR_DUMP:-1}" != 0 ] && [ $(( $(date +%s) - START )) -ge $((T-LEAD)) ]; then
 		DUMPED=1
 		SPID=$(grep -a '^\[launch\] DSERVER pid=' "$LOG" | tail -1 | sed 's/.*pid=\([0-9]*\).*/\1/')
-		GPID=$(grep -a 'GUEST-EXEC pid=' "$LOG" | tail -1 | sed 's/.*GUEST-EXEC pid=\([0-9]*\).*/\1/')
-		echo "HANGDUMP server=${SPID:-none} guest=${GPID:-none} at=$(( $(date +%s) - START ))s" >> "$LOG"
+		WPID=$(grep -a 'GUEST-EXEC pid=' "$LOG" | tail -1 | sed 's/.*GUEST-EXEC pid=\([0-9]*\).*/\1/')
+		echo "HANGDUMP server=${SPID:-none} guest=${WPID:-none} at=$(( $(date +%s) - START ))s" >> "$LOG"
 		DDIR=$DARLING_SRC_DIR/build-freebsd
 		[ -n "$SPID" ] && $SUDO timeout -k 5 30 sh "${CHROME_SR_DSDUMP:-$DDIR/ds-microthreads-dump.sh}" "$SPID" > "$BASE-dsdump.txt" 2>&1
-		[ -n "$GPID" ] && $SUDO timeout -k 5 30 sh "${CHROME_SR_GUESTSNAP:-$DDIR/guest-threads-snapshot.sh}" "$GPID" "$LOG" > "$BASE-guest.txt" 2>&1
+		# START_CARRIER_DUMP
+		# Contract: -guest.txt starts with "GUEST-PID source=<dsdump-registry|wrapper-fallback> pid=N
+		# threads=M wrapper=W" and then the snapshot of that pid, so the reader can tell the carrier
+		# from the wrapper without cross-checking the dsdump by hand.
+		_cp=$(carrier_pick "$BASE-dsdump.txt" "$WPID")
+		GPID=${_cp%% *}; _cp=${_cp#* }; GSRC=${_cp%% *}; GTHR=${_cp#* }
+		echo "GUEST-PID source=$GSRC pid=${GPID:-none} threads=${GTHR:-0} wrapper=${WPID:-none}" >> "$LOG"
+		if [ -n "$GPID" ]; then
+			{ echo "GUEST-PID source=$GSRC pid=$GPID threads=${GTHR:-0} wrapper=${WPID:-none}"
+			  $SUDO timeout -k 5 30 sh "${CHROME_SR_GUESTSNAP:-$DDIR/guest-threads-snapshot.sh}" "$GPID" "$LOG"; } > "$BASE-guest.txt" 2>&1
+		fi
+		# END_CARRIER_DUMP
 	fi
 	sleep 1
 done

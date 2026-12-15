@@ -49,7 +49,7 @@ if [ "$1" = "--series" ]; then
 	[ -n "$DARLING_KTRACE_POINTS" ] || unset DARLING_KTRACE_POINTS
 	set -- "$SERIES_PREFIX" "$SERIES_RUNS" "$SERIES_TIMEOUT"
 fi
-# --core-selftest: sudo process that segfaults twice under the core-wrap.sh setup; checks a core appears and only the newest is kept
+# --core-selftest: sudo process that segfaults twice under the core-wrap.sh setup; checks a core appears, only the newest is kept, and a core older than the run start is refused instead of kept
 if [ "$1" = "--core-selftest" ]; then
 	CORE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/core-selftest.XXXXXX") || exit 1
 	export CORE_DIR CORE_LIMIT_KB=${CORE_LIMIT_KB:-2097152}
@@ -58,13 +58,18 @@ if [ "$1" = "--core-selftest" ]; then
 	for i in 1 2; do cp /bin/sh "$CORE_DIR/crasher$i"; sudo -n env CORE_DIR="$CORE_DIR" CORE_LIMIT_KB="$CORE_LIMIT_KB" sh "$W" run "$CORE_DIR/crasher$i" -c 'kill -SEGV $$' 2>/dev/null; sleep 1; done
 	n=$(ls "$CORE_DIR"/*.core 2>/dev/null | wc -l)
 	out=$(sh "$W" prune); m=$(ls "$CORE_DIR"/*.core 2>/dev/null | wc -l)
+	# run start in the future: the newest core is older than it, so it must not be reported as kept
+	out_stale=$(CORE_SINCE=$(( $(date +%s) + 60 )) sh "$W" prune); m2=$(ls "$CORE_DIR"/*.core 2>/dev/null | wc -l)
 	sudo -n rm -rf "$CORE_DIR"
-	if [ "$n" -ge 2 ] && [ "$m" -eq 1 ]; then echo "CORE-SELFTEST pass (cores before=$n after_prune=$m limit_kb=$CORE_LIMIT_KB)"; exit 0; fi
-	echo "CORE-SELFTEST fail (cores before=$n after_prune=$m) $out"; exit 1
+	if [ "$n" -ge 2 ] && [ "$m" -eq 1 ] && [ "$m2" -eq 1 ] && printf '%s\n' "$out_stale" | grep -q 'kept=none .*reason=core-not-from-this-run'; then
+		echo "CORE-SELFTEST pass (cores before=$n after_prune=$m after_stale_prune=$m2 limit_kb=$CORE_LIMIT_KB)"; exit 0
+	fi
+	echo "CORE-SELFTEST fail (cores before=$n after_prune=$m after_stale_prune=$m2) $out | $out_stale"; exit 1
 fi
 # --dump-selftest: fake launcher (a fake server and a fake guest that never exit) and fake dump scripts; runs
-# chrome-wl-run.sh with a 8 s timeout and checks: rc 124, dump scripts called with exactly the fake server pid and
-# guest pid, their output saved beside the log, CHROME_SR_SERVER_LOG passed as DSERVER_LOG_LEVEL, dserver.log copied.
+# chrome-wl-run.sh with a 8 s timeout and checks: rc 124, dsdump called with the fake server pid, guest snapshot
+# called with the carrier pid picked from the fake registry (not the wrapper pid), their output saved beside the
+# log, CHROME_SR_SERVER_LOG passed as DSERVER_LOG_LEVEL, dserver.log copied.
 if [ "$1" = "--dump-selftest" ]; then
 	W=$(cd "$(dirname "$0")" && pwd)
 	: "${DARLING_SRC_DIR:=$(cd "$W/.." && pwd)}"; export DARLING_SRC_DIR
@@ -84,9 +89,23 @@ echo "[launch] STAGING end / GUEST-EXEC pid=$$ t=0s" >&2
 echo "$SP $$ $!" > "$FAKE_PIDS"
 while :; do sleep 1; done
 FAKE
-	printf '#!/bin/sh\necho "ds called pid=$1 n=$#" >> "%s"; echo "FAKE-DSDUMP $1"\n' "$TD/calls" > "$TD/dsdump"
-	printf '#!/bin/sh\necho "guest called pid=$1 log=$2 n=$#" >> "%s"; echo "FAKE-GUEST $1"\n' "$TD/calls" > "$TD/guest"
-	chmod 755 "$TD/launch"; : > "$TD/pids"; : > "$TD/calls"; chmod 666 "$TD/pids" "$TD/calls"
+	cat > "$TD/dsdump" <<FAKE
+#!/bin/sh
+echo "ds called pid=\$1 n=\$#" >> "$TD/calls"
+echo "FAKE-DSDUMP \$1"
+read _sp _gp _op < "$TD/pids"
+echo "registry _map entries=4"
+echo "=== Thread 0x1 tid=1 nstid=1 pid=\$_sp exe=\\"\\" state=idle/not-scheduled defer=0 term=False"
+echo "=== Thread 0x2 tid=2 nstid=2 pid=\$_op exe=\\"\\" state=suspended(parked) defer=0 term=False"
+echo "=== Thread 0x3 tid=3 nstid=3 pid=\$_op exe=\\"\\" state=suspended(parked) defer=0 term=False"
+echo "=== Thread 0x4 tid=4 nstid=4 pid=\$_op exe=\\"\\" state=running defer=0 term=False"
+FAKE
+	cat > "$TD/guest" <<FAKE
+#!/bin/sh
+echo "guest called pid=\$1 log=\$2 n=\$#" >> "$TD/calls"
+echo "FAKE-GUEST \$1"
+FAKE
+	chmod 755 "$TD/launch" "$TD/dsdump" "$TD/guest"; : > "$TD/pids"; : > "$TD/calls"; chmod 666 "$TD/pids" "$TD/calls"
 	mkdir -p "$TD/xdg"
 	( DARLING_BUILD_DIR="$TD" DARLING_OVERLAY=/nonexistent CHROME_APP=/nonexistent XDG_RUNTIME_DIR="$TD/xdg" WAYLAND_DISPLAY=w \
 	  CHROME_ARGS=x CORE_DIR= CHROME_LOG_PREFIX=chrome-sr CHROME_SR_LAUNCH="$TD/launch" CHROME_SR_DSDUMP="$TD/dsdump" \
@@ -100,14 +119,15 @@ FAKE
 	chk 'grep -aq "^WRAPPER_RC=124" "$L"' rc124
 	chk '[ -n "$SP" ] && [ -n "$GP" ] && [ "$SP" != "$GP" ]' pids
 	chk '[ "$(grep -c "^ds called" "$TD/calls")" = 1 ] && grep -q "^ds called pid=$SP n=1$" "$TD/calls"' ds-called-with-server-pid
-	chk '[ "$(grep -c "^guest called" "$TD/calls")" = 1 ] && grep -q "^guest called pid=$GP log=$L n=2$" "$TD/calls"' guest-called-with-guest-pid
+	chk '[ "$(grep -c "^guest called" "$TD/calls")" = 1 ] && grep -q "^guest called pid=$OP log=$L n=2$" "$TD/calls"' guest-called-with-carrier-pid
+	chk 'grep -q "^GUEST-PID source=dsdump-registry pid=$OP threads=3" "$L"' carrier-in-log
 	chk 'grep -q "FAKE-DSDUMP $SP" "$TD/chrome-sr-st1-dsdump.txt"' dsdump-saved
-	chk 'grep -q "FAKE-GUEST $GP" "$TD/chrome-sr-st1-guest.txt"' guest-saved
+	chk 'grep -q "^GUEST-PID source=dsdump-registry pid=$OP threads=3" "$TD/chrome-sr-st1-guest.txt" && grep -q "^FAKE-GUEST $OP" "$TD/chrome-sr-st1-guest.txt"' carrier-saved
 	chk 'grep -q "^level=debug" "$TD/chrome-sr-st1-dserver.txt"' dserver-log-saved
 	chk 'grep -aq "^HANGDUMP server=$SP guest=$GP" "$L"' hangdump-line
 	chk '! ls /tmp/darling-run.* >/dev/null 2>&1 || ! kill -0 "$SP" 2>/dev/null' fake-server-gone
 	sudo -n kill -9 "$SP" 2>/dev/null; sudo -n rm -rf "$TD"
-	if [ $ok -eq 1 ]; then echo "DUMP-SELFTEST pass (rc=124 server_pid=$SP guest_pid=$GP dumps called once each with those pids, outputs and dserver.log saved)"; exit 0; fi
+	if [ $ok -eq 1 ]; then echo "DUMP-SELFTEST pass (rc=124 server_pid=$SP wrapper_pid=$GP carrier_pid=$OP dumps called once each, carrier picked from the registry, outputs and dserver.log saved)"; exit 0; fi
 	echo "DUMP-SELFTEST fail:$why"; exit 1
 fi
 # exclusive run lock: one probe/Chrome run at a time; nested calls (DARLING_LOCK_HELD) do not re-lock
@@ -158,6 +178,8 @@ series_pidwait() {
 trap leftover_report EXIT
 export CHROME_EXTRA_ARGS; P=${1:?}; N=${2:?}; T=${3:-120}
 : "${DARLING_SRC_DIR:?}" "${DARLING_BUILD_DIR:?}"
+# cores_prune (EXIT) must judge a core against this series' start, not against whatever is left in CORE_DIR
+CORE_SINCE=${CORE_SINCE:-$(date +%s)}; export CORE_SINCE
 # disk guard: one threshold, refuse to start at >= SERIES_DISK_MAX (default DARLING_DISK_MAX, else 85) % root use
 # (the batch loop stops at the same value, SERIES_DISK_STOP default 85, see chrome-sr-batch.sh)
 DISK_USE=$(df -P / | awk 'NR==2{gsub("%","",$5); print $5+0}')
