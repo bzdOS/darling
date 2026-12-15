@@ -142,11 +142,9 @@ sat_raw_syscall(long nr, long a1, long a2, long a3, long a4, long a5, long a6)
 /*
  * purpose:  Map a Linux signal number to its FreeBSD equivalent.
  *
- *           Private copy of mldr_linux_signo_to_freebsd()
- *           (freebsd_syscall_trap.c:353-374) — that one is `static` to its
- *           own translation unit, see the "Ownership" note in
- *           sigaction_translate.h for why this is duplicated rather than
- *           shared, and the drift risk that implies.
+ *           The pairs come from the const-schema table mldr_xlate_signal
+ *           (one schema, const-schema.toml). The real-time range stays on
+ *           the registry (no-migrate) and is not part of this 1..31 answer.
  *
  * input:    linux_signo — 1..31 (this file only ever calls it in that
  *           range; SPEC §0 notes the wire sa_mask here is the 8-byte
@@ -159,24 +157,24 @@ sat_raw_syscall(long nr, long a1, long a2, long a3, long a4, long a5, long a6)
 static int
 sat_linux_signo_to_freebsd(int linux_signo)
 {
-    static const unsigned char map[32] = {
-        [1]  = SIGHUP,  [2]  = SIGINT,  [3]  = SIGQUIT, [4]  = SIGILL,
-        [5]  = SIGTRAP, [6]  = SIGABRT, [7]  = SIGBUS,  [8]  = SIGFPE,
-        [9]  = SIGKILL, [10] = SIGUSR1, [11] = SIGSEGV, [12] = SIGUSR2,
-        [13] = SIGPIPE, [14] = SIGALRM, [15] = SIGTERM,
-        [16] = 0,            /* SIGSTKFLT — no FreeBSD counterpart */
-        [17] = SIGCHLD, [18] = SIGCONT, [19] = SIGSTOP, [20] = SIGTSTP,
-        [21] = SIGTTIN, [22] = SIGTTOU, [23] = SIGURG,  [24] = SIGXCPU,
-        [25] = SIGXFSZ, [26] = SIGVTALRM, [27] = SIGPROF, [28] = SIGWINCH,
-        [29] = SIGIO,
-        [30] = 0,            /* SIGPWR — no FreeBSD counterpart */
-        [31] = SIGSYS,
-    };
+    /* START_SIGNAL_XLATE
+     * contract: the pairs come from the const-schema table mldr_xlate_signal
+     * (one schema, const-schema.toml); only the classic 1..31 range is
+     * answered here, a signal without a counterpart answers 0. */
+    const mldr_const_xlate_entry *e;
+    size_t i;
 
-    if (linux_signo < 1 || linux_signo >= (int)(sizeof(map) / sizeof(map[0])))
+    if (linux_signo < 1 || linux_signo > 31)
         return 0;
-
-    return (int)map[linux_signo];
+    for (i = 0; i < sizeof(mldr_xlate_signal) / sizeof(mldr_xlate_signal[0]); i++) {
+        e = &mldr_xlate_signal[i];
+        if (e->direction[0] != 'l')
+            continue;
+        if (mldr_xlate_src_value(e) == linux_signo)
+            return (int)mldr_xlate_dst_value(e);
+    }
+    return 0;
+    /* END_SIGNAL_XLATE */
 }
 
 /*
@@ -287,10 +285,9 @@ sat_flags_native_to_linux(int native_flags)
  * that already exists for the same reason on the OTHER side of this
  * boundary.
  *
- * Indexed 1..31 (index 0 unused, same convention as
- * sat_linux_signo_to_freebsd()'s map). NOT lock-protected — see the
- * "Threading" note in sigaction_translate.h for why that is an accepted,
- * documented gap rather than an oversight.
+ * Indexed 1..31 (index 0 unused, the classic signal range). NOT
+ * lock-protected — see the "Threading" note in sigaction_translate.h for
+ * why that is an accepted, documented gap rather than an oversight.
  */
 struct sat_registry_entry {
     struct linux_sigaction_wire wire;
@@ -1135,10 +1132,11 @@ mldr_sys_rt_sigaction(int linux_signo, const void *act, void *oldact,
     if (sigsetsize != sizeof(uint64_t))
         return -EINVAL;
 
-    /* sat_linux_signo_to_freebsd()'s map[32] only covers indices 1..31;
-     * anything outside that (including realtime signals, which this
-     * 8-byte-sigset ABI cannot represent past bit 63 anyway) is rejected
-     * up front rather than silently masked into range. */
+    /* sat_linux_signo_to_freebsd() only answers the classic 1..31 range
+     * (the schema's linux_to_freebsd signal pairs); anything outside that
+     * (including realtime signals, which this 8-byte-sigset ABI cannot
+     * represent past bit 63 anyway) is rejected up front rather than
+     * silently masked into range. */
     int slot = sat_slot(linux_signo);
     if (slot < 0)
         return -EINVAL;

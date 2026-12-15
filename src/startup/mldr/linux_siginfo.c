@@ -10,31 +10,26 @@
 #ifdef DARLING_FREEBSD
 
 #include "linux_siginfo.h"
+#include "mldr-const-lookup.h"
 
 #include <string.h> /* memset */
 
-/*
- * FreeBSD si_code values for kernel/library-generated (non-hardware-fault)
- * signals, i.e. the FreeBSD equivalents of Linux's SI_USER/SI_QUEUE/...
- *
- * UNVERIFIED — this build host is Linux, there is no FreeBSD <sys/signal.h>
- * available here to check these against. Taken from the author's
- * recollection of the FreeBSD 15 ABI (historically stable since 4.x):
- * FreeBSD groups these codes as 0x10001.. so they can never collide with
- * the small positive hardware-fault subcodes (SEGV_MAPERR=1, ILL_ILLOPC=1,
- * etc., which are POSIX-standardized and shared with Linux — see
- * linux_siginfo.h). CONFIRM THIS BLOCK against the real
- * /usr/include/sys/signal.h on the FreeBSD dev VM (185) before trusting it
- * in production; if wrong, the practical effect is limited to a queued/
- * user-sent signal's si_code being misreported to the Linux-ABI guest
- * handler as 0 (SI_USER) via the fallback below — not a crash, but a
- * misleading signal origin.
+/* START_SI_CODE_LOOKUP
+ * contract: the SI_* sender codes are read from the const-schema table
+ * mldr_xlate_siginfo_si_code (one schema, const-schema.toml), never restated
+ * here. A sender pair is a freebsd_to_linux record naming a Linux
+ * destination; mldr_si_code_named answers a constant's own numeric value.
  */
-#define MLDR_FREEBSD_SI_USER    0x10001
-#define MLDR_FREEBSD_SI_QUEUE   0x10002
-#define MLDR_FREEBSD_SI_TIMER   0x10003
-#define MLDR_FREEBSD_SI_ASYNCIO 0x10004
-#define MLDR_FREEBSD_SI_MESGQ   0x10005
+static long
+mldr_si_code_named(const char *name)
+{
+	const mldr_const_xlate_entry *e = mldr_xlate_entry_by_name(
+	    mldr_xlate_siginfo_si_code,
+	    sizeof(mldr_xlate_siginfo_si_code) / sizeof(mldr_xlate_siginfo_si_code[0]),
+	    name);
+
+	return e != NULL ? mldr_xlate_src_value(e) : 0;
+}
 
 /*
  * purpose:     Map a FreeBSD sender-identification si_code (SI_USER/
@@ -49,8 +44,8 @@
  * input:       freebsd_code — native->si_code from the FreeBSD siginfo_t.
  * output:      the matching MLDR_LINUX_SI_* value, or MLDR_LINUX_SI_USER
  *              (0) as a safe default when freebsd_code isn't one of the
- *              five known FreeBSD sender codes above (e.g. because the
- *              UNVERIFIED constants above turn out to be wrong, or because
+ *              five known FreeBSD sender codes in the schema (e.g. because
+ *              the UNVERIFIED values there turn out to be wrong, or because
  *              this is actually a hardware-fault subcode being asked about
  *              by mistake — SI_USER is the least surprising fallback since
  *              it carries no fabricated pid/uid/addr semantics beyond
@@ -60,20 +55,17 @@
 static int
 mldr_map_si_code_sender(int freebsd_code)
 {
-	switch (freebsd_code) {
-	case MLDR_FREEBSD_SI_USER:
-		return MLDR_LINUX_SI_USER;
-	case MLDR_FREEBSD_SI_QUEUE:
-		return MLDR_LINUX_SI_QUEUE;
-	case MLDR_FREEBSD_SI_TIMER:
-		return MLDR_LINUX_SI_TIMER;
-	case MLDR_FREEBSD_SI_ASYNCIO:
-		return MLDR_LINUX_SI_ASYNCIO;
-	case MLDR_FREEBSD_SI_MESGQ:
-		return MLDR_LINUX_SI_MESGQ;
-	default:
-		return MLDR_LINUX_SI_USER;
+	const mldr_const_xlate_entry *e;
+	size_t i;
+
+	for (i = 0; i < sizeof(mldr_xlate_siginfo_si_code) / sizeof(mldr_xlate_siginfo_si_code[0]); i++) {
+		e = &mldr_xlate_siginfo_si_code[i];
+		if (e->direction[0] != 'f' || e->dst_const == NULL || e->dst_const[0] == '\0')
+			continue;
+		if (mldr_xlate_src_value(e) == freebsd_code)
+			return (int)mldr_xlate_dst_value(e);
 	}
+	return (int)mldr_si_code_named("MLDR_LINUX_SI_USER");
 }
 
 /*
@@ -82,16 +74,25 @@ mldr_map_si_code_sender(int freebsd_code)
  *              signal-specific hardware-fault subcode.
  * input:       code — native->si_code.
  * output:      nonzero if `code` matches one of the FreeBSD SI_* sender
- *              constants above.
+ *              records in the schema.
  * sideEffects: none.
  */
 static int
 mldr_si_code_is_sender(int code)
 {
-	return code == MLDR_FREEBSD_SI_USER || code == MLDR_FREEBSD_SI_QUEUE ||
-	    code == MLDR_FREEBSD_SI_TIMER || code == MLDR_FREEBSD_SI_ASYNCIO ||
-	    code == MLDR_FREEBSD_SI_MESGQ;
+	const mldr_const_xlate_entry *e;
+	size_t i;
+
+	for (i = 0; i < sizeof(mldr_xlate_siginfo_si_code) / sizeof(mldr_xlate_siginfo_si_code[0]); i++) {
+		e = &mldr_xlate_siginfo_si_code[i];
+		if (e->direction[0] != 'f' || e->dst_const == NULL || e->dst_const[0] == '\0')
+			continue;
+		if (mldr_xlate_src_value(e) == code)
+			return 1;
+	}
+	return 0;
 }
+/* END_SI_CODE_LOOKUP */
 
 void
 mldr_siginfo_freebsd_to_linux(const siginfo_t *native, int linux_signo,
@@ -188,7 +189,7 @@ mldr_siginfo_freebsd_to_linux(const siginfo_t *native, int linux_signo,
 		break;
 
 	default:
-		if (out->si_code == MLDR_LINUX_SI_TIMER) {
+		if (out->si_code == mldr_si_code_named("MLDR_LINUX_SI_TIMER")) {
 			/* POSIX timer expiration: Linux's _timer member has
 			 * no FreeBSD-native equivalent for si_tid/si_overrun
 			 * (mldr does not implement Linux POSIX timers on top

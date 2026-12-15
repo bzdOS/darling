@@ -84,17 +84,10 @@
  *   0x80 : SI_KERNEL (Linux-internal use only; a real signal delivered to
  *          guest code should never carry this, but we still translate it
  *          defensively instead of leaving si_code unmapped).
- * Values below match /usr/include/asm-generic/siginfo.h and
- * /usr/include/bits/siginfo-consts.h on this (Linux) build host.
+ * The Linux and FreeBSD SI_* sender values are kept in the const-schema
+ * table mldr_xlate_siginfo_si_code (one schema, const-schema.toml) and are
+ * looked up from there by linux_siginfo.c, never restated here.
  */
-#define MLDR_LINUX_SI_USER     0
-#define MLDR_LINUX_SI_KERNEL   0x80
-#define MLDR_LINUX_SI_QUEUE    (-1)
-#define MLDR_LINUX_SI_TIMER    (-2)
-#define MLDR_LINUX_SI_MESGQ    (-3)
-#define MLDR_LINUX_SI_ASYNCIO  (-4)
-#define MLDR_LINUX_SI_SIGIO    (-5)
-#define MLDR_LINUX_SI_TKILL    (-6)
 
 /* SIGILL si_code (ILL_*) — POSIX.1b-standardized values, identical on
  * Linux and FreeBSD (both derive them from the same POSIX RT signals

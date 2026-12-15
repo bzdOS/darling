@@ -518,6 +518,127 @@ static int epoll_reg_set(int kq, int fd, uint32_t events)
 }
 /* END_EPOLL_REG_TABLE */
 
+/* START_EPOLL_XLATE
+ * contract: the epoll operation codes and event bits come from the
+ * const-schema tables mldr_xlate_epoll_op / mldr_xlate_epoll_event (one
+ * schema, const-schema.toml). An event record whose destination names a
+ * kqueue filter is a filter bit, one with a numeric destination is a flag
+ * bit; no epoll constant is restated here.
+ */
+static uint32_t
+mldr_epoll_bits(int flags_only)
+{
+    const mldr_const_xlate_entry *e;
+    uint32_t bits = 0;
+    size_t i;
+
+    for (i = 0; i < sizeof(mldr_xlate_epoll_event) / sizeof(mldr_xlate_epoll_event[0]); i++) {
+        e = &mldr_xlate_epoll_event[i];
+        if (e->direction[0] != 'l')
+            continue;
+        if (flags_only && mldr_xlate_dst_value(e) == 0)
+            continue;
+        bits |= (uint32_t)mldr_xlate_src_value(e);
+    }
+    return bits;
+}
+
+static uint32_t
+mldr_epoll_bit(const char *src_const)
+{
+    const mldr_const_xlate_entry *e = mldr_xlate_entry_by_name(
+        mldr_xlate_epoll_event,
+        sizeof(mldr_xlate_epoll_event) / sizeof(mldr_xlate_epoll_event[0]), src_const);
+
+    return e != NULL ? (uint32_t)mldr_xlate_src_value(e) : 0;
+}
+
+static uint32_t
+mldr_epoll_dst(const char *src_const)
+{
+    const mldr_const_xlate_entry *e = mldr_xlate_entry_by_name(
+        mldr_xlate_epoll_event,
+        sizeof(mldr_xlate_epoll_event) / sizeof(mldr_xlate_epoll_event[0]), src_const);
+
+    return e != NULL ? (uint32_t)mldr_xlate_dst_value(e) : 0;
+}
+
+static uint32_t
+mldr_epoll_op_bit(const char *src_const)
+{
+    const mldr_const_xlate_entry *e = mldr_xlate_entry_by_name(
+        mldr_xlate_epoll_op,
+        sizeof(mldr_xlate_epoll_op) / sizeof(mldr_xlate_epoll_op[0]), src_const);
+
+    return e != NULL ? (uint32_t)mldr_xlate_src_value(e) : 0;
+}
+
+static int
+mldr_epoll_filter_set(uint32_t events, const char *filter)
+{
+    const mldr_const_xlate_entry *e;
+    size_t i;
+
+    for (i = 0; i < sizeof(mldr_xlate_epoll_event) / sizeof(mldr_xlate_epoll_event[0]); i++) {
+        e = &mldr_xlate_epoll_event[i];
+        if (e->direction[0] != 'l' || e->dst_const == NULL)
+            continue;
+        if (strcmp(e->dst_const, filter) == 0 &&
+            (events & (uint32_t)mldr_xlate_src_value(e)) != 0)
+            return 1;
+    }
+    return 0;
+}
+
+static uint32_t
+mldr_epoll_extra(uint32_t want)
+{
+    const mldr_const_xlate_entry *e;
+    uint32_t extra = 0;
+    size_t i;
+
+    for (i = 0; i < sizeof(mldr_xlate_epoll_event) / sizeof(mldr_xlate_epoll_event[0]); i++) {
+        e = &mldr_xlate_epoll_event[i];
+        if (e->direction[0] != 'l')
+            continue;
+        if ((want & (uint32_t)mldr_xlate_src_value(e)) != 0)
+            extra |= (uint32_t)mldr_xlate_dst_value(e);
+    }
+    return extra;
+}
+/* END_EPOLL_XLATE */
+
+/* START_FUTEX_OP_XLATE
+ * contract: the futex operation codes and flag bits come from the const-schema
+ * table mldr_xlate_futex_op (one schema, const-schema.toml). The private and
+ * clock-realtime bits stay masked from the op by hand (no-migrate,
+ * masked_from_op); mldr_futex_host_op is the schema's host _umtx_op code.
+ */
+static long
+mldr_futex_named(const char *src_const)
+{
+    const mldr_const_xlate_entry *e = mldr_xlate_entry_by_name(
+        mldr_xlate_futex_op,
+        sizeof(mldr_xlate_futex_op) / sizeof(mldr_xlate_futex_op[0]), src_const);
+
+    return e != NULL ? mldr_xlate_src_value(e) : -1;
+}
+
+static long
+mldr_futex_host_op(long futex_op)
+{
+    const mldr_const_xlate_entry *e;
+    size_t i;
+
+    for (i = 0; i < sizeof(mldr_xlate_futex_op) / sizeof(mldr_xlate_futex_op[0]); i++) {
+        e = &mldr_xlate_futex_op[i];
+        if (e->direction[0] == 'l' && mldr_xlate_src_value(e) == futex_op)
+            return mldr_xlate_dst_value(e);
+    }
+    return -1;
+}
+/* END_FUTEX_OP_XLATE */
+
 /* Linux struct sigaltstack: {void *ss_sp; int ss_flags; size_t ss_size;} */
 struct mldr_linux_sigaltstack {
     void *ss_sp;
@@ -1191,6 +1312,8 @@ freebsd_raw_syscall(long nr, long a1, long a2, long a3,
 #endif
     return ret;
 }
+
+#include "linux_ifioctl.h" /* Linux SIOCGIF* -> host ifreq ioctls (sysctl NET_RT_IFLIST); needs freebsd_raw_syscall */
 
 /* ── xattr: Linux getxattr/setxattr -> FreeBSD extattr (user namespace) ───── */
 
@@ -2968,6 +3091,11 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
     case LINUX_SYS_munmap:
         return freebsd_raw_syscall(SYS_munmap, a1, a2, 0, 0, 0, 0);
     case LINUX_SYS_ioctl:
+        /* The guest's NET_RT_IFLIST emulation asks with Linux SIOCGIF* ioctls;
+         * the interface ones have to be translated to the host's ifreq ioctls
+         * (see linux_ifioctl.h), everything else passes through. */
+        if (lif_is_linux_if_ioctl((unsigned long)a2))
+            return linux_if_ioctl(a1, (unsigned long)a2, a3);
         return freebsd_raw_syscall(SYS_ioctl, a1, a2, a3, 0, 0, 0);
     case LINUX_SYS_access:
         return freebsd_raw_syscall(SYS_access, a1, a2, 0, 0, 0, 0);
@@ -3077,8 +3205,6 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          * natively would be misread by the Linux caller. Substitute a
          * native-sized scratch buffer for the call, then translate whatever
          * FreeBSD actually wrote back into Linux's layout (truncated to
-        if (lif_is_linux_if_ioctl((unsigned long)a2))
-            return linux_if_ioctl(a1, (unsigned long)a2, a3);
          * the caller's original buffer size) before returning. NULL
          * msg_name (the common case for an already-connected socket, which
          * is all this RPC transport ever uses) is untouched passthrough. */
@@ -3322,21 +3448,12 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             uint64_t data;
         } __attribute__((packed));
 
-        enum { LINUX_EPOLL_CTL_ADD = 1, LINUX_EPOLL_CTL_DEL = 2, LINUX_EPOLL_CTL_MOD = 3 };
-        enum {
-            LINUX_EPOLLIN      = 0x001,
-            LINUX_EPOLLOUT     = 0x004,
-            LINUX_EPOLLRDHUP   = 0x2000,
-            LINUX_EPOLLONESHOT = 0x40000000,
-            LINUX_EPOLLET      = 0x80000000,
-        };
-
         int epfd = (int)a1;
         int op = (int)a2;
         int fd = (int)a3;
         struct linux_epoll_event *ev = (struct linux_epoll_event *)a4;
 
-        if (op == LINUX_EPOLL_CTL_DEL) {
+        if (op == (int)mldr_epoll_op_bit("LINUX_EPOLL_CTL_DEL")) {
             struct kevent kev[2];
             EV_SET(&kev[0], fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
             EV_SET(&kev[1], fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
@@ -3354,27 +3471,23 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         if (ev == NULL)
             return -EFAULT;
 
-        uint32_t want = ev->events & (LINUX_EPOLLIN | LINUX_EPOLLOUT |
-                                      LINUX_EPOLLRDHUP | LINUX_EPOLLET |
-                                      LINUX_EPOLLONESHOT);
+        uint32_t want = ev->events & mldr_epoll_bits(0);
         uint32_t *oldp = epoll_reg_find(epfd, fd);
         uint32_t old = oldp ? *oldp : 0;
 
-        int want_read  = (want & (LINUX_EPOLLIN | LINUX_EPOLLRDHUP)) != 0;
-        int want_write = (want & LINUX_EPOLLOUT) != 0;
-        int old_read   = (old & (LINUX_EPOLLIN | LINUX_EPOLLRDHUP)) != 0;
-        int old_write  = (old & LINUX_EPOLLOUT) != 0;
-        int flags_changed = ((old ^ want) & (LINUX_EPOLLET | LINUX_EPOLLONESHOT)) != 0;
+        int want_read  = mldr_epoll_filter_set(want, "EVFILT_READ");
+        int want_write = mldr_epoll_filter_set(want, "EVFILT_WRITE");
+        int old_read   = mldr_epoll_filter_set(old, "EVFILT_READ");
+        int old_write  = mldr_epoll_filter_set(old, "EVFILT_WRITE");
+        int flags_changed = ((old ^ want) & mldr_epoll_bits(1)) != 0;
 
-        int extra = 0;
-        if (want & LINUX_EPOLLET)      extra |= EV_CLEAR;
-        if (want & LINUX_EPOLLONESHOT) extra |= EV_ONESHOT;
+        int extra = (int)mldr_epoll_extra(want);
 
         /* A MOD re-adds what stayed (re-arm); an ADD only upserts. */
         int drop_read  = old_read  && (!want_read  || flags_changed);
         int drop_write = old_write && (!want_write || flags_changed);
-        int add_read   = want_read  && (op == LINUX_EPOLL_CTL_MOD || !old_read  || flags_changed);
-        int add_write  = want_write && (op == LINUX_EPOLL_CTL_MOD || !old_write || flags_changed);
+        int add_read   = want_read  && (op == (int)mldr_epoll_op_bit("LINUX_EPOLL_CTL_MOD") || !old_read  || flags_changed);
+        int add_write  = want_write && (op == (int)mldr_epoll_op_bit("LINUX_EPOLL_CTL_MOD") || !old_write || flags_changed);
 
         struct kevent kev;
         /* Bookkeeping first: if a table is full, fail before the kqueue is
@@ -3382,7 +3495,7 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          * fails is corrected by the next MOD (which always re-adds). */
         if (epoll_reg_set(epfd, fd, want) < 0)
             return -ENOMEM;
-        if (epoll_rdhup_set(epfd, fd, (want & LINUX_EPOLLRDHUP) != 0) < 0)
+        if (epoll_rdhup_set(epfd, fd, (want & mldr_epoll_bit("LINUX_EPOLLRDHUP")) != 0) < 0)
             return -ENOMEM;
         if (!want_write)
             epoll_deadpipe_set(epfd, fd, 0);
@@ -3442,13 +3555,11 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             uint32_t events;
             uint64_t data;
         } __attribute__((packed));
-        enum {
-            LINUX_EPOLLIN    = 0x001,
-            LINUX_EPOLLOUT   = 0x004,
-            LINUX_EPOLLERR   = 0x008,
-            LINUX_EPOLLHUP   = 0x010,
-            LINUX_EPOLLRDHUP = 0x2000,
-        };
+        const uint32_t lin_in    = mldr_epoll_bit("LINUX_EPOLLIN");
+        const uint32_t lin_out   = mldr_epoll_bit("LINUX_EPOLLOUT");
+        const uint32_t lin_rdhup = mldr_epoll_bit("LINUX_EPOLLRDHUP");
+        const uint32_t lin_err   = mldr_epoll_dst("EV_ERROR");
+        const uint32_t lin_hup   = mldr_epoll_dst("EV_EOF");
 
         int epfd = (int)a1;
         struct linux_epoll_event *out = (struct linux_epoll_event *)a2;
@@ -3511,11 +3622,11 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             uint32_t events = 0;
 
             if (kev[i].filter == EVFILT_READ && epoll_deadpipe_get(epfd, (int)kev[i].ident))
-                events |= LINUX_EPOLLOUT | LINUX_EPOLLERR;
+                events |= lin_out | lin_err;
             else if (kev[i].filter == EVFILT_READ)
-                events |= LINUX_EPOLLIN;
+                events |= lin_in;
             else if (kev[i].filter == EVFILT_WRITE)
-                events |= LINUX_EPOLLOUT;
+                events |= lin_out;
 
             /* EV_EOF is a state flag on a live event, not an error; EV_ERROR
              * carries the failure in kev.data. Both have direct epoll
@@ -3524,13 +3635,13 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
              * registered EPOLLRDHUP expects that bit, Linux reports EPOLLHUP
              * only for the fully-closed case. */
             if (kev[i].flags & EV_EOF) {
-                events |= LINUX_EPOLLHUP;
+                events |= lin_hup;
                 if (kev[i].filter == EVFILT_READ &&
                     epoll_rdhup_get(epfd, (int)kev[i].ident))
-                    events |= LINUX_EPOLLRDHUP;
+                    events |= lin_rdhup;
             }
             if (kev[i].flags & EV_ERROR)
-                events |= LINUX_EPOLLERR;
+                events |= lin_err;
 
             out[i].events = events;
             out[i].data   = (uint64_t)(uintptr_t)kev[i].udata;
@@ -3809,22 +3920,18 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          *    for both. Cross-process futexes on a shared mapping would not be
          *    woken; nothing in this process's guest stack uses one.
          */
-        enum {
-            LINUX_FUTEX_WAIT           = 0,
-            LINUX_FUTEX_WAKE           = 1,
-            LINUX_FUTEX_WAIT_BITSET    = 9,
-            LINUX_FUTEX_WAKE_BITSET    = 10,
-            LINUX_FUTEX_PRIVATE_FLAG   = 128,
-            LINUX_FUTEX_CLOCK_REALTIME = 256,
-        };
+        const long lin_wait        = mldr_futex_named("LINUX_FUTEX_WAIT");
+        const long lin_wake        = mldr_futex_named("LINUX_FUTEX_WAKE");
+        const long lin_wait_bitset = mldr_futex_named("LINUX_FUTEX_WAIT_BITSET");
+        const long lin_wake_bitset = mldr_futex_named("LINUX_FUTEX_WAKE_BITSET");
+        const long lin_private     = mldr_futex_named("LINUX_FUTEX_PRIVATE_FLAG");
+        const long lin_realtime    = mldr_futex_named("LINUX_FUTEX_CLOCK_REALTIME");
 
-        int futex_op = (int)a2
-            & ~(LINUX_FUTEX_PRIVATE_FLAG | LINUX_FUTEX_CLOCK_REALTIME);
-        bool want_realtime = ((int)a2 & LINUX_FUTEX_CLOCK_REALTIME) != 0;
+        int futex_op = (int)a2 & ~(int)(lin_private | lin_realtime);
+        bool want_realtime = ((int)a2 & (int)lin_realtime) != 0;
+        long host_op = mldr_futex_host_op(futex_op);
 
-        switch (futex_op) {
-        case LINUX_FUTEX_WAIT:
-        case LINUX_FUTEX_WAIT_BITSET: {
+        if (futex_op == lin_wait || futex_op == lin_wait_bitset) {
             const struct timespec *lin_ts = (const struct timespec *)a4;
             struct _umtx_time ut;
             long ut_size = 0;
@@ -3836,7 +3943,7 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
                  * and getting it backwards would turn a short sleep into one
                  * that either never expires or expires immediately. */
                 ut._timeout = *lin_ts;
-                ut._flags   = (futex_op == LINUX_FUTEX_WAIT_BITSET)
+                ut._flags   = (futex_op == lin_wait_bitset)
                               ? UMTX_ABSTIME : 0;
                 ut._clockid = want_realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC;
                 ut_size = (long)sizeof(ut);
@@ -3844,24 +3951,21 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             }
 
             return freebsd_raw_syscall(SYS__umtx_op, a1,
-                UMTX_OP_WAIT_UINT_PRIVATE, (long)(uint32_t)a3,
+                host_op, (long)(uint32_t)a3,
                 ut_size, (long)ut_ptr, 0);
         }
-        case LINUX_FUTEX_WAKE:
-        case LINUX_FUTEX_WAKE_BITSET: {
+        if (futex_op == lin_wake || futex_op == lin_wake_bitset) {
             long r = freebsd_raw_syscall(SYS__umtx_op, a1,
-                UMTX_OP_WAKE_PRIVATE, (long)(uint32_t)a3, 0, 0, 0);
+                host_op, (long)(uint32_t)a3, 0, 0, 0);
             return (r < 0) ? r : 0;
         }
-        default:
-            /* REQUEUE/CMP_REQUEUE/WAKE_OP/priority-inheritance ops have no
-             * _umtx_op equivalent that preserves their semantics. Fail loudly
-             * rather than silently mistranslating a lock handoff. */
-            TRAPLOG(
-                "[darling-mldr] futex op %d (raw 0x%lx) unimplemented"
-                " — ENOSYS\n", futex_op, (unsigned long)a2);
-            return -ENOSYS;
-        }
+        /* REQUEUE/CMP_REQUEUE/WAKE_OP/priority-inheritance ops have no
+         * _umtx_op equivalent that preserves their semantics. Fail loudly
+         * rather than silently mistranslating a lock handoff. */
+        TRAPLOG(
+            "[darling-mldr] futex op %d (raw 0x%lx) unimplemented"
+            " — ENOSYS\n", futex_op, (unsigned long)a2);
+        return -ENOSYS;
     }
     case LINUX_SYS_sendto:
     case LINUX_SYS_recvfrom:
