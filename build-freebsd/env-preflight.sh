@@ -11,6 +11,12 @@
 #      PREFLIGHT_DISK_DEV / _MSW_START / _QLEN_MAX / _MSW_STOP  disk gate (darling.toml [env]); PREFLIGHT_DISK=0 skips it
 pf_fail() { echo "PREFLIGHT fail $*"; exit 1; }
 : "${DARLING_BUILD_DIR:?}"
+# 0. tree guard: the index and the tracked worktree must match HEAD (a slot clone can
+#    lag a pushed ref; a commit by path from it puts old content into the branch) and
+#    the submodules must be readable. PREFLIGHT_TREE_GUARD=0 skips it. See tree-guard.sh.
+if [ "${PREFLIGHT_TREE_GUARD:-1}" != 0 ]; then
+	TG=$(sh "$(dirname "$0")/tree-guard.sh" "${DARLING_SRC_DIR:-$(cd "$(dirname "$0")/.." && pwd)}" --submodules 2>&1) || pf_fail "$TG"
+fi
 # 1. leftover servers/mldr from previous runs
 L=$(ps -axww -o pid,command | awk '$2 ~ /(^|\/)(darlingserver|mldr)$/ && $0 ~ /\/tmp\/darling-/ {printf "%s ", $1}')
 # PREFLIGHT_IGNORE never hides our own servers (/tmp/darling-run.* or the old fixed prefix)

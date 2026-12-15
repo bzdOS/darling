@@ -263,6 +263,36 @@ drift_backup() {
 }
 # END_RESTORE_DRIFT_GUARD
 
+# START_RESTORE_READABLE_PRECHECK
+# submodule_readable_precheck: refuse BEFORE any modification when a locked or
+# patched submodule directory exists but cannot be read. The restore used to start,
+# modify some images and only then hit the unreadable one (measured 15.12: objc4
+# root:wheel 700 -> FAIL/RESTORE-FAIL after other work), leaving the tree half
+# restored. An honest refusal changes nothing, so the tree stays as it was.
+# returns 0 when every selected submodule is readable (or absent), 1 with a
+# "REFUSE ..." line otherwise.
+submodule_readable_precheck() {
+	local names name d bad=""
+	names=$(awk '!/^#/ && NF {print $1}' "$LOCK" 2>/dev/null)
+	if [ -f "$BF/patches/series" ]; then
+		names="$names $(grep -v '^#' "$BF/patches/series" | awk '$1 != "../.." {print $1}')"
+	fi
+	for name in $(printf '%s\n' $names | sort -u); do
+		name_selected "$name" || continue
+		d="$EXT/$name"
+		[ -e "$d" ] || continue
+		if [ ! -r "$d" ] || [ ! -x "$d" ]; then
+			bad="$bad $name($(ls -ld "$d" 2>/dev/null | awk '{print $1" "$3":"$4}'))"
+		fi
+	done
+	if [ -n "$bad" ]; then
+		echo "REFUSE unreadable submodule:$bad -- restore not started, tree unchanged"
+		return 1
+	fi
+	return 0
+}
+# END_RESTORE_READABLE_PRECHECK
+
 # restore_nested_submodules: recursively restore nested submodules (gitdir repair + reset to pinned commit)
 # No snapshot archives for nested submodules - only git reset to the recorded gitlink.
 restore_nested_submodules() {
@@ -366,6 +396,8 @@ restore_nested_submodules() {
 restore_snapshots() {
 	FILTER_NAMES="$*"
 	rc=0
+	# refuse before touching anything when a submodule we would restore is unreadable
+	submodule_readable_precheck || return 1
 	# Run gitdir repair before snapshot restore (idempotent)
 	gitdir_repair
 	submodule_gitdir_guard || rc=1
