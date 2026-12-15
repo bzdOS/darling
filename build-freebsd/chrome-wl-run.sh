@@ -371,26 +371,34 @@ esac
   sh -c 'if [ -n "$CORE_DIR" ]; then exec sh "$DARLING_SRC_DIR/build-freebsd/core-wrap.sh" run "$@"; fi; exec "$@"' sh \
   $KT timeout -k 5 "$T" "$LAUNCH"; echo $? > "$RCF" ) > "$FIFO" 2> "$FIFO2" &
 BGP=$!
-# Hang dump: CHROME_SR_DUMP_LEAD seconds (default 40) before the timeout, if the run is still alive, run
-# ds-microthreads-dump.sh on the server pid and guest-threads-snapshot.sh on the process that carries Chrome's
-# work. The server pid comes from the launcher's own log line ("[launch] DSERVER pid="); the guest pid is picked
-# from the dserver microthread registry dump, not from the last "GUEST-EXEC pid=" line (that is the launcher
-# wrapper: one sleeping thread, absent from the registry). The wrapper pid is only a fallback, and the source is
-# written to the log and to -guest.txt. CHROME_SR_DUMP=0 disables. Results: <log base>-dsdump.txt and -guest.txt.
+# Hang dump: CHROME_SR_DUMP_LEAD seconds (default 40) before the timeout, if the run is still alive, snapshot
+# the process that carries Chrome's work and then run ds-microthreads-dump.sh on the server pid as a diagnostic.
+# The server pid comes from the launcher's own log line ("[launch] DSERVER pid="); the carrier pid comes from the
+# LIVE process tree (descendants of the "GUEST-EXEC pid=" launcher wrapper, most threads wins), never from the
+# registry dump: lldb attach to the dserver can time out and leave a 0-byte dump, and the snapshot must not
+# depend on it. The wrapper pid is only the last fallback, and the source is written to the log and to -guest.txt.
+# CHROME_SR_DUMP=0 disables. Results: <log base>-guest.txt and -dsdump.txt.
 LEAD=${CHROME_SR_DUMP_LEAD:-40}
 [ "$LEAD" -lt "$T" ] || LEAD=$((T-1))
 DUMPED=0
 SEGVP=""
 # START_CARRIER_PICK
-# Contract: carrier_pick DSDDUMP_FILE [WRAPPER_PID] -> one line "pid source threads" on stdout.
-#   The registry dump's "=== Thread ... pid=N ... state=..." lines are counted per pid; the pid with the
-#   most registry threads wins, a pid with a running thread breaks a tie, a pid that is not a live process
-#   is skipped. source=dsdump-registry then. With no usable registry entry source=wrapper-fallback and the
-#   wrapper pid is returned, so the caller still snapshots something and says plainly what it was.
+# Contract: carrier_pick DSDDUMP_FILE WRAPPER_PID [SERVER_PID] -> one line
+#   "pid source threads dsdump=<agree|disagree|absent>" on stdout.
+#   The pid comes from the LIVE process tree, never from the registry dump: ps gives pid/ppid/nlwp,
+#   the descendants of the wrapper are walked, and the wrapper itself, the dserver and every
+#   darlingserver process are not candidates; the descendant with the most threads is the carrier
+#   (source=proc-tree). This is what makes the pick independent of lldb: attaching to the dserver can
+#   time out (timeout -k 5 30) and leave a 0-byte dump, and the browser pid must survive that.
+#   The registry is a cross-check only: dsdump=agree when its busiest pid is the one picked,
+#   disagree when it names another live pid, absent when the dump is empty.
+#   No live descendant: the registry's busiest live pid (source=dsdump-registry), else the wrapper
+#   (source=wrapper-fallback) - the caller always snapshots something and says plainly what it was.
 carrier_pick() {
-	_f=$1; _w=${2:-}
+	_f=$1; _w=${2:-}; _s=${3:-}
+	_reg=""
 	if [ -s "$_f" ]; then
-		_cand=$(awk '
+		_reg=$(awk '
 			/^=== Thread / {
 				pid = ""; st = ""
 				for (i = 1; i <= NF; i++) {
@@ -401,18 +409,40 @@ carrier_pick() {
 				cnt[pid]++
 				if (st ~ /^running/) run[pid]++
 			}
-			END { for (p in cnt) print p, cnt[p], run[p] + 0 }' "$_f" | sort -k2,2nr -k3,3nr)
-		while read -r _p _n _r; do
+			END { for (p in cnt) print p, cnt[p], run[p] + 0 }' "$_f" | sort -k2,2nr -k3,3nr -k1,1n | awk 'NR == 1 { print $1 }')
+	fi
+	if [ -n "$_w" ]; then
+		_cand=$(ps -axo pid,ppid,nlwp,comm 2>/dev/null | awk -v root="$_w" -v srv="$_s" '
+			$1 ~ /^[0-9]+$/ { par[$1] = $2; thr[$1] = $3; com[$1] = $4 }
+			END {
+				desc[root] = 1
+				do {
+					ch = 0
+					for (p in par) if (!(p in desc) && (par[p] in desc)) { desc[p] = 1; ch = 1 }
+				} while (ch)
+				for (p in desc) {
+					if (p == root || p == srv || com[p] ~ /darlingserver/) continue
+					print p, thr[p] + 0
+				}
+			}' | sort -k2,2nr -k1,1n)
+		while read -r _p _n; do
 			[ -n "$_p" ] || continue
-			if ps -p "$_p" >/dev/null 2>&1; then
-				echo "$_p dsdump-registry $_n"
-				return 0
+			ps -p "$_p" >/dev/null 2>&1 || continue
+			_ds=absent
+			if [ -n "$_reg" ]; then
+				if [ "$_reg" = "$_p" ]; then _ds=agree; else _ds=disagree; fi
 			fi
+			echo "$_p proc-tree $_n dsdump=$_ds"
+			return 0
 		done <<EOF
 $_cand
 EOF
 	fi
-	[ -n "$_w" ] && echo "$_w wrapper-fallback 0"
+	if [ -n "$_reg" ] && ps -p "$_reg" >/dev/null 2>&1; then
+		echo "$_reg dsdump-registry 0 dsdump=agree"
+		return 0
+	fi
+	[ -n "$_w" ] && echo "$_w wrapper-fallback 0 dsdump=absent"
 }
 # END_CARRIER_PICK
 # CHROME_SR_SEGV=1: once the launcher logs GUEST-EXEC pid=, guest-segv-catch.sh attaches to that pid (dtrace probe on that pid; no ptrace) and writes <log base>-segv.txt ending in a SEGV-VERDICT line. Off by default; the guest is otherwise unchanged.
@@ -430,18 +460,24 @@ while kill -0 $BGP 2>/dev/null; do
 		WPID=$(grep -a 'GUEST-EXEC pid=' "$LOG" | tail -1 | sed 's/.*GUEST-EXEC pid=\([0-9]*\).*/\1/')
 		echo "HANGDUMP server=${SPID:-none} guest=${WPID:-none} at=$(( $(date +%s) - START ))s" >> "$LOG"
 		DDIR=$DARLING_SRC_DIR/build-freebsd
-		[ -n "$SPID" ] && $SUDO timeout -k 5 30 sh "${CHROME_SR_DSDUMP:-$DDIR/ds-microthreads-dump.sh}" "$SPID" > "$BASE-dsdump.txt" 2>&1
 		# START_CARRIER_DUMP
-		# Contract: -guest.txt starts with "GUEST-PID source=<dsdump-registry|wrapper-fallback> pid=N
-		# threads=M wrapper=W" and then the snapshot of that pid, so the reader can tell the carrier
-		# from the wrapper without cross-checking the dsdump by hand.
-		_cp=$(carrier_pick "$BASE-dsdump.txt" "$WPID")
-		GPID=${_cp%% *}; _cp=${_cp#* }; GSRC=${_cp%% *}; GTHR=${_cp#* }
+		# Contract: -guest.txt starts with "GUEST-PID source=<proc-tree|dsdump-registry|wrapper-fallback>
+		# pid=N threads=M wrapper=W" and then the snapshot of that pid, so the reader can tell the carrier
+		# from the wrapper without cross-checking the registry by hand.
+		# The snapshot goes FIRST: it is the evidence and must not sit behind a dserver attach that can hang.
+		_cp=$(carrier_pick "" "$WPID" "$SPID")
+		GPID=${_cp%% *}; _cp=${_cp#* }; GSRC=${_cp%% *}; _cp=${_cp#* }; GTHR=${_cp%% *}; GDS=${_cp#* }; GDS=${GDS#dsdump=}
 		echo "GUEST-PID source=$GSRC pid=${GPID:-none} threads=${GTHR:-0} wrapper=${WPID:-none}" >> "$LOG"
 		if [ -n "$GPID" ]; then
 			{ echo "GUEST-PID source=$GSRC pid=$GPID threads=${GTHR:-0} wrapper=${WPID:-none}"
 			  $SUDO timeout -k 5 30 sh "${CHROME_SR_GUESTSNAP:-$DDIR/guest-threads-snapshot.sh}" "$GPID" "$LOG"; } > "$BASE-guest.txt" 2>&1
 		fi
+		# the registry dump stays a diagnostic: slow (lldb attach to the dserver) and allowed to time out;
+		# nothing above reads it. Its busiest pid is only compared with the carrier afterwards.
+		[ -n "$SPID" ] && $SUDO timeout -k 5 30 sh "${CHROME_SR_DSDUMP:-$DDIR/ds-microthreads-dump.sh}" "$SPID" > "$BASE-dsdump.txt" 2>&1
+		_cp=$(carrier_pick "$BASE-dsdump.txt" "$WPID" "$SPID")
+		_tp=${_cp%% *}; _reg=${_cp##*dsdump=}
+		echo "DSDUMP-CHECK registry=$([ -s "$BASE-dsdump.txt" ] && echo present || echo empty) tree=$_tp carrier=${GPID:-none} dsdump=$_reg" >> "$LOG"
 		# END_CARRIER_DUMP
 	fi
 	sleep 1

@@ -66,10 +66,11 @@ if [ "$1" = "--core-selftest" ]; then
 	fi
 	echo "CORE-SELFTEST fail (cores before=$n after_prune=$m after_stale_prune=$m2) $out | $out_stale"; exit 1
 fi
-# --dump-selftest: fake launcher (a fake server and a fake guest that never exit) and fake dump scripts; runs
-# chrome-wl-run.sh with a 8 s timeout and checks: rc 124, dsdump called with the fake server pid, guest snapshot
-# called with the carrier pid picked from the fake registry (not the wrapper pid), their output saved beside the
-# log, CHROME_SR_SERVER_LOG passed as DSERVER_LOG_LEVEL, dserver.log copied.
+# --dump-selftest: fake launcher (a fake server, a multi-threaded fake carrier and a fake orphan that never exit)
+# and fake dump scripts; runs chrome-wl-run.sh twice (8 s timeout) and checks: rc 124, dsdump called with the fake
+# server pid, guest snapshot called with the carrier picked from the LIVE PROCESS TREE (not the wrapper, not the
+# registry), their output saved beside the log, CHROME_SR_SERVER_LOG passed as DSERVER_LOG_LEVEL, dserver.log
+# copied; the second run has an EMPTY registry dump (the real-run failure) and must still pick the carrier.
 if [ "$1" = "--dump-selftest" ]; then
 	W=$(cd "$(dirname "$0")" && pwd)
 	: "${DARLING_SRC_DIR:=$(cd "$W/.." && pwd)}"; export DARLING_SRC_DIR
@@ -83,51 +84,76 @@ mkdir -p "$DARLING_PREFIX/private/var/log"
 echo "level=$DSERVER_LOG_LEVEL" > "$DARLING_PREFIX/private/var/log/dserver.log"
 echo "[launch] DSERVER pid=$SP" >&2
 echo "[launch] STAGING end / GUEST-EXEC pid=$$ t=0s" >&2
+# carrier: a multi-threaded descendant of the wrapper, like the mldr that hosts Chrome's threads
+python3 -c 'import threading, time
+for _ in range(3): threading.Thread(target=time.sleep, args=(600,), daemon=True).start()
+time.sleep(600)' &
+CP=$!
 # orphan: a grandchild that ignores TERM and is not killed by the trap above
 # (like a guest helper whose parent dies); timeout must still reap it
 ( trap "" TERM; exec sleep 600 ) &
-echo "$SP $$ $!" > "$FAKE_PIDS"
+echo "$SP $$ $! $CP" > "$FAKE_PIDS"
 while :; do sleep 1; done
 FAKE
 	cat > "$TD/dsdump" <<FAKE
 #!/bin/sh
 echo "ds called pid=\$1 n=\$#" >> "$TD/calls"
 echo "FAKE-DSDUMP \$1"
-read _sp _gp _op < "$TD/pids"
+read _sp _gp _op _cp < "$TD/pids"
 echo "registry _map entries=4"
-echo "=== Thread 0x1 tid=1 nstid=1 pid=\$_sp exe=\\"\\" state=idle/not-scheduled defer=0 term=False"
-echo "=== Thread 0x2 tid=2 nstid=2 pid=\$_op exe=\\"\\" state=suspended(parked) defer=0 term=False"
-echo "=== Thread 0x3 tid=3 nstid=3 pid=\$_op exe=\\"\\" state=suspended(parked) defer=0 term=False"
-echo "=== Thread 0x4 tid=4 nstid=4 pid=\$_op exe=\\"\\" state=running defer=0 term=False"
+echo "=== Thread 0x1 tid=1 nstid=1 pid=\$_sp exe=\"\" state=idle/not-scheduled defer=0 term=False"
+echo "=== Thread 0x2 tid=2 nstid=2 pid=\$_cp exe=\"\" state=suspended(parked) defer=0 term=False"
+echo "=== Thread 0x3 tid=3 nstid=3 pid=\$_cp exe=\"\" state=suspended(parked) defer=0 term=False"
+echo "=== Thread 0x4 tid=4 nstid=4 pid=\$_cp exe=\"\" state=running defer=0 term=False"
+FAKE
+	cat > "$TD/dsdump-empty" <<FAKE
+#!/bin/sh
+echo "ds called pid=\$1 n=\$#" >> "$TD/calls"
+exit 0
 FAKE
 	cat > "$TD/guest" <<FAKE
 #!/bin/sh
 echo "guest called pid=\$1 log=\$2 n=\$#" >> "$TD/calls"
 echo "FAKE-GUEST \$1"
 FAKE
-	chmod 755 "$TD/launch" "$TD/dsdump" "$TD/guest"; : > "$TD/pids"; : > "$TD/calls"; chmod 666 "$TD/pids" "$TD/calls"
+	chmod 755 "$TD/launch" "$TD/dsdump" "$TD/dsdump-empty" "$TD/guest"; : > "$TD/pids"; : > "$TD/calls"; chmod 666 "$TD/pids" "$TD/calls"
 	mkdir -p "$TD/xdg"
-	( DARLING_BUILD_DIR="$TD" DARLING_OVERLAY=/nonexistent CHROME_APP=/nonexistent XDG_RUNTIME_DIR="$TD/xdg" WAYLAND_DISPLAY=w \
-	  CHROME_ARGS=x CORE_DIR= CHROME_LOG_PREFIX=chrome-sr CHROME_SR_LAUNCH="$TD/launch" CHROME_SR_DSDUMP="$TD/dsdump" \
-	  CHROME_SR_GUESTSNAP="$TD/guest" CHROME_SR_DUMP_LEAD=4 CHROME_SR_SERVER_LOG=debug \
-	  sh "$W/chrome-wl-run.sh" st1 8 FAKE_PIDS="$TD/pids" FAKE_CALLS="$TD/calls" >/dev/null 2>&1 )
-	SP=$(cut -d' ' -f1 "$TD/pids"); GP=$(cut -d' ' -f2 "$TD/pids")
-	L=$TD/chrome-sr-st1.log; ok=1; why=""
+	ok=1; why=""
 	chk() { eval "$1" || { ok=0; why="$why [$2]"; }; }
-	OP=$(cut -d' ' -f3 "$TD/pids")
+	_run() { # prefix dsdump-script
+		( DARLING_BUILD_DIR="$TD" DARLING_OVERLAY=/nonexistent CHROME_APP=/nonexistent XDG_RUNTIME_DIR="$TD/xdg" WAYLAND_DISPLAY=w \
+		  CHROME_ARGS=x CORE_DIR= CHROME_LOG_PREFIX=chrome-sr CHROME_SR_LAUNCH="$TD/launch" CHROME_SR_DSDUMP="$2" \
+		  CHROME_SR_GUESTSNAP="$TD/guest" CHROME_SR_DUMP_LEAD=4 CHROME_SR_SERVER_LOG=debug \
+		  sh "$W/chrome-wl-run.sh" "$1" 8 FAKE_PIDS="$TD/pids" FAKE_CALLS="$TD/calls" >/dev/null 2>&1 )
+	}
+	_run st1 "$TD/dsdump"
+	SP=$(cut -d' ' -f1 "$TD/pids"); GP=$(cut -d' ' -f2 "$TD/pids"); OP=$(cut -d' ' -f3 "$TD/pids"); CP=$(cut -d' ' -f4 "$TD/pids")
+	L=$TD/chrome-sr-st1.log
 	chk '[ -n "$OP" ] && ! ps -p "$OP" >/dev/null 2>&1' orphan-reaped
 	chk 'grep -aq "^WRAPPER_RC=124" "$L"' rc124
-	chk '[ -n "$SP" ] && [ -n "$GP" ] && [ "$SP" != "$GP" ]' pids
+	chk '[ -n "$SP" ] && [ -n "$GP" ] && [ -n "$CP" ] && [ "$SP" != "$GP" ] && [ "$CP" != "$GP" ]' pids
 	chk '[ "$(grep -c "^ds called" "$TD/calls")" = 1 ] && grep -q "^ds called pid=$SP n=1$" "$TD/calls"' ds-called-with-server-pid
-	chk '[ "$(grep -c "^guest called" "$TD/calls")" = 1 ] && grep -q "^guest called pid=$OP log=$L n=2$" "$TD/calls"' guest-called-with-carrier-pid
-	chk 'grep -q "^GUEST-PID source=dsdump-registry pid=$OP threads=3" "$L"' carrier-in-log
+	chk '[ "$(grep -c "^guest called" "$TD/calls")" = 1 ] && grep -q "^guest called pid=$CP log=$L n=2$" "$TD/calls"' guest-called-with-carrier-pid
+	chk 'grep -Eq "^GUEST-PID source=proc-tree pid=$CP threads=[2-9][0-9]*" "$L"' carrier-in-log
+	chk 'grep -Eq "^GUEST-PID source=proc-tree pid=$CP threads=[2-9][0-9]*" "$TD/chrome-sr-st1-guest.txt" && grep -q "^FAKE-GUEST $CP" "$TD/chrome-sr-st1-guest.txt"' carrier-saved
 	chk 'grep -q "FAKE-DSDUMP $SP" "$TD/chrome-sr-st1-dsdump.txt"' dsdump-saved
-	chk 'grep -q "^GUEST-PID source=dsdump-registry pid=$OP threads=3" "$TD/chrome-sr-st1-guest.txt" && grep -q "^FAKE-GUEST $OP" "$TD/chrome-sr-st1-guest.txt"' carrier-saved
+	chk 'grep -q "DSDUMP-CHECK registry=present .*dsdump=agree" "$L"' dsdump-agrees
 	chk 'grep -q "^level=debug" "$TD/chrome-sr-st1-dserver.txt"' dserver-log-saved
 	chk 'grep -aq "^HANGDUMP server=$SP guest=$GP" "$L"' hangdump-line
 	chk '! ls /tmp/darling-run.* >/dev/null 2>&1 || ! kill -0 "$SP" 2>/dev/null' fake-server-gone
-	sudo -n kill -9 "$SP" 2>/dev/null; sudo -n rm -rf "$TD"
-	if [ $ok -eq 1 ]; then echo "DUMP-SELFTEST pass (rc=124 server_pid=$SP wrapper_pid=$GP carrier_pid=$OP dumps called once each, carrier picked from the registry, outputs and dserver.log saved)"; exit 0; fi
+	# second run: the registry dump is empty (what a timed-out lldb attach leaves), the tree must still pick the carrier
+	: > "$TD/calls"
+	_run st2 "$TD/dsdump-empty"
+	SP2=$(cut -d' ' -f1 "$TD/pids"); GP2=$(cut -d' ' -f2 "$TD/pids"); CP2=$(cut -d' ' -f4 "$TD/pids")
+	L2=$TD/chrome-sr-st2.log
+	chk '[ -n "$CP2" ] && [ "$CP2" != "$GP2" ]' pids2
+	chk '[ ! -s "$TD/chrome-sr-st2-dsdump.txt" ]' empty-dsdump-saved
+	chk 'grep -Eq "^GUEST-PID source=proc-tree pid=$CP2 threads=[2-9][0-9]*" "$L2"' carrier-no-registry
+	chk 'grep -q "DSDUMP-CHECK registry=empty .*dsdump=absent" "$L2"' dsdump-absent
+	chk '[ "$(grep -c "^guest called" "$TD/calls")" = 1 ] && grep -q "^guest called pid=$CP2 " "$TD/calls"' guest-called-no-registry
+	kill -9 "$CP" "$CP2" 2>/dev/null
+	sudo -n kill -9 "$SP" "$SP2" 2>/dev/null; sudo -n rm -rf "$TD"
+	if [ $ok -eq 1 ]; then echo "DUMP-SELFTEST pass (rc=124 server=$SP wrapper=$GP carrier=$CP from proc-tree with registry agree; empty registry still carrier=$CP2; outputs and dserver.log saved)"; exit 0; fi
 	echo "DUMP-SELFTEST fail:$why"; exit 1
 fi
 # exclusive run lock: one probe/Chrome run at a time; nested calls (DARLING_LOCK_HELD) do not re-lock
