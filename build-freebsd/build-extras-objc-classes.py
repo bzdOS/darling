@@ -100,6 +100,25 @@ def main():
         if not real or not os.path.exists(real):
             print("SKIP", fn, real)
             continue
+        # A data symbol the reexport target also defines must not be
+        # shadowed: drop it, the reexport provides the symbol (one source of truth).
+        real_syms = set()
+        out = run(["llvm-nm", "-gU", real]).stdout
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[1] in ("B", "D", "S", "T"):
+                real_syms.add(parts[2])
+        kept = []
+        dupes_dropped = []
+        for s in keep:
+            k = kinds.get(s, "T")
+            if k in ("S", "D", "B") and s in real_syms:
+                dupes_dropped.append(s)
+            else:
+                kept.append(s)
+        if dupes_dropped:
+            print(f"  {fn}: drop B-dupes (reexport from {os.path.basename(real)}): {' '.join(dupes_dropped)}")
+        keep = kept
         cpath = os.path.join(BUILD, fn + ".c")
         spath = os.path.join(BUILD, fn + ".s")
         mpath = os.path.join(BUILD, fn + ".m")
