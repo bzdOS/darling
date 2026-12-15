@@ -221,6 +221,7 @@ ld64.lld ${LD_FLAGS} -dylib \
 	"${OVERLAY}/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore" \
 	"${OVERLAY}/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText" \
 	"${OVERLAY}/System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO" \
+	"${OVERLAY}/System/Library/Frameworks/CoreImage.framework/Versions/A/CoreImage" \
 	"${OVERLAY}/System/Library/Frameworks/LaunchServices.framework/Versions/A/LaunchServices" \
 	"${OVERLAY}/System/Library/PrivateFrameworks/Onyx2D.framework/Versions/A/Onyx2D" \
 	"${OVERLAY}/usr/lib/libobjc.A.dylib" "${OVERLAY}/usr/lib/libSystem.B.dylib" \
