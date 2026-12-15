@@ -54,11 +54,13 @@
 
 #include <setjmp.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #include "crash_dump.h"
@@ -285,3 +287,232 @@ mldr_dump_guarded_stack(const char *label, uintptr_t start, unsigned words)
             TRAPLOG("  [gstack+%4llu] (unreadable)\n", off);
     }
 }
+
+#if defined(__x86_64__)
+/*
+ * Saved-context chain on the alternate signal stack
+ * -------------------------------------------------
+ * A fatal signal can arrive while the thread already runs on mldr's own
+ * alternate signal stack (a trap handler interrupted by another signal). The
+ * kernel then writes a second sigframe BELOW the first, and every sigframe
+ * carries a ucontext_t with the interrupted context: saved rip/rsp/rbp of the
+ * code each delivery interrupted. That chain is the only place the dying
+ * process still records where the bad transition came from, and the ordinary
+ * rsp/rbp windows miss it (the r4h death had its ucontext above the 256-word
+ * window, and rbp was a host-heap value so the frame-pointer chain was empty).
+ *
+ * A frame is recognised by two fields the kernel always writes and ordinary
+ * stack data almost never has together:
+ *   - uc_stack names THIS alternate stack (sendsig: uc_stack = td_sigstk),
+ *     with ss_flags one of 0 / SS_ONSTACK / SS_DISABLE;
+ *   - uc_mcontext.mc_len == sizeof(mcontext_t) (sendsig calls it "magic").
+ * Every read goes through mldr_dump_read_guarded, so a frame straddling the
+ * guard page or a hole is refused, never faulted on.
+ */
+#define MLDR_UCTX_MAX_FRAMES 8
+#define MLDR_UCTX_SCAN_MAX   (128 * 1024)
+
+struct mldr_saved_uctx {
+    uintptr_t addr;
+    uint64_t  mc_rip;
+    uint64_t  mc_rsp;
+    uint64_t  mc_rbp;
+    uint64_t  mc_onstack;
+    uint64_t  ss_sp;
+    uint64_t  ss_size;
+    uint64_t  ss_flags;
+    uintptr_t uc_link;
+};
+
+static int
+mldr_uctx_read(uintptr_t addr, uint64_t *out)
+{
+    volatile uint64_t word = 0;
+
+    if (!mldr_dump_read_guarded(addr, &word))
+        return 0;
+    *out = word;
+    return 1;
+}
+
+/*
+ * purpose:  Decide whether addr starts a ucontext_t that FreeBSD's sendsig()
+ *           wrote onto this alternate stack, and copy the fields the chain
+ *           dump prints.
+ * input:    addr — candidate; stack_base/stack_size — the thread's native
+ *           alternate stack; v — filled on success.
+ * output:   1 if every field was readable and consistent, 0 otherwise.
+ * sideEffects: guarded reads only.
+ */
+static int
+mldr_uctx_saved_at(uintptr_t addr, uintptr_t stack_base, uintptr_t stack_size,
+                   struct mldr_saved_uctx *v)
+{
+    memset(v, 0, sizeof(*v));
+    v->addr = addr;
+
+    /* ss_size can be smaller than the full stack: the guest-handler path
+     * shrinks the altstack for the duration of the call (mldr_sw_entry). */
+    if (!mldr_uctx_read(addr + offsetof(ucontext_t, uc_stack)
+                            + offsetof(stack_t, ss_sp), &v->ss_sp)
+        || v->ss_sp != (uint64_t)stack_base)
+        return 0;
+    if (!mldr_uctx_read(addr + offsetof(ucontext_t, uc_stack)
+                            + offsetof(stack_t, ss_size), &v->ss_size)
+        || v->ss_size == 0 || v->ss_size > (uint64_t)stack_size)
+        return 0;
+    if (!mldr_uctx_read(addr + offsetof(ucontext_t, uc_stack)
+                            + offsetof(stack_t, ss_flags), &v->ss_flags)
+        || (v->ss_flags & ~(uint64_t)(SS_ONSTACK | SS_DISABLE)) != 0)
+        return 0;
+
+    {
+        uint64_t mc_len = 0;
+
+        if (!mldr_uctx_read(addr + offsetof(ucontext_t, uc_mcontext)
+                                + offsetof(mcontext_t, mc_len), &mc_len)
+            || mc_len != (uint64_t)sizeof(mcontext_t))
+            return 0;
+    }
+    if (!mldr_uctx_read(addr + offsetof(ucontext_t, uc_mcontext)
+                            + offsetof(mcontext_t, mc_onstack), &v->mc_onstack)
+        || v->mc_onstack > 1)
+        return 0;
+    if (!mldr_uctx_read(addr + offsetof(ucontext_t, uc_mcontext)
+                            + offsetof(mcontext_t, mc_rip), &v->mc_rip)
+        || v->mc_rip == 0 || v->mc_rip >= MLDR_STACK_MAX_ADDR)
+        return 0;
+    if (!mldr_uctx_read(addr + offsetof(ucontext_t, uc_mcontext)
+                            + offsetof(mcontext_t, mc_rsp), &v->mc_rsp)
+        || v->mc_rsp == 0 || v->mc_rsp >= MLDR_STACK_MAX_ADDR)
+        return 0;
+    if (!mldr_uctx_read(addr + offsetof(ucontext_t, uc_mcontext)
+                            + offsetof(mcontext_t, mc_rbp), &v->mc_rbp)
+        || v->mc_rbp >= MLDR_STACK_MAX_ADDR)
+        return 0;
+
+    {
+        uint64_t link = 0;
+
+        if (!mldr_uctx_read(addr + offsetof(ucontext_t, uc_link), &link))
+            return 0;
+        v->uc_link = (uintptr_t)link;
+    }
+    return 1;
+}
+
+/*
+ * purpose:  Print one recognised frame in the greppable chain format.
+ * input:    n — frame number (1-based); v — the frame; via_link — 1 when it
+ *           was reached through uc_link rather than the stack scan; resolve
+ *           — address describer, may be NULL.
+ * output:   one `saved ucontext #N: ...` line on stderr.
+ * sideEffects: none beyond the write.
+ */
+static void
+mldr_uctx_print(int n, const struct mldr_saved_uctx *v, int via_link,
+                mldr_dump_resolve_fn resolve)
+{
+    char rbuf[256];
+
+    rbuf[0] = '\0';
+    if (resolve != NULL)
+        resolve((uintptr_t)v->mc_rip, rbuf, sizeof(rbuf));
+    else
+        snprintf(rbuf, sizeof(rbuf), "0x%llx", (unsigned long long)v->mc_rip);
+
+    TRAPLOG("  saved ucontext #%d%s: at=0x%llx rip=0x%llx %s rsp=0x%llx"
+            " rbp=0x%llx onstack=%llu stack=0x%llx+0x%llx flags=0x%llx"
+            " uc_link=0x%llx\n",
+            n, via_link ? " (via uc_link)" : "",
+            (unsigned long long)v->addr,
+            (unsigned long long)v->mc_rip, rbuf,
+            (unsigned long long)v->mc_rsp, (unsigned long long)v->mc_rbp,
+            (unsigned long long)v->mc_onstack,
+            (unsigned long long)v->ss_sp, (unsigned long long)v->ss_size,
+            (unsigned long long)v->ss_flags,
+            (unsigned long long)v->uc_link);
+}
+
+void
+mldr_dump_uctx_chain(const char *label, uintptr_t from,
+                     uintptr_t stack_base, uintptr_t stack_size,
+                     mldr_dump_resolve_fn resolve)
+{
+    uintptr_t seen[MLDR_UCTX_MAX_FRAMES];
+    int nseen = 0;
+    int printed = 0;
+    uintptr_t top, lo, a;
+
+    if (stack_size == 0 || stack_base == 0
+        || stack_base + stack_size < stack_base)
+        return;
+    top = stack_base + stack_size;
+    lo = (from + 7) & ~(uintptr_t)7;
+    if (lo < stack_base)
+        lo = stack_base;
+    if (lo > top)
+        lo = top;
+    if (top - lo > MLDR_UCTX_SCAN_MAX)
+        lo = top - MLDR_UCTX_SCAN_MAX;
+
+    /* Header first, so a dump cut short still says what was being scanned. */
+    TRAPLOG("  saved-ucontext-chain %s: scan 0x%llx-0x%llx of altstack"
+            " 0x%llx+0x%llx\n", label,
+            (unsigned long long)lo, (unsigned long long)top,
+            (unsigned long long)stack_base, (unsigned long long)stack_size);
+
+    for (a = lo; a + sizeof(uint64_t) <= top && printed < MLDR_UCTX_MAX_FRAMES;
+         a += sizeof(uint64_t)) {
+        struct mldr_saved_uctx v;
+        uintptr_t link;
+        int depth = 0;
+
+        if (!mldr_uctx_saved_at(a, stack_base, stack_size, &v))
+            continue;
+        {
+            int dup = 0;
+
+            for (int s = 0; s < nseen; s++)
+                if (seen[s] == a)
+                    dup = 1;
+            if (dup)
+                continue;
+        }
+
+        seen[nseen++] = a;
+        mldr_uctx_print(++printed, &v, 0, resolve);
+
+        /* Follow uc_link when the frame has one (kernel frames leave it
+         * zero; a user-created context can chain). Bounded and de-duplicated
+         * against the frames already printed. */
+        link = v.uc_link;
+        while (link != 0 && printed < MLDR_UCTX_MAX_FRAMES
+               && depth < MLDR_UCTX_MAX_FRAMES) {
+            struct mldr_saved_uctx lv;
+            int dup = 0;
+
+            for (int s = 0; s < nseen; s++)
+                if (seen[s] == link)
+                    dup = 1;
+            if (dup)
+                break;
+            if (!mldr_uctx_saved_at(link, stack_base, stack_size, &lv)) {
+                TRAPLOG("  saved ucontext: uc_link=0x%llx is not a"
+                        " readable ucontext on this altstack\n",
+                        (unsigned long long)link);
+                break;
+            }
+            seen[nseen++] = link;
+            mldr_uctx_print(++printed, &lv, 1, resolve);
+            link = lv.uc_link;
+            depth++;
+        }
+    }
+
+    if (printed == 0)
+        TRAPLOG("  saved ucontext: no FreeBSD ucontext_t found in"
+                " 0x%llx-0x%llx\n",
+                (unsigned long long)lo, (unsigned long long)top);
+}
+#endif /* __x86_64__ */

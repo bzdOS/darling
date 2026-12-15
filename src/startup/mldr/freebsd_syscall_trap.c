@@ -395,6 +395,12 @@ mldr_cur_hdr(void)
     return h->magic == MLDR_SIGSTK_MAGIC ? h : NULL;
 }
 
+/* START_ALTSTACK_UCTX_CHAIN_FWD */
+/* Contract: declared here because the SIGILL diagnostic below runs before the
+ * definition next to crash_debug_handler; same contract as there. */
+static void mldr_crash_altstack_uctx(const char *label, ucontext_t *uctx);
+/* END_ALTSTACK_UCTX_CHAIN_FWD */
+
 /* epoll registrations of a dead pipe write end (see LINUX_SYS_epoll_ctl):
  * EVFILT_READ events on these (kqueue, fd) pairs are reported as
  * EPOLLOUT|EPOLLERR. A stale pair only matters if the fd number is reused for
@@ -5546,6 +5552,12 @@ sigill_handler_inner(int signo, siginfo_t *info, void *uctx_void)
         }
         if (mldr_trap_log_enabled && mldr_trap_log_handlers)
             mldr_tlogx("SIGILL RE-RAISE(not-ours)", pc, (long)mc->mc_rax);
+        /* START_ALTSTACK_UCTX_CHAIN_SIGILL */
+        /* Same saved-context chain as the SIGSEGV fatal path: a SIGILL that
+         * interrupted code on the altstack has its ucontext frames above
+         * rsp. */
+        mldr_crash_altstack_uctx("sigill", uctx);
+        /* END_ALTSTACK_UCTX_CHAIN_SIGILL */
         sigaction(signo, &sa_dfl, NULL);
         raise(signo);
         return;
@@ -6091,6 +6103,63 @@ mldr_crash_claim(void)
 }
 /* END_CRASH_REENTRY_GUARD */
 
+/* START_ALTSTACK_UCTX_CHAIN */
+/* Contract: name a crash address for the saved-ucontext chain dump.
+ * input:  addr; out/outsz.
+ * output: out = "<image>+0x<off>" from the guest image registry when the
+ *         address is a guest image or mldr itself, else "<module>+0x<off>"
+ *         from kinfo_getvmmap for host modules, else the registry's
+ *         "<unknown>" answer, always NUL-terminated.
+ * Why the vmmap fallback: the chain's saved rip can sit in host delivery
+ * code (libthr) which the guest registry does not know, and an unnamed frame
+ * is exactly what the r4h analysis could not get past. */
+static void
+mldr_crash_resolve_addr(uintptr_t addr, char *out, size_t outsz)
+{
+    mldr_describe_addr(addr, out, outsz);
+    if (strstr(out, "<unknown>") == NULL)
+        return;
+
+    int cnt = 0;
+    struct kinfo_vmentry *v = kinfo_getvmmap(getpid(), &cnt);
+
+    if (v == NULL)
+        return;
+    for (int i = 0; i < cnt; i++) {
+        uintptr_t s = (uintptr_t)v[i].kve_start;
+        uintptr_t e = (uintptr_t)v[i].kve_end;
+
+        if (addr < s || addr >= e)
+            continue;
+        if (v[i].kve_path[0] != '\0')
+            snprintf(out, outsz, "%s+0x%lx", mldr_basename(v[i].kve_path),
+                     (unsigned long)(addr - s + v[i].kve_offset));
+        else
+            snprintf(out, outsz, "anon+0x%lx", (unsigned long)(addr - s));
+        break;
+    }
+    free(v);
+}
+
+/* Contract: print the saved-ucontext chain of a fatal signal, but only when
+ * the fatal rsp is in the thread's native alternate signal stack.
+ * input:  label; uctx of the fatal signal.
+ * output: nothing outside the altstack case; otherwise mldr_dump_uctx_chain's
+ *         `saved ucontext #N: ...` lines for the remaining altstack.
+ * Why the rsp gate: outside the altstack the ordinary rsp/rbp windows already
+ * cover the interrupted stack, and the stack frames there are not mldr's. */
+static void
+mldr_crash_altstack_uctx(const char *label, ucontext_t *uctx)
+{
+    struct mldr_sigstk_hdr *h = mldr_cur_hdr();
+    uintptr_t rsp = (uintptr_t)uctx->uc_mcontext.mc_rsp;
+
+    if (h == NULL || rsp < h->base || rsp >= h->base + h->size)
+        return;
+    mldr_dump_uctx_chain(label, rsp, h->base, h->size, mldr_crash_resolve_addr);
+}
+/* END_ALTSTACK_UCTX_CHAIN */
+
 static void
 crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
 {
@@ -6231,6 +6300,15 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
         (unsigned long long)mc->mc_r10, (unsigned long long)mc->mc_r11,
         (unsigned long long)mc->mc_r12, (unsigned long long)mc->mc_r13,
         (unsigned long long)mc->mc_r14, (unsigned long long)mc->mc_r15);
+
+    /* START_ALTSTACK_UCTX_CHAIN_SEGV */
+    /* Saved-context chain of the delivery stack: a SIGSEGV taken while the
+     * thread already runs on the altstack has a nested sigframe above rsp
+     * whose ucontext records whatever context was interrupted, including
+     * the one that jumped to data. */
+    if (signo == SIGSEGV)
+        mldr_crash_altstack_uctx("fatal", uctx);
+    /* END_ALTSTACK_UCTX_CHAIN_SEGV */
 
     /* SIGBUS-OBJ-DUMP: the CHECK-site continuation faults with BUS_OBJERR on a
      * callq *0x10(%rax) whose rax is garbage. The register file above names the

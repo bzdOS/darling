@@ -10,6 +10,7 @@
 #ifndef MLDR_CRASH_DUMP_H
 #define MLDR_CRASH_DUMP_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 /* Words printed per dump. 80 was the count the unguarded walk this replaced
@@ -48,5 +49,30 @@ int mldr_dump_read_guarded(uintptr_t addr, volatile uint64_t *out);
  *           short still leaves the line saying which address was walked.
  */
 void mldr_dump_guarded_stack(const char *label, uintptr_t start, unsigned words);
+
+/*
+ * Resolver for an address found in a saved context: write a human-readable
+ * description (module+offset when known) into out. Supplied by the caller so
+ * this file stays free of the guest image registry.
+ */
+typedef void (*mldr_dump_resolve_fn)(uintptr_t addr, char *out, size_t outsz);
+
+/*
+ * purpose:  Walk the alternate signal stack above `from` for FreeBSD
+ *           ucontext_t frames left by signal delivery, print each frame's
+ *           saved rip/rsp/rbp (rip resolved through `resolve`), and follow
+ *           uc_link from every frame found.
+ * input:    label — printed in the header line; from — lowest address to
+ *           scan (the interrupted rsp); stack_base/stack_size — the native
+ *           alternate stack the frames must name in uc_stack; resolve —
+ *           address describer, may be NULL.
+ * output:   `saved ucontext #N: ...` lines on stderr, or one line saying no
+ *           frame was recognised. At most 8 frames, and never more than
+ *           128 KiB of the stack is scanned.
+ * sideEffects: guarded reads only (mldr_dump_read_guarded); cannot fault.
+ */
+void mldr_dump_uctx_chain(const char *label, uintptr_t from,
+                         uintptr_t stack_base, uintptr_t stack_size,
+                         mldr_dump_resolve_fn resolve);
 
 #endif /* MLDR_CRASH_DUMP_H */
