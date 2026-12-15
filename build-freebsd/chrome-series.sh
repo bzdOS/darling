@@ -186,7 +186,9 @@ sh "$DARLING_SRC_DIR/build-freebsd/env-preflight.sh" || exit 1
 # md5 gate: built vs overlay vs staged copy of mldr and every rebuilt stub image (stage-gate.sh); mismatch -> exit 1
 # TMPDIR is swept between runs; gate probe markers live in scratch (stage-gate.sh:23-24,118-122) — ensure it exists
 [ -n "$DARLING_BUILD_DIR" ] && mkdir -p "$DARLING_BUILD_DIR/scratch"
-STAGE_GATE_KEEPONE=1 sh "$DARLING_SRC_DIR/build-freebsd/stage-gate.sh" || exit 1
+# the gate runs inside the batch, after the series' sway is up: the font probes launch guests that need a
+# window server (the batch exports XDG_RUNTIME_DIR/WAYLAND_DISPLAY), a headless gate fails them
+CHROME_SERIES_GATE=1; export CHROME_SERIES_GATE
 if [ -n "$EXPECT_MLDR_MD5" ] && [ "$EXPECT_MLDR_MD5" != "$M" ]; then
 	echo "GATE FAIL: expected mldr md5 $EXPECT_MLDR_MD5, installed $M"; exit 1
 fi

@@ -65,6 +65,19 @@ start_sway() {
 # the series' sway is healthy: process alive and its IPC answers (SWAYSOCK of exactly this pid, never another sway's)
 sway_ok() { kill -0 "$SWAYPID" 2>/dev/null && [ -S "$SWAYSOCKF" ] && SWAYSOCK=$SWAYSOCKF swaymsg -t get_version >/dev/null 2>&1; }
 start_sway || { echo "sway did not start"; kill $SWAYPID; rm -rf "$XR"; exit 1; }
+# the series gate runs here, after sway is up: its font probes launch guests that connect to
+# XDG_RUNTIME_DIR/WAYLAND_DISPLAY (exported by start_sway); a gate failure aborts the series before any run
+if [ "${CHROME_SERIES_GATE:-0}" = 1 ]; then
+	STAGE_GATE_KEEPONE=1 sh "$DARLING_SRC_DIR/build-freebsd/stage-gate.sh" || {
+		echo "SERIES-ABORT reason=gate"
+		kill $SWAYPID 2>/dev/null
+		[ -n "$SWAYWRAP" ] && kill $SWAYWRAP 2>/dev/null
+		[ -n "$SWAYRDPID" ] && kill $SWAYRDPID 2>/dev/null
+		rm -f "$SWAYERRF" 2>/dev/null
+		rm -rf "$XR"
+		exit 1
+	}
+fi
 # SEAT_INPUT=1: give the series sway a virtual keyboard and pointer (seat capabilities 3 instead of 0)
 # with $SEAT_INPUT_BIN (default $DARLING_BUILD_DIR/conjure-wayland-input, built from conjure-wayland-input.c);
 # the devices live only while that process does, it is stopped with the sway. Default: off.
