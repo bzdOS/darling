@@ -72,6 +72,9 @@ cmp_part ld-flags-modulo-sysroot p_ldflags
 cmp_part extract_sources p_extract
 cmp_part compile_component p_compile
 cmp_part link-line p_link
+# version literals: the dylib id of AppKit comes from the FW_VERSION_FLAGS canon, never from a literal on a link line
+_verlit=$(grep -nE 'compatibility_version [0-9]|current_version [0-9]' "${G}" "${A}" | grep -v 'FW_VERSION_FLAGS')
+[ -z "${_verlit}" ] || fails="${fails} version-literal(${_verlit})"
 # AppKit_sources must still be a set(...) list in cocotron's CMakeLists.txt, and both scripts must name it.
 grep -q '^set(AppKit_sources$' "${SRC}/src/external/cocotron/AppKit/CMakeLists.txt" || fails="${fails} AppKit_sources-def"
 grep -q 'AppKit_sources' "${G}" && grep -q 'AppKit_sources' "${A}" || fails="${fails} AppKit_sources-name"

@@ -210,10 +210,12 @@ if [ "${APPKIT_KEEP_GOING:-}" = 1 ]; then
 	fi
 fi
 AK_NEW="${BUILD}/AppKit.new"
+# START_FW_VERSION_FLAGS
+FW_VERSION_FLAGS="-compatibility_version 65535.255.255 -current_version 65535.255.255"
+# END_FW_VERSION_FLAGS
 # shellcheck disable=SC2086
-ld64.lld ${LD_FLAGS} -dylib \
+ld64.lld ${LD_FLAGS} ${FW_VERSION_FLAGS} -dylib \
 	-install_name /System/Library/Frameworks/AppKit.framework/Versions/C/AppKit \
-	-compatibility_version 45.0.0 -current_version 1499.11.0 \
 	-o "${AK_NEW}" \
 	${ak_objs} \
 	"${OVERLAY}/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation" \
