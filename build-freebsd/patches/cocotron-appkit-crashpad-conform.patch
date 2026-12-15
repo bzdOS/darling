@@ -1,0 +1,28 @@
+diff --git a/AppKit/NSApplication.m b/AppKit/NSApplication.m
+index 9785804c..3d89c750 100644
+--- a/AppKit/NSApplication.m
++++ b/AppKit/NSApplication.m
+@@ -103,6 +103,23 @@ NSApplication *NSApp = nil;
+ 
+ @implementation NSApplication
+ 
++// START_CRASHPAD_PROTOCOL_GATE
++// Contract: the Chromium guest crashpad startup gate queries the shared NSApplication for
++// conformance to its internal crashpad_info protocol. That protocol is declared inside the
++// guest image and is not part of Darling/AppKit, so the inherited NSObject implementation
++// returns NO and the guest gate reaches its fatal CHECK. Report conformance for that guest
++// protocol by name and keep the normal NSObject conformance lookup for every other protocol.
++- (BOOL)conformsToProtocol:(Protocol *)aProtocol
++{
++	if (aProtocol != NULL) {
++		const char *cpProtoName = protocol_getName(aProtocol);
++		if (cpProtoName != NULL && strcmp(cpProtoName, "crashpad_info") == 0)
++			return YES;
++	}
++	return [super conformsToProtocol:aProtocol];
++}
++// END_CRASHPAD_PROTOCOL_GATE
++
+ + (NSApplication *) sharedApplication {
+     if (NSApp == nil) {
+         [[self alloc] init]; // NSApp must be nil inside init

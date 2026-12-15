@@ -7,7 +7,7 @@
 # and installs exactly one file: AppKit.framework/Versions/C/AppKit. The compile step, the flags and the link line are
 # copies of build-gui.sh's; build-appkit-sync-test.sh fails if they drift apart.
 #
-# Patches: only cocotron-appkit-canInit-null.patch is applied here (idempotent, same rule as apply-patches.sh:
+# Patches: the cocotron patches named in the for-loop below are applied here (idempotent, same rule as apply-patches.sh:
 # already applied -> skip, applies cleanly -> apply, otherwise FATAL). build-gui.sh applies no patches itself;
 # apply-patches.sh (all of series/) is run by build-all.sh and build-darlingserver.sh/build-stub-data.sh.
 #
@@ -66,16 +66,18 @@ if [ -n "${missing}" ]; then
 	exit 1
 fi
 
-# --- 1. The one source patch this script owns (idempotent). ---
-AK_PATCH="${SRC}/build-freebsd/patches/cocotron-appkit-canInit-null.patch"
-if git -C "${COCOTRON}" apply --reverse --check "${AK_PATCH}" >/dev/null 2>&1; then
-	echo "ALREADY cocotron-appkit-canInit-null.patch"
-elif git -C "${COCOTRON}" apply --check "${AK_PATCH}" >/dev/null 2>&1 && git -C "${COCOTRON}" apply "${AK_PATCH}"; then
-	echo "APPLIED cocotron-appkit-canInit-null.patch"
-else
-	echo "FATAL: cocotron-appkit-canInit-null.patch neither applies nor is already applied." >&2
-	exit 1
-fi
+# --- 1. The cocotron source patches this standalone rebuild owns (idempotent). ---
+for ak_patch_name in cocotron-appkit-canInit-null.patch cocotron-appkit-crashpad-conform.patch; do
+	AK_PATCH="${SRC}/build-freebsd/patches/${ak_patch_name}"
+	if git -C "${COCOTRON}" apply --reverse --check "${AK_PATCH}" >/dev/null 2>&1; then
+		echo "ALREADY ${ak_patch_name}"
+	elif git -C "${COCOTRON}" apply --check "${AK_PATCH}" && git -C "${COCOTRON}" apply "${AK_PATCH}"; then
+		echo "APPLIED ${ak_patch_name}"
+	else
+		echo "FATAL: ${ak_patch_name} neither applies nor is already applied." >&2
+		exit 1
+	fi
+done
 
 # --- 2. Clean ONLY our own scratch dir. ---
 case "${BUILD}" in
