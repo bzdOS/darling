@@ -14,6 +14,7 @@
 #ifdef DARLING_FREEBSD
 
 #include "sigaction_translate.h"
+#include "mldr-const-lookup.h"
 #include "freebsd_syscall_trap.h"
 #include "linux_siginfo.h"
 #include "linux_ucontext.h"
@@ -218,12 +219,21 @@ sat_flags_linux_to_native(int32_t linux_flags, void *handler)
 {
     int native_flags = 0;
 
-    if (linux_flags & SAT_LINUX_SA_NOCLDSTOP) native_flags |= SA_NOCLDSTOP;
-    if (linux_flags & SAT_LINUX_SA_NOCLDWAIT) native_flags |= SA_NOCLDWAIT;
-    if (linux_flags & SAT_LINUX_SA_ONSTACK)   native_flags |= SA_ONSTACK;
-    if (linux_flags & SAT_LINUX_SA_RESTART)   native_flags |= SA_RESTART;
-    if (linux_flags & SAT_LINUX_SA_NODEFER)   native_flags |= SA_NODEFER;
-    if (linux_flags & SAT_LINUX_SA_RESETHAND) native_flags |= SA_RESETHAND;
+    /* START_SA_FLAG_XLATE
+     * contract: the flag pairs come from the const-schema table
+     * mldr_xlate_sa_flag (one schema, const-schema.toml). Each pair is a bit:
+     * when the guest set the Linux bit, the FreeBSD bit is added. */
+    {
+        const mldr_const_xlate_entry *e;
+        size_t i;
+        for (i = 0; i < sizeof(mldr_xlate_sa_flag) / sizeof(mldr_xlate_sa_flag[0]); i++) {
+            e = &mldr_xlate_sa_flag[i];
+            if (e->direction[0] == 'l' && strstr(e->src_const, "SIGINFO") == NULL &&
+                (linux_flags & mldr_xlate_src_value(e)) != 0)
+                native_flags |= (int)mldr_xlate_dst_value(e);
+        }
+    }
+    /* END_SA_FLAG_XLATE */
     /* SAT_LINUX_SA_RESTORER: intentionally never translated — see above. */
 
     if (handler != SAT_LINUX_SIG_DFL && handler != SAT_LINUX_SIG_IGN &&
@@ -250,14 +260,18 @@ sat_flags_native_to_linux(int native_flags)
 {
     int32_t linux_flags = 0;
 
-    if (native_flags & SA_NOCLDSTOP) linux_flags |= SAT_LINUX_SA_NOCLDSTOP;
-    if (native_flags & SA_NOCLDWAIT) linux_flags |= SAT_LINUX_SA_NOCLDWAIT;
-    if (native_flags & SA_SIGINFO)   linux_flags |= SAT_LINUX_SA_SIGINFO;
-    if (native_flags & SA_ONSTACK)   linux_flags |= SAT_LINUX_SA_ONSTACK;
-    if (native_flags & SA_RESTART)   linux_flags |= SAT_LINUX_SA_RESTART;
-    if (native_flags & SA_NODEFER)   linux_flags |= SAT_LINUX_SA_NODEFER;
-    if (native_flags & SA_RESETHAND) linux_flags |= SAT_LINUX_SA_RESETHAND;
+    /* START_SA_FLAG_XLATE_REVERSE */
+    {
+        const mldr_const_xlate_entry *e;
+        size_t i;
+        for (i = 0; i < sizeof(mldr_xlate_sa_flag) / sizeof(mldr_xlate_sa_flag[0]); i++) {
+            e = &mldr_xlate_sa_flag[i];
+            if (e->direction[0] == 'f' && (native_flags & mldr_xlate_src_value(e)) != 0)
+                linux_flags |= (int32_t)mldr_xlate_dst_value(e);
+        }
+    }
 
+    /* END_SA_FLAG_XLATE_REVERSE */
     return linux_flags;
 }
 

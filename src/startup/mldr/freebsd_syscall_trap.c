@@ -4561,41 +4561,84 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
  * output:   result or -errno (host errno; the caller translates).
  */
 static long
+mldr_fcntl_flags_linux_to_freebsd(long linux_flags)
+{
+    /* START_FCNTL_FLAG_XLATE
+     * contract: the flag pairs come from the const-schema table
+     * mldr_xlate_fcntl_flag (one schema, const-schema.toml). Each pair is a bit:
+     * when the guest set the Linux bit, the FreeBSD bit is added to the result. */
+    long freebsd_flags = 0;
+    const mldr_const_xlate_entry *e;
+    size_t i;
+
+    for (i = 0; i < sizeof(mldr_xlate_fcntl_flag) / sizeof(mldr_xlate_fcntl_flag[0]); i++) {
+        e = &mldr_xlate_fcntl_flag[i];
+        if ((linux_flags & mldr_xlate_src_value(e)) != 0)
+            freebsd_flags |= mldr_xlate_dst_value(e);
+    }
+    return freebsd_flags;
+    /* END_FCNTL_FLAG_XLATE */
+}
+
+static long
 mldr_linux_fcntl(long fd, long cmd, long arg, mcontext_t *mc)
 {
-    enum { L_DUPFD = 0, L_GETFD = 1, L_SETFD = 2, L_GETFL = 3, L_SETFL = 4, L_GETLK = 5, L_SETLK = 6,
-           L_SETLKW = 7, L_SETOWN = 8, L_GETOWN = 9, L_DUPFD_CLOEXEC = 1030 };
-    switch (cmd) {
-    case L_DUPFD:         return freebsd_raw_syscall(SYS_fcntl, fd, F_DUPFD, arg, 0, 0, 0);
-    case L_DUPFD_CLOEXEC: return freebsd_raw_syscall(SYS_fcntl, fd, F_DUPFD_CLOEXEC, arg, 0, 0, 0);
-    case L_GETFD:         return freebsd_raw_syscall(SYS_fcntl, fd, F_GETFD, 0, 0, 0, 0);
-    case L_SETFD:         return freebsd_raw_syscall(SYS_fcntl, fd, F_SETFD, arg, 0, 0, 0);
-    case L_SETOWN:        return freebsd_raw_syscall(SYS_fcntl, fd, F_SETOWN, arg, 0, 0, 0);
-    case L_GETOWN:        return freebsd_raw_syscall(SYS_fcntl, fd, F_GETOWN, 0, 0, 0, 0);
-    case L_GETFL: {
+    long hcmd = -1;
+    /* START_FCNTL_CMD_XLATE
+     * contract: the command pairs come from the const-schema table
+     * mldr_xlate_fcntl_cmd (one schema, const-schema.toml). An unknown Linux
+     * command leaves hcmd at -1 and falls to the -EINVAL default below. */
+    {
+        const mldr_const_xlate_entry *e;
+        size_t i;
+        for (i = 0; i < sizeof(mldr_xlate_fcntl_cmd) / sizeof(mldr_xlate_fcntl_cmd[0]); i++) {
+            e = &mldr_xlate_fcntl_cmd[i];
+            if (mldr_xlate_src_value(e) == cmd) {
+                hcmd = mldr_xlate_dst_value(e);
+                break;
+            }
+        }
+    }
+    /* END_FCNTL_CMD_XLATE */
+    switch (hcmd) {
+    case F_DUPFD:         return freebsd_raw_syscall(SYS_fcntl, fd, F_DUPFD, arg, 0, 0, 0);
+    case F_DUPFD_CLOEXEC: return freebsd_raw_syscall(SYS_fcntl, fd, F_DUPFD_CLOEXEC, arg, 0, 0, 0);
+    case F_GETFD:         return freebsd_raw_syscall(SYS_fcntl, fd, F_GETFD, 0, 0, 0, 0);
+    case F_SETFD:         return freebsd_raw_syscall(SYS_fcntl, fd, F_SETFD, arg, 0, 0, 0);
+    case F_SETOWN:        return freebsd_raw_syscall(SYS_fcntl, fd, F_SETOWN, arg, 0, 0, 0);
+    case F_GETOWN:        return freebsd_raw_syscall(SYS_fcntl, fd, F_GETOWN, 0, 0, 0, 0);
+    case F_GETFL: {
         long r = freebsd_raw_syscall(SYS_fcntl, fd, F_GETFL, 0, 0, 0, 0);
         long g;
         if (r < 0)
             return r;
         g = r & 0x3;
-        if (r & O_NONBLOCK) g |= LINUX_O_NONBLOCK;
-        if (r & O_APPEND)   g |= LINUX_O_APPEND;
+        /* START_FCNTL_FLAG_XLATE_REVERSE */
+        {
+            const mldr_const_xlate_entry *e;
+            size_t i;
+            for (i = 0; i < sizeof(mldr_xlate_fcntl_flag) / sizeof(mldr_xlate_fcntl_flag[0]); i++) {
+                e = &mldr_xlate_fcntl_flag[i];
+                if (r & mldr_xlate_dst_value(e))
+                    g |= mldr_xlate_src_value(e);
+            }
+        }
+        /* END_FCNTL_FLAG_XLATE_REVERSE */
         return g;
     }
-    case L_SETFL:
+    case F_SETFL:
         /* only the status flags F_SETFL can change; access mode and creation flags are ignored by it */
         return freebsd_raw_syscall(SYS_fcntl, fd, F_SETFL,
-                                   ((arg & LINUX_O_NONBLOCK) ? O_NONBLOCK : 0) | ((arg & LINUX_O_APPEND) ? O_APPEND : 0),
+                                   mldr_fcntl_flags_linux_to_freebsd(arg),
                                    0, 0, 0);
-    case L_GETLK:
-    case L_SETLK:
-    case L_SETLKW: {
+    case F_GETLK:
+    case F_SETLK:
+    case F_SETLKW: {
         /* Linux x86-64 struct flock: short type @0, short whence @2, off_t start @8, off_t len @16, int pid @24;
          * type RDLCK/WRLCK/UNLCK = 0/1/2 (host 1/3/2). */
         unsigned char *lf = (unsigned char *)arg;
         struct flock hf;
         long r;
-        int hcmd = (cmd == L_GETLK) ? F_GETLK : (cmd == L_SETLK) ? F_SETLK : F_SETLKW;
         short lt;
 
         if (lf == NULL)
@@ -4669,7 +4712,7 @@ mldr_linux_fcntl(long fd, long cmd, long arg, mcontext_t *mc)
                     (int)hf.l_pid);
         }
         /* END_FCNTL_GETLK_OUT */
-        if (r == 0 && cmd == L_GETLK) {
+        if (r == 0 && hcmd == F_GETLK) {
             /* START_FLOCK_TYPE_REVERSE_XLATE */
             {
                 const mldr_const_xlate_entry *fe;
