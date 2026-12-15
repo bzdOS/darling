@@ -21,10 +21,10 @@ typedef struct {
 /* 345 records, 27 domains */
 
 static const mldr_const_xlate_entry mldr_xlate_arch_prctl[4] = {
-	{ "LINUX_ARCH_SET_GS", 4097, NULL, "mc->mc_gsbase", 0, NULL, "error(ENOSYS)", "linux_to_freebsd" },
-	{ "LINUX_ARCH_SET_FS", 4098, NULL, "mc->mc_fsbase", 0, NULL, "error(ENOSYS)", "linux_to_freebsd" },
-	{ "LINUX_ARCH_GET_FS", 4099, NULL, "mc->mc_fsbase", 0, NULL, "error(ENOSYS)", "linux_to_freebsd" },
-	{ "LINUX_ARCH_GET_GS", 4100, NULL, "mc->mc_gsbase", 0, NULL, "error(ENOSYS)", "linux_to_freebsd" },
+	{ "LINUX_ARCH_SET_GS", 4097, NULL, "mc->mc_gsbase", 0, NULL, "error(ENOSYS) no-migrate", "linux_to_freebsd" },
+	{ "LINUX_ARCH_SET_FS", 4098, NULL, "mc->mc_fsbase", 0, NULL, "error(ENOSYS) no-migrate", "linux_to_freebsd" },
+	{ "LINUX_ARCH_GET_FS", 4099, NULL, "mc->mc_fsbase", 0, NULL, "error(ENOSYS) no-migrate", "linux_to_freebsd" },
+	{ "LINUX_ARCH_GET_GS", 4100, NULL, "mc->mc_gsbase", 0, NULL, "error(ENOSYS) no-migrate", "linux_to_freebsd" },
 };
 
 static const mldr_const_xlate_entry mldr_xlate_clockid[8] = {
@@ -42,42 +42,42 @@ static const mldr_const_xlate_entry mldr_xlate_epoll_event[10] = {
 	{ "LINUX_EPOLLIN", 1, NULL, "EVFILT_READ", 0, NULL, "drop_bit", "linux_to_freebsd" },
 	{ "LINUX_EPOLLOUT", 4, NULL, "EVFILT_WRITE", 0, NULL, "drop_bit", "linux_to_freebsd" },
 	{ "LINUX_EPOLLRDHUP", 8192, NULL, "EVFILT_READ", 0, NULL, "drop_bit", "linux_to_freebsd" },
-	{ "LINUX_EPOLLONESHOT", 1073741824, NULL, "EV_ONESHOT", 0, NULL, "drop_bit", "linux_to_freebsd" },
-	{ "LINUX_EPOLLET", 2147483648, NULL, "EV_CLEAR", 0, NULL, "drop_bit", "linux_to_freebsd" },
+	{ "LINUX_EPOLLONESHOT", 1073741824, NULL, "EV_ONESHOT", 16, NULL, "drop_bit", "linux_to_freebsd" },
+	{ "LINUX_EPOLLET", 2147483648, NULL, "EV_CLEAR", 32, NULL, "drop_bit", "linux_to_freebsd" },
 	{ "EVFILT_READ", 0, NULL, "LINUX_EPOLLIN", 1, NULL, "drop_bit", "freebsd_to_linux" },
 	{ "EVFILT_WRITE", 0, NULL, "LINUX_EPOLLOUT", 4, NULL, "drop_bit", "freebsd_to_linux" },
-	{ "EV_ERROR", 0, NULL, "LINUX_EPOLLERR", 8, NULL, "drop_bit", "freebsd_to_linux" },
-	{ "EV_EOF", 0, NULL, "LINUX_EPOLLHUP", 16, NULL, "drop_bit", "freebsd_to_linux" },
-	{ "EV_EOF_RDHUP_REGISTERED_READ", 0, NULL, "LINUX_EPOLLRDHUP", 8192, NULL, "drop_bit no-local-src(EV_EOF_RDHUP_REGISTERED_READ)", "freebsd_to_linux" },
+	{ "EV_ERROR", 16384, NULL, "LINUX_EPOLLERR", 8, NULL, "drop_bit", "freebsd_to_linux" },
+	{ "EV_EOF", 32768, NULL, "LINUX_EPOLLHUP", 16, NULL, "drop_bit", "freebsd_to_linux" },
+	{ "EV_EOF_RDHUP_REGISTERED_READ", 0, NULL, "LINUX_EPOLLRDHUP", 8192, NULL, "drop_bit no-migrate", "freebsd_to_linux" },
 };
 
 static const mldr_const_xlate_entry mldr_xlate_epoll_op[3] = {
-	{ "LINUX_EPOLL_CTL_ADD", 1, NULL, "EV_ADD", 0, NULL, "drop_bit", "linux_to_freebsd" },
-	{ "LINUX_EPOLL_CTL_DEL", 2, NULL, "EV_DELETE", 0, NULL, "drop_bit", "linux_to_freebsd" },
-	{ "LINUX_EPOLL_CTL_MOD", 3, NULL, "EV_ADD", 0, NULL, "drop_bit", "linux_to_freebsd" },
+	{ "LINUX_EPOLL_CTL_ADD", 1, NULL, "EV_ADD", 1, NULL, "drop_bit", "linux_to_freebsd" },
+	{ "LINUX_EPOLL_CTL_DEL", 2, NULL, "EV_DELETE", 2, NULL, "drop_bit", "linux_to_freebsd" },
+	{ "LINUX_EPOLL_CTL_MOD", 3, NULL, "EV_ADD", 1, NULL, "drop_bit", "linux_to_freebsd" },
 };
 
 static const mldr_const_xlate_entry mldr_xlate_errno[1] = {
-	{ "xattr_errno_to_linux", 0, "r", "r", 0, NULL, "passthrough", "freebsd_to_linux" },
+	{ "xattr_errno_to_linux", 0, "r", "r", 0, NULL, "passthrough no-migrate", "freebsd_to_linux" },
 };
 
 static const mldr_const_xlate_entry mldr_xlate_fcntl_cmd[11] = {
 	{ "L_DUPFD", 0, NULL, "F_DUPFD", 0, NULL, "error(EINVAL)", "linux_to_freebsd" },
-	{ "L_GETFD", 1, NULL, "F_GETFD", 0, NULL, "error(EINVAL)", "linux_to_freebsd" },
-	{ "L_SETFD", 2, NULL, "F_SETFD", 0, NULL, "error(EINVAL)", "linux_to_freebsd" },
-	{ "L_GETFL", 3, NULL, "F_GETFL", 0, NULL, "error(EINVAL)", "linux_to_freebsd" },
-	{ "L_SETFL", 4, NULL, "F_SETFL", 0, NULL, "error(EINVAL)", "linux_to_freebsd" },
-	{ "L_GETLK", 5, NULL, "F_GETLK", 0, NULL, "error(EINVAL)", "linux_to_freebsd" },
-	{ "L_SETLK", 6, NULL, "F_SETLK", 0, NULL, "error(EINVAL)", "linux_to_freebsd" },
-	{ "L_SETLKW", 7, NULL, "F_SETLKW", 0, NULL, "error(EINVAL)", "linux_to_freebsd" },
-	{ "L_SETOWN", 8, NULL, "F_SETOWN", 0, NULL, "error(EINVAL)", "linux_to_freebsd" },
-	{ "L_GETOWN", 9, NULL, "F_GETOWN", 0, NULL, "error(EINVAL)", "linux_to_freebsd" },
-	{ "L_DUPFD_CLOEXEC", 1030, NULL, "F_DUPFD_CLOEXEC", 0, NULL, "error(EINVAL)", "linux_to_freebsd" },
+	{ "L_GETFD", 1, NULL, "F_GETFD", 1, NULL, "error(EINVAL)", "linux_to_freebsd" },
+	{ "L_SETFD", 2, NULL, "F_SETFD", 2, NULL, "error(EINVAL)", "linux_to_freebsd" },
+	{ "L_GETFL", 3, NULL, "F_GETFL", 3, NULL, "error(EINVAL)", "linux_to_freebsd" },
+	{ "L_SETFL", 4, NULL, "F_SETFL", 4, NULL, "error(EINVAL)", "linux_to_freebsd" },
+	{ "L_GETLK", 5, NULL, "F_GETLK", 11, NULL, "error(EINVAL)", "linux_to_freebsd" },
+	{ "L_SETLK", 6, NULL, "F_SETLK", 12, NULL, "error(EINVAL)", "linux_to_freebsd" },
+	{ "L_SETLKW", 7, NULL, "F_SETLKW", 13, NULL, "error(EINVAL)", "linux_to_freebsd" },
+	{ "L_SETOWN", 8, NULL, "F_SETOWN", 6, NULL, "error(EINVAL)", "linux_to_freebsd" },
+	{ "L_GETOWN", 9, NULL, "F_GETOWN", 5, NULL, "error(EINVAL)", "linux_to_freebsd" },
+	{ "L_DUPFD_CLOEXEC", 1030, NULL, "F_DUPFD_CLOEXEC", 17, NULL, "error(EINVAL)", "linux_to_freebsd" },
 };
 
 static const mldr_const_xlate_entry mldr_xlate_fcntl_flag[2] = {
 	{ "LINUX_O_NONBLOCK", 2048, NULL, "O_NONBLOCK", 4, NULL, "drop_bit", "bidirectional" },
-	{ "LINUX_O_APPEND", 1024, NULL, "O_APPEND", 0, NULL, "drop_bit", "bidirectional" },
+	{ "LINUX_O_APPEND", 1024, NULL, "O_APPEND", 8, NULL, "drop_bit", "bidirectional" },
 };
 
 static const mldr_const_xlate_entry mldr_xlate_flock_type[3] = {
@@ -87,11 +87,11 @@ static const mldr_const_xlate_entry mldr_xlate_flock_type[3] = {
 };
 
 static const mldr_const_xlate_entry mldr_xlate_futex_op[6] = {
-	{ "LINUX_FUTEX_WAIT", 0, NULL, "UMTX_OP_WAIT_UINT_PRIVATE", 0, NULL, "error(ENOSYS)", "linux_to_freebsd" },
-	{ "LINUX_FUTEX_WAKE", 1, NULL, "UMTX_OP_WAKE_PRIVATE", 0, NULL, "error(ENOSYS)", "linux_to_freebsd" },
-	{ "LINUX_FUTEX_WAIT_BITSET", 9, NULL, "UMTX_OP_WAIT_UINT_PRIVATE", 0, NULL, "error(ENOSYS)", "linux_to_freebsd" },
-	{ "LINUX_FUTEX_WAKE_BITSET", 10, NULL, "UMTX_OP_WAKE_PRIVATE", 0, NULL, "error(ENOSYS)", "linux_to_freebsd" },
-	{ "LINUX_FUTEX_PRIVATE_FLAG", 128, NULL, "masked_from_op", 0, NULL, "drop_bit no-local-src(masked_from_op)", "linux_to_freebsd" },
+	{ "LINUX_FUTEX_WAIT", 0, NULL, "UMTX_OP_WAIT_UINT_PRIVATE", 15, NULL, "error(ENOSYS)", "linux_to_freebsd" },
+	{ "LINUX_FUTEX_WAKE", 1, NULL, "UMTX_OP_WAKE_PRIVATE", 16, NULL, "error(ENOSYS)", "linux_to_freebsd" },
+	{ "LINUX_FUTEX_WAIT_BITSET", 9, NULL, "UMTX_OP_WAIT_UINT_PRIVATE", 15, NULL, "error(ENOSYS)", "linux_to_freebsd" },
+	{ "LINUX_FUTEX_WAKE_BITSET", 10, NULL, "UMTX_OP_WAKE_PRIVATE", 16, NULL, "error(ENOSYS)", "linux_to_freebsd" },
+	{ "LINUX_FUTEX_PRIVATE_FLAG", 128, NULL, "masked_from_op", 0, NULL, "drop_bit no-migrate", "linux_to_freebsd" },
 	{ "LINUX_FUTEX_CLOCK_REALTIME", 256, NULL, "CLOCK_REALTIME", 0, NULL, "passthrough", "linux_to_freebsd" },
 };
 
@@ -163,20 +163,20 @@ static const mldr_const_xlate_entry mldr_xlate_rlimit[10] = {
 };
 
 static const mldr_const_xlate_entry mldr_xlate_sa_flag[14] = {
-	{ "SAT_LINUX_SA_NOCLDSTOP", 1, NULL, "SA_NOCLDSTOP", 0, NULL, "drop_bit", "linux_to_freebsd" },
-	{ "SAT_LINUX_SA_NOCLDWAIT", 2, NULL, "SA_NOCLDWAIT", 0, NULL, "drop_bit", "linux_to_freebsd" },
-	{ "SAT_LINUX_SA_SIGINFO", 4, NULL, "SA_SIGINFO", 0, NULL, "drop_bit", "linux_to_freebsd" },
-	{ "SAT_LINUX_SA_ONSTACK", 134217728, NULL, "SA_ONSTACK", 0, NULL, "drop_bit", "linux_to_freebsd" },
-	{ "SAT_LINUX_SA_RESTART", 268435456, NULL, "SA_RESTART", 0, NULL, "drop_bit", "linux_to_freebsd" },
-	{ "SAT_LINUX_SA_NODEFER", 1073741824, NULL, "SA_NODEFER", 0, NULL, "drop_bit", "linux_to_freebsd" },
-	{ "SAT_LINUX_SA_RESETHAND", 2147483648, NULL, "SA_RESETHAND", 0, NULL, "drop_bit", "linux_to_freebsd" },
-	{ "SA_NOCLDSTOP", 0, NULL, "SAT_LINUX_SA_NOCLDSTOP", 1, NULL, "drop_bit", "freebsd_to_linux" },
-	{ "SA_NOCLDWAIT", 0, NULL, "SAT_LINUX_SA_NOCLDWAIT", 2, NULL, "drop_bit", "freebsd_to_linux" },
-	{ "SA_SIGINFO", 0, NULL, "SAT_LINUX_SA_SIGINFO", 4, NULL, "drop_bit", "freebsd_to_linux" },
-	{ "SA_ONSTACK", 0, NULL, "SAT_LINUX_SA_ONSTACK", 134217728, NULL, "drop_bit", "freebsd_to_linux" },
-	{ "SA_RESTART", 0, NULL, "SAT_LINUX_SA_RESTART", 268435456, NULL, "drop_bit", "freebsd_to_linux" },
-	{ "SA_NODEFER", 0, NULL, "SAT_LINUX_SA_NODEFER", 1073741824, NULL, "drop_bit", "freebsd_to_linux" },
-	{ "SA_RESETHAND", 0, NULL, "SAT_LINUX_SA_RESETHAND", 2147483648, NULL, "drop_bit", "freebsd_to_linux" },
+	{ "SAT_LINUX_SA_NOCLDSTOP", 1, NULL, "SA_NOCLDSTOP", 8, NULL, "drop_bit", "linux_to_freebsd" },
+	{ "SAT_LINUX_SA_NOCLDWAIT", 2, NULL, "SA_NOCLDWAIT", 32, NULL, "drop_bit", "linux_to_freebsd" },
+	{ "SAT_LINUX_SA_SIGINFO", 4, NULL, "SA_SIGINFO", 64, NULL, "drop_bit", "linux_to_freebsd" },
+	{ "SAT_LINUX_SA_ONSTACK", 134217728, NULL, "SA_ONSTACK", 1, NULL, "drop_bit", "linux_to_freebsd" },
+	{ "SAT_LINUX_SA_RESTART", 268435456, NULL, "SA_RESTART", 2, NULL, "drop_bit", "linux_to_freebsd" },
+	{ "SAT_LINUX_SA_NODEFER", 1073741824, NULL, "SA_NODEFER", 16, NULL, "drop_bit", "linux_to_freebsd" },
+	{ "SAT_LINUX_SA_RESETHAND", 2147483648, NULL, "SA_RESETHAND", 4, NULL, "drop_bit", "linux_to_freebsd" },
+	{ "SA_NOCLDSTOP", 8, NULL, "SAT_LINUX_SA_NOCLDSTOP", 1, NULL, "drop_bit", "freebsd_to_linux" },
+	{ "SA_NOCLDWAIT", 32, NULL, "SAT_LINUX_SA_NOCLDWAIT", 2, NULL, "drop_bit", "freebsd_to_linux" },
+	{ "SA_SIGINFO", 64, NULL, "SAT_LINUX_SA_SIGINFO", 4, NULL, "drop_bit", "freebsd_to_linux" },
+	{ "SA_ONSTACK", 1, NULL, "SAT_LINUX_SA_ONSTACK", 134217728, NULL, "drop_bit", "freebsd_to_linux" },
+	{ "SA_RESTART", 2, NULL, "SAT_LINUX_SA_RESTART", 268435456, NULL, "drop_bit", "freebsd_to_linux" },
+	{ "SA_NODEFER", 16, NULL, "SAT_LINUX_SA_NODEFER", 1073741824, NULL, "drop_bit", "freebsd_to_linux" },
+	{ "SA_RESETHAND", 4, NULL, "SAT_LINUX_SA_RESETHAND", 2147483648, NULL, "drop_bit", "freebsd_to_linux" },
 };
 
 static const mldr_const_xlate_entry mldr_xlate_sigaltstack[2] = {
@@ -185,12 +185,12 @@ static const mldr_const_xlate_entry mldr_xlate_sigaltstack[2] = {
 };
 
 static const mldr_const_xlate_entry mldr_xlate_siginfo_layout[6] = {
-	{ "SIGCHLD", 0, NULL, "_sifields._sigchld", 0, "si_pid,si_uid,si_status", "default_value(zeroed)", "freebsd_to_linux" },
-	{ "SIGSEGV", 0, NULL, "_sifields._sigfault.si_addr", 0, NULL, "default_value(zeroed)", "freebsd_to_linux" },
-	{ "SIGBUS", 0, NULL, "_sifields._sigfault.si_addr", 0, NULL, "default_value(zeroed)", "freebsd_to_linux" },
-	{ "SIGILL", 0, NULL, "_sifields._sigfault.si_addr", 0, NULL, "default_value(zeroed)", "freebsd_to_linux" },
-	{ "SIGFPE", 0, NULL, "_sifields._sigfault.si_addr", 0, NULL, "default_value(zeroed)", "freebsd_to_linux" },
-	{ "SIGTRAP", 0, NULL, "_sifields._sigfault.si_addr", 0, NULL, "default_value(zeroed)", "freebsd_to_linux" },
+	{ "SIGCHLD", 20, NULL, "_sifields._sigchld", 0, "si_pid,si_uid,si_status", "default_value(zeroed)", "freebsd_to_linux" },
+	{ "SIGSEGV", 11, NULL, "_sifields._sigfault.si_addr", 0, NULL, "default_value(zeroed)", "freebsd_to_linux" },
+	{ "SIGBUS", 10, NULL, "_sifields._sigfault.si_addr", 0, NULL, "default_value(zeroed)", "freebsd_to_linux" },
+	{ "SIGILL", 4, NULL, "_sifields._sigfault.si_addr", 0, NULL, "default_value(zeroed)", "freebsd_to_linux" },
+	{ "SIGFPE", 8, NULL, "_sifields._sigfault.si_addr", 0, NULL, "default_value(zeroed)", "freebsd_to_linux" },
+	{ "SIGTRAP", 5, NULL, "_sifields._sigfault.si_addr", 0, NULL, "default_value(zeroed)", "freebsd_to_linux" },
 };
 
 static const mldr_const_xlate_entry mldr_xlate_siginfo_si_code[18] = {
@@ -215,63 +215,63 @@ static const mldr_const_xlate_entry mldr_xlate_siginfo_si_code[18] = {
 };
 
 static const mldr_const_xlate_entry mldr_xlate_signal[37] = {
-	{ "SIGHUP", 1, NULL, "SIGHUP", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGINT", 2, NULL, "SIGINT", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGQUIT", 3, NULL, "SIGQUIT", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGILL", 4, NULL, "SIGILL", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGTRAP", 5, NULL, "SIGTRAP", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGABRT", 6, NULL, "SIGABRT", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGBUS", 7, NULL, "SIGBUS", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGFPE", 8, NULL, "SIGFPE", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGKILL", 9, NULL, "SIGKILL", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGUSR1", 10, NULL, "SIGUSR1", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGSEGV", 11, NULL, "SIGSEGV", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGUSR2", 12, NULL, "SIGUSR2", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGPIPE", 13, NULL, "SIGPIPE", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGALRM", 14, NULL, "SIGALRM", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGTERM", 15, NULL, "SIGTERM", 0, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGHUP", 1, NULL, "SIGHUP", 1, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGINT", 2, NULL, "SIGINT", 2, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGQUIT", 3, NULL, "SIGQUIT", 3, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGILL", 4, NULL, "SIGILL", 4, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGTRAP", 5, NULL, "SIGTRAP", 5, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGABRT", 6, NULL, "SIGABRT", 6, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGBUS", 7, NULL, "SIGBUS", 10, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGFPE", 8, NULL, "SIGFPE", 8, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGKILL", 9, NULL, "SIGKILL", 9, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGUSR1", 10, NULL, "SIGUSR1", 30, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGSEGV", 11, NULL, "SIGSEGV", 11, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGUSR2", 12, NULL, "SIGUSR2", 31, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGPIPE", 13, NULL, "SIGPIPE", 13, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGALRM", 14, NULL, "SIGALRM", 14, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGTERM", 15, NULL, "SIGTERM", 15, NULL, "default_value(0)", "linux_to_freebsd" },
 	{ "SIGSTKFLT", 16, NULL, "", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGCHLD", 17, NULL, "SIGCHLD", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGCONT", 18, NULL, "SIGCONT", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGSTOP", 19, NULL, "SIGSTOP", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGTSTP", 20, NULL, "SIGTSTP", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGTTIN", 21, NULL, "SIGTTIN", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGTTOU", 22, NULL, "SIGTTOU", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGURG", 23, NULL, "SIGURG", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGXCPU", 24, NULL, "SIGXCPU", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGXFSZ", 25, NULL, "SIGXFSZ", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGVTALRM", 26, NULL, "SIGVTALRM", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGPROF", 27, NULL, "SIGPROF", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGWINCH", 28, NULL, "SIGWINCH", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGIO", 29, NULL, "SIGIO", 0, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGCHLD", 17, NULL, "SIGCHLD", 20, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGCONT", 18, NULL, "SIGCONT", 19, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGSTOP", 19, NULL, "SIGSTOP", 17, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGTSTP", 20, NULL, "SIGTSTP", 18, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGTTIN", 21, NULL, "SIGTTIN", 21, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGTTOU", 22, NULL, "SIGTTOU", 22, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGURG", 23, NULL, "SIGURG", 16, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGXCPU", 24, NULL, "SIGXCPU", 24, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGXFSZ", 25, NULL, "SIGXFSZ", 25, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGVTALRM", 26, NULL, "SIGVTALRM", 26, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGPROF", 27, NULL, "SIGPROF", 27, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGWINCH", 28, NULL, "SIGWINCH", 28, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGIO", 29, NULL, "SIGIO", 23, NULL, "default_value(0)", "linux_to_freebsd" },
 	{ "SIGPWR", 30, NULL, "", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGSYS", 31, NULL, "SIGSYS", 0, NULL, "default_value(0)", "linux_to_freebsd" },
-	{ "SIGILL", 0, NULL, "", 0, NULL, "none", "freebsd_to_linux" },
-	{ "SIGBUS", 0, NULL, "", 0, NULL, "none", "freebsd_to_linux" },
-	{ "SIGSEGV", 0, NULL, "", 0, NULL, "none", "freebsd_to_linux" },
-	{ "SIGSYS", 0, NULL, "", 0, NULL, "none", "freebsd_to_linux" },
-	{ "SIGABRT", 0, NULL, "", 0, NULL, "none", "freebsd_to_linux" },
-	{ "SAT_RT_FIRST..SAT_RT_LAST", 0, "65..126", "sat_registry_slot", 0, "SAT_RT_SLOT0 + (signo - SAT_RT_FIRST)", "error(EINVAL) no-local-src(sat_registry_slot)", "linux_to_freebsd" },
+	{ "SIGSYS", 31, NULL, "SIGSYS", 12, NULL, "default_value(0)", "linux_to_freebsd" },
+	{ "SIGILL", 4, NULL, "", 0, NULL, "none", "freebsd_to_linux" },
+	{ "SIGBUS", 10, NULL, "", 0, NULL, "none", "freebsd_to_linux" },
+	{ "SIGSEGV", 11, NULL, "", 0, NULL, "none", "freebsd_to_linux" },
+	{ "SIGSYS", 12, NULL, "", 0, NULL, "none", "freebsd_to_linux" },
+	{ "SIGABRT", 6, NULL, "", 0, NULL, "none", "freebsd_to_linux" },
+	{ "SAT_RT_FIRST..SAT_RT_LAST", 0, "65..126", "sat_registry_slot", 0, "SAT_RT_SLOT0 + (signo - SAT_RT_FIRST)", "error(EINVAL) no-migrate", "linux_to_freebsd" },
 };
 
 static const mldr_const_xlate_entry mldr_xlate_sigprocmask_how[3] = {
-	{ "LINUX_SIG_BLOCK", 0, NULL, "SIG_BLOCK", 0, NULL, "error(EINVAL)", "linux_to_freebsd" },
-	{ "LINUX_SIG_UNBLOCK", 1, NULL, "SIG_UNBLOCK", 0, NULL, "error(EINVAL)", "linux_to_freebsd" },
-	{ "LINUX_SIG_SETMASK", 2, NULL, "SIG_SETMASK", 0, NULL, "error(EINVAL)", "linux_to_freebsd" },
+	{ "LINUX_SIG_BLOCK", 0, NULL, "SIG_BLOCK", 1, NULL, "error(EINVAL)", "linux_to_freebsd" },
+	{ "LINUX_SIG_UNBLOCK", 1, NULL, "SIG_UNBLOCK", 2, NULL, "error(EINVAL)", "linux_to_freebsd" },
+	{ "LINUX_SIG_SETMASK", 2, NULL, "SIG_SETMASK", 3, NULL, "error(EINVAL)", "linux_to_freebsd" },
 };
 
 static const mldr_const_xlate_entry mldr_xlate_socket_domain[6] = {
 	{ "AF_UNIX", 1, NULL, "AF_UNIX", 1, NULL, "passthrough", "linux_to_freebsd" },
 	{ "AF_INET", 2, NULL, "AF_INET", 2, NULL, "passthrough", "linux_to_freebsd" },
-	{ "AF_INET6", 10, NULL, "AF_INET6", 0, NULL, "passthrough", "linux_to_freebsd" },
+	{ "AF_INET6", 10, NULL, "AF_INET6", 28, NULL, "passthrough", "linux_to_freebsd" },
 	{ "AF_UNIX", 1, NULL, "AF_UNIX", 1, NULL, "passthrough", "linux_to_freebsd" },
 	{ "AF_INET", 2, NULL, "AF_INET", 2, NULL, "passthrough", "linux_to_freebsd" },
-	{ "AF_INET6", 10, NULL, "AF_INET6", 0, NULL, "passthrough", "linux_to_freebsd" },
+	{ "AF_INET6", 10, NULL, "AF_INET6", 28, NULL, "passthrough", "linux_to_freebsd" },
 };
 
 static const mldr_const_xlate_entry mldr_xlate_socket_type[2] = {
-	{ "LINUX_SOCK_NONBLOCK", 2048, NULL, "SOCK_NONBLOCK", 0, NULL, "drop_bit", "linux_to_freebsd" },
-	{ "LINUX_SOCK_CLOEXEC", 524288, NULL, "SOCK_CLOEXEC", 0, NULL, "drop_bit", "linux_to_freebsd" },
+	{ "LINUX_SOCK_NONBLOCK", 2048, NULL, "SOCK_NONBLOCK", 536870912, NULL, "drop_bit", "linux_to_freebsd" },
+	{ "LINUX_SOCK_CLOEXEC", 524288, NULL, "SOCK_CLOEXEC", 268435456, NULL, "drop_bit", "linux_to_freebsd" },
 };
 
 static const mldr_const_xlate_entry mldr_xlate_syscall_nr[129] = {
@@ -407,7 +407,7 @@ static const mldr_const_xlate_entry mldr_xlate_syscall_nr[129] = {
 };
 
 static const mldr_const_xlate_entry mldr_xlate_timerfd_flag[1] = {
-	{ "LINUX_TFD_TIMER_ABSTIME", 1, NULL, "abstime_to_delay", 0, NULL, "error(EINVAL) no-local-src(abstime_to_delay)", "linux_to_freebsd" },
+	{ "LINUX_TFD_TIMER_ABSTIME", 1, NULL, "abstime_to_delay", 0, NULL, "error(EINVAL) no-migrate", "linux_to_freebsd" },
 };
 
 static const mldr_const_xlate_entry mldr_xlate_ucontext_field[21] = {
