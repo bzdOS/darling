@@ -1,0 +1,150 @@
+diff --git a/src/common/private.h b/src/common/private.h
+index 5c0718e..ebead02 100644
+--- a/src/common/private.h
++++ b/src/common/private.h
+@@ -23,6 +23,8 @@
+ // #include "config.h"
+ #include "tree.h"
+ #include <sys/queue.h>
++#include <sys/socket.h>
++#include <sys/uio.h>
+ 
+ /* Maximum events returnable in a single kevent() call */
+ #define MAX_KEVENT  512
+@@ -53,6 +55,45 @@ struct evfilt_data;
+ #ifdef DARLING
+ typedef int timer_t;
+ int __close_for_kqueue(int fd);
++
++/*
++ * kqchan is a SOCK_SEQPACKET socket: a send or recv interrupted by a signal
++ * transfers no record at all, so retrying it neither duplicates nor loses a
++ * message. Without the retry, an EINTR from a signal storm during teardown
++ * escapes as a kevent() error and the caller spins on the very same signal.
++ */
++static inline int
++kqchan_send(int fd, const void *buf, size_t len)
++{
++	int rv;
++
++	do {
++		rv = send(fd, buf, len, 0);
++	} while (rv < 0 && errno == EINTR);
++	return rv;
++}
++
++static inline int
++kqchan_recv(int fd, void *buf, size_t len)
++{
++	int rv;
++
++	do {
++		rv = recv(fd, buf, len, 0);
++	} while (rv < 0 && errno == EINTR);
++	return rv;
++}
++
++static inline int
++kqchan_recvmsg(int fd, struct msghdr *msg)
++{
++	int rv;
++
++	do {
++		rv = recvmsg(fd, msg, 0);
++	} while (rv < 0 && errno == EINTR);
++	return rv;
++}
+ #endif
+ 
+ #include "debug.h"
+diff --git a/src/linux/machport.c b/src/linux/machport.c
+index 074958e..241bc4b 100644
+--- a/src/linux/machport.c
++++ b/src/linux/machport.c
+@@ -47,7 +47,7 @@ evfilt_machport_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
+     kevent_int_to_64(&src->kev, dst);
+ 
+ 	// first, read the notification
+-	rv = recv(src->kdata.kn_dupfd, &notification, sizeof(notification), 0);
++	rv = kqchan_recv(src->kdata.kn_dupfd, &notification, sizeof(notification));
+ 	if (rv < 0) {
+ 		dbg_printf("evfilt_machport_copyout() reading notification failed: %d (%s)", errno, strerror(errno));
+ 		return -1;
+@@ -64,14 +64,14 @@ evfilt_machport_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
+ 	call.header.tid = THREAD_ID;
+ 	call.default_buffer = (uint64_t)&src->kn_extra_buffer[0];
+ 	call.default_buffer_size = sizeof(src->kn_extra_buffer);
+-	rv = send(src->kdata.kn_dupfd, &call, sizeof(call), 0);
++	rv = kqchan_send(src->kdata.kn_dupfd, &call, sizeof(call));
+ 	if (rv < 0) {
+ 		dbg_printf("evfilt_machport_copyout() sending request failed: %d (%s)", errno, strerror(errno));
+ 		return -1;
+ 	}
+ 
+ 	// now, read the reply
+-	rv = recv(src->kdata.kn_dupfd, &reply, sizeof(reply), 0);
++	rv = kqchan_recv(src->kdata.kn_dupfd, &reply, sizeof(reply));
+ 	if (rv < 0) {
+ 		dbg_printf("evfilt_machport_copyout() reading reply failed: %d (%s)", errno, strerror(errno));
+ 		return -1;
+@@ -154,13 +154,13 @@ evfilt_machport_knote_modify(struct filter *filt, struct knote *kn,
+ 	call.receive_buffer_size = kev->ext[1];
+ 	call.saved_filter_flags = kev->fflags;
+ 
+-	rv = send(kn->kdata.kn_dupfd, &call, sizeof(call), 0);
++	rv = kqchan_send(kn->kdata.kn_dupfd, &call, sizeof(call));
+ 	if (rv < 0) {
+ 		dbg_printf("evfilt_machport_knote_modify send failed: %d (%s)", errno, strerror(errno));
+ 		return -1;
+ 	}
+ 
+-	rv = recv(kn->kdata.kn_dupfd, &reply, sizeof(reply), 0);
++	rv = kqchan_recv(kn->kdata.kn_dupfd, &reply, sizeof(reply));
+ 	if (rv < 0) {
+ 		dbg_printf("evfilt_machport_knote_modify recv failed: %d (%s)", errno, strerror(errno));
+ 		return -1;
+diff --git a/src/linux/proc.c b/src/linux/proc.c
+index 433a9b3..3eb18c4 100644
+--- a/src/linux/proc.c
++++ b/src/linux/proc.c
+@@ -59,7 +59,7 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
+ 	kevent_int_to_64(&src->kev, dst);
+ 
+ 	// first, read the notification
+-	rv = recv(src->kdata.kn_dupfd, &notification, sizeof(notification), 0);
++	rv = kqchan_recv(src->kdata.kn_dupfd, &notification, sizeof(notification));
+ 	if (rv < 0) {
+ 		dbg_printf("evfilt_proc_copyout() reading notification failed: %d (%s)", errno, strerror(errno));
+ 		return -1;
+@@ -74,13 +74,13 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
+ 	call.header.number = dserver_kqchan_msgnum_proc_read;
+ 	call.header.pid = getpid();
+ 	call.header.tid = THREAD_ID;
+-	rv = send(src->kdata.kn_dupfd, &call, sizeof(call), 0);
++	rv = kqchan_send(src->kdata.kn_dupfd, &call, sizeof(call));
+ 	if (rv < 0) {
+ 		dbg_printf("evfilt_proc_copyout() sending request failed: %d (%s)", errno, strerror(errno));
+ 		return -1;
+ 	}
+ 
+-	rv = recvmsg(src->kdata.kn_dupfd, &reply_msg, 0);
++	rv = kqchan_recvmsg(src->kdata.kn_dupfd, &reply_msg);
+ 	if (rv < 0) {
+ 		dbg_printf("evfilt_proc_copyout() reading reply failed: %d (%s)", errno, strerror(errno));
+ 		return -1;
+@@ -224,13 +224,13 @@ evfilt_proc_knote_modify(struct filter *filt, struct knote *kn,
+ 	call.header.tid = THREAD_ID;
+ 	call.flags = kn->data.events;
+ 
+-	rv = send(kn->kdata.kn_dupfd, &call, sizeof(call), 0);
++	rv = kqchan_send(kn->kdata.kn_dupfd, &call, sizeof(call));
+ 	if (rv < 0) {
+ 		dbg_printf("evfilt_proc_knote_modify send failed: %d (%s)", errno, strerror(errno));
+ 		return -1;
+ 	}
+ 
+-	rv = recv(kn->kdata.kn_dupfd, &reply, sizeof(reply), 0);
++	rv = kqchan_recv(kn->kdata.kn_dupfd, &reply, sizeof(reply));
+ 	if (rv < 0) {
+ 		dbg_printf("evfilt_proc_knote_modify recv failed: %d (%s)", errno, strerror(errno));
+ 		return -1;
