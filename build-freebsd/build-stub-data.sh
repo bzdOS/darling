@@ -38,6 +38,9 @@ python3 "$SRC/build-freebsd/rebuild-stub-data.py" --overlay "$OV" --work "$W" \
 # the gate: fails the build and lists the offenders when any stub still exports data as code
 # (only meaningful once the rebuilt images are installed)
 case " $* " in
-*" --install "*) python3 "$CHK" --overlay "$OV" ;;
+*" --install "*) python3 "$CHK" --overlay "$OV"
+                 # and no wrapper may export a class/data symbol its reexport target defines:
+                 # one source of truth, the defect class cannot come back
+                 python3 "$SRC/build-freebsd/nm-audit.py" "$OV" ;;
 *) echo "build-stub-data: rebuilt images are in $W only (no --install): gate not run" ;;
 esac

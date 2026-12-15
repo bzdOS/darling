@@ -186,7 +186,8 @@ def main():
             if n == "__objc_empty_cache":
                 continue  # re-emitted (hidden) with the classes
             text = (sg, sn) == ("__TEXT", "__text")
-            if any(n in pcache[p] and pcache[p][n][0].startswith("__DATA") for p in provs):
+            if any(n in pcache[p] and (pcache[p][n][0].startswith("__DATA") or
+                                      pcache[p][n] == ("__TEXT", "__const")) for p in provs):
                 drop.append(n)   # a real provider has the object: do not shadow it
             elif not text:
                 datas.append(n)
@@ -222,6 +223,19 @@ def main():
             funcs = [n for n in funcs if n not in defined]
             datas = [n for n in datas if n not in defined]
         classes = [c for c in R.class_names(ex) if c not in behavior_classes]
+        # START_CLASS_DROP
+        # a class the reexport target already defines is not shadowed either: drop it from
+        # classes_m and reexport the provider, exactly like the data objects above
+        # (one source of truth; nm-audit.py is the gate that keeps it so)
+        kept = []
+        for c in classes:
+            sym = "_OBJC_CLASS_$_" + c
+            if any(sym in pcache[p] for p in provs):
+                drop += [n for n in (sym, "_OBJC_METACLASS_$_" + c) if n in ex]
+            else:
+                kept.append(c)
+        classes = kept
+        # END_CLASS_DROP
         # a class with an EXTRAS entry gets its ivars from the .m (classes_m): its _OBJC_IVAR_$_<class>.* names
         # are emitted there, so they are not data objects of the .s as well (duplicate symbol at link)
         in_m = tuple("_OBJC_IVAR_$_%s." % c for c in classes if c in R.EXTRAS)

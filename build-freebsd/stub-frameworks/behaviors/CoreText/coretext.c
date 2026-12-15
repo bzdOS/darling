@@ -43,7 +43,14 @@ extern void *dlsym(void *, const char *);
 #define UTF8 0x08000100
 #define RTLD_DEFAULT ((void *)-2)
 #define CFSTR(s) ((CFStringRef)__builtin___CFStringMakeConstantString(s))
+// START_CT_KEYS
+#ifdef BEHAVIOR_REEXPORTED
+/* the image reexports CoreText: take the keys from it instead of shadowing them */
+#define K(var, text) extern CFStringRef var
+#else
 #define K(var, text) CFStringRef var = CFSTR(text)
+#endif
+// END_CT_KEYS
 
 /* the attribute and trait keys (the values the real framework uses) */
 K(kCTFontNameAttribute, "NSFontNameAttribute");
