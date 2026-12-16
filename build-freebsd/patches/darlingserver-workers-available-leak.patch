@@ -1,0 +1,20 @@
+diff --git a/internal-include/darlingserver/workers.hpp b/internal-include/darlingserver/workers.hpp
+index 2f6e7aa..9383e52 100644
+--- a/internal-include/darlingserver/workers.hpp
++++ b/internal-include/darlingserver/workers.hpp
+@@ -113,6 +113,15 @@ namespace DarlingServer {
+ 
+ 				// if we failed to find any work items, let's die
+ 				if (!waitResult) {
++					// START_TEMP_WORKER_TIMEOUT_RELEASE
++					// Contract: _threadsAvailable counts the workers sitting in the wait below.
++					// It is incremented at the top of the loop and given back only by the wait
++					// predicate (item taken, or queue dying). A wait_for timeout returns false
++					// with the predicate having never run its decrement, so release the slot here
++					// before the thread leaves; otherwise push() sees a phantom available worker,
++					// skips spawning a temporary one and only notifies, and the wakeup is lost.
++					--_threadsAvailable;
++					// END_TEMP_WORKER_TIMEOUT_RELEASE
+ 					auto thisThread = std::move(_workerThreads[std::this_thread::get_id()]);
+ 					_workerThreads.erase(thisThread.get_id());
+ 					thisThread.detach();

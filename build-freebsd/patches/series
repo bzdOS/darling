@@ -182,3 +182,11 @@ xnu xnu-iokit-error-tables-skip.patch
 # in the hundreds of millions vs ~1.2k suspends; five idle pendingCall!=0/activeCall=0
 # microthreads, dowork_deferred=0, dowork_already_running=0. Applies to gitlink ed31b2d6.
 darlingserver darlingserver-dispatch-coalesce.patch
+
+# darlingserver-workers-available-leak.patch: a temporary WorkQueue worker that times out in
+# wait_for returns without the wait predicate ever giving back _threadsAvailable (the predicate
+# only decrements when it takes an item or the queue is dying), so the count keeps a phantom
+# available worker: push() then skips spawning a temporary worker and only notifies, and the
+# wakeup is lost. Releases the slot under the queue lock before the thread detaches.
+# Applies to gitlink ed31b2d6 after darlingserver-dispatch-coalesce.patch.
+darlingserver darlingserver-workers-available-leak.patch
