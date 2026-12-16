@@ -106,7 +106,7 @@ extern int usleep(unsigned int);
 static unsigned long probe_now_sec(void)
 {
     struct timespec ts;
-    if (clock_gettime(1 /* CLOCK_MONOTONIC */, &ts) != 0)
+    if (clock_gettime(6 /* CLOCK_MONOTONIC: Darwin's id, 1 is not a clock here */, &ts) != 0)
         return 0;
     return (unsigned long)ts.tv_sec;
 }
@@ -124,24 +124,51 @@ static void probe_emit(const char *label, id self)
             label, t, (int)visible, occ, window_count());
 }
 
-/* One detached thread per delayed probe: sleep, then emit. The guest aborts the
- * dispatch path (unresolved _dispatch_get_main_queue), so the delay is a thread. */
+/* One detached thread per delayed probe: sleep, then wake the main run loop.
+ * The guest aborts the dispatch path (unresolved _dispatch_get_main_queue), so
+ * the delay is a thread; but AppKit must only be called from the main thread.
+ * The thread's argument is a plain struct carrying the window and the delay
+ * (never an object: it is not interpreted as self anywhere), and the
+ * isVisible/occlusionState work is done by the main-thread selector below. */
+struct probe_job { id win; unsigned long delay_s; };
+
+extern void free(void *);
+
+static void my_probe_emit5(id self, SEL cmd)
+{
+    probe_emit("t+5s", self);
+}
+
+static void my_probe_emit30(id self, SEL cmd)
+{
+    probe_emit("t+30s", self);
+}
+
 static void *probe_delayed(void *arg)
 {
-    id self = (id)arg;
-    unsigned long delay_s = (unsigned long)(arg == (void *)5 ? 5 : 30);
-    usleep(delay_s * 1000000u);
-    probe_emit(delay_s == 5 ? "t+5s" : "t+30s", self);
+    struct probe_job *job = (struct probe_job *)arg;
+    usleep(job->delay_s * 1000000u);
+    MSG(void, id, SEL, SEL, id, signed char)(job->win,
+        S("performSelectorOnMainThread:withObject:waitUntilDone:"),
+        S(job->delay_s == 5 ? "darlingProbeEmit5" : "darlingProbeEmit30"), 0, 0);
+    free(job);
     return 0;
 }
 
 static void probe_spawn(id self, unsigned long delay_s)
 {
     pthread_t th;
-    if (pthread_create(&th, 0, probe_delayed, (void *)(delay_s == 5 ? (void *)5 : (void *)30)) == 0)
+    struct probe_job *job = (struct probe_job *)malloc(sizeof(*job));
+    if (!job)
+        return;
+    job->win = self;
+    job->delay_s = delay_s;
+    if (pthread_create(&th, 0, probe_delayed, job) == 0)
         pthread_detach(th);
-    else
+    else {
         dprintf(2, "ORDERFRONT-PROBE: series thread create failed delay=%lu\n", delay_s);
+        free(job);
+    }
 }
 
 /* Window-visibility fix (vis1): Chromium's window CHECK (esi=0x107 at CFT+0x1e39ef3)
@@ -630,6 +657,8 @@ static void probe_add(void)
     orig_mkaf = class_replaceMethod(cw, S("makeKeyAndOrderFront:"), (IMP)my_mkaf, "v24@0:8@16");
     orig_owr = class_replaceMethod(cw, S("orderWindow:relativeTo:"), (IMP)my_owr, "v32@0:8q16q24");
     orig_setvis = class_replaceMethod(cw, S("setIsVisible:"), (IMP)my_setvis, "v20@0:8c16");
+    class_replaceMethod(cw, S("darlingProbeEmit5"), (IMP)my_probe_emit5, "v16@0:8");
+    class_replaceMethod(cw, S("darlingProbeEmit30"), (IMP)my_probe_emit30, "v16@0:8");
     {
         Class na = objc_getClass("NSAlert");
         if (na)
