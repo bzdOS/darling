@@ -13,6 +13,24 @@ rc=0
 if [ -z "${SUBMODULE_SNAPSHOT_DIR:-}" ] && [ -d "$SRC/../submodule-snapshots" ]; then
 	export SUBMODULE_SNAPSHOT_DIR="$SRC/../submodule-snapshots"
 fi
+# START_APPLY_AS_TREE_OWNER
+# contract:
+#   in:  this script running as root (build-all.sh runs build-mldr-only.sh and
+#        build-darlingserver.sh under sudo, and both call it) and SRC readable
+#   out: the series is applied as the owner of SRC, never as root: one re-exec
+#        under that user (DARLING_APPLY_AS_OWNER stops the loop); unchanged otherwise
+#   why: a root run leaves submodule files root-owned, and the next gate refuses
+#        them as unreadable (darlingserver drwx------ root:wheel) and FAILs every
+#        active patch of that submodule
+if [ "$(id -u)" = 0 ] && [ -z "${DARLING_APPLY_AS_OWNER:-}" ]; then
+	_owner=$(stat -f '%Su' "$SRC" 2>/dev/null) || _owner=""
+	if [ -n "$_owner" ] && [ "$_owner" != root ]; then
+		_self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+		exec sudo -u "$_owner" DARLING_APPLY_AS_OWNER="$_owner" DARLING_SRC_DIR="$SRC" \
+			PATCH_EXT_DIR="$EXT" SUBMODULE_SNAPSHOT_DIR="${SUBMODULE_SNAPSHOT_DIR:-}" sh "$_self"
+	fi
+fi
+# END_APPLY_AS_TREE_OWNER
 # START_APPLY_RESTORE
 rr=0
 QUIET=1 DARLING_SRC_DIR="$SRC" PATCH_EXT_DIR="$EXT" sh "$SRC/build-freebsd/restore-submodule-snapshot.sh" || rr=$?
