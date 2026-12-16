@@ -41,6 +41,6 @@ case " $* " in
 *" --install "*) python3 "$CHK" --overlay "$OV"
                  # and no wrapper may export a class/data symbol its reexport target defines:
                  # one source of truth, the defect class cannot come back
-                 python3 "$SRC/build-freebsd/nm-audit.py" "$OV" ;;
+                 python3 "$SRC/build-freebsd/nm-audit.py" "$OV" "$SRC" ;;
 *) echo "build-stub-data: rebuilt images are in $W only (no --install): gate not run" ;;
 esac

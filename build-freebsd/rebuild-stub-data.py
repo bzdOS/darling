@@ -198,14 +198,25 @@ def main():
         # hand written behaviour (stub-frameworks/behaviors/<image file name>/*.c) replaces the
         # generic no-op for the names it defines; it is compiled and linked into the image
         behaviors = compile_behaviors(os.path.basename(path), a.work)
+        # START_BEHAVIOR_CLASS_GUARD
         # classes already provided by a hand-written behaviour must not be re-emitted by
-        # classes_m (that would be a duplicate symbol at link time)
+        # classes_m (that would be a duplicate symbol at link time); the same class in two
+        # behaviour objects of one image is a duplicate too and is refused here, by name,
+        # instead of surfacing as ld64.lld's "duplicate symbol" later.
         behavior_classes = set()
+        behavior_sym = {}
         for bo in behaviors:
             for n in exports(bo):
-                m = re.match(r"^_OBJC_(?:CLASS|METACLASS)_\$_(.+)$", n)
-                if m:
-                    behavior_classes.add(m.group(1))
+                m = re.match(r"^_OBJC_(CLASS|METACLASS)_\$_(.+)$", n)
+                if not m:
+                    continue
+                key = (m.group(1), m.group(2))
+                if key in behavior_sym:
+                    sys.exit("FATAL %s: %s defined by both %s and %s" % (
+                        os.path.basename(path), n, behavior_sym[key], bo))
+                behavior_sym[key] = bo
+                behavior_classes.add(m.group(2))
+        # END_BEHAVIOR_CLASS_GUARD
         shadow = []
         if os.path.basename(path) in INJECTED:
             real = behavior_names(a.work, skip=os.path.basename(path))
