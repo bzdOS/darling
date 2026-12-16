@@ -142,6 +142,7 @@ fi
 # Verbatim runtime dependency closure from the working /tmp recipe. AppKit.dylib
 # and its friends must already exist in OVERLAY (build-gui.sh / build-gui).
 for f in \
+	"$OVERLAY/usr/lib/AppKitExtras.dylib" \
 	"$OVERLAY/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit" \
 	"$OVERLAY/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics" \
 	"$OVERLAY/System/Library/PrivateFrameworks/Onyx2D.framework/Versions/A/Onyx2D" \
@@ -157,6 +158,7 @@ echo "=== link -> $SRC/tests/hello-appkit-macho ==="
 # shellcheck disable=SC2086
 ld64.lld $LD_FLAGS -o "$SRC/tests/hello-appkit-macho" \
 	"$BUILD/hello-appkit.o" \
+	"$OVERLAY/usr/lib/AppKitExtras.dylib" \
 	"$OVERLAY/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit" \
 	"$OVERLAY/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics" \
 	"$OVERLAY/System/Library/PrivateFrameworks/Onyx2D.framework/Versions/A/Onyx2D" \
