@@ -1,0 +1,117 @@
+diff --git a/internal-include/darlingserver/thread.hpp b/internal-include/darlingserver/thread.hpp
+index 00f96a0..7cad9a3 100644
+--- a/internal-include/darlingserver/thread.hpp
++++ b/internal-include/darlingserver/thread.hpp
+@@ -91,6 +91,12 @@ namespace DarlingServer {
+ 		// A resume() that arrived while the thread was running (not yet suspended). Protected by _rwlock like _suspended;
+ 		// suspend() absorbs it instead of parking. Repeated resumes collapse into this one flag.
+ 		bool _pendingWakeup = false;
++		// START_DISPATCH_COALESCE_FLAG
++		// One outstanding WorkQueue dispatch per thread. Atomic so scheduleThread() can claim the
++		// slot while the caller already holds _rwlock (resume()/doneWorking()); the queue push itself
++		// only takes the WorkQueue mutex, so lock order stays _rwlock -> queue, never the reverse.
++		std::atomic<bool> _dispatchQueued{false};
++		// END_DISPATCH_COALESCE_FLAG
+ 		ucontext_t _resumeContext;
+ 		dtape_thread_t* _dtapeThread;
+ 		std::function<void()> _continuationCallback = nullptr;
+@@ -220,6 +226,10 @@ namespace DarlingServer {
+ 		 */
+ 		void suspend(std::function<void()> continuationCallback = nullptr, libsimple_lock_t* unlockMe = nullptr);
+ 		void resume();
++		// START_DISPATCH_COALESCE_DECL
++		// Atomically claim the single outstanding-dispatch slot; true means the caller enqueues a WorkQueue item.
++		bool markDispatchQueued();
++		// END_DISPATCH_COALESCE_DECL
+ 		void terminate();
+ 
+ 		void setThreadHandles(uintptr_t pthreadHandle, uintptr_t dispatchQueueAddress);
+diff --git a/src/server.cpp b/src/server.cpp
+index c67e50d..2452519 100644
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -754,7 +754,10 @@ void DarlingServer::Server::start() {
+ 					fflush(stderr);
+ 				}
+ 				if (call) {
+-					_workQueue.push(call->thread());
++					// START_INCOMING_SCHEDULE
++					// Single dispatch entry point: coalescing slot + WorkQueue push via scheduleThread.
++					scheduleThread(call->thread());
++					// END_INCOMING_SCHEDULE
+ 				}
+ 			}
+ 		}
+@@ -903,7 +906,17 @@ void DarlingServer::Server::_worker(std::shared_ptr<Thread> thread) {
+ };
+ 
+ void DarlingServer::Server::scheduleThread(std::shared_ptr<Thread> thread) {
+-	_workQueue.push(thread);
++	// START_SCHEDULE_COALESCE
++	// The resume/condvar-signal path used to enqueue a new WorkQueue item on every wake with no
++	// per-thread backpressure (dsdiag: resume_scheduled in the hundreds of millions vs ~1.2k
++	// suspends), flooding the shared queue and starving genuine incoming calls. Claim the single
++	// outstanding-dispatch slot; when an item is already queued or being dequeued, the wakeup/call
++	// state is already carried by _pendingWakeup / _pendingCall / _pendingInterrupts and the
++	// doneWorking re-checks, so the redundant push is safely coalesced.
++	if (thread->markDispatchQueued()) {
++		_workQueue.push(thread);
++	}
++	// END_SCHEDULE_COALESCE
+ };
+ 
+ void DarlingServer::Server::addMonitor(std::shared_ptr<Monitor> monitor) {
+diff --git a/src/thread.cpp b/src/thread.cpp
+index 43e5ba6..6576128 100644
+--- a/src/thread.cpp
++++ b/src/thread.cpp
+@@ -544,6 +544,12 @@ void DarlingServer::Thread::doWork() {
+ 
+ 	_rwlock.lock();
+ 	++dsdiag_dowork_calls;
++	// START_DISPATCH_COALESCE_CLEAR
++	// The queued item for this thread is now being processed: release the coalescing slot so events
++	// arriving during doWork may enqueue one follow-up. Cleared before every early return below, so
++	// the deferred / already-running exits never leave a stuck slot behind.
++	_dispatchQueued.store(false, std::memory_order_release);
++	// END_DISPATCH_COALESCE_CLEAR
+ 
+ 	if (_deferralState != DeferralState::NotDeferred) {
+ 		++dsdiag_dowork_deferred;
+@@ -748,6 +754,20 @@ doneWorking:
+ 			}
+ 		}
+ 
++		// START_IDLE_PENDING_REDISPATCH
++		// Lens (ii'): an idle, non-suspended thread can sit with pendingCall!=0/activeCall=0 and no
++		// parked microthread context when the server-loop push for a directly-stored call was coalesced
++		// behind an already-queued dispatch during the resume/schedule flood (dsdiag: resume_scheduled in
++		// the hundreds of millions vs ~1.2k suspends; five such idle microthreads in a canon dsdump, all
++		// defer=0, dowork_deferred=0, dowork_already_running=0). Re-dispatch once before dropping the
++		// lock; scheduleThread() coalesces when an item is already queued, so this never duplicates a
++		// live dispatch. Parked-with-continuation threads (_suspended) keep their calls in
++		// _pendingInterrupts and are handled by the drain/resume paths above.
++		if (!_terminating && !_dead && !_suspended && _pendingCall) {
++			Server::sharedInstance().scheduleThread(shared_from_this());
++		}
++		// END_IDLE_PENDING_REDISPATCH
++
+ 		_rwlock.unlock();
+ 	}
+ 	if (unlockMeWhenSuspending) {
+@@ -840,6 +860,15 @@ void DarlingServer::Thread::suspend(std::function<void()> continuationCallback,
+ 	}
+ };
+ 
++// START_DISPATCH_COALESCE_IMPL
++bool DarlingServer::Thread::markDispatchQueued() {
++	bool expected = false;
++	// false->true wins the single outstanding-dispatch slot and the caller enqueues; an existing
++	// true means an item is already queued or being dequeued, so this schedule is coalesced.
++	return _dispatchQueued.compare_exchange_strong(expected, true);
++};
++// END_DISPATCH_COALESCE_IMPL
++
+ void DarlingServer::Thread::resume() {
+ 	++dsdiag_resume_calls;
+ 	{
