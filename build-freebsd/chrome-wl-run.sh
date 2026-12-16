@@ -203,6 +203,38 @@ PROV_LIBEXEC=${DARLING_INSTALLED_LIBEXEC:-/usr/local/libexec/darling/usr/libexec
 	# fresh overlay md5 while the guest executed the morning copy).
 	echo "PROVENANCE appkitextras_staged=$(prov_md5 /tmp/darling-local-overlay/usr/lib/AppKitExtras.dylib)"
 	echo "PROVENANCE fonts_staged=$(prov_md5 /tmp/darling-local-overlay/usr/local/share/fonts/AnthropicSans.ttf)"
+	# The guest's libsystem pair is the pair the stage holds, and r16 claimed "provably fresh" while
+	# carrying an r131-era libsystem_c: this header named neither file, so nothing contradicted the
+	# swap. Print md5/dyld-UUID per file (overlay, staged, build output) and mark the run red when the
+	# stage differs from the build, or when the staged copy that will run differs from the overlay.
+	# START_PROV_LIBSYSTEM
+	prov_ident() { # file -> md5/dyld-UUID (MISSING when absent, md5 alone when there is no LC_UUID)
+		[ -f "$1" ] || { echo MISSING; return; }
+		_pi_m=$(md5 -q "$1" 2>/dev/null || md5sum "$1" 2>/dev/null | cut -d' ' -f1)
+		if command -v llvm-otool >/dev/null 2>&1; then _pi_o=llvm-otool; else _pi_o=otool; fi
+		_pi_u=$("$_pi_o" -l "$1" 2>/dev/null | awk '/LC_UUID/{getline; getline; print $2; exit}')
+		echo "${_pi_m:-MISSING}${_pi_u:+/$_pi_u}"
+	}
+	prov_libsystem() { # <name> <path under the root> <build output>
+		_pl_o=$(prov_ident "$DARLING_OVERLAY/$2")
+		_pl_s=$(prov_ident "$_LOCAL/$2")
+		_pl_b=$(prov_ident "$3")
+		echo "PROVENANCE libsystem $1 overlay=$_pl_o staged=$_pl_s build=$_pl_b"
+		if [ "$_pl_o" = MISSING ] || [ "$_pl_s" = MISSING ] || [ "$_pl_b" = MISSING ]; then
+			echo "GUARD-FAIL libsystem $1 unverified (overlay=$_pl_o staged=$_pl_s build=$_pl_b)"
+		else
+			[ "$_pl_o" = "$_pl_b" ] || echo "GUARD-FAIL libsystem $1 overlay $_pl_o != build $_pl_b"
+			if [ "$_pl_s" = "$_pl_o" ]; then :
+			elif [ "${_FULL_STAGE:-0}" = 1 ]; then
+				echo "PROVENANCE libsystem $1 staged_delta=pre-restage staged=$_pl_s overlay=$_pl_o (a full stage replaces it this run)"
+			else
+				echo "GUARD-FAIL libsystem $1 staged $_pl_s != overlay $_pl_o"
+			fi
+		fi
+	}
+	prov_libsystem libSystem.B usr/lib/libSystem.B.dylib "$DARLING_BUILD_DIR/cmake/src/external/libsystem/libSystem.B.dylib"
+	prov_libsystem libsystem_c usr/lib/system/libsystem_c.dylib "$DARLING_BUILD_DIR/cmake/src/external/libc/libsystem_c.dylib"
+	# END_PROV_LIBSYSTEM
 	# Build-time gate result: every stability-dylib in overlay must have compat/current ≥ Chrome's gate.
 	# First patch any found at 0.0.0; then verify none remain. This records both outcomes in the log.
 	_GUARD_PATCHER="$DARLING_SRC_DIR/build-freebsd/patch-overlay-dylibs.py"

@@ -1,0 +1,17 @@
+diff --git a/darling/src/libsystem_kernel/CMakeLists.txt b/darling/src/libsystem_kernel/CMakeLists.txt
+index c6b7a3ae..340aad5e 100644
+--- a/darling/src/libsystem_kernel/CMakeLists.txt
++++ b/darling/src/libsystem_kernel/CMakeLists.txt
+@@ -56,6 +56,12 @@ add_circular(system_kernel FAT
+ 		libsimple_darling
+ )
+ #target_link_libraries(system_kernel system_duct platform_static32 platform_static64)
++# DARLING: platform as a real link input of the final pass, not just a -dylib_file redirect of
++# libsystem_platform.dylib (use_ld64.cmake). STRONG_SIBLINGS above only feeds the firstpass link, so the
++# final system_kernel link still had _os_unfair_lock_lock/_unlock (file_handle.c, audit_addr.c,
++# workq_kernreturn.c) undefined when the build tree was linked fresh: "Undefined symbols ... ld: symbol(s)
++# not found", clang rc=1. platform_firstpass exports both (llvm-nm -gU T 0x1e70 / 0x3800).
++target_link_libraries(system_kernel PRIVATE platform_firstpass)
+ make_fat(system_kernel)
+ 
+ add_library(system_kernel_static32 STATIC
