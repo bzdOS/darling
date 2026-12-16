@@ -201,8 +201,22 @@ PROV_LIBEXEC=${DARLING_INSTALLED_LIBEXEC:-/usr/local/libexec/darling/usr/libexec
 	# Record the staged copy and say so explicitly instead of letting a run silently exercise a
 	# different probe than the one its PROVENANCE named (measured 24.11: three runs reported the
 	# fresh overlay md5 while the guest executed the morning copy).
-	echo "PROVENANCE appkitextras_staged=$(prov_md5 /tmp/darling-local-overlay/usr/lib/AppKitExtras.dylib)"
-	echo "PROVENANCE fonts_staged=$(prov_md5 /tmp/darling-local-overlay/usr/local/share/fonts/AnthropicSans.ttf)"
+	# The local staged cache is emptied at run start (run-smoke.sh) and filled by staging AFTER
+	# this header, so measuring it here alone prints MISSING for a file the overlay does have
+	# (r17: the guest resolved the font while the header said fonts_staged=MISSING). When the
+	# cached copy is absent, measure the overlay source and label it, so a source hash is never
+	# read as a staged one; when it is present, the staged hash is recorded as before (with
+	# DARLING_KEEP_LOCAL=1 the guest runs exactly that cached copy, per the comment above).
+	# START_PROV_STAGED_SOURCE
+	# contract: _prov_staged <name> <cached path> <overlay path> -> PROVENANCE <name>=<md5>[(source=overlay)] or MISSING
+	_prov_staged() {
+		_v=$(prov_md5 "$2")
+		[ "$_v" = MISSING ] && _v="$(prov_md5 "$3")(source=overlay)"
+		echo "PROVENANCE $1=$_v"
+	}
+	_prov_staged appkitextras_staged /tmp/darling-local-overlay/usr/lib/AppKitExtras.dylib "$DARLING_OVERLAY/usr/lib/AppKitExtras.dylib"
+	_prov_staged fonts_staged /tmp/darling-local-overlay/usr/local/share/fonts/AnthropicSans.ttf "$DARLING_OVERLAY/usr/local/share/fonts/AnthropicSans.ttf"
+	# END_PROV_STAGED_SOURCE
 	# The guest's libsystem pair is the pair the stage holds, and r16 claimed "provably fresh" while
 	# carrying an r131-era libsystem_c: this header named neither file, so nothing contradicted the
 	# swap. Print md5/dyld-UUID per file (overlay, staged, build output) and mark the run red when the
