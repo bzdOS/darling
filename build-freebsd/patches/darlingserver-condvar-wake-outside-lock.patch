@@ -1,0 +1,39 @@
+diff --git a/duct-tape/src/condvar.c b/duct-tape/src/condvar.c
+index c861e5b..9e873e6 100644
+--- a/duct-tape/src/condvar.c
++++ b/duct-tape/src/condvar.c
+@@ -10,6 +10,13 @@ void dtape_condvar_init(dtape_condvar_t* condvar) {
+ };
+ 
+ void dtape_condvar_signal(dtape_condvar_t* condvar, size_t count) {
++	// detach the waiters under the queue lock and resume them after unlocking it:
++	// thread_resume runs the server's scheduling code, which takes other locks and may
++	// run a microthread, and a resumed waiter that re-enters this condvar (or whose
++	// scheduling path does) would deadlock against the queue lock held here.
++	dtape_mutex_head_t wake;
++	TAILQ_INIT(&wake);
++
+ 	libsimple_lock_lock(&condvar->queue_lock);
+ 	while (count > 0) {
+ 		dtape_mutex_link_t* link = TAILQ_FIRST(&condvar->queue_head);
+@@ -18,12 +25,18 @@ void dtape_condvar_signal(dtape_condvar_t* condvar, size_t count) {
+ 		}
+ 
+ 		TAILQ_REMOVE(&condvar->queue_head, link, link);
+-		dtape_thread_t* thread = __container_of(link, dtape_thread_t, mutex_link);
+-		dtape_hooks->thread_resume(thread->context);
++		TAILQ_INSERT_TAIL(&wake, link, link);
+ 
+ 		--count;
+ 	}
+ 	libsimple_lock_unlock(&condvar->queue_lock);
++
++	while (!TAILQ_EMPTY(&wake)) {
++		dtape_mutex_link_t* link = TAILQ_FIRST(&wake);
++		TAILQ_REMOVE(&wake, link, link);
++		dtape_thread_t* thread = __container_of(link, dtape_thread_t, mutex_link);
++		dtape_hooks->thread_resume(thread->context);
++	}
+ };
+ 
+ void dtape_condvar_wait(dtape_condvar_t* condvar, dtape_mutex_t* mutex) {

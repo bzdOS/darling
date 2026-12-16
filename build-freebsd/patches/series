@@ -190,3 +190,11 @@ darlingserver darlingserver-dispatch-coalesce.patch
 # wakeup is lost. Releases the slot under the queue lock before the thread detaches.
 # Applies to gitlink ed31b2d6 after darlingserver-dispatch-coalesce.patch.
 darlingserver darlingserver-workers-available-leak.patch
+
+# darlingserver-condvar-wake-outside-lock.patch: dtape_condvar_signal resumed each waiter
+# while holding the condvar's queue lock; thread_resume runs the server's scheduling code
+# (takes other locks, may run a microthread), and a resumed waiter whose path re-enters the
+# same condvar deadlocks against the held queue lock. Detaches the waiters under the lock
+# and resumes them after unlocking it. Applies to gitlink ed31b2d6 after
+# darlingserver-workers-available-leak.patch (condvar.c is untouched by the earlier patches).
+darlingserver darlingserver-condvar-wake-outside-lock.patch
