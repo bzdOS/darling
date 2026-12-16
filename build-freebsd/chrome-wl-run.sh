@@ -226,11 +226,16 @@ PROV_LIBEXEC=${DARLING_INSTALLED_LIBEXEC:-/usr/local/libexec/darling/usr/libexec
 	echo "PROVENANCE env_mldr_abort_trace=${MLDR_ABORT_TRACE:-unset} env_dyld_print_segments=${DYLD_PRINT_SEGMENTS:-unset}"
 	[ -n "${_STAGE_AUTO_KEEP:-}" ] && echo "$_STAGE_AUTO_KEEP"
 	# END_PROV_ABORT_ENV
-	_GUARD_MLDR_B=$(prov_md5 "$DARLING_BUILD_DIR/dserver/mldr-real/mldr")
-	_GUARD_MLDR_I=$(prov_md5 "$PROV_LIBEXEC/mldr")
-	if [ "$_GUARD_MLDR_B" != "$_GUARD_MLDR_I" ] && [ "$_GUARD_MLDR_I" != "MISSING" ] && [ "$_GUARD_MLDR_B" != "MISSING" ]; then
-		echo "GUARD-FAIL mldr installed $_GUARD_MLDR_I != build $_GUARD_MLDR_B — rebuild mldr or sync installed copy (explicit reject, not silent stale)"
-	fi
+_GUARD_MLDR_B=$(prov_md5 "$DARLING_BUILD_DIR/dserver/mldr-real/mldr")
+_GUARD_MLDR_I=$(prov_md5 "$PROV_LIBEXEC/mldr")
+if [ "$_GUARD_MLDR_B" != "$_GUARD_MLDR_I" ] && [ "$_GUARD_MLDR_I" != "MISSING" ] && [ "$_GUARD_MLDR_B" != "MISSING" ]; then
+    echo "GUARD-FAIL mldr installed $_GUARD_MLDR_I != build $_GUARD_MLDR_B — rebuild mldr or sync installed copy (explicit reject, not silent stale)"
+fi
+_GUARD_DS_B=$(prov_md5 "$DARLING_BUILD_DIR/dserver/darlingserver")
+_GUARD_DS_I=$(prov_md5 "$PROV_LIBEXEC/darlingserver")
+if [ "$_GUARD_DS_B" != "$_GUARD_DS_I" ] && [ "$_GUARD_DS_I" != "MISSING" ] && [ "$_GUARD_DS_B" != "MISSING" ]; then
+    echo "GUARD-FAIL dserver installed $_GUARD_DS_I != build $_GUARD_DS_B — rebuild/install darlingserver (explicit reject, not silent stale)"
+fi
 } > "$LOG"
 SUDO=${CHROME_SR_SUDO:-/usr/local/bin/sudo -n}
 LAUNCH=${CHROME_SR_LAUNCH:-$DARLING_BUILD_DIR/launch-dynamic}
@@ -472,12 +477,30 @@ while kill -0 $BGP 2>/dev/null; do
 			{ echo "GUEST-PID source=$GSRC pid=$GPID threads=${GTHR:-0} wrapper=${WPID:-none}"
 			  $SUDO timeout -k 5 30 sh "${CHROME_SR_GUESTSNAP:-$DDIR/guest-threads-snapshot.sh}" "$GPID" "$LOG"; } > "$BASE-guest.txt" 2>&1
 		fi
-		# the registry dump stays a diagnostic: slow (lldb attach to the dserver) and allowed to time out;
-		# nothing above reads it. Its busiest pid is only compared with the carrier afterwards.
-		[ -n "$SPID" ] && $SUDO timeout -k 5 30 sh "${CHROME_SR_DSDUMP:-$DDIR/ds-microthreads-dump.sh}" "$SPID" > "$BASE-dsdump.txt" 2>&1
-		_cp=$(carrier_pick "$BASE-dsdump.txt" "$WPID" "$SPID")
+		# attach-pid guard: liveness check at attach time via proc-tree (same source
+		# as GUEST-PID V1). If SPID is not alive or not a darlingserver, re-resolve
+		# from the live process tree; if still unresolvable, print ATTACH-PID-STALE
+		# and skip attach (no fallback garbage).
+		_ATTACH_PID=""
+		if [ -n "$SPID" ] && ps -p "$SPID" >/dev/null 2>&1; then
+			_SP_COMM=$(ps -p "$SPID" -o comm= 2>/dev/null)
+			case "$_SP_COMM" in *darlingserver*) _ATTACH_PID="$SPID" ;; esac
+		fi
+		if [ -z "$_ATTACH_PID" ]; then
+			_ATTACH_PID=$(ps -axo pid,comm 2>/dev/null | awk '$2 ~ /darlingserver/ { print $1; exit }')
+			if [ -n "$_ATTACH_PID" ] && ! ps -p "$_ATTACH_PID" >/dev/null 2>&1; then
+				_ATTACH_PID=""
+			fi
+		fi
+		if [ -z "$_ATTACH_PID" ]; then
+			echo "ATTACH-PID-STALE spid=${SPID:-none} resolved=none" >> "$LOG"
+			: > "$BASE-dsdump.txt"
+		else
+			$SUDO timeout -k 5 30 sh "${CHROME_SR_DSDUMP:-$DDIR/ds-microthreads-dump.sh}" "$_ATTACH_PID" > "$BASE-dsdump.txt" 2>&1
+		fi
+		_cp=$(carrier_pick "$BASE-dsdump.txt" "$WPID" "$_ATTACH_PID")
 		_tp=${_cp%% *}; _reg=${_cp##*dsdump=}
-		echo "DSDUMP-CHECK registry=$([ -s "$BASE-dsdump.txt" ] && echo present || echo empty) tree=$_tp carrier=${GPID:-none} dsdump=$_reg" >> "$LOG"
+		echo "DSDUMP-CHECK registry=$([ -s "$BASE-dsdump.txt" ] && echo present || echo empty) tree=$_tp carrier=${GPID:-none} dsdump=$_reg attachpid=${_ATTACH_PID:-stale}" >> "$LOG"
 		# END_CARRIER_DUMP
 	fi
 	sleep 1

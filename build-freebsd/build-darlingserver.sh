@@ -152,6 +152,20 @@ fi
 echo "=== Built: ${BUILD}/darlingserver ==="
 ls -lh "${BUILD}/darlingserver"
 
+# Sync the installed runtime copy so canon guard compares build==installed (same bits),
+# analog to build-mldr-only.sh. Without this the dserver-guard in chrome-wl-run.sh
+# would always report GUARD-FAIL dserver.
+INSTALLED_DSERVER="${DARLING_INSTALLED_LIBEXEC:-/usr/local/libexec/darling/usr/libexec/darling}/darlingserver"
+if install -m 755 "${BUILD}/darlingserver" "$INSTALLED_DSERVER" 2>/dev/null; then
+    echo "Installed darlingserver to $INSTALLED_DSERVER"
+elif su -m root -c "install -m 755 '${BUILD}/darlingserver' '$INSTALLED_DSERVER'"; then
+    echo "Installed darlingserver to $INSTALLED_DSERVER (root)"
+else
+    echo "FATAL: could not sync installed darlingserver to $INSTALLED_DSERVER" >&2
+    exit 1
+fi
+ls -lh "${BUILD}/darlingserver" "$INSTALLED_DSERVER"
+
 # mldr is built separately by build-mldr-only.sh (the complete recipe: includes
 # freebsd_syscall_trap.c, elfcalls.c, threads.c and generates darling-config.h).
 # This script used to also build an mldr here, but that copy predated
