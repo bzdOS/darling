@@ -253,7 +253,13 @@ drift_backup() {
 		rm -rf "$chk"; rm -f "$arc"; return 1
 	fi
 	if ! ( cd "$chk" && find . -path ./.git -prune -o \( -type f -o -type l \) -print ) | while IFS= read -r f; do
-		cmp -s "$chk/$f" "$d/$f" || { echo "DRIFT-BACKUP-MISMATCH $name $f" >&2; exit 1; }
+		# -h compares a tracked symlink by its target string instead of following
+		# it: plain cmp dereferenced e.g. duct-tape/pthread/kern -> . into a
+		# directory, failed with "Is a directory" and the verified backup was
+		# thrown away as DRIFT-BACKUP-MISMATCH -> RESTORE-FAIL on any tree where
+		# patches are applied. Measured on FreeBSD cmp: -h present, same target 0,
+		# other target 1, symlink vs regular file 2 (still a mismatch).
+		cmp -sh "$chk/$f" "$d/$f" || { echo "DRIFT-BACKUP-MISMATCH $name $f" >&2; exit 1; }
 	done; then
 		rm -rf "$chk"; rm -f "$arc"; return 1
 	fi
