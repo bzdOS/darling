@@ -97,20 +97,29 @@ cat > "$PREFIX" <<EOF
 EOF
 
 # --- the minimal correct include set ----------------------------------------
-# Order matters:
+# Order matters (component -I paths before the SDK/fakesdk fallback paths):
 #   1. SDK_FLAT/usr/include           (system C headers from the flat SDK)
 #   2. $CG  (cocotron CoreGraphics)   BEFORE fakesdk so the REAL CoreGraphics wins
 #   3. $CT  (cocotron CoreText)
-#   4. fakesdk                         (stdarg/stdbool + HIToolbox kVK shim + stubs)
-#   5. FOUND/include                   Foundation umbrella
-#   6. COCOTRON/AppKit/include         AppKit umbrella
-#   7. missing-headers                 replacement IOKit/... headers
+#   4. -F SDK_FLAT/Frameworks, FOUND/include, AppKit/include (framework fallbacks)
+#   5. QuartzCore/include              (NSCIImageRep -> QuartzCore/CIImage.h)
+#   6. missing-headers                 replacement IOKit/... headers
+#   7. OpenGL/CoreData/CoreServices/ImageIO includes
+#   8. AppKit/private-include
+#   9. force-includes (build-appkit.sh:195-196): CoreGraphics/CGGeometry.h,
+#      math.h, stdlib.h, CoreFoundation/CoreFoundation.h, Foundation/Foundation.h
+#  10. fakesdk                         (stdarg/stdbool + HIToolbox kVK shim + stubs)
 # Plus -F SDK_FLAT/Frameworks for <CoreFoundation/CoreFoundation.h> framework form.
 CLANG_FLAGS="-target x86_64-apple-macos10.12 -nostdinc -D__DARWIN_ONLY_UNIX_CONFORMANCE=1"
-CLANG_FLAGS="$CLANG_FLAGS -I$SDK_FLAT/usr/include -I$CG -I$CT -I$FAKESDK"
+CLANG_FLAGS="$CLANG_FLAGS -I$SDK_FLAT/usr/include -I$CG -I$CT"
 APPKIT_FLAGS="$CLANG_FLAGS -fblocks -fconstant-cfstrings -fobjc-runtime=macosx-10.12 -DDARLING"
 APPKIT_FLAGS="$APPKIT_FLAGS -F$SDK_FLAT/Frameworks -I$FOUND/include -I$COCOTRON/AppKit/include -I$CT"
-APPKIT_FLAGS="$APPKIT_FLAGS -I$MISSING -include $PREFIX -x objective-c -O1 -w"
+APPKIT_FLAGS="$APPKIT_FLAGS -I${COCOTRON}/QuartzCore/include -I$MISSING"
+APPKIT_FLAGS="$APPKIT_FLAGS -I${SRC}/src/frameworks/OpenGL/include -I${COCOTRON}/CoreData/include -I${SRC}/src/frameworks/CoreServices/include -I${SRC}/src/frameworks/ImageIO/include"
+APPKIT_FLAGS="$APPKIT_FLAGS -I${COCOTRON}/AppKit/private-include"
+APPKIT_FLAGS="$APPKIT_FLAGS -include CoreGraphics/CGGeometry.h -include math.h -include stdlib.h -include CoreFoundation/CoreFoundation.h -include Foundation/Foundation.h"
+APPKIT_FLAGS="$APPKIT_FLAGS -I$FAKESDK"
+APPKIT_FLAGS="$APPKIT_FLAGS -include $PREFIX -x objective-c -O1 -w"
 
 LD_FLAGS="-arch x86_64 -platform_version macos 10.12 10.12 -syslibroot $OVERLAY -Z"
 
