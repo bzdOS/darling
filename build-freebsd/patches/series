@@ -231,3 +231,11 @@ darlingserver darlingserver-workers-available-leak.patch
 # and resumes them after unlocking it. Applies to gitlink ed31b2d6 after
 # darlingserver-workers-available-leak.patch (condvar.c is untouched by the earlier patches).
 darlingserver darlingserver-condvar-wake-outside-lock.patch
+
+# darlingserver-condvar-corrupt-guard.patch: the suspension_condvar queue was measured
+# cyclic (a node with next=prev=self; two threads deadlocked on it). Guards every TAILQ
+# op on it (signal remove, wake insert/remove, wait insert) with a self-cycle check and
+# queue_head first/last consistency; the FIRST violation prints ONE CONDVAR-GUARD line
+# (op, condvar, tid, next, prev, head.last) and sets a one-shot flag. Log only, no
+# behaviour change. Applies to gitlink ed31b2d6 after darlingserver-condvar-wake-outside-lock.patch.
+darlingserver darlingserver-condvar-corrupt-guard.patch

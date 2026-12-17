@@ -1,0 +1,88 @@
+--- a/duct-tape/src/condvar.c
++++ b/duct-tape/src/condvar.c
+@@ -1,9 +1,53 @@
+ #include <darlingserver/duct-tape/condvar.h>
+ #include <darlingserver/duct-tape/thread.h>
++#include <darlingserver/duct-tape/log.h>
+ #include <darlingserver/duct-tape/hooks.internal.h>
+ 
+ // an extremely unoptimized (and honestly, half-assed) implementation of condition variables for duct-taped code
+ 
++/* START_CONDVAR_CORRUPT_GUARD */
++/* contract:
++ *   in:  op - the TAILQ operation that just ran, condvar - the thread's suspension condvar,
++ *        head - the queue it ran on (condvar->queue_head or a local wake list), link - its node
++ *   out: nothing while the node and the queue head agree; on the FIRST disagreement ONE line
++ *        "CONDVAR-GUARD op=... cv=... tid=... next=... prev=... head_last=..." on the error log,
++ *        then never again (a static flag): the guest's behaviour is not changed
++ *   why: the suspension_condvar queue was measured cyclic (two threads deadlocked on it) and the
++ *        cycle survives TAILQ_REMOVE, so the first operation that sees it names where it was made
++ */
++static int condvar_guard_reported = 0;
++
++static void condvar_guard_check(const char* op, dtape_condvar_t* condvar, dtape_mutex_head_t* head, dtape_mutex_link_t* link) {
++	if (condvar_guard_reported) {
++		return;
++	}
++	dtape_mutex_link_t* first = TAILQ_FIRST(head);
++	int bad = 0;
++	if (link && (link->link.tqe_next == link || link->link.tqe_prev == link)) {
++		bad = 1;
++	}
++	if (!bad && (first == NULL
++			? head->tqh_last != &head->tqh_first
++			: (first->link.tqe_prev != &head->tqh_first || head->tqh_last == NULL))) {
++		bad = 1;
++	}
++	if (!bad && link && first && head->tqh_last == &link->link.tqe_next && link->link.tqe_next != NULL) {
++		bad = 1;
++	}
++	if (!bad) {
++		return;
++	}
++	condvar_guard_reported = 1;
++	dtape_thread_t* thread = link ? __container_of(link, dtape_thread_t, mutex_link) : NULL;
++	dtape_log_error("CONDVAR-GUARD op=%s cv=%p tid=%llu next=%p prev=%p head_last=%p head_first=%p",
++		op, condvar,
++		thread ? (unsigned long long)thread->xnu_thread.thread_id : 0ULL,
++		link ? link->link.tqe_next : NULL,
++		link ? link->link.tqe_prev : NULL,
++		head->tqh_last, first);
++};
++/* END_CONDVAR_CORRUPT_GUARD */
++
+ void dtape_condvar_init(dtape_condvar_t* condvar) {
+ 	libsimple_lock_init(&condvar->queue_lock);
+ 	TAILQ_INIT(&condvar->queue_head);
+@@ -24,8 +68,11 @@
+ 			break;
+ 		}
+ 
++		condvar_guard_check("signal-take", condvar, &condvar->queue_head, link);
+ 		TAILQ_REMOVE(&condvar->queue_head, link, link);
++		condvar_guard_check("signal-remove", condvar, &condvar->queue_head, link);
+ 		TAILQ_INSERT_TAIL(&wake, link, link);
++		condvar_guard_check("signal-wake-insert", condvar, &wake, link);
+ 
+ 		--count;
+ 	}
+@@ -33,7 +80,9 @@
+ 
+ 	while (!TAILQ_EMPTY(&wake)) {
+ 		dtape_mutex_link_t* link = TAILQ_FIRST(&wake);
++		condvar_guard_check("signal-wake-take", condvar, &wake, link);
+ 		TAILQ_REMOVE(&wake, link, link);
++		condvar_guard_check("signal-wake-remove", condvar, &wake, link);
+ 		dtape_thread_t* thread = __container_of(link, dtape_thread_t, mutex_link);
+ 		dtape_hooks->thread_resume(thread->context);
+ 	}
+@@ -51,7 +100,9 @@
+ 	dtape_mutex_unlock(mutex);
+ 
+ 	// add ourselves to the wait queue
++	condvar_guard_check("wait-insert-pre", condvar, &condvar->queue_head, &thread->mutex_link);
+ 	TAILQ_INSERT_TAIL(&condvar->queue_head, &thread->mutex_link, link);
++	condvar_guard_check("wait-insert", condvar, &condvar->queue_head, &thread->mutex_link);
+ 
+ 	// now let's suspend ourselves to wait;
+ 	// this also drops the queue lock.
