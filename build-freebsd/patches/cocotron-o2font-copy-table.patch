@@ -1,0 +1,41 @@
+diff --git a/Onyx2D/O2Font_freetype.m b/Onyx2D/O2Font_freetype.m
+index 47c1b85a..22a26ae8 100644
+--- a/Onyx2D/O2Font_freetype.m
++++ b/Onyx2D/O2Font_freetype.m
+@@ -1,6 +1,7 @@
+ #import <Onyx2D/O2Font_freetype.h>
+ #ifdef FREETYPE_PRESENT
+ #import <Onyx2D/O2Encoding.h>
++#import FT_TRUETYPE_TABLES_H
+ 
+ @implementation O2Font_freetype
+ 
+@@ -245,6 +246,28 @@ FT_Face O2FontFreeTypeFace(O2Font_freetype *self) {
+     return [[NSString alloc] initWithUTF8String: (const char *) buffer];
+ }
+ 
++- (NSData *) copyTableForTag: (uint32_t) tag {
++    FT_ULong length = 0;
++    FT_Error error = FT_Load_Sfnt_Table(_face, (FT_ULong) tag, 0, NULL, &length);
++
++    NSLog(@"copyTableForTag %c%c%c%c length=%lu error=%d", (char) (tag >> 24),
++          (char) (tag >> 16), (char) (tag >> 8), (char) tag, (unsigned long) length,
++          (int) error);
++
++    if (error != 0 || length == 0) {
++        return nil;
++    }
++
++    NSMutableData *data = [[NSMutableData alloc] initWithLength: (NSUInteger) length];
++    error = FT_Load_Sfnt_Table(_face, (FT_ULong) tag, 0, (FT_Byte *) [data mutableBytes],
++                              &length);
++    if (error != 0) {
++        [data release];
++        return nil;
++    }
++    return data;
++}
++
+ - (void) getGlyphs: (O2Glyph *) glyphs
+         forCodePoints: (uint16_t *) codes
+                length: (NSInteger) length
