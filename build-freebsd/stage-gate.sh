@@ -218,6 +218,27 @@ gate_probe() { # name script
 	case "$_o" in "$1-VERDICT pass"*|"$1-VERDICT skipped"*) ;; *) echo "STAGECHK FAIL $(echo "$1" | tr A-Z a-z)=FAIL"; stage_fail;; esac
 	orphan_end "$1"
 }
+# START_STALE_INSTALLED_GUARD
+# Contract: refuse to run probes when the installed runtime binary differs from this
+# tree's build output. A stale installed mldr/darlingserver can make the guest die
+# without a verdict (GUEST-EXIT 0x4 / SIGILL, stale-installed r22 class) while the
+# gate reports no-verdict; fail named here so the operator rebuilds/installs first.
+# DARLING_INSTALLED_LIBEXEC overrides the installed libexec root (isolated/self-test).
+# md5 helper m() is defined above; stage_fail() respects STAGE_GATE_RUN_ALL.
+_STALE_INST_LIBEXEC="${DARLING_INSTALLED_LIBEXEC:-/usr/local/libexec/darling/usr/libexec/darling}"
+for _si_name in mldr darlingserver; do
+	case "$_si_name" in
+		mldr) _si_build="$DARLING_BUILD_DIR/dserver/mldr-real/mldr"; _si_inst="$_STALE_INST_LIBEXEC/mldr" ;;
+		darlingserver) _si_build="$DARLING_BUILD_DIR/dserver/darlingserver"; _si_inst="$_STALE_INST_LIBEXEC/darlingserver" ;;
+		*) continue ;;
+	esac
+	_si_build_md5=$(m "$_si_build"); _si_inst_md5=$(m "$_si_inst")
+	if [ "$_si_build_md5" != "$_si_inst_md5" ]; then
+		echo "STAGECHK FAIL stale-installed $_si_name installed=$_si_inst_md5 build=$_si_build_md5"
+		stage_fail
+	fi
+done
+# END_STALE_INSTALLED_GUARD
 # STAGING RUN (STAGE_GATE_ONCE=0 turns STAGE-ONCE off: every probe restages as before). The FSOPS probe is the one launch that stages:
 # REFRESH (no STAGE_GATE_KEEP_STAGED yet) plus DARLING_KEEP_LOCAL=1 so the tree survives it, with the superset of the trees the probes
 # derive. Then the file list and md5 of the staged overlay files are taken and STAGE_GATE_KEEP_STAGED=1 is exported: the probes edited
