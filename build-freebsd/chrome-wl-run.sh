@@ -528,7 +528,33 @@ EOF
 	fi
 }
 # END_CARRIER_PICK
+# START_GUEST_GROUP_REAP
+# Contract: guest_group_reap <guest-pid> -> one GUEST-REAP line in the log; kills what is left
+#   of the guest's own process group. launch-dynamic setpgid()s the guest into a group of its
+#   own, so the group id is the guest pid. Called after the launcher logged GUEST-EXIT: the
+#   main guest process is gone, its helpers are not, and on FreeBSD the timeout reaper waits
+#   for them, so the wrapper reports timeout's 124 instead of the guest's honest 139 (SEGV)
+#   or exit code. TERM to the group, CHROME_SR_GUEST_REAP_GRACE seconds (default 5) of grace
+#   while pgrep -g still lists members, then KILL to the rest. Liveness by pgrep -g: on BSD
+#   ps -g shows only the group leader. No-op on an empty group; the dserver is forked before
+#   the guest and is not in this group, so it is never touched here.
+guest_group_reap() {
+	_rg=$1
+	[ -n "$_rg" ] || return 0
+	_rb=$(pgrep -g "$_rg" 2>/dev/null | tr '\n' ' ')
+	[ -n "$_rb" ] || return 0
+	$SUDO kill -TERM -"$_rg" 2>/dev/null
+	_ri=0
+	while [ "$_ri" -lt "${CHROME_SR_GUEST_REAP_GRACE:-5}" ] && [ -n "$(pgrep -g "$_rg" 2>/dev/null)" ]; do
+		sleep 1; _ri=$((_ri + 1))
+	done
+	_ra=$(pgrep -g "$_rg" 2>/dev/null | tr '\n' ' ')
+	[ -n "$_ra" ] && $SUDO kill -KILL -"$_rg" 2>/dev/null
+	echo "GUEST-REAP pgid=$_rg before=$(printf '%s' "$_rb" | tr ' ' ',') grace=${_ri}s killed=$(printf '%s' "${_ra:-none}" | tr ' ' ',')" >> "$LOG"
+}
+# END_GUEST_GROUP_REAP
 # CHROME_SR_SEGV=1: once the launcher logs GUEST-EXEC pid=, guest-segv-catch.sh attaches to that pid (dtrace probe on that pid; no ptrace) and writes <log base>-segv.txt ending in a SEGV-VERDICT line. Off by default; the guest is otherwise unchanged.
+GEXIT_REAPED=0
 while kill -0 $BGP 2>/dev/null; do
 	if [ -z "$SEGVP" ] && [ "${CHROME_SR_SEGV:-0}" = 1 ]; then
 		G2=$(grep -a 'GUEST-EXEC pid=' "$LOG" | tail -1 | sed 's/.*GUEST-EXEC pid=\([0-9]*\).*/\1/')
@@ -584,6 +610,19 @@ while kill -0 $BGP 2>/dev/null; do
 		echo "DSDUMP-CHECK registry=$([ -s "$BASE-dsdump.txt" ] && echo present || echo empty) tree=$_tp carrier=${GPID:-none} dsdump=$_reg attachpid=${_ATTACH_PID:-stale}" >> "$LOG"
 		# END_CARRIER_DUMP
 	fi
+	# START_GUEST_EXIT_REAP
+	# Contract: once per run, when the launcher has logged GUEST-EXIT, reap the guest group
+	# (guest_group_reap) so timeout returns the guest's honest status instead of waiting for
+	# the orphans and reporting 124. A true hang (main guest process still alive) logs no
+	# GUEST-EXIT, so its HANGDUMP window above is untouched.
+	if [ "$GEXIT_REAPED" -eq 0 ]; then
+		_gx=$(grep -a 'GUEST-EXIT pid=' "$LOG" 2>/dev/null | tail -1 | sed 's/.*GUEST-EXIT pid=\([0-9]*\).*/\1/')
+		if [ -n "$_gx" ]; then
+			GEXIT_REAPED=1
+			guest_group_reap "$_gx"
+		fi
+	fi
+	# END_GUEST_EXIT_REAP
 	sleep 1
 done
 wait $BGP
