@@ -1,0 +1,98 @@
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/psynch/ulock_wait.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/psynch/ulock_wait.h
+@@ -14,4 +14,19 @@
+ #define FUTEX_PRIVATE_FLAG	128
+ #define FUTEX_LOCK_PI		6
+ 
++/* START_ULOCK_NOERRNO_CONTRACT */
++/* Contract: ULF_NO_ERRNO (xnu ulock_wait2/ulock_wake munge_retval) reports an
++ * error as the syscall's RETURN VALUE -errno and returns success, so callers
++ * (libplatform lock.c, libdispatch shims/lock.c) read -EINTR/-EFAULT/-EOWNERDEAD
++ * and errno is left untouched. The emulation returns one value only, so the
++ * error carries this mark in its positive code; libsyscall's cerror_nocancel
++ * turns the mark back into the plain negative return and skips errno. No real
++ * errno has bit 0x800. */
++#define ULOCK_NOERRNO_MARK 0x800
++static inline int ulock_noerrno_encode(int bsd_errno)
++{
++	return bsd_errno < 0 ? -((-bsd_errno) | ULOCK_NOERRNO_MARK) : bsd_errno;
++}
++/* END_ULOCK_NOERRNO_CONTRACT */
++
+ #endif // LINUX_ULOCK_WAIT_H
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wait.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wait.c
+@@ -101,14 +101,20 @@
+ 	{
+ 		int _raw = ret;
+ 		ret = errno_linux_to_bsd(ret);
+-		if (no_errno)
+-			ret &= ~0x800;
+ 		/* START_ULOCK_OWNERDEAD_NOERR_BSD */
+ 		/* Same owner-dead guard for a value that became BSD EOWNERDEAD after mapping
+-		 * (the no_errno mask above runs first, so the BSD value is matched as is). */
++		 * (matched on the plain value, before the no_errno mark below). */
+ 		if (ret == -105)
+ 			ret = 0;
+ 		/* END_ULOCK_OWNERDEAD_NOERR_BSD */
++		/* START_ULOCK_NOERRNO_CONTRACT */
++		/* no_errno: encode as the kernel does, -(errno | mark); cerror_nocancel
++		 * in libsyscall/custom/errno.c passes it through as -errno, errno untouched
++		 * (see ulock_wait.h). The old `ret &= ~0x800` on a negative value turned
++		 * EINTR -4 into -2052 and lost the error. */
++		if (no_errno)
++			ret = ulock_noerrno_encode(ret);
++		/* END_ULOCK_NOERRNO_CONTRACT */
+ /* START_ULOCK_RET_PROBE_WAITFAIL */
+ 		if (op == XNU_UL_UNFAIR_LOCK || op == XNU_UL_COMPARE_AND_WAIT)
+ 		{
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wake.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wake.c
+@@ -58,8 +58,13 @@
+ 	if (ret < 0)
+ 	{
+ 		ret = errno_linux_to_bsd(ret);
++		/* START_ULOCK_NOERRNO_CONTRACT */
++		/* no_errno: -(errno | mark); cerror_nocancel passes it through as -errno
++		 * with errno untouched (see ulock_wait.h). The old mask on a negative
++		 * value corrupted the error (EINTR -4 -> -2052). */
+ 		if (no_errno)
+-			ret &= ~0x800;
++			ret = ulock_noerrno_encode(ret);
++		/* END_ULOCK_NOERRNO_CONTRACT */
+ 	} else {
+ 		// callers of ulock_wake expect it to return 0 on success
+ 		ret = 0;
+--- a/libsyscall/custom/errno.c
++++ b/libsyscall/custom/errno.c
+@@ -58,10 +58,30 @@
+ 	return &errno;
+ }
+ 
++/* START_ULOCK_NOERRNO_CONTRACT */
++/* ULF_NO_ERRNO ulock errors arrive marked with 0x800 in their positive code
++ * (ulock_wait.c / ulock_wake.c in the emulation): the kernel returns them as
++ * the syscall's return value, not through errno, so hand back the plain
++ * negative value and leave errno alone. The mark is read from the magnitude:
++ * the x86_64 stub negates the return before cerror, the i386 tramp does not.
++ * No real errno has bit 0x800. */
++#define ULOCK_NOERRNO_MARK 0x800
++static cerror_return_t
++cerror_nocancel_noerrno(int code)
++{
++	return (cerror_return_t)(-(code & ~ULOCK_NOERRNO_MARK));
++}
++/* END_ULOCK_NOERRNO_CONTRACT */
++
+ __attribute__((noinline))
+ cerror_return_t
+ cerror_nocancel(int err)
+ {
++/* START_ULOCK_NOERRNO_PASSTHROUGH */
++	int code = err < 0 ? -err : err;
++	if (code & ULOCK_NOERRNO_MARK)
++		return cerror_nocancel_noerrno(code);
++/* END_ULOCK_NOERRNO_PASSTHROUGH */
+ 	errno = err;
+ 	int *tsderrno = (int*)_os_tsd_get_direct(__TSD_ERRNO);
+ 	if (tsderrno) {
