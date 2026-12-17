@@ -257,3 +257,11 @@ darlingserver darlingserver-wait-queue-stray-wakeup.patch
 # or the waiter's own stale removal), and Thread::resume() does not schedule a dead thread.
 # Applies to gitlink ed31b2d6 after darlingserver-wait-queue-stray-wakeup.patch.
 darlingserver darlingserver-parked-uaf-refguard.patch
+
+# darlingserver-dtape-decl.patch: parked-uaf-refguard calls dtape_thread_retain/release
+# from locks.c and condvar.c, which include only the internal thread.h; that header does
+# not pull the public duct-tape.h where the two are declared, so both files failed to
+# compile (implicit function declaration) and the stale libdtape.a was reused.
+# Includes the declaring header in the two files. Applies to gitlink ed31b2d6 after
+# darlingserver-parked-uaf-refguard.patch.
+darlingserver darlingserver-dtape-decl.patch

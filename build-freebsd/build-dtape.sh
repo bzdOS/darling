@@ -472,5 +472,15 @@ if [ ${ERRS} -eq 0 ]; then
     ar rcs "${DTBUILD}/libdtape.a" "${DTBUILD}/objs"/*.o
     echo "Built: ${DTBUILD}/libdtape.a ($(du -sh ${DTBUILD}/libdtape.a | cut -f1))"
 fi
+# START_DTAPE_BUILD_RC
+# contract:
+#   in:  ERRS - source files that failed to compile (libdtape.a is then NOT relinked)
+#   out: exit 1 when ERRS > 0, so no caller's "dtape OK" can stand over a stale archive
+#   why: the gate read exit 0 as OK while locks.c and condvar.c had failed to compile
+if [ ${ERRS} -ne 0 ]; then
+    echo "BUILD-FAIL dtape: ${ERRS} source file(s) failed; libdtape.a not relinked" >&2
+    exit 1
+fi
+# END_DTAPE_BUILD_RC
 [ "${NMFAIL:-0}" = 1 ] && exit 1
 exit 0

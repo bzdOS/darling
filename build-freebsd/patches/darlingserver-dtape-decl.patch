@@ -1,0 +1,24 @@
+diff --git a/duct-tape/src/locks.c b/duct-tape/src/locks.c
+index e4bdacb..f916b95 100644
+--- a/duct-tape/src/locks.c
++++ b/duct-tape/src/locks.c
+@@ -2,6 +2,7 @@
+ #include <darlingserver/duct-tape/hooks.internal.h>
+ #include <darlingserver/duct-tape/thread.h>
+ #include <darlingserver/duct-tape/log.h>
++#include <darlingserver/duct-tape.h>
+ 
+ #include <kern/locks.h>
+ #include <kern/waitq.h>
+diff --git a/duct-tape/src/condvar.c b/duct-tape/src/condvar.c
+index 84fd448..b7a2052 100644
+--- a/duct-tape/src/condvar.c
++++ b/duct-tape/src/condvar.c
+@@ -2,6 +2,7 @@
+ #include <darlingserver/duct-tape/thread.h>
+ #include <darlingserver/duct-tape/log.h>
+ #include <darlingserver/duct-tape/hooks.internal.h>
++#include <darlingserver/duct-tape.h>
+ 
+ // an extremely unoptimized (and honestly, half-assed) implementation of condition variables for duct-taped code
+ 
