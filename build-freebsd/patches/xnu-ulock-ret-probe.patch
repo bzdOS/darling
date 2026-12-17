@@ -1,31 +1,103 @@
 --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wait.c	2026-12-17 03:40:55.140885000 +0000
-+++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wait.c	2026-12-17 03:40:55.141407000 +0000
-@@ -46,15 +46,22 @@
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wait.c	2026-12-17 06:45:00.000000000 +0000
+@@ -29,75 +29,96 @@ long sys_ulock_wait(uint32_t operation, void* addr, uint64_t value, uint32_t tim
+ 	bool no_errno = operation & XNU_ULF_NO_ERRNO;
+ 
+ 
+ 	// char dbg[100];
+ 	// __simple_sprintf(dbg, "ulock_wait on %p for %d ns", addr, timeout / 1000);
+ 	// lkm_call(0x1028, dbg);
+ 
+ 	if (timeout > 0)
+ 	{
+ 		ts.tv_sec = timeout / (1000*1000);
+ 		ts.tv_nsec = (timeout % (1000*1000)) * 1000;
+ 	}
+ 
+ 	op = operation & XNU_UL_OPCODE_MASK;
+ 	if (op == XNU_UL_COMPARE_AND_WAIT || op == XNU_UL_UNFAIR_LOCK)
+ 	{
+ 		ret = LINUX_SYSCALL(__NR_futex, addr, FUTEX_WAIT | FUTEX_PRIVATE_FLAG,
  			value, (timeout != 0) ? & ts : NULL);
  /* START_ULOCK_RET_PROBE_WAIT */
  		{
 -			/* PROBE lens-17: log wait return on the post-nul unfair-lock word */
++			/* RAW probe (06:3x V1): log every wait return for unfair-lock ops
++			 * (and the legacy target addr) with raw linux ret BEFORE mapping. */
  			unsigned long _a = (unsigned long)addr;
--			if ((op == XNU_UL_UNFAIR_LOCK) || (_a == 0x000031f121c05940UL))
--			{
+ 			if ((op == XNU_UL_UNFAIR_LOCK) || (_a == 0x000031f121c05940UL))
+ 			{
 -				char _b[160];
 -				__simple_sprintf(_b, "ULOCK-PROBE wait op=0x%x addr=%p val=0x%llx to=%u noerr=%d raw=%d\n",
 -					operation, addr, (unsigned long long)value, timeout, (int)no_errno, ret);
-+			int _ulog = (op == XNU_UL_UNFAIR_LOCK) || (_a == 0x000031f121c05940UL);
-+			/* raw values only (no diagnosis): owner tid encoded in the unfair-lock value */
-+			unsigned int _owner_tid = (unsigned int)((unsigned long long)value & 0xffffffffu);
-+			if (_ulog) {
 +				char _b[192];
-+				__simple_sprintf(_b, "ULOCK-PROBE wait op=0x%x addr=%p val=0x%llx owner_tid=0x%x to=%u noerr=%d raw=%d\n",
-+					operation, addr, (unsigned long long)value, _owner_tid, timeout, (int)no_errno, ret);
++				__simple_sprintf(_b, "ULOCK-PROBE wait op=0x%x opcode=0x%x addr=%p val=0x%llx to=%u noerr=%d raw=%d\n",
++					operation, op, addr, (unsigned long long)value, timeout, (int)no_errno, ret);
  				__simple_printf("%s", _b);
  			}
-+			if (_ulog && ret < 0) {
-+				char _e[192];
-+				__simple_sprintf(_e, "ULOCK-PROBE wait-fail op=0x%x addr=%p val=0x%llx owner_tid=0x%x raw=%d\n",
-+					operation, addr, (unsigned long long)value, _owner_tid, ret);
-+				__simple_printf("%s", _e);
-+			}
  		}
  /* END_ULOCK_RET_PROBE_WAIT */
  
+ 		/* START_ULOCK_OWNERDEAD_NOERR */
+ 		/*
+ 		 * XNU ulock_wait returns EOWNERDEAD (105) only when the owner thread
+ 		 * port cannot be resolved (sys_ulock.c: owner_name == MACH_PORT_DEAD ?
+ 		 * ESRCH : EOWNERDEAD), and libplatform treats -EOWNERDEAD from
+ 		 * __ulock_wait as unfair-lock corruption (lock.c: case EOWNERDEAD ->
+ 		 * _os_unfair_lock_corruption_abort). Linux FUTEX_WAIT has no owner-
+ 		 * death concept for plain/unfair waits; a spuriously surfaced owner-
+ 		 * dead error would abort a live lock. Map owner-dead to a normal wake
+ 		 * (0 -> ret=1 below) so the waiter re-checks the lock word in userspace.
+ 		 * Guard both Linux and already-mapped BSD EOWNERDEAD values (105).
+ 		 */
+ 		if (ret == -LINUX_EOWNERDEAD || ret == -105)
+ 			ret = 0;
+ 		/* END_ULOCK_OWNERDEAD_NOERR */
+ 
+ 		// unlike ulock_wait(), futex(FUTEX_WAIT) does not return how many
+ 		// other threads are now (still) waiting for the lock.
+ 		//
+ 		// This hack makes userspace believe that there are other pending threads
+ 		// and always take the slow path, which is the safe thing to do if
+ 		// we are unsure.
+ 		if (ret == 0 || ret == -LINUX_EAGAIN)
+ 			ret = 1;
+ 	}
+ 	else
++	{
++/* START_ULOCK_RET_PROBE_BADOP */
++		{
++			char _b[160];
++			__simple_sprintf(_b, "ULOCK-PROBE wait-badop op=0x%x opcode=0x%x addr=%p val=0x%llx noerr=%d\n",
++				operation, op, addr, (unsigned long long)value, (int)no_errno);
++			__simple_printf("%s", _b);
++		}
++		/* END_ULOCK_RET_PROBE_BADOP */
+ 		return no_errno ? -(EINVAL | 0x800) : -EINVAL;
++	}
+ 
+ 	if (ret < 0)
+ 	{
++		int _raw = ret;
+ 		ret = errno_linux_to_bsd(ret);
+ 		if (no_errno)
+ 			ret &= ~0x800;
+ 		/* START_ULOCK_OWNERDEAD_NOERR_BSD */
+ 		/* Same owner-dead guard for a value that became BSD EOWNERDEAD after mapping
+ 		 * (the no_errno mask above runs first, so the BSD value is matched as is). */
+ 		if (ret == -105)
+ 			ret = 0;
+ 		/* END_ULOCK_OWNERDEAD_NOERR_BSD */
++/* START_ULOCK_RET_PROBE_WAITFAIL */
++		if (op == XNU_UL_UNFAIR_LOCK || op == XNU_UL_COMPARE_AND_WAIT)
++		{
++			char _b[192];
++			__simple_sprintf(_b, "ULOCK-PROBE wait-fail op=0x%x opcode=0x%x addr=%p val=0x%llx noerr=%d raw=%d bsd=%d\n",
++				operation, op, addr, (unsigned long long)value, (int)no_errno, _raw, ret);
++			__simple_printf("%s", _b);
++		}
++/* END_ULOCK_RET_PROBE_WAITFAIL */
+ 	}
+ 
+ 	return ret;
+ }
