@@ -248,3 +248,12 @@ darlingserver darlingserver-condvar-corrupt-guard.patch
 # with the queue lock dropped around each resume. Applies to gitlink ed31b2d6 after
 # darlingserver-condvar-corrupt-guard.patch.
 darlingserver darlingserver-wait-queue-stray-wakeup.patch
+
+# darlingserver-parked-uaf-refguard.patch: a parked thread could be released while its
+# mutex_link still sat on a wait queue (interrupt-replay leaves _activeCall null, and
+# notifyDead released it; under impersonation the link belongs to the fake guest thread
+# while the kernel microthread is parked). notifyDead now keeps a suspended thread; the
+# queue holds a reference on the link owner until it removes the link (unlock, signal,
+# or the waiter's own stale removal), and Thread::resume() does not schedule a dead thread.
+# Applies to gitlink ed31b2d6 after darlingserver-wait-queue-stray-wakeup.patch.
+darlingserver darlingserver-parked-uaf-refguard.patch

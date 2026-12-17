@@ -1,0 +1,176 @@
+diff --git a/duct-tape/src/condvar.c b/duct-tape/src/condvar.c
+index 15cbf97..84fd448 100644
+--- a/duct-tape/src/condvar.c
++++ b/duct-tape/src/condvar.c
+@@ -88,10 +88,16 @@ void dtape_condvar_signal(dtape_condvar_t* condvar, size_t count) {
+ 		TAILQ_REMOVE(&condvar->queue_head, link, link);
+ 		condvar_guard_check("signal-remove", condvar, &condvar->queue_head, link);
+ 		link->queued = false;
+-		void* context = __container_of(link, dtape_thread_t, mutex_link)->context;
++		dtape_thread_t* thread = __container_of(link, dtape_thread_t, mutex_link);
++		void* context = thread->context;
+ 		libsimple_lock_unlock(&condvar->queue_lock);
+ 
+ 		dtape_hooks->thread_resume(context);
++		/* START_CONDVAR_SIGNAL_DROP_LINK_REF */
++		// the link is off the queue: drop the reference the queue held on its owner
++		// (after the resume, which still reads the owner's context)
++		dtape_thread_release(thread);
++		/* END_CONDVAR_SIGNAL_DROP_LINK_REF */
+ 
+ 		libsimple_lock_lock(&condvar->queue_lock);
+ 		--waiters;
+@@ -118,6 +124,15 @@ void dtape_condvar_wait(dtape_condvar_t* condvar, dtape_mutex_t* mutex) {
+ 	/* START_CONDVAR_WAIT_MARK_QUEUED */
+ 	thread->mutex_link.queued = true;
+ 	/* END_CONDVAR_WAIT_MARK_QUEUED */
++	/* START_CONDVAR_WAIT_HOLD_LINK_REF */
++	/* contract:
++	 *   in:  thread - owner of the link just queued on the condvar
++	 *   out: one reference on thread is held until the link is removed (by the signaller or by us below)
++	 *   why: the owner can be released while the kernel microthread is parked on its link; the
++	 *        signaller then removes and resumes it by this pointer (UAF without the reference)
++	 */
++	dtape_thread_retain(thread);
++	/* END_CONDVAR_WAIT_HOLD_LINK_REF */
+ 	condvar_guard_check("wait-insert", condvar, &condvar->queue_head, &thread->mutex_link);
+ 
+ 	// now let's suspend ourselves to wait;
+@@ -138,6 +153,16 @@ void dtape_condvar_wait(dtape_condvar_t* condvar, dtape_mutex_t* mutex) {
+ 	if (thread->mutex_link.queued) {
+ 		TAILQ_REMOVE(&condvar->queue_head, &thread->mutex_link, link);
+ 		thread->mutex_link.queued = false;
++		libsimple_lock_unlock(&condvar->queue_lock);
++		/* END_CONDVAR_WAIT_DROP_OWN_NODE */
++
++		/* START_CONDVAR_WAIT_CARRY_LINK_REF */
++		// the reference is carried across the mutex: the thread may have been released while
++		// parked, and dtape_mutex_lock may queue this same link again
++		dtape_mutex_lock(mutex);
++		dtape_thread_release(thread);
++		/* END_CONDVAR_WAIT_CARRY_LINK_REF */
++		return;
+ 	}
+ 	libsimple_lock_unlock(&condvar->queue_lock);
+ 	/* END_CONDVAR_WAIT_DROP_OWN_NODE */
+diff --git a/duct-tape/src/locks.c b/duct-tape/src/locks.c
+index 48c0d80..e4bdacb 100644
+--- a/duct-tape/src/locks.c
++++ b/duct-tape/src/locks.c
+@@ -74,6 +74,10 @@ void dtape_mutex_lock(dtape_mutex_t* mutex) {
+ 
+ 	dtape_mutex_assert(mutex, false);
+ 
++	// a reference on `thread` held for the queued link: taken before the insert or carried from a
++	// stale removal, dropped once the link is off the queue for good
++	bool linkReferenced = false;
++
+ 	while (true) {
+ 		libsimple_lock_lock(&mutex->dtape_queue_lock);
+ 
+@@ -90,6 +94,9 @@ void dtape_mutex_lock(dtape_mutex_t* mutex) {
+ 		if (thread->mutex_link.queued) {
+ 			TAILQ_REMOVE(&mutex->dtape_queue_head, &thread->mutex_link, link);
+ 			thread->mutex_link.queued = false;
++			// the queued instance's reference is now carried by this loop: the thread may have
++			// been released while parked, and dropping it here would free what the loop still uses
++			linkReferenced = true;
+ 		}
+ 		/* END_MUTEX_LOCK_DROP_STALE */
+ 
+@@ -97,12 +104,32 @@ void dtape_mutex_lock(dtape_mutex_t* mutex) {
+ 			// lock successfully acquired
+ 			mutex->dtape_owner = (uintptr_t)xthread;
+ 			libsimple_lock_unlock(&mutex->dtape_queue_lock);
++			/* START_MUTEX_LOCK_RELEASE_LINK_REF */
++			if (linkReferenced) {
++				// the link is off the queue for good: drop the reference the stale removal carried
++				dtape_thread_release(thread);
++			}
++			/* END_MUTEX_LOCK_RELEASE_LINK_REF */
+ 			__atomic_thread_fence(__ATOMIC_ACQUIRE);
+ 			return;
+ 		}
+ 
+ 		// lock not acquired; let's wait
++		/* START_MUTEX_LOCK_HOLD_LINK_REF */
++		/* contract:
++		 *   in:  thread - owner of the link about to be queued
++		 *   out: the queue holds one reference on thread until the link is removed
++		 *        (by the unlocker, the signaller or our own stale removal above)
++		 *   why: the owner may be released while it is parked (notifyDead); the unlocker then
++		 *        removes the link and resumes it by this pointer: without the reference that
++		 *        is freed memory (UAF)
++		 */
++		if (!linkReferenced) {
++			dtape_thread_retain(thread);
++		}
++		linkReferenced = false;
+ 		TAILQ_INSERT_TAIL(&mutex->dtape_queue_head, &thread->mutex_link, link);
++		/* END_MUTEX_LOCK_HOLD_LINK_REF */
+ 		/* START_MUTEX_LOCK_MARK_QUEUED */
+ 		thread->mutex_link.queued = true;
+ 		/* END_MUTEX_LOCK_MARK_QUEUED */
+@@ -172,7 +199,13 @@ void dtape_mutex_unlock(dtape_mutex_t* mutex) {
+ 	link->queued = false;
+ 	/* END_MUTEX_UNLOCK_CLEAR_QUEUED */
+ 	dtape_thread_t* thread = __container_of(link, dtape_thread_t, mutex_link);
+-	dtape_hooks->thread_resume(thread->context);
++	void* context = thread->context;
++	dtape_hooks->thread_resume(context);
++	/* START_MUTEX_UNLOCK_DROP_LINK_REF */
++	// the link is off the queue: drop the reference the queue held on its owner
++	// (after the resume, which still reads the owner's context)
++	dtape_thread_release(thread);
++	/* END_MUTEX_UNLOCK_DROP_LINK_REF */
+ 
+ out:
+ 	libsimple_lock_unlock(&mutex->dtape_queue_lock);
+diff --git a/src/thread.cpp b/src/thread.cpp
+index 6576128..d0b3b37 100644
+--- a/src/thread.cpp
++++ b/src/thread.cpp
+@@ -873,6 +873,18 @@ void DarlingServer::Thread::resume() {
+ 	++dsdiag_resume_calls;
+ 	{
+ 		std::unique_lock lock(_rwlock);
++		/* START_RESUME_REFUSE_DEAD */
++		/* contract:
++		 *   in:  _dead - the thread was notified dead (notifyDead), so its wait queues are being torn down
++		 *   out: no scheduling for a dead thread; the caller only removes the link it owns
++		 *   why: the link owner can die while a kernel microthread is parked on its link; resuming it
++		 *        would schedule doWork on a thread whose duct-taped context may already be released
++		 */
++		if (_dead) {
++			++dsdiag_resume_flag_dropped;
++			return;
++		}
++		/* END_RESUME_REFUSE_DEAD */
+ 		if (!_suspended) {
+ 			// The thread is running and has not suspended yet. Remember the wakeup (under the same lock that
+ 			// suspend() takes to set _suspended) so the upcoming suspend() does not park forever.
+@@ -1801,12 +1813,22 @@ void DarlingServer::Thread::notifyDead() {
+ 		threadLog.info() << *this << ": thread dying" << threadLog.endLog;
+ 		_dead = true;
+ 
+-		if (!_activeCall) {
+-			// if we have no active call, we won't ever need to run again,
++		/* START_NOTIFY_DEAD_KEEP_PARKED */
++		/* contract:
++		 *   in:  _activeCall - the call the thread is running; _suspended - it is parked on a wait queue
++		 *   out: released here only when the thread can never run again: no active call AND not parked;
++		 *        a parked thread keeps its dtape context (and its queued link) until it returns on its own
++		 *   why: interrupt-replay can leave a parked thread with _activeCall == nullptr; releasing it frees
++		 *        the dtape thread together with the link the queue still holds, and the unlock/signal that
++		 *        removes that link then works on freed memory (UAF)
++		 */
++		if (!_activeCall && !_suspended) {
++			// if we have no active call and we are not parked, we won't ever need to run again,
+ 			// so set `_terminating` to make sure that doesn't happen
+ 			_terminating = true;
+ 			canRelease = true;
+ 		}
++		/* END_NOTIFY_DEAD_KEEP_PARKED */
+ 	}
+ 
+ 	// keep ourselves alive until the duct-taped context is done
