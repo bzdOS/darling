@@ -299,6 +299,46 @@ submodule_readable_precheck() {
 }
 # END_RESTORE_READABLE_PRECHECK
 
+# START_RESTORE_ARCHIVE_PRECHECK
+# snapshot_archive_precheck: refuse BEFORE any modification when the snapshot
+# archive of a record restore would unpack does not match the lock's sha256.
+# The archive was checked only at the unpack point, after gitdir repair and
+# after earlier records were already overwritten, and a mismatch only warned
+# (then fell back to a git reset or FAILed far from the cause): a stale cache
+# failed a whole layer build that was not the branch's fault. An honest
+# refusal changes nothing, so the tree stays as it was. Also decides
+# needs_restore once per record; restore_snapshots reuses NEEDS_RESTORE
+# instead of walking every tree a second time. returns 0 when every selected
+# stale record has a matching archive (or no archive dir/tar), 1 with a
+# "REFUSE ..." line otherwise.
+snapshot_archive_precheck() {
+	local name gitlink asha nfiles d a tarsha
+	NEEDS_RESTORE=""
+	[ -f "$LOCK" ] || return 0
+	while read -r name gitlink asha nfiles; do
+		case "$name" in ''|'#'*) continue ;; esac
+		name_selected "$name" || continue
+		d="$EXT/$name"
+		if [ -d "$d" ] && [ -n "$(find "$d" -mindepth 1 -maxdepth 1 ! -name .git | head -1)" ] \
+			&& tree_sums_ok "$d" "$BF/$name.files.sha256"; then
+			continue
+		fi
+		if [ -n "${SUBMODULE_SNAPSHOT_DIR:-}" ]; then
+			a="$SUBMODULE_SNAPSHOT_DIR/$name.tar"
+			if [ -f "$a" ]; then
+				tarsha=$(sha "$a")
+				if [ "$tarsha" != "$asha" ]; then
+					echo "REFUSE stale snapshot archive $name: lock $asha != $tarsha ($a) — regenerate with gen-submodule-snapshots.sh"
+					return 1
+				fi
+			fi
+		fi
+		NEEDS_RESTORE="$NEEDS_RESTORE $name"
+	done < "$LOCK"
+	return 0
+}
+# END_RESTORE_ARCHIVE_PRECHECK
+
 # restore_nested_submodules: recursively restore nested submodules (gitdir repair + reset to pinned commit)
 # No snapshot archives for nested submodules - only git reset to the recorded gitlink.
 restore_nested_submodules() {
@@ -404,6 +444,9 @@ restore_snapshots() {
 	rc=0
 	# refuse before touching anything when a submodule we would restore is unreadable
 	submodule_readable_precheck || return 1
+	# ... or when its snapshot archive no longer matches the lock. This also decides
+	# needs_restore once, before gitdir repair; the loop below reuses the result.
+	snapshot_archive_precheck || return 1
 	# Run gitdir repair before snapshot restore (idempotent)
 	gitdir_repair
 	submodule_gitdir_guard || rc=1
@@ -419,13 +462,13 @@ restore_snapshots() {
 	name_selected "$name" || continue
 	d="$EXT/$name"
 	[ -d "$d" ] || mkdir -p "$d" || { echo "FAIL $name (cannot create $d)"; rc=1; continue; }
-	# Freshness: restore when empty OR when existing content differs from the lock's expected sums
+	# START_RESTORE_NEEDS_REUSE
+	# needs_restore was decided by snapshot_archive_precheck before gitdir repair
+	# (it also refused a stale archive already); reuse it instead of walking the
+	# tree a second time.
 	needs_restore=0
-	if [ -z "$(find "$d" -mindepth 1 -maxdepth 1 ! -name .git | head -1)" ]; then
-		needs_restore=1
-	elif ! tree_sums_ok "$d" "$BF/$name.files.sha256"; then
-		needs_restore=1
-	fi
+	case " $NEEDS_RESTORE " in *" $name "*) needs_restore=1 ;; esac
+	# END_RESTORE_NEEDS_REUSE
 	if [ "$needs_restore" = "1" ]; then
 		restored=0
 		# 1) Preferred: verified offline snapshot tar (original restore path)
