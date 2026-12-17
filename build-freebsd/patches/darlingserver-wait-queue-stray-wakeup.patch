@@ -1,33 +1,53 @@
 diff --git a/duct-tape/internal-include/darlingserver/duct-tape/locks.h b/duct-tape/internal-include/darlingserver/duct-tape/locks.h
-index 349a9fa..affd033 100644
+index 349a9fa..05d982f 100644
 --- a/duct-tape/internal-include/darlingserver/duct-tape/locks.h
 +++ b/duct-tape/internal-include/darlingserver/duct-tape/locks.h
-@@ -1,6 +1,7 @@
+@@ -1,6 +1,9 @@
  #ifndef _DARLINGSERVER_DUCT_TAPE_LOCKS_H_
  #define _DARLINGSERVER_DUCT_TAPE_LOCKS_H_
  
++/* START_MUTEX_LINK_QUEUED_INCLUDE */
 +#include <stdbool.h>
++/* END_MUTEX_LINK_QUEUED_INCLUDE */
  #include <stdint.h>
  #include <sys/queue.h>
  
-@@ -8,6 +9,8 @@
+@@ -8,6 +11,17 @@
  
  typedef struct dtape_mutex_link {
  	TAILQ_ENTRY(dtape_mutex_link) link;
++	/* START_MUTEX_LINK_QUEUED */
++	/* contract:
++	 *   in:  queued - whether this link is on a wait queue at this moment
++	 *   out: read and written only under the lock of the queue that holds the link
++	 *   why: a waiter resumed by thread_release() or a remembered wakeup returns from
++	 *        thread_suspend with its link still queued; inserted again it makes the
++	 *        TAILQ cyclic (next=prev=self) and dtape_condvar_signal spins forever
++	 */
 +	// true while the link is on a wait queue; protected by the lock of that queue
 +	bool queued;
++	/* END_MUTEX_LINK_QUEUED */
  } dtape_mutex_link_t;
  
  typedef TAILQ_HEAD(dtape_mutex_head, dtape_mutex_link) dtape_mutex_head_t;
 diff --git a/duct-tape/src/condvar.c b/duct-tape/src/condvar.c
-index e7c482a..a5a173b 100644
+index e7c482a..15cbf97 100644
 --- a/duct-tape/src/condvar.c
 +++ b/duct-tape/src/condvar.c
-@@ -54,38 +54,41 @@ void dtape_condvar_init(dtape_condvar_t* condvar) {
+@@ -54,38 +54,51 @@ void dtape_condvar_init(dtape_condvar_t* condvar) {
  };
  
  void dtape_condvar_signal(dtape_condvar_t* condvar, size_t count) {
 -	// detach the waiters under the queue lock and resume them after unlocking it:
++	/* START_CONDVAR_SIGNAL_RESUME_OUTSIDE_LOCK */
++	/* contract:
++	 *   in:  condvar - the condition variable; count - how many waiters to wake
++	 *   out: up to count of the waiters queued at entry are resumed one at a time, each
++	 *        after the queue lock is dropped; the link is off the queue when resumed
++	 *   why: thread_resume runs the server's scheduling code (other locks, a microthread)
++	 *        and resuming under the queue lock deadlocks; a detached link kept on a private
++	 *        wake list races a waiter that re-queues itself once the lock is dropped
++	 */
 +	// resume each waiter after unlocking the queue lock:
  	// thread_resume runs the server's scheduling code, which takes other locks and may
  	// run a microthread, and a resumed waiter that re-enters this condvar (or whose
@@ -80,20 +100,31 @@ index e7c482a..a5a173b 100644
  	}
 +
 +	libsimple_lock_unlock(&condvar->queue_lock);
++	/* END_CONDVAR_SIGNAL_RESUME_OUTSIDE_LOCK */
  };
  
  void dtape_condvar_wait(dtape_condvar_t* condvar, dtape_mutex_t* mutex) {
-@@ -102,12 +105,22 @@ void dtape_condvar_wait(dtape_condvar_t* condvar, dtape_mutex_t* mutex) {
+@@ -102,12 +115,33 @@ void dtape_condvar_wait(dtape_condvar_t* condvar, dtape_mutex_t* mutex) {
  	// add ourselves to the wait queue
  	condvar_guard_check("wait-insert-pre", condvar, &condvar->queue_head, &thread->mutex_link);
  	TAILQ_INSERT_TAIL(&condvar->queue_head, &thread->mutex_link, link);
++	/* START_CONDVAR_WAIT_MARK_QUEUED */
 +	thread->mutex_link.queued = true;
++	/* END_CONDVAR_WAIT_MARK_QUEUED */
  	condvar_guard_check("wait-insert", condvar, &condvar->queue_head, &thread->mutex_link);
  
  	// now let's suspend ourselves to wait;
  	// this also drops the queue lock.
  	dtape_hooks->thread_suspend(thread->context, NULL, NULL, &condvar->queue_lock);
  
++	/* START_CONDVAR_WAIT_DROP_OWN_NODE */
++	/* contract:
++	 *   in:  thread - the waiter that just returned from thread_suspend
++	 *   out: a link still queued (the resume was not a signal: thread_release(), a
++	 *        remembered wakeup) is removed from the condvar queue and queued is cleared
++	 *   why: the link is reused by the mutex below and by the caller's next wait; left
++	 *        queued it is inserted twice and the queue turns cyclic
++	 */
 +	// thread_suspend also returns for a resume that was not a signal (thread_release(), a remembered wakeup);
 +	// we're still on the queue then. leave it before our link is used again: by the mutex below or by the caller's next wait.
 +	libsimple_lock_lock(&condvar->queue_lock);
@@ -102,53 +133,69 @@ index e7c482a..a5a173b 100644
 +		thread->mutex_link.queued = false;
 +	}
 +	libsimple_lock_unlock(&condvar->queue_lock);
++	/* END_CONDVAR_WAIT_DROP_OWN_NODE */
 +
  	// we've been awoken; reacquire the mutex
  	dtape_mutex_lock(mutex);
  };
 diff --git a/duct-tape/src/locks.c b/duct-tape/src/locks.c
-index 69bdf24..0496d5c 100644
+index 69bdf24..48c0d80 100644
 --- a/duct-tape/src/locks.c
 +++ b/duct-tape/src/locks.c
-@@ -77,6 +77,13 @@ void dtape_mutex_lock(dtape_mutex_t* mutex) {
+@@ -77,6 +77,22 @@ void dtape_mutex_lock(dtape_mutex_t* mutex) {
  	while (true) {
  		libsimple_lock_lock(&mutex->dtape_queue_lock);
  
++		/* START_MUTEX_LOCK_DROP_STALE */
++		/* contract:
++		 *   in:  thread - the microthread back at the top of the wait loop
++		 *   out: a link left queued by a resume that was not ours is removed from the
++		 *        mutex queue and queued is cleared, under the queue lock
++		 *   why: thread_suspend also returns for thread_release() or a remembered wakeup
++		 *        and nobody dequeued us then; inserting the same link again corrupts the queue
++		 */
 +		// thread_suspend also returns for a resume that was not ours (thread_release(), a remembered wakeup);
 +		// nobody dequeued us then, and inserting the same link again would corrupt the queue.
 +		if (thread->mutex_link.queued) {
 +			TAILQ_REMOVE(&mutex->dtape_queue_head, &thread->mutex_link, link);
 +			thread->mutex_link.queued = false;
 +		}
++		/* END_MUTEX_LOCK_DROP_STALE */
 +
  		if (mutex->dtape_owner == 0 || mutex->dtape_owner == (uintptr_t)xthread) {
  			// lock successfully acquired
  			mutex->dtape_owner = (uintptr_t)xthread;
-@@ -87,6 +94,7 @@ void dtape_mutex_lock(dtape_mutex_t* mutex) {
+@@ -87,6 +103,9 @@ void dtape_mutex_lock(dtape_mutex_t* mutex) {
  
  		// lock not acquired; let's wait
  		TAILQ_INSERT_TAIL(&mutex->dtape_queue_head, &thread->mutex_link, link);
++		/* START_MUTEX_LOCK_MARK_QUEUED */
 +		thread->mutex_link.queued = true;
++		/* END_MUTEX_LOCK_MARK_QUEUED */
  
  		// this call drops the lock
  		dtape_hooks->thread_suspend(thread->context, NULL, NULL, &mutex->dtape_queue_lock);
-@@ -149,6 +157,7 @@ void dtape_mutex_unlock(dtape_mutex_t* mutex) {
+@@ -149,6 +168,9 @@ void dtape_mutex_unlock(dtape_mutex_t* mutex) {
  	// contended case
  	// one or more microthreads are waiting; wake the oldest waiter (the one at the head of queue).
  	TAILQ_REMOVE(&mutex->dtape_queue_head, link, link);
++	/* START_MUTEX_UNLOCK_CLEAR_QUEUED */
 +	link->queued = false;
++	/* END_MUTEX_UNLOCK_CLEAR_QUEUED */
  	dtape_thread_t* thread = __container_of(link, dtape_thread_t, mutex_link);
  	dtape_hooks->thread_resume(thread->context);
  
 diff --git a/duct-tape/src/thread.c b/duct-tape/src/thread.c
-index f582162..116bf0e 100644
+index f582162..dce1f8e 100644
 --- a/duct-tape/src/thread.c
 +++ b/duct-tape/src/thread.c
-@@ -52,6 +52,7 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
+@@ -52,6 +52,9 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
  	}
  
  	thread->context = context;
++	/* START_THREAD_CREATE_LINK_INIT */
 +	thread->mutex_link.queued = false;
++	/* END_THREAD_CREATE_LINK_INIT */
  	thread->processing_signal = false;
  	thread->name = NULL;
  	thread->waiting_suspended = false;
