@@ -434,19 +434,23 @@ LEAD=${CHROME_SR_DUMP_LEAD:-40}
 DUMPED=0
 SEGVP=""
 # START_CARRIER_PICK
-# Contract: carrier_pick DSDDUMP_FILE WRAPPER_PID [SERVER_PID] -> one line
+# Contract: carrier_pick DSDDUMP_FILE WRAPPER_PID [SERVER_PID] [RUN_PID] -> one line
 #   "pid source threads dsdump=<agree|disagree|absent>" on stdout.
 #   The pid comes from the LIVE process tree, never from the registry dump: ps gives pid/ppid/nlwp,
-#   the descendants of the wrapper are walked, and the wrapper itself, the dserver and every
-#   darlingserver process are not candidates; the descendant with the most threads is the carrier
-#   (source=proc-tree). This is what makes the pick independent of lldb: attaching to the dserver can
-#   time out (timeout -k 5 30) and leave a 0-byte dump, and the browser pid must survive that.
+#   and the walk starts from the run's reaper (the timeout process found under RUN_PID, which holds
+#   the guest helpers once the wrapper dies) and from the wrapper while it lives; the roots, the
+#   dserver and every darlingserver process are not candidates; the descendant with the most threads
+#   is the carrier (source=proc-tree). This is what makes the pick independent of lldb: attaching to
+#   the dserver can time out (timeout -k 5 30) and leave a 0-byte dump, and the browser pid must
+#   survive that. The GUEST-EXEC wrapper is not a root by itself: after its guest tree is orphaned
+#   it is dead while the reaper still holds live mldr processes.
 #   The registry is a cross-check only: dsdump=agree when its busiest pid is the one picked,
 #   disagree when it names another live pid, absent when the dump is empty.
 #   No live descendant: the registry's busiest live pid (source=dsdump-registry), else the wrapper
-#   (source=wrapper-fallback) - the caller always snapshots something and says plainly what it was.
+#   (source=wrapper-fallback, or wrapper-fallback-dead when the wrapper is gone: a dead pid is
+#   named, never attached to) - the caller always says plainly what it was.
 carrier_pick() {
-	_f=$1; _w=${2:-}; _s=${3:-}
+	_f=$1; _w=${2:-}; _s=${3:-}; _r=${4:-}
 	_reg=""
 	if [ -s "$_f" ]; then
 		_reg=$(awk '
@@ -462,20 +466,42 @@ carrier_pick() {
 			}
 			END { for (p in cnt) print p, cnt[p], run[p] + 0 }' "$_f" | sort -k2,2nr -k3,3nr -k1,1n | awk 'NR == 1 { print $1 }')
 	fi
-	if [ -n "$_w" ]; then
-		_cand=$(ps -axo pid,ppid,nlwp,comm 2>/dev/null | awk -v root="$_w" -v srv="$_s" '
+	# One process table for the whole pick: roots are the timeout processes under the
+	# run subshell (the reaper that receives orphaned guest processes) and the wrapper
+	# while it is alive. ps gives pid/ppid/nlwp/comm by fact, not a guessed ancestry.
+	_ps=$(ps -axo pid,ppid,nlwp,comm 2>/dev/null)
+	_roots=$(printf '%s\n' "$_ps" | awk -v w="$_w" -v r="$_r" '
+		$1 ~ /^[0-9]+$/ { par[$1] = $2; com[$1] = $4; alive[$1] = 1 }
+		END {
+			if (r != "" && (r in alive)) {
+				desc[r] = 1
+				do {
+					ch = 0
+					for (p in par) if (!(p in desc) && (par[p] in desc)) { desc[p] = 1; ch = 1 }
+				} while (ch)
+				for (p in desc) if (com[p] == "timeout") print p
+			}
+			if (w != "" && (w in alive)) print w
+		}' | tr '\n' ' ')
+	_cand=""
+	if [ -n "$_roots" ]; then
+		_cand=$(printf '%s\n' "$_ps" | awk -v srv="$_s" -v roots="$_roots" '
 			$1 ~ /^[0-9]+$/ { par[$1] = $2; thr[$1] = $3; com[$1] = $4 }
 			END {
-				desc[root] = 1
+				n = split(roots, rl, " ")
+				for (i = 1; i <= n; i++) if (rl[i] != "") root[rl[i]] = 1
+				for (p in root) desc[p] = 1
 				do {
 					ch = 0
 					for (p in par) if (!(p in desc) && (par[p] in desc)) { desc[p] = 1; ch = 1 }
 				} while (ch)
 				for (p in desc) {
-					if (p == root || p == srv || com[p] ~ /darlingserver/) continue
+					if (p in root || p == srv || com[p] ~ /darlingserver/) continue
 					print p, thr[p] + 0
 				}
 			}' | sort -k2,2nr -k1,1n)
+	fi
+	if [ -n "$_cand" ]; then
 		while read -r _p _n; do
 			[ -n "$_p" ] || continue
 			ps -p "$_p" >/dev/null 2>&1 || continue
@@ -493,7 +519,13 @@ EOF
 		echo "$_reg dsdump-registry 0 dsdump=agree"
 		return 0
 	fi
-	[ -n "$_w" ] && echo "$_w wrapper-fallback 0 dsdump=absent"
+	if [ -n "$_w" ]; then
+		if ps -p "$_w" >/dev/null 2>&1; then
+			echo "$_w wrapper-fallback 0 dsdump=absent"
+		else
+			echo "$_w wrapper-fallback-dead 0 dsdump=absent"
+		fi
+	fi
 }
 # END_CARRIER_PICK
 # CHROME_SR_SEGV=1: once the launcher logs GUEST-EXEC pid=, guest-segv-catch.sh attaches to that pid (dtrace probe on that pid; no ptrace) and writes <log base>-segv.txt ending in a SEGV-VERDICT line. Off by default; the guest is otherwise unchanged.
@@ -516,12 +548,15 @@ while kill -0 $BGP 2>/dev/null; do
 		# pid=N threads=M wrapper=W" and then the snapshot of that pid, so the reader can tell the carrier
 		# from the wrapper without cross-checking the registry by hand.
 		# The snapshot goes FIRST: it is the evidence and must not sit behind a dserver attach that can hang.
-		_cp=$(carrier_pick "" "$WPID" "$SPID")
+		_cp=$(carrier_pick "" "$WPID" "$SPID" "$BGP")
 		GPID=${_cp%% *}; _cp=${_cp#* }; GSRC=${_cp%% *}; _cp=${_cp#* }; GTHR=${_cp%% *}; GDS=${_cp#* }; GDS=${GDS#dsdump=}
 		echo "GUEST-PID source=$GSRC pid=${GPID:-none} threads=${GTHR:-0} wrapper=${WPID:-none}" >> "$LOG"
 		if [ -n "$GPID" ]; then
 			{ echo "GUEST-PID source=$GSRC pid=$GPID threads=${GTHR:-0} wrapper=${WPID:-none}"
-			  $SUDO timeout -k 5 30 sh "${CHROME_SR_GUESTSNAP:-$DDIR/guest-threads-snapshot.sh}" "$GPID" "$LOG"; } > "$BASE-guest.txt" 2>&1
+			  case "$GSRC" in
+			  *-dead) echo "GUEST-SNAP-SKIP pid=$GPID source=$GSRC (dead pid is never attached)";;
+			  *) $SUDO timeout -k 5 30 sh "${CHROME_SR_GUESTSNAP:-$DDIR/guest-threads-snapshot.sh}" "$GPID" "$LOG";;
+			  esac; } > "$BASE-guest.txt" 2>&1
 		fi
 		# attach-pid guard: liveness check at attach time via proc-tree (same source
 		# as GUEST-PID V1). If SPID is not alive or not a darlingserver, re-resolve
@@ -544,7 +579,7 @@ while kill -0 $BGP 2>/dev/null; do
 		else
 			$SUDO timeout -k 5 30 sh "${CHROME_SR_DSDUMP:-$DDIR/ds-microthreads-dump.sh}" "$_ATTACH_PID" > "$BASE-dsdump.txt" 2>&1
 		fi
-		_cp=$(carrier_pick "$BASE-dsdump.txt" "$WPID" "$_ATTACH_PID")
+		_cp=$(carrier_pick "$BASE-dsdump.txt" "$WPID" "$_ATTACH_PID" "$BGP")
 		_tp=${_cp%% *}; _reg=${_cp##*dsdump=}
 		echo "DSDUMP-CHECK registry=$([ -s "$BASE-dsdump.txt" ] && echo present || echo empty) tree=$_tp carrier=${GPID:-none} dsdump=$_reg attachpid=${_ATTACH_PID:-stale}" >> "$LOG"
 		# END_CARRIER_DUMP

@@ -75,9 +75,12 @@ if [ "$1" = "--dump-selftest" ]; then
 	W=$(cd "$(dirname "$0")" && pwd)
 	: "${DARLING_SRC_DIR:=$(cd "$W/.." && pwd)}"; export DARLING_SRC_DIR
 	TD=$(mktemp -d "${TMPDIR:-/tmp}/dump-selftest.XXXXXX") || exit 1
+	# the fake server must carry the real server's comm: the attach guard accepts only a
+	# darlingserver-named pid (a "sleep" was refused and the dsdump checks never ran)
+	cp /bin/sleep "$TD/darlingserver" && chmod 755 "$TD/darlingserver"
 	cat > "$TD/launch" <<'FAKE'
 #!/bin/sh
-sleep 600 &
+"$(dirname "$0")/darlingserver" 600 &
 SP=$!
 trap 'kill $SP 2>/dev/null; exit 143' TERM
 mkdir -p "$DARLING_PREFIX/private/var/log"
@@ -93,6 +96,9 @@ CP=$!
 # (like a guest helper whose parent dies); timeout must still reap it
 ( trap "" TERM; exec sleep 600 ) &
 echo "$SP $$ $! $CP" > "$FAKE_PIDS"
+# FAKE_ORPHAN=1: the wrapper dies right away, like the r29 launcher; its children are
+# reparented to the timeout reaper, which is then the only live root of the tree
+[ "${FAKE_ORPHAN:-0}" = 1 ] && exit 0
 while :; do sleep 1; done
 FAKE
 	cat > "$TD/dsdump" <<FAKE
@@ -120,11 +126,11 @@ FAKE
 	mkdir -p "$TD/xdg"
 	ok=1; why=""
 	chk() { eval "$1" || { ok=0; why="$why [$2]"; }; }
-	_run() { # prefix dsdump-script
+	_run() { # prefix dsdump-script [extra NAME=val]
 		( DARLING_BUILD_DIR="$TD" DARLING_OVERLAY=/nonexistent CHROME_APP=/nonexistent XDG_RUNTIME_DIR="$TD/xdg" WAYLAND_DISPLAY=w \
 		  CHROME_ARGS=x CORE_DIR= CHROME_LOG_PREFIX=chrome-sr CHROME_SR_LAUNCH="$TD/launch" CHROME_SR_DSDUMP="$2" \
 		  CHROME_SR_GUESTSNAP="$TD/guest" CHROME_SR_DUMP_LEAD=4 CHROME_SR_SERVER_LOG=debug \
-		  sh "$W/chrome-wl-run.sh" "$1" 8 FAKE_PIDS="$TD/pids" FAKE_CALLS="$TD/calls" >/dev/null 2>&1 )
+		  sh "$W/chrome-wl-run.sh" "$1" 8 FAKE_PIDS="$TD/pids" FAKE_CALLS="$TD/calls" $3 >/dev/null 2>&1 )
 	}
 	_run st1 "$TD/dsdump"
 	SP=$(cut -d' ' -f1 "$TD/pids"); GP=$(cut -d' ' -f2 "$TD/pids"); OP=$(cut -d' ' -f3 "$TD/pids"); CP=$(cut -d' ' -f4 "$TD/pids")
@@ -151,9 +157,19 @@ FAKE
 	chk 'grep -Eq "^GUEST-PID source=proc-tree pid=$CP2 threads=[2-9][0-9]*" "$L2"' carrier-no-registry
 	chk 'grep -q "DSDUMP-CHECK registry=empty .*dsdump=absent" "$L2"' dsdump-absent
 	chk '[ "$(grep -c "^guest called" "$TD/calls")" = 1 ] && grep -q "^guest called pid=$CP2 " "$TD/calls"' guest-called-no-registry
-	kill -9 "$CP" "$CP2" 2>/dev/null
-	sudo -n kill -9 "$SP" "$SP2" 2>/dev/null; sudo -n rm -rf "$TD"
-	if [ $ok -eq 1 ]; then echo "DUMP-SELFTEST pass (rc=124 server=$SP wrapper=$GP carrier=$CP from proc-tree with registry agree; empty registry still carrier=$CP2; outputs and dserver.log saved)"; exit 0; fi
+	# third run: the wrapper is DEAD and its children hang off the timeout reaper (the r29 shape);
+	# the pick must walk from the reaper, not print the dead wrapper
+	: > "$TD/calls"
+	_run st3 "$TD/dsdump" FAKE_ORPHAN=1
+	SP3=$(cut -d' ' -f1 "$TD/pids"); GP3=$(cut -d' ' -f2 "$TD/pids"); CP3=$(cut -d' ' -f4 "$TD/pids")
+	L3=$TD/chrome-sr-st3.log
+	chk '[ -n "$CP3" ] && [ "$CP3" != "$GP3" ] && ! ps -p "$GP3" >/dev/null 2>&1' wrapper-dead
+	chk 'grep -Eq "^GUEST-PID source=proc-tree pid=$CP3 threads=[2-9][0-9]*" "$L3"' carrier-from-reaper
+	chk '! grep -q "source=wrapper-fallback" "$L3"' no-dead-fallback
+	chk 'grep -q "^WRAPPER_RC=124" "$L3"' rc124-reaper
+	kill -9 "$CP" "$CP2" "$CP3" 2>/dev/null
+	sudo -n kill -9 "$SP" "$SP2" "$SP3" 2>/dev/null; sudo -n rm -rf "$TD"
+	if [ $ok -eq 1 ]; then echo "DUMP-SELFTEST pass (rc=124 server=$SP wrapper=$GP carrier=$CP from proc-tree with registry agree; empty registry still carrier=$CP2; orphaned tree picks carrier=$CP3 from the reaper; outputs and dserver.log saved)"; exit 0; fi
 	echo "DUMP-SELFTEST fail:$why"; exit 1
 fi
 # exclusive run lock: one probe/Chrome run at a time; nested calls (DARLING_LOCK_HELD) do not re-lock

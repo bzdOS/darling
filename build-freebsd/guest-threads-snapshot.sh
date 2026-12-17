@@ -11,6 +11,15 @@
 # Needs root (sudo) to attach. Exit 0 if at least one thread was dumped.
 PID="${1:?usage: guest-threads-snapshot.sh PID LOG}"; LOG="${2:?}"
 [ -r "$LOG" ] || { echo "unreadable $LOG" >&2; exit 2; }
+# START_SNAPSHOT_LIVENESS
+# Contract: outside CORE mode the snapshot attaches only to a LIVE pid. A pid kill -0 cannot
+# reach (or a zombie) is refused with one line and exit 1: lldb on a dead pid only answers
+# "Cannot get process architecture", which reads like a tool failure instead of a dead pid.
+if [ -z "${CORE:-}" ] && { ! kill -0 "$PID" 2>/dev/null || [ "$(ps -o stat= -p "$PID" 2>/dev/null | cut -c1)" = Z ]; }; then
+	echo "SNAPSHOT pid=$PID not alive (attach skipped)"
+	exit 1
+fi
+# END_SNAPSHOT_LIVENESS
 DEPTH=${DEPTH:-40}
 T=$(mktemp -t gts) || exit 2
 trap 'rm -f "$T" "$T.k"' EXIT

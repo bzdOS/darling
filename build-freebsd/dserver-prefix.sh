@@ -13,7 +13,16 @@ dsp_reap() {
 	_p=$DARLING_PREFIX
 	_i=0
 	while :; do
-		_pids=$(ps -axww -o pid,command | awk -v k="darlingserver $_p " 'index($0,k){printf "%s ",$1}')
+		# START_DSP_PIDMATCH
+		# Contract: the server is matched by its own argv - argv[0] ends in darlingserver and
+		# the prefix is one of its arguments. A plain substring match on the whole command line
+		# also matches this very awk (its -v k=darlingserver <prefix> is in the ps line), so the
+		# loop never saw an empty list: every run spun 600 x 0.1s and kept its prefix.
+		_pids=$(ps -axww -o pid,command | awk -v k="$_p" '
+			$2 ~ /(^|\/)darlingserver$/ {
+				for (i = 3; i <= NF; i++) if ($i == k) { printf "%s ", $1; break }
+			}')
+		# END_DSP_PIDMATCH
 		[ -n "$_pids" ] || break
 		[ $_i -lt 600 ] || { echo "dsp_reap: server pids $_pids for $_p still alive, prefix kept"; return 1; }
 		/usr/local/bin/sudo -n kill -9 $_pids 2>/dev/null
