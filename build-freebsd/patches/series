@@ -239,3 +239,12 @@ darlingserver darlingserver-condvar-wake-outside-lock.patch
 # (op, condvar, tid, next, prev, head.last) and sets a one-shot flag. Log only, no
 # behaviour change. Applies to gitlink ed31b2d6 after darlingserver-condvar-wake-outside-lock.patch.
 darlingserver darlingserver-condvar-corrupt-guard.patch
+
+# darlingserver-wait-queue-stray-wakeup.patch: a waiter resumed by thread_release() or a
+# remembered wakeup returns from thread_suspend with its mutex_link still on the wait queue;
+# dtape_condvar_wait and dtape_mutex_lock then inserted the same link again, turning the queue
+# cyclic (next=prev=self) and spinning signal forever. Tracks on-queue state with a queued
+# flag, removes the waiter's own node after suspend, and resumes signal waiters one at a time
+# with the queue lock dropped around each resume. Applies to gitlink ed31b2d6 after
+# darlingserver-condvar-corrupt-guard.patch.
+darlingserver darlingserver-wait-queue-stray-wakeup.patch
