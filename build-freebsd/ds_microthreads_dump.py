@@ -133,6 +133,103 @@ def _rd64(proc, addr):
     v = proc.ReadUnsignedFromMemory(addr, 8, err)
     return v if err.Success() else None
 
+def _rd32(proc, addr):
+    b = _mem(proc, addr, 4)
+    return int.from_bytes(b, "little") if b else None
+
+# START_TAILQ_WALK
+# Contract: tailq_walk PROC HEAD MAXN -> dict
+#   Walks one FreeBSD TAILQ read-only from its head address HEAD (tqh_first@0, tqh_last@8; a node is
+#   tqe_next@0, tqe_prev@8). Checks every node: readable, not seen before (a cycle is reported with its
+#   address), tqe_prev equal to the address it was linked from (the head's tqh_first for the first node),
+#   and at the end that tqh_last is reachable (== tqh_first field of the last node, the head when empty).
+#   At most MAXN nodes are followed. Returns {"first","last","len","nodes","cycle_at","bad_prev",
+#   "unreadable","last_ok"}; nothing is written to the target.
+def tailq_walk(proc, head, maxn=4096):
+    res = {"first": 0, "last": 0, "len": 0, "nodes": [], "cycle_at": None, "bad_prev": None,
+           "unreadable": None, "last_ok": None}
+    first = _rd64(proc, head)
+    last = _rd64(proc, head + 8)
+    if first is None or last is None:
+        res["unreadable"] = head
+        return res
+    res["first"] = first
+    res["last"] = last
+    cur = first
+    prev_expected = head
+    seen = set()
+    while cur:
+        if cur in seen:
+            res["cycle_at"] = cur
+            break
+        if len(res["nodes"]) >= maxn:
+            res["cycle_at"] = cur
+            break
+        seen.add(cur)
+        nxt = _rd64(proc, cur)
+        prv = _rd64(proc, cur + 8)
+        if nxt is None or prv is None:
+            res["unreadable"] = cur
+            break
+        if prv != prev_expected and res["bad_prev"] is None:
+            res["bad_prev"] = (cur, prv, prev_expected)
+        res["nodes"].append(cur)
+        prev_expected = cur
+        cur = nxt
+    res["len"] = len(res["nodes"])
+    res["last_ok"] = (res["last"] == prev_expected)
+    return res
+# END_TAILQ_WALK
+
+# START_CONDVAR_COUNT_CHECK
+# Contract: condvar_count_check PROC PRINT QH_OFF NTHREADS -> None
+#   Finds an OS thread stopped in dtape_condvar_signal. Reads `count` twice (frame variable, then
+#   expression evaluation) and walks its condvar queue. While that loop holds queue_lock nobody can
+#   insert, so each iteration removes one node: len_now = len_at_entry - (SIZE_MAX - count). An
+#   implied len_at_entry above the registry size is impossible for an intact queue and says the count
+#   is a stale value; a cycle in the queue says the loop is real. Verdict: CYCLE-PROVEN when the walk
+#   finds a cycle or a broken TAILQ, COUNT-STALE when the implied length exceeds every possible
+#   waiter count, CONSISTENT otherwise. Read-only, no resume.
+def condvar_count_check(proc, P, qh_off=8, nthreads=0):
+    smax = (1 << 64) - 1
+    def read(v):
+        return v.GetValueAsUnsigned() if v and v.IsValid() else None
+    def find():
+        for i in range(proc.GetNumThreads()):
+            th = proc.GetThreadAtIndex(i)
+            f = th.GetFrameAtIndex(0)
+            if "dtape_condvar_signal" in (f.GetFunctionName() or ""):
+                return (th.GetThreadID(), f)
+        return None
+    a = find()
+    if not a:
+        P("count check: no OS thread in dtape_condvar_signal at the snapshot")
+        return
+    ostid, f = a
+    c1 = read(f.FindVariable("count"))
+    c2 = read(f.EvaluateExpression("count"))
+    cv = read(f.FindVariable("condvar")) or 0
+    P("count check: os tid=%d condvar=%#x count#1=%s count#2=%s (two reads)" % (
+        ostid, cv, "?" if c1 is None else "%d (%#x)" % (c1, c1), "?" if c2 is None else "%d (%#x)" % (c2, c2)))
+    if not cv:
+        return
+    w = tailq_walk(proc, cv + qh_off)
+    P("count check: queue len=%d first=%#x last_ok=%s cycle=%s bad_prev=%s" % (
+        w["len"], w["first"], w["last_ok"], w["cycle_at"], w["bad_prev"]))
+    if c1 is None:
+        P("count check: VERDICT no-count")
+        return
+    iters = (smax - c1) & smax
+    implied = w["len"] + iters
+    if w["cycle_at"] is not None or not w["last_ok"] or w["bad_prev"]:
+        verdict = "CYCLE-PROVEN (queue is cyclic/broken: TAILQ_REMOVE cannot drain it)"
+    elif nthreads and implied > nthreads:
+        verdict = "COUNT-STALE (implied waiters at loop entry=%d > threads=%d: an intact queue cannot hold that many; count is not a live counter)" % (implied, nthreads)
+    else:
+        verdict = "CONSISTENT (implied waiters at loop entry=%d)" % implied
+    P("count check: iterations_done=SIZE_MAX-count=%d implied_len_at_entry=%d %s" % (iters, implied, verdict))
+# END_CONDVAR_COUNT_CHECK
+
 def _find_registry(target):
     ty = target.FindFirstType("DarlingServer::Registry<DarlingServer::Thread>")
     sc = target.FindSymbols("DarlingServer::threadRegistry()::registry")
@@ -291,6 +388,7 @@ def dump_psynch(target, proc, info, thread_of_dt, xoff, stacks, P, maxf):
                 tables.append(("pid=%s %s" % (d["pid"], d["exe"]), ph))
     owners = {}
     total = 0
+    rows = []
     for label, tbl in tables:
         if mask is None:
             continue
@@ -322,12 +420,32 @@ def dump_psynch(target, proc, info, thread_of_dt, xoff, stacks, P, maxf):
                     P("kwq %#x [%s] uaddr=%#x img=%s type=%s owner_thread=%#x inqueue=%s iocount=%s pflags=%#x lword=%#x uword=%#x sword=%#x" % (kw, label, addr or 0, img_off(int(mpid.group(1)) if mpid else None, addr or 0), ty, own or 0, inq, io, pf or 0, l or 0, u or 0, s or 0))
                     if own:
                         od = thread_of_dt(own - xoff)
-                        P("   owner: %s" % (("Thread tid=%d nstid=%d pid=%s state=%s dead=%s" % (od["tid"], od["nstid"], od["pid"], "suspended" if od["suspended"] else ("running" if od["running"] else "idle/not-scheduled"), od["dead"])) if od else "NOT IN LIVE THREAD REGISTRY (stale kw_owner reference)"))
+                        P("   owner: %s" % (("Thread tid=%d nstid=%d pid=%s state=%s dead=%s %s saved-stack=%s" % (od["tid"], od["nstid"], od["pid"], "suspended" if od["suspended"] else ("running" if od["running"] else "idle/not-scheduled"), od["dead"], dtape_wait_state(target, od["dt"]), "yes" if stacks.get(od["tid"]) else "no")) if od else "NOT IN LIVE THREAD REGISTRY (stale kw_owner reference)"))
                         if od:
                             owners[od["tid"]] = od
                     P("   waiters: %s" % (" ".join(ws) if ws else "(none)"))
+                    rows.append({"kw": kw, "addr": addr or 0, "mpid": mpid.group(1) if mpid else None,
+                                 "own": own or 0, "ws": ws, "ty": ty, "inq": inq, "io": io})
                 kw = _rd64(proc, kw + o_hash)
     P("(%d kwq scanned across %d tables)" % (total, len(tables)))
+    # START_PSYNCH_OWNER_XCHECK
+    # Contract: psynch_owner_xcheck PRINT INFO ROWS -> None
+    #   For every kwq that had waiters: says whether its owner_thread is recorded, and when it is not (or the
+    #   owner resolves to a thread that is neither running nor parked) lists the idle/not-scheduled threads of
+    #   the same process with no pending/active call and no saved context - the threads that are dead-like or
+    #   finished - with their xnu wait state, so a missing owner can be matched to a dead thread by tid.
+    for r in rows:
+        if not r["ws"]:
+            continue
+        P("xcheck kwq %#x uaddr=%#x type=%s owner_thread=%#x waiters=%s" % (r["kw"], r["addr"], r["ty"], r["own"], " ".join(r["ws"])))
+        if r["own"]:
+            continue
+        cands = [d for d in info if str(d["pid"]) == str(r["mpid"])
+                 and not d["suspended"] and not d["running"] and not d["pending"] and not d["active"]
+                 and not stacks.get(d["tid"])]
+        P("   owner absent: %d dead-like thread(s) of pid=%s (idle/not-scheduled, no pending/active call, no saved context): %s" % (
+            len(cands), r["mpid"], " ".join("tid=%d %s" % (d["tid"], dtape_wait_state(target, d["dt"])) for d in sorted(cands, key=lambda x: x["tid"])) or "(none)"))
+    # END_PSYNCH_OWNER_XCHECK
     for tid, od in sorted(owners.items()):
         P("owner tid=%d: state=%s defer=%d term=%s" % (tid, "suspended" if od["suspended"] else ("running" if od["running"] else "idle"), od["defer"], od["term"]))
         for i, (a, s) in enumerate(stacks.get(tid) or []):
@@ -499,6 +617,9 @@ def dsdump(debugger, command, result, internal_dict):
         return None
     mq_off = off(mt, "dtape_queue_head") if mt.IsValid() else None
     cq_off = off(cvt, "queue_head") if cvt.IsValid() else None
+    cv_off = off(dtt, "suspension_condvar") if dtt.IsValid() else None
+    qh_off = off(cvt, "queue_head") if cvt.IsValid() else None
+    ql_off = off(cvt, "queue_lock") if cvt.IsValid() else None
     info = []
     for tp in threads:
         th = tp.Dereference() if tp.GetType().IsPointerType() else tp
@@ -602,6 +723,52 @@ def dsdump(debugger, command, result, internal_dict):
         else:
             P("    (no saved microthread context: %s)" % ("running now" if d["running"] else "not parked"))
         P("")
+    # START_SUSPENSION_CONDVAR_CHECK
+    # Contract: for every registered thread, its own suspension_condvar is walked read-only: the queue head
+    #   is read twice (stability), the TAILQ invariants are checked by tailq_walk, every queue node is mapped
+    #   back to its Thread, a node linked twice or a thread queued while not in dtape_condvar_wait is flagged,
+    #   and the queue length is compared with the number of threads actually parked in dtape_condvar_wait.
+    P("--- suspension_condvar per thread (queue head read twice, TAILQ invariants) ---")
+    cvwaiters = set()
+    for d in info:
+        if any("dtape_condvar_wait" in s for a, s in (stacks.get(d["tid"]) or [])):
+            cvwaiters.add(d["tid"])
+    if cv_off is None or qh_off is None or ql_off is None:
+        P("  (dtape_thread/dtape_condvar debug info incomplete: cv_off=%s qh_off=%s ql_off=%s)" % (cv_off, qh_off, ql_off))
+    else:
+        for d in sorted(info, key=lambda x: x["tid"]):
+            if not d["dt"]:
+                continue
+            cv = d["dt"] + cv_off
+            qh = cv + qh_off
+            h1 = _rd64(proc, qh); h2 = _rd64(proc, qh)
+            l1 = _rd64(proc, qh + 8); l2 = _rd64(proc, qh + 8)
+            lock = _rd32(proc, cv + ql_off)
+            w = tailq_walk(proc, qh)
+            ntids = []; dup = []; notwait = []; seen_t = set()
+            for node in w["nodes"]:
+                td = thread_of_dt(node - mlink_off) if mlink_off else None
+                if td is None:
+                    ntids.append("?%#x" % node); continue
+                ntids.append(str(td["tid"]))
+                if td["tid"] in seen_t:
+                    dup.append(td["tid"])
+                seen_t.add(td["tid"])
+                if td["tid"] not in cvwaiters:
+                    notwait.append(td["tid"])
+            flags = []
+            if w["cycle_at"] is not None: flags.append("CYCLE@%#x" % w["cycle_at"])
+            if not w["last_ok"]: flags.append("TAILQ_LAST-UNREACHABLE")
+            if w["bad_prev"]: flags.append("BAD_PREV(node=%#x prev=%#x want=%#x)" % w["bad_prev"])
+            if w["unreadable"]: flags.append("UNREADABLE@%#x" % w["unreadable"])
+            if dup: flags.append("DUP=%s" % ",".join(str(x) for x in dup))
+            if notwait: flags.append("NODE-NOT-IN-CONDVAR-WAIT=%s" % ",".join(str(x) for x in notwait))
+            if h1 != h2 or l1 != l2: flags.append("HEAD-UNSTABLE")
+            if w["len"] > len(cvwaiters): flags.append("LEN>WAITERS")
+            P("  cv tid=%d cv=%#x lock=%s len=%d first=%#x last=%#x last_ok=%s stable=%s nodes=[%s] cv-waiters=%d %s" % (
+                d["tid"], cv, lock, w["len"], w["first"], w["last"], w["last_ok"], h1 == h2 and l1 == l2,
+                " ".join(ntids), len(cvwaiters), " ".join(flags) if flags else "ok"))
+    # END_SUSPENSION_CONDVAR_CHECK
     for title, fn in (("psynch ksyn wait queues", lambda: dump_psynch(target, proc, info, thread_of_dt, xoff, stacks, P, maxf)),
                       ("kernelAsync", lambda: dump_async(target, proc, info, P, C, maxf)),
                       ("psynch ring", lambda: dump_ring(target, proc, info, P)),
@@ -621,6 +788,15 @@ def dsdump(debugger, command, result, internal_dict):
         for j in range(min(th.GetNumFrames(), 40)):
             f = th.GetFrameAtIndex(j)
             P("   #%d %s" % (j, f))
+    # flush the whole dump before anything else can hang: the count check is last and optional
+    print("\n".join(out))
+    out = []
+    P = out.append
+    P("--- condvar count check (two reads, queue invariant) ---")
+    try:
+        condvar_count_check(proc, P, qh_off if qh_off is not None else 8, len(info))
+    except Exception as e:
+        P("  count check failed: %r" % (e,))
     print("\n".join(out))
 
 def __lldb_init_module(debugger, internal_dict):
