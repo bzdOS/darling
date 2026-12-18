@@ -68,6 +68,12 @@ start_sway || { echo "sway did not start"; kill $SWAYPID; rm -rf "$XR"; exit 1; 
 # the series gate runs here, after sway is up: its font probes launch guests that connect to
 # XDG_RUNTIME_DIR/WAYLAND_DISPLAY (exported by start_sway); a gate failure aborts the series before any run
 if [ "${CHROME_SERIES_GATE:-0}" = 1 ]; then
+	# START_GATE_STAGED_WIRING
+	# Contract: the gate hashes STAGED_OVERLAY (stage-gate.sh SO, default /tmp/darling-local-overlay),
+	# while a run stages via DARLING_LOCAL_OVERLAY (chrome-wl-run.sh _LOCAL). Align them so a prepared
+	# KEEP_LOCAL local overlay is the tree the gate measures, not an empty default.
+	export STAGED_OVERLAY="${STAGED_OVERLAY:-${DARLING_LOCAL_OVERLAY:-/tmp/darling-local-overlay}}"
+	# END_GATE_STAGED_WIRING
 	STAGE_GATE_KEEPONE=1 sh "$DARLING_SRC_DIR/build-freebsd/stage-gate.sh" || {
 		echo "SERIES-ABORT reason=gate"
 		kill $SWAYPID 2>/dev/null

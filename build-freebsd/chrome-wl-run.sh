@@ -217,6 +217,19 @@ PROV_LIBEXEC=${DARLING_INSTALLED_LIBEXEC:-/usr/local/libexec/darling/usr/libexec
 	_prov_staged appkitextras_staged /tmp/darling-local-overlay/usr/lib/AppKitExtras.dylib "$DARLING_OVERLAY/usr/lib/AppKitExtras.dylib"
 	_prov_staged fonts_staged /tmp/darling-local-overlay/usr/local/share/fonts/AnthropicSans.ttf "$DARLING_OVERLAY/usr/local/share/fonts/AnthropicSans.ttf"
 	# END_PROV_STAGED_SOURCE
+	# START_PROV_EXTRAS_PAIR
+	# Contract: internal-log PROVENANCE for the marker extras, mirroring the mldr installed/build pair.
+	# In a KEEP_LOCAL run the guest loads the staged local overlay ($_LOCAL), not the base DARLING_OVERLAY;
+	# extras_build is the fresh build-staging md5 (md5-пара). MISSING is printed, never a silent zero.
+	_extras_installed_md5=$(prov_md5 "$_LOCAL/usr/lib/darling-extras.dylib")
+	_extras_build_md5=$(prov_md5 "${EXTRAS_BUILD_REF:-$DARLING_BUILD_DIR/real-macho/staged-overlay/usr/lib/darling-extras.dylib}")
+	echo "PROVENANCE extras_installed=$_extras_installed_md5 extras_build=$_extras_build_md5"
+	if [ "$_extras_installed_md5" != MISSING ] && [ "$_extras_build_md5" != MISSING ] && [ "$_extras_installed_md5" = "$_extras_build_md5" ]; then
+		echo "CHECK extras_installed==extras_build yes ($_extras_installed_md5)"
+	else
+		echo "CHECK extras_installed==extras_build no (installed=$_extras_installed_md5 build=$_extras_build_md5)"
+	fi
+	# END_PROV_EXTRAS_PAIR
 	# The guest's libsystem pair is the pair the stage holds, and r16 claimed "provably fresh" while
 	# carrying an r131-era libsystem_c: this header named neither file, so nothing contradicted the
 	# swap. Print md5/dyld-UUID per file (overlay, staged, build output) and mark the run red when the

@@ -170,22 +170,67 @@ fi
 # (AppKit: build-appkit.sh stages it into the overlay only; there is no stub-data copy, so the line compares overlay vs staged:
 # a missing built file leaves built=overlay below, a stale staged copy is refreshed or reported like any other image)
 EXTRA_IMAGES="usr/lib/SystemConfigurationExtras.dylib System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"
-n=0; bad=""; fixed=""; sel=""
-while read -r p; do
-	[ -n "$p" ] || continue
-	r=${p#"$DARLING_OVERLAY"/}; base=$(basename "$p" | tr . _)
-	o=$(m "$p"); s=$(m "$SO/$r"); b=$o
-	[ -f "$W/$base" ] && b=$(m "$W/$base")
-	if [ "$o" != "$s" ] && [ "$b" = "$o" ] && [ -f "$p" ]; then
-		/usr/local/bin/sudo -n cp -p "$p" "$SO/$r" 2>/dev/null && { fixed="$fixed $r"; s=$(m "$SO/$r"); }
+# START_GATE_IMAGE_SCAN
+# Contract: gate_image_scan hashes every gated image (images.txt + EXTRA_IMAGES) as built
+# (stub-data), overlay ($DARLING_OVERLAY) and staged ($SO). images.txt stores absolute paths
+# baked at generation time, so the guest-relative r is the $DARLING_OVERLAY prefix when present
+# and otherwise the suffix from the guest root (usr/System/private) — de-prefixed for any overlay.
+# DARLING_KEEP_LOCAL=1 (or STAGE_GATE_KEEP_STAGED) makes the pre-staged tree the intended run
+# truth: never refresh-downgrade it from the base overlay, and green-light a staged copy that
+# matches the overlay, the built image, or the fresh build-staging md5 (md5-пара); a missing
+# staged file (staged=none) stays red until the post-STAGE-ONCE re-scan. The non-keep refresh
+# creates nested target dirs before the privileged copy. Sets globals n bad fixed sel.
+# STAGE_GATE_SUDO overrides the privileged copy (tests set it empty to use plain cp); production
+# default is the non-interactive sudo used before.
+_SUDO="${STAGE_GATE_SUDO-/usr/local/bin/sudo -n}"
+gate_image_scan() {
+	n=0; bad=""; fixed=""; sel=""
+	_gis_kl=0; _gis_extras_build=none; _gis_extras_ref=""
+	if [ "${DARLING_KEEP_LOCAL:-0}" = 1 ] || [ "${STAGE_GATE_KEEP_STAGED:-0}" = 1 ]; then
+		_gis_kl=1
+		_gis_extras_ref="${EXTRAS_BUILD_REF:-$DARLING_BUILD_DIR/real-macho/staged-overlay/usr/lib/darling-extras.dylib}"
+		_gis_extras_build=$(m "$_gis_extras_ref")
 	fi
-	n=$((n+1))
-	if [ "$o" != "$s" ] || [ "$o" != "$b" ]; then bad="$bad $r(built=$b overlay=$o staged=$s)"; fi
-	case "$r" in */Security.framework/*|usr/lib/AppKitExtras.dylib|usr/lib/FoundationExtras.dylib|usr/lib/IOKitExtras.dylib)
-		sel="$sel $(basename "$r")=$o" ;; esac
-done <<EOT
+	while read -r p; do
+		[ -n "$p" ] || continue
+		case "$p" in
+			"$DARLING_OVERLAY"/*) r=${p#"$DARLING_OVERLAY"/} ;;
+			*) r=$(printf '%s' "$p" | sed -E 's#^.*/(usr|System|private)/#\1/#') ;;
+		esac
+		base=$(basename "$p" | tr . _)
+		op="$DARLING_OVERLAY/$r"
+		o=$(m "$op"); s=$(m "$SO/$r"); b=$o
+		[ -f "$W/$base" ] && b=$(m "$W/$base")
+		if [ "$_gis_kl" = 1 ]; then
+			: # KEEP_LOCAL: staged tree is run truth; no overlay->staged downgrade refresh
+		elif [ "$o" != "$s" ] && [ "$b" = "$o" ] && [ -f "$op" ]; then
+			mkdir -p "$(dirname "$SO/$r")" 2>/dev/null
+			$_SUDO cp -p "$op" "$SO/$r" 2>/dev/null && { fixed="$fixed $r"; s=$(m "$SO/$r"); }
+		fi
+		n=$((n+1))
+		_gis_red=0
+		if [ "$s" = none ]; then
+			_gis_red=1
+		elif [ "$_gis_kl" = 1 ]; then
+			_gis_ok=0
+			[ "$s" = "$o" ] && _gis_ok=1
+			[ "$s" = "$b" ] && _gis_ok=1
+			if [ "$r" = usr/lib/darling-extras.dylib ] && [ "$_gis_extras_build" != none ] && [ "$s" = "$_gis_extras_build" ]; then
+				_gis_ok=1
+			fi
+			[ "$_gis_ok" = 1 ] || _gis_red=1
+		else
+			if [ "$o" != "$s" ] || [ "$o" != "$b" ]; then _gis_red=1; fi
+		fi
+		if [ "$_gis_red" = 1 ]; then bad="$bad $r(built=$b overlay=$o staged=$s)"; fi
+		case "$r" in */Security.framework/*|usr/lib/AppKitExtras.dylib|usr/lib/FoundationExtras.dylib|usr/lib/IOKitExtras.dylib)
+			sel="$sel $(basename "$r")=$o" ;; esac
+	done <<EOT
 $(cat "$W/images.txt"; for x in $EXTRA_IMAGES; do grep -qx "$DARLING_OVERLAY/$x" "$W/images.txt" || echo "$DARLING_OVERLAY/$x"; done)
 EOT
+}
+# END_GATE_IMAGE_SCAN
+gate_image_scan
 # CoreFoundation must carry its initializer (LC_ROUTINES or a __mod_init_func entry for ___CFInitialize): cfinit-check.sh --static.
 # STAGE_GATE_CFINIT_RUN=1 also runs the guest probe (CFINIT-VERDICT line; it starts its own darlingserver, so it is off by default).
 HERE=$(cd "$(dirname "$0")" && pwd); SRCD="${DARLING_SRC_DIR:-$(cd "$HERE/.." && pwd)}"
@@ -264,6 +309,15 @@ if [ "${STAGE_GATE_ONCE:-1}" = 1 ] && [ "${STAGE_GATE_FSOPS_RUN:-1}" = 1 ]; then
 else
 	[ "${STAGE_GATE_FSOPS_RUN:-1}" = 1 ] && gate_probe FSOPS run-fsops-probe.sh
 fi
+# START_GATE_STAGED_REEVAL
+# Contract: the early image scan runs before the FSOPS staging launch populates SO; an empty
+# default SO reports staged=none on nested paths until the staging launch fills the local tree.
+# After a successful STAGE-ONCE in KEEP_LOCAL, re-scan the now-staged tree and drop the stale red.
+if [ "$STAGED_ONCE" = 1 ] && { [ "${DARLING_KEEP_LOCAL:-0}" = 1 ] || [ "${STAGE_GATE_KEEP_STAGED:-0}" = 1 ]; }; then
+	gate_image_scan
+	echo "STAGECHK re-eval after STAGE-ONCE images=$n bad=${bad:-none}"
+fi
+# END_GATE_STAGED_REEVAL
 [ "${STAGE_GATE_FORK_RUN:-1}" = 1 ] && gate_probe FORK run-fork-fail-probe.sh
 # VMMAP-WRITE: write-after-map/protect/remap probe (needs tests/vm-map-write-probe-macho, build-vm-map-write-probe.sh); off (=0) until the darlingserver adjacent-entry fix is deployed.
 # remap copy=FALSE still KERN_FAILURE in dtape_vm_map_remap (VMMAP-WRITE off by default)
