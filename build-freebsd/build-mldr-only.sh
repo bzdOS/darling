@@ -9,6 +9,10 @@
 #                        installed into a place nothing reads and the next run used the old binary.
 #   DARLING_SRC_DIR    — root of this repository  (default: directory of this script/..)
 set -e
+# Slot builds and the canon share one install lock; it lives outside the tree.
+INSTALL_CANON_LOCK=${INSTALL_CANON_LOCK:-/opt/darling/build/.install-canon.lock}
+export INSTALL_CANON_LOCK
+. "$(dirname "$0")/install-under-canon-lock.sh"
 # apply build-freebsd/patches/series to the submodule trees (idempotent; fails the build on conflict)
 # START_APPLY_PATCHES
 rrd=0
@@ -106,34 +110,22 @@ MLDR_EOF
 cmake .
 make -j$(sysctl -n hw.ncpu)
 echo "=== Build done, installing to ${MLDR_REAL_BUILD}/mldr ==="
-# Install to canonical path (needs root if build dir is root-owned).
-# mkdir -p first: without it a missing target directory made install fail for a
-# reason that had nothing to do with privileges, while the message below blamed
-# permissions.
-mkdir -p "${MLDR_REAL_BUILD}" 2>/dev/null \
-    || su -m root -c "mkdir -p '${MLDR_REAL_BUILD}'"
-
-if install -m 755 "${MLDR_TMP_BUILD}/mldr" "${MLDR_REAL_BUILD}/mldr" 2>/dev/null; then
-    echo "Installed as current user"
-elif su -m root -c "install -m 755 '${MLDR_TMP_BUILD}/mldr' '${MLDR_REAL_BUILD}/mldr'"; then
-    echo "Installed as root"
-else
+# Install to canonical path (needs root if build dir is root-owned). The
+# directory creation and both install branches are inside the one canon lock.
+# START_MLDR_INSTALL
+if ! install_canon_locked "${MLDR_TMP_BUILD}/mldr" "${MLDR_REAL_BUILD}/mldr"; then
     # Fatal, not a warning: every consumer runs ${MLDR_REAL_BUILD}/mldr, so a
     # failed install leaves the PREVIOUS binary in place and the next test runs
     # stale code while this script still exits 0. That reads as "the change had
     # no effect" and sends you debugging the source instead of the install.
-    echo "FATAL: could not install to ${MLDR_REAL_BUILD}/mldr" >&2
     echo "Freshly built binary is at: ${MLDR_TMP_BUILD}/mldr" >&2
     exit 1
 fi
+# END_MLDR_INSTALL
 # Sync the installed runtime copy so canon guard compares build==installed (same bits).
 INSTALLED_MLDR="${DARLING_INSTALLED_LIBEXEC:-/usr/local/libexec/darling/usr/libexec/darling}/mldr"
-if install -m 755 "${MLDR_REAL_BUILD}/mldr" "$INSTALLED_MLDR" 2>/dev/null; then
-    echo "Installed mldr to $INSTALLED_MLDR"
-elif su -m root -c "install -m 755 '${MLDR_REAL_BUILD}/mldr' '$INSTALLED_MLDR'"; then
-    echo "Installed mldr to $INSTALLED_MLDR (root)"
-else
-    echo "FATAL: could not sync installed mldr to $INSTALLED_MLDR" >&2
-    exit 1
-fi
+# START_MLDR_INSTALLED_SYNC
+install_canon_locked "${MLDR_REAL_BUILD}/mldr" "$INSTALLED_MLDR" || exit 1
+echo "Installed mldr to $INSTALLED_MLDR"
+# END_MLDR_INSTALLED_SYNC
 ls -lh "${MLDR_REAL_BUILD}/mldr" "$INSTALLED_MLDR"

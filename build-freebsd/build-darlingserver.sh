@@ -8,6 +8,10 @@
 #   DARLING_SRC_DIR    — root of this repository  (default: directory of this script/..)
 
 set -eu
+# Slot builds and the canon share one install lock; it lives outside the tree.
+INSTALL_CANON_LOCK=${INSTALL_CANON_LOCK:-/opt/darling/build/.install-canon.lock}
+export INSTALL_CANON_LOCK
+. "$(dirname "$0")/install-under-canon-lock.sh"
 # apply build-freebsd/patches/series to the submodule trees (idempotent; fails the build on conflict)
 sh "$(dirname "$0")/apply-patches.sh" || exit 1
 
@@ -146,7 +150,7 @@ make -j${JOBS:-$(( $(sysctl -n hw.ncpu) - 2 ))}
 if [ "${SCRATCH}/darlingserver" -ef "${BUILD}/darlingserver" ]; then
     chmod 755 "${SCRATCH}/darlingserver"
 else
-    install -m 755 "${SCRATCH}/darlingserver" "${BUILD}/darlingserver"
+    install_canon_locked "${SCRATCH}/darlingserver" "${BUILD}/darlingserver" || exit 1
 fi
 
 echo "=== Built: ${BUILD}/darlingserver ==="
@@ -156,14 +160,10 @@ ls -lh "${BUILD}/darlingserver"
 # analog to build-mldr-only.sh. Without this the dserver-guard in chrome-wl-run.sh
 # would always report GUARD-FAIL dserver.
 INSTALLED_DSERVER="${DARLING_INSTALLED_LIBEXEC:-/usr/local/libexec/darling/usr/libexec/darling}/darlingserver"
-if install -m 755 "${BUILD}/darlingserver" "$INSTALLED_DSERVER" 2>/dev/null; then
-    echo "Installed darlingserver to $INSTALLED_DSERVER"
-elif su -m root -c "install -m 755 '${BUILD}/darlingserver' '$INSTALLED_DSERVER'"; then
-    echo "Installed darlingserver to $INSTALLED_DSERVER (root)"
-else
-    echo "FATAL: could not sync installed darlingserver to $INSTALLED_DSERVER" >&2
-    exit 1
-fi
+# START_DSERVER_INSTALLED_SYNC
+install_canon_locked "${BUILD}/darlingserver" "$INSTALLED_DSERVER" || exit 1
+echo "Installed darlingserver to $INSTALLED_DSERVER"
+# END_DSERVER_INSTALLED_SYNC
 ls -lh "${BUILD}/darlingserver" "$INSTALLED_DSERVER"
 
 # mldr is built separately by build-mldr-only.sh (the complete recipe: includes
