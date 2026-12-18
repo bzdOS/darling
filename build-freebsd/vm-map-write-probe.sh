@@ -10,10 +10,11 @@ PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
 [ -f "${SRC}/tests/vm-map-write-probe-macho" ] || { echo "FATAL: build it with build-vm-map-write-probe.sh" >&2; exit 2; }
 . "$(dirname "$0")/series-guard.sh"; series_guard || exit 2
 LOG="${BD}/vm-map-write-probe.log"
+: > "$LOG"
 before=$(pgrep -x darlingserver | tr "\n" " ")
 ( sudo timeout -k 5 $((WAIT+30)) env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
     "DARLING_TEST_BINARY=vm-map-write-probe-macho" $([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) ${PROBE_ENV} ${DSERVER_LOG_LEVEL:+"DSERVER_LOG_LEVEL=${DSERVER_LOG_LEVEL}"} \
-    "${BD}/launch-dynamic" >"${LOG}" 2>&1 & )
+    "${BD}/launch-dynamic" >>"${LOG}" 2>&1 & )
 i=0
 while [ "$i" -lt "$WAIT" ]; do
     grep -qa "VMMAP-WRITE-VERDICT\|FATAL signal\|Terminating due to uncaught" "${LOG}" 2>/dev/null && break
