@@ -1024,6 +1024,27 @@ sh build-freebsd/test-snapshot-precheck.sh   # rc0; три строки test_sna
 **Следующий этап:** разбор owner-dead слова `os_unfair_lock` — печать итогового
 возврата `wait` и `owner_tid` на входе slow path; канон-прогон решает.
 
+**Где стоим (2026-12-18):** транк `3bedf17a93`. ПРИНЯТЫ этапы:
+- глотание SI_USER re-raise SIGTRAP в mldr POST (`f6cbecb5b`, транк `d5af3b30b`,
+  ветка `sigtrap-swallow`): первичный guest int3 TRAP_BRKPT на доставке SIGTRAP
+  заканчивался FATAL signal 6 из-за re-raise SI_USER гостевым хендлером; подавление
+  на самой доставке, до вызова хендлера.
+- retry ECONNREFUSED в dserver-RPC sendmsg (`33ea66085`, транк `3bedf17a93`,
+  ветка `rpc-econnrefused-retry`).
+- ремонт гостевого wrappers-слоя сведён к свежему транку; рестор из stale-эталонов
+  не производится.
+
+Проверка принятого — этапы присутствуют в транке:
+
+```sh
+git merge-base --is-ancestor f6cbecb5b origin/pr-arm64 && git merge-base --is-ancestor 33ea66085 origin/pr-arm64   # rc0
+```
+
+**Следующий этап:** стражи r43/r44 — счётчики §5 линзы -111 по внутреннему логу
+прогона (CYCLE=0 и BAD_PREV=0 в dsdump; BAD SEND STATUS −111=0;
+mach_msg_overwrite −111=0), SWALLOW-SUPPRESS; после зелёных — следующая смерть
+в домене migprobe.
+
 #### 9.4 Полезные артефакты
 - `tests/dlopen-probe-macho` + `/tmp/gen-all-extras.py` + `/tmp/gen-stub-frameworks.sh`
   — диагностика и авто-генерация re-export-обёрток/стабов для всех недостающих символов.
