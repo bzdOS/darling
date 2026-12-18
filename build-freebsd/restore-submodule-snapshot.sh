@@ -13,7 +13,7 @@ LOCK="$BF/submodule-snapshots.lock"
 # positional filter: empty = every lock record, otherwise only the named records
 FILTER_NAMES=""
 # local mirror source for gitdir repair (file transport); override for tests
-SUBMODULE_MIRROR_SRC="${SUBMODULE_MIRROR_SRC:-${DARLING_MIRROR_SRC:-}}"
+SUBMODULE_MIRROR_SRC="${SUBMODULE_MIRROR_SRC:-}"
 
 # non-interactive git/ssh: gate runs must never block on tty prompts or network auth
 export GIT_TERMINAL_PROMPT=0
