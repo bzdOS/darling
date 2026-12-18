@@ -59,11 +59,12 @@ WD=""; i=0
 while [ -z "$WD" ] && [ "$i" -lt 30 ]; do WD=$(ls "$XR" 2>/dev/null | grep -E "^wayland-[0-9]+$" | head -1); [ -n "$WD" ] || { sleep 1; i=$((i+1)); }; done
 if [ -z "$WD" ] || [ ! -S "$XR/$WD" ]; then echo "RUN-INVALID sway-did-not-start"; ps -o pid,ppid,lstart,args -p "$SWAYPID" >&2; kill "$SWAYPID"; exit 4; fi
 before=$(pgrep -x darlingserver | tr "\n" " ")
+: > "${LOG}"
 ( sudo timeout -k 5 $((WAIT+60)) env DSERVER_PSYNCH_RING=1 "DSERVER_PSYNCH_RING_SIZE=${PSYNCH_RING_SIZE:-262144}" "DSERVER_PSYNCH_RING_CLASSES=${PSYNCH_RING_CLASSES:-7}" \
     "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" "DARLING_TEST_BINARY=${BIN}" DARLING_SMOKE_REFRESH=1 \
     XDG_RUNTIME_DIR="$XR" WAYLAND_DISPLAY="$WD" DARLING_GUEST_EXPOSE="$XR" \
     ${SR_SECS:+SR_SECS=$SR_SECS} ${SR_HANG_S:+SR_HANG_S=$SR_HANG_S} ${SR_SUSP_US:+SR_SUSP_US=$SR_SUSP_US} ${SR_GAP_US:+SR_GAP_US=$SR_GAP_US} \
-    "${BD}/launch-dynamic" >"${LOG}" 2>&1 & )
+    "${BD}/launch-dynamic" >>"${LOG}" 2>&1 & )
 i=0
 while [ "$i" -lt "$WAIT" ]; do
     grep -qa "^SUSPEND-SUMMARY\|PROBE-FAIL\|FATAL signal\|Terminating due to uncaught" "${LOG}" 2>/dev/null && break

@@ -12,8 +12,9 @@ PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
 XDG=$(mktemp -d /tmp/cvwait-timeout-xdg.XXXXXX); chmod 700 "$XDG"
 LOG="${BD}/cvwait-timeout-probe.log"
 before=$(pgrep -x darlingserver | tr "\n" " ")
+: > "${LOG}"
 ( sudo timeout -k 5 $((WAIT+30)) env XDG_RUNTIME_DIR="$XDG" "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
-    "DARLING_TEST_BINARY=cvwait-timeout-probe-macho" DARLING_SMOKE_REFRESH=1 "${BD}/launch-dynamic" >"${LOG}" 2>&1 & )
+    "DARLING_TEST_BINARY=cvwait-timeout-probe-macho" DARLING_SMOKE_REFRESH=1 "${BD}/launch-dynamic" >>"${LOG}" 2>&1 & )
 i=0
 while [ "$i" -lt "$WAIT" ]; do
     grep -qa "CVWAIT-TIMEOUT-PROBE\|PROBE-FAIL\|FATAL signal\|Terminating due to uncaught" "${LOG}" 2>/dev/null && break

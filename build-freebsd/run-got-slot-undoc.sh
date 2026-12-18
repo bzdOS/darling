@@ -41,13 +41,14 @@ stop_server() {
 }
 stop_server
 
+: > "${LOG}"
 ( sudo timeout -k 5 300 env \
     "DARLING_SRC_DIR=${SRC}" \
     "DARLING_OVERLAY=${OD}" \
     "DARLING_BUILD_DIR=${BD}" \
     "DARLING_TEST_BINARY=${TEST}" \
     "DARLING_SMOKE_REFRESH=1" \
-    "${BD}/launch-dynamic" >"${LOG}" 2>&1 & )
+    "${BD}/launch-dynamic" >>"${LOG}" 2>&1 & )
 
 i=0
 while [ "$i" -lt "$WAIT" ]; do

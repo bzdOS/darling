@@ -68,6 +68,7 @@ GUEST_XDG="${XDG_RUNTIME_DIR#/tmp/darling-local-overlay}"
 # spaces ("Google Chrome for Testing.app"), so a flat ${SUDO_ENV} expansion
 # would word-split it.
 echo "Running: $LD (DARLING_TEST_BINARY=$TEST_BIN, CHROME_APP=$CHROME_APP)" | tee -a "$LOG"
+: > "$LOG"
 ( sudo env \
     "DARLING_SRC_DIR=$TMP_SRC" \
     "DARLING_OVERLAY=$OD" \
@@ -84,7 +85,7 @@ echo "Running: $LD (DARLING_TEST_BINARY=$TEST_BIN, CHROME_APP=$CHROME_APP)" | te
 	${DYLD_PRINT_TO_FILE:+"DYLD_PRINT_TO_FILE=$DYLD_PRINT_TO_FILE"} \
     ${DARLING_PROBE_PATH:+"DARLING_PROBE_PATH=$DARLING_PROBE_PATH"} \
     ${DARLING_SMOKE_REFRESH:+"DARLING_SMOKE_REFRESH=$DARLING_SMOKE_REFRESH"} \
-    "$LD" >"$LOG" 2>&1 & )
+    "$LD" >>"$LOG" 2>&1 & )
 
 # Wait with EARLY EXIT: poll the log for terminal markers instead of sleeping
 # the full WAIT_SECS (a fast crash should not cost a minute).

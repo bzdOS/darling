@@ -28,8 +28,9 @@ SWP=$(swapinfo | awk '$1=="Total"{gsub("%","",$5); print $5}'); [ "${SWP:-100}" 
 [ -f "${SRC}/tests/eintr-prepost-probe-macho" ] || { echo "FATAL: build it with probes/eintr-prepost-build.sh" >&2; exit 2; }
 LOG="${BD}/eintr-prepost.log"; DUMP="${BD}/eintr-prepost.dump"
 before=$(pgrep -x darlingserver | tr "\n" " ")
+: > "${LOG}"
 ( sudo timeout -k 5 $((WAIT+60)) env DSERVER_PSYNCH_RING=1 "DSERVER_PSYNCH_RING_SIZE=${PSYNCH_RING_SIZE:-65536}" "DSERVER_PSYNCH_RING_CLASSES=${PSYNCH_RING_CLASSES:-1}" "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
-    "DARLING_TEST_BINARY=eintr-prepost-probe-macho" DARLING_SMOKE_REFRESH=1 "${BD}/launch-dynamic" >"${LOG}" 2>&1 & )
+    "DARLING_TEST_BINARY=eintr-prepost-probe-macho" DARLING_SMOKE_REFRESH=1 "${BD}/launch-dynamic" >>"${LOG}" 2>&1 & )
 i=0
 while [ "$i" -lt "$WAIT" ]; do
     grep -qa "^EINTR-SUMMARY\|PROBE-FAIL\|FATAL signal\|Terminating due to uncaught" "${LOG}" 2>/dev/null && break

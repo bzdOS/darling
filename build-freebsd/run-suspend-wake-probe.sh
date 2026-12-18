@@ -16,9 +16,10 @@ if [ -z "$DARLING_LOCK_HELD" ]; then
 fi
 LOG="${BD}/suspend-wake-probe.log"
 before=$(pgrep -x darlingserver | tr "\n" " ")
+: > "${LOG}"
 ( sudo timeout -k 5 $((WAIT+30)) env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
     "DARLING_TEST_BINARY=suspend-wake-probe-macho" DARLING_SMOKE_REFRESH=1 ${PROBE_ENV} \
-    "${BD}/launch-dynamic" >"${LOG}" 2>&1 & )
+    "${BD}/launch-dynamic" >>"${LOG}" 2>&1 & )
 i=0
 while [ "$i" -lt "$WAIT" ]; do
     grep -qa "SUSPEND-WAKE-VERDICT\|FATAL signal\|Terminating due to uncaught" "${LOG}" 2>/dev/null && break

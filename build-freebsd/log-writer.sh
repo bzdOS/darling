@@ -20,7 +20,7 @@ sudo -n env DARLING_SRC_DIR="${SRC}" DARLING_OVERLAY="${OVL}" DARLING_BUILD_DIR=
 	XDG_RUNTIME_DIR=/tmp/wayland-gwr WAYLAND_DISPLAY=wayland-1 \
 	env LD_DEBUG=all \
 	timeout --foreground -k 5 200 "${BD}/launch-dynamic" \
-	> "${LOG}" 2>&1 &
+	>> "${LOG}" 2>&1 &
 
 holders() {
 	INUM=$(ls -i "${LOG}" 2>/dev/null | awk '{print $1}')

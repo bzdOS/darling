@@ -70,7 +70,8 @@ if [ -n "${DYLD_DEBUG}" ]; then
     SUDO_ENV="${SUDO_ENV} ${DYLD_DEBUG}"
 fi
 
-( sudo ${SUDO_ENV} "${DARLING_BUILD_DIR}/launch-dynamic" > "${LOG}" 2>&1 & )
+: > "${LOG}"
+( sudo ${SUDO_ENV} "${DARLING_BUILD_DIR}/launch-dynamic" >> "${LOG}" 2>&1 & )
 sleep "${WAIT_SECS}"
 for p in $(pgrep -x darlingserver); do
   case " $DS_BEFORE " in *" $p "*) ;; *) sudo kill -9 "$p" 2>/dev/null ;; esac

@@ -50,6 +50,7 @@ stop_server() {
 }
 stop_server
 
+: > "${LOG}"
 ( sudo timeout -k 5 300 env \
     "DARLING_SRC_DIR=${SRC}" \
     "DARLING_OVERLAY=${OD}" \
@@ -57,7 +58,7 @@ stop_server
     "DARLING_TEST_BINARY=${TEST}" \
     "DARLING_SMOKE_REFRESH=1" \
     ${PROBE_ARG:+"DARLING_TEST_ARGS=${PROBE_ARG}"} \
-    "${BD}/launch-dynamic" >"${LOG}" 2>&1 & )
+    "${BD}/launch-dynamic" >>"${LOG}" 2>&1 & )
 
 # Early exit: the probe prints its own terminal marker.
 i=0
