@@ -71,14 +71,22 @@ static char g_sock_path[300];
  * Every symlink walked fails with EIO *and* leaks a fuse_msgbuf in the FreeBSD
  * FUSE client -- enough of them wires all of RAM and the guest dies in an
  * unrecoverable OOM spiral. */
-/* md5 over a tree's per-file md5 list; empty string when the tree is unreadable. */
+/* md5 over a tree's per-file md5 list; empty string when the tree is unreadable.
+ * The list is SORTED before hashing: find returns directory entries in the
+ * filesystem's own order (UFS dirhash in the staged copy, the virtiofs order in
+ * the overlay), so the same tree on both sides gave two different hashes and
+ * the guard below restaged an intact copy on every run. Measured on this
+ * overlay: unsorted usr/lib source=c140a97e staged=1f2d1c01, sorted both
+ * 80a401f3. Sorting keeps the guard's meaning without the false mismatch.
+ * One md5 process per batch (-exec ... +), not per file: a per-file exec over
+ * the trees cost ~5 s per run, more than the check is worth. */
 static void tree_md5(const char *dir, char *out, size_t outsz) {
     char cmd[2048];
     FILE *f;
     char line[512];
     out[0] = '\0';
     snprintf(cmd, sizeof(cmd),
-             "find '%s' -type f ! -name '.stage-tree-done' -exec md5 -q {} \\; 2>/dev/null | md5sum | cut -d' ' -f1",
+             "cd '%s' && find . -type f ! -name '.stage-tree-done' -exec md5 {} + 2>/dev/null | sort | md5sum | cut -d' ' -f1",
              dir);
     f = popen(cmd, "r");
     if (f == NULL) return;
@@ -132,16 +140,20 @@ static void stage_tree(const char *od, const char *rel) {
      *
      * A flag kept on a theory outlives the theory, and outliving it is the
      * dangerous part: it reads as load-bearing to the next reader. */
-    /* DARLING_KEEP_LOCAL=1 with the tree already staged (STAGE-ONCE): reuse it.
-     * Re-running pax here re-read the whole tree over virtiofs on every probe
-     * and took the fork probe past its 60 s WAIT. */
+    /* The tree already staged (STAGE-ONCE): reuse it. Reuse is the default,
+     * not a DARLING_KEEP_LOCAL mode: the local overlay is wiped only when a
+     * full stage is asked for (DARLING_SMOKE_REFRESH=1) or nothing reusable
+     * is there (sentinel missing, see main), and re-running pax here re-read
+     * the whole tree over virtiofs on every probe and took the fork probe
+     * past its 60 s WAIT. DARLING_KEEP_LOCAL is still accepted, no longer
+     * needed. */
     {
         struct stat kst;
         char mark[1100];
         snprintf(mark, sizeof(mark), "%s/.stage-tree-done", dst);
         /* The link pass creates dst before this runs, so a directory alone
          * proves nothing; only the marker written after a finished copy does. */
-        if (getenv("DARLING_KEEP_LOCAL") != NULL && getenv("DARLING_SMOKE_REFRESH") == NULL && stat(mark, &kst) == 0) {
+        if (getenv("DARLING_SMOKE_REFRESH") == NULL && stat(mark, &kst) == 0) {
             /* Reuse is keyed on the marker, not on content: a copy cut short by
              * an interrupted transfer left a short file behind and every later
              * run kept it (the truncated CFT framework past end of file). Verify
@@ -151,6 +163,7 @@ static void stage_tree(const char *od, const char *rel) {
             tree_md5(dst, hdst, sizeof(hdst));
             if (hsrc[0] != '\0' && strcmp(hsrc, hdst) == 0) {
                 printf("kept locally: %s\n", dst);
+                fprintf(stderr, "STAGE-GUARD kept (%s: marker + tree md5 match)\n", rel);
                 return;
             }
             printf("GUARD staged-copy mismatch for %s (source=%s staged=%s) -> restage\n", rel, hsrc, hdst);
@@ -607,12 +620,25 @@ static void cleanup_prefix(void) {
     (void)system(cmd);
 }
 
+/* Wipe policy for the local staging cache, in one place: a full stage is
+ * wanted only when it is asked for (DARLING_SMOKE_REFRESH=1) or there is
+ * nothing to reuse (the sentinel stage_tree cannot run without is missing).
+ * Every rm -rf of LOCAL_OVERLAY goes through this, so the start of a run and
+ * its cleanup cannot disagree. */
+static int overlay_wipe_wanted(void) {
+    struct stat st;
+    if (getenv("DARLING_SMOKE_REFRESH") != NULL) return 1;
+    if (stat(LOCAL_OVERLAY "/usr/lib/libSystem.B.dylib", &st) < 0) return 1;
+    return 0;
+}
+
 static void cleanup(void) {
     cleanup_prefix();
-    /* DARLING_KEEP_LOCAL=1: keep the staged local overlay between runs. Staging
-     * the frameworks takes minutes; the staged files are not modified by a run
-     * (the launcher binary is copied again each start). Default: wipe. */
-    if (getenv("DARLING_KEEP_LOCAL") == NULL)
+    /* The staged local overlay is kept between runs: staging the trees takes
+     * minutes and a run does not modify the staged files (the launcher binary
+     * is copied again each start). Wiped only by the same rule the start of a
+     * run uses (overlay_wipe_wanted). */
+    if (overlay_wipe_wanted())
         system("rm -rf " LOCAL_OVERLAY);
 }
 
@@ -718,8 +744,6 @@ int main(void) {
 
     time_t launch_t0 = time(NULL);
     fprintf(stderr, "[launch] STAGING begin t=0 epoch=%ld\n", (long)launch_t0);
-    if (getenv("DARLING_KEEP_LOCAL") == NULL)
-        system("rm -rf " LOCAL_OVERLAY);
     mkdir(PREFIX, 0755);
 
     /*
@@ -736,10 +760,23 @@ int main(void) {
          * kernel each time (see the FUSE_READLINK note below — the same client
          * holds on to buffers on plain reads too, just far more slowly).
          * Set DARLING_SMOKE_REFRESH=1 to force a fresh copy. */
-        if (getenv("DARLING_SMOKE_REFRESH") != NULL ||
-            stat(LOCAL_OVERLAY "/usr/lib/libSystem.B.dylib", &cached) < 0) {
+        /* START_STAGE_KEEP_POLICY
+         * contract: the local staging cache is wiped only when a full stage
+         * is asked for (DARLING_SMOKE_REFRESH=1) or nothing reusable is there
+         * (the usr/lib/libSystem.B.dylib sentinel is missing). Otherwise it is
+         * kept and stage_tree decides per tree by marker + md5. The mode is
+         * announced on a STAGE-GUARD line with its reason, so a log says why
+         * it staged or reused without reading this file. */
+        if (getenv("DARLING_SMOKE_REFRESH") != NULL) {
+            fprintf(stderr, "STAGE-GUARD full (DARLING_SMOKE_REFRESH=1)\n");
             system("rm -rf " LOCAL_OVERLAY);
+        } else if (stat(LOCAL_OVERLAY "/usr/lib/libSystem.B.dylib", &cached) < 0) {
+            fprintf(stderr, "STAGE-GUARD full (sentinel missing: %s/usr/lib/libSystem.B.dylib)\n", LOCAL_OVERLAY);
+            system("rm -rf " LOCAL_OVERLAY);
+        } else {
+            fprintf(stderr, "STAGE-GUARD keep-local auto (sentinel present, no refresh; per-tree marker+md5 decides kept/restage)\n");
         }
+        /* END_STAGE_KEEP_POLICY */
 
         /* Which trees to stage is no longer a hand-written list. It comes from
          * the transitive dylib closure of the test binary, computed host-side
@@ -888,8 +925,10 @@ fprintf(stderr, "[launch] STAGE-STEP etc t=%lds\n", (long)(time(NULL) - launch_t
         struct stat tz_st;
         char tz_mark[600];
         snprintf(tz_mark, sizeof(tz_mark), "%s/var/db/timezone/.stage-tree-done", LOCAL_OVERLAY);
-        /* Same reuse as stage_tree: under DARLING_KEEP_LOCAL a finished copy (marker) is kept. */
-        if (getenv("DARLING_KEEP_LOCAL") != NULL && getenv("DARLING_SMOKE_REFRESH") == NULL &&
+        /* Same reuse as stage_tree: a finished copy (marker) is kept unless a
+         * full stage was asked for; the overlay wipe above already removed it
+         * under DARLING_SMOKE_REFRESH=1. */
+        if (getenv("DARLING_SMOKE_REFRESH") == NULL &&
             stat(tz_mark, &tz_st) == 0) {
             printf("time zone data kept locally: %s/var/db/timezone\n", LOCAL_OVERLAY);
         } else if (stat(tz_src, &tz_st) == 0) {
