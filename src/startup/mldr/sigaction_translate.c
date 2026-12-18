@@ -405,6 +405,17 @@ volatile unsigned long mldr_sig65_tramp_count = 0;
  * the process either.
  */
 
+int mldr_dump_read_guarded(uintptr_t addr, volatile uint64_t *out);
+/* START_DELIVER_SUPPRESS_COUNT
+ * contract:
+ *   in:  a primary guest int3 TRAP_BRKPT at a known image+offset site on
+ *        native SIGTRAP delivery in sat_guest_handler_trampoline
+ *   out: sat_deliver_suppress_count counts every swallow without an n-gate
+ *   why: one DELIVER-SUPPRESS line per swallow makes a grep of the run log
+ *        equal the real suppression count
+ */
+static volatile unsigned long sat_deliver_suppress_count;
+/* END_DELIVER_SUPPRESS_COUNT */
 static volatile int sat_check_site_recent;
 static volatile unsigned int sat_check_site_int3_count;
 static volatile int sat_sigtrap_inflight_si_code;
@@ -462,6 +473,55 @@ sat_cft_image_off(uintptr_t rip, unsigned long long *off, uintptr_t *base)
     free(v);
     return found;
 }
+
+/* START_DELIVER_SITE_OFF
+ * contract:
+ *   in:  rip of a reported TRAP_BRKPT delivery inside the guest
+ *   out: 1 and *off = file offset of the cc byte at rip-1, *image = the
+ *        matching site name; 0 when rip is in neither known image
+ *   why: the CHECK-site helper names only the CFT framework, but the two
+ *        deliberate int3 traps live in CoreFoundation and ChromeFW and must
+ *        be scoped by image name AND file offset
+ */
+static int
+sat_deliver_site_off(uintptr_t rip, unsigned long long *off,
+                     const char **image)
+{
+    int cnt = 0;
+    struct kinfo_vmentry *v = kinfo_getvmmap(getpid(), &cnt);
+    if (v == NULL)
+        return 0;
+    static const char cf_name[] = "CoreFoundation";
+    static const char fw_name[] = "Google Chrome for Testing Framework";
+    int found = 0;
+    for (int i = 0; i < cnt; i++) {
+        uintptr_t s = (uintptr_t)v[i].kve_start;
+        uintptr_t e = (uintptr_t)v[i].kve_end;
+        if (rip <= s || rip >= e)
+            continue;
+        if (v[i].kve_path[0] == '\0')
+            break;
+        const char *b = v[i].kve_path;
+        for (const char *p = b; *p != '\0'; p++)
+            if (*p == '/')
+                b = p + 1;
+        const char *named = NULL;
+        if (strcmp(b, cf_name) == 0)
+            named = "CoreFoundation";
+        else if (strcmp(b, fw_name) == 0)
+            named = "ChromeFW";
+        if (named == NULL)
+            break;
+        *off = (unsigned long long)(rip - 1 - s) +
+               (unsigned long long)v[i].kve_offset;
+        *image = named;
+        found = 1;
+        break;
+    }
+    free(v);
+    return found;
+}
+/* END_DELIVER_SITE_OFF */
 
 /* START_RESUME_TARGET_CONTINUATION */
 /*
@@ -638,6 +698,55 @@ sat_guest_handler_trampoline(int native_signo, siginfo_t *native_info,
                     " prologue, no resume)\n",
                     (unsigned long long)rip, off);
         }
+        /* START_DELIVER_SUPPRESS_SITE
+         * contract:
+         *   in:  native SIGTRAP with TRAP_BRKPT, si_addr=rip, a cc byte at
+         *        rip-1 and ud2 at rip, at one of two known image+offset sites
+         *   out: return from the trampoline with no guest handler call, RIP
+         *        left at cc+1, one DELIVER-SUPPRESS line per swallow
+         *   why: the primary guest int3 re-raises SIGTRAP and kills the
+         *        process; only the two deliberate trap markers are suppressed
+         */
+        if (si_code == TRAP_BRKPT && (uintptr_t)si_addr == (uintptr_t)rip) {
+            unsigned long long off;
+            const char *image;
+            if (sat_deliver_site_off((uintptr_t)rip, &off, &image) &&
+                ((strcmp(image, "CoreFoundation") == 0 && off == 0xbf0f0ULL) ||
+                 (strcmp(image, "ChromeFW") == 0 && off == 0x23e18abULL))) {
+                int readable = 1;
+                volatile uint64_t w0 = 0, w1 = 0, w2 = 0;
+                uintptr_t cca = (uintptr_t)rip - 1;
+                uintptr_t a0 = cca & ~(uintptr_t)7;
+                uintptr_t a1 = (uintptr_t)rip & ~(uintptr_t)7;
+                uintptr_t a2 = ((uintptr_t)rip + 1) & ~(uintptr_t)7;
+                if (!mldr_dump_read_guarded(a0, &w0))
+                    readable = 0;
+                if (readable && a1 != a0 && !mldr_dump_read_guarded(a1, &w1))
+                    readable = 0;
+                if (readable && a2 != a1 && !mldr_dump_read_guarded(a2, &w2))
+                    readable = 0;
+                if (!readable) {
+                    TRAPLOG("[darling-mldr] DELIVER-SUPPRESS-NOBYTE: sig=%d site=%s off=0x%llx rip=0x%llx (guarded read failed)\n",
+                            native_signo, image, off, (unsigned long long)rip);
+                } else {
+                    uint64_t v0 = w0;
+                    uint64_t v1 = a1 == a0 ? v0 : w1;
+                    uint64_t v2 = a2 == a1 ? v1 : w2;
+                    uint8_t ccb = (uint8_t)(v0 >> ((cca & 7) * 8));
+                    uint8_t b0b = (uint8_t)(v1 >> (((uintptr_t)rip & 7) * 8));
+                    uint8_t b1b = (uint8_t)(v2 >> ((((uintptr_t)rip + 1) & 7) * 8));
+                    if (ccb == 0xcc && b0b == 0x0f && b1b == 0x0b) {
+                        unsigned long n = __atomic_add_fetch(&sat_deliver_suppress_count, 1,
+                                                             __ATOMIC_RELAXED);
+                        TRAPLOG("[darling-mldr] DELIVER-SUPPRESS: sig=%d site=%s off=0x%llx rip=0x%llx si_code=%d si_addr=%p n=%lu cc=1 ud2=1\n",
+                                native_signo, image, off, (unsigned long long)rip,
+                                si_code, si_addr, n);
+                        return;
+                    }
+                }
+            }
+        }
+        /* END_DELIVER_SUPPRESS_SITE */
         /* Control #148 step 27: the handler pointers were raw, so the DELIVER
          * line could not say which image the handler lives in (diag4181:
          * handler=0x3c763cf9caf0 — unnamed). Resolve all three. */
