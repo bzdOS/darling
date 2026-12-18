@@ -12,7 +12,12 @@ install_canon_locked() {
     _icl_dst=$2
     _icl_mode=${3:-755}
     _icl_dir=$(dirname "$_icl_dst")
-    _icl_lock=${INSTALL_CANON_LOCK:-/opt/darling/build/.install-canon.lock}
+    _icl_lock=${INSTALL_CANON_LOCK:-}
+    if [ -z "$_icl_lock" ]; then
+        _icl_here=$(cd "$(dirname "$0")" && pwd)
+        _icl_canon_root=$(sed -n 's/^BUILD_ROOT="${DARLING_BUILD_DIR:-\(.*\)}"$/\1/p' "$_icl_here/build-appkit.sh" | head -n 1)
+        _icl_lock=${_icl_canon_root:?no canonical build root in build-appkit.sh}/.install-canon.lock
+    fi
     _icl_timeout=${LOCK_TIMEOUT:-1800}
     mkdir -p "$(dirname "$_icl_lock")" || return 1
     echo "INSTALL-LOCK-WAIT $(date -u +%Y-%m-%dT%H:%M:%SZ) lock=$_icl_lock pid=$$ dst=$_icl_dst"

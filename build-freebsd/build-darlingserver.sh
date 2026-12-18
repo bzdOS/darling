@@ -8,9 +8,8 @@
 #   DARLING_SRC_DIR    — root of this repository  (default: directory of this script/..)
 
 set -eu
-# Slot builds and the canon share one install lock; it lives outside the tree.
-INSTALL_CANON_LOCK=${INSTALL_CANON_LOCK:-/opt/darling/build/.install-canon.lock}
-export INSTALL_CANON_LOCK
+# Slot builds and the canon share one install lock (.install-canon.lock); the
+# helper resolves the canon's path from the committed canonical build root.
 . "$(dirname "$0")/install-under-canon-lock.sh"
 # apply build-freebsd/patches/series to the submodule trees (idempotent; fails the build on conflict)
 sh "$(dirname "$0")/apply-patches.sh" || exit 1
