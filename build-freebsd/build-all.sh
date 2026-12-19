@@ -33,8 +33,10 @@ sh "${SRC}/build-freebsd/build-cf-only.sh" 2>&1 | tail -3
 echo "CF OK"
 
 # ── 2. mldr (macOS→FreeBSD open-flags translation, MLDRTACE, open_nocancel) ─
+# sudo resets the environment: the installed-libexec override must be passed
+# explicitly, or a slot build installs into the host prefix shared by all slots.
 log "mldr"
-sudo GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes}" DARLING_BUILD_DIR="${BD}" sh "${SRC}/build-freebsd/build-mldr-only.sh" 2>&1 | tail -2
+sudo GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes}" ${DARLING_INSTALLED_LIBEXEC:+DARLING_INSTALLED_LIBEXEC="${DARLING_INSTALLED_LIBEXEC}"} DARLING_BUILD_DIR="${BD}" sh "${SRC}/build-freebsd/build-mldr-only.sh" 2>&1 | tail -2
 echo "mldr OK"
 
 # START_BUILD_PREREQS
@@ -47,7 +49,7 @@ log "dtape"
 sudo DARLING_BUILD_DIR="${BD}" DARLING_SRC_DIR="${SRC}" sh "${SRC}/build-freebsd/build-dtape.sh"
 echo "dtape OK"
 log "darlingserver"
-sudo DARLING_BUILD_DIR="${BD}" DARLING_SRC_DIR="${SRC}" sh "${SRC}/build-freebsd/build-darlingserver.sh"
+sudo ${DARLING_INSTALLED_LIBEXEC:+DARLING_INSTALLED_LIBEXEC="${DARLING_INSTALLED_LIBEXEC}"} DARLING_BUILD_DIR="${BD}" DARLING_SRC_DIR="${SRC}" sh "${SRC}/build-freebsd/build-darlingserver.sh"
 echo "darlingserver OK"
 
 # ── 2c. sdk-flat (idempotent; required by bitmap/bootstrap probe scripts) ──
