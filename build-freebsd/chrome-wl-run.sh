@@ -596,6 +596,7 @@ while kill -0 $BGP 2>/dev/null; do
 			  *-dead) echo "GUEST-SNAP-SKIP pid=$GPID source=$GSRC (dead pid is never attached)";;
 			  *) $SUDO timeout -k 5 30 sh "${CHROME_SR_GUESTSNAP:-$DDIR/guest-threads-snapshot.sh}" "$GPID" "$LOG";;
 			  esac; } > "$BASE-guest.txt" 2>&1
+			grep '^GUEST-TID' "$BASE-guest.txt" >> "$LOG"
 		fi
 		# attach-pid guard: liveness check at attach time via proc-tree (same source
 		# as GUEST-PID V1). If SPID is not alive or not a darlingserver, re-resolve
