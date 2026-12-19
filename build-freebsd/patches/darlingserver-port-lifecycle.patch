@@ -1,0 +1,60 @@
+diff --git a/src/kqchan.cpp b/src/kqchan.cpp
+index 7f766a2..fbdbc2a 100644
+--- a/src/kqchan.cpp
++++ b/src/kqchan.cpp
+@@ -11,6 +11,9 @@
+ static DarlingServer::Log kqchanLog("kqchan");
+ static DarlingServer::Log kqchanMachPortLog("kqchan:mach_port");
+ static DarlingServer::Log kqchanProcLog("kqchan:proc");
++// START_KQCHAN_PORT_LC_LOG
++static DarlingServer::Log portLifecycleLog("PORT-LC");
++// END_KQCHAN_PORT_LC_LOG
+ static std::atomic_uint64_t kqchanDebugIDCounter = 0;
+ 
+ //
+@@ -213,10 +216,16 @@ DarlingServer::Kqchan::MachPort::MachPort(std::shared_ptr<DarlingServer::Process
+ 	_savedFilterFlags(savedFilterFlags)
+ {
+ 	kqchanMachPortLog.debug() << *this << ": Constructing Mach port kqchan" << kqchanMachPortLog.endLog;
++// START_KQCHAN_PORT_LC_CREATE
++	portLifecycleLog.info() << "PORT-LC create port=0x" << std::hex << _port << " obj=0x" << _idForProcess() << portLifecycleLog.endLog;
++// END_KQCHAN_PORT_LC_CREATE
+ };
+ 
+ DarlingServer::Kqchan::MachPort::~MachPort() {
+ 	kqchanMachPortLog.debug() << *this << ": Destroying Mach port kqchan" << kqchanMachPortLog.endLog;
++// START_KQCHAN_PORT_LC_DESTROY
++	portLifecycleLog.info() << "PORT-LC destroy port=0x" << std::hex << _port << " obj=0x" << _idForProcess() << portLifecycleLog.endLog;
++// END_KQCHAN_PORT_LC_DESTROY
+ 
+ 	if (_dtapeKqchan) {
+ 		auto kqchan = _dtapeKqchan;
+@@ -259,8 +268,14 @@ int DarlingServer::Kqchan::MachPort::setup() {
+ 	}, this);
+ 	if (!_dtapeKqchan) {
+ 		kqchanMachPortLog.debug() << *this << ": Failed to create duct-taped Mach port kqchan for port " << _port << kqchanMachPortLog.endLog;
++// START_KQCHAN_PORT_LC_CREATE_FAIL
++		portLifecycleLog.info() << "PORT-LC create-fail port=0x" << std::hex << _port << " obj=0x" << _idForProcess() << portLifecycleLog.endLog;
++// END_KQCHAN_PORT_LC_CREATE_FAIL
+ 		throw std::system_error(ESRCH, std::generic_category());
+ 	}
++// START_KQCHAN_PORT_LC_RIGHTS
++	portLifecycleLog.info() << "PORT-LC rights port=0x" << std::hex << _port << " obj=0x" << _idForProcess() << " recv=0x" << _receiveBuffer << " size=0x" << _receiveBufferSize << " flags=0x" << _savedFilterFlags << portLifecycleLog.endLog;
++// END_KQCHAN_PORT_LC_RIGHTS
+ 
+ 	int fd = Kqchan::setup();
+ 
+diff --git a/src/logging.cpp b/src/logging.cpp
+index 7b8000f..06c202d 100644
+--- a/src/logging.cpp
++++ b/src/logging.cpp
+@@ -30,6 +30,9 @@
+ 
+ static const char* alwaysLoggedCategories[] = {
+ 	//"kprintf",
++// START_LOGGING_PORT_LC
++	"PORT-LC",
++// END_LOGGING_PORT_LC
+ };
+ 
+ DarlingServer::Log::Log(std::string category):

@@ -285,3 +285,7 @@ cocotron cocotron-appkit-best-representation.patch
 # its colour space name); drawInRect composites the image (sub-rect, scaled, blend mode mapped by
 # name, alpha, flipped-context aware) through CoreGraphics. Applies after cocotron-appkit-canInit-null.
 cocotron cocotron-appkit-bitmap-colorspace-draw.patch
+# darlingserver-port-lifecycle.patch: PORT-LC category (always logged, no DSERVER_LOG_LEVEL) on
+# Kqchan::MachPort create / rights / destroy / create-fail, keyed by port address and object,
+# so a canon can bind a recv-fail address to the port's lifetime. Instrumentation only.
+darlingserver darlingserver-port-lifecycle.patch
