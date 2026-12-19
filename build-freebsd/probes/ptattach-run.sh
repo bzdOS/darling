@@ -9,9 +9,17 @@ WAIT="${1:-120}"
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
 [ -f "${SRC}/tests/ptattach-probe-macho" ] || { echo "FATAL: build it with probes/ptattach-build.sh" >&2; exit 2; }
 . "$(dirname "$0")/../series-guard.sh"; series_guard || exit 2
+# START_LOADED_DYLIB_GUARD
+# Guard the guest's libsystem_kernel.dylib: the staging cache must match the slot overlay by
+# md5; the verified line is duplicated into the probe's run log, a mismatch stops before launch.
+. "$(dirname "$0")/../loaded-dylib-check.sh"
+_LOADED_DYLIB_LINE=$(check_loaded_dylib) || { echo "$_LOADED_DYLIB_LINE" >&2; exit 1; }
+echo "$_LOADED_DYLIB_LINE"
+# END_LOADED_DYLIB_GUARD
 LOG="${BD}/ptattach-probe.log"
 before=$(pgrep -x darlingserver | tr "\n" " ")
 : > "${LOG}"
+printf '%s\n' "$_LOADED_DYLIB_LINE" >> "${LOG}"
 ( sudo timeout -k 5 $((WAIT+30)) env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
     "DARLING_TEST_BINARY=ptattach-probe-macho" $([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) "${BD}/launch-dynamic" >>"${LOG}" 2>&1 & )
 i=0

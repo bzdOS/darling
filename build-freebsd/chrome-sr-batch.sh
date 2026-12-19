@@ -65,6 +65,27 @@ start_sway() {
 # the series' sway is healthy: process alive and its IPC answers (SWAYSOCK of exactly this pid, never another sway's)
 sway_ok() { kill -0 "$SWAYPID" 2>/dev/null && [ -S "$SWAYSOCKF" ] && SWAYSOCK=$SWAYSOCKF swaymsg -t get_version >/dev/null 2>&1; }
 start_sway || { echo "sway did not start"; kill $SWAYPID; rm -rf "$XR"; exit 1; }
+# START_LOADED_DYLIB_GUARD
+# Preflights the dylib the guest will load: the shared staging cache must agree by md5 with
+# the slot overlay before the gate, probes or any run. A mismatch aborts the series and
+# stops the already started sway with the same cleanup as the gate abort.
+STAGED_OVERLAY="${STAGED_OVERLAY:-${DARLING_LOCAL_OVERLAY:-/tmp/darling-local-overlay}}"
+export STAGED_OVERLAY
+. "$DARLING_SRC_DIR/build-freebsd/loaded-dylib-check.sh"
+_LOADED_DYLIB_LINE=$(check_loaded_dylib)
+_ldl_rc=$?
+if [ "$_ldl_rc" -ne 0 ]; then
+	echo "$_LOADED_DYLIB_LINE"
+	echo "SERIES-ABORT reason=stale-loaded-dylib"
+	kill $SWAYPID 2>/dev/null
+	[ -n "$SWAYWRAP" ] && kill $SWAYWRAP 2>/dev/null
+	[ -n "$SWAYRDPID" ] && kill $SWAYRDPID 2>/dev/null
+	rm -f "$SWAYERRF" 2>/dev/null
+	rm -rf "$XR"
+	exit 1
+fi
+echo "$_LOADED_DYLIB_LINE"
+# END_LOADED_DYLIB_GUARD
 # the series gate runs here, after sway is up: its font probes launch guests that connect to
 # XDG_RUNTIME_DIR/WAYLAND_DISPLAY (exported by start_sway); a gate failure aborts the series before any run
 if [ "${CHROME_SERIES_GATE:-0}" = 1 ]; then
@@ -125,6 +146,17 @@ while [ $valid -lt "$N" ] && [ $i -le $((2*N)) ]; do
 	) &
 	SNAPPID=$!
 	sh "$DARLING_SRC_DIR/build-freebsd/chrome-wl-run.sh" "$S" "$T" DARLING_KEEP_LOCAL=1 DARLING_SR_RUN=1 $CHROME_SR_EXTRA >/dev/null 2>&1
+	# START_LOADED_DYLIB_LOG
+	# Record the verified loaded-dylib md5 as the first line of the run's internal log.
+	if [ -f "$L" ] && ! grep -aq '^LOADED-DYLIB md5=' "$L"; then
+		_ltmp="$L.ldl.$$"
+		if { printf '%s\n' "$_LOADED_DYLIB_LINE"; cat "$L"; } > "$_ltmp"; then
+			mv -f "$_ltmp" "$L"
+		else
+			rm -f "$_ltmp"
+		fi
+	fi
+	# END_LOADED_DYLIB_LOG
 	kill $SNAPPID 2>/dev/null
 	# a run is invalid (not counted, retried; series-count.sh skips logs with RUN-INVALID) when the series' own sway was not healthy
 	# after it: that is a Wayland-side failure, not a Chrome result. A guest that never calls wl_display_connect with a healthy
