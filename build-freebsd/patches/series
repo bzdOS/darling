@@ -274,3 +274,8 @@ darlingserver darlingserver-parked-uaf-refguard.patch
 # Includes the declaring header in the two files. Applies to gitlink ed31b2d6 after
 # darlingserver-parked-uaf-refguard.patch.
 darlingserver darlingserver-dtape-decl.patch
+# cocotron-appkit-best-representation.patch: -[NSImage bestRepresentationForRect:context:hints:] is sent by
+# Chrome but absent from the cocotron AppKit (only -bestRepresentationForDevice: exists); a forward miss
+# returns nil and drawing picks nothing. Picks the smallest representation that covers the rect, else the
+# largest.
+cocotron cocotron-appkit-best-representation.patch

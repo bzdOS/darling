@@ -1,0 +1,40 @@
+diff --git a/AppKit/NSImage.m b/AppKit/NSImage.m
+index d2ac8e057..af98aca8c 100644
+--- a/AppKit/NSImage.m
++++ b/AppKit/NSImage.m
+@@ -897,6 +897,35 @@ NSImageName const NSImageNameTouchBarVolumeUpTemplate =
+     return [_representations lastObject];
+ }
+ 
++- (NSImageRep *) bestRepresentationForRect: (NSRect) rect
++                                   context: (NSGraphicsContext *) referenceContext
++                                     hints: (NSDictionary *) hints
++{
++    NSSize size = NSIsEmptyRect(rect) ? [self size] : rect.size;
++    NSImageRep *enough = nil, *largest = nil;
++    CGFloat enoughPixels = 0, largestPixels = 0;
++
++    for (NSImageRep *rep in _representations) {
++        CGFloat wide = [rep pixelsWide], high = [rep pixelsHigh];
++        CGFloat pixels = wide * high;
++
++        if (wide >= size.width && high >= size.height) {
++            if (enough == nil || pixels < enoughPixels) {
++                enough = rep;
++                enoughPixels = pixels;
++            }
++        }
++        if (largest == nil || pixels > largestPixels) {
++            largest = rep;
++            largestPixels = pixels;
++        }
++    }
++
++    if (enough != nil)
++        return enough;
++    return largest;
++}
++
+ - (void) recache {
+     // This doesn't actually remove the cache, it just marks it as invalid
+     // This is important because you can change the size of a drawn image
