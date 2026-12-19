@@ -45,6 +45,35 @@ def _load_listed():
 LISTED = _load_listed()
 
 
+# START_BEHAVIOR_DATA_NAMES
+# A hand-written behaviour (stub-frameworks/behaviors/<image>/*.c) defines its
+# constants itself: K(name, text) is a CFStringRef data object carrying that
+# text. The behaviour source is therefore the definition of what is data -- a
+# name it K()-defines must be emitted as data, with the same string value, by
+# every stub generator, or the stub answers it as a no-op function and dyld
+# fails the consumer with "Symbol not found".
+def _behavior_data_names():
+    import glob
+    import os
+    names = {}
+    base = os.path.dirname(os.path.abspath(__file__))
+    pattern = os.path.join(base, "stub-frameworks", "behaviors", "*", "*.c")
+    for path in sorted(glob.glob(pattern)):
+        try:
+            lines = open(path)
+        except OSError:
+            continue
+        for line in lines:
+            m = re.match(r'^\s*K\(\s*(\w+)\s*,\s*"((?:[^"\\]|\\.)*)"\s*\)', line)
+            if m:
+                names.setdefault("_" + m.group(1), (m.group(2), "behavior-code"))
+    return names
+
+
+BEHAVIOR_DATA = _behavior_data_names()
+# END_BEHAVIOR_DATA_NAMES
+
+
 def is_objc_symbol(name):
     return bool(OBJC.match(name))
 
@@ -52,7 +81,7 @@ def is_objc_symbol(name):
 def is_known_data(name):
     """Rules a and b of check-data-as-code.py."""
     return bool(OBJC.match(name) or BLOCKS.match(name) or DATA_NAMES.match(name)
-                or name in LISTED)
+                or name in LISTED or name in BEHAVIOR_DATA)
 
 
 def class_names(names):
@@ -190,12 +219,20 @@ def is_string_const(name):
 
 def string_value(name):
     """text of the CFString a string constant points to"""
-    return STRING_VALUES[name][0] if name in STRING_VALUES else name[1:]
+    if name in STRING_VALUES:
+        return STRING_VALUES[name][0]
+    if name in BEHAVIOR_DATA:
+        return BEHAVIOR_DATA[name][0]
+    return name[1:]
 
 
 def string_source(name):
     """where the text of a string constant comes from"""
-    return STRING_VALUES[name][1] if name in STRING_VALUES else "symbol-name"
+    if name in STRING_VALUES:
+        return STRING_VALUES[name][1]
+    if name in BEHAVIOR_DATA:
+        return BEHAVIOR_DATA[name][1]
+    return "symbol-name"
 
 
 # Images no stub generator rewrites (they have their own generator or are real system libraries);
