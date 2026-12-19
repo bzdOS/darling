@@ -19,6 +19,7 @@
 
 
 #include <MediaAccessibility/MediaAccessibility.h>
+#include <CoreGraphics/CGColor.h>
 #include <stdlib.h>
 #include <stdio.h>
 
@@ -68,7 +69,7 @@ void* MACaptionAppearanceAddSelectedLanguage(void)
 void* MACaptionAppearanceCopyBackgroundColor(void)
 {
     if (verbose) puts("STUB: MACaptionAppearanceCopyBackgroundColor called");
-    return NULL;
+    return CGColorCreateGenericGray(0.0, 1.0);
 }
 
 void* MACaptionAppearanceCopyFontDescriptorForLanguage(void)
@@ -98,7 +99,7 @@ void* MACaptionAppearanceCopyFontForStyle(void)
 void* MACaptionAppearanceCopyForegroundColor(void)
 {
     if (verbose) puts("STUB: MACaptionAppearanceCopyForegroundColor called");
-    return NULL;
+    return CGColorCreateGenericGray(1.0, 1.0);
 }
 
 void* MACaptionAppearanceCopyPreferredCaptioningMediaCharacteristics(void)
@@ -128,7 +129,7 @@ void* MACaptionAppearanceCopyStrokeColor(void)
 void* MACaptionAppearanceCopyWindowColor(void)
 {
     if (verbose) puts("STUB: MACaptionAppearanceCopyWindowColor called");
-    return NULL;
+    return CGColorCreateGenericGray(0.0, 1.0);
 }
 
 void* MACaptionAppearanceDidDisplayCaptions(void)
@@ -137,10 +138,10 @@ void* MACaptionAppearanceDidDisplayCaptions(void)
     return NULL;
 }
 
-void* MACaptionAppearanceGetBackgroundOpacity(void)
+double MACaptionAppearanceGetBackgroundOpacity(void)
 {
     if (verbose) puts("STUB: MACaptionAppearanceGetBackgroundOpacity called");
-    return NULL;
+    return 1.0;
 }
 
 void* MACaptionAppearanceGetDisplayType(void)
@@ -149,10 +150,10 @@ void* MACaptionAppearanceGetDisplayType(void)
     return NULL;
 }
 
-void* MACaptionAppearanceGetForegroundOpacity(void)
+double MACaptionAppearanceGetForegroundOpacity(void)
 {
     if (verbose) puts("STUB: MACaptionAppearanceGetForegroundOpacity called");
-    return NULL;
+    return 1.0;
 }
 
 void* MACaptionAppearanceGetRelativeCharacterSize(void)
@@ -185,10 +186,10 @@ void* MACaptionAppearanceGetTextEdgeStyle(void)
     return NULL;
 }
 
-void* MACaptionAppearanceGetWindowOpacity(void)
+double MACaptionAppearanceGetWindowOpacity(void)
 {
     if (verbose) puts("STUB: MACaptionAppearanceGetWindowOpacity called");
-    return NULL;
+    return 1.0;
 }
 
 void* MACaptionAppearanceGetWindowRoundedCornerRadius(void)
