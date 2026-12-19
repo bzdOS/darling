@@ -231,6 +231,7 @@ DT_SRCS="\
   ${DT}/src/semaphore.c \
   ${DT}/src/psynch.c \
   ${DT}/src/condvar.c \
+  ${DT}/src/fileport.c \
   ${DT}/src/debug.c \
   ${DT}/src/kernelrpc_stubs.c \
   ${DT}/src/freebsd_percpu.s"
