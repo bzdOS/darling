@@ -279,3 +279,9 @@ darlingserver darlingserver-dtape-decl.patch
 # returns nil and drawing picks nothing. Picks the smallest representation that covers the rect, else the
 # largest.
 cocotron cocotron-appkit-best-representation.patch
+# cocotron-appkit-bitmap-colorspace-draw.patch: -[NSBitmapImageRep colorSpace] and
+# -drawInRect:fromRect:operation:fraction:respectFlipped:hints: are sent by Chrome but absent from the
+# cocotron AppKit (an OBJC-FWD-MISS answering nil/zero). colorSpace maps the rep's CGImage space (or
+# its colour space name); drawInRect composites the image (sub-rect, scaled, blend mode mapped by
+# name, alpha, flipped-context aware) through CoreGraphics. Applies after cocotron-appkit-canInit-null.
+cocotron cocotron-appkit-bitmap-colorspace-draw.patch

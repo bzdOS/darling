@@ -1,0 +1,159 @@
+diff --git a/AppKit/NSBitmapImageRep.m b/AppKit/NSBitmapImageRep.m
+--- a/AppKit/NSBitmapImageRep.m
++++ b/AppKit/NSBitmapImageRep.m
+@@ -19,6 +19,7 @@
+ 
+ #import <AppKit/NSBitmapImageRep-Private.h>
+ #import <AppKit/NSColor.h>
++#import <AppKit/NSGraphicsContext.h>
+ #import <AppKit/NSGraphicsContextFunctions.h>
+ #import <AppKit/NSPasteboard.h>
+ #import <AppKit/NSRaise.h>
+@@ -776,12 +777,127 @@
+     CGImageRef image = [self createCGImageIfNeeded];
+ 
+     CGContextDrawImage(context, NSMakeRect(0, 0, size.width, size.height),
++                       image);
++
++    CGImageRelease(image);
++
++    return YES;
++}
++
++// START_BITMAP_COLORSPACE
++// Contract: the colour space of the image this rep carries -- the CGImage's own
++// when it was made from one, else the one its colour space name maps to. nil
++// when neither names a space. NSColorSpace retains the CGColorSpace.
++- (NSColorSpace *) colorSpace {
++    CGColorSpaceRef cgColorSpace = NULL;
++
++    if (_cgImage != NULL)
++        cgColorSpace = CGImageGetColorSpace(_cgImage);
++    if (cgColorSpace == NULL)
++        cgColorSpace = [self CGColorSpace];
++    if (cgColorSpace == NULL)
++        return nil;
++
++    return [[[NSColorSpace alloc] initWithCGColorSpace: cgColorSpace]
++            autorelease];
++}
++// END_BITMAP_COLORSPACE
++
++// START_BITMAP_DRAW_IN_RECT
++// Contract: NSCompositingOperation and CGBlendMode are two different enums that
++// share names in another order, so each operation is mapped by name; the one
++// CoreGraphics has no mode for (Highlight is a Finder mode) falls back to
++// Normal, the SourceOver behaviour.
++static CGBlendMode CGBlendModeForCompositingOperation(
++        NSCompositingOperation operation) {
++    switch (operation) {
++    case NSCompositeClear:
++        return kCGBlendModeClear;
++    case NSCompositeCopy:
++        return kCGBlendModeCopy;
++    case NSCompositeSourceOver:
++        return kCGBlendModeNormal;
++    case NSCompositeSourceIn:
++        return kCGBlendModeSourceIn;
++    case NSCompositeSourceOut:
++        return kCGBlendModeSourceOut;
++    case NSCompositeSourceAtop:
++        return kCGBlendModeSourceAtop;
++    case NSCompositeDestinationOver:
++        return kCGBlendModeDestinationOver;
++    case NSCompositeDestinationIn:
++        return kCGBlendModeDestinationIn;
++    case NSCompositeDestinationOut:
++        return kCGBlendModeDestinationOut;
++    case NSCompositeDestinationAtop:
++        return kCGBlendModeDestinationAtop;
++    case NSCompositeXOR:
++        return kCGBlendModeXOR;
++    case NSCompositePlusDarker:
++        return kCGBlendModePlusDarker;
++    case NSCompositePlusLighter:
++        return kCGBlendModePlusLighter;
++    case NSCompositeHighlight:
++        return kCGBlendModeNormal;
++    }
++    return kCGBlendModeNormal;
++}
++
++// Contract: draws fromRect of the image into rect, scaled, with operation and
++// fraction (alpha), clipped to rect. respectFlipped:YES mirrors it vertically
++// when the current AppKit context is flipped, so the image stays upright there;
++// NO keeps CoreGraphics' own orientation. An empty fromRect means the whole
++// image.
++- (BOOL) drawInRect: (NSRect) rect
++           fromRect: (NSRect) fromRect
++          operation: (NSCompositingOperation) operation
++           fraction: (CGFloat) fraction
++     respectFlipped: (BOOL) respectFlipped
++              hints: (NSDictionary *) hints
++{
++    CGContextRef context = NSCurrentGraphicsPort();
++    CGImageRef image = [self createCGImageIfNeeded];
++    CGFloat imageWidth, imageHeight, scaleX, scaleY;
++
++    if (image == NULL)
++        return NO;
++
++    if (context == NULL) {
++        CGImageRelease(image);
++        return NO;
++    }
++
++    imageWidth = CGImageGetWidth(image);
++    imageHeight = CGImageGetHeight(image);
++    if (NSIsEmptyRect(fromRect))
++        fromRect = NSMakeRect(0, 0, imageWidth, imageHeight);
++
++    scaleX = fromRect.size.width != 0 ? rect.size.width / fromRect.size.width
++                                     : 1;
++    scaleY = fromRect.size.height != 0 ? rect.size.height / fromRect.size.height
++                                      : 1;
++
++    CGContextSaveGState(context);
++    CGContextSetAlpha(context, fraction);
++    CGContextSetBlendMode(context,
++                         CGBlendModeForCompositingOperation(operation));
++    CGContextClipToRect(context, rect);
++    if (respectFlipped && [[NSGraphicsContext currentContext] isFlipped]) {
++        CGContextTranslateCTM(context, 0, rect.origin.y + rect.size.height);
++        CGContextScaleCTM(context, 1, -1);
++    }
++    CGContextTranslateCTM(context, rect.origin.x - fromRect.origin.x * scaleX,
++                         rect.origin.y - fromRect.origin.y * scaleY);
++    CGContextScaleCTM(context, scaleX, scaleY);
++    CGContextDrawImage(context, NSMakeRect(0, 0, imageWidth, imageHeight),
+                        image);
++    CGContextRestoreGState(context);
+ 
+     CGImageRelease(image);
+ 
+     return YES;
+ }
++// END_BITMAP_DRAW_IN_RECT
+ 
+ - (CGColorSpaceRef) CGColorSpace {
+     if ([_colorSpaceName isEqualToString: NSDeviceRGBColorSpace])
+diff --git a/AppKit/include/AppKit/NSBitmapImageRep.h b/AppKit/include/AppKit/NSBitmapImageRep.h
+--- a/AppKit/include/AppKit/NSBitmapImageRep.h
++++ b/AppKit/include/AppKit/NSBitmapImageRep.h
+@@ -169,6 +169,16 @@
+ 
+ - (CGImageRef) CGImage;
+ 
++// START_BITMAP_COLORSPACE_DRAW_DECL
++- (NSColorSpace *) colorSpace;
++- (BOOL) drawInRect: (NSRect) rect
++           fromRect: (NSRect) fromRect
++          operation: (NSCompositingOperation) operation
++           fraction: (CGFloat) fraction
++     respectFlipped: (BOOL) respectFlipped
++              hints: (NSDictionary *) hints;
++// END_BITMAP_COLORSPACE_DRAW_DECL
++
+ - (NSBitmapImageRep *) bitmapImageRepByRetaggingWithColorSpace: (NSColorSpace *) newSpace;
+ 
+ @end
