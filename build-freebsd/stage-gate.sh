@@ -82,6 +82,16 @@ fi
 RED=0
 stage_fail() { RED=1; [ "${STAGE_GATE_RUN_ALL:-0}" = 1 ] || exit 1; }
 SO="${STAGED_OVERLAY:-/tmp/darling-local-overlay}"; W="$DARLING_BUILD_DIR/stub-data"
+# START_FRAMEWORK_REBUILD
+# Contract: before any md5 comparison, bring staged frameworks whose source is newer (or whose
+# recorded build md5 drifted) up to date; a rebuild failure is a named gate failure.
+_FGHERE=$(cd "$(dirname "$0")" && pwd -P)
+_DSRCD="${DARLING_SRC_DIR:-$(cd "$_FGHERE/.." && pwd -P)}"
+if [ -f "$_FGHERE/framework-rebuild-guard.sh" ]; then
+	DARLING_SRC_DIR="$_DSRCD" OVERLAY="$DARLING_OVERLAY" BUILD="$DARLING_BUILD_DIR" \
+		sh "$_FGHERE/framework-rebuild-guard.sh" --rebuild || { echo "STAGECHK FAIL framework-rebuild=FAIL"; stage_fail; }
+fi
+# END_FRAMEWORK_REBUILD
 [ -f "$DARLING_BUILD_DIR/stub-data/images.txt" ] || { echo "STAGECHK FAIL no $DARLING_BUILD_DIR/stub-data/images.txt (run build-stub-data.sh)"; exit 1; }
 m() { md5 -q "$1" 2>/dev/null || echo none; }
 # BEGIN stage-once helpers (stage-once-test.sh extracts this block; keep it free of other gate state)
@@ -497,8 +507,19 @@ fi
 unset STAGE_GATE_KEEP_STAGED
 cfinit_run_group
 restage_group
+# START_FRAMEWORK_CHECK
+# Contract: --check fails with the framework name on installed-vs-build mismatch; --key carries
+# installed==build md5 for every framework in the stage list into the PROVENANCE line.
+_FGV=""
+if [ -f "$_FGHERE/framework-rebuild-guard.sh" ]; then
+	_FGV=$(DARLING_SRC_DIR="$_DSRCD" OVERLAY="$DARLING_OVERLAY" BUILD="$DARLING_BUILD_DIR" \
+		sh "$_FGHERE/framework-rebuild-guard.sh" --key)
+	DARLING_SRC_DIR="$_DSRCD" OVERLAY="$DARLING_OVERLAY" BUILD="$DARLING_BUILD_DIR" \
+		sh "$_FGHERE/framework-rebuild-guard.sh" --check || { echo "STAGECHK FAIL framework=FAIL"; stage_fail; }
+fi
+# END_FRAMEWORK_CHECK
 if [ -z "$bad" ] && [ "$ML" != none ] && [ "$RED" = 0 ]; then
-	echo "STAGECHK ok cfinit=ok cgpatch=$cgp nokill=$nk diskguard=$dg keepone=$ko images=$n mldr=$ML restaged=[${fixed# }] key:$sel"; exit 0
+	echo "STAGECHK ok cfinit=ok cgpatch=$cgp nokill=$nk diskguard=$dg keepone=$ko images=$n mldr=$ML restaged=[${fixed# }] key:$sel frameworks=[$_FGV]"; exit 0
 fi
 if [ "$RED" = 1 ] && [ -z "$bad" ] && [ "$ML" != none ]; then
 	echo "STAGECHK FAIL red lines above (STAGE_GATE_RUN_ALL=1); images=$n mldr=$ML"

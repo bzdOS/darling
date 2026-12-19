@@ -572,3 +572,11 @@ echo "=== [5/4] Wayland.backend ==="
 # of this script means a non-zero exit here stops build-gui.sh too, same as
 # stages 1-3 above.
 sh "${SCRIPT_DIR}/build-freebsd/build-wayland-backend.sh"
+# START_FRAMEWORK_NM
+# Contract: build-gui's CoreText data pass must keep the kCT constants; a lost table is a named failure.
+if [ -f "${SCRIPT_DIR}/build-freebsd/framework-rebuild-guard.sh" ]; then
+	DARLING_SRC_DIR="${SRC}" OVERLAY="${OVERLAY}" BUILD="${DARLING_BUILD_DIR}" \
+		sh "${SCRIPT_DIR}/build-freebsd/framework-rebuild-guard.sh" --nm \
+		"${OVERLAY}/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText" 10 || exit 1
+fi
+# END_FRAMEWORK_NM
