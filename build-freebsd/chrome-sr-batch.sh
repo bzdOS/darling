@@ -63,7 +63,7 @@ start_sway() {
 }
 # END_SWAY_INSTR
 # the series' sway is healthy: process alive and its IPC answers (SWAYSOCK of exactly this pid, never another sway's)
-sway_ok() { kill -0 "$SWAYPID" 2>/dev/null && [ -S "$SWAYSOCKF" ] && SWAYSOCK=$SWAYSOCKF swaymsg -t get_version >/dev/null 2>&1; }
+sway_ok() { kill -0 "$SWAYPID" 2>/dev/null && [ -S "$SWAYSOCKF" ] && SWAYSOCK=$SWAYSOCKF swaymsg -t get_version >/dev/null 2>/dev/null; }
 start_sway || { echo "sway did not start"; kill $SWAYPID; rm -rf "$XR"; exit 1; }
 # START_LOADED_DYLIB_GUARD
 # Preflights the dylib the guest will load: the shared staging cache must agree by md5 with
@@ -131,7 +131,7 @@ while [ $valid -lt "$N" ] && [ $i -le $((2*N)) ]; do
 	(
 		sleep "${SNAP_AT:-30}"
 		if grep -aq GUEST-EXEC "$L" && ! grep -aq '^WRAPPER_RC=' "$L"; then
-			grim "$PNG" >/dev/null 2>&1
+			grim "$PNG" >/dev/null 2>/dev/null
 			# swaymsg finds the series' own sway only through its IPC socket (private XDG_RUNTIME_DIR, no SWAYSOCK in the env):
 			# without it swaymsg printed "Unable to retrieve socket path" and the count was always 0, whatever was on screen
 			# (read-only get_tree; a view node carries a "shell" key, an app_id may be unset)
@@ -145,7 +145,15 @@ while [ $valid -lt "$N" ] && [ $i -le $((2*N)) ]; do
 		fi
 	) &
 	SNAPPID=$!
-	sh "$DARLING_SRC_DIR/build-freebsd/chrome-wl-run.sh" "$S" "$T" DARLING_KEEP_LOCAL=1 DARLING_SR_RUN=1 $CHROME_SR_EXTRA >/dev/null 2>&1
+	# START_RUN_WRAP_LOG
+	# The wrapper refuses to overwrite an existing log (chrome-wl-run.sh), so a log left from an
+	# earlier run keeps its old WRAPPER_START while the series counted its GUEST-EXEC as valid.
+	# Keep the wrapper's own output (it went to /dev/null: the reason a dead run left no trace)
+	# and remember the launch epoch for the freshness guard below.
+	_START_EPOCH=$(date +%s)
+	sh "$DARLING_SRC_DIR/build-freebsd/chrome-wl-run.sh" "$S" "$T" DARLING_KEEP_LOCAL=1 DARLING_SR_RUN=1 $CHROME_SR_EXTRA > "$DARLING_BUILD_DIR/chrome-sr-$S-runwrap.log" 2>&1
+	_WRAP_START=$(sed -n 's/^WRAPPER_START=\([0-9][0-9]*\).*/\1/p' "$L" 2>/dev/null | head -1)
+	# END_RUN_WRAP_LOG
 	# START_LOADED_DYLIB_LOG
 	# Record the verified loaded-dylib md5 as the first line of the run's internal log.
 	if [ -f "$L" ] && ! grep -aq '^LOADED-DYLIB md5=' "$L"; then
@@ -163,9 +171,19 @@ while [ $valid -lt "$N" ] && [ $i -le $((2*N)) ]; do
 	# sway stays counted (that is a guest stall; SERIES_RETRY_NOWL=1 retries those as well).
 	INV=""
 	if ! sway_ok; then INV=sway-down
-	elif [ "${SERIES_RETRY_NOWL:-0}" = 1 ] && ! grep -aq "wl_display_connect returned" "$L"; then INV=wayland-not-connected; fi
+	elif [ "${SERIES_RETRY_NOWL:-0}" = 1 ] && ! grep -aq "wl_display_connect returned" "$L"; then INV=wayland-not-connected
+	# START_RUN_FRESH_GUARD
+	# Validness is guarded by the log's freshness, not by the presence of GUEST-EXEC: a log whose
+	# WRAPPER_START is missing or older than this launch is yesterday's and proves nothing.
+	elif [ -z "$_WRAP_START" ] || [ "$_WRAP_START" -lt "$_START_EPOCH" ]; then INV=stale-log
+	# END_RUN_FRESH_GUARD
+	fi
 	if [ -n "$INV" ]; then
-		echo "RUN-INVALID run=$S reason=$INV sway_pid=$SWAYPID display=$WAYLAND_DISPLAY (not counted, retrying)"
+		if [ "$INV" = stale-log ]; then
+			echo "RUN-INVALID run=$S reason=stale-log wrapper_start=${_WRAP_START:-missing} launch=$_START_EPOCH (internal log not written by this run, not counted, retrying)"
+		else
+			echo "RUN-INVALID run=$S reason=$INV sway_pid=$SWAYPID display=$WAYLAND_DISPLAY (not counted, retrying)"
+		fi
 		echo "RUN-INVALID reason=$INV" >> "$L"
 		sway_ok || { kill $SWAYPID 2>/dev/null; start_sway || { echo "SERIES-ABORT reason=sway"; break; }; }
 	elif grep -aq GUEST-EXEC "$L"; then valid=$((valid+1)); fi
