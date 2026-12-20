@@ -4,6 +4,6 @@
 # Contract: every line is one framework that a merged source change can affect. The rebuild
 # command must regenerate and install the binary listed in field one. Field two drives the
 # mtime/md5 staleness decision; name a source that actually feeds the binary.
-System/Library/Frameworks/MediaAccessibility.framework/Versions/A/MediaAccessibility | src/frameworks/MediaAccessibility/src/MediaAccessibility.c | env DARLING_SRC_DIR="$SRC" DARLING_OVERLAY="$OVERLAY" DARLING_BUILD_DIR="$BUILD" sh build-freebsd/build-stub-data.sh --install
+System/Library/Frameworks/MediaAccessibility.framework/Versions/A/MediaAccessibility | src/frameworks/MediaAccessibility/src/MediaAccessibility.c | env DARLING_SRC_DIR=$SRC DARLING_OVERLAY=$OVERLAY DARLING_BUILD_DIR=$BUILD sh build-freebsd/restage-ma-r58.sh
 System/Library/Frameworks/CoreText.framework/Versions/A/CoreText | build-freebsd/stub-frameworks/CoreText.m build-freebsd/stub-frameworks/behaviors/CoreText/coretext.c | env DARLING_SRC_DIR="$SRC" DARLING_OVERLAY="$OVERLAY" DARLING_BUILD_DIR="$BUILD" sh build-freebsd/build-gui.sh
 # END_FRAMEWORK_STAGE_LIST
