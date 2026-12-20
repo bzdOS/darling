@@ -12,7 +12,7 @@
 #                                    that must never apply: it tells "cleanup possible" from "cleanup refused" without doing it.
 # The candidate set does not depend on the caller's CWD: every keep-list pattern is matched by case, never by the shell's
 # own pathname expansion (from build-freebsd/ the globs hit the probe sources and 12 phantom dirs appeared, 22.11).
-# Env: KEEPONE_ROOT (default: parent of DARLING_BUILD_DIR; one of the two is required)  KEEPONE_MAX_GB (default 14)
+# Env: KEEPONE_ROOT (default: parent of DARLING_BUILD_DIR; one of the two is required)  KEEPONE_MAX_GB (default 18)
 #      KEEPONE_ALLOW  extra build/ dir names (space separated globs) that are not experiment dirs
 #      KEEPONE_ALLOW_FILES  extra top-level build/ file globs never candidates; a glob matching suspend-<kind>.log or .dump
 #                           (e.g. suspend-cv.*) protects that pair and it does not count toward the limit below
@@ -46,7 +46,7 @@
 # below (sources not in git, dirs scripts write to).
 ROOT="${KEEPONE_ROOT:-}"; [ -z "$ROOT" ] && [ -n "${DARLING_BUILD_DIR:-}" ] && ROOT=$(dirname "$DARLING_BUILD_DIR")
 [ -n "$ROOT" ] || { echo "KEEP-ONE usage error: KEEPONE_ROOT or DARLING_BUILD_DIR required"; exit 2; }
-B="$ROOT/build"; BK="$ROOT/backup"; MAXG="${KEEPONE_MAX_GB:-14}"
+B="$ROOT/build"; BK="$ROOT/backup"; MAXG="${KEEPONE_MAX_GB:-18}"
 FOREIGN="${KEEPONE_FOREIGN:-alt2-r}"; AGE="${KEEPONE_MIN_AGE_MIN:-120}"
 # flags combine in any order: --clean-sockets runs first, then --list / --apply / the check
 # (only $1 used to be read, so "--apply --clean-sockets" silently skipped the socket cleanup)
