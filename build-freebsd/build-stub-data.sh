@@ -35,6 +35,15 @@ grep -v -e '/usr/lib/suppl.dylib$' -e '/usr/lib/cg-supl.dylib$' -e '/usr/lib/Sys
 # shellcheck disable=SC2046
 python3 "$SRC/build-freebsd/rebuild-stub-data.py" --overlay "$OV" --work "$W" \
     --data-list "$W/data-names.txt" --chrome-providers "${NULLCONST_CHROME_ROOT:-$OV/Frameworks}" "$@" $(cat "$W/images.txt")
+# the installed darling-extras.dylib is the image this step rebuilt, so the build reference the run
+# provenance compares against (chrome-wl-run.sh: CHECK extras_installed==extras_build, stage-gate.sh)
+# follows it. Left at the pre-rebuild image, every later run reports "no" and the ladder reads rung 0.
+_ext_out="$W/darling_extras_dylib"; _ext_ref="$BD/real-macho/staged-overlay/usr/lib/darling-extras.dylib"
+case " $* " in
+*" --install "*) if [ -f "$_ext_ref" ] && [ -f "$_ext_out" ] && cmp -s "$_ext_out" "$OV/usr/lib/darling-extras.dylib"; then
+                     cmp -s "$_ext_out" "$_ext_ref" || { cp -p "$_ext_out" "$_ext_ref"; echo "build-stub-data: extras build reference follows the rebuilt image"; }
+                 fi ;;
+esac
 # the gate: fails the build and lists the offenders when any stub still exports data as code
 # (only meaningful once the rebuilt images are installed)
 case " $* " in
