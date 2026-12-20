@@ -53,6 +53,9 @@ ko_case pass          "KEEP-ONE verdict=pass series=a,b stale_logs=0 candidate_b
 ko_case fail-apply-ok "KEEP-ONE verdict=fail series=a,b stale_logs=5 candidate_bytes=65160576 total=12.9G max=14G over=0" 1 0
 ko_case FAIL          "KEEP-ONE verdict=fail series=a,b stale_logs=1 experiment_dirs=2 total=12.9G max=14G over=0" 1 4
 ko_case FAIL          "KEEP-ONE verdict=fail series=a,b stale_logs=1 total=14.5G max=14G over=1" 1 0
+# guard: a verdict line with fields appended after over= parses by field, not by line suffix
+ko_case fail-apply-ok "KEEP-ONE verdict=fail series=a,b stale_logs=1 total=1.0G max=14G over=0 drift_dups=2" 1 0
+ko_case FAIL          "KEEP-ONE verdict=fail series=a,b stale_logs=1 total=14.5G max=14G over=1 drift_dups=2" 1 0
 # a refused cleanup is red and prints the FAIL line
 AC_RC=4; export AC_RC; ko=skip
 ko_out "KEEP-ONE verdict=fail series=a,b stale_logs=1 total=1.0G max=14G over=0" 1 >"$T/line" 2>&1

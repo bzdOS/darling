@@ -491,9 +491,13 @@ if [ -f "$HERE/keep-one-check.sh" ]; then
 		case "$1" in "KEEP-ONE verdict=pass"*) ko=pass; return 0;; esac
 		case "$1" in
 		"KEEP-ONE verdict=fail"*)
-			# over=1 is the check's own total>max boolean (read it, do not re-derive from the rounded "12.9G")
-			case "$1" in *" over=1") ko=FAIL; echo "STAGECHK FAIL keepone=FAIL ($1; total exceeds max, cleanup cannot fix it)"; return 0;; esac
-			case "$1" in *" over=0") ;; *) ko=FAIL; echo "STAGECHK FAIL keepone=FAIL ($1; no over= field)"; return 0;; esac
+			# over= is a field, not the line suffix: drift_dups and any later writer may follow it
+			_ov=$(printf '%s\n' "$1" | tr ' ' '\n' | sed -n 's/^over=//p')
+			case "$_ov" in
+			1) ko=FAIL; echo "STAGECHK FAIL keepone=FAIL ($1; total exceeds max, cleanup cannot fix it)"; return 0;;
+			0) ;;
+			*) ko=FAIL; echo "STAGECHK FAIL keepone=FAIL ($1; no over= field)"; return 0;;
+			esac
 			if sh "$HERE/keep-one-check.sh" --apply-check >/dev/null 2>&1; then
 				ko=fail-apply-ok
 			else
