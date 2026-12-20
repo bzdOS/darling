@@ -1045,6 +1045,25 @@ git merge-base --is-ancestor f6cbecb5b origin/pr-arm64 && git merge-base --is-an
 mach_msg_overwrite −111=0), SWALLOW-SUPPRESS; после зелёных — следующая смерть
 в домене migprobe.
 
+**Где стоим (2026-12-20):** транк `1b7fb1cc91`. ПРИНЯТ этап:
+- «extras install from build output with md5 guard» (`1b7fb1cc91`): источник
+  `darling-extras.dylib` — свежий вывод сборки, а не stale-копия базового
+  оверлея; md5-гвард стоит ДО первой записи в оверлей: при несовпадении
+  md5(source) и md5(build) печатается `EXTRAS-INSTALL-REFUSED` со строкой
+  `EXTRAS-INSTALL md5=`, запись не производится; гейт не понижает extras из
+  stale-оверлея; замер: 5 позиций, unique=1, md5 `6627b3a5`.
+
+Проверка принятого — этап в транке:
+
+```sh
+git merge-base --is-ancestor 1b7fb1cc91 origin/pr-arm64   # rc0
+```
+
+**Следующий этап:** свежий ПОЛНЫЙ гейт слота s2 на влитом транке
+(`chrome-wl-run.sh`); CHECK `extras_installed==extras_build` = yes по grep'у
+ВНУТРЕННЕГО лога прогона, PROVENANCE `6627b3a5`×2, лестница 8/10 → следующий
+красный фронт.
+
 #### 9.4 Полезные артефакты
 - `tests/dlopen-probe-macho` + `/tmp/gen-all-extras.py` + `/tmp/gen-stub-frameworks.sh`
   — диагностика и авто-генерация re-export-обёрток/стабов для всех недостающих символов.
