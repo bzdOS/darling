@@ -6327,13 +6327,15 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
      *      0x1e39fd2 dereferences r14_new on the very next instruction
      *      (cmpl 0x20(%r14), %r12d), so an unreadable target is the same fault
      *      one step later, not a resume.
-     *   B) the instruction after the faulting call (0x1e3a38f) — taken when A
-     *      has no valid target. Measured on the r4g9 series: r14_old is 0 at
-     *      this site (r14 is the list head the found-element path loaded from
-     *      *(rdi+0x58), and the element the call needs is in rsi, not r14), so
-     *      r14+8 is the NULL page and A can never fire. B skips the call on the
-     *      object the CHECK already rejected and continues the function.
-     * Both are bounded (n <= 64) and both print old/new rip and r14. */
+     *   B) the instruction after the faulting call (0x1e3a38f) — fallback only
+     *      when the contract-safe bailout below cannot be proven at runtime.
+     *      Measured on the r4g9 series: r14_old is 0 at this site (r14 is the
+     *      list head the found-element path loaded from *(rdi+0x58), and the
+     *      element the call needs is in rsi, not r14), so r14+8 is the NULL
+     *      page and A can never fire. Skipping the call re-entered the same
+     *      rejected object, so the r14_old==0 case now returns through the
+     *      proven epilogue instead (contract below).
+     * Both are bounded (n <= 4096) and both print old/new rip and r14. */
     if (signo == SIGBUS) {
         uintptr_t base;
         unsigned long long off;
@@ -6375,9 +6377,66 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
                     mc->mc_rip = (register_t)rip_to;
                     return;
                 }
+                /* START_VTABLE_CONTRACT_BAILOUT */
+                /* Contract (llvm-objdump21 on CFT, measured this turn):
+                 * 0x1e3a00f stores zero into -0x30(%rbp) on the not-found path;
+                 * 0x1e39ffb is the epilogue of 0x1e39fb0 (addq $0x78,%rsp; pop
+                 * rbx,r12,r13,r14,r15,rbp; retq) returning to the caller at
+                 * 0x1e39f09; the caller does `movq (%rax),%r14; test; je
+                 * 0x1e39f60` before refcounting with `incl (%r14)`. A zeroed
+                 * result slot in rax is therefore safe, while null or garbage
+                 * in rax dies at 0x1e39f09. On the measured r14_old==0 state,
+                 * return through 0x1e39ffb with rax = rbp-0x30 instead of
+                 * skipping back into the rejected object. Cap stays 4096. */
+                if (n == 1u) {
+                    uintptr_t rsi = (uintptr_t)mc->mc_rsi;
+                    uintptr_t rdi = (uintptr_t)mc->mc_rdi;
+                    uint64_t sw[4] = {0, 0, 0, 0}, vw[4] = {0, 0, 0, 0};
+                    uint64_t rdiw = 0, slotw = 0;
+                    int sok[4], vok[4], rdik, slotk;
+                    char ws[256];
+                    for (int i = 0; i < 4; i++) {
+                        sok[i] = mldr_dump_read_guarded(rsi + (uintptr_t)(8 * i), &sw[i]);
+                        vok[i] = mldr_dump_read_guarded(vt + (uintptr_t)(8 * i), &vw[i]);
+                    }
+                    rdik = mldr_dump_read_guarded(rdi, &rdiw);
+                    slotk = mldr_dump_read_guarded((uintptr_t)mc->mc_rbp - 0x30ULL, &slotw);
+                    TRAPLOG(
+                        "[darling-mldr] CHECK-SITE-VTABLE-PROV: n=%u module_off=0x%llx"
+                        " rsi=0x%llx *rsi=0x%llx rsi_words=%016llx %016llx %016llx %016llx (ok=%d%d%d%d)"
+                        " rdi=0x%llx *rdi=0x%llx(ok=%d)\n",
+                        n, off, (unsigned long long)rsi,
+                        (unsigned long long)sw[0], (unsigned long long)sw[0],
+                        (unsigned long long)sw[1], (unsigned long long)sw[2],
+                        (unsigned long long)sw[3], sok[0], sok[1], sok[2], sok[3],
+                        (unsigned long long)rdi, (unsigned long long)rdiw, rdik);
+                    TRAPLOG(
+                        "[darling-mldr] CHECK-SITE-VTABLE-PROV-RAX: rax=0x%llx"
+                        " rax_words=%016llx %016llx %016llx %016llx (ok=%d%d%d%d)"
+                        " rbp=0x%llx slot=rbp-0x30=0x%llx slot_word=0x%llx(ok=%d)\n",
+                        (unsigned long long)vt,
+                        (unsigned long long)vw[0], (unsigned long long)vw[1],
+                        (unsigned long long)vw[2], (unsigned long long)vw[3],
+                        vok[0], vok[1], vok[2], vok[3],
+                        (unsigned long long)mc->mc_rbp,
+                        (unsigned long long)((uintptr_t)mc->mc_rbp - 0x30ULL),
+                        (unsigned long long)slotw, slotk);
+                    for (int i = 0; i < 16; i++) {
+                        uint64_t cw = 0;
+                        uintptr_t ca = (uintptr_t)mc->mc_rsp + (uintptr_t)(8 * i);
+                        if (!mldr_dump_read_guarded(ca, &cw))
+                            break;
+                        if (cw < 0x1000000ULL)
+                            continue;
+                        mldr_describe_addr((uintptr_t)cw, ws, sizeof(ws));
+                        if (strstr(ws, "<unknown>") == NULL)
+                            TRAPLOG("[darling-mldr] CHECK-SITE-VTABLE-PROV-CALLER[%d] 0x%llx %s\n",
+                                i, (unsigned long long)cw, ws);
+                    }
+                }
                 /* A has no valid target: keep the abort audit (the reason the
-                 * iterator step was refused) and name the resume B target. */
-                if (n <= 8u || n % 256u == 0u) {
+                 * iterator step was refused), then try the proven bailout. */
+                if (n <= 8u || n % 256u == 0u)
                     TRAPLOG(
                         "[darling-mldr] CHECK-SITE-VTABLE-RESUME-ABORT: n=%u"
                         " rip_from=0x%llx module_off=0x%llx"
@@ -6387,15 +6446,36 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
                         (unsigned long long)r14_old,
                         (unsigned long long)r14_new,
                         (unsigned long long)vt, vt_ok);
+                {
+                    uint64_t zslot = 0;
+                    uintptr_t zaddr = (uintptr_t)mc->mc_rbp - 0x30ULL;
+                    if (r14_old == 0 && mldr_dump_read_guarded(zaddr, &zslot) &&
+                        zslot == 0) {
+                        uintptr_t bail = (uintptr_t)((unsigned long long)mc->mc_rip
+                            - off + 0x1e39ffbULL);
+                        if (n <= 8u || n % 256u == 0u)
+                            TRAPLOG(
+                                "[darling-mldr] CHECK-SITE-VTABLE-BAILOUT: n=%u"
+                                " rip_from=0x%llx rip_to=0x%llx module_off=0x%llx"
+                                " rax=0x%llx (rbp-0x30 zero slot) -> caller 0x1e39f09\n",
+                                n, (unsigned long long)mc->mc_rip,
+                                (unsigned long long)bail, off,
+                                (unsigned long long)zaddr);
+                        mc->mc_rax = (register_t)zaddr;
+                        mc->mc_rip = (register_t)bail;
+                        return;
+                    }
+                }
+                if (n <= 8u || n % 256u == 0u)
                     TRAPLOG(
                         "[darling-mldr] CHECK-SITE-VTABLE-RESUME-SKIP: n=%u"
                         " rip_from=0x%llx rip_to=0x%llx module_off=0x%llx"
                         " (resume target unreadable, skipping the rejected call)\n",
                         n, (unsigned long long)mc->mc_rip,
                         (unsigned long long)rip_to, off);
-                }
                 mc->mc_rip = (register_t)rip_to;
                 return;
+                /* END_VTABLE_CONTRACT_BAILOUT */
             } else {
                 TRAPLOG(
                     "[darling-mldr] CHECK-SITE-VTABLE-RESUME-CAP: n=%u"
