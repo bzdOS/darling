@@ -23,6 +23,9 @@
 #     series (series = a series-<p>.out or <p>-series.out file, newest first by mtime; a chrome-sr-* file belongs
 #     to the series with the longest matching prefix <p>; other logs/pngs/cores count as stale).
 #  2. backup/ holds at most one entry per library (name with .pre-* and .dylib removed); older ones are candidates.
+#  2b. submodule-snapshots/ holds one drift backup archive + its .sig per submodule name (restore-submodule-snapshot.sh
+#      prunes at the source); older *.tar.drift-bak* copies are candidates (type driftbak, counted in drift_dups, fail
+#      the verdict).
 #  3. build/ top-level dirs are all keep-list/allowlist; anything else is an experiment dir (candidate).
 #  4. total size of KEEPONE_ROOT under KEEPONE_MAX_GB.
 #  5. stray build dirs: entries under KEEPONE_STRAY_BUILD (default "/var/darling-build /tmp/darling-build", the old
@@ -347,6 +350,25 @@ if [ -d "$BK" ]; then
 	done
 fi
 
+# ---- 2b. submodule-snapshots/: drift backups, newest archive + its .sig kept per name ----
+SD="$ROOT/submodule-snapshots"
+if [ -d "$SD" ]; then
+	_dkept="	"	# newest archive name per drift key, tab-separated (names carry no tabs)
+	for f in $(cd "$SD" && ls -t 2>/dev/null); do
+		case "$f" in *.tar.drift-bak|*.tar.drift-bak.*) ;; *) continue;; esac
+		if [ "${f%.sig}" != "$f" ]; then	# a .sig sidecar is kept while its own archive exists (it is written after it, so it sorts first)
+			[ -e "$SD/${f%.sig}" ] && continue
+			printf '%s\tdriftbak\t%s\n' "$(stat -f %z "$SD/$f" 2>/dev/null || echo 0)" "$SD/$f" >>"$T"
+			continue
+		fi
+		_dk=$(printf '%s' "$f" | sed -E 's/\.tar\.drift-bak(\.[0-9]{8}T[0-9]{6}Z)?$/.tar.drift-bak/')
+		case "$_dkept" in
+		*"	$_dk	"*) printf '%s\tdriftbak\t%s\n' "$(stat -f %z "$SD/$f" 2>/dev/null || echo 0)" "$SD/$f" >>"$T" ;;
+		*) _dkept="$_dkept	$_dk	" ;;
+		esac
+	done
+fi
+
 if [ "$MODE" = list ]; then cut -f3 "$T"; exit 0; fi
 
 # START_APPLY_VALIDATE
@@ -382,6 +404,13 @@ validate_apply() {
 			_ok=0; for sd in $STRAY; do _rs=$(realpath "$sd" 2>/dev/null); case "$_rp" in "$_rs"/*) [ -n "$_rs" ] && _ok=1;; esac; done
 			[ $_ok = 1 ] && continue
 			APPLY_BAD=$((APPLY_BAD+1)); echo "KEEP-ONE apply refused: $_path resolves to $_rp, outside the stray build dirs" >&2; continue
+		fi
+		if [ "$_ty" = driftbak ]; then
+			_rd=$(realpath "$ROOT/submodule-snapshots" 2>/dev/null)
+			case "$_rp" in
+			"$_rd"/*.tar.drift-bak|"$_rd"/*.tar.drift-bak.*) [ -n "$_rd" ] && [ ! -L "$_path" ] && continue ;;
+			esac
+			APPLY_BAD=$((APPLY_BAD+1)); echo "KEEP-ONE apply refused: $_path ($_rp) is not a drift backup under $_rd" >&2; continue
 		fi
 		case "$_rp" in
 		""|"$RB"|"$RK") APPLY_BAD=$((APPLY_BAD+1)); echo "KEEP-ONE apply refused: $_path (realpath '${_rp}')" >&2;;
@@ -423,10 +452,10 @@ fi
 # ---- 4. total size ----
 kb=$(timeout 300 du -sk "$ROOT" 2>/dev/null | cut -f1); kb=${kb:-0}
 over=0; [ "$kb" -gt $((MAXG*1024*1024)) ] && over=1
-nl=$(grep -c "	log	" "$T"); nd=$(grep -c "	dir	" "$T"); nb=$(grep -c "	backup	" "$T")
+nl=$(grep -c "	log	" "$T"); nd=$(grep -c "	dir	" "$T"); nb=$(grep -c "	backup	" "$T"); nbd=$(grep -c "	driftbak	" "$T")
 np=$(grep -c "	probe	" "$T"); nsb=$(grep -c "	stray	" "$T"); nsc=$(grep -c -e "scratch	" -e "	srcorig	" -e "	srctxt	" -e "	patchstray	" "$T")
 cb=$(awk -F'\t' '$2!="probe" {s+=$1} END{print s+0}' "$T")
 gb=$(awk -v k="$kb" 'BEGIN{printf "%.1f", k/1048576}')
-v=pass; { [ "$ns" -gt 0 ] || [ "$nl" -gt 0 ] || [ "$nd" -gt 0 ] || [ "$nb" -gt 0 ] || [ "$nsb" -gt 0 ] || [ "$nsc" -gt 0 ] || [ $over = 1 ]; } && v=fail
-echo "KEEP-ONE verdict=$v series=${KEEP1:-none},${KEEP2:-none} stale_logs=$nl experiment_dirs=$nd backup_dups=$nb stale_sockets=$ns candidate_bytes=$cb total=${gb}G max=${MAXG}G probe_logs=$np stray_builds=$nsb scratch_files=$nsc over=$over"
+v=pass; { [ "$ns" -gt 0 ] || [ "$nl" -gt 0 ] || [ "$nd" -gt 0 ] || [ "$nb" -gt 0 ] || [ "$nbd" -gt 0 ] || [ "$nsb" -gt 0 ] || [ "$nsc" -gt 0 ] || [ $over = 1 ]; } && v=fail
+echo "KEEP-ONE verdict=$v series=${KEEP1:-none},${KEEP2:-none} stale_logs=$nl experiment_dirs=$nd backup_dups=$nb stale_sockets=$ns candidate_bytes=$cb total=${gb}G max=${MAXG}G probe_logs=$np stray_builds=$nsb scratch_files=$nsc over=$over drift_dups=$nbd"
 [ $v = pass ]

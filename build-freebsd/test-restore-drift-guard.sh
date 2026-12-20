@@ -5,6 +5,7 @@
 # Test names + rc in the commit message:
 #   test_drift_guard_dirty_tracked_detected : rc=0 (dirty) / rc=1 (clean, untracked only)
 #   test_drift_guard_backup_restores         : rc=0, backup content equals the pre-restore tree
+#   test_drift_guard_backup_dedup            : rc=0, same edits reuse the archive; new edits replace it (old archive+sig pruned)
 #   test_drift_guard_dirty_gets_backup       : rc=0, WARN line + drift-bak created, snapshot unpacked after it
 set -u
 SRC=$(cd "$(dirname "$0")/.." && pwd)
@@ -42,6 +43,21 @@ tar -xf "$arc" -C "$chk"
 cmp -s "$chk/tracked.txt" "$sub/tracked.txt" || fail test_drift_guard_backup_restores "tracked.txt not restored from backup"
 [ -f "$chk/untracked.glue" ] || fail test_drift_guard_backup_restores "untracked.glue missing from backup"
 echo "test_drift_guard_backup_restores rc=0"
+
+# test_drift_guard_backup_dedup: the same tracked edits again return the first archive and
+# write nothing; changed edits write one new archive and prune the old one with its .sig.
+arc2=$(drift_backup sub "$sub" "$bakdir") || fail test_drift_guard_backup_dedup "second call failed"
+[ "$arc2" = "$arc" ] || fail test_drift_guard_backup_dedup "unchanged tree wrote a new archive: $arc2"
+[ "$(ls "$bakdir" | grep -c 'drift-bak')" = 2 ] || fail test_drift_guard_backup_dedup "unchanged tree left more than archive+sig: $(ls "$bakdir" | tr '\n' ' ')"
+osig=$(cat "$arc2.sig") || fail test_drift_guard_backup_dedup "no sidecar after first write"
+printf 'wip2\n' >> "$sub/tracked.txt"
+arc3=$(drift_backup sub "$sub" "$bakdir") || fail test_drift_guard_backup_dedup "call after a new edit failed"
+[ "$arc3" != "$arc2" ] || fail test_drift_guard_backup_dedup "changed tree reused the old archive"
+[ -e "$arc2" ] && fail test_drift_guard_backup_dedup "old archive not pruned"
+[ -e "$arc2.sig" ] && fail test_drift_guard_backup_dedup "old sidecar not pruned"
+[ "$(ls "$bakdir" | grep -c 'drift-bak')" = 2 ] || fail test_drift_guard_backup_dedup "expected one archive+sig, got: $(ls "$bakdir" | tr '\n' ' ')"
+[ "$(cat "$arc3.sig")" != "$osig" ] || fail test_drift_guard_backup_dedup "signature not updated for new edits"
+echo "test_drift_guard_backup_dedup rc=0"
 
 # test_drift_guard_dirty_gets_backup: a dirty lock sub is backed up before the snapshot unpack.
 # Build a small src tree: EXT/sub dirty, a matching manifest, a snapshot tar of the clean content.

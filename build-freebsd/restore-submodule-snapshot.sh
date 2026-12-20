@@ -238,14 +238,40 @@ dirty_tracked() {
 	return 0
 }
 
+# drift_signature DIR: a sha256 over the tracked edits of DIR (porcelain status without
+# untracked glue, plus the full diff against HEAD). The same edits twice give the same
+# signature, so the older archive still holds what a new one would hold. Glue is excluded
+# on purpose, same rule as dirty_tracked above. Nonzero when git cannot report the state:
+# no signature, no dedup (the caller then writes a plain archive).
+drift_signature() {
+	local st df
+	st=$(git -C "$1" status --porcelain 2>/dev/null) || return 1
+	df=$(git -C "$1" diff HEAD 2>/dev/null) || return 1
+	{ printf '%s\n' "$st" | grep -v '^??'; printf '%s' "$df"; } | sha256_stdin
+}
+
 # drift_backup NAME DIR BDIR: keep the uncommitted content of DIR before a snapshot
 # overwrite. The archive is read back and compared file by file before it is trusted;
 # <name>.tar.drift-bak is the first name, a timestamped one when it is already taken.
+# A verified archive records its tracked-edit signature in a sidecar <archive>.sig. A
+# later call whose signature matches an existing sidecar prints that archive and writes
+# nothing: one edit history is one archive, where every restore of an unchanged tree used
+# to add another full tar until submodule-snapshots grew past the keep-one ceiling.
+# After a new archive only the newest archive and its .sig are kept for the name.
 # Prints the archive path and returns 0 when a verified backup is in place, 1 when the
 # archive could not be written or verified (the caller must then refuse the overwrite).
 drift_backup() {
-	local name="$1" d="$2" bdir="$3" arc chk f
+	local name="$1" d="$2" bdir="$3" arc chk f prev sig
 	mkdir -p "$bdir" || return 1
+	sig=$(drift_signature "$d")
+	for prev in "$bdir/$name.tar.drift-bak" "$bdir/$name.tar.drift-bak".*; do
+		case "$prev" in *.sig) continue ;; esac
+		[ -f "$prev" ] && [ -f "$prev.sig" ] || continue
+		if [ -n "$sig" ] && [ "$(cat "$prev.sig" 2>/dev/null)" = "$sig" ]; then
+			printf '%s\n' "$prev"
+			return 0
+		fi
+	done
 	arc="$bdir/$name.tar.drift-bak"
 	[ -e "$arc" ] && arc="$arc.$(date -u +%Y%m%dT%H%M%SZ)"
 	chk=$(mktemp -d) || return 1
@@ -264,6 +290,17 @@ drift_backup() {
 		rm -rf "$chk"; rm -f "$arc"; return 1
 	fi
 	rm -rf "$chk"
+	if [ -n "$sig" ]; then
+		# the sidecar exists only for a verified archive: a mismatch leaves no trace
+		printf '%s\n' "$sig" > "$arc.sig" || { rm -f "$arc"; return 1; }
+	fi
+	# one archive per name: a new verified archive replaces every older one (with its .sig)
+	for old in "$bdir/$name.tar.drift-bak" "$bdir/$name.tar.drift-bak".*; do
+		case "$old" in *.sig) continue ;; esac
+		[ "$old" = "$arc" ] && continue
+		[ -e "$old" ] || continue
+		rm -f "$old" "$old.sig"
+	done
 	printf '%s\n' "$arc"
 	return 0
 }
