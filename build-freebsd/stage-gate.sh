@@ -196,10 +196,10 @@ _SUDO="${STAGE_GATE_SUDO-/usr/local/bin/sudo -n}"
 gate_image_scan() {
 	n=0; bad=""; fixed=""; sel=""
 	_gis_kl=0; _gis_extras_build=none; _gis_extras_ref=""
+	_gis_extras_ref="${EXTRAS_BUILD_REF:-$DARLING_BUILD_DIR/real-macho/staged-overlay/usr/lib/darling-extras.dylib}"
+	_gis_extras_build=$(m "$_gis_extras_ref")
 	if [ "${DARLING_KEEP_LOCAL:-0}" = 1 ] || [ "${STAGE_GATE_KEEP_STAGED:-0}" = 1 ]; then
 		_gis_kl=1
-		_gis_extras_ref="${EXTRAS_BUILD_REF:-$DARLING_BUILD_DIR/real-macho/staged-overlay/usr/lib/darling-extras.dylib}"
-		_gis_extras_build=$(m "$_gis_extras_ref")
 	fi
 	while read -r p; do
 		[ -n "$p" ] || continue
@@ -213,9 +213,16 @@ gate_image_scan() {
 		[ -f "$W/$base" ] && b=$(m "$W/$base")
 		if [ "$_gis_kl" = 1 ]; then
 			: # KEEP_LOCAL: staged tree is run truth; no overlay->staged downgrade refresh
-		elif [ "$o" != "$s" ] && [ "$b" = "$o" ] && [ -f "$op" ]; then
-			mkdir -p "$(dirname "$SO/$r")" 2>/dev/null
-			$_SUDO cp -p "$op" "$SO/$r" 2>/dev/null && { fixed="$fixed $r"; s=$(m "$SO/$r"); }
+		else
+			_gis_src="$op"; _gis_want="$o"
+			if [ "$r" = usr/lib/darling-extras.dylib ]; then
+				# the marker extras is sourced from the fresh build output, never the stale base overlay
+				_gis_src="$_gis_extras_ref"; _gis_want="$_gis_extras_build"
+			fi
+			if [ "$_gis_want" != "$s" ] && [ "$b" = "$o" ] && [ -f "$_gis_src" ]; then
+				mkdir -p "$(dirname "$SO/$r")" 2>/dev/null
+				$_SUDO cp -p "$_gis_src" "$SO/$r" 2>/dev/null && { fixed="$fixed $r"; s=$(m "$SO/$r"); }
+			fi
 		fi
 		n=$((n+1))
 		_gis_red=0
@@ -230,7 +237,9 @@ gate_image_scan() {
 			fi
 			[ "$_gis_ok" = 1 ] || _gis_red=1
 		else
-			if [ "$o" != "$s" ] || [ "$o" != "$b" ]; then _gis_red=1; fi
+			if [ "$r" = usr/lib/darling-extras.dylib ] && [ "$_gis_extras_build" != none ] && [ "$s" = "$_gis_extras_build" ]; then
+				: # staged extras matches the fresh build output (md5-пара), not the stale overlay
+			elif [ "$o" != "$s" ] || [ "$o" != "$b" ]; then _gis_red=1; fi
 		fi
 		if [ "$_gis_red" = 1 ]; then bad="$bad $r(built=$b overlay=$o staged=$s)"; fi
 		case "$r" in */Security.framework/*|usr/lib/AppKitExtras.dylib|usr/lib/FoundationExtras.dylib|usr/lib/IOKitExtras.dylib)
@@ -518,6 +527,18 @@ if [ -f "$_FGHERE/framework-rebuild-guard.sh" ]; then
 		sh "$_FGHERE/framework-rebuild-guard.sh" --check || { echo "STAGECHK FAIL framework=FAIL"; stage_fail; }
 fi
 # END_FRAMEWORK_CHECK
+# START_GATE_EXTRAS_SOURCE
+# Contract: the marker extras is installed into the staged tree from this tree's fresh build output,
+# not the stale base-overlay copy. This runs after every staging/probe so the tree the runs keep is
+# the one the gate green-lit. The guarded installer refuses before its first overlay write and the
+# refusal is a named stage failure.
+. "$HERE/loaded-dylib-check.sh"
+if _ies_line=$(install_extras_source); then
+	echo "$_ies_line"
+else
+	echo "STAGECHK FAIL $_ies_line"; stage_fail
+fi
+# END_GATE_EXTRAS_SOURCE
 if [ -z "$bad" ] && [ "$ML" != none ] && [ "$RED" = 0 ]; then
 	echo "STAGECHK ok cfinit=ok cgpatch=$cgp nokill=$nk diskguard=$dg keepone=$ko images=$n mldr=$ML restaged=[${fixed# }] key:$sel frameworks=[$_FGV]"; exit 0
 fi
