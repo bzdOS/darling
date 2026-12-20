@@ -63,7 +63,7 @@ start_sway() {
 }
 # END_SWAY_INSTR
 # the series' sway is healthy: process alive and its IPC answers (SWAYSOCK of exactly this pid, never another sway's)
-sway_ok() { kill -0 "$SWAYPID" 2>/dev/null && [ -S "$SWAYSOCKF" ] && SWAYSOCK=$SWAYSOCKF swaymsg -t get_version >/dev/null 2>/dev/null; }
+sway_ok() { kill -0 "$SWAYPID" 2>/dev/null && [ -S "$SWAYSOCKF" ] && SWAYSOCK=$SWAYSOCKF swaymsg -t get_version >/dev/null 2>&1; }
 start_sway || { echo "sway did not start"; kill $SWAYPID; rm -rf "$XR"; exit 1; }
 # START_LOADED_DYLIB_GUARD
 # Preflights the dylib the guest will load: the shared staging cache must agree by md5 with
@@ -131,7 +131,7 @@ while [ $valid -lt "$N" ] && [ $i -le $((2*N)) ]; do
 	(
 		sleep "${SNAP_AT:-30}"
 		if grep -aq GUEST-EXEC "$L" && ! grep -aq '^WRAPPER_RC=' "$L"; then
-			grim "$PNG" >/dev/null 2>/dev/null
+			grim "$PNG" >/dev/null 2>&1
 			# swaymsg finds the series' own sway only through its IPC socket (private XDG_RUNTIME_DIR, no SWAYSOCK in the env):
 			# without it swaymsg printed "Unable to retrieve socket path" and the count was always 0, whatever was on screen
 			# (read-only get_tree; a view node carries a "shell" key, an app_id may be unset)
