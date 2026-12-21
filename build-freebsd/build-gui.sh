@@ -507,6 +507,12 @@ cp "${STAGED_OVERLAY}/System/Library/Frameworks/LaunchServices.framework/Version
 	"${OVERLAY}/System/Library/Frameworks/LaunchServices.framework/Versions/A/LaunchServices"
 
 echo "=== [4/4] AppKit ==="
+# Contract: AppKit is built from the cocotron gitlink recorded by the superproject, not from a
+# snapshot-restore gitlink. A mismatch must fail before a single source is compiled; otherwise the
+# binary comes out byte-identical to the previous build and the silent skip is reported as success.
+# START_APPKIT_SOURCE_GUARD
+APPKIT_GUARD_SRC="${SRC}" sh "${SRC}/build-freebsd/appkit-md5-guard.sh" check-source
+# END_APPKIT_SOURCE_GUARD
 # require_frameworks AppKit CoreText CoreData QuartzCore ImageIO CoreServices
 # NOTE: the five framework binaries are not actually linked into AppKit.dylib
 # by this script; only their headers are needed. Temporarily disabled to
@@ -560,6 +566,16 @@ ld64.lld ${LD_FLAGS} ${FW_VERSION_FLAGS} -dylib \
 mkdir -p "${OVERLAY}/System/Library/Frameworks/AppKit.framework/Versions/C"
 cp "${STAGED_OVERLAY}/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit" \
 	"${OVERLAY}/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"
+
+# Contract: a changed cocotron gitlink must change the AppKit binary md5. The state lives in the
+# build root, not ${BUILD} (wiped on every run). An unchanged gitlink with an unchanged md5 is a
+# legitimate skip and passes; a changed gitlink with the old md5 is FATAL with a named reason.
+# START_APPKIT_MD5_GUARD
+APPKIT_GUARD_SRC="${SRC}" \
+APPKIT_GUARD_STATE_FILE="${DARLING_BUILD_DIR}/appkit-md5-state" \
+APPKIT_GUARD_BINARY="${STAGED_OVERLAY}/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit" \
+	sh "${SRC}/build-freebsd/appkit-md5-guard.sh" check-md5
+# END_APPKIT_MD5_GUARD
 
 echo "=== [5/4] Wayland.backend ==="
 # Delegates to build-wayland-backend.sh (compiles WaylandDisplay.m/
