@@ -31,6 +31,7 @@ extern void _dyld_register_func_for_add_image(void (*func)(const struct mach_hea
 
 static char key_ax, key_ay, key_mask, key_flip, key_layer, key_sub;
 static char key_sublayers, key_superlayer, key_bounds, key_position, key_bgcolor;
+static char key_frame;
 struct qc_rect { double x, y, w, h; };
 
 static void keep_double(id self, const void *key, double v)
@@ -129,6 +130,47 @@ static void layer_set_bgcolor(id self, SEL cmd, void *color)
     objc_setAssociatedObject(self, &key_bgcolor, v, ASSOC_RETAIN);
 }
 
+/* START_CALAYER_REMOVE_FROM_SUPERLAYER
+ * Contract: -[CALayer removeFromSuperlayer] takes the receiver out of its superlayer's
+ * sublayer array (the same associations -addSublayer: fills: key_sublayers on the parent,
+ * key_superlayer on the child) and clears the child's superlayer. Measured as
+ * OBJC-FWD-MISS -[CALayer removeFromSuperlayer] in the r46g22 canon (stub had no method). */
+static void layer_remove_from_superlayer(id self, SEL cmd)
+{
+    id parent = objc_getAssociatedObject(self, &key_superlayer);
+    (void)cmd;
+    if (!parent)
+        return;
+    {
+        id arr = objc_getAssociatedObject(parent, &key_sublayers);
+        if (arr)
+            MSG(void, id, SEL, id)(arr, sel_registerName("removeObject:"), self);
+    }
+    objc_setAssociatedObject(self, &key_superlayer, 0, ASSOC_ASSIGN);
+}
+/* END_CALAYER_REMOVE_FROM_SUPERLAYER */
+
+/* START_CALAYERCONTEXT_FRAME
+ * Contract: -[CALayerContext setFrame:] / -[CALayerContext frame] round-trip one CGRect.
+ * The stub class carries no room for new ivars here, so the value is boxed in an NSValue and
+ * kept on the receiver. Measured as OBJC-FWD-MISS -[CALayerContext setFrame:] in r46g22. */
+static void context_set_frame(id self, SEL cmd, struct qc_rect r)
+{
+    id v = MSG(id, id, SEL, const void *, const char *)(objc_getClass("NSValue"), sel_registerName("valueWithBytes:objCType:"), &r, "{CGRect={CGPoint=dd}{CGSize=dd}}");
+    (void)cmd;
+    objc_setAssociatedObject(self, &key_frame, v, ASSOC_RETAIN);
+}
+static struct qc_rect context_get_frame(id self, SEL cmd)
+{
+    struct qc_rect r = { 0, 0, 0, 0 };
+    id v = objc_getAssociatedObject(self, &key_frame);
+    (void)cmd;
+    if (v)
+        MSG(void, id, SEL, void *)(v, sel_registerName("getValue:"), &r);
+    return r;
+}
+/* END_CALAYERCONTEXT_FRAME */
+
 static int done;
 
 static void try_add(void)
@@ -151,6 +193,11 @@ static void try_add(void)
     class_addMethod(layer, sel_registerName("setBounds:"), (IMP)layer_set_bounds, "v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16");
     class_addMethod(layer, sel_registerName("setPosition:"), (IMP)layer_set_position, "v32@0:8{CGPoint=dd}16");
     class_addMethod(layer, sel_registerName("setBackgroundColor:"), (IMP)layer_set_bgcolor, "v24@0:8^{CGColor=}16");
+    /* START_CALAYER_EXTRA_METHODS */
+    class_addMethod(layer, sel_registerName("removeFromSuperlayer"), (IMP)layer_remove_from_superlayer, "v16@0:8");
+    class_addMethod(context, sel_registerName("setFrame:"), (IMP)context_set_frame, "v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16");
+    class_addMethod(context, sel_registerName("frame"), (IMP)context_get_frame, "{CGRect={CGPoint=dd}{CGSize=dd}}16@0:8");
+    /* END_CALAYER_EXTRA_METHODS */
     done = 1;
 }
 

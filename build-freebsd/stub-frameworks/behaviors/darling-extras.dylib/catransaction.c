@@ -11,6 +11,7 @@
 extern Class object_getClass(id obj);
 extern unsigned char class_addMethod(Class cls, SEL name, IMP imp, const char *types);
 extern IMP class_replaceMethod(Class cls, SEL name, IMP imp, const char *types);
+extern unsigned char class_respondsToSelector(Class cls, SEL sel);
 extern void *dlsym(void *handle, const char *symbol);
 struct mach_header;
 extern void _dyld_register_func_for_add_image(void (*func)(const struct mach_header *, long));
@@ -85,6 +86,68 @@ static void put_duration(id self, SEL cmd, double d)
     set_value(self, cmd, n, key_duration());
 }
 
+/* START_CATRANSACTION_COMMIT_HANDLERS
+ * Contract: +[CATransaction addCommitHandler:forPhase:] keeps the block (copied) for its
+ * phase, and +commit runs the kept handlers once the outermost transaction commits, phase
+ * ascending. +begin/+commit are wrapped because the stub's nesting level is private to
+ * QuartzCore.m. A block is invoked through its own invoke pointer (this file is built
+ * without -fblocks). Measured as OBJC-FWD-MISS +[CATransaction addCommitHandler:forPhase:]
+ * in the r46g22 canon. */
+#define HANDLERS_MAX 16
+typedef void (*blk_invoke_fn)(void *);
+struct commit_handler { long phase; id block; };
+static struct commit_handler handlers[HANDLERS_MAX];
+static int nhandlers;
+static long nesting;
+static IMP orig_begin, orig_commit;
+
+static void run_block(id b)
+{
+    /* Block_literal: isa, flags, reserved, invoke, descriptor -> invoke is pointer 2 */
+    blk_invoke_fn fn = (blk_invoke_fn)((void **)b)[2];
+    fn(b);
+}
+static void add_commit_handler(id self, SEL cmd, id block, long phase)
+{
+    (void)self; (void)cmd;
+    if (!block || nhandlers >= HANDLERS_MAX)
+        return;
+    handlers[nhandlers].phase = phase;
+    handlers[nhandlers].block = MSG(id, id, SEL)(block, sel_registerName("copy"));
+    nhandlers++;
+}
+static void run_handlers(void)
+{
+    int n = nhandlers, i, j;
+    nhandlers = 0;
+    for (i = 0; i < n; i++) {
+        int best = -1;
+        for (j = 0; j < n; j++)
+            if (handlers[j].phase >= 0 && (best < 0 || handlers[j].phase < handlers[best].phase))
+                best = j;
+        if (best < 0)
+            break;
+        run_block(handlers[best].block);
+        MSG(id, id, SEL)(handlers[best].block, sel_registerName("release"));
+        handlers[best].phase = -1;
+        handlers[best].block = 0;
+    }
+}
+static void cat_begin(id self, SEL cmd)
+{
+    nesting++;
+    ((void (*)(id, SEL))orig_begin)(self, cmd);
+}
+static void cat_commit(id self, SEL cmd)
+{
+    ((void (*)(id, SEL))orig_commit)(self, cmd);
+    if (--nesting <= 0) {
+        nesting = 0;
+        run_handlers();
+    }
+}
+/* END_CATRANSACTION_COMMIT_HANDLERS */
+
 static int done;
 
 static void try_add(void)
@@ -102,6 +165,13 @@ static void try_add(void)
     class_addMethod(meta, sel_registerName("animationDuration"), (IMP)get_duration, "d16@0:8");
     class_addMethod(meta, sel_registerName("setAnimationDuration:"), (IMP)put_duration, "v24@0:8d16");
     class_replaceMethod(meta, sel_registerName("setDisableActions:"), (IMP)put_disable, "v20@0:8c16");
+    /* START_CATRANSACTION_COMMIT_HANDLER_WIRING */
+    class_addMethod(meta, sel_registerName("addCommitHandler:forPhase:"), (IMP)add_commit_handler, "v32@0:8@16q24");
+    if (class_respondsToSelector(meta, sel_registerName("begin")) && class_respondsToSelector(meta, sel_registerName("commit"))) {
+        orig_begin = class_replaceMethod(meta, sel_registerName("begin"), (IMP)cat_begin, "v16@0:8");
+        orig_commit = class_replaceMethod(meta, sel_registerName("commit"), (IMP)cat_commit, "v16@0:8");
+    }
+    /* END_CATRANSACTION_COMMIT_HANDLER_WIRING */
     done = 1;
 }
 
