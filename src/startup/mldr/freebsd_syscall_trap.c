@@ -131,6 +131,7 @@
 #include <bsdos_linux_xlate.h> /* the one host<->guest constant table: errno, signals, mmap/msync flags */
 #include "sigaction_translate.h" /* mldr_sys_rt_sigaction — see LINUX_SYS_rt_sigaction */
 #include "trap_log.h"            /* exit-caller logging slice — write(2) markers */
+#include "elfcalls/dthreads.h"    /* dthread stack list for the FATAL anon-owner line */
 #include <darlingserver/rpc.h>
 
 /* exit-caller logging slice: gate captured ONCE at trap setup (single
@@ -6674,6 +6675,135 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
             addrs[naddrs++] = fpret[ri];
         mldr_vmmap_resolve_addrs(addrs, naddrs);
     }
+
+    /* START_SIGSTK_ANON_OWNER */
+    /* Contract: name this thread's sigstk header and the dthread that owns
+     * the anonymous vm region holding rip, from the fatal context alone.
+     * input:  mc (fatal mcontext: rip, fsbase), the pid's vm map, and the
+     *         guest pthread list reached as fsbase -> tsd[PTHREAD_SELF] ->
+     *         tl_plist (dthreads.h; sig == address validates each entry).
+     * output: `sigstk-hdr:` magic/base/size/trap_guest_rsp/g_sp, or `none`;
+     *         one `dthread[i]` line per listed thread (stack, guard,
+     *         mapping, marked OWNER-<where> when it covers rip); then
+     *         `anon-owner:` naming that thread, or `none` when no stack or
+     *         mapping covers rip.
+     * why: r59 died executing an anon rw-p page that no log line could name;
+     *       the dthread stacks are the only owner list mldr itself holds.
+     * Every read is mldr_dump_read_guarded: a bad pointer prints unreadable
+     * instead of faulting inside the crash handler. Diagnostics only. */
+    {
+        struct mldr_sigstk_hdr *h = mldr_cur_hdr();
+        if (h)
+            TRAPLOG("[darling-mldr] sigstk-hdr: magic=0x%llx base=0x%llx"
+                " size=0x%llx trap_guest_rsp=0x%llx g_sp=0x%llx\n",
+                (unsigned long long)h->magic,
+                (unsigned long long)h->base,
+                (unsigned long long)h->size,
+                (unsigned long long)h->trap_guest_rsp,
+                (unsigned long long)h->g_sp);
+        else
+            TRAPLOG("[darling-mldr] sigstk-hdr: none\n");
+
+        uintptr_t rip = (uintptr_t)mc->mc_rip;
+        uintptr_t rs = 0, rend = 0;
+        int vcnt = 0;
+        struct kinfo_vmentry *v = kinfo_getvmmap(getpid(), &vcnt);
+        if (v) {
+            for (int i = 0; i < vcnt; i++) {
+                if (rip >= (uintptr_t)v[i].kve_start &&
+                    rip < (uintptr_t)v[i].kve_end) {
+                    rs = (uintptr_t)v[i].kve_start;
+                    rend = (uintptr_t)v[i].kve_end;
+                    break;
+                }
+            }
+            free(v);
+        }
+
+        dthread_t seen[32];
+        int nseen = 0;
+        uint64_t self = 0;
+        dthread_t cur = NULL;
+        if ((uintptr_t)mc->mc_fsbase &&
+            mldr_dump_read_guarded((uintptr_t)mc->mc_fsbase, &self))
+            cur = (dthread_t)(uintptr_t)self;
+        if (cur) {
+            dthread_t t = cur;
+            while (t && nseen < 32) {            /* forward */
+                uint64_t sig = 0, nxt = 0;
+                if (!mldr_dump_read_guarded((uintptr_t)t, &sig) ||
+                    sig != (uint64_t)(uintptr_t)t)
+                    break;
+                seen[nseen++] = t;
+                if (!mldr_dump_read_guarded((uintptr_t)t +
+                        offsetof(struct _dthread, tl_plist.tqe_next), &nxt))
+                    break;
+                t = (dthread_t)(uintptr_t)nxt;
+            }
+            t = cur;
+            while (t && nseen < 32) {            /* backward */
+                uint64_t prv = 0, sig = 0;
+                if (!mldr_dump_read_guarded((uintptr_t)t +
+                        offsetof(struct _dthread, tl_plist.tqe_prev), &prv))
+                    break;
+                dthread_t p = (dthread_t)(prv -
+                    offsetof(struct _dthread, tl_plist.tqe_next));
+                if (!p || !mldr_dump_read_guarded((uintptr_t)p, &sig) ||
+                    sig != (uint64_t)(uintptr_t)p)
+                    break;
+                seen[nseen++] = p;
+                t = p;
+            }
+        }
+
+        static const size_t doff[5] = {
+            offsetof(struct _dthread, stackaddr),
+            offsetof(struct _dthread, stackbottom),
+            offsetof(struct _dthread, freeaddr),
+            offsetof(struct _dthread, freesize),
+            offsetof(struct _dthread, guardsize),
+        };
+        int owner = -1;
+        const char *where = "none";
+        uint64_t of[5] = {0, 0, 0, 0, 0};
+        for (int i = 0; i < nseen; i++) {
+            uint64_t f[5] = {0, 0, 0, 0, 0};
+            for (int k = 0; k < 5; k++)
+                (void)mldr_dump_read_guarded((uintptr_t)seen[i] + doff[k],
+                                             &f[k]);
+            const char *w = (f[0] > f[1] && rip >= f[1] && rip < f[0])
+                ? "stack"
+                : (f[3] && rip >= f[2] && rip < f[2] + f[3]) ? "mapping" : NULL;
+            TRAPLOG("[darling-mldr]   dthread[%d]=0x%llx stack=0x%llx-0x%llx"
+                " guard=0x%llx free=0x%llx+0x%llx%s%s\n",
+                i, (unsigned long long)(uintptr_t)seen[i],
+                (unsigned long long)f[1], (unsigned long long)f[0],
+                (unsigned long long)f[4],
+                (unsigned long long)f[2], (unsigned long long)f[3],
+                w ? " OWNER-" : "", w ? w : "");
+            if (w && owner < 0) {
+                owner = i;
+                where = w;
+                memcpy(of, f, sizeof(of));
+            }
+        }
+        if (owner >= 0)
+            TRAPLOG("[darling-mldr] anon-owner: rip=0x%llx region=0x%llx-0x%llx"
+                " dthread[%d]=0x%llx where=%s stack=0x%llx-0x%llx guard=0x%llx"
+                " free=0x%llx+0x%llx\n",
+                (unsigned long long)rip,
+                (unsigned long long)rs, (unsigned long long)rend,
+                owner, (unsigned long long)(uintptr_t)seen[owner], where,
+                (unsigned long long)of[1], (unsigned long long)of[0],
+                (unsigned long long)of[4],
+                (unsigned long long)of[2], (unsigned long long)of[3]);
+        else
+            TRAPLOG("[darling-mldr] anon-owner: none rip=0x%llx"
+                " region=0x%llx-0x%llx dthreads=%d\n",
+                (unsigned long long)rip,
+                (unsigned long long)rs, (unsigned long long)rend, nseen);
+    }
+    /* END_SIGSTK_ANON_OWNER */
 
     /* START_SEGV_SITE_PROBE */
     /* SEGV-SITE-PROBE: the r4g71 report pairs a faulting rip inside mldr's own
