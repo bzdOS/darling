@@ -6538,6 +6538,25 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
         mldr_crash_altstack_uctx("fatal", uctx);
     /* END_ALTSTACK_UCTX_CHAIN_SEGV */
 
+    /* START_HOST_BT_NULL_DELIVERY */
+    /* Contract: a SIGSEGV with rip=0 and si_addr=0 taken while the fatal rsp
+     * is on the altstack is the nested signal-delivery jump to null. The crash
+     * rbp (mc_rbp) is a wrecked guest value, so the ordinary rbp walk names no
+     * caller; the saved guest ucontext that mldr_dump_uctx_chain just printed
+     * carries the valid delivery rsp/rbp. Dump 16 words from that rsp and walk
+     * that rbp, resolving through the same dyld image registry. Other fatals
+     * (nonzero rip/addr, SIGILL ud2, SIGBUS CFT site) do not enter. */
+    if (signo == SIGSEGV && mc->mc_rip == 0 && info->si_addr == NULL) {
+        struct mldr_sigstk_hdr *hbt = mldr_cur_hdr();
+        uintptr_t rspbt = (uintptr_t)mc->mc_rsp;
+
+        if (hbt != NULL && rspbt >= hbt->base &&
+            rspbt < hbt->base + hbt->size)
+            mldr_dump_host_bt(rspbt, hbt->base, hbt->size,
+                              mldr_crash_resolve_addr);
+    }
+    /* END_HOST_BT_NULL_DELIVERY */
+
     /* SIGBUS-OBJ-DUMP: the CHECK-site continuation faults with BUS_OBJERR on a
      * callq *0x10(%rax) whose rax is garbage. The register file above names the
      * registers but not what they point at, so dump 64 bytes at each of the

@@ -75,4 +75,15 @@ void mldr_dump_uctx_chain(const char *label, uintptr_t from,
                          uintptr_t stack_base, uintptr_t stack_size,
                          mldr_dump_resolve_fn resolve);
 
+/*
+ * purpose:  HOST-BT for the null-rip altstack delivery crash: scan the
+ *           altstack for the first saved guest ucontext and dump 16 words
+ *           from its rsp plus its saved-rbp frame chain, resolved via
+ *           `resolve`. Diagnostics only; guarded reads, cannot fault.
+ * input:    from (fatal rsp), stack_base/stack_size (altstack the saved frame
+ *           names), resolve (address describer, may be NULL).
+ */
+void mldr_dump_host_bt(uintptr_t from, uintptr_t stack_base,
+                      uintptr_t stack_size, mldr_dump_resolve_fn resolve);
+
 #endif /* MLDR_CRASH_DUMP_H */

@@ -515,4 +515,123 @@ mldr_dump_uctx_chain(const char *label, uintptr_t from,
                 " 0x%llx-0x%llx\n",
                 (unsigned long long)lo, (unsigned long long)top);
 }
+
+/* START_HOST_BT_SAVED_UCTX */
+/*
+ * purpose:  HOST-BT for the null-rip altstack delivery crash. Find the first
+ *           saved guest ucontext on the delivery altstack (the same frame
+ *           mldr_dump_uctx_chain prints) and dump what the wrecked host rbp
+ *           (mc_rbp = 0x300000000) hides: 16 words from the saved guest rsp
+ *           and the saved-rbp frame chain, resolving every value through the
+ *           caller's image registry (dyld image bases, vmmap fallback).
+ * input:    from — lowest altstack address to scan (the fatal rsp);
+ *           stack_base/stack_size — the altstack the saved frame names in
+ *           uc_stack; resolve — address describer, may be NULL.
+ * output:   `HOST-BT:` lines on stderr; nothing when no saved guest frame is
+ *           found (the caller already gated on rip==0/si_addr==0/onstack).
+ * sideEffects: guarded reads only; cannot fault; does not resume the guest or
+ *           change signal disposition. Diagnostics only.
+ */
+void
+mldr_dump_host_bt(uintptr_t from, uintptr_t stack_base, uintptr_t stack_size,
+                  mldr_dump_resolve_fn resolve)
+{
+    uintptr_t top, lo, a;
+    struct mldr_saved_uctx v;
+    int found = 0;
+
+    if (resolve == NULL || stack_size == 0 || stack_base == 0)
+        return;
+    top = stack_base + stack_size;
+    if (top < stack_base)
+        return;
+    lo = (from + 7) & ~(uintptr_t)7;
+    if (lo < stack_base)
+        lo = stack_base;
+    if (lo > top)
+        lo = top;
+    if (top - lo > MLDR_UCTX_SCAN_MAX)
+        lo = top - MLDR_UCTX_SCAN_MAX;
+
+    for (a = lo; a + sizeof(uint64_t) <= top; a += sizeof(uint64_t)) {
+        if (mldr_uctx_saved_at(a, stack_base, stack_size, &v)) {
+            found = 1;
+            break;
+        }
+    }
+
+    if (!found) {
+        TRAPLOG("[darling-mldr] HOST-BT: null-rip on altstack but no saved"
+                " guest ucontext in 0x%llx-0x%llx\n",
+                (unsigned long long)lo, (unsigned long long)top);
+        return;
+    }
+
+    {
+        char rb[256];
+
+        rb[0] = '\0';
+        resolve((uintptr_t)v.mc_rip, rb, sizeof(rb));
+        TRAPLOG("[darling-mldr] HOST-BT: null-rip delivery; saved guest ctx"
+                " rip=0x%llx %s rsp=0x%llx rbp=0x%llx onstack=%llu\n",
+                (unsigned long long)v.mc_rip, rb,
+                (unsigned long long)v.mc_rsp, (unsigned long long)v.mc_rbp,
+                (unsigned long long)v.mc_onstack);
+
+        /* 16 words from the saved guest rsp: word 0 is the return address the
+         * interrupted syscall stub retq's to — the delivery caller. */
+        TRAPLOG("[darling-mldr] HOST-BT: stack16 from saved rsp=0x%llx\n",
+                (unsigned long long)v.mc_rsp);
+        for (int i = 0; i < 16; i++) {
+            uint64_t w = 0;
+            uintptr_t ca = (uintptr_t)v.mc_rsp + (uintptr_t)(8 * i);
+
+            if (!mldr_dump_read_guarded(ca, &w)) {
+                TRAPLOG("[darling-mldr] HOST-BT: #w%02d rsp+0x%02x"
+                        " unreadable\n", i, 8 * i);
+                continue;
+            }
+            rb[0] = '\0';
+            resolve((uintptr_t)w, rb, sizeof(rb));
+            if (rb[0] != '\0' && strstr(rb, "<unknown>") == NULL)
+                TRAPLOG("[darling-mldr] HOST-BT: #w%02d rip=0x%016llx %s\n",
+                        i, (unsigned long long)w, rb);
+            else
+                TRAPLOG("[darling-mldr] HOST-BT: #w%02d rip=0x%016llx raw\n",
+                        i, (unsigned long long)w);
+        }
+
+        /* Saved-rbp frame chain: the crash rbp is invalid, but the saved guest
+         * ucontext rbp walks the interrupted delivery frames. */
+        {
+            uintptr_t fp = (uintptr_t)v.mc_rbp;
+            int nf = 0;
+
+            for (int i = 0; i < 24 && fp != 0 && (fp & 7) == 0; i++) {
+                uint64_t nfp = 0, ret = 0;
+
+                if (!mldr_dump_read_guarded(fp, &nfp) ||
+                    !mldr_dump_read_guarded(fp + 8, &ret) || ret == 0)
+                    break;
+                rb[0] = '\0';
+                resolve((uintptr_t)ret, rb, sizeof(rb));
+                if (rb[0] != '\0' && strstr(rb, "<unknown>") == NULL)
+                    TRAPLOG("[darling-mldr] HOST-BT: #%d rip=0x%016llx %s\n",
+                            nf, (unsigned long long)ret, rb);
+                else
+                    TRAPLOG("[darling-mldr] HOST-BT: #%d rip=0x%016llx raw\n",
+                            nf, (unsigned long long)ret);
+                nf++;
+                if (nfp <= fp)
+                    break;
+                fp = (uintptr_t)nfp;
+            }
+            if (nf == 0)
+                TRAPLOG("[darling-mldr] HOST-BT: saved rbp=0x%llx chain gave"
+                        " no return frames\n",
+                        (unsigned long long)v.mc_rbp);
+        }
+    }
+}
+/* END_HOST_BT_SAVED_UCTX */
 #endif /* __x86_64__ */
