@@ -345,16 +345,20 @@ submodule_readable_precheck() {
 # failed a whole layer build that was not the branch's fault. An honest
 # refusal changes nothing, so the tree stays as it was. Also decides
 # needs_restore once per record; restore_snapshots reuses NEEDS_RESTORE
-# instead of walking every tree a second time. returns 0 when every selected
-# stale record has a matching archive (or no archive dir/tar), 1 with a
-# "REFUSE ..." line otherwise.
+# instead of walking every tree a second time. The gitlink is read from the
+# superproject (source of truth); the lock's gitlink column is not authoritative.
+# returns 0 when every selected stale record has a matching archive (or no
+# archive dir/tar), 1 with a "REFUSE ..." line otherwise.
 snapshot_archive_precheck() {
-	local name gitlink asha nfiles d a tarsha
+	local name lock_gitlink gitlink asha nfiles d a tarsha
 	NEEDS_RESTORE=""
 	[ -f "$LOCK" ] || return 0
-	while read -r name gitlink asha nfiles; do
+	while read -r name lock_gitlink asha nfiles; do
 		case "$name" in ''|'#'*) continue ;; esac
 		name_selected "$name" || continue
+		# source of truth for the gitlink is the superproject, not the lock record
+		gitlink=$(git -C "$SRC" ls-tree HEAD -- "src/external/$name" 2>/dev/null | awk '{print $3}')
+		[ -n "$gitlink" ] || gitlink="$lock_gitlink"
 		d="$EXT/$name"
 		if [ -d "$d" ] && [ -n "$(find "$d" -mindepth 1 -maxdepth 1 ! -name .git | head -1)" ] \
 			&& tree_sums_ok "$d" "$BF/$name.files.sha256"; then
@@ -494,9 +498,12 @@ restore_snapshots() {
 		PATCHED_SUBMODULES=$(grep -v '^#' "$BF/patches/series" | awk '$1 != "../.." {print $1}' | sort -u | tr '\n' ' ')
 	fi
 
-	while read -r name gitlink asha nfiles; do
+	while read -r name lock_gitlink asha nfiles; do
 	case "$name" in ''|'#'*) continue ;; esac
 	name_selected "$name" || continue
+	# source of truth for the gitlink is the superproject, not the lock record
+	gitlink=$(git -C "$SRC" ls-tree HEAD -- "src/external/$name" 2>/dev/null | awk '{print $3}')
+	[ -n "$gitlink" ] || gitlink="$lock_gitlink"
 	d="$EXT/$name"
 	[ -d "$d" ] || mkdir -p "$d" || { echo "FAIL $name (cannot create $d)"; rc=1; continue; }
 	# START_RESTORE_NEEDS_REUSE

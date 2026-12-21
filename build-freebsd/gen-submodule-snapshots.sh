@@ -151,10 +151,16 @@ while IFS= read -r line; do
 	''|'#'*) printf '%s\n' "$line" >> "$newlock"; continue ;;
 	esac
 	name=$(printf '%s\n' "$line" | awk '{print $1}')
-	gitlink=$(printf '%s\n' "$line" | awk '{print $2}')
+	lock_gitlink=$(printf '%s\n' "$line" | awk '{print $2}')
 	oldsha=$(printf '%s\n' "$line" | awk '{print $3}')
 	oldcount=$(printf '%s\n' "$line" | awk '{print $4}')
 	if ! want "$name"; then printf '%s\n' "$line" >> "$newlock"; continue; fi
+	# source of truth for the gitlink is the superproject record, not the lock line
+	gitlink=$(git -C "$SRC" ls-tree HEAD -- "src/external/$name" 2>/dev/null | awk '{print $3}')
+	[ -n "$gitlink" ] || gitlink="$lock_gitlink"
+	if [ "$gitlink" != "$lock_gitlink" ]; then
+		echo "INFO $name gitlink lock=$lock_gitlink superproject=$gitlink (using superproject)"
+	fi
 	work=$(mktemp -d "${TMPDIR:-/tmp}/gen-snap-w.XXXXXX") || { echo "FAIL $name (mktemp)"; rc=1; printf '%s\n' "$line" >> "$newlock"; continue; }
 	if ! why=$(build_locked_tree "$name" "$gitlink" "$work"); then
 		echo "$why"; rc=1; rm -rf "$work"; printf '%s\n' "$line" >> "$newlock"; continue
