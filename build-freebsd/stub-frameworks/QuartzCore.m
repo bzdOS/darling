@@ -2,10 +2,29 @@
 
 #import <Foundation/Foundation.h>
 
+// START_CALAYER_MASKSTOBOUNDS
 @interface CALayer : NSObject
+{
+    BOOL _masksToBounds;
+}
+- (void)setMasksToBounds: (BOOL) flag;
+- (BOOL)masksToBounds;
 @end
+// END_CALAYER_MASKSTOBOUNDS
 
+// START_CALAYER_MASKSTOBOUNDS_IMPL
 @implementation CALayer
+
+- (void)setMasksToBounds: (BOOL) flag
+{
+    _masksToBounds = flag;
+}
+
+- (BOOL)masksToBounds
+{
+    return _masksToBounds;
+}
+// END_CALAYER_MASKSTOBOUNDS_IMPL
 @end
 
 static unsigned int CATransactionLevel;
