@@ -6674,6 +6674,21 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
             mldr_describe_addr((uintptr_t)ret, site, sizeof(site));
             TRAPLOG("[darling-mldr]   at %s rip=0x%llx\n", site,
                 (unsigned long long)ret);
+            /* START_HOST_BT_RES_FRAMES */
+            /* Contract: dump-only resolution of each raw fatal-stack return
+             * address through the same dyld/vmmap grounds the saved-ucontext
+             * chain uses (mldr_crash_resolve_addr): the describe-only walk
+             * above leaves foreign/guest-dyld frames "<unknown>". Emits
+             * `HOST-BT-RES: #N rip=0x.. <sym+off|module|anon>`; changes no
+             * signal, resume or altstack-trigger behaviour, and the existing
+             * `at` lines / other fatals are untouched. */
+            {
+                char res[256];
+                mldr_crash_resolve_addr((uintptr_t)ret, res, sizeof(res));
+                TRAPLOG("[darling-mldr] HOST-BT-RES: #%d rip=0x%016llx %s\n",
+                        i, (unsigned long long)ret, res);
+            }
+            /* END_HOST_BT_RES_FRAMES */
             if (nfp <= fp)
                 break;
             fp = (uintptr_t)nfp;
