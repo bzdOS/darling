@@ -79,6 +79,35 @@ static CFNumberRef dnum(double v) { return CFNumberCreate(0, 6 /* kCFNumberDoubl
 static CFNumberRef inum(int v) { return CFNumberCreate(0, 3 /* kCFNumberSInt32Type */, &v); }
 static int isdict(CFTypeRef o) { return o && CFGetTypeID(o) == CFDictionaryGetTypeID(); }
 
+// START_CT_FACE_RESOLVE
+/* One face is shipped (Anthropic Sans); the guest asks for the macOS defaults by
+ * family name (Helvetica, Helvetica-Bold, Arial, Times, Menlo, ...). A name the
+ * system cannot match becomes a missing face in Onyx2D, whose half-built font
+ * object is then freed (heap corruption). Resolving it here, before any CTFont
+ * or CTFontDescriptor object is made, keeps every creator on a shipped face.
+ * The AppKitExtras font shim resolves the NSFont creators the same way. */
+static CFStringRef shipped_family(void) { return CFSTR("Anthropic Sans"); }
+static CFStringRef face_alias(CFStringRef name)
+{
+    static const char *const missing[] = {
+        "Helvetica", "HelveticaNeue", "Arial", "ArialMT", "Times", "TimesNewRoman",
+        "Times New Roman", "Courier", "Courier New", "Menlo", "Monaco",
+        "LucidaGrande", ".LucidaGrandeUI", "San Francisco", "SF Pro Text",
+        "SF Pro Display", ".SF NS Text", ".AppleSystemUIFont",
+    };
+    char b[256];
+    unsigned long i, n;
+    if (!name || CFGetTypeID(name) != CFStringGetTypeID()) return shipped_family();
+    if (!CFStringGetCString(name, b, sizeof b, UTF8)) return shipped_family();
+    for (i = 0; i < sizeof missing / sizeof missing[0]; i++) {
+        n = (unsigned long)__builtin_strlen(missing[i]);
+        if (!__builtin_strncmp(b, missing[i], n) && (b[n] == 0 || b[n] == '-' || b[n] == ' '))
+            return shipped_family();
+    }
+    return name;
+}
+// END_CT_FACE_RESOLVE
+
 /* An NSFont (AppKitExtras font.c) wraps a CTFont in the bytes after the instance; CTFontRef parameters are often NSFont casts. */
 extern void *objc_getClass(const char *);
 extern void *object_getClass(const void *);
@@ -103,7 +132,7 @@ static CFStringRef font_name(CFTypeRef font)
         n = CFDictionaryGetValue(font, kFontName);
         if (!n) n = CFDictionaryGetValue(font, kCTFontNameAttribute);
     }
-    return n && CFGetTypeID(n) == CFStringGetTypeID() ? n : CFSTR("Helvetica");
+    return n && CFGetTypeID(n) == CFStringGetTypeID() ? n : shipped_family();
 }
 static double font_size(CFTypeRef font)
 {
@@ -119,7 +148,8 @@ static CFStringRef family_of(CFStringRef name)
 {
     char b[256];
     char *d;
-    if (!CFStringGetCString(name, b, sizeof b, UTF8)) return CFSTR("Helvetica");
+    name = face_alias(name);
+    if (!CFStringGetCString(name, b, sizeof b, UTF8)) return shipped_family();
     if ((d = __builtin_strchr(b, '-'))) *d = 0;
     return cstr(b);
 }
@@ -127,7 +157,7 @@ static CFMutableDictionaryRef make_font(CFStringRef name, double size)
 {
     CFMutableDictionaryRef f = newdict();
     CFNumberRef n = dnum(size > 0 ? size : 12.0);
-    CFDictionarySetValue(f, kFontName, name ? name : CFSTR("Helvetica"));
+    CFDictionarySetValue(f, kFontName, face_alias(name));
     CFDictionarySetValue(f, kFontSize, n);
     return f;
 }
@@ -143,6 +173,7 @@ static CFDictionaryRef make_traits(void)
 static CFMutableDictionaryRef make_desc(CFStringRef name, double size)
 {
     CFMutableDictionaryRef d = newdict();
+    name = face_alias(name);
     CFDictionarySetValue(d, kCTFontNameAttribute, name);
     CFDictionarySetValue(d, kCTFontDisplayNameAttribute, name);
     CFDictionarySetValue(d, kCTFontFamilyNameAttribute, family_of(name));
@@ -157,7 +188,7 @@ static CFArrayRef one_array(CFTypeRef o) { const void *v[1]; v[0] = o; return CF
 /* ---- font creation ---- */
 CFTypeRef CTFontCreateWithName(CFStringRef name, CGFloat size, const void *matrix)
 {
-    return make_font(name && CFGetTypeID(name) == CFStringGetTypeID() ? name : CFSTR("Helvetica"), size > 0 ? size : 12.0);
+    return make_font(name, size > 0 ? size : 12.0);
 }
 CFTypeRef CTFontCreateWithFontDescriptor(CFTypeRef desc, CGFloat size, const void *matrix)
 {
@@ -165,15 +196,15 @@ CFTypeRef CTFontCreateWithFontDescriptor(CFTypeRef desc, CGFloat size, const voi
     CFNumberRef sz = isdict(desc) ? CFDictionaryGetValue(desc, kCTFontSizeAttribute) : 0;
     double v = 0;
     if (size <= 0 && sz) CFNumberGetValue(sz, 6, &v); else v = size;
-    return make_font(n && CFGetTypeID(n) == CFStringGetTypeID() ? n : CFSTR("Helvetica"), v);
+    return make_font(n, v);
 }
 CFTypeRef CTFontCreateUIFontForLanguage(int uiType, CGFloat size, CFStringRef language)
 {
-    return make_font(CFSTR("Helvetica"), size > 0 ? size : 13.0);
+    return make_font(0, size > 0 ? size : 13.0);
 }
 CFTypeRef CTFontCreateWithGraphicsFont(CFTypeRef gfont, CGFloat size, const void *matrix, CFTypeRef attrs)
 {
-    return make_font(CFSTR("Helvetica"), size > 0 ? size : 12.0);
+    return make_font(0, size > 0 ? size : 12.0);
 }
 CFTypeRef CTFontCreateCopyWithAttributes(CFTypeRef font, CGFloat size, const void *matrix, CFTypeRef attrs)
 {
@@ -288,16 +319,16 @@ void CTFontDrawGlyphs(CFTypeRef font, const CGGlyph *glyphs, const void *positio
 unsigned long CTFontDescriptorGetTypeID(void) { return CFDictionaryGetTypeID(); }
 CFTypeRef CTFontDescriptorCreateWithAttributes(CFDictionaryRef attrs)
 {
-    if (!isdict(attrs)) return make_desc(CFSTR("Helvetica"), 0);
+    if (!isdict(attrs)) return make_desc(0, 0);
     return CFDictionaryCreateMutableCopy(0, 0, attrs);
 }
 CFTypeRef CTFontDescriptorCreateWithNameAndSize(CFStringRef name, CGFloat size)
 {
-    return make_desc(name && CFGetTypeID(name) == CFStringGetTypeID() ? name : CFSTR("Helvetica"), size);
+    return make_desc(name, size);
 }
 CFDictionaryRef CTFontDescriptorCopyAttributes(CFTypeRef desc)
 {
-    return isdict(desc) ? CFDictionaryCreateCopy(0, desc) : make_desc(CFSTR("Helvetica"), 0);
+    return isdict(desc) ? CFDictionaryCreateCopy(0, desc) : make_desc(0, 0);
 }
 CFTypeRef CTFontDescriptorCopyAttribute(CFTypeRef desc, CFStringRef attr)
 {
@@ -311,23 +342,21 @@ CFTypeRef CTFontDescriptorCopyLocalizedAttribute(CFTypeRef desc, CFStringRef att
 }
 CFTypeRef CTFontDescriptorCreateMatchingFontDescriptor(CFTypeRef desc, CFTypeRef mandatory)
 {
-    return isdict(desc) ? CFRetain(desc) : make_desc(CFSTR("Helvetica"), 0);
+    return isdict(desc) ? CFRetain(desc) : make_desc(0, 0);
 }
 CFArrayRef CTFontDescriptorCreateMatchingFontDescriptors(CFTypeRef desc, CFTypeRef mandatory)
 {
-    return one_array(isdict(desc) ? desc : make_desc(CFSTR("Helvetica"), 0));
+    return one_array(isdict(desc) ? desc : make_desc(0, 0));
 }
 Boolean CTFontDescriptorIsSystemUIFont(CFTypeRef desc) { return 0; }
-CFTypeRef CTFontManagerCreateFontDescriptorFromData(CFTypeRef data) { return make_desc(CFSTR("Helvetica"), 0); }
+CFTypeRef CTFontManagerCreateFontDescriptorFromData(CFTypeRef data) { return make_desc(0, 0); }
 
 /* ---- collections and the font manager ---- */
 static CFArrayRef all_descriptors(void)
 {
-    const void *v[3];
-    v[0] = make_desc(CFSTR("Helvetica"), 0);
-    v[1] = make_desc(CFSTR("Arial"), 0);
-    v[2] = make_desc(CFSTR("Times"), 0);
-    return CFArrayCreate(0, v, 3, kCFTypeArrayCallBacks);
+    const void *v[1];
+    v[0] = make_desc(0, 0);
+    return CFArrayCreate(0, v, 1, kCFTypeArrayCallBacks);
 }
 CFTypeRef CTFontCollectionCreateFromAvailableFonts(CFTypeRef options) { return all_descriptors(); }
 CFArrayRef CTFontCollectionCreateMatchingFontDescriptors(CFTypeRef collection)
@@ -336,11 +365,11 @@ CFArrayRef CTFontCollectionCreateMatchingFontDescriptors(CFTypeRef collection)
 }
 CFArrayRef CTFontCollectionCreateMatchingFontDescriptorsForFamily(CFTypeRef collection, CFStringRef family, CFTypeRef options)
 {
-    return one_array(make_desc(family && CFGetTypeID(family) == CFStringGetTypeID() ? family : CFSTR("Helvetica"), 0));
+    return one_array(make_desc(family, 0));
 }
 CFArrayRef CTFontManagerCopyAvailableFontFamilyNames(void)
 {
-    const void *v[3];
-    v[0] = CFSTR("Helvetica"); v[1] = CFSTR("Arial"); v[2] = CFSTR("Times");
-    return CFArrayCreate(0, v, 3, kCFTypeArrayCallBacks);
+    const void *v[1];
+    v[0] = shipped_family();
+    return CFArrayCreate(0, v, 1, kCFTypeArrayCallBacks);
 }

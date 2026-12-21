@@ -14,7 +14,7 @@
  * The Wayland AppKit backend bundle (loaded later, class WaylandDisplay) does not override NSDisplay -allFontFamilyNames and
  * -fontTypefacesForFamilyName:, so the first NSFontFamily build raised "only defined for abstract class". Once WaylandDisplay
  * exists (checked at every image load) both are installed on it (and on NSDisplay, see try_wayland): the family set comes from CTFontManagerCopyAvailableFontFamilyNames
- * (Helvetica when empty), one NSFontTypeface "Regular" per family. */
+ * (the shipped family when empty), one NSFontTypeface "Regular" per family. */
 #include "../objc-proto.h"
 extern Class object_getClass(id obj);
 extern IMP class_replaceMethod(Class cls, SEL name, IMP imp, const char *types);
@@ -31,6 +31,34 @@ extern void _dyld_register_func_for_add_image(void (*func)(const struct mach_hea
 #define UTF8 0x08000100
 
 static Class nsfont;
+
+/* START_FONT_FACE_RESOLVE */
+/* One face is shipped (Anthropic Sans, AnthropicSans.ttf); the guest asks for the
+ * macOS defaults by family name (Helvetica, Helvetica-Bold, Arial, Times,
+ * Menlo-Regular, ...). A name nothing can match becomes a missing face further
+ * down (Onyx2D), and the free of that half-built font object corrupts the heap.
+ * Resolving the family here, before any font object is created, keeps every
+ * creator below on a shipped face: no missing-face path is left alive. */
+static const char *const shipped_family = "Anthropic Sans";
+static const char *face_alias(const char *name)
+{
+    static const char *const missing[] = {
+        "Helvetica", "HelveticaNeue", "Arial", "ArialMT", "Times", "TimesNewRoman",
+        "Times New Roman", "Courier", "Courier New", "Menlo", "Monaco",
+        "LucidaGrande", ".LucidaGrandeUI", "San Francisco", "SF Pro Text",
+        "SF Pro Display", ".SF NS Text", ".AppleSystemUIFont", ".Helvetica Neue DeskInterface",
+    };
+    unsigned long i, n;
+    if (!name || !name[0]) return shipped_family;
+    for (i = 0; i < sizeof missing / sizeof missing[0]; i++) {
+        n = (unsigned long)__builtin_strlen(missing[i]);
+        if (!__builtin_strncmp(name, missing[i], n) &&
+            (name[n] == 0 || name[n] == '-' || name[n] == ' '))
+            return shipped_family;
+    }
+    return name;
+}
+/* END_FONT_FACE_RESOLVE */
 
 static void *ct(const char *sym) { return dlsym(RTLD_DEFAULT, sym); }
 static const void *cfs(const char *s) { return CFStringCreateWithCString(0, s, UTF8); }
@@ -54,7 +82,7 @@ static double metric(id self, const char *sym, double dflt, double scale)
     return f ? f(inner(self)) * scale : dflt;
 }
 
-static id by_name(const char *name, double size) { return wrap(newct(cfs(name), size)); }
+static id by_name(const char *name, double size) { return wrap(newct(cfs(face_alias(name)), size)); }
 static id c_system(id s, SEL c, double sz) { return by_name("Helvetica", sz); }
 static id c_bold(id s, SEL c, double sz) { return by_name("Helvetica-Bold", sz); }
 static id c_fixed(id s, SEL c, double sz) { return by_name("Menlo-Regular", sz); }
@@ -68,7 +96,7 @@ static id c_name(id s, SEL c, id name, double sz)
 static id c_desc(id s, SEL c, id desc, double sz)
 {
     const void *(*mk)(const void *, double, const void *) = ct("CTFontCreateWithFontDescriptor");
-    return wrap(mk && desc ? mk(desc, sz > 0 ? sz : 13.0, 0) : newct(cfs("Helvetica"), sz));
+    return wrap(mk && desc ? mk(desc, sz > 0 ? sz : 13.0, 0) : newct(cfs(shipped_family), sz));
 }
 static double sz13(id s, SEL c) { return 13.0; }
 static double sz11(id s, SEL c) { return 11.0; }
@@ -91,7 +119,7 @@ static unsigned long i_glyphs(id s, SEL c)
 static id i_copy_str(id s, const char *sym)
 {
     const void *(*f)(const void *) = ct(sym);
-    return f ? (id)f(inner(s)) : (id)cfs("Helvetica");
+    return f ? (id)f(inner(s)) : (id)cfs(shipped_family);
 }
 static id i_fontName(id s, SEL c) { return i_copy_str(s, "CTFontCopyPostScriptName"); }
 static id i_family(id s, SEL c) { return i_copy_str(s, "CTFontCopyFamilyName"); }
@@ -130,8 +158,8 @@ static id i_convert_trait(id s, SEL c, id font, unsigned int trait)
 static id i_convert_trait_mgr(id s, SEL c, id font, unsigned int trait)
 {
     (void)s; (void)trait;
-    conv_mark("NSFontManager", font, "Helvetica");
-    return font ? font : by_name("Helvetica", 13);
+    conv_mark("NSFontManager", font, shipped_family);
+    return font ? font : by_name(shipped_family, 13);
 }
 
 #define CM(sel, fn, types) class_replaceMethod(object_getClass(nsfont), S(sel), (IMP)fn, types)
@@ -213,7 +241,7 @@ static id c_families(id self, SEL c)
         }
         if (rel) rel(arr);
     }
-    if (((unsigned long (*)(id, SEL))objc_msgSend)(set, S("count")) == 0) objc_msgSend(set, S("addObject:"), (id)cfs("Helvetica"));
+    if (((unsigned long (*)(id, SEL))objc_msgSend)(set, S("count")) == 0) objc_msgSend(set, S("addObject:"), (id)cfs(shipped_family));
     return msg0(set, "autorelease");
 }
 static id c_typefaces(id self, SEL c, id name)

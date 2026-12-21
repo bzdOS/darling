@@ -32,7 +32,7 @@ index f9206d6..f40a873 100644
 +        CFRelease(families);
 +    }
 +    if ([result count] == 0)
-+        [result addObject: @"Helvetica"];
++        [result addObject: @"Anthropic Sans"];
 +    return result;
 +}
 +
