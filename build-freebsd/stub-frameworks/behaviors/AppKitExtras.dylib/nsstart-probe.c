@@ -181,35 +181,14 @@ static void probe_spawn(id self, unsigned long delay_s)
  * setContentView:/makeFirstResponder: in case the observer attaches later than
  * create. Main thread only: notification delivery is thread-bound and the window
  * is created on the main thread. */
-static void occl_post(id self, const char *tag)
-{
-    id name = MSG(id, id, SEL, const char *)((id)objc_getClass("NSString"), S("stringWithUTF8String:"),
-                                             "NSWindowDidChangeOcclusionStateNotification");
-    if (name)
-        MSG(void, id, SEL, id)(self, S("postNotificationName:"), name);
-    dprintf(2, "OCCL-STATE: %s visible=%d occlusion=%lu windows=%lu\n", tag,
-            (int)MSG(signed char, id, SEL)(self, S("isVisible")),
-            MSG(unsigned long, id, SEL)(self, S("occlusionState")), window_count());
-}
-
-static void occl_mark_visible(id self)
-{
-    dprintf(2, "OCCL-STATE: mark pre visible=%d occlusion=%lu\n",
-            (int)MSG(signed char, id, SEL)(self, S("isVisible")),
-            MSG(unsigned long, id, SEL)(self, S("occlusionState")));
-    MSG(void, id, SEL, signed char)(self, S("setIsVisible:"), 1);
-    occl_post(self, "posted");
-}
-
-static int occl_reposted_content, occl_reposted_makefirst;
-
-static void occl_repost_once(id self, int *done, const char *tag)
-{
-    if (*done || self != probe_window)
-        return;
-    *done = 1;
-    occl_post(self, tag);
-}
+/* The synthetic create-time occlusion force and its content/makefirst repost helpers
+ * were removed: they posted Visible=2 before the Chrome factory/registry was ready and
+ * fed the degenerate 0xbe8b lookup. The real visibility transition is driven by the
+ * Wayland backend map/configure lifecycle in wayland-events.c (OCCL-LOG REAL
+ * TRANSITION), which sets AppKit visibility and posts
+ * NSWindowDidChangeOcclusionStateNotification when the compositor actually maps the
+ * toplevel. The in-binary CFT byte-patch was removed as well: it was a site mask,
+ * measured ineffective (present in r46g201 with the same SIGBUS). */
 
 /* CHECK2 second-check patch (vis2 redo): the second CHECK site in CFT
  * (0x1e39ed0, decoded by the step-1 analysis commit) reads the state object
@@ -232,54 +211,6 @@ static void occl_repost_once(id self, int *done, const char *tag)
  * state+0x5c==2. The 0x107 entry is the known-good path the vis1 run already
  * survived. Four copies share the same byte pattern (constants at
  * 0x1e39ef7, 0x3ff5dfe, 0x8074a00, 0x81de86e in the CFT image). */
-static int check2_patched;
-
-static void check2_patch(void)
-{
-    /* Offsets of `movl $0xbe8b,%eax` (b8 8b be 00 00) in the four inlined
-     * copies of the second CHECK select. The instruction selects the
-     * registry key when occlusion==2; rewriting it to $0x107 keeps the
-     * known-surviving 0x107 lookup path regardless of the cmov/cmovne shape
-     * or the destination register (esi/r14d) used by each copy. */
-    static const unsigned long offs[4] = { 0x1e39ef7UL, 0x3ff5dfeUL, 0x8074a00UL, 0x81de86eUL };
-    char *base = 0;
-    int i, n, patched = 0;
-    if (check2_patched)
-        return;
-    check2_patched = 1;
-    n = _dyld_image_count();
-    for (i = 0; i < n; i++) {
-        const char *nm = _dyld_get_image_name(i);
-        if (nm && strstr(nm, "Testing Framework.framework")) {
-            base = (char *)_dyld_get_image_header(i);
-            break;
-        }
-    }
-    if (!base) {
-        dprintf(2, "CHECK2-STATE: no CFT image, skip\n");
-        return;
-    }
-    for (i = 0; i < 4; i++) {
-        unsigned char *p = (unsigned char *)(base + offs[i]);
-        unsigned char want[5] = { 0xb8, 0x8b, 0xbe, 0x00, 0x00 }; /* mov $0xbe8b,%eax */
-        int j, ok = 1;
-        for (j = 0; j < 5; j++) if (p[j] != want[j]) ok = 0;
-        if (!ok) {
-            dprintf(2, "CHECK2-STATE: site[%d] off=0x%lx mismatch bytes=%02x %02x %02x %02x %02x\n",
-                    i, offs[i], p[0], p[1], p[2], p[3], p[4]);
-            continue;
-        }
-        if (mprotect((void *)((unsigned long)p & ~0xfffUL), 0x2000, PROT_RWX) != 0) {
-            dprintf(2, "CHECK2-STATE: site[%d] off=0x%lx mprotect failed\n", i, offs[i]);
-            continue;
-        }
-        p[0] = 0xb8; p[1] = 0x07; p[2] = 0x01; p[3] = 0x00; p[4] = 0x00; /* -> mov $0x107,%eax */
-        patched++;
-        dprintf(2, "CHECK2-STATE: site[%d] off=0x%lx mov-be8b->mov-107 patched\n", i, offs[i]);
-    }
-    dprintf(2, "CHECK2-STATE: base=%p patched=%d/4 key=0xbe8b->0x107\n", base, patched);
-}
-
 static void my_create(id self, SEL cmd)
 {
     say("NSSTART-PROBE: _createPlatformWindowOnMainThread enter\n");
@@ -298,8 +229,6 @@ static void my_create(id self, SEL cmd)
     if (!probe_t0_sec)
         probe_t0_sec = probe_now_sec();
     probe_window = self;
-    occl_mark_visible(self);
-    check2_patch();
     probe_emit("create", self);
     probe_spawn(self, 5);
     probe_spawn(self, 30);
@@ -492,7 +421,7 @@ static void install_trace_hooks(void)
 }
 
 static void trh_setcontent(id self, SEL cmd, id v)
-{ show_caller("setContentView:", self); ((void (*)(id, SEL, id))tr_setcontent)(self, cmd, v); occl_repost_once(self, &occl_reposted_content, "repost-setcontent"); }
+{ show_caller("setContentView:", self); ((void (*)(id, SEL, id))tr_setcontent)(self, cmd, v); }
 
 static void trh_setdelegate(id self, SEL cmd, id v)
 { show_caller("setDelegate:", self); ((void (*)(id, SEL, id))tr_setdelegate)(self, cmd, v); }
@@ -544,7 +473,6 @@ static char trh_makefirst(id self, SEL cmd, id r)
     char rr;
     show_caller("makeFirstResponder:", self);
     rr = ((char (*)(id, SEL, id))tr_makefirst)(self, cmd, r);
-    occl_repost_once(self, &occl_reposted_makefirst, "repost-makefirst");
     return rr;
 }
 

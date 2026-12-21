@@ -27,6 +27,7 @@ extern const char *_dyld_get_image_name(unsigned int index);
 extern int poll(struct pollfd *fds, unsigned long nfds, int timeout);
 extern int strcmp(const char *a, const char *b);
 extern char *strstr(const char *a, const char *b);
+extern unsigned long strlen(const char *a);
 extern int *__error(void);
 extern long write(int, const void *, unsigned long);
 struct mach_header;
@@ -51,6 +52,9 @@ static void *orig_listener[4], *my_listener[4];
 static long toplevel_off = -1, wdelegate_off = -1;
 static id pending_win;
 static int pending_w, pending_h;
+/* fix-occlusion: the WaylandWindow proxy already given the real map/visibility post,
+ * so the occlusion notification fires once per window at the compositor transition. */
+static id real_occl_win;
 
 static void my_toplevel_configure(void *data, void *toplevel, int w, int h, void *states)
 {
@@ -72,6 +76,29 @@ static void apply_pending(void)
     del = *(id *)((char *)win + wdelegate_off);
     if (!del)
         return;
+    /* START_OCCLUSION_REAL_LIFECYCLE
+     * Contract: pending_win is set only by the xdg_toplevel configure listener on a real
+     * compositor map/configure with w,h>0, and apply_pending runs outside libwayland after
+     * the event wait/dispatch. On the first such transition for a window, make AppKit
+     * visibility match the already-mapped backend window and post the occlusion
+     * notification once, so Chromium's NSWindowDidChangeOcclusionStateNotification observer
+     * refreshes its cache at the genuine Wayland map/order-front lifecycle instead of from
+     * a probe create-time force. Main thread only (event wait and AppKit are main thread). */
+    if (real_occl_win != win) {
+        id notif_name;
+        real_occl_win = win;
+        ((void (*)(id, SEL, signed char))objc_msgSend)(del, S("setIsVisible:"), 1);
+        notif_name = ((id (*)(id, SEL, const char *))objc_msgSend)(
+            (id)objc_getClass("NSString"), S("stringWithUTF8String:"),
+            "NSWindowDidChangeOcclusionStateNotification");
+        if (notif_name)
+            ((void (*)(id, SEL, id))objc_msgSend)(del, S("postNotificationName:"), notif_name);
+        {
+            static const char occ_msg[] = "OCCL-LOG REAL TRANSITION: wayland-events xdg_toplevel_configure map -> setIsVisible+occlusion post\n";
+            write(2, occ_msg, sizeof(occ_msg) - 1);
+        }
+    }
+    /* END_OCCLUSION_REAL_LIFECYCLE */
     objc_msgSend_stret(&f, del, S("frame"));
     if ((int)f.w == pending_w && (int)f.h == pending_h)
         return;
