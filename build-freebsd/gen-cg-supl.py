@@ -63,6 +63,12 @@ SKIP_NAMES = {
     "___sincos_stret", "___sincosf_stret", "___stack_chk_fail",
     "___strlcat_chk", "___strlcpy_chk", "___tolower", "___toupper",
     "___ulock_wait", "___ulock_wake",
+    # _CGColorCreateCopyByMatchingToColorSpace: CoreGraphics implements it now
+    # (CGColor.m) and build-suppl-stubs.sh re-exports CoreGraphics, so the
+    # CFT's two-level import binds to the real function. A zero-returning stub
+    # here made the caption path get count=0 and trap on count < 4
+    # (CoreGraphics caller +0x23e18ac).
+    "_CGColorCreateCopyByMatchingToColorSpace",
 }
 
 # Always emitted, never skipped and never data (their names start with "___", which

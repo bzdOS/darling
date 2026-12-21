@@ -1,0 +1,100 @@
+diff --git a/CoreGraphics/CGColor.m b/CoreGraphics/CGColor.m
+index c7a7ce648..d5c26e7d6 100644
+--- a/CoreGraphics/CGColor.m
++++ b/CoreGraphics/CGColor.m
+@@ -55,6 +55,81 @@ CGColorRef CGColorCreateWithPattern(CGColorSpaceRef colorSpace,
+     return O2ColorCreateWithPattern(colorSpace, pattern, components);
+ }
+ 
++/* START_CG_COLOR_CREATE_COPY_BY_MATCHING_TO_COLOR_SPACE */
++/* contract:
++   in:  colorSpace: space to match into (NULL: the source color's own space);
++        intent, options: accepted and unused (Onyx2D matches through device RGB);
++        color: source color (NULL gives NULL)
++   out: a new color in colorSpace carrying the source components converted to
++        device RGB plus the source alpha; NULL when color is NULL or no space
++        is known
++   why: the CFT caption path reads numberOfComponents/components of the result
++        and traps when the count is below 4; a zero-returning stub made it trap
++        at the CoreGraphics caller's own ud2 (CoreGraphics+0x23e18ac). */
++CGColorRef CGColorCreateCopyByMatchingToColorSpace(CGColorSpaceRef colorSpace,
++                                                   CGColorRenderingIntent intent,
++                                                   CGColorRef color,
++                                                   CFDictionaryRef options)
++{
++    if (color == NULL)
++        return NULL;
++
++    O2ColorSpaceRef space = (O2ColorSpaceRef)colorSpace;
++    if (space == NULL)
++        space = O2ColorGetColorSpace((O2ColorRef)color);
++    if (space == NULL)
++        return NULL;
++
++    O2Float rgb[4] = { 0.0, 0.0, 0.0, 1.0 };
++    O2ColorSpaceRef sourceSpace = O2ColorGetColorSpace((O2ColorRef)color);
++    const O2Float *source = O2ColorGetComponents((O2ColorRef)color);
++    if (sourceSpace != NULL && source != NULL)
++        O2ColorConvertComponentsToDeviceRGB(sourceSpace, source, rgb);
++    rgb[3] = O2ColorGetAlpha((O2ColorRef)color);
++
++    size_t count = O2ColorSpaceGetNumberOfComponents(space);
++    if (count > 16)
++        count = 16;
++    O2Float components[17];
++    switch (O2ColorSpaceGetModel(space)) {
++    case kO2ColorSpaceModelMonochrome:
++        components[0] = (rgb[0] + rgb[1] + rgb[2]) / 3.0;
++        components[1] = rgb[3];
++        break;
++    case kO2ColorSpaceModelRGB:
++        components[0] = rgb[0];
++        components[1] = rgb[1];
++        components[2] = rgb[2];
++        components[3] = rgb[3];
++        break;
++    case kO2ColorSpaceModelCMYK: {
++        O2Float black = 1.0 - rgb[0];
++        O2Float scale;
++        if (1.0 - rgb[1] > black)
++            black = 1.0 - rgb[1];
++        if (1.0 - rgb[2] > black)
++            black = 1.0 - rgb[2];
++        scale = 1.0 - black;
++        components[0] = scale > 0.0 ? (1.0 - rgb[0] - black) / scale : 0.0;
++        components[1] = scale > 0.0 ? (1.0 - rgb[1] - black) / scale : 0.0;
++        components[2] = scale > 0.0 ? (1.0 - rgb[2] - black) / scale : 0.0;
++        components[3] = black;
++        components[4] = rgb[3];
++        break;
++    }
++    default: {
++        size_t i;
++        for (i = 0; i < count; i++)
++            components[i] = (i < 3) ? rgb[i] : 0.0;
++        components[count] = rgb[3];
++        break;
++    }
++    }
++
++    return (CGColorRef)O2ColorCreate(space, components);
++}
++/* END_CG_COLOR_CREATE_COPY_BY_MATCHING_TO_COLOR_SPACE */
++
+ CGColorRef CGColorCreateCopy(CGColorRef self) {
+     return O2ColorCreateCopy(self);
+ }
+diff --git a/CoreGraphics/include/CoreGraphics/CGColor.h b/CoreGraphics/include/CoreGraphics/CGColor.h
+index 74a3c69ea..e1dd3dcaf 100644
+--- a/CoreGraphics/include/CoreGraphics/CGColor.h
++++ b/CoreGraphics/include/CoreGraphics/CGColor.h
+@@ -47,6 +47,9 @@ CGColorCreateWithPattern(CGColorSpaceRef colorSpace, CGPatternRef pattern,
+ COREGRAPHICS_EXPORT CGColorRef CGColorCreateCopy(CGColorRef self);
+ COREGRAPHICS_EXPORT CGColorRef CGColorCreateCopyWithAlpha(CGColorRef self,
+                                                           CGFloat a);
++COREGRAPHICS_EXPORT CGColorRef CGColorCreateCopyByMatchingToColorSpace(
++        CGColorSpaceRef colorSpace, CGColorRenderingIntent intent,
++        CGColorRef color, CFDictionaryRef options);
+ 
+ COREGRAPHICS_EXPORT bool CGColorEqualToColor(CGColorRef self, CGColorRef other);
+ 

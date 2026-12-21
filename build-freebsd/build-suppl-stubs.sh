@@ -74,6 +74,11 @@ for pair in "suppl:/usr/lib/supl.dylib" "cg-supl:/usr/lib/suppl.dylib"; do
     REEXPORTS=""
     # cg-supl: CoreFoundation first, so the CFString isa binds to it (not to a provider that also lists it)
     [ "$name" = cg-supl ] && REEXPORTS=" -reexport_library $CFW"
+    # CoreGraphics: _CGColorCreateCopyByMatchingToColorSpace is not stubbed here any
+    # more (gen-cg-supl.py skips it) because CoreGraphics implements it; the CFT's
+    # import is two-level and names this image, so the name must stay reachable
+    # through a re-export or dyld fails the load with "Symbol not found".
+    REEXPORTS="${REEXPORTS} -reexport_library ${OVERLAY}/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"
     for prov in $(python3 "${SRC}/build-freebsd/gen-cg-supl.py" --providers "${OVERLAY}"); do
         REEXPORTS="${REEXPORTS} -reexport_library ${prov}"
     done

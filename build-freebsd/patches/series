@@ -292,3 +292,8 @@ cocotron cocotron-appkit-bitmap-colorspace-draw.patch
 # On a fresh gitlink extract forward "git apply --check" fails and reverse check succeeds, so the
 # content is already present. Patch file kept; series entry commented out.
 # darlingserver darlingserver-port-lifecycle.patch
+# cocotron-cg-match-color-space.patch: CGColorCreateCopyByMatchingToColorSpace was a zero-returning stub
+# in the supplement (NULL components, count=0), and the CFT caption path traps when the count is below 4
+# (CoreGraphics caller +0x23e18ac). CoreGraphics now implements the matching through Onyx2D's device-RGB
+# conversion; the supplement skips the name and re-exports CoreGraphics.
+cocotron cocotron-cg-match-color-space.patch
