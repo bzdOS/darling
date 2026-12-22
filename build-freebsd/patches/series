@@ -238,3 +238,8 @@ darlingserver darlingserver-rpc-exit-foreign-reply.patch
 # xnu-dserver-rpc-exit-foreign-reply.patch: the push hook interrupt_exit calls; it marks the datagram. Applies
 # after xnu-dserver-rpc-frame-token.patch.
 xnu xnu-dserver-rpc-exit-foreign-reply.patch
+# xnu-fork-wait-child-pipe.patch: the parent asked darlingserver for the arrival of any child, so the check-in of a
+# thread or of an earlier child let it go on too early, and a child that died before its check-in was waited for
+# forever. Each fork now has a pipe of its own: a byte when this child has checked in, end of file when it has
+# died. posix_spawn no longer takes an interrupted read for a successful exec. Goes with darlingserver-fork-wait.patch.
+xnu xnu-fork-wait-child-pipe.patch

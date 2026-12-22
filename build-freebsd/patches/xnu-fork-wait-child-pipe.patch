@@ -1,0 +1,140 @@
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/fork.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/fork.c
+@@ -13,20 +13,28 @@
+ #include <darling/emulation/other/mach/lkm.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
+ #include <darling/emulation/common/guarded/table.h>
++#include <darling/emulation/conversion/fcntl/open.h>
++#include <darling/emulation/conversion/duct_errno.h>
+ 
+ #include <darlingserver/rpc.h>
+ 
+ extern _libkernel_functions_t _libkernel_functions;
+ 
+-/* Threads whose fork() failed, keyed by their RPC socket (+1). The parent
+- * handler of a failed fork must not wait for a child that does not exist
+- * (see _mach_fork_parent). Consumed by exactly that call on the same thread. */
++/* START_FORK_NO_CHECKIN */
++/* Threads whose last fork() leaves no child to check in (the fork failed, or the
++ * child died first), keyed by their RPC socket (+1). The parent handler must not
++ * wait in darlingserver for such a child (see _mach_fork_parent). Consumed by
++ * exactly that call on the same thread. */
+ #define FORK_FAILED_SLOTS 16
+ static volatile int fork_failed_sockets[FORK_FAILED_SLOTS];
+ 
+ static void fork_failed_mark(void)
+ {
+ 	int key = __dserver_per_thread_socket() + 1;
++	// a fork without parent handlers never consumes its mark: keep one per thread
++	for (int i = 0; i < FORK_FAILED_SLOTS; i++)
++		if (fork_failed_sockets[i] == key)
++			return;
+ 	for (int i = 0; i < FORK_FAILED_SLOTS; i++)
+ 		if (__sync_bool_compare_and_swap(&fork_failed_sockets[i], 0, key))
+ 			return;
+@@ -40,12 +48,21 @@
+ 			return 1;
+ 	return 0;
+ }
++/* END_FORK_NO_CHECKIN */
+ 
+ long sys_fork(void)
+ {
+ 	int ret;
+ 	int wdfd = get_perthread_wd();
+ 
++	/* START_FORK_CHILD_PIPE */
++	// the parent may go on only once this very child has checked in or has died.
++	// a channel of their own tells exactly that: a byte, or end of file
++	int child_pipe[2];
++	if (LINUX_SYSCALL(__NR_pipe2, child_pipe, LINUX_O_CLOEXEC) < 0)
++		child_pipe[0] = child_pipe[1] = -1;
++	/* END_FORK_CHILD_PIPE */
++
+ #ifdef SYS_fork
+ 	ret = LINUX_SYSCALL(__NR_fork);
+ #else
+@@ -55,6 +72,11 @@
+ 	{
+ 		ret = errno_linux_to_bsd(ret);
+ 		fork_failed_mark();
++		if (child_pipe[0] >= 0)
++		{
++			close_internal(child_pipe[0]);
++			close_internal(child_pipe[1]);
++		}
+ 	}
+ 	else if (ret == 0)
+ 	{
+@@ -86,11 +108,42 @@
+ 			// we can't do ANYTHING if darlingserver fails to acknowledge us
+ 			__simple_abort_note("fork_checkin", 0);
+ 		}
++		/* START_FORK_CHILD_ARRIVED */
++		if (child_pipe[0] >= 0)
++		{
++			char arrived = 0;
++			// our own read end is still open, so this cannot raise SIGPIPE
++			LINUX_SYSCALL(__NR_write, child_pipe[1], &arrived, 1);
++			close_internal(child_pipe[0]);
++			close_internal(child_pipe[1]);
++		}
++		/* END_FORK_CHILD_ARRIVED */
+ 		if (wdfd >= 0)
+ 			sys_fchdir(wdfd);
+ 
+ 		__dserver_close_process_lifetime_pipe(newReadFd);
+ 	}
++	/* START_FORK_PARENT_WAIT */
++	else if (child_pipe[0] >= 0)
++	{
++		char arrived;
++		long len;
++
++		close_internal(child_pipe[1]);
++		do
++		{
++			len = LINUX_SYSCALL(__NR_read, child_pipe[0], &arrived, 1);
++		}
++		while (len == -LINUX_EINTR);
++		close_internal(child_pipe[0]);
++
++		// end of file: the child died before checking in, nothing will release
++		// a wait in darlingserver. otherwise _mach_fork_parent consumes the
++		// arrival there, without blocking
++		if (len == 0)
++			fork_failed_mark();
++	}
++	/* END_FORK_PARENT_WAIT */
+ 
+ 	return ret;
+ }
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
+@@ -4,6 +4,7 @@
+ #include <stdint.h>
+ #include <sys/spawn.h>
+ #include <sys/fcntl.h>
++#include <sys/errno.h>
+ #include <_libkernel_init.h>
+ 
+ #include <darling/emulation/xnu_syscall/bsd/impl/process/execve.h>
+@@ -403,8 +404,17 @@
+ 		if (pid != NULL)
+ 			*pid = my_pid;
+ 
+-		if (sys_read(pipe[0], &ret, sizeof(ret)) != sizeof(ret))
++		/* START_SPAWN_EXEC_WAIT */
++		// end of file on exec, or the child's error. an interrupted read is neither
++		long len;
++		do
++		{
++			len = sys_read(pipe[0], &ret, sizeof(ret));
++		}
++		while (len == -EINTR);
++		if (len != sizeof(ret))
+ 			ret = 0;
++		/* END_SPAWN_EXEC_WAIT */
+ 		close_internal(pipe[0]);
+ 	}
+ 
