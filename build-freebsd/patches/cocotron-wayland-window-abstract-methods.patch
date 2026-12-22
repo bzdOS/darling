@@ -1,0 +1,76 @@
+Wayland: answer the abstract CGWindow methods that were left to raise
+
+WaylandWindow did not override these methods of CGWindow, and the base class raises for each of them
+while NSWindow calls them on ordinary paths (ordering, activation, sheets, layer setup). Each one now
+has a defined answer: what xdg-shell cannot express is a no-op or NO, activation shows and hides the
+window, and createSubWindowWithFrame: answers nil, which tells NSView to composite layers itself.
+
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index 815bf1f..1808e70 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -728,13 +728,57 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+         xdg_toplevel_set_minimized(_xdgToplevel);
+ }
+ 
+-/* -deminiaturize and -isMiniaturized are intentionally NOT overridden here
+- * (they fall through to CGWindow's O2InvalidAbstractInvocation, i.e. a
+- * loud, honest failure rather than a guess): xdg-shell's
+- * xdg_toplevel.state enum (xdg-shell.xml) has no "minimized" value and
+- * there is no un-minimize request — a client can ask to be minimized but
+- * cannot query or undo it. Doing this properly needs a compositor-specific
+- * extension or a different design; not invented here. */
++/* START_WAYLAND_ABSTRACT_METHODS
++ * CGWindow raises for each of these and NSWindow calls them on ordinary
++ * paths (ordering, activation, sheets), so each needs a defined answer. */
++
++/* xdg-shell has no way to ask whether a toplevel is minimized and none to
++ * restore it: it is never known to be miniaturized. */
++- (BOOL) isMiniaturized {
++    return NO;
++}
++
++- (void) deminiaturize {
++}
++
++/* core Wayland has no per surface opacity */
++- (void) setAlphaValue: (CGFloat) value {
++}
++
++/* no client request draws attention to a window */
++- (void) flashWindow {
++}
++
++- (void) sendEvent: (CGEvent *) event {
++}
++
++- (void) showWindowForAppActivation: (O2Rect) frame {
++    [self showWindowWithoutActivation];
++}
++
++- (void) hideWindowForAppDeactivation: (O2Rect) frame {
++    [self hideWindow];
++}
++
++/* a client cannot position its windows, so there is nothing to animate */
++- (void) sheetOrderFrontFromFrame: (NSRect) frame
++                      aboveWindow: (CGWindow *) aboveWindow
++{
++}
++
++- (void) sheetOrderOutToFrame: (NSRect) frame {
++}
++
++/* This backend has no GL subwindow: NSView composites layer trees in
++ * software into the window's context, and takes this answer as the cue. */
++- (CGSubWindow *) createSubWindowWithFrame: (CGRect) frame {
++    return nil;
++}
++
++- (CGLContextObj) cglContext {
++    return NULL;
++}
++/* END_WAYLAND_ABSTRACT_METHODS */
+ 
+ - (NSPoint) mouseLocationOutsideOfEventStream {
+     return [self transformPoint: _lastMotionPos];

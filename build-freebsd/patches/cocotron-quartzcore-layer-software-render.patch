@@ -1,0 +1,861 @@
+CALayer: keep the drawing state and render a tree into a CGContext
+
+A layer stored its contents and geometry, but had no backgroundColor, hidden, masksToBounds,
+geometryFlipped, contentsGravity, contentsScale or contentsRect, no ordered sublayer insertion, no
+autoresizing and no way to draw itself without GL. Contents reached a screen only through the GL
+renderer, so on a window system without a GL subwindow they were silently lost.
+
+This adds those properties, a CPU renderer (-renderInContext:) for contents that are a CGImage or a
+BGRA IOSurface, and a notification to whoever presents the tree when a change alters pixels.
+QuartzCore links IOSurface: the functions have to be the framework's own, and a lookup by name across
+all loaded images can find no-op functions of the same names in an inserted image instead. A surface that
+cannot be read (no base address, another pixel format) is reported in the log.
+
+diff --git a/QuartzCore/CALayer.m b/QuartzCore/CALayer.m
+index 5dcac11..184d0ae 100644
+--- a/QuartzCore/CALayer.m
++++ b/QuartzCore/CALayer.m
+@@ -1,4 +1,6 @@
++#import <CoreGraphics/CoreGraphics.h>
+ #import <Foundation/NSDictionary.h>
++#import <IOSurface/IOSurfaceRef.h>
+ #import <QuartzCore/CAAnimation.h>
+ #import <QuartzCore/CALayer.h>
+ #import <QuartzCore/CALayerContext.h>
+@@ -30,8 +32,204 @@ NSString *const kCAContentsFormatRGBA8Uint = @"RGBA8";
+ NSString *const kCAContentsFormatRGBA16Float = @"RGBAh";
+ NSString *const kCAContentsFormatGray8Uint = @"Gray8";
+ 
++@interface NSObject (CALayerDisplayObserver)
++- (void) _layerTreeDidChange;
++@end
++
++// START_CALAYER_CONTENTS_IMAGE
++// IOSurface is linked, not looked up by name: an image inserted into the process may export the same
++// names as no-ops, and a lookup across all images finds those first.
++
++// Premultiplied BGRA, the format of a window system surface and of IOSurface backed frames.
++static const CGBitmapInfo kLayerBitmapInfo =
++        kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little;
++
++// Returns a +1 copy of the surface's pixels. A surface that cannot be shown is reported once.
++static CGImageRef createImageFromSurface(IOSurfaceRef surface) {
++    static BOOL reported = NO;
++    const char *refusal = NULL;
++    CFDataRef data = NULL;
++    size_t width, height, rowBytes;
++
++    if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, NULL) != 0) {
++        if (!reported) {
++            reported = YES;
++            NSLog(@"CALayer: an IOSurface cannot be locked and is not drawn");
++        }
++        return NULL;
++    }
++
++    width = IOSurfaceGetWidth(surface);
++    height = IOSurfaceGetHeight(surface);
++    rowBytes = IOSurfaceGetBytesPerRow(surface);
++
++    const uint8_t *base = IOSurfaceGetBaseAddress(surface);
++
++    if (width > 0 && height > 0) {
++        if (base == NULL)
++            refusal = "has no base address";
++        else if (IOSurfaceGetPixelFormat(surface) != 'BGRA' ||
++                 rowBytes < width * 4)
++            refusal = "is not 32 bit BGRA";
++        else
++            data = CFDataCreate(NULL, base, rowBytes * height);
++    }
++
++    IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
++
++    if (refusal != NULL && !reported) {
++        reported = YES;
++        NSLog(@"CALayer: an IOSurface of %zux%zu %s and is not drawn", width,
++              height, refusal);
++    }
++
++    if (data == NULL)
++        return NULL;
++
++    CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
++    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
++
++    CGImageRef image = CGImageCreate(width, height, 8, 32, rowBytes, colorSpace,
++                                     kLayerBitmapInfo, provider, NULL, false,
++                                     kCGRenderingIntentDefault);
++
++    CGColorSpaceRelease(colorSpace);
++    CGDataProviderRelease(provider);
++    CFRelease(data);
++
++    return image;
++}
++
++// Returns a +1 image of a layer's contents, NULL if they cannot be shown.
++static CGImageRef copyContentsImage(id contents) {
++    static BOOL reported = NO;
++
++    if ([contents isKindOfClass: NSClassFromString(@"O2Image")])
++        return CGImageRetain((CGImageRef) contents);
++
++    if (CFGetTypeID((CFTypeRef) contents) == IOSurfaceGetTypeID())
++        return createImageFromSurface((IOSurfaceRef) contents);
++
++    if (!reported) {
++        reported = YES;
++        NSLog(@"CALayer: contents of class %@ cannot be drawn",
++              [contents class]);
++    }
++
++    return NULL;
++}
++
++// Onyx2D does not apply the context's alpha when it draws an image.
++static CGImageRef createImageWithAlpha(CGImageRef image, CGFloat alpha) {
++    size_t width = CGImageGetWidth(image);
++    size_t height = CGImageGetHeight(image);
++    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
++    CGContextRef bitmap = CGBitmapContextCreate(
++            NULL, width, height, 8, width * 4, colorSpace, kLayerBitmapInfo);
++
++    CGColorSpaceRelease(colorSpace);
++
++    if (bitmap == NULL)
++        return NULL;
++
++    CGContextDrawImage(bitmap, CGRectMake(0, 0, width, height), image);
++
++    uint8_t *bytes = CGBitmapContextGetData(bitmap);
++    size_t length = CGBitmapContextGetBytesPerRow(bitmap) * height;
++    unsigned int factor = alpha * 256;
++
++    for (size_t i = 0; i < length; i++)
++        bytes[i] = (bytes[i] * factor) >> 8;
++
++    CGImageRef result = CGBitmapContextCreateImage(bitmap);
++
++    CGContextRelease(bitmap);
++
++    return result;
++}
++
++// Where an image of the given size in points lands. "top" is the visual top, so it depends on
++// whether y grows downwards.
++static CGRect contentsDestination(NSString *gravity, CGRect bounds, CGSize size,
++                                  BOOL flipped)
++{
++    CGRect result;
++    BOOL left = NO, right = NO, top = NO, bottom = NO;
++
++    if ([gravity isEqualToString: kCAGravityResizeAspect] ||
++        [gravity isEqualToString: kCAGravityResizeAspectFill]) {
++        CGFloat horizontal = bounds.size.width / size.width;
++        CGFloat vertical = bounds.size.height / size.height;
++        CGFloat scale = [gravity isEqualToString: kCAGravityResizeAspect]
++                                ? MIN(horizontal, vertical)
++                                : MAX(horizontal, vertical);
++
++        size.width *= scale;
++        size.height *= scale;
++    } else if ([gravity isEqualToString: kCAGravityTopLeft])
++        top = left = YES;
++    else if ([gravity isEqualToString: kCAGravityTopRight])
++        top = right = YES;
++    else if ([gravity isEqualToString: kCAGravityBottomLeft])
++        bottom = left = YES;
++    else if ([gravity isEqualToString: kCAGravityBottomRight])
++        bottom = right = YES;
++    else if ([gravity isEqualToString: kCAGravityTop])
++        top = YES;
++    else if ([gravity isEqualToString: kCAGravityBottom])
++        bottom = YES;
++    else if ([gravity isEqualToString: kCAGravityLeft])
++        left = YES;
++    else if ([gravity isEqualToString: kCAGravityRight])
++        right = YES;
++    else if (![gravity isEqualToString: kCAGravityCenter])
++        return bounds;
++
++    result.size = size;
++
++    if (left)
++        result.origin.x = bounds.origin.x;
++    else if (right)
++        result.origin.x = CGRectGetMaxX(bounds) - size.width;
++    else
++        result.origin.x = CGRectGetMidX(bounds) - size.width / 2;
++
++    if ((top && flipped) || (bottom && !flipped))
++        result.origin.y = bounds.origin.y;
++    else if (top || bottom)
++        result.origin.y = CGRectGetMaxY(bounds) - size.height;
++    else
++        result.origin.y = CGRectGetMidY(bounds) - size.height / 2;
++
++    return result;
++}
++// END_CALAYER_CONTENTS_IMAGE
++
++// The 2D affine part of a layer transform.
++static CGAffineTransform affineTransform(CATransform3D t) {
++    return CGAffineTransformMake(t.m11, t.m12, t.m21, t.m22, t.m41, t.m42);
++}
++
+ @implementation CALayer
+ 
++// START_CALAYER_CHANGE_NOTIFICATION
++// Whoever presents the tree has to hear of every change that alters pixels, at any depth. The nearest
++// observer upwards covers the changed region most tightly.
++- (void) _didChange {
++    for (CALayer *layer = self; layer != nil; layer = layer->_superlayer) {
++        if (layer->_displayObserver != nil) {
++            [layer->_displayObserver _layerTreeDidChange];
++            return;
++        }
++    }
++}
++
++// not retained: the observer clears it before it goes away
++- (void) _setDisplayObserver: (id) observer {
++    _displayObserver = observer;
++}
++// END_CALAYER_CHANGE_NOTIFICATION
++
+ + layer {
+     return [[[self alloc] init] autorelease];
+ }
+@@ -60,15 +258,27 @@ NSString *const kCAContentsFormatGray8Uint = @"Gray8";
+     return _sublayers;
+ }
+ 
++// START_CALAYER_SUBLAYER_LIST
+ - (void) setSublayers: (NSArray *) sublayers {
+-    sublayers = [sublayers copy];
+-    [_sublayers release];
+-    _sublayers = sublayers;
++    NSArray *old = _sublayers;
++
++    _sublayers = sublayers != nil ? [sublayers copy] : [NSArray new];
++
++    for (CALayer *child in old) {
++        if ([_sublayers indexOfObjectIdenticalTo: child] == NSNotFound) {
++            child->_superlayer = nil;
++            [child _setContext: nil];
++        }
++    }
++    [old release];
++
+     [_sublayers makeObjectsPerformSelector: @selector(_setSuperLayer:)
+                                 withObject: self];
+     [_sublayers makeObjectsPerformSelector: @selector(_setContext:)
+                                 withObject: _context];
++    [self _didChange];
+ }
++// END_CALAYER_SUBLAYER_LIST
+ 
+ - (id<CALayerDelegate>) delegate {
+     return _delegate;
+@@ -83,7 +293,11 @@ NSString *const kCAContentsFormatGray8Uint = @"Gray8";
+ }
+ 
+ - (void) setAnchorPoint: (CGPoint) value {
++    if (CGPointEqualToPoint(_anchorPoint, value))
++        return;
++
+     _anchorPoint = value;
++    [self _didChange];
+ }
+ 
+ - (CGPoint) position {
+@@ -100,7 +314,11 @@ NSString *const kCAContentsFormatGray8Uint = @"Gray8";
+             [self addAnimation: action forKey: @"position"];
+     }
+ 
++    if (CGPointEqualToPoint(_position, value))
++        return;
++
+     _position = value;
++    [self _didChange];
+ }
+ 
+ - (CGRect) bounds {
+@@ -117,8 +335,60 @@ NSString *const kCAContentsFormatGray8Uint = @"Gray8";
+             [self addAnimation: action forKey: @"bounds"];
+     }
+ 
++    if (CGRectEqualToRect(_bounds, value))
++        return;
++
++    CGSize delta = CGSizeMake(value.size.width - _bounds.size.width,
++                              value.size.height - _bounds.size.height);
++
+     _bounds = value;
++
++    if (delta.width != 0 || delta.height != 0)
++        for (CALayer *child in _sublayers)
++            [child _resizeWithSuperlayerSizeDelta: delta];
++
++    [self _didChange];
++}
++
++// START_CALAYER_AUTORESIZE
++// The size change of the superlayer is shared equally by the flexible parts of each axis.
++static void autoresizeSpan(CGFloat *origin, CGFloat *size, CGFloat delta,
++                           BOOL minMargin, BOOL sizable, BOOL maxMargin)
++{
++    int shares = minMargin + sizable + maxMargin;
++
++    if (shares == 0)
++        return;
++
++    if (minMargin)
++        *origin += delta / shares;
++    if (sizable)
++        *size += delta / shares;
++}
++
++- (void) _resizeWithSuperlayerSizeDelta: (CGSize) delta {
++    unsigned int mask = _autoresizingMask;
++
++    if (mask == kCALayerNotSizable)
++        return;
++
++    CGRect frame = [self frame];
++
++    autoresizeSpan(&frame.origin.x, &frame.size.width, delta.width,
++                   (mask & kCALayerMinXMargin) != 0,
++                   (mask & kCALayerWidthSizable) != 0,
++                   (mask & kCALayerMaxXMargin) != 0);
++    autoresizeSpan(&frame.origin.y, &frame.size.height, delta.height,
++                   (mask & kCALayerMinYMargin) != 0,
++                   (mask & kCALayerHeightSizable) != 0,
++                   (mask & kCALayerMaxYMargin) != 0);
++
++    [CATransaction begin];
++    [CATransaction setDisableActions: YES];
++    [self setFrame: frame];
++    [CATransaction commit];
+ }
++// END_CALAYER_AUTORESIZE
+ 
+ - (CGRect) frame {
+     CGRect result;
+@@ -160,7 +430,11 @@ NSString *const kCAContentsFormatGray8Uint = @"Gray8";
+             [self addAnimation: action forKey: @"opacity"];
+     }
+ 
++    if (_opacity == value)
++        return;
++
+     _opacity = value;
++    [self _didChange];
+ }
+ 
+ - (BOOL) opaque {
+@@ -179,8 +453,130 @@ NSString *const kCAContentsFormatGray8Uint = @"Gray8";
+     value = [value retain];
+     [_contents release];
+     _contents = value;
++    [self _didChange];
++}
++
++- (void) setContentsChanged {
++    [self _didChange];
++}
++
++// START_CALAYER_DRAWING_ACCESSORS
++- (CGColorRef) backgroundColor {
++    return _backgroundColor;
++}
++
++- (void) setBackgroundColor: (CGColorRef) value {
++    if (value == _backgroundColor)
++        return;
++
++    CGColorRetain(value);
++    CGColorRelease(_backgroundColor);
++    _backgroundColor = value;
++    [self _didChange];
++}
++
++- (BOOL) isHidden {
++    return _hidden;
++}
++
++- (void) setHidden: (BOOL) value {
++    if (_hidden == value)
++        return;
++
++    _hidden = value;
++    [self _didChange];
++}
++
++- (BOOL) masksToBounds {
++    return _masksToBounds;
++}
++
++- (void) setMasksToBounds: (BOOL) value {
++    if (_masksToBounds == value)
++        return;
++
++    _masksToBounds = value;
++    [self _didChange];
++}
++
++- (BOOL) isGeometryFlipped {
++    return _geometryFlipped;
+ }
+ 
++- (void) setGeometryFlipped: (BOOL) value {
++    if (_geometryFlipped == value)
++        return;
++
++    _geometryFlipped = value;
++    [self _didChange];
++}
++
++- (CGFloat) contentsScale {
++    return _contentsScale;
++}
++
++- (void) setContentsScale: (CGFloat) value {
++    if (_contentsScale == value)
++        return;
++
++    _contentsScale = value;
++    [self _didChange];
++}
++
++- (CGRect) contentsRect {
++    return _contentsRect;
++}
++
++- (void) setContentsRect: (CGRect) value {
++    if (CGRectEqualToRect(_contentsRect, value))
++        return;
++
++    _contentsRect = value;
++    [self _didChange];
++}
++
++- (NSString *) contentsGravity {
++    return _contentsGravity;
++}
++
++- (void) setContentsGravity: (NSString *) value {
++    value = [value copy];
++    [_contentsGravity release];
++    _contentsGravity = value;
++    [self _didChange];
++}
++
++- (NSString *) name {
++    return _name;
++}
++
++- (void) setName: (NSString *) value {
++    value = [value copy];
++    [_name release];
++    _name = value;
++}
++
++- (unsigned int) autoresizingMask {
++    return _autoresizingMask;
++}
++
++- (void) setAutoresizingMask: (unsigned int) value {
++    _autoresizingMask = value;
++}
++
++- (unsigned int) edgeAntialiasingMask {
++    return _edgeAntialiasingMask;
++}
++
++- (void) setEdgeAntialiasingMask: (unsigned int) value {
++    _edgeAntialiasingMask = value;
++}
++
++- (BOOL) isOpaque {
++    return _opaque;
++}
++// END_CALAYER_DRAWING_ACCESSORS
++
+ - (CATransform3D) transform {
+     return _transform;
+ }
+@@ -195,6 +591,7 @@ NSString *const kCAContentsFormatGray8Uint = @"Gray8";
+ 
+ - (void) setSublayerTransform: (CATransform3D) value {
+     _sublayerTransform = value;
++    [self _didChange];
+ }
+ 
+ - (NSString *) minificationFilter {
+@@ -232,11 +629,21 @@ NSString *const kCAContentsFormatGray8Uint = @"Gray8";
+     _minificationFilter = kCAFilterLinear;
+     _magnificationFilter = kCAFilterLinear;
+     _animations = [[NSMutableDictionary alloc] init];
++    _contentsGravity = [kCAGravityResize copy];
++    _contentsRect = CGRectMake(0, 0, 1, 1);
++    _contentsScale = 1.0;
+     return self;
+ }
+ 
+ - (void) dealloc {
++    for (CALayer *child in _sublayers)
++        child->_superlayer = nil;
+     [_sublayers release];
++    [_contents release];
++    CGColorRelease(_backgroundColor);
++    [_contentsGravity release];
++    [_name release];
++    [_textureId release];
+     [_animations release];
+     [_minificationFilter release];
+     [_magnificationFilter release];
+@@ -254,21 +661,71 @@ NSString *const kCAContentsFormatGray8Uint = @"Gray8";
+     [layers release];
+ }
+ 
++// START_CALAYER_SUBLAYER_EDITS
++// Adding a layer that already has a superlayer moves it. nil is ignored: a class this framework
++// only stubs out answers nil to +alloc.
++- (void) insertSublayer: (CALayer *) layer atIndex: (unsigned) index {
++    if (layer == nil || layer == self)
++        return;
++
++    [[layer retain] autorelease];
++    if (layer->_superlayer != nil)
++        [layer removeFromSuperlayer];
++
++    NSMutableArray *layers = [_sublayers mutableCopy];
++
++    [layers insertObject: layer atIndex: MIN((NSUInteger) index, [layers count])];
++    [self setSublayers: layers];
++    [layers release];
++}
++
+ - (void) addSublayer: (CALayer *) layer {
+-    [self setSublayers: [_sublayers arrayByAddingObject: layer]];
++    [self insertSublayer: layer atIndex: UINT_MAX];
++}
++
++- (void) _insertSublayer: (CALayer *) layer
++              nextTo: (CALayer *) sibling
++              offset: (unsigned) offset
++{
++    if (layer == nil || layer == sibling)
++        return;
++
++    [[layer retain] autorelease];
++    if (layer->_superlayer != nil)
++        [layer removeFromSuperlayer];
++
++    NSUInteger index = [_sublayers indexOfObjectIdenticalTo: sibling];
++
++    [self insertSublayer: layer
++                 atIndex: index == NSNotFound ? UINT_MAX
++                                              : (unsigned) index + offset];
++}
++
++- (void) insertSublayer: (CALayer *) layer above: (CALayer *) sibling {
++    [self _insertSublayer: layer nextTo: sibling offset: 1];
++}
++
++- (void) insertSublayer: (CALayer *) layer below: (CALayer *) sibling {
++    [self _insertSublayer: layer nextTo: sibling offset: 0];
+ }
+ 
+ - (void) replaceSublayer: (CALayer *) layer with: (CALayer *) other {
+-    NSMutableArray *layers = [_sublayers mutableCopy];
+-    NSUInteger index = [_sublayers indexOfObjectIdenticalTo: layer];
++    if (other == nil || other == layer ||
++        [_sublayers indexOfObjectIdenticalTo: layer] == NSNotFound)
++        return;
+ 
+-    [layers replaceObjectAtIndex: index withObject: other];
++    [[other retain] autorelease];
++    if (other->_superlayer != nil)
++        [other removeFromSuperlayer];
+ 
++    NSMutableArray *layers = [_sublayers mutableCopy];
++
++    [layers replaceObjectAtIndex: [layers indexOfObjectIdenticalTo: layer]
++                      withObject: other];
+     [self setSublayers: layers];
+     [layers release];
+-
+-    layer->_superlayer = nil;
+ }
++// END_CALAYER_SUBLAYER_EDITS
+ 
+ - (void) display {
+     if ([_delegate respondsToSelector: @selector(displayLayer:)])
+@@ -286,6 +743,10 @@ NSString *const kCAContentsFormatGray8Uint = @"Gray8";
+ }
+ 
+ - (void) displayIfNeeded {
++    if (_needsDisplay) {
++        _needsDisplay = NO;
++        [self display];
++    }
+ }
+ 
+ - (void) drawInContext: (CGContextRef) context {
+@@ -298,6 +759,8 @@ NSString *const kCAContentsFormatGray8Uint = @"Gray8";
+ }
+ 
+ - (void) removeFromSuperlayer {
++    // the superlayer's array may hold the only reference
++    [[self retain] autorelease];
+     [_superlayer _removeSublayer: self];
+     _superlayer = nil;
+     [self _setContext: nil];
+@@ -305,11 +768,166 @@ NSString *const kCAContentsFormatGray8Uint = @"Gray8";
+ 
+ - (void) setNeedsDisplay {
+     _needsDisplay = YES;
++    [self _didChange];
+ }
+ 
+ - (void) setNeedsDisplayInRect: (CGRect) rect {
+     _needsDisplay = YES;
++    [self _didChange];
++}
++
++// START_CALAYER_SOFTWARE_RENDER
++// CPU compositing, for windows that have no GL surface for a layer tree. The context's user space is
++// the bounds space of this layer; flipped says that its y axis points down on screen. CA keeps
++// contents upright whatever the geometry, so there an image has to be counter-flipped.
++- (void) _drawImage: (CGImageRef) image
++          inContext: (CGContextRef) context
++            flipped: (BOOL) flipped
++              alpha: (CGFloat) alpha
++{
++    CGImageRef cropped = NULL, faded = NULL;
++
++    if (!CGRectEqualToRect(_contentsRect, CGRectMake(0, 0, 1, 1))) {
++        size_t width = CGImageGetWidth(image);
++        size_t height = CGImageGetHeight(image);
++
++        // unit coordinates from the top left corner of the image
++        cropped = CGImageCreateWithImageInRect(
++                image, CGRectMake(_contentsRect.origin.x * width,
++                                  _contentsRect.origin.y * height,
++                                  _contentsRect.size.width * width,
++                                  _contentsRect.size.height * height));
++        if (cropped == NULL)
++            return;
++        image = cropped;
++    }
++
++    if (alpha < 1) {
++        faded = createImageWithAlpha(image, alpha);
++        if (faded != NULL)
++            image = faded;
++    }
++
++    CGFloat scale = _contentsScale > 0 ? _contentsScale : 1;
++    CGSize size = CGSizeMake(CGImageGetWidth(image) / scale,
++                             CGImageGetHeight(image) / scale);
++
++    if (size.width > 0 && size.height > 0) {
++        CGRect rect = contentsDestination(_contentsGravity, _bounds, size,
++                                          flipped);
++
++        CGContextSaveGState(context);
++        if (flipped) {
++            CGContextTranslateCTM(context, 0,
++                                  2 * rect.origin.y + rect.size.height);
++            CGContextScaleCTM(context, 1, -1);
++        }
++        CGContextDrawImage(context, rect, image);
++        CGContextRestoreGState(context);
++    }
++
++    CGImageRelease(faded);
++    CGImageRelease(cropped);
++}
++
++- (void) _renderInContext: (CGContextRef) context
++                  flipped: (BOOL) flipped
++                    alpha: (CGFloat) alpha
++{
++    if (_hidden)
++        return;
++
++    alpha *= MIN(MAX(_opacity, 0), 1);
++    if (alpha <= 0)
++        return;
++
++    [self displayIfNeeded];
++
++    CGContextSaveGState(context);
++    if (_masksToBounds)
++        CGContextClipToRect(context, _bounds);
++
++    if (_backgroundColor != NULL) {
++        CGContextSaveGState(context);
++        CGContextSetFillColorWithColor(context, _backgroundColor);
++        CGContextSetAlpha(context,
++                          CGColorGetAlpha(_backgroundColor) * alpha);
++        CGContextFillRect(context, _bounds);
++        CGContextRestoreGState(context);
++    }
++
++    CGContextSaveGState(context);
++    if (_contents == nil)
++        [self drawInContext: context];
++    else {
++        CGImageRef image = copyContentsImage(_contents);
++
++        if (image != NULL) {
++            [self _drawImage: image
++                   inContext: context
++                     flipped: flipped
++                       alpha: alpha];
++            CGImageRelease(image);
++        }
++    }
++    CGContextRestoreGState(context);
++
++    for (CALayer *child in _sublayers) {
++        CGContextSaveGState(context);
++        [child _applyGeometryInContext: context superlayer: self];
++        [child _renderInContext: context
++                        flipped: flipped != child->_geometryFlipped
++                          alpha: alpha];
++        CGContextRestoreGState(context);
++    }
++
++    CGContextRestoreGState(context);
++}
++
++// Takes the context from the superlayer's bounds space to this layer's.
++- (void) _applyGeometryInContext: (CGContextRef) context
++                      superlayer: (CALayer *) superlayer
++{
++    CGAffineTransform sublayerTransform =
++            affineTransform(superlayer->_sublayerTransform);
++
++    if (!CGAffineTransformIsIdentity(sublayerTransform)) {
++        // applied about the anchor point of the superlayer
++        CGRect bounds = superlayer->_bounds;
++        CGFloat x = bounds.origin.x +
++                    superlayer->_anchorPoint.x * bounds.size.width;
++        CGFloat y = bounds.origin.y +
++                    superlayer->_anchorPoint.y * bounds.size.height;
++
++        CGContextTranslateCTM(context, x, y);
++        CGContextConcatCTM(context, sublayerTransform);
++        CGContextTranslateCTM(context, -x, -y);
++    }
++
++    CGContextTranslateCTM(context, _position.x, _position.y);
++    CGContextConcatCTM(context, affineTransform(_transform));
++    CGContextTranslateCTM(
++            context, -_bounds.origin.x - _anchorPoint.x * _bounds.size.width,
++            -_bounds.origin.y - _anchorPoint.y * _bounds.size.height);
++
++    if (_geometryFlipped) {
++        CGContextTranslateCTM(context, 0,
++                              2 * _bounds.origin.y + _bounds.size.height);
++        CGContextScaleCTM(context, 1, -1);
++    }
++}
++
++// The caller has set up the context for this layer's own bounds space, including its flipping.
++- (void) _renderContentsInContext: (CGContextRef) context
++                          flipped: (BOOL) flipped
++{
++    [self _renderInContext: context flipped: flipped alpha: 1];
++}
++
++- (void) renderInContext: (CGContextRef) context {
++    [self _renderContentsInContext: context flipped: NO];
+ }
++// END_CALAYER_SOFTWARE_RENDER
+ 
+ - (void) addAnimation: (CAAnimation *) animation forKey: (NSString *) key {
+     if (_context == nil)
+@@ -342,6 +960,10 @@ NSString *const kCAContentsFormatGray8Uint = @"Gray8";
+         return [NSValue valueWithRect: _bounds];
+     if ([key isEqualToString: @"frame"])
+         return [NSValue valueWithRect: [self frame]];
++    if ([key isEqualToString: @"position"])
++        return [NSValue valueWithPoint: _position];
++    if ([key isEqualToString: @"anchorPoint"])
++        return [NSValue valueWithPoint: _anchorPoint];
+ 
+     return [super valueForKey: key];
+ }
+diff --git a/QuartzCore/CMakeLists.txt b/QuartzCore/CMakeLists.txt
+index bc12fb7..ec4a8fd 100644
+--- a/QuartzCore/CMakeLists.txt
++++ b/QuartzCore/CMakeLists.txt
+@@ -100,6 +100,7 @@ add_framework(QuartzCore
+ 		Onyx2D
+ 		OpenGL
+ 		CoreGraphics
++		IOSurface
+ 		Metal_private
+ 		${QUARTZCORE_LINK_INDIUM_PRIVATE}
+ 		cxx
+diff --git a/QuartzCore/include/QuartzCore/CALayer.h b/QuartzCore/include/QuartzCore/CALayer.h
+index 49b0348..b7bec93 100644
+--- a/QuartzCore/include/QuartzCore/CALayer.h
++++ b/QuartzCore/include/QuartzCore/CALayer.h
+@@ -78,6 +78,19 @@ CA_EXPORT NSString *const kCAContentsFormatGray8Uint;
+     BOOL _needsDisplay;
+     NSMutableDictionary *_animations;
+     NSNumber *_textureId;
++    // START_CALAYER_DRAWING_STATE
++    CGColorRef _backgroundColor;
++    NSString *_contentsGravity;
++    NSString *_name;
++    CGRect _contentsRect;
++    CGFloat _contentsScale;
++    unsigned int _autoresizingMask;
++    unsigned int _edgeAntialiasingMask;
++    BOOL _hidden;
++    BOOL _masksToBounds;
++    BOOL _geometryFlipped;
++    id _displayObserver;
++    // END_CALAYER_DRAWING_STATE
+ }
+ 
+ + layer;
+@@ -98,9 +111,30 @@ CA_EXPORT NSString *const kCAContentsFormatGray8Uint;
+ @property(copy) NSString *minificationFilter;
+ @property(copy) NSString *magnificationFilter;
+ 
++// START_CALAYER_DRAWING_PROPERTIES
++@property CGColorRef backgroundColor;
++@property(getter=isHidden) BOOL hidden;
++@property BOOL masksToBounds;
++@property(getter=isGeometryFlipped) BOOL geometryFlipped;
++@property CGFloat contentsScale;
++@property CGRect contentsRect;
++@property(copy) NSString *contentsGravity;
++@property(copy) NSString *name;
++@property unsigned int autoresizingMask;
++@property unsigned int edgeAntialiasingMask;
++
++- (BOOL) isOpaque;
++// The contents object is the same but its pixels changed (an IOSurface).
++- (void) setContentsChanged;
++- (void) renderInContext: (CGContextRef) context;
++// END_CALAYER_DRAWING_PROPERTIES
++
+ - init;
+ 
+ - (void) addSublayer: (CALayer *) layer;
++- (void) insertSublayer: (CALayer *) layer atIndex: (unsigned) index;
++- (void) insertSublayer: (CALayer *) layer above: (CALayer *) sibling;
++- (void) insertSublayer: (CALayer *) layer below: (CALayer *) sibling;
+ - (void) replaceSublayer: (CALayer *) layer with: (CALayer *) other;
+ - (void) display;
+ - (void) displayIfNeeded;

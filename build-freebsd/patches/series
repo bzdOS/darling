@@ -297,3 +297,17 @@ xnu xnu-socket-address-copyout.patch
 # second failed with EINVAL, and recvfrom passed the flags of the caller instead of the translated ones, so
 # MSG_DONTWAIT blocked. Applies after xnu-guest-syscall-wrapper-args.patch and xnu-socket-address-copyout.patch.
 xnu xnu-pselect-timeout-recvfrom-flags.patch
+# cocotron-quartzcore-context-lazy-gl.patch: a layer context made GL objects for windows that have no
+# GL subwindow.
+cocotron cocotron-quartzcore-context-lazy-gl.patch
+# cocotron-quartzcore-layer-software-render.patch: layer contents reached a screen only through GL; keep
+# the drawing state and render a tree into a CGContext.
+cocotron cocotron-quartzcore-layer-software-render.patch
+# cocotron-appkit-software-layers.patch: composite layer trees into the window where there is no GL
+# subwindow. Applies after cocotron-quartzcore-layer-software-render.patch.
+cocotron cocotron-appkit-software-layers.patch
+# cocotron-wayland-buffer-fd.patch: a window buffer without a file closed descriptor 0.
+cocotron cocotron-wayland-buffer-fd.patch
+# cocotron-wayland-window-abstract-methods.patch: CGWindow methods the Wayland window left to raise.
+# Applies after cocotron-wayland-buffer-fd.patch.
+cocotron cocotron-wayland-window-abstract-methods.patch

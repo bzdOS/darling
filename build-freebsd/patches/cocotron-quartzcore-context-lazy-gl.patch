@@ -1,0 +1,149 @@
+CALayerContext: create GL objects only when there is a subwindow
+
+-initWithFrame: made a pixel format, a CGL context and a CARenderer at once, also for a window whose
+backend has no GL subwindow and answers nil to -createSubWindowWithFrame:. Those layer trees are now
+composited by AppKit, so the context makes its GL objects when the first real subwindow is set and
+every use of them is guarded. CAMetalLayerInternal is looked up by name, so that a build without the
+Metal files links.
+
+diff --git a/QuartzCore/CALayerContext.m b/QuartzCore/CALayerContext.m
+index 5dce8c5..63900e8 100644
+--- a/QuartzCore/CALayerContext.m
++++ b/QuartzCore/CALayerContext.m
+@@ -12,6 +12,16 @@
+ @synthesize glContext = _glContext;
+ 
+ - initWithFrame: (CGRect) rect {
++    _frame = rect;
++
++    return self;
++}
++
++// START_LAZY_GL
++// GL objects exist only once there is a subwindow to draw into. A window system backend without GL
++// subwindows answers nil to -createSubWindowWithFrame:, so its contexts never touch GL and AppKit
++// composites those layer trees itself.
++- (BOOL) _prepareGL {
+     CGLError error;
+ 
+     CGLPixelFormatAttribute attributes[1] = {
+@@ -19,27 +29,35 @@
+     };
+     GLint numberOfVirtualScreens;
+ 
++    if (_glContext != NULL)
++        return YES;
++
+     CGLChoosePixelFormat(attributes, &_pixelFormat, &numberOfVirtualScreens);
+ 
+     if ((error = CGLCreateContext(_pixelFormat, NULL, &_glContext)) !=
+-        kCGLNoError)
++        kCGLNoError) {
+         NSLog(@"CGLCreateContext failed with %d in %s %d", error, __FILE__,
+               __LINE__);
+-
+-    _frame = rect;
++        _glContext = NULL;
++        return NO;
++    }
+ 
+     _renderer = [[CARenderer rendererWithCGLContext: _glContext
+                                             options: nil] retain];
++    [_renderer setLayer: _layer];
+ 
+-    return self;
++    return YES;
+ }
++// END_LAZY_GL
+ 
+ - (void) dealloc {
+     [_timer invalidate];
+     [_timer release];
+     [_renderer release];
+-    CGLReleaseContext(_glContext);
+-    CGLDestroyWindow(_cglWindow);
++    if (_glContext != NULL)
++        CGLReleaseContext(_glContext);
++    if (_cglWindow != NULL)
++        CGLDestroyWindow(_cglWindow);
+     [_subwindow release];
+     [_layer release];
+     [super dealloc];
+@@ -65,16 +83,21 @@
+ 
+     if (_cglWindow) {
+         CGLDestroyWindow(_cglWindow);
++        _cglWindow = NULL;
+     }
+ 
+     _subwindow = [subwindow retain];
+-    _cglWindow = CGLGetWindow([_subwindow nativeWindow]);
++    if (_subwindow != nil && [self _prepareGL])
++        _cglWindow = CGLGetWindow([_subwindow nativeWindow]);
+ 
+     [_subwindow show];
+ 
+     [oldSubwindow release];
+ 
+     [_subwindow setFrame: _frame];
++
++    if (_cglWindow != NULL && _timerWanted)
++        [self startTimerIfNeeded];
+ }
+ 
+ - (void) invalidate {
+@@ -94,6 +117,9 @@
+ }
+ 
+ - (void) renderLayer: (CALayer *) layer {
++    if (_cglWindow == NULL)
++        return;
++
+     CGLContextMakeCurrentAndAttachToWindow(_glContext, _cglWindow);
+ 
+     glEnable(GL_DEPTH_TEST);
+@@ -121,7 +147,9 @@
+     [self assignTextureIdsToLayerTree: layer];
+ 
+     // this is where the Metal layer renders to an internal texture for us to use
+-    if ([[layer class] isSubclassOfClass: [CAMetalLayerInternal class]]) {
++    // The class is looked up by name: it is not part of a build without Metal.
++    Class metalLayer = NSClassFromString(@"CAMetalLayerInternal");
++    if (metalLayer != Nil && [layer isKindOfClass: metalLayer]) {
+         CAMetalLayerInternal* mtl = (CAMetalLayerInternal*)layer;
+         [mtl prepareRender];
+     }
+@@ -142,7 +170,10 @@
+ }
+ 
+ - (void) startTimerIfNeeded {
+-    if (_timer == nil)
++    // without a surface there is nothing a frame could be drawn on
++    _timerWanted = YES;
++
++    if (_timer == nil && _cglWindow != NULL)
+         _timer = [[NSTimer scheduledTimerWithTimeInterval: 1.0 / 60.0
+                                                    target: self
+                                                  selector: @selector(timer:)
+@@ -155,7 +186,8 @@
+ }
+ 
+ - (void) flush {
+-    CGLFlushDrawable(_glContext);
++    if (_cglWindow != NULL)
++        CGLFlushDrawable(_glContext);
+ }
+ 
+ @end
+diff --git a/QuartzCore/include/QuartzCore/CALayerContext.h b/QuartzCore/include/QuartzCore/CALayerContext.h
+index e4b0c34..91d9dbd 100644
+--- a/QuartzCore/include/QuartzCore/CALayerContext.h
++++ b/QuartzCore/include/QuartzCore/CALayerContext.h
+@@ -15,6 +15,7 @@
+     NSMutableArray *_deleteTextureIds;
+ 
+     NSTimer *_timer;
++    BOOL _timerWanted;
+     CGSubWindow* _subwindow;
+     void* _cglWindow;
+ }

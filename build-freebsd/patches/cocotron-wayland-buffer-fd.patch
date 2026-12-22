@@ -1,0 +1,23 @@
+Wayland: do not close descriptor 0 when a window buffer has no file
+
+The buffers of a WaylandWindow start zeroed, and teardown closes every shmFd that is not -1, so a
+buffer that never got a file closed descriptor 0 of the process. The descriptors now start as -1,
+before any path that can release the window.
+
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index 10da243..815bf1f 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -158,6 +158,12 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+ @implementation WaylandWindow
+ 
+ - (instancetype) initWithDelegate: (NSWindow *) delegate {
++    /* The ivars start as zero and 0 is a real descriptor: without this a
++     * teardown of a buffer that never got a file would close(0). Has to
++     * precede every path that releases self. */
++    for (int i = 0; i < WAYLAND_WINDOW_BUFFER_COUNT; i++)
++        _buffers[i].shmFd = -1;
++
+     _delegate = delegate;
+     _level = [delegate level];
+     _styleMask = [delegate styleMask];

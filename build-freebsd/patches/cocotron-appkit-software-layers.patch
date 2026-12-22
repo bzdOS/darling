@@ -1,0 +1,363 @@
+NSView: composite layer trees in software where there is no GL subwindow
+
+A layer tree was shown only through a GL subwindow. A platform window that cannot make one (it
+answers nil to -createSubWindowWithFrame:) showed nothing of a layer-backed or layer-hosting view.
+For such windows the trees are now drawn into the window's backing context at the end of the
+outermost display pass, before the flush, and a layer change outside a display pass marks the view
+for display on the main thread. Sublayers follow the order of the subviews, and backing layers take
+flippedness, hidden and clipping from their view. Windows with GL subwindows keep the GL path.
+
+Needs the CALayer software rendering patch.
+
+diff --git a/AppKit/NSView.m b/AppKit/NSView.m
+index 7faa3c6..0f765b9 100644
+--- a/AppKit/NSView.m
++++ b/AppKit/NSView.m
+@@ -66,8 +66,51 @@ const NSViewFullScreenModeOptionKey NSFullScreenModeApplicationPresentationOptio
+ - (CGAffineTransform) transformToWindow;
+ - (CGAffineTransform) transformToLayer;
+ - (void) _trackingAreasChanged;
++- (void) _layerTreeDidChange;
++- (void) _compositeLayersInRect: (NSRect) rect;
++- (void) _compositeLayerTreesInContext: (CGContextRef) context;
++- (void) _syncLayerGeometry;
++- (void) _displayViewTreeRect: (NSRect) rect;
+ @end
+ 
++@interface NSView () {
++    BOOL _layerPresentScheduled;
++}
++@end
++
++@interface CALayer (NSViewSoftwareLayers)
++- (void) _setDisplayObserver: (id) observer;
++- (void) _renderContentsInContext: (CGContextRef) context
++                          flipped: (BOOL) flipped;
++@end
++
++// START_NSVIEW_SOFTWARE_LAYERS_STATE
++// A platform window that cannot make a GL subwindow (the Wayland one) has no surface a layer tree
++// could be rendered onto. There the tree is composited by the CPU into the backing context of the
++// window at the end of the outermost display pass.
++static int softwareDisplayDepth = 0;
++// set while the display pass itself changes layers, which is not a reason to display again
++static BOOL ignoreLayerChanges = NO;
++// until a view has a layer there is nothing to composite and display stays as it is
++static BOOL layersInUse = NO;
++
++static BOOL windowNeedsSoftwareLayers(NSWindow *window) {
++    static int answer = -1;
++
++    if (answer < 0) {
++        CGWindow *platformWindow = [window platformWindow];
++
++        if (platformWindow == nil)
++            return NO;
++        answer = [platformWindow
++                         createSubWindowWithFrame: CGRectMake(0, 0, 1, 1)] ==
++                 nil;
++    }
++
++    return answer;
++}
++// END_NSVIEW_SOFTWARE_LAYERS_STATE
++
+ @implementation NSView
+ 
+ @synthesize identifier = _identifier;
+@@ -454,6 +497,7 @@ typedef struct __VFlags {
+     if (_rectsBeingRedrawn != NULL) {
+         NSZoneFree(NULL, _rectsBeingRedrawn);
+     }
++    [_layer _setDisplayObserver: nil];
+     [_layer release];
+ 
+     [_layerContext invalidate];
+@@ -570,6 +614,20 @@ static inline void configureLayerGeometry(NSView *self) {
+         [layer setPosition: self->_frame.origin];
+ 
+     [layer setBounds: self->_bounds];
++
++    // START_NSVIEW_BACKING_LAYER_STATE
++    // The coordinate space of a backing layer is that of its view: flipped wherever the flipping of
++    // the view differs from that of its superview. A hosted layer belongs to the application.
++    if ([layer isKindOfClass: [NSViewBackingLayer class]]) {
++        BOOL flipped = [self isFlipped];
++
++        if ([layer superlayer] != nil)
++            flipped = flipped != [self->_superview isFlipped];
++        [layer setGeometryFlipped: flipped];
++        [layer setHidden: self->_isHidden];
++        [layer setMasksToBounds: self->_clipsToBounds];
++    }
++    // END_NSVIEW_BACKING_LAYER_STATE
+     [CATransaction commit];
+ }
+ 
+@@ -772,6 +830,8 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+ 
+     if (_isHidden != flag) {
+         invalidateTransform(self);
++        // a hosted layer is hidden with its view as well
++        [_layer setHidden: flag];
+         if ((_isHidden = flag)) {
+             id view = [_window firstResponder];
+ 
+@@ -1201,8 +1261,12 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+ 
+     [view viewDidMoveToSuperview];
+ 
+-    if (_wantsLayer)
++    // -setWantsLayer: does nothing for a view that had its layer before it was inserted, so such a
++    // layer has to be attached to the tree here.
++    if (_wantsLayer && ![view wantsLayer])
+         [view setWantsLayer: YES];
++    else if (_layer != nil)
++        [view _createLayersInTreeIfNeeded];
+ }
+ 
+ - (void) addSubview: (NSView *) view {
+@@ -1551,6 +1615,8 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+     NSWindow *window = [self window];
+ 
+     [self _deepResignFirstResponder];
++    if ([_layer superlayer] != nil)
++        [_layer removeFromSuperlayer];
+     [self _setSuperview: nil];
+     [self _setWindow: nil];
+ 
+@@ -1828,6 +1894,7 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+ }
+ 
+ - (void) _removeLayerFromSuperlayer {
++    [_layer _setDisplayObserver: nil];
+     [_layer removeFromSuperlayer];
+     [_layerContext invalidate];
+     [_layerContext release];
+@@ -1845,7 +1912,34 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+ }
+ 
+ - (void) _addLayerToSuperlayer {
+-    [[_superview layer] addSublayer: _layer];
++    CALayer *superlayer = [_superview layer];
++
++    // START_NSVIEW_SUBLAYER_ORDER
++    // sublayers keep the back to front order of the subviews
++    if (superlayer != nil && _layer != nil) {
++        NSArray *siblings = [_superview subviews];
++        NSUInteger i = [siblings indexOfObjectIdenticalTo: self];
++        CALayer *above = nil;
++
++        while (i != NSNotFound && above == nil && ++i < [siblings count]) {
++            CALayer *layer = [[siblings objectAtIndex: i] layer];
++
++            if ([layer superlayer] == superlayer)
++                above = layer;
++        }
++
++        if (above != nil)
++            [superlayer insertSublayer: _layer below: above];
++        else
++            [superlayer addSublayer: _layer];
++    }
++    // END_NSVIEW_SUBLAYER_ORDER
++
++    if (_layer != nil)
++        layersInUse = YES;
++    [_layer _setDisplayObserver: self];
++    if (_isHidden)
++        [_layer setHidden: YES];
+     [self _createLayerContextIfNeeded];
+ }
+ 
+@@ -1895,6 +1989,7 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+         if (!_wantsLayer) {
+             _wantsLayer = YES;
+             [self _createLayersInTreeIfNeeded];
++            [self setNeedsDisplay: YES];
+         }
+     }
+ }
+@@ -1919,16 +2014,111 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+             [_layer release];
+             _layer = nil;
+         } else {
++            [_layer _setDisplayObserver: nil];
+             [[_superview layer] replaceSublayer: _layer with: value];
+             [_layer release];
+             _layer = value;
++            [_layer _setDisplayObserver: self];
+         }
+ 
+         [_subviews
+                 makeObjectsPerformSelector: @selector(_addLayerToSuperlayer)];
++        [self setNeedsDisplay: YES];
+     }
+ }
+ 
++// START_NSVIEW_SOFTWARE_LAYERS
++// macOS brings layer geometry in line with the views when it commits, not when -setLayer: is called.
++// Doing it right before drawing lets sublayers that were added to a zero sized hosted layer follow
++// their autoresizing mask.
++- (void) _syncLayerGeometry {
++    configureLayerGeometry(self);
++
++    for (NSView *child in _subviews)
++        [child _syncLayerGeometry];
++}
++
++- (void) _compositeLayerTreesInContext: (CGContextRef) context {
++    if (_isHidden)
++        return;
++
++    // the topmost layer backed view draws the whole tree below it: the layers of layer backed
++    // subviews are sublayers of its layer
++    if (_layer != nil) {
++        [self _syncLayerGeometry];
++        [_layer _setDisplayObserver: self];
++
++        if ([_layer respondsToSelector: @selector
++                    (_renderContentsInContext:flipped:)]) {
++            CGContextSaveGState(context);
++            CGContextSetCTM(context, [self transformToWindow]);
++            CGContextClipToRect(context, [self visibleRect]);
++            [_layer _renderContentsInContext: context flipped: [self isFlipped]];
++            CGContextRestoreGState(context);
++        }
++        return;
++    }
++
++    for (NSView *child in _subviews)
++        [child _compositeLayerTreesInContext: context];
++}
++
++// Draws the layer trees of the window over what the views have just drawn inside rect.
++- (void) _compositeLayersInRect: (NSRect) rect {
++    NSView *top = self;
++
++    while ([top superview] != nil)
++        top = [top superview];
++
++    CGContextRef context = [[_window graphicsContext] graphicsPort];
++
++    if (context == NULL)
++        return;
++
++    CGContextSaveGState(context);
++    CGContextResetClip(context);
++    CGContextSetCTM(context, CGAffineTransformIdentity);
++    CGContextClipToRect(context, [self convertRect: rect toView: nil]);
++
++    BOOL ignored = ignoreLayerChanges;
++
++    ignoreLayerChanges = YES;
++    [top _compositeLayerTreesInContext: context];
++    ignoreLayerChanges = ignored;
++
++    CGContextRestoreGState(context);
++}
++
++- (void) _presentLayerTree {
++    _layerPresentScheduled = NO;
++
++    if (![_window isVisible] || !windowNeedsSoftwareLayers(_window))
++        return;
++
++    if (_superview != nil)
++        [_superview setNeedsDisplayInRect: _frame];
++    else
++        [self setNeedsDisplay: YES];
++}
++
++// The application changed a layer outside a display pass (new contents, new geometry): mark the
++// region and let the normal display cycle repaint, composite and flush it.
++- (void) _layerTreeDidChange {
++    if (ignoreLayerChanges || _layerPresentScheduled)
++        return;
++
++    _layerPresentScheduled = YES;
++    [self performSelectorOnMainThread: @selector(_presentLayerTree)
++                           withObject: nil
++                        waitUntilDone: NO
++                                modes: @[
++                                    NSDefaultRunLoopMode,
++                                    NSModalPanelRunLoopMode,
++                                    NSEventTrackingRunLoopMode
++                                ]];
++}
++// END_NSVIEW_SOFTWARE_LAYERS
++
+ - (NSViewLayerContentsPlacement) layerContentsPlacement {
+     return _layerContentsPlacement;
+ }
+@@ -2219,9 +2409,17 @@ static NSView *viewBeingPrinted = nil;
+     NSGraphicsContext *graphicsContext = [NSGraphicsContext currentContext];
+     CGContextRef context = [graphicsContext graphicsPort];
+ 
+-    if (viewBeingPrinted == nil && _layer != nil) {
++    // Where layers are composited by the CPU the contents of a hosted layer come from the
++    // application alone; what the view itself draws must not replace them.
++    if (viewBeingPrinted == nil && _layer != nil &&
++        ([_layer isKindOfClass: [NSViewBackingLayer class]] ||
++         !windowNeedsSoftwareLayers(_window))) {
+         CGImageRef image = CGBitmapContextCreateImage(context);
++        BOOL ignored = ignoreLayerChanges;
++
++        ignoreLayerChanges = YES;
+         [_layer setContents: image];
++        ignoreLayerChanges = ignored;
+         CGImageRelease(image);
+     }
+ 
+@@ -2443,6 +2641,41 @@ static NSView *viewBeingPrinted = nil;
+     if (NSIsEmptyRect(rect))
+         return;
+ 
++    // START_NSVIEW_SOFTWARE_DISPLAY
++    NSWindow *window = _window;
++
++    if (viewBeingPrinted != nil || window == nil || !layersInUse ||
++        !windowNeedsSoftwareLayers(window)) {
++        [self _displayViewTreeRect: rect];
++        return;
++    }
++
++    // the store of a backing layer is rebuilt from nothing on every draw
++    if (_layer != nil)
++        rect = visibleRect;
++
++    BOOL outermost = softwareDisplayDepth == 0;
++
++    // nothing may reach the screen before the layers are on top
++    if (outermost)
++        [window disableFlushWindow];
++    softwareDisplayDepth++;
++    @try {
++        [self _displayViewTreeRect: rect];
++        if (outermost)
++            [self _compositeLayersInRect: rect];
++    } @finally {
++        softwareDisplayDepth--;
++        if (outermost) {
++            [window enableFlushWindow];
++            [window flushWindow];
++        }
++    }
++    // END_NSVIEW_SOFTWARE_DISPLAY
++}
++
++- (void) _displayViewTreeRect: (NSRect) rect {
++    NSRect visibleRect = [self visibleRect];
+     BOOL shouldFlush = NO;
+ 
+     if ([self canDraw]) {
+@@ -2462,7 +2695,8 @@ static NSView *viewBeingPrinted = nil;
+         [self getRectsBeingDrawn: &rects count: &rectsCount];
+         // If there is only one rect, it's the visible rect - it's already
+         // clipped
+-        if (rectsCount > 1)
++        // (a layer's store is always drawn whole)
++        if (rectsCount > 1 && _layer == nil)
+             CGContextClipToRects(graphicsPort, rects, rectsCount);
+ 
+         // [_window dirtyRect:[self convertRect:rect toView:nil]];
