@@ -1,0 +1,272 @@
+diff --git a/src/os/lock.c b/src/os/lock.c
+--- a/src/os/lock.c
++++ b/src/os/lock.c
+@@ -29,7 +29,6 @@
+ 
+ #include <stdio.h>
+ #include <unistd.h>
+-#include <sys/mman.h>
+ #include <mach/mach_init.h>
+ #include <mach/mach_traps.h>
+ #include <mach/thread_switch.h>
+@@ -517,12 +516,22 @@
+ }
+ 
+ 
+-/* ulock op-history instrumentation (diagnostic, not for production) */
++/* START_LOCK_TRACE */
++/*
++ * Lock tracing level, taken from DARLING_TRAP_LOG by __libplatform_init and read only
++ * after that. 0 (unset, empty, "0"): quiet. 1: records on the contended path. 2: also a
++ * record for every lock and unlock, which costs a system call per operation.
++ */
++__attribute__((visibility("hidden"))) int _darling_lock_trace = 0;
++/* END_LOCK_TRACE */
++
++/* who took a lock last: kept only while locks are traced, it is one table for all threads */
+ typedef struct { void *addr; os_lock_owner_t tid; void *caller; int used; } __ulock_acq_entry_t;
+ static __ulock_acq_entry_t __ulock_acq_table[4096];
+ 
+ static __ulock_acq_entry_t *__ulock_acq_find(void *addr, int create)
+ {
++	if (likely(!_darling_lock_trace)) return NULL;
+ 	uintptr_t h = ((uintptr_t)addr >> 4) & 4095;
+ 	for (int i = 0; i < 64; i++) {
+ 		__ulock_acq_entry_t *e = &__ulock_acq_table[(h + i) & 4095];
+@@ -541,15 +550,6 @@
+ 	for (int i = 15; i >= 0; i--) { buf[i] = hex[v & 0xf]; v >>= 4; }
+ }
+ 
+-/* START_LOCK_TRACE */
+-/*
+- * Lock tracing level, taken from DARLING_TRAP_LOG by __libplatform_init and read only
+- * after that. 0 (unset, empty, "0"): quiet. 1: records on the contended path. 2: also a
+- * record for every lock and unlock, which costs a system call per operation.
+- */
+-__attribute__((visibility("hidden"))) int _darling_lock_trace = 0;
+-/* END_LOCK_TRACE */
+-
+ static void __ulock_op_log(const char *op, void *addr, os_lock_owner_t tid, void *caller)
+ {
+ 	if (likely(_darling_lock_trace < 2)) return;
+@@ -736,202 +736,6 @@
+ 	return _os_unfair_lock_lock_slow(l, options, self);
+ }
+ 
+-/* START_UNLOCK_SLOT_TARGET_PROBE */
+-typedef struct __ulock_dl_info {
+-	const char *dli_fname;
+-	void *dli_fbase;
+-	const char *dli_sname;
+-	void *dli_saddr;
+-} __ulock_dl_info_t;
+-extern int dladdr(const void *, __ulock_dl_info_t *) __attribute__((weak_import));
+-
+-static void __ulock_hex64(char *dst, unsigned long long v)
+-{
+-	const char *hex = "0123456789abcdef";
+-	for (int i = 15; i >= 0; i--) { dst[i] = hex[v & 0xf]; v >>= 4; }
+-}
+-
+-static int __ulock_puts(char *buf, int n, const char *s)
+-{
+-	while (*s && n < 500) buf[n++] = *s++;
+-	return n;
+-}
+-
+-static int __ulock_puthex(char *buf, int n, unsigned long long v)
+-{
+-	buf[n++] = '0'; buf[n++] = 'x';
+-	__ulock_hex64(buf + n, v);
+-	return n + 16;
+-}
+-
+-static int __ulock_putptr(char *buf, int n, const char *label, const void *p)
+-{
+-	n = __ulock_puts(buf, n, label);
+-	n = __ulock_puthex(buf, n, (unsigned long long)(uintptr_t)p);
+-	return n;
+-}
+-
+-/* START_UNLOCK_SLOT_GUARD */
+-/* A page-granular readability check for a guarded slot read: mprotect(PROT_READ)
+- * on an unmapped page fails (ENOMEM), on a mapped page it is a no-op. A guarded
+- * read of an unmapped slot address prints the corrupt value instead of dying. */
+-static int __ulock_page_readable(const void *p)
+-{
+-	long pgsz = sysconf(_SC_PAGESIZE);
+-	uintptr_t pg;
+-	if (pgsz <= 0) return 0;
+-	pg = (uintptr_t)p & ~((uintptr_t)pgsz - 1);
+-	return mprotect((void *)pg, (size_t)pgsz, PROT_READ) == 0;
+-}
+-/* END_UNLOCK_SLOT_GUARD */
+-
+-static void __ulock_probe_unlock_slot(const char *op, void *caller)
+-{
+-	static volatile int __unlock_probe_done;
+-	uintptr_t c = (uintptr_t)caller;
+-	__ulock_dl_info_t ci;
+-	__ulock_dl_info_t ti;
+-	void *slot = NULL;
+-	void *target = NULL;
+-	const char *cname = "?";
+-	const char *tname = "?";
+-	const char *tmod = "?";
+-	const char *klass = "unknown";
+-	unsigned long long coff = 0;
+-	unsigned long long toff = 0;
+-	int is_fw = 0;
+-	int slot_bad = 0;
+-	if (__unlock_probe_done) return;
+-	/* detect ChromeFW caller: module name contains "Chrome" or known range fallback */
+-	if (dladdr) {
+-		ci.dli_fname = 0; ci.dli_fbase = 0; ci.dli_sname = 0; ci.dli_saddr = 0;
+-		if (dladdr(caller, &ci) && ci.dli_fname) {
+-			const char *p = ci.dli_fname;
+-			for (; *p; p++) {
+-				if ((p[0]=='C' || p[0]=='c') && (p[1]=='h' || p[1]=='H') &&
+-				    (p[2]=='r' || p[2]=='R') && (p[3]=='o' || p[3]=='O') &&
+-				    (p[4]=='m' || p[4]=='M') && (p[5]=='e' || p[5]=='E')) { is_fw = 1; break; }
+-			}
+-			cname = ci.dli_fname;
+-			if (ci.dli_fbase) coff = (unsigned long long)(c - (uintptr_t)ci.dli_fbase);
+-		}
+-	}
+-	if (!is_fw) {
+-		/* fallback for known guardverify range when dladdr unavailable */
+-		if (c >= (uintptr_t)0xea6bf59e000ULL && c < (uintptr_t)0xea6d15e000ULL) {
+-			is_fw = 1;
+-			cname = "ChromeFW(known-range)";
+-			coff = (unsigned long long)(c - (uintptr_t)0xea6bf59e000ULL);
+-			ci.dli_fbase = (void *)(uintptr_t)0xea6bf59e000ULL;
+-			ci.dli_fname = cname;
+-			ci.dli_sname = 0; ci.dli_saddr = 0;
+-		} else {
+-			return;
+-		}
+-	}
+-	__unlock_probe_done = 1;
+-	/* GOT slot fw+0xf1a3100 and stub fw+0xdbbeffc (ChromeFW offsets, fixed) */
+-	if (ci.dli_fbase) {
+-		slot = (void *)((uintptr_t)ci.dli_fbase + 0xf1a3100ULL);
+-		/* START_UNLOCK_SLOT_GUARD_READ */
+-		/* The offsets are ChromeFW offsets: a caller in another image whose
+-		 * name merely contains "Chrome" (e.g. the crashpad helper) gives an
+-		 * unmapped slot address. Guard the read instead of dying on it. */
+-		if (__ulock_page_readable(slot)) {
+-			target = *(void **)slot;
+-		} else {
+-			slot_bad = 1;
+-		}
+-		/* END_UNLOCK_SLOT_GUARD_READ */
+-	}
+-	if (dladdr && target) {
+-		ti.dli_fname = 0; ti.dli_fbase = 0; ti.dli_sname = 0; ti.dli_saddr = 0;
+-		if (dladdr(target, &ti)) {
+-			if (ti.dli_fname) tmod = ti.dli_fname;
+-			if (ti.dli_sname) tname = ti.dli_sname;
+-			if (ti.dli_fbase) toff = (unsigned long long)((uintptr_t)target - (uintptr_t)ti.dli_fbase);
+-			/* classify */
+-			{
+-				const char *m = tmod;
+-				int is_platform = 0, is_kernel = 0;
+-				for (; m && *m; m++) {
+-					if (m[0]=='l'&&m[1]=='i'&&m[2]=='b'&&m[3]=='s'&&m[4]=='y'&&m[5]=='s'&&m[6]=='t'&&m[7]=='e'&&m[8]=='m'&&m[9]=='_'&&m[10]=='p'&&m[11]=='l'&&m[12]=='a'&&m[13]=='t'&&m[14]=='f'&&m[15]=='o'&&m[16]=='r'&&m[17]=='m') is_platform = 1;
+-					if (m[0]=='l'&&m[1]=='i'&&m[2]=='b'&&m[3]=='s'&&m[4]=='y'&&m[5]=='s'&&m[6]=='t'&&m[7]=='e'&&m[8]=='m'&&m[9]=='_'&&m[10]=='k'&&m[11]=='e'&&m[12]=='r'&&m[13]=='n'&&m[14]=='e'&&m[15]=='l') is_kernel = 1;
+-				}
+-				if (is_platform) klass = "libsystem_platform-export";
+-				else if (is_kernel) klass = "foreign-export(libsystem_kernel)";
+-				else klass = "foreign-export/other";
+-			}
+-		}
+-	} else if (target) {
+-		tmod = "dladdr-unavailable";
+-	}
+-	if (slot_bad) klass = "slot-value corrupt";
+-	/* lens-12: slot fw+0xf1a3100 resolved to foreign libsystem_kernel unlock (lens-11),
+-	 * so FW unlock bypassed the platform wrapper and never released the lock.
+-	 * Rebind the one slot to the real platform export once, at probe time. */
+-	{
+-		void *rebound = (void *)os_unfair_lock_unlock;
+-		int did_rebind = 0;
+-		if (slot && target && target != rebound) {
+-			const char *k = klass;
+-			int is_foreign = (k[0] == 'f');
+-			if (is_foreign) {
+-				/* lens-12b: the slot lives in read-only __DATA_CONST, so the
+-				 * store faults (SIGSEGV) without making the page writable first.
+-				 * mprotect the one page holding the slot to RW, store, restore RO. */
+-				long pgsz = sysconf(_SC_PAGESIZE);
+-				uintptr_t pg = (uintptr_t)slot & ~((uintptr_t)pgsz - 1);
+-				int mp = 0;
+-				if (pgsz > 0)
+-					mp = mprotect((void *)pg, (size_t)pgsz, PROT_READ | PROT_WRITE);
+-				if (mp == 0) {
+-					*(void **)slot = rebound;
+-					did_rebind = 1;
+-					if (pgsz > 0)
+-						(void)mprotect((void *)pg, (size_t)pgsz, PROT_READ);
+-				}
+-			}
+-		}
+-		{
+-			char line[640];
+-			int n = 0;
+-			n = __ulock_puts(line, n, "ULOCK-SLOT-TARGET first_fw_caller op=");
+-			n = __ulock_puts(line, n, op ? op : "?");
+-			n = __ulock_puts(line, n, " caller=");
+-			n = __ulock_puthex(line, n, (unsigned long long)c);
+-			n = __ulock_puts(line, n, " caller_mod=");
+-			n = __ulock_puts(line, n, cname);
+-			n = __ulock_puts(line, n, " caller_off=");
+-			n = __ulock_puthex(line, n, coff);
+-			n = __ulock_puts(line, n, " slot_got=fw+0xf1a3100@");
+-			n = __ulock_puthex(line, n, (unsigned long long)(uintptr_t)slot);
+-			n = __ulock_puts(line, n, " slot_value=");
+-			n = __ulock_puthex(line, n, (unsigned long long)(uintptr_t)target);
+-			n = __ulock_puts(line, n, " stub=fw+0xdbbeffc");
+-			n = __ulock_puts(line, n, " target_mod=");
+-			n = __ulock_puts(line, n, tmod);
+-			n = __ulock_puts(line, n, " target_sym=");
+-			n = __ulock_puts(line, n, tname);
+-			n = __ulock_puts(line, n, " target_off=");
+-			n = __ulock_puthex(line, n, toff);
+-			n = __ulock_puts(line, n, " class=");
+-			n = __ulock_puts(line, n, klass);
+-			n = __ulock_puts(line, n, " slot_read=");
+-			n = __ulock_puts(line, n, slot_bad ? "slot-value corrupt" : "ok");
+-			if (did_rebind) {
+-				n = __ulock_puts(line, n, " rebind=platform-os_unfair_lock_unlock@");
+-				n = __ulock_puthex(line, n, (unsigned long long)(uintptr_t)rebound);
+-			} else {
+-				n = __ulock_puts(line, n, " rebind=none");
+-			}
+-			line[n++] = '\n';
+-			(void)write(2, line, (size_t)n);
+-		}
+-	}
+-}
+-/* END_UNLOCK_SLOT_TARGET_PROBE */
+-
+ bool
+ os_unfair_lock_trylock(os_unfair_lock_t lock)
+ {
+@@ -939,9 +743,6 @@
+ 	os_lock_owner_t self = _os_lock_owner_get_self();
+ 	void *caller = __builtin_return_address(0);
+ 	__ulock_op_log("trylock", lock, self, caller);
+-	/* START_UNLOCK_SLOT_TARGET_PROBE_TRYLOCK */
+-	__ulock_probe_unlock_slot("trylock", caller);
+-	/* END_UNLOCK_SLOT_TARGET_PROBE_TRYLOCK */
+ 	bool r = os_atomic_cmpxchg(&l->oul_value, OS_LOCK_NO_OWNER, self, acquire);
+ 	if (r) {
+ 		__ulock_acq_entry_t *e = __ulock_acq_find(lock, 1);
+@@ -963,7 +764,6 @@
+ 	current = os_atomic_xchg(&l->oul_value, OS_LOCK_NO_OWNER, release);
+ 	__ulock_acq_entry_t *e = __ulock_acq_find(lock, 0);
+ 	if (e) e->used = 0;
+-	__ulock_probe_unlock_slot("unlock", caller);
+ 	if (likely(current == self)) return;
+ 	return _os_unfair_lock_unlock_slow(l, self, current, 0);
+ }
