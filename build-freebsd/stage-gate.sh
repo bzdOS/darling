@@ -506,7 +506,7 @@ if [ -f "$HERE/keep-one-check.sh" ]; then
 		case "$1" in "KEEP-ONE verdict=pass"*) ko=pass; return 0;; esac
 		case "$1" in
 		"KEEP-ONE verdict=fail"*)
-			# over= is a field, not the line suffix: drift_dups and any later writer may follow it
+			# over= is a field, not the line suffix: later fields may follow it
 			_ov=$(printf '%s\n' "$1" | tr ' ' '\n' | sed -n 's/^over=//p')
 			case "$_ov" in
 			1) ko=FAIL; echo "STAGECHK FAIL keepone=FAIL ($1; total exceeds max, cleanup cannot fix it)"; return 0;;

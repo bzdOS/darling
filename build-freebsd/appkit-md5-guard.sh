@@ -2,10 +2,8 @@
 # appkit-md5-guard.sh - loud guards for build-gui.sh's AppKit stage [4/4].
 #
 # check-source: the cocotron working tree HEAD must equal the superproject's
-# recorded gitlink. restore-submodule-snapshot.sh restores from the STALE gitlink
-# in build-freebsd/submodule-snapshots.lock; when that differs from the
-# superproject gitlink, AppKit compiles from old sources and comes out
-# byte-identical to the previous build (r46g19-setup 06:16: md5 2999849a).
+# recorded gitlink (submodule-sync.py puts it there); otherwise AppKit compiles
+# from old sources and comes out byte-identical to the previous build.
 #
 # check-md5: if the cocotron gitlink changed since the last recorded build but
 # the AppKit binary md5 did not, FATAL - "не собирать половину молча". An
@@ -52,7 +50,7 @@ check-source)
 	_link=$(gitlink_of)
 	_head=$(head_of)
 	if [ "${_head}" != "${_link}" ]; then
-		echo "FATAL APPKIT-SOURCE-DRIFT: cocotron HEAD=${_head} != superproject gitlink=${_link}: AppKit would be built from stale sources (snapshot restore from submodule-snapshots.lock)" >&2
+		echo "FATAL APPKIT-SOURCE-DRIFT: cocotron HEAD=${_head} != superproject gitlink=${_link}: AppKit would be built from stale sources: run build-freebsd/submodule-sync.py" >&2
 		exit 1
 	fi
 	echo "APPKIT-SOURCE-CHECK ok cocotron HEAD=${_head}"

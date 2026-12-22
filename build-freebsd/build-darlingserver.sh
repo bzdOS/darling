@@ -11,8 +11,8 @@ set -eu
 # Slot builds and the canon share one install lock (.install-canon.lock); the
 # helper resolves the canon's path from the committed canonical build root.
 . "$(dirname "$0")/install-under-canon-lock.sh"
-# apply build-freebsd/patches/series to the submodule trees (idempotent; fails the build on conflict)
-sh "$(dirname "$0")/apply-patches.sh" || exit 1
+# submodule trees = recorded commits + patches/series (a tree already in that state is not touched)
+python3 "$(dirname "$0")/submodule-sync.py" || exit 1
 
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="${DARLING_BUILD_DIR:?set DARLING_BUILD_DIR (darling.toml [env])}/dserver"

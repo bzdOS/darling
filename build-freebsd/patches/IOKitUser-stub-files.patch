@@ -1,0 +1,21 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..ce5337149069374e06673e6a7dbe959980da0cd3
+--- /dev/null
++++ b/CMakeLists.txt
+@@ -0,0 +1 @@
++project(darling-IOKitUser)
+diff --git a/IOCFSerialize.c b/IOCFSerialize.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..6593c0889cce7b9fb377c7795b101f3dd8e81d5e
+--- /dev/null
++++ b/IOCFSerialize.c
+@@ -0,0 +1 @@
++int IOCFSerialize(CFTypeRef obj, Boolean pretty, char **outBuf) { return 0; }
+diff --git a/IOCFUnserialize.tab.c b/IOCFUnserialize.tab.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..dcc25827335634affff5dc68c948a20c5769a59c
+--- /dev/null
++++ b/IOCFUnserialize.tab.c
+@@ -0,0 +1 @@
++/* generated stub */ int yylex(void) { return 0; }

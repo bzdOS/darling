@@ -1,52 +1,7 @@
-# Ordered patch series: <submodule path under src/external> <patch file in this directory>
-# Applied by build-freebsd/apply-patches.sh, verified by build-freebsd/patches-clean-check.sh.
-# darlingserver-resume-trace.patch is superseded by darlingserver-resume-pending-wakeup.patch (unlisted).
-# darlingserver-dtape-clock-monotonic-freebsd.patch and startup-timerfd-condvar-monotonic.patch are listed at the end (the latter applies to the main tree: sub path ../.. = repo root, -p1): they fix the clocks (sig-reentry watchdog sleep(1) took 4.3-4.5 s wall without them) and exposed the interrupt_enter/push_reply livelock, fixed by darlingserver-suspend-coalesce-inflight.patch (listed too).
-# Commit 4a7ac7370 is worded wrongly: there is no lost wakeup. The clock patches fix the probe watchdog (sleep(1) took 4.3-4.5 s, now 1.000 s), so earlier passes were false, and they expose the interrupt_enter/push_reply livelock.
-# darlingserver-sigexc-defer-suspend-saved-reply.patch is unlisted: it holds the suspend signal while the thread owns a saved reply (cures livelock kind A: the worker runs again, was 0/5) but loses the held suspend (suspender stuck at round 0); kind B (no saved reply at thread_hold) is not covered.
-# darlingserver-sigexc-defer-suspend-saved-reply-v2r.patch is unlisted too: v2 rebased on the series (applies after the diag-ring patch, by hand), ring kinds 6 = suspend signal held, 7 = held signal released. v2busy (debug+ring): worker progress 17997 in 27 s (stages all advance; without v2 the first semaphore_wait never returned), but the suspender stuck in thread_suspend at round 15 (PROBE-HANG suspender, rc=3): the held suspend is lost.
-# darlingserver-mach-memory-entry.patch is superseded by darlingserver-mach-named-entry.patch
-# (both rewrite _mach_make_memory_entry) and is intentionally not listed.
-# darlingserver-mach-named-entry.patch: folded into the darlingserver gitlink ed31b2d6 (upstream 7e1dd74 "Implement memory sharing (in mach_vm_remap)" and d9bf20a "Implement remote mmap/munmap + various fixes"): the vm_map_t kernelrpc stubs, the shared-entry protection field and the mach_vm_remap memory-entry implementation are already in the submodule at src/external/darlingserver/duct-tape/src/kernelrpc_stubs.c:42, src/external/darlingserver/duct-tape/internal-include/darlingserver/duct-tape/memory.h:27 and src/external/darlingserver/duct-tape/src/memory.c:128. Forward "git apply --check" fails on all three files; reverse "git apply --reverse --check" succeeds (rc=0), so the content is already present. Patch file kept; series entry commented out.
-# darlingserver darlingserver-mach-named-entry.patch
-# darlingserver-rpc-log.patch: folded into the darlingserver gitlink ed31b2d6 (the change is already upstream; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" succeeds, rc=0). Content present at src/call.cpp:31. Patch file kept; series entry commented out.
-# darlingserver darlingserver-rpc-log.patch
-# darlingserver-sendsignal-log.patch: folded into the darlingserver gitlink ed31b2d6 (the change is already upstream; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" succeeds, rc=0). Content present at src/thread.cpp:39. Patch file kept; series entry commented out.
-# darlingserver darlingserver-sendsignal-log.patch
-# darlingserver-skip-fork-wait.patch: folded into the darlingserver gitlink ed31b2d6 (the change is already upstream; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" succeeds, rc=0). Content present at src/call.cpp:748. Patch file kept; series entry commented out.
-# darlingserver darlingserver-skip-fork-wait.patch
-# darlingserver-task-info-flavor.patch: folded into the darlingserver gitlink ed31b2d6 (the change is already upstream; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" succeeds, rc=0). Content present at duct-tape/src/task.c:522. Patch file kept; series entry commented out.
-# darlingserver darlingserver-task-info-flavor.patch
-# darlingserver-thread-suspend-lock.patch: folded into the darlingserver gitlink ed31b2d6 (the change is already upstream; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" succeeds, rc=0). Content present at duct-tape/src/thread.c:369. Patch file kept; series entry commented out.
-# darlingserver darlingserver-thread-suspend-lock.patch
-objc4 objc4-realized-rw-size.patch
-# The five xnu-abort-* patches are the guest abort-path instrumentation (family D probe): they were
-# developed as local commits in the xnu clone and are exported here verbatim so the branch carries
-# them (a trunk-built overlay has none of it; the overlay dylib that runs it is produced by
-# relink-libsystem-kernel-dirty.sh from this series-applied tree). Order = original commit order;
-# they precede the entries that share files with them (dserver-rpc-defs.c, sigexc.c below).
-# xnu-abort-mach-trap-transport.patch: mach trap sites no longer abort on a degraded dserver
-# transport — _mach_msg_overwrite_trap_impl and friends return the error via
-# mach_trap_transport_failed (MACH_SEND_INVALID_TYPE-encoded), so a dead RPC channel surfaces as an
-# error return, not a silent sig-6 kill; psynch keeps aborting (the only remaining family D site).
-# xnu-abort-note-raw-write.patch: every __simple_abort site in libsystem_kernel names itself and
-# the failing status (__simple_abort_note(what, code)) and the note is raw-written to fd 2 through
-# _linux_syscall — printf/kprintf ride the same server RPC that just failed, so their output is
-# lost before the abort lands (the postb-1 psynch reason line was lost exactly that way).
-# xnu-abort-backtrace-raw-write.patch: __simple_backtrace_note(what) — raw-write backtrace of the
-# abort caller's return addresses (16 frames) before PthreadKill, so a kill-based abort names its
-# caller even when mldr's own KILL-STACK cannot.
-# xnu-abort-backtrace-dladdr.patch: the backtrace resolver keeps only the top frame and resolves it
-# via dladdr (module+offset) — full-frame dladdr walks took the RPC on the abort path.
-# xnu-abort-marker-module.patch: the raw-write marker gains "ABORT-MARKER: abortor module=%s
-# offset=0x%lx" — the aborting image and offset, printed by ___simple_abort itself.
-xnu xnu-fork-failure.patch
-xnu xnu-sysctl-hv-vmm-proc-translated.patch
-xnu xnu-sysctl-string-nul.patch
-xnu xnu-emu-shm-sem-flags.patch
-configd configd-sc-stubs-sane-values.patch
-# darlingserver-s2c-mmap-guest-flags.patch: folded into the darlingserver gitlink ed31b2d6 (the change is already upstream; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" succeeds, rc=0). Content present at src/thread.cpp:17. Patch file kept; series entry commented out.
-# darlingserver darlingserver-s2c-mmap-guest-flags.patch
+# Ordered patch series: <submodule under src/external> <patch file in this directory>
+# Content of a submodule = the commit the superproject records + its patches from this list, in order.
+# Applied and verified by build-freebsd/submodule-sync.py. A patch that got committed into the submodule
+# must leave this list in the same commit that moves the submodule pointer (the sync refuses it otherwise).
 xnu xnu-ulock-ret-probe.patch
 # xnu-ulock-noerrno-contract.patch: ULF_NO_ERRNO contract (xnu ulock_wait2/ulock_wake
 # munge_retval returns the error as the syscall return value -errno, not through
@@ -60,36 +15,16 @@ xnu xnu-ulock-noerrno-contract.patch
 # _os_unfair_lock_lock_slow logs the owner word on entry and the FINAL __ulock_wait return
 # (after the kernel-side mapping) raw to fd 2. Log only, no behaviour change.
 libplatform libplatform-ulock-r24-probe.patch
-xnu xnu-statfs-no-mounts.patch
-# xnu-kernel-link-platform-strong-sibling.patch: libsystem_kernel names _os_unfair_lock_lock/unlock
-# (from its emulation TUs) as undefined imports, but libsystem_platform was only a -dylib_file redirect,
-# not a link input, so the kernel link died "Undefined symbols ... symbol(s) not found". platform is now a
-# STRONG_SIBLING (linked in the firstpass, as system_c does), which resolves them and records the
-# LC_LOAD_DYLIB; dyld binds them to the real platform implementation at load.
-xnu xnu-kernel-link-platform-strong-sibling.patch
 # xnu-kernel-link-platform-firstpass-input.patch: STRONG_SIBLINGS platform only feeds the FIRSTPASS link;
 # the final system_kernel link still had _os_unfair_lock_lock/_unlock undefined (file_handle.c,
 # audit_addr.c, workq_kernreturn.c) on a fresh link, clang rc=1. platform_firstpass (which exports both,
 # llvm-nm -gU T 0x1e70/0x3800) is now a real input of the final link too. On top of the entry above.
 xnu xnu-kernel-link-platform-firstpass-input.patch
-cocotron cocotron-wayland-event-wait.patch
-# darlingserver-sigexc-keep-wakeup.patch: folded into the darlingserver gitlink ed31b2d6 (the change is already upstream; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" succeeds, rc=0). Content present at duct-tape/src/thread.c:457. Patch file kept; series entry commented out.
-# darlingserver darlingserver-sigexc-keep-wakeup.patch
-# darlingserver-shared-entry-adjacent.patch: folded into the darlingserver gitlink ed31b2d6 (the change is already upstream; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" succeeds, rc=0). Content present at duct-tape/src/memory.c:171. Patch file kept; series entry commented out.
-# darlingserver darlingserver-shared-entry-adjacent.patch
 cocotron cocotron-wayland-font-families.patch
 # cocotron-o2font-missing-face.patch: a missing family (Helvetica, Arial, Times, Menlo, ...) resolves to the
 # shipped one (Anthropic Sans) before a face is built, and the failure path no longer frees an object whose
 # ivars were never set (the free of the half-built font object corrupted the heap).
 cocotron cocotron-o2font-missing-face.patch
-libkqueue libkqueue-copyout-diag.patch
-# libkqueue-kevent-copyout-no-abort.patch: linux_kevent_copyout aborted the process when a filter's
-# kf_copyout failed (the "hard to handle without losing events" XXX-FIXME). The guest died with SIGABRT
-# inside _linux_kevent_copyout (libSystem.B.dylib+0x8772) right after a mach trap reported a transport
-# -111, so one degraded dserver socket killed the window path. The event is lost either way; now the
-# failure is returned to the caller (kevent64 -> -1 with errno, non-zero so it is not read as a timeout),
-# the way posix_kevent_copyout already reports it. On top of libkqueue-copyout-diag.patch.
-libkqueue libkqueue-kevent-copyout-no-abort.patch
 # libkqueue-kqchan-eintr-retry.patch: the kqchan request/reply record I/O (machport, proc filters)
 # was not EINTR-safe: a signal during teardown made recv/send/recvmsg fail, kevent() reported the
 # error and the caller spun on the same signal (45388 "knote_copyout failed filter=-8 errno=4"
@@ -113,13 +48,6 @@ libkqueue libkqueue-kqchan-eintr-retry.patch
 # the NOTE_TRACK fd path; the platform errno==0->EFAULT fallback is removed because the
 # filters now always supply a non-zero errno. On top of libkqueue-kqchan-eintr-retry.patch.
 libkqueue libkqueue-knote-peer-gone.patch
-# darlingserver-memaccess-serialize.patch: folded into the darlingserver gitlink ed31b2d6 (the change is already upstream; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" succeeds, rc=0). Content present at src/process.cpp:321. Patch file kept; series entry commented out.
-# darlingserver darlingserver-memaccess-serialize.patch
-# darlingserver-psynch-ring.patch: folded into the darlingserver gitlink ed31b2d6 (the change is already upstream; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" succeeds, rc=0). Content present at duct-tape/internal-include/darlingserver/duct-tape/psynch-ring.h:1. Patch file kept; series entry commented out.
-# darlingserver darlingserver-psynch-ring.patch
-# darlingserver-bsd-eintr-sign.patch: folded into the darlingserver gitlink ed31b2d6 (the change is already upstream; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" succeeds, rc=0). Content present at src/thread.cpp:903. Patch file kept; series entry commented out.
-# darlingserver darlingserver-bsd-eintr-sign.patch
-cocotron cocotron-appkit-canInit-null.patch
 # cocotron-appkit-crashpad-conform.patch: the guest crashpad startup gate queries NSApplication for its
 # internal crashpad_info protocol; absent from Darling, inherited NSObject returns NO and the guest reaches
 # its fatal CHECK. Answer YES for that protocol by name, super otherwise.
@@ -129,106 +57,24 @@ cocotron cocotron-appkit-crashpad-conform.patch
 # RETURN: O2ColorSpaceCreateWithName <sRGB|P3|NULL> <ptr>; the last line before the semaphore_timedwait
 # -111 teardown names the call the guest stopped after (r3e1/r4e2: 0 [appkit-font] lines, font path not
 # entered, last marker O2ColorSpaceCreateWithName + CGDisplayRegisterReconfigurationCallback STUB).
-cocotron cocotron-o2-colorspace-return-trace.patch
-# cocotron-o2font-copy-table.patch: folded into the cocotron gitlink 715678a4 (the change is already
-# upstream: -copyTableForTag: and the FT_TRUETYPE_TABLES_H import are present in Onyx2D/O2Font_freetype.m
-# with a BRIDGE-MARK entry; on a fresh gitlink extract forward "git apply --check" fails and reverse
-# "git apply --reverse --check" succeeds). Patch file kept; series entry commented out.
-# cocotron cocotron-o2font-copy-table.patch
-# darlingserver-vm-region-invalid-address.patch: folded into the darlingserver gitlink ed31b2d6 (the change is already upstream; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" succeeds, rc=0). Content present at duct-tape/src/memory.c:955. Patch file kept; series entry commented out.
-# darlingserver darlingserver-vm-region-invalid-address.patch
-# darlingserver-mldr-path-env.patch: folded into the darlingserver gitlink ed31b2d6 (the change is already upstream; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" succeeds, rc=0). Content present at src/call.cpp:635. Patch file kept; series entry commented out.
-# darlingserver darlingserver-mldr-path-env.patch
-# darlingserver-exec-checkin-main-thread.patch: folded into the darlingserver gitlink ed31b2d6 (the change is already upstream; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" succeeds, rc=0). Content present at src/process.cpp:452. Patch file kept; series entry commented out.
-# darlingserver darlingserver-exec-checkin-main-thread.patch
-xnu xnu-posix-spawn-cloexec-no-proc.patch
-compiler-rt compiler-rt-builtins-atomic.patch
-xnu xnu-xattr-enoattr-setxattr-vchroot.patch
-xnu xnu-posix-spawn-dup2-same-fd-cloexec.patch
-# darlingserver-lifetime-pipe.patch: folded into the darlingserver gitlink ed31b2d6 (the change is already upstream; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" succeeds, rc=0). Content present at src/darlingserver.cpp:38. Patch file kept; series entry commented out.
-# darlingserver darlingserver-lifetime-pipe.patch
 xnu xnu-dserver-rpc-send-retry-enobufs.patch
-# darlingserver-socket-rcvbuf.patch: folded into the darlingserver gitlink ed31b2d6 (the change is already upstream; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" succeeds, rc=0). Content present at src/server.cpp:20. Patch file kept; series entry commented out.
-# darlingserver darlingserver-socket-rcvbuf.patch
-# darlingserver-abandon-stray-wait.patch: folded into the darlingserver gitlink ed31b2d6 (the change is already upstream; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" succeeds, rc=0). Content present at duct-tape/src/thread.c:524. Patch file kept; series entry commented out.
-# darlingserver darlingserver-abandon-stray-wait.patch
-# darlingserver-launchd-mldr-path-env.patch: folded into darlingserver 18943d8 -- the execl lines are already in the submodule; its pre-context (a bare LIBEXEC setenv) was replaced by the launchd-built-tree block below, so it neither applies nor reverses.
-# darlingserver darlingserver-launchd-mldr-path-env.patch
-# darlingserver-launchd-built-tree.patch: DARLING_BUILT_TREE=1 (darling.toml [env]) boots launchd off the built tree's dyld root (DARLING_DYLD_ROOT) instead of the installed LIBEXEC overlay; 0/unset keeps LIBEXEC_PATH.
-# darlingserver-launchd-built-tree.patch: folded into the darlingserver gitlink ed31b2d6 (the change is already upstream; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" succeeds, rc=0). Content present at src/darlingserver.cpp:268. Patch file kept; series entry commented out.
-# darlingserver darlingserver-launchd-built-tree.patch
-# darlingserver-diag-ring-sigexc-events.patch: diagnostics only (diag ring events 3/8/9, per-thread table, checkin trace kind 15, outbox trace). The functional fixes live in the three patches after it:
-# darlingserver-push-reply-ack-sigpipe.patch: the server died of SIGPIPE when the client of a push_reply had already closed the read end of its synchronization pipe (DTrace: EPIPE on write at call.cpp:249, sig=13 from the server itself, proc-exit 1.2 ms later; clients then got ECONNREFUSED / -111 because the dead server left its socket file). The write now runs with SIGPIPE blocked on that thread (not SIG_IGN: it would be inherited by the guest processes), consumes the pending signal and reports the failure in the ring (kind 14 sub 8). Acceptance: 10 runs without the watchdog, debug, no -111.
-# darlingserver-push-reply-ack-sigpipe.patch: folded into the darlingserver gitlink ed31b2d6 (the change is already upstream; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" succeeds, rc=0). Content present at internal-include/darlingserver/thread.hpp:36. Patch file kept; series entry commented out.
-# darlingserver darlingserver-push-reply-ack-sigpipe.patch
-# darlingserver-sigexc-coalesce.patch: livelock kind A fix. A suspend signal is in the handler mask, so the next suspend stayed pending and re-entered the handler right after sigreturn, before the worker ran user code (progress=0). While a suspend signal handler is in flight no further signal is sent (ring kind 6); the handler parks at thread_suspended or at interrupt_exit (kind 7). The exit variant of the wait loop is a copy placed away from darlingserver-thread-suspend-lock.patch so the two patches stay independent.
-# darlingserver-sigexc-coalesce.patch: folded into the darlingserver gitlink ed31b2d6 (the change is already upstream; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" succeeds, rc=0). Content present at duct-tape/include/darlingserver/duct-tape/hooks.h:41. Patch file kept; series entry commented out.
-# darlingserver darlingserver-sigexc-coalesce.patch
-# darlingserver-sigwatchdog.patch: suspend-signal watchdog and latency records, OFF by default (DSERVER_SIGWATCHDOG=1 enables it; probe flag PROBE_SIGWATCHDOG=1): re-sends the suspend signal after 25/100/400 ms while the handler has not reached the server. It covered the signal that the memory shim PT_DETACH cancelled (root cause fixed by darlingserver-memaccess-detach-signal.patch). Ring kind 14 subs 0-4 (resend, outcome, latency, kinfo state).
-# darlingserver-sigwatchdog.patch: folded into the darlingserver gitlink ed31b2d6 (the change is already upstream; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" succeeds, rc=0). Content present at duct-tape/include/darlingserver/duct-tape.h:83. Patch file kept; series entry commented out.
-# darlingserver darlingserver-sigwatchdog.patch
-# darlingserver-dtape-clock-monotonic-freebsd.patch: folded into the darlingserver gitlink ed31b2d6 (the change is already upstream; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" succeeds, rc=0). Content present at duct-tape/src/timer.c:9. Patch file kept; series entry commented out.
-# darlingserver darlingserver-dtape-clock-monotonic-freebsd.patch
-../.. startup-timerfd-condvar-monotonic.patch
-# mldr-sig65-unblock-count.patch: unblock the native real-time signals 65/66 at trap setup (the guest sigexc_setup2 cannot name them in its 8-byte mask) and count trampoline entries for 65/66 (printed as [sig65-count] only when DARLING_SIG65_COUNT is set in the guest environment), to compare with ring kind 5 (signals sent) and kind 14 (watchdog re-sends).
-../.. mldr-sig65-unblock-count.patch
-# mldr-traplog-nostdio.patch: PROBE_TRAP_LOG with blocking stdio output (fprintf(stderr) under the FILE lock) deadlocks with thread_suspend: the suspended thread keeps the stderr lock, the suspender blocks on it and never sends thread_resume (host state of the hung runs: suspender and watchdog in do_lock_umutex, worker in recvmsg). The hot-path trap-log lines (sendmsg/recvmsg/kprintf-text/sigprocmask) are now written lock-free with write(2). Other fprintf(stderr) under DARLING_TRAP_LOG remain: do not use a trap-log run as an acceptance run of the suspend fix unless the run was made with this patch; acceptance runs: debug without PROBE_TRAP_LOG.
-../.. mldr-traplog-nostdio.patch
-# mldr-rpc-socket-close-order.patch: __mldr_close_rpc_socket released the fd number (socket_bitmap_put) before unlinking /tmp/darling-mldr-<pid>-<fd>; a new thread could take the number, bind the same name and then lose it to the late unlink.
-../.. mldr-rpc-socket-close-order.patch
-# darlingserver-memaccess-detach-signal.patch: ROOT CAUSE of the lost suspend signals (about 3 percent, always sent while the server copied guest memory for the thread last call, usually mach_port_allocate): process_vm_readv/writev is shimmed with PT_ATTACH, waitpid, PT_IO, PT_DETACH; a signal sent to a guest thread in that window becomes a ptrace stop, the wait status names it instead of SIGSTOP, and PT_DETACH with signal 0 cancels it. The status signal is now handed back at detach.
-# darlingserver-memaccess-detach-signal.patch: folded into the darlingserver gitlink ed31b2d6 (the change is already upstream; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" succeeds, rc=0). Content present at src/process.cpp:36. Patch file kept; series entry commented out.
-# darlingserver darlingserver-memaccess-detach-signal.patch
-# Control #113: weak os_unfair_lock_lock/unlock copies must not be exported (the Chrome stub bound to the empty libsystem_kernel copy).
-# dyld: manual classic-rebase applier for the FreeBSD raw-clang dyld (new file, byte-for-byte).
 dyld dyld-freebsd-rebase.patch
-# xnu bsd/machine/i386/_types.h: copy of bsd/i386/_types.h, included by bsd/machine/_types.h (see restore-sdk-types.sh).
 xnu xnu-bsd-machine-i386-types.patch
-# Placeholder files so CMake can configure (empty.c / stub.c, Libinfo stand-in target); one patch per submodule.
+IOKitUser IOKitUser-stub-files.patch
+Libinfo Libinfo-stub-files.patch
 libc libc-stub-files.patch
 libdispatch libdispatch-stub-files.patch
 libsystem libsystem-stub-files.patch
 libxpc libxpc-stub-files.patch
 ncurses ncurses-stub-files.patch
 xnu xnu-stub-files.patch
-# xnu-sigexc-continue-on-rpc-fail.patch: sigexc_handler/sigrt_handler aborted the process on any nonzero dserver_rpc_interrupt_enter/exit, thread_suspended or s2c_perform result. wt44 died exactly there: Chrome ImmediateCrash raised SIGTRAP, the guest's interrupt RPC was degraded (migprobe recv-fail 0x10004005 burst), the printf warning goes through the same dead RPC so it never reached the log, and __simple_abort landed as the ud2 SIGILL at libsystem_kernel+0x28c2a (___simple_abort) with a signal=6 teardown reentry storm. enter is the one RPC designed to tolerate degradation (generate-rpc-wrappers.py), so the handlers now log the code with a raw write(2) (sigexc_note — RPC-free) and continue: enter/exit failures skip only the bookkeeping, a failed sigprocess forwards the signal to the installed app handler, a failed thread_suspended/s2c returns without touching the ucontext. Generated from the worktree state with the series applied (only the sigexc.c hunks of this change are in the patch; the unrelated local sigexc.c deltas stay worktree-only).
-# mldr-traplog-nostdio-rest.patch: the remaining fprintf(stderr) trap-log/diagnostic lines in the handler paths (dispatch_*, signal and trap handlers, crash handler, sat_guest_handler_trampoline, mldr_dump_guarded_stack) become TRAPLOG(...) (trap_log.h: vsnprintf into a stack buffer, one write(2); no FILE lock, no malloc). Generated by build-freebsd/traplog-convert.py on the state with the whole series applied, so it is listed last. Left on stdio on purpose: init/setup/exit-time lines (loader, mldr.c, mldr_plant_traps, patch_one_signature, mldr_patch_linux_raw_syscalls, mldr_setup_thread_signal_stack, setup_macos_syscall_trap, mldr_sig65_report).
-../.. mldr-traplog-nostdio-rest.patch
-# mldr-linux-sysinfo.patch: Linux syscall 99 (sysinfo) in dispatch_linux_syscall, explicit 112-byte x86-64 layout; uptime from CLOCK_UPTIME, loads/totalram/freeram from sysctl, mem_unit 1, other fields 0; no stdio/malloc (runs in the SIGILL handler). It served kern.boottime (handle_boottime in sysctl_kern.c), which got ENOSYS. Last, on top of mldr-traplog-nostdio-rest.patch (same file).
-../.. mldr-linux-sysinfo.patch
-# mldr-sigill-dup-count.patch (also a per-duplicate histogram: si_addr-rip, nesting and signal 65+ state per thread, sig65 after the last emulation; printed at exit): count of Step 56 duplicate SIGILL deliveries (dups in sigill_handler_inner), written at process exit with write(2) when DARLING_SIG65_COUNT is set; layered on top of mldr-traplog-nostdio-rest and mldr-linux-sysinfo, hooks into the exit report of mldr-sig65-unblock-count.patch.
-../.. mldr-sigill-dup-count.patch
-# mldr-sigtrap-guest-swallow.patch: generalize the CFT CHECK-site SIGTRAP swallow to the whole guest image. When an in-flight TRAP_BRKPT delivery is followed by the sigexc default-effects SI_USER re-raise (0x10001) with SIGTRAP reset to DFL/IGN (no guest app handler), keep the swallow and print SWALLOW-SUPPRESS in the POST path instead of POST-DEATH/raise(SIGTRAP). The CFT-site resume path and the watchdog audit are unchanged. New hunks sit away from the older sigaction_translate contexts.
-../.. mldr-sigtrap-guest-swallow.patch
-# mldr-deliver-swallow.patch: site-scoped swallow of the primary guest int3 TRAP_BRKPT on delivery in sat_guest_handler_trampoline. When si_code=TRAP_BRKPT, si_addr=rip, a cc byte sits at rip-1, ud2 follows RIP, and the (image,file offset) pair is CoreFoundation+0xbf0f0 or ChromeFW+0x23e18ab, return without calling the guest handler and leave RIP at cc+1; one DELIVER-SUPPRESS line per swallow, DELIVER-SUPPRESS-NOBYTE when the guarded read fails. Hunks at 405/463/638 sit in the gaps after the four older contexts (13-21, 354-373) and #1164 (793/862/1086+).
-../.. mldr-deliver-swallow.patch
-# darlingserver-s2c-mmap-eintr-retry.patch: folded into the darlingserver gitlink ed31b2d6 (the change is already upstream; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" succeeds, rc=0). Content present at src/thread.cpp:1505. Patch file kept; series entry commented out.
-# darlingserver darlingserver-s2c-mmap-eintr-retry.patch
-# darlingserver-pending-call-queue.patch: a regular call that arrives while another call is still pending is queued behind it (replayed from _pendingInterrupts) instead of dropped with "pending call overwritten while active" (the client got no reply); the replay no longer throws when a call arrived meanwhile.
-# darlingserver-pending-call-queue.patch: folded into the darlingserver gitlink ed31b2d6 (upstream 2d64a44 "Schedule interrupts after pending calls if necessary" and the ed31b2d gitlink): the overlap call queue/replay logic is in src/thread.cpp:312 (_pendingInterrupts push and the "queued for replay" log); upstream merged it with the pending-continuation guard and interrupt scheduling, so the standalone patch neither applies nor reverses (both git apply --check and --reverse --check fail at src/thread.cpp:312), the same folded-but-rebased shape as the existing darlingserver-launchd-mldr-path-env.patch removal. Patch file kept; series entry commented out.
-# darlingserver darlingserver-pending-call-queue.patch
-# darlingserver-suspend-continuation-guard.patch: a regular call arriving while the thread is parked with a pending continuation no longer takes _pendingCall (doWork() aborts the server on "pending call + pending continuation"); it queues behind the park like an overlap. Depends on darlingserver-pending-call-queue.patch.
-# darlingserver-suspend-continuation-guard.patch: folded into the darlingserver gitlink ed31b2d6 (the change is already upstream; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" succeeds, rc=0). Content present at src/thread.cpp:332. Patch file kept; series entry commented out.
-# darlingserver darlingserver-suspend-continuation-guard.patch
-# darlingserver-freebsd-vm-region.patch: memoryRegionInfo and getNextRegion read the process vm map with kinfo_getvmmap on the FreeBSD port (there is no /proc/<pid>/maps), so vm_region_64 finds the region of an address instead of KERN_INVALID_ADDRESS (Chrome allocator_interception_apple.mm).
-# darlingserver-freebsd-vm-region.patch: folded into the darlingserver gitlink ed31b2d6 (the change is already upstream; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" succeeds, rc=0). Content present at src/process.cpp:18. Patch file kept; series entry commented out.
-# darlingserver darlingserver-freebsd-vm-region.patch
-# darlingserver-null-task-context-dispose.patch: the dispose hook crashed on a NULL task context. dtape_task_init creates the kernel task with context=NULL by design; the dispose hook (reached via task_deallocate -> dtape_task_destroy) dereferenced it without a check and SIGSEGV'd at _dispose(this=0x0) (fault address 0x160 = offsetof(Process, _selfReference)). The eternal_id hook right below already checks for NULL; this adds the same guard. Reproduce (crash alone): `darlingserver <prefix> 1001 1001 3 0` -> signal 11 before the first RPC.
-# darlingserver-null-task-context-dispose.patch: folded into the darlingserver gitlink ed31b2d6 (the change is already upstream; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" succeeds, rc=0). Content present at src/server.cpp:515. Patch file kept; series entry commented out.
-# darlingserver darlingserver-null-task-context-dispose.patch
 # xnu-iokit-error-tables-skip.patch: mach/error_codes.c defines TARGET_OS_DRIVERKIT unconditionally: the port SDK stages no IOKit framework headers (IOReturn.h only exists under xnu/iokit/, usb/USB.h and firewire/IOFireWireLib.h exist nowhere in the tree), so the libkern/iokit error string tables cannot compile; skipping them nulls error systems 0x37/0x38 only, kern/ipc/unix tables intact — same shape as the real-tree libsyscall variant. Repro: ninja the mach/error_codes.c.o TU of libsyscall in the port build tree, fatal IOKit/IOReturn.h before, clean after.
-xnu xnu-iokit-error-tables-skip.patch
-# darlingserver-pthreadkill-log.patch: diagnostics only. A guest pthread_kill reaches the target through Thread::sendSignal, which tgkills on the guest's behalf, so the host kernel stamps darlingserver's own pid into si_pid and the signal looks like a server decision when it is a passthrough. Logs caller pid/tid, target tid and the guest-numbered signal under DARLING_TRAP_LOG.
-# darlingserver-pthreadkill-log.patch: folded into the darlingserver gitlink ed31b2d6 (the change is already upstream; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" succeeds, rc=0). Content present at src/call.cpp:670. Patch file kept; series entry commented out.
-# darlingserver darlingserver-pthreadkill-log.patch
-
 # darlingserver-dispatch-coalesce.patch: coalesce redundant per-thread WorkQueue dispatches
 # (resume/condvar-signal flood) and re-dispatch an idle non-suspended thread whose direct
 # pendingCall push was coalesced behind an already-queued item. Canon dsdiag: resume_scheduled
 # in the hundreds of millions vs ~1.2k suspends; five idle pendingCall!=0/activeCall=0
 # microthreads, dowork_deferred=0, dowork_already_running=0. Applies to gitlink ed31b2d6.
 darlingserver darlingserver-dispatch-coalesce.patch
-
 # darlingserver-workers-available-leak.patch: a temporary WorkQueue worker that times out in
 # wait_for returns without the wait predicate ever giving back _threadsAvailable (the predicate
 # only decrements when it takes an item or the queue is dying), so the count keeps a phantom
@@ -236,7 +82,6 @@ darlingserver darlingserver-dispatch-coalesce.patch
 # wakeup is lost. Releases the slot under the queue lock before the thread detaches.
 # Applies to gitlink ed31b2d6 after darlingserver-dispatch-coalesce.patch.
 darlingserver darlingserver-workers-available-leak.patch
-
 # darlingserver-condvar-wake-outside-lock.patch: dtape_condvar_signal resumed each waiter
 # while holding the condvar's queue lock; thread_resume runs the server's scheduling code
 # (takes other locks, may run a microthread), and a resumed waiter whose path re-enters the
@@ -244,7 +89,6 @@ darlingserver darlingserver-workers-available-leak.patch
 # and resumes them after unlocking it. Applies to gitlink ed31b2d6 after
 # darlingserver-workers-available-leak.patch (condvar.c is untouched by the earlier patches).
 darlingserver darlingserver-condvar-wake-outside-lock.patch
-
 # darlingserver-condvar-corrupt-guard.patch: the suspension_condvar queue was measured
 # cyclic (a node with next=prev=self; two threads deadlocked on it). Guards every TAILQ
 # op on it (signal remove, wake insert/remove, wait insert) with a self-cycle check and
@@ -252,7 +96,6 @@ darlingserver darlingserver-condvar-wake-outside-lock.patch
 # (op, condvar, tid, next, prev, head.last) and sets a one-shot flag. Log only, no
 # behaviour change. Applies to gitlink ed31b2d6 after darlingserver-condvar-wake-outside-lock.patch.
 darlingserver darlingserver-condvar-corrupt-guard.patch
-
 # darlingserver-wait-queue-stray-wakeup.patch: a waiter resumed by thread_release() or a
 # remembered wakeup returns from thread_suspend with its mutex_link still on the wait queue;
 # dtape_condvar_wait and dtape_mutex_lock then inserted the same link again, turning the queue
@@ -261,7 +104,6 @@ darlingserver darlingserver-condvar-corrupt-guard.patch
 # with the queue lock dropped around each resume. Applies to gitlink ed31b2d6 after
 # darlingserver-condvar-corrupt-guard.patch.
 darlingserver darlingserver-wait-queue-stray-wakeup.patch
-
 # darlingserver-parked-uaf-refguard.patch: a parked thread could be released while its
 # mutex_link still sat on a wait queue (interrupt-replay leaves _activeCall null, and
 # notifyDead released it; under impersonation the link belongs to the fake guest thread
@@ -270,7 +112,6 @@ darlingserver darlingserver-wait-queue-stray-wakeup.patch
 # or the waiter's own stale removal), and Thread::resume() does not schedule a dead thread.
 # Applies to gitlink ed31b2d6 after darlingserver-wait-queue-stray-wakeup.patch.
 darlingserver darlingserver-parked-uaf-refguard.patch
-
 # darlingserver-dtape-decl.patch: parked-uaf-refguard calls dtape_thread_retain/release
 # from locks.c and condvar.c, which include only the internal thread.h; that header does
 # not pull the public duct-tape.h where the two are declared, so both files failed to
@@ -289,16 +130,3 @@ cocotron cocotron-appkit-best-representation.patch
 # its colour space name); drawInRect composites the image (sub-rect, scaled, blend mode mapped by
 # name, alpha, flipped-context aware) through CoreGraphics. Applies after cocotron-appkit-canInit-null.
 cocotron cocotron-appkit-bitmap-colorspace-draw.patch
-# darlingserver-port-lifecycle.patch: folded into the darlingserver gitlink (submodule branch
-# task/port-lifecycle-ds, commit f9cb3c9f): PORT-LC category (always logged, no DSERVER_LOG_LEVEL)
-# on Kqchan::MachPort create / rights / destroy / create-fail, keyed by port address and object,
-# so a canon can bind a recv-fail address to the port's lifetime. Instrumentation only.
-# On a fresh gitlink extract forward "git apply --check" fails and reverse check succeeds, so the
-# content is already present. Patch file kept; series entry commented out.
-# darlingserver darlingserver-port-lifecycle.patch
-# cocotron-cg-match-color-space.patch: CGColorCreateCopyByMatchingToColorSpace was a zero-returning stub
-# in the supplement (NULL components, count=0), and the CFT caption path traps when the count is below 4
-# (CoreGraphics caller +0x23e18ac). CoreGraphics now implements the matching through Onyx2D's device-RGB
-# conversion; the supplement skips the name and re-exports CoreGraphics.
-# cocotron-cg-match-color-space.patch: folded into the cocotron gitlink 5188bb07 (the change is already in the source with sema anchors START_CGCOLOR_MATCH; on a fresh gitlink extract forward "git apply --check" fails and reverse "git apply --reverse --check" fails at CoreGraphics/CGColor.m:55 and CoreGraphics/include/CoreGraphics/CGColor.h:47, so the patch is stale). Content present at CoreGraphics/CGColor.m:73 and CoreGraphics/include/CoreGraphics/CGColor.h:49. Patch file kept; series entry commented out.
-# cocotron cocotron-cg-match-color-space.patch
