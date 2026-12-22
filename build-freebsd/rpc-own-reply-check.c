@@ -324,6 +324,24 @@ static void check_pushed_descriptor(void) {
 	end(name, ok);
 }
 
+// the descriptor comes with the first datagram of the wait: the server gets its own copy, the client closes this one
+static void check_pushed_descriptor_first(void) {
+	const char* name = "interrupt_enter: another call's reply with a descriptor first, own";
+	int ok = 1;
+	int status;
+
+	begin();
+	queue_reply(dserver_callnum_kqchan_mach_port_open, sizeof(dserver_rpc_reply_kqchan_mach_port_open_t), 0, 1, token_none);
+	queue_reply(dserver_callnum_interrupt_enter, sizeof(dserver_rpc_reply_interrupt_enter_t), 0, 0, token_own);
+	status = dserver_rpc_interrupt_enter();
+
+	CHECK(status == 0);
+	CHECK(pushed_count == 1);
+	CHECK(pushed[0].descriptors == 1);
+	CHECK(socket_is_empty());
+	end(name, ok);
+}
+
 static void check_ordinary_call(void) {
 	const char* name = "thread_self_trap: stray, short, stray with a descriptor, own";
 	int ok = 1;
@@ -429,6 +447,7 @@ int main(int argc, char** argv) {
 
 	check_interrupt_enter();
 	check_pushed_descriptor();
+	check_pushed_descriptor_first();
 	check_ordinary_call();
 	check_invariant();
 	check_old_server();
