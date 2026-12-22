@@ -237,11 +237,11 @@ def string_source(name):
 
 # Images no stub generator rewrites (they have their own generator or are real system libraries);
 # rebuild-stub-data.py skips them, so the caller passes the whole stub list.
-# ImageIO.framework: the real implementation (src/frameworks/ImageIO on Onyx2D, build-imageio.sh) is not shipped yet;
-# return it here (add the ImageIO.framework alternative back) when IMAGEIO-DECODE is green.
+# ImageIO.framework is the real implementation (build-imageio.sh). Its string constants look like stub data, so
+# a rebuild would replace every function with a no-op and no image would decode.
 EXCLUDE_IMAGES = re.compile(
     r"(/usr/lib/(suppl|cg-supl|SystemConfigurationExtras)\.dylib$"
-    r"|/OpenDirectory\.framework/|/usr/lib/system/)")
+    r"|/OpenDirectory\.framework/|/ImageIO\.framework/|/usr/lib/system/)")
 
 
 def is_excluded_image(path):

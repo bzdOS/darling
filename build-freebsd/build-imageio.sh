@@ -4,7 +4,8 @@
 # Usage: DARLING_OVERLAY=... [DARLING_BUILD_DIR=/var/darling-build] [DARLING_SRC_DIR=...] sh build-freebsd/build-imageio.sh [--install]
 #   without --install: artifact only, in $DARLING_BUILD_DIR/imageio/staged-overlay/.../ImageIO
 #   --install: the artifact is copied into the overlay; the previous image is kept once in
-#              $DARLING_BACKUP_DIR (default /opt/darling/backup) as ImageIO.pre-r5
+#              $DARLING_BACKUP_DIR (default: BACKUP_DIR below) as ImageIO.pre-r5, and into
+#              $DARLING_BUILD_DIR/stub-data as the build reference of stage-gate.sh
 # Does not touch any other build directory.
 set -e
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -77,5 +78,8 @@ if [ "${1:-}" = "--install" ]; then
 	mkdir -p "${BACKUP_DIR}"
 	[ -e "${BACKUP_DIR}/ImageIO.pre-r5" ] || cp -p "${OVERLAY}/${FW}" "${BACKUP_DIR}/ImageIO.pre-r5"
 	cp "${STAGED_OVERLAY}/${FW}" "${OVERLAY}/${FW}"
+	# stage-gate.sh compares this reference with the overlay and the staged copy
+	mkdir -p "${DARLING_BUILD_DIR}/stub-data"
+	cp "${STAGED_OVERLAY}/${FW}" "${DARLING_BUILD_DIR}/stub-data/ImageIO"
 	echo "Installed: ${OVERLAY}/${FW}"
 fi

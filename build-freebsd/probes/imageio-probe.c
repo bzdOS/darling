@@ -70,6 +70,11 @@ int main(void)
 	CFTypeRef jd = CFDataCreate(0, junk, sizeof junk);
 	CFTypeRef js = CGImageSourceCreateWithData(jd, 0);
 	printf("IMAGEIO-R w=%lu h=%lu count=%lu garbage=%s\n", w, h, n, js ? "obj" : "null");
+	fflush(stdout);
+	/* applications load their resource images this way, and abort when it answers nil */
+	id img = ((id (*)(id, void *))objc_msgSend)(objc_getClass("NSImage"), sel_registerName("alloc"));
+	id im = ((id (*)(id, void *, id))objc_msgSend)(img, sel_registerName("initWithData:"), (id)d);
+	printf("IMAGEIO-NSIMAGE ok=%d\n", im ? 1 : 0);
 	printf("IMGREP-BEGIN\n");
 	fflush(stdout);
 	id cls = objc_getClass("NSBitmapImageRep");

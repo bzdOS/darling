@@ -187,9 +187,10 @@ fi
 # END_MLDR_REASON
 # images with their own generator that build-stub-data.sh leaves out of images.txt but whose md5 is still gated
 # (SystemConfigurationExtras.dylib: build-suppl-stubs.sh; it was counted until it was excluded from images.txt)
+# (ImageIO: build-imageio.sh, which keeps its build reference in stub-data: an overlay copy that is not that build is red)
 # (AppKit: build-appkit.sh stages it into the overlay only; there is no stub-data copy, so the line compares overlay vs staged:
 # a missing built file leaves built=overlay below, a stale staged copy is refreshed or reported like any other image)
-EXTRA_IMAGES="usr/lib/SystemConfigurationExtras.dylib System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"
+EXTRA_IMAGES="usr/lib/SystemConfigurationExtras.dylib System/Library/Frameworks/AppKit.framework/Versions/C/AppKit System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO"
 # START_GATE_IMAGE_SCAN
 # Contract: gate_image_scan hashes every gated image (images.txt + EXTRA_IMAGES) as built
 # (stub-data), overlay ($DARLING_OVERLAY) and staged ($SO). images.txt stores absolute paths

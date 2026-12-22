@@ -1,10 +1,11 @@
-# Refresh deliberately with check-data-as-code.py --write-stub-list; hand-add a tree
-# implementation (ImageIO) stays a stub of the tree.
-# overlay), and build-stub-data.sh re-emits them, so the set does not depend on the
-# path per line. check-data-as-code.py --list-stubs prints these (resolved under the
-# shape of whatever image is installed right now: an image replaced by a real
-# stub the shape scan cannot see.
 # stub-data-images.txt -- the stub images this tree ships, one overlay-relative install
+# path per line. check-data-as-code.py --list-stubs prints these (resolved under the
+# overlay), and build-stub-data.sh re-emits them, so the set does not depend on the
+# shape of whatever image is installed right now. An image that got a real
+# implementation with its own builder is removed from here: re-emitting it would
+# overwrite the implementation with no-ops.
+# Refresh deliberately with check-data-as-code.py --write-stub-list; hand-add a tree
+# stub the shape scan cannot see.
 /System/Library/Frameworks/AVFoundation.framework/Versions/A/AVFoundation
 /System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate
 /System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices
@@ -28,7 +29,6 @@
 /System/Library/Frameworks/ForceFeedback.framework/Versions/A/ForceFeedback
 /System/Library/Frameworks/GameController.framework/Versions/A/GameController
 /System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface
-/System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO
 /System/Library/Frameworks/LaunchServices.framework/Versions/A/LaunchServices
 /System/Library/Frameworks/MediaAccessibility.framework/Versions/A/MediaAccessibility
 /System/Library/Frameworks/MediaPlayer.framework/Versions/A/MediaPlayer

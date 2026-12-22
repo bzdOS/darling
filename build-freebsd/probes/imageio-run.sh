@@ -1,7 +1,8 @@
 #!/bin/sh
 # imageio-run.sh - builds and runs tests/imageio-probe-macho in a live darling process with the deployed ImageIO and AppKit.
 # Prints two lines:
-#   IMAGEIO-DECODE pass|FAIL w= h= want=4x3 count= garbage=<null|obj>   (8-bit PNG decoded, size matches, garbage gives a NULL source)
+#   IMAGEIO-DECODE pass|FAIL w= h= want=4x3 count= garbage=<null|obj> nsimage=<0|1>   (8-bit PNG decoded, size matches, garbage
+#                                                       gives a NULL source, -[NSImage initWithData:] on the PNG answers an image)
 #   IMGREP-NULL pass|FAIL rc=<n> canInit=<0|1>                          (+[NSBitmapImageRep canInitWithData:] on garbage: NO, no crash, rc=0)
 # When imageio-png-gen.sh succeeds, the probe FIRST decodes the scenario Chrome icon PNG and a generated
 # 1024x1024 8-bit RGBA PNG through the crash chain of the PNG SIGBUS (CGImageSourceCreateImageAtIndex and
@@ -39,10 +40,11 @@ i=0; while [ $i -lt "$WAIT" ]; do grep -qa "IMAGEIO-PROBE-DONE\|FATAL signal" "$
 sleep 2
 for p in $(pgrep -x darlingserver); do case "$PRE" in *" $p "*) ;; *) sudo kill -9 "$p" 2>/dev/null;; esac; done
 L=$(grep -a "^IMAGEIO-R " "$LOG" | tail -1)
+N=$(grep -a "^IMAGEIO-NSIMAGE " "$LOG" | tail -1); N=${N#*ok=}
 if [ -z "$L" ]; then echo "$F1 [no result] log=$LOG"; echo "$F2 [no result]"; exit 1; fi
 w=${L#*w=}; w=${w%% *}; h=${L#*h=}; h=${h%% *}; c=${L#*count=}; c=${c%% *}; g=${L#*garbage=}
-if [ "$w" = 4 ] && [ "$h" = 3 ] && [ "$c" -ge 1 ] && [ "$g" = null ]; then R1=0; echo "IMAGEIO-DECODE pass w=$w h=$h want=4x3 count=$c garbage=$g"
-else R1=1; echo "$F1 w=$w h=$h want=4x3 count=$c garbage=$g"; fi
+if [ "$w" = 4 ] && [ "$h" = 3 ] && [ "$c" -ge 1 ] && [ "$g" = null ] && [ "$N" = 1 ]; then R1=0; echo "IMAGEIO-DECODE pass w=$w h=$h want=4x3 count=$c garbage=$g nsimage=$N"
+else R1=1; echo "$F1 w=$w h=$h want=4x3 count=$c garbage=$g nsimage=${N:-none}"; fi
 K=$(grep -a "^IMGREP-R " "$LOG" | tail -1)
 if [ -n "$K" ] && grep -qa "IMAGEIO-PROBE-DONE" "$LOG" && [ "${K#*canInit=}" = 0 ]; then echo "IMGREP-NULL pass rc=0 canInit=0"
 else echo "$F2 rc=crash canInit=${K#*canInit=} [$(grep -a 'FATAL signal\|SIGILL\|SIGTRAP\|int3' "$LOG" | tail -1)]"; fi

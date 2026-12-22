@@ -31,9 +31,9 @@ is matched by its path under the overlay, or by the path after `=` in --stub FIL
 
 Stubs: the images the TREE declares in stub-data-images.txt (this script's directory),
 resolved under <overlay>, plus every path given with --stub. The list is not a scan
-of the overlay on purpose: a stub image whose installed copy is replaced by a real
-one (e.g. ImageIO when the real framework is installed) is still a stub of this
-tree, so the list -- and what build-stub-data re-emits -- is the same on every host.
+of the overlay on purpose: what is installed on one host does not change what the
+tree declares, so the list -- and what build-stub-data re-emits -- is the same on
+every host.
 An image whose installed copy is absent from this overlay is skipped; the tree list
 alone decides which images are stubs. --write-stub-list refreshes the tree list from
 the current overlay (declared list plus every image the old shape scan finds), so a
@@ -73,8 +73,9 @@ STUB_LIST_HEAD = """\
 # stub-data-images.txt -- the stub images this tree ships, one overlay-relative install
 # path per line. check-data-as-code.py --list-stubs prints these (resolved under the
 # overlay), and build-stub-data.sh re-emits them, so the set does not depend on the
-# shape of whatever image is installed right now: an image replaced by a real
-# implementation (ImageIO) stays a stub of the tree.
+# shape of whatever image is installed right now. An image that got a real
+# implementation with its own builder is removed from here: re-emitting it would
+# overwrite the implementation with no-ops.
 # Refresh deliberately with check-data-as-code.py --write-stub-list; hand-add a tree
 # stub the shape scan cannot see.
 """

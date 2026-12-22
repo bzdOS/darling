@@ -11,7 +11,8 @@
 #   3. the gate runs again and must pass (set -e).
 #
 # Images with their own generator keep it: suppl.dylib, cg-supl.dylib and
-# SystemConfigurationExtras.dylib (build-suppl-stubs.sh), the OpenDirectory stand-in (build-opendirectory-stub.sh).
+# SystemConfigurationExtras.dylib (build-suppl-stubs.sh), the OpenDirectory stand-in (build-opendirectory-stub.sh),
+# ImageIO.framework (build-imageio.sh).
 # The Chrome framework root for the string-constant providers is NULLCONST_CHROME_ROOT, default <overlay>/Frameworks (as null-const-probe.sh).
 # Set CHROME_APP so the Chrome framework is a consumer (rule c of the check).
 #
@@ -31,7 +32,7 @@ python3 "$CHK" --overlay "$OV" --list-stubs > "$W/stubs.txt"
 # images that have their own generator are left to it, and the real system libraries
 # under usr/lib/system are never rewritten
 grep -v -e '/usr/lib/suppl.dylib$' -e '/usr/lib/cg-supl.dylib$' -e '/usr/lib/SystemConfigurationExtras.dylib$' \
-        -e '/OpenDirectory.framework/' -e '/usr/lib/system/' "$W/stubs.txt" > "$W/images.txt"
+        -e '/OpenDirectory.framework/' -e '/ImageIO.framework/' -e '/usr/lib/system/' "$W/stubs.txt" > "$W/images.txt"
 # shellcheck disable=SC2046
 python3 "$SRC/build-freebsd/rebuild-stub-data.py" --overlay "$OV" --work "$W" \
     --data-list "$W/data-names.txt" --chrome-providers "${NULLCONST_CHROME_ROOT:-$OV/Frameworks}" "$@" $(cat "$W/images.txt")
