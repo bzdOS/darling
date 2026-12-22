@@ -2405,6 +2405,31 @@ mldr_describe_addr(uintptr_t addr, char *out, size_t outsz)
     return out;
 }
 
+/* START_MAPPED_FILE_SITE */
+/* Guest dylibs and frameworks are mapped by dyld, so they are not in the
+ * loader's image registry; the kernel's map still names the file, and the
+ * offset in it tells which check died. Leaves out untouched when addr is not
+ * in a file mapping. */
+static void
+mldr_describe_mapped_file(uintptr_t addr, char *out, size_t outsz)
+{
+    int cnt = 0;
+    struct kinfo_vmentry *v = kinfo_getvmmap(getpid(), &cnt);
+
+    for (int i = 0; v != NULL && i < cnt; i++) {
+        uintptr_t lo = (uintptr_t)v[i].kve_start;
+
+        if (addr < lo || addr >= (uintptr_t)v[i].kve_end)
+            continue;
+        if (v[i].kve_path[0] != '\0')
+            snprintf(out, outsz, "%s+0x%llx", mldr_basename(v[i].kve_path),
+                     (unsigned long long)(addr - lo + v[i].kve_offset));
+        break;
+    }
+    free(v);
+}
+/* END_MAPPED_FILE_SITE */
+
 /*
  * purpose:  Plant a one-shot ud2 breakpoint at <image>+<offset> for every entry
  *           in MLDR_TRAP_AT that names the image just mapped, so guest code
@@ -6085,69 +6110,9 @@ sigill_handler_inner(int signo, siginfo_t *info, void *uctx_void)
             }
         }
         if (!is_ours) {
-            static volatile unsigned int s_check_site_resume_count;
             char site[256];
             mldr_describe_addr((uintptr_t)mc->mc_rip, site, sizeof(site));
-
-            /* Narrow fact-based resume for known CFT ImmediateCrash ud2 window:
-             * module attribution from vmmap (same source as SIGTRAP-AUDIT). */
-            {
-                const char *cft_name = "Google Chrome for Testing Framework";
-                int cnt = 0;
-                struct kinfo_vmentry *v = kinfo_getvmmap(getpid(), &cnt);
-                if (v) {
-                    for (int i = 0; i < cnt; i++) {
-                        uintptr_t s = (uintptr_t)v[i].kve_start;
-                        uintptr_t e = (uintptr_t)v[i].kve_end;
-                        if ((uintptr_t)mc->mc_rip < s || (uintptr_t)mc->mc_rip >= e)
-                            continue;
-                        if (v[i].kve_path[0] != '\0') {
-                            const char *base = v[i].kve_path;
-                            for (const char *p = base; *p != '\0'; p++)
-                                if (*p == '/') base = p + 1;
-                            int match = 1;
-                            for (int j = 0; cft_name[j] != '\0'; j++) {
-                                if (base[j] != cft_name[j]) { match = 0; break; }
-                            }
-                            if (match && base[sizeof("Google Chrome for Testing Framework") - 1] == '\0') {
-                                unsigned long long image_off = (unsigned long long)((uintptr_t)mc->mc_rip - s) + (unsigned long long)v[i].kve_offset;
-                                if ((image_off >= 0x1e39fb0ULL && image_off < 0x1e3a382ULL) ||
-                                    (image_off >= 0x25d5960ULL && image_off < 0x25d5975ULL)) {
-                                    unsigned int n = __atomic_add_fetch(&s_check_site_resume_count, 1, __ATOMIC_RELAXED);
-                                    if (n <= 16u) {
-                                        /* New site (0x25d596f) resumes to its own success path
-                                         * (0x25d595e: movq %rbx,%rdi; ...; jmp 0xdbbefea), not to the
-                                         * older site's pointer-deref target (0x1e39f09). */
-                                        unsigned long long resume_target;
-                                        if (image_off >= 0x25d5960ULL && image_off < 0x25d5975ULL)
-                                            resume_target = 0x25d595eULL;
-                                        else
-                                            resume_target = 0x1e39f09ULL;
-                                        unsigned long long rip_to = (unsigned long long)mc->mc_rip - image_off + resume_target;
-                                        if (mldr_resume_target_is_continuation((uintptr_t)rip_to)) {
-                                            TRAPLOG("[darling-mldr] CHECK-SITE-RESUME: n=%u rip_from=0x%llx rip_to=0x%llx module_off=0x%llx\n",
-                                                n, (unsigned long long)mc->mc_rip, rip_to, image_off);
-                                            mc->mc_rip = (register_t)rip_to;
-                                            free(v);
-                                            return;
-                                        }
-                                        TRAPLOG("[darling-mldr] CHECK-SITE-REFUSE: n=%u rip_from=0x%llx rip_to=0x%llx module_off=0x%llx (target is padding or a prologue, no resume)\n",
-                                            n, (unsigned long long)mc->mc_rip, rip_to, image_off);
-                                    } else {
-                                        TRAPLOG("[darling-mldr] CHECK-SITE-RESUME-CAP: n=%u rip=0x%llx module_off=0x%llx\n",
-                                            n, (unsigned long long)mc->mc_rip, image_off);
-                                    }
-                                } else {
-                                    TRAPLOG("[darling-mldr] CHECK-SITE-OUTSIDE: rip=0x%llx module_off=0x%llx (CFT ud2 outside resume window, no resume)\n",
-                                        (unsigned long long)mc->mc_rip, image_off);
-                                }
-                            }
-                        }
-                        break;
-                    }
-                    free(v);
-                }
-            }
+            mldr_describe_mapped_file((uintptr_t)mc->mc_rip, site, sizeof(site));
 
             TRAPLOG(
                 "[darling-mldr] genuine SIGILL (ud2, not a patched trampoline)"
@@ -6462,45 +6427,6 @@ mldr_vmmap_resolve_addrs(const uintptr_t *addrs, size_t naddrs)
     free(v);
 }
 
-/*
- * purpose:  Map a guest rip to its containing CFT framework image and to the
- *           module offset (kve_offset included), the same source the SIGTRAP
- *           audit and the CHECK-site resume use.
- * output:   1 and *off / *base set when rip lies inside the CFT framework
- *           image; 0 otherwise (*base is the runtime load address).
- */
-static int
-mldr_cft_image_off(uintptr_t rip, unsigned long long *off, uintptr_t *base)
-{
-    int cnt = 0;
-    struct kinfo_vmentry *v = kinfo_getvmmap(getpid(), &cnt);
-    if (v == NULL)
-        return 0;
-    static const char cft_name[] = "Google Chrome for Testing Framework";
-    int found = 0;
-    for (int i = 0; i < cnt; i++) {
-        uintptr_t s = (uintptr_t)v[i].kve_start;
-        uintptr_t e = (uintptr_t)v[i].kve_end;
-        if (rip < s || rip >= e)
-            continue;
-        if (v[i].kve_path[0] == '\0')
-            break;              /* anon mapping: not the image we name */
-        const char *b = v[i].kve_path;
-        for (const char *p = b; *p != '\0'; p++)
-            if (*p == '/')
-                b = p + 1;
-        size_t n = sizeof(cft_name) - 1;
-        if (strncmp(b, cft_name, n) != 0 || b[n] != '\0')
-            break;
-        *off = (unsigned long long)(rip - s) + (unsigned long long)v[i].kve_offset;
-        *base = s;
-        found = 1;
-        break;
-    }
-    free(v);
-    return found;
-}
-
 /* START_CRASH_REENTRY_GUARD */
 /* Contract: at most one fatal dump per thread. A fatal signal that interrupts
  * another fatal dump (or a re-delivery that follows one) must not print a
@@ -6591,179 +6517,6 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
     ucontext_t *uctx = (ucontext_t *)uctx_void;
     mcontext_t *mc   = &uctx->uc_mcontext;
 
-    /* CFT CHECK-site continuation: the vtable callq *0x10(%rax) at module_off
-     * 0x1e3a38c faults BUS_OBJERR because the object the CHECK at 0x1e3a378
-     * rejected has a garbage isa (rax = *(rsi), unmapped). The int3 chain is
-     * already resumed past (CHECK-SITE-INT3-RESUME to 0x1e3a382); the
-     * continuation at 0x1e3a38f re-enters the same dead object, so the cycle
-     * dies on the same site again.
-     *
-     * Two resumes, both validated, neither of them a suppression of the audit:
-     *   A) the cleanup iterator step at 0x1e3a36a (movq 0x8(%r14), %r14; jmp
-     *      0x1e39fd2) — taken only when r14 is a readable element AND the
-     *      element it names (r14_new) is readable too: the loop head at
-     *      0x1e39fd2 dereferences r14_new on the very next instruction
-     *      (cmpl 0x20(%r14), %r12d), so an unreadable target is the same fault
-     *      one step later, not a resume.
-     *   B) the instruction after the faulting call (0x1e3a38f) — fallback only
-     *      when the contract-safe bailout below cannot be proven at runtime.
-     *      Measured on the r4g9 series: r14_old is 0 at this site (r14 is the
-     *      list head the found-element path loaded from *(rdi+0x58), and the
-     *      element the call needs is in rsi, not r14), so r14+8 is the NULL
-     *      page and A can never fire. Skipping the call re-entered the same
-     *      rejected object, so the r14_old==0 case now returns through the
-     *      proven epilogue instead (contract below).
-     * Both are bounded (n <= 4096) and both print old/new rip and r14. */
-    if (signo == SIGBUS) {
-        uintptr_t base;
-        unsigned long long off;
-        if (mldr_cft_image_off((uintptr_t)mc->mc_rip, &off, &base) &&
-            off == 0x1e3a38cULL) {
-            static volatile unsigned int s_vtable_resume_count;
-            unsigned int n = __atomic_add_fetch(&s_vtable_resume_count, 1,
-                                                __ATOMIC_RELAXED);
-            if (n <= 4096u) {
-                uint64_t r14_old = (uint64_t)mc->mc_r14;
-                uint64_t r14_new = 0, r14_word = 0;
-                uint64_t vt = (uint64_t)mc->mc_rax, vt_word = 0;
-                int vt_ok = mldr_dump_read_guarded((uintptr_t)vt, &vt_word);
-                int r14_ok = r14_old != 0 &&
-                    mldr_dump_read_guarded((uintptr_t)(r14_old + 8ULL),
-                                           &r14_new);
-                int next_ok = r14_ok && r14_new != 0 &&
-                    mldr_dump_read_guarded((uintptr_t)r14_new, &r14_word);
-                uintptr_t rip_to = (uintptr_t)((unsigned long long)mc->mc_rip
-                    - off + (next_ok ? 0x1e39fd2ULL : 0x1e3a38fULL));
-                /* The guest re-enters the rejected object: measured on the
-                 * r4h series, 65 hits in 10 s (6/s, each doing the loop
-                 * body's real work), so the old bound of 64 turned the resume
-                 * into the death it was meant to avoid. The bound is now above
-                 * what a 120 s run can reach; the full audit is printed for the
-                 * first hits and counted after, so the log keeps the reason
-                 * without a thousand lines of the same site. */
-                if (next_ok) {
-                    if (n <= 8u || n % 256u == 0u)
-                        TRAPLOG(
-                            "[darling-mldr] CHECK-SITE-VTABLE-RESUME: n=%u"
-                            " rip_from=0x%llx rip_to=0x%llx module_off=0x%llx"
-                            " r14_old=0x%llx r14_new=0x%llx\n",
-                            n, (unsigned long long)mc->mc_rip,
-                            (unsigned long long)rip_to, off,
-                            (unsigned long long)r14_old,
-                            (unsigned long long)r14_new);
-                    mc->mc_r14 = (register_t)r14_new;
-                    mc->mc_rip = (register_t)rip_to;
-                    return;
-                }
-                /* START_VTABLE_CONTRACT_BAILOUT */
-                /* Contract (llvm-objdump21 on CFT, measured this turn):
-                 * 0x1e3a00f stores zero into -0x30(%rbp) on the not-found path;
-                 * 0x1e39ffb is the epilogue of 0x1e39fb0 (addq $0x78,%rsp; pop
-                 * rbx,r12,r13,r14,r15,rbp; retq) returning to the caller at
-                 * 0x1e39f09; the caller does `movq (%rax),%r14; test; je
-                 * 0x1e39f60` before refcounting with `incl (%r14)`. A zeroed
-                 * result slot in rax is therefore safe, while null or garbage
-                 * in rax dies at 0x1e39f09. On the measured r14_old==0 state,
-                 * return through 0x1e39ffb with rax = rbp-0x30 instead of
-                 * skipping back into the rejected object. Cap stays 4096. */
-                if (n == 1u) {
-                    uintptr_t rsi = (uintptr_t)mc->mc_rsi;
-                    uintptr_t rdi = (uintptr_t)mc->mc_rdi;
-                    uint64_t sw[4] = {0, 0, 0, 0}, vw[4] = {0, 0, 0, 0};
-                    uint64_t rdiw = 0, slotw = 0;
-                    int sok[4], vok[4], rdik, slotk;
-                    char ws[256];
-                    for (int i = 0; i < 4; i++) {
-                        sok[i] = mldr_dump_read_guarded(rsi + (uintptr_t)(8 * i), &sw[i]);
-                        vok[i] = mldr_dump_read_guarded(vt + (uintptr_t)(8 * i), &vw[i]);
-                    }
-                    rdik = mldr_dump_read_guarded(rdi, &rdiw);
-                    slotk = mldr_dump_read_guarded((uintptr_t)mc->mc_rbp - 0x30ULL, &slotw);
-                    TRAPLOG(
-                        "[darling-mldr] CHECK-SITE-VTABLE-PROV: n=%u module_off=0x%llx"
-                        " rsi=0x%llx *rsi=0x%llx rsi_words=%016llx %016llx %016llx %016llx (ok=%d%d%d%d)"
-                        " rdi=0x%llx *rdi=0x%llx(ok=%d)\n",
-                        n, off, (unsigned long long)rsi,
-                        (unsigned long long)sw[0], (unsigned long long)sw[0],
-                        (unsigned long long)sw[1], (unsigned long long)sw[2],
-                        (unsigned long long)sw[3], sok[0], sok[1], sok[2], sok[3],
-                        (unsigned long long)rdi, (unsigned long long)rdiw, rdik);
-                    TRAPLOG(
-                        "[darling-mldr] CHECK-SITE-VTABLE-PROV-RAX: rax=0x%llx"
-                        " rax_words=%016llx %016llx %016llx %016llx (ok=%d%d%d%d)"
-                        " rbp=0x%llx slot=rbp-0x30=0x%llx slot_word=0x%llx(ok=%d)\n",
-                        (unsigned long long)vt,
-                        (unsigned long long)vw[0], (unsigned long long)vw[1],
-                        (unsigned long long)vw[2], (unsigned long long)vw[3],
-                        vok[0], vok[1], vok[2], vok[3],
-                        (unsigned long long)mc->mc_rbp,
-                        (unsigned long long)((uintptr_t)mc->mc_rbp - 0x30ULL),
-                        (unsigned long long)slotw, slotk);
-                    for (int i = 0; i < 16; i++) {
-                        uint64_t cw = 0;
-                        uintptr_t ca = (uintptr_t)mc->mc_rsp + (uintptr_t)(8 * i);
-                        if (!mldr_dump_read_guarded(ca, &cw))
-                            break;
-                        if (cw < 0x1000000ULL)
-                            continue;
-                        mldr_describe_addr((uintptr_t)cw, ws, sizeof(ws));
-                        if (strstr(ws, "<unknown>") == NULL)
-                            TRAPLOG("[darling-mldr] CHECK-SITE-VTABLE-PROV-CALLER[%d] 0x%llx %s\n",
-                                i, (unsigned long long)cw, ws);
-                    }
-                }
-                /* A has no valid target: keep the abort audit (the reason the
-                 * iterator step was refused), then try the proven bailout. */
-                if (n <= 8u || n % 256u == 0u)
-                    TRAPLOG(
-                        "[darling-mldr] CHECK-SITE-VTABLE-RESUME-ABORT: n=%u"
-                        " rip_from=0x%llx module_off=0x%llx"
-                        " r14_old=0x%llx r14_next_unreadable"
-                        " r14_new=0x%llx vt=0x%llx vt_ok=%d\n",
-                        n, (unsigned long long)mc->mc_rip, off,
-                        (unsigned long long)r14_old,
-                        (unsigned long long)r14_new,
-                        (unsigned long long)vt, vt_ok);
-                {
-                    uint64_t zslot = 0;
-                    uintptr_t zaddr = (uintptr_t)mc->mc_rbp - 0x30ULL;
-                    if (r14_old == 0 && mldr_dump_read_guarded(zaddr, &zslot) &&
-                        zslot == 0) {
-                        uintptr_t bail = (uintptr_t)((unsigned long long)mc->mc_rip
-                            - off + 0x1e39ffbULL);
-                        if (n <= 8u || n % 256u == 0u)
-                            TRAPLOG(
-                                "[darling-mldr] CHECK-SITE-VTABLE-BAILOUT: n=%u"
-                                " rip_from=0x%llx rip_to=0x%llx module_off=0x%llx"
-                                " rax=0x%llx (rbp-0x30 zero slot) -> caller 0x1e39f09\n",
-                                n, (unsigned long long)mc->mc_rip,
-                                (unsigned long long)bail, off,
-                                (unsigned long long)zaddr);
-                        mc->mc_rax = (register_t)zaddr;
-                        mc->mc_rip = (register_t)bail;
-                        return;
-                    }
-                }
-                if (n <= 8u || n % 256u == 0u)
-                    TRAPLOG(
-                        "[darling-mldr] CHECK-SITE-VTABLE-RESUME-SKIP: n=%u"
-                        " rip_from=0x%llx rip_to=0x%llx module_off=0x%llx"
-                        " (resume target unreadable, skipping the rejected call)\n",
-                        n, (unsigned long long)mc->mc_rip,
-                        (unsigned long long)rip_to, off);
-                mc->mc_rip = (register_t)rip_to;
-                return;
-                /* END_VTABLE_CONTRACT_BAILOUT */
-            } else {
-                TRAPLOG(
-                    "[darling-mldr] CHECK-SITE-VTABLE-RESUME-CAP: n=%u"
-                    " rip=0x%llx module_off=0x%llx r14=0x%llx\n",
-                    n, (unsigned long long)mc->mc_rip, off,
-                    (unsigned long long)mc->mc_r14);
-            }
-        }
-    }
-
     if (!mldr_crash_claim()) {
         char mk[] = "[darling-mldr] duplicate fatal suppressed signal=000\n";
         int sn = signo > 999 ? 999 : (signo < 0 ? 0 : signo);
@@ -6822,7 +6575,7 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
      * caller; the saved guest ucontext that mldr_dump_uctx_chain just printed
      * carries the valid delivery rsp/rbp. Dump 16 words from that rsp and walk
      * that rbp, resolving through the same dyld image registry. Other fatals
-     * (nonzero rip/addr, SIGILL ud2, SIGBUS CFT site) do not enter. */
+     * (nonzero rip/addr, SIGILL ud2, SIGBUS) do not enter. */
     if (signo == SIGSEGV && mc->mc_rip == 0 && info->si_addr == NULL) {
         struct mldr_sigstk_hdr *hbt = mldr_cur_hdr();
         uintptr_t rspbt = (uintptr_t)mc->mc_rsp;
@@ -6834,14 +6587,13 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
     }
     /* END_HOST_BT_NULL_DELIVERY */
 
-    /* SIGBUS-OBJ-DUMP: the CHECK-site continuation faults with BUS_OBJERR on a
-     * callq *0x10(%rax) whose rax is garbage. The register file above names the
-     * registers but not what they point at, so dump 64 bytes at each of the
-     * four registers the call could dereference (rax/rbx/rdi/rsi). Every word
-     * is read with mldr_dump_read_guarded (mincore + permission probe, same
-     * source as the CFT attribution), so a bad pointer is reported unreadable
-     * instead of faulting inside the handler. One line per register keeps the
-     * marker greppable and the object bytes visible. */
+    /* SIGBUS-OBJ-DUMP: a BUS_OBJERR on an indirect call through a garbage
+     * pointer leaves registers that name nothing by themselves, so dump 64 bytes
+     * at each of the four registers the call could dereference (rax/rbx/rdi/rsi).
+     * Every word is read with mldr_dump_read_guarded (mincore + permission
+     * probe, same source as the vmmap attribution), so a bad pointer is reported
+     * unreadable instead of faulting inside the handler. One line per register
+     * keeps the marker greppable and the object bytes visible. */
     if (signo == SIGBUS) {
         struct { const char *name; unsigned long long val; } objregs[4];
         objregs[0].name = "rax"; objregs[0].val = (unsigned long long)mc->mc_rax;

@@ -170,19 +170,4 @@ int mldr_sat_chain_fatal(int native_signo, siginfo_t *info, void *uctx);
  * SIGTRAP-AUDIT-DEATH in both death paths. */
 const char *mldr_sat_sigtrap_resetter(void);
 
-/*
- * purpose:  Decide whether a CHECK-site resume target is a real
- *           continuation of the interrupted code: 1 when the bytes at `to`
- *           may begin the next instruction of the same function, 0 for
- *           nop/int3/ud2 padding and for a function prologue (endbr64,
- *           push %rbp, mov %rbp,%rsp, sub $imm,%rsp).
- * input:    to — the address execution would resume at.
- * why:      measured 14.12 (ns19b1 :200952): resuming 0x344cbb9 at
- *           0x344cbbe landed on `66 90` directly before the prologue of the
- *           NEXT function at 0x344cbc0, which then ran on the interrupted
- *           context's registers and retained the SEL "delegate" as an id.
- * async-signal-safety: two guest-image loads and comparisons, no libc.
- */
-int mldr_resume_target_is_continuation(uintptr_t to);
-
 #endif /* DARLING_FREEBSD */
