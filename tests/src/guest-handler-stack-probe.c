@@ -6,7 +6,8 @@
  *   while one is being entered or left. One thread makes system calls without a pause; another sends it SIGCHLD,
  *   SIGUSR1 and SIGUSR2 (SA_ONSTACK, with a guest sigaltstack). Every handler checks that its own frame is on the
  *   thread's stack or on that sigaltstack, then waits in an interruptible call, so that the other signals land on top
- *   of it. The signals come in bursts: after each one the target must return to its own calls.
+ *   of it. Its own signal must not: without SA_NODEFER it is blocked until the handler returns. The signals come in
+ *   bursts: after each one the target must return to its own calls.
  * INTERFACE: env STORM_SECONDS (20) - how long to run. Prints one verdict line, exit 0 or 3:
  *   PROBE-OK guest-handler-stack-probe calls=<N> chld=<N> usr1=<N> usr2=<N> nested=<N>
  *   PROBE-FAIL guest-handler-stack-probe <what is wrong> ...
@@ -34,6 +35,7 @@ static size_t stack_size;
 static char alt_stack[ALT_SIZE];
 static volatile sig_atomic_t chld, usr1, usr2, nested, depth, stop, ready;
 static volatile unsigned long calls;
+static volatile sig_atomic_t running[NSIG]; /* the handler of this signal has not returned */
 
 static int inside(const volatile void* p, const char* base, size_t size) {
 	return (uintptr_t)p >= (uintptr_t)base && (uintptr_t)p < (uintptr_t)base + size;
@@ -58,6 +60,10 @@ static void on_signal(int number) {
 	if (!inside(mark, thread_stack, stack_size) && !inside(mark, alt_stack, ALT_SIZE)) {
 		fail_now("handler on a stack the guest does not own, signal", number, mark);
 	}
+	if (running[number]) {
+		fail_now("handler entered again while its signal is blocked, signal", number, mark);
+	}
+	running[number] = 1;
 	for (i = 0; i < sizeof(mark); ++i) {
 		mark[i] = (unsigned char)(number + i);
 	}
@@ -72,6 +78,7 @@ static void on_signal(int number) {
 		}
 	}
 	--depth;
+	running[number] = 0;
 	if (number == SIGCHLD) {
 		++chld;
 	} else if (number == SIGUSR1) {
