@@ -1074,3 +1074,5 @@ git merge-base --is-ancestor 1b7fb1cc91 origin/pr-arm64   # rc0
 - mldr-trace в `freebsd_syscall_trap.c` (setvbuf unbuffered в `mldr.c`) — для будущих
   syscall-расследований.
 
+**Где стоим (2026-12-22):** ПРИНЯТ этап — PORT-LC instrumentation (create/rights/refcount/destroy, только логирование) влился в pr-arm64, гейт зелёный; канон r46g28 умер без вердикта (SERIES-EXIT rc=1, внутреннего лога нет), разбор идёт.
+**Следующий этап:** повтор канона среза ступеней 9–10 после разбора обрыва — цель кадр окна.
