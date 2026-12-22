@@ -139,23 +139,40 @@ CPP_MIGFLAGS="-I${DT}/defines -I${DT}/xnu/osfmk -I${DT}/xnu/bsd -I${DT}/xnu -I${
   -DKERNEL_PRIVATE -DMACH_KERNEL_PRIVATE -DXNU_KERNEL_PRIVATE -DPRIVATE \
   -P"
 
-# run_mig: preprocess .defs with clang -E then pipe to migcom
+# run_mig: preprocess .defs with clang -E, then feed the result to migcom
 # Usage: run_mig <defs> <outdir> <basename> <server_suffix> <user_suffix>
 #   server_suffix: "_server" or "Server"
 #   user_suffix:   "_user"   or "User"
+# START_RUN_MIG
+# contract:
+#   out: the four stubs of <defs> are new, or the build exits 1 naming <defs>
+#   why: a swallowed failure left the previous run's stubs in the build directory
+#        and they were compiled and archived as if they were current
 run_mig() {
     DEFS="$1"; OUTDIR="$2"; BASE="$3"; SSUF="$4"; USUF="$5"
     SRCDIR=$(dirname "${DEFS}")
-    ( echo "#line 1 \"${DEFS}\""; cat "${DEFS}" ) | \
-    clang -E -x c ${CPP_MIGFLAGS} -I"${SRCDIR}" - 2>/dev/null | \
-    "${MIGCOM}" \
-        -server  "${OUTDIR}/${BASE}${SSUF}.c" \
-        -user    "${OUTDIR}/${BASE}${USUF}.c" \
-        -header  "${OUTDIR}/${BASE}.h" \
-        -sheader "${OUTDIR}/${BASE}_server.h" \
-        -xtracemig /dev/null \
-    2>&1 && echo "  OK: ${BASE}" || echo "  WARN: mig failed for ${BASE}"
+    PP="${OUTDIR}/${BASE}.defs.i"
+    rm -f "${OUTDIR}/${BASE}${SSUF}.c" "${OUTDIR}/${BASE}${USUF}.c" \
+        "${OUTDIR}/${BASE}.h" "${OUTDIR}/${BASE}_server.h"
+    # two steps, not a pipeline: a pipeline would lose the preprocessor's status
+    if ! { [ -f "${DEFS}" ] &&
+           { echo "#line 1 \"${DEFS}\""; cat "${DEFS}"; } |
+               clang -E -x c ${CPP_MIGFLAGS} -I"${SRCDIR}" - >"${PP}" 2>"${PP}.log" &&
+           "${MIGCOM}" \
+               -server  "${OUTDIR}/${BASE}${SSUF}.c" \
+               -user    "${OUTDIR}/${BASE}${USUF}.c" \
+               -header  "${OUTDIR}/${BASE}.h" \
+               -sheader "${OUTDIR}/${BASE}_server.h" \
+               -xtracemig /dev/null <"${PP}" 2>&1; }
+    then
+        cat "${PP}.log" >&2 2>/dev/null
+        echo "BUILD-FAIL dtape: mig failed for ${DEFS}" >&2
+        exit 1
+    fi
+    rm -f "${PP}" "${PP}.log"
+    echo "  OK: ${BASE}"
 }
+# END_RUN_MIG
 
 # UNDReply uses CamelCase suffix (matches CMakeLists: UNDReplyServer.c)
 run_mig "${DT}/xnu/osfmk/UserNotification/UNDReply.defs" "${UNDD}" "UNDReply" "Server" "User"
@@ -474,7 +491,9 @@ if [ ${ERRS} -eq 0 ]; then
     echo ""
     echo "=== Step 4: Linking libdtape.a ==="
     rm -f "${DTBUILD}/libdtape.a"
-    ar rcs "${DTBUILD}/libdtape.a" "${DTBUILD}/objs"/*.o
+    # set -e is off here: without this a failed ar leaves a partial archive and exit 0
+    ar rcs "${DTBUILD}/libdtape.a" "${DTBUILD}/objs"/*.o ||
+        { echo "BUILD-FAIL dtape: ar failed for ${DTBUILD}/libdtape.a" >&2; rm -f "${DTBUILD}/libdtape.a"; exit 1; }
     echo "Built: ${DTBUILD}/libdtape.a ($(du -sh ${DTBUILD}/libdtape.a | cut -f1))"
 fi
 # START_DTAPE_BUILD_RC
