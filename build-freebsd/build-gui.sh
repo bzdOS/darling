@@ -329,10 +329,10 @@ mkdir -p "${OVERLAY}/System/Library/Frameworks/CoreGraphics.framework/Versions/A
 cp "${STAGED_OVERLAY}/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics" \
 	"${OVERLAY}/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"
 
-echo "=== [3/4] Stub frameworks (CoreData, QuartzCore) ==="
-# AppKit source references CoreData and QuartzCore classes. The real frameworks
-# have never been ported; build minimal stub dylibs so AppKit can link. The
-# stub sources live in build-freebsd/stub-frameworks/ (not src/freebsd-shims/).
+echo "=== [3/4] Stub frameworks (CoreData), real ImageIO ==="
+# AppKit source references CoreData classes. The real framework has never been
+# ported; build a minimal stub dylib so AppKit can link. The stub sources live
+# in build-freebsd/stub-frameworks/ (not src/freebsd-shims/).
 STUBS="${SRC}/build-freebsd/stub-frameworks"
 mkdir -p "${BUILD}"
 # shellcheck disable=SC2086
@@ -345,24 +345,9 @@ ld64.lld ${LD_FLAGS} ${FW_VERSION_FLAGS} -dylib \
 	"${STAGED_OVERLAY}/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation" \
 	"${STAGED_OVERLAY}/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation" \
 	"${STAGED_OVERLAY}/usr/lib/libobjc.A.dylib" "${STAGED_OVERLAY}/usr/lib/libSystem.B.dylib"
-# shellcheck disable=SC2086
-clang ${CLANG_BASE} ${SDK_SYSTEM_INCLUDES} ${SDK_INCLUDES} -I${SRC}/src/freebsd-shims/missing-headers -I${COCOTRON}/CoreGraphics/include -I${COCOTRON}/CoreText/include -w -O0 -c "${STUBS}/QuartzCore.m" -o "${BUILD}/QuartzCore-stub.o"
-mkdir -p "${STAGED_OVERLAY}/System/Library/Frameworks/QuartzCore.framework/Versions/A"
-ld64.lld ${LD_FLAGS} ${FW_VERSION_FLAGS} -dylib \
-	-install_name /System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore \
-	-o "${STAGED_OVERLAY}/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore" \
-	"${BUILD}/QuartzCore-stub.o" \
-	"${STAGED_OVERLAY}/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation" \
-	"${STAGED_OVERLAY}/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation" \
-	"${STAGED_OVERLAY}/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics" \
-	"${STAGED_OVERLAY}/usr/lib/libobjc.A.dylib" "${STAGED_OVERLAY}/usr/lib/libSystem.B.dylib"
 mkdir -p "${OVERLAY}/System/Library/Frameworks/CoreData.framework/Versions/A"
 cp "${STAGED_OVERLAY}/System/Library/Frameworks/CoreData.framework/Versions/A/CoreData" \
 	"${OVERLAY}/System/Library/Frameworks/CoreData.framework/Versions/A/CoreData"
-mkdir -p "${OVERLAY}/System/Library/Frameworks/QuartzCore.framework/Versions/A"
-cp "${STAGED_OVERLAY}/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore" \
-	"${OVERLAY}/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore"
-
 # shellcheck disable=SC2086
 clang ${CLANG_BASE} ${SDK_SYSTEM_INCLUDES} ${SDK_INCLUDES} -I${SRC}/src/freebsd-shims/missing-headers -I${COCOTRON}/CoreGraphics/include -I${COCOTRON}/CoreText/include -w -O0 -c "${STUBS}/CoreText.m" -o "${BUILD}/CoreText-stub.o"
 mkdir -p "${STAGED_OVERLAY}/System/Library/Frameworks/CoreText.framework/Versions/A"
@@ -471,6 +456,13 @@ ld64.lld ${LD_FLAGS} ${FW_VERSION_FLAGS} -dylib \
 cp "${STAGED_OVERLAY}/${CV_IMAGE}" "${OVERLAY}/${CV_IMAGE}"
 cp "${STAGED_OVERLAY}/${CV_IMAGE}" "${DARLING_BUILD_DIR}/stub-data/CoreVideo"
 # END_COREVIDEO
+
+# QuartzCore: the real implementation (cocotron), one build path -- build-quartzcore.sh (its own build dir).
+# It comes after IOSurface, which it links.
+DARLING_SRC_DIR="${SRC}" DARLING_OVERLAY="${OVERLAY}" DARLING_BUILD_DIR="$(dirname "${BUILD}")" sh "${SRC}/build-freebsd/build-quartzcore.sh" --install
+mkdir -p "${STAGED_OVERLAY}/System/Library/Frameworks/QuartzCore.framework/Versions/A"
+cp "${OVERLAY}/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore" \
+	"${STAGED_OVERLAY}/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore"
 
 echo "=== [4/4] AppKit ==="
 # Contract: AppKit is built from the cocotron gitlink recorded by the superproject, not from a
