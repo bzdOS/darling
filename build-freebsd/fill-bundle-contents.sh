@@ -1,12 +1,12 @@
 #!/bin/sh
-# fill-bundle-contents.sh — put the vendored bundle's Contents/ over the line.
+# fill-bundle-contents.sh — put the backend bundle's Contents/ over the line.
 #
 # Usage:
 #   sh build-freebsd/fill-bundle-contents.sh                  # = contents
 #   sh build-freebsd/fill-bundle-contents.sh backends         # = Backends/
 #   sh build-freebsd/fill-bundle-contents.sh remove [contents|backends]
 #
-#   contents   the default: pad the vendored bundle's Contents/
+#   contents   the default: pad the backend bundle's Contents/
 #   backends   pad Resources/Backends/ so the backend is discoverable
 #   remove     take the pad files out again
 #
@@ -131,11 +131,9 @@
 # names it actually got — so if it is short, that printout is the correction
 # and not a surprise.
 
-# What it does NOT do: it does not touch src/, the harness, the vendored backend
-# or the hash gate. The backend under Contents/MacOS is moved aside and put back
-# byte for byte, and the script verifies both hashes before and after, so a
-# mistake here cannot quietly turn the vendored-hash check into a second, less
-# informative failure.
+# What it does NOT do: it does not touch src/, the harness or the backend. The
+# backend under Contents/MacOS is moved aside and put back byte for byte, and the
+# script compares its hash before and after.
 set -e
 
 MODE="${1:-contents}"
@@ -162,7 +160,6 @@ CONTENTS="${BUNDLE}/Contents"
 PLIST="${CONTENTS}/Info.plist"
 MACOS="${CONTENTS}/MacOS"
 MACOS_BIN="${MACOS}/Wayland"
-VENDORED="${SRC}/tests/vendor/wayland-backend/Wayland"
 
 NPADS=7
 pad_name() { printf 'pad-%02d.txt' "$1"; }
@@ -175,10 +172,11 @@ sha() {
 	fi
 }
 
-# The two checks every mode makes before it touches anything: the plist is
-# there and readable, and the backend is byte-identical to the committed copy.
-# A run that starts from a broken overlay should say so here, not four lines
-# later in a form that looks like this script's fault.
+# The two checks every mode makes before it touches anything: the plist and the
+# backend are there. The backend's hash is taken here so that the end of the run
+# can show this script did not change it. A run that starts from a broken overlay
+# should say so here, not four lines later in a form that looks like this
+# script's fault.
 check_bundle_intact() {
 	[ -d "${BUNDLE}" ] || {
 		printf 'no such backend bundle: %s\n' "${BUNDLE}" >&2
@@ -187,18 +185,9 @@ check_bundle_intact() {
 	}
 	[ -f "${PLIST}" ] || { printf 'missing: %s\n' "${PLIST}" >&2; exit 1; }
 	[ -f "${MACOS_BIN}" ] || { printf 'missing: %s\n' "${MACOS_BIN}" >&2; exit 1; }
-	sha_vendored="$(sha "${VENDORED}")"
 	sha_bin_now="$(sha "${MACOS_BIN}")"
-	[ "${sha_bin_now}" = "${sha_vendored}" ] || {
-		printf 'the overlay backend does not match tests/vendor (%s vs %s)\n' \
-			"${sha_bin_now}" "${sha_vendored}" >&2
-		printf 'fix that first: this script moves that file and would report a\n' >&2
-		printf 'hash mismatch that is not its own\n' >&2
-		exit 1
-	}
 }
 
-sha_vendored=""
 sha_bin_now=""
 check_bundle_intact
 
@@ -314,13 +303,6 @@ sha_bin_after="$(sha "${MACOS_BIN}")"
 	printf 'this script moved it; that is a bug in the script, not in the run\n' >&2
 	exit 1
 }
-sha_vendored="$(sha "${VENDORED}")"
-[ "${sha_bin_after}" = "${sha_vendored}" ] || {
-	printf 'the moved backend no longer matches the vendored copy (%s vs %s)\n' \
-		"${sha_bin_after}" "${sha_vendored}" >&2
-	printf "the window probe's hash gate would fail on a file this script touched\n" >&2
-	exit 1
-}
 
 printf '%s\n' "${DIR}"
 WANTED='Info.plist'
@@ -360,4 +342,4 @@ else
 		"${WANTED}"
 fi
 printf 'Info.plist sha256 %s\n' "${sha_plist_after}"
-printf 'backend   sha256 %s (matches tests/vendor)\n' "${sha_bin_after}"
+printf 'backend   sha256 %s (unchanged by this script)\n' "${sha_bin_after}"

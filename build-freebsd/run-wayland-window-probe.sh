@@ -5,7 +5,7 @@
 # exactly one shot at a root prompt. This wraps everything around it and
 # refuses to spend that shot on something that could have been checked
 # without root: sway not running, the seat still empty, the probe binary not
-# built, the vendored backend not matching the one installed. Each of those
+# built, the installed backend not being the one the sources build. Each of those
 # fails in a way that looks like a backend bug from the inside.
 #
 # Usage:
@@ -32,7 +32,7 @@
 #                       test that never reaches wl_display_connect this is not
 #                       a shortcut: requiring a live seat would make the run
 #                       depend on something it does not use. Everything else —
-#                       the build gate, the vendored-backend hash, the closure
+#                       the build gate, the installed-backend check, the closure
 #                       walk, the probe-shape check, the root run — still runs.
 #
 # NO PRIVATE PATH LITERALS: every path here is either derived from this
@@ -58,24 +58,11 @@ CONJURE="${BD}/conjure-wayland-input"
 LOG="${LOG:-${BD}/wayland-window-probe.log}"
 CONJURE_LOG="${BD}/conjure-wayland-input.log"
 
-# The backend dylib as committed, and the same file as installed in the
-# overlay. They must be byte-identical: the vendored copy is the one the probe
-# is checked against, and the overlay copy is the one the guest will actually
-# dlopen. If they ever diverge, every conclusion drawn from the vendored copy
-# is about a binary that is not running.
-VENDORED="${SRC}/tests/vendor/wayland-backend/Wayland"
+# The backend as build-wayland-backend.sh linked it from the tree sources, and the file installed in the
+# overlay, which is the one the guest dlopens. They must be byte-identical: otherwise every conclusion drawn
+# from the sources is about a binary that is not running.
+BUILT="${BD}/wayland-backend/Wayland"
 INSTALLED="${OD}/System/Library/Frameworks/AppKit.framework/Versions/C/Resources/Backends/Wayland.backend/Contents/MacOS/Wayland"
-# The hash the vendored copy is committed with (tests/vendor/wayland-backend/
-# README.md). Checked so a silent edit of the vendored artifact is noticed
-# even if the overlay is edited to match.
-#
-# CHANGED 2026-09-30, deliberately, and the README says why in full: the shm
-# name the backend built was "./.bsdos-wlshm-%d-%d", and POSIX shm_open
-# rejects a name that is not one leading slash followed by non-slash
-# characters — so the name is invalid on any system, emulation or not, and
-# the window could never reach a frame. One byte at offset 0x8b3c, '.'
-# replaced by '/', same length, nothing moved.
-EXPECT_SHA="b918e22e77875289ac6a730fba27d39cddc3e36a6234916de2d2c363897e73da"
 
 CONJURE_PID=""
 
@@ -406,19 +393,16 @@ else
 	note "llvm-objdump absent -- skipping the Mach-O shape checks"
 fi
 
-# --- 4. the vendored backend is the one that will actually run ------------
+# --- 4. the backend built from the sources is the one that will run --------
 
 step_no=4
-[ -f "${VENDORED}" ] || die "${step_no}" "vendored backend missing: ${VENDORED}" ""
+[ -f "${BUILT}" ] || die "${step_no}" \
+	"no backend built in this build dir (run build-freebsd/build-wayland-backend.sh): ${BUILT}" ""
 [ -f "${INSTALLED}" ] || die "${step_no}" \
 	"backend not installed in the overlay: ${INSTALLED}" ""
-sha_installed="$(sha256 -q "${INSTALLED}" 2>/dev/null || shasum -a 256 "${INSTALLED}" | cut -d' ' -f1)"
-sha_vendored="$(sha256 -q "${VENDORED}" 2>/dev/null || shasum -a 256 "${VENDORED}" | cut -d' ' -f1)"
-[ "${sha_installed}" = "${sha_vendored}" ] || die "${step_no}" \
-	"overlay and vendored backend differ (${sha_installed} vs ${sha_vendored})" ""
-[ "${sha_vendored}" = "${EXPECT_SHA}" ] || die "${step_no}" \
-	"vendored backend is not the committed artifact (${sha_vendored})" ""
-ok "backend sha256 $(printf '%s' "${sha_vendored}" | cut -c1-8)... matches vendored, overlay and the committed hash"
+cmp -s "${BUILT}" "${INSTALLED}" || die "${step_no}" \
+	"the overlay backend is not the one built from the sources (run build-freebsd/build-wayland-backend.sh)" ""
+ok "the overlay backend is the build in ${BD}/wayland-backend"
 
 printf '\n=== preflight: %d check(s) passed ===\n' "${npass}"
 

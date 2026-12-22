@@ -1,7 +1,10 @@
 # tests/vendor/wayland-backend/
 
-The built Wayland.backend NSDisplay bundle, kept in-tree because **its
-sources no longer exist anywhere**.
+A historical build of the Wayland.backend NSDisplay bundle. **Nothing installs
+or checks it any more**: `build-freebsd/build-wayland-backend.sh` builds the
+backend from `src/external/cocotron/AppKit/Wayland.backend/`. The binary is
+kept only as a way back until the built backend has drawn in the guest. The
+text below describes the state before that and is not current.
 
 ## Why this is a committed binary
 

@@ -314,3 +314,11 @@ cocotron cocotron-wayland-buffer-fd.patch
 # cocotron-wayland-window-abstract-methods.patch: CGWindow methods the Wayland window left to raise.
 # Applies after cocotron-wayland-buffer-fd.patch.
 cocotron cocotron-wayland-window-abstract-methods.patch
+# cocotron-wayland-shm-file.patch: back window buffers with an unlinked file, as the previous build did.
+# Applies after cocotron-wayland-window-abstract-methods.patch.
+cocotron cocotron-wayland-shm-file.patch
+# cocotron-wayland-miniaturized.patch: -isMiniaturized answers with what AppKit asked for.
+# Applies after cocotron-wayland-shm-file.patch.
+cocotron cocotron-wayland-miniaturized.patch
+# cocotron-wayland-pointer-window.patch: button and scroll events sent a selector nobody implements.
+cocotron cocotron-wayland-pointer-window.patch

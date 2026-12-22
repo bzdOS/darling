@@ -2,9 +2,8 @@
 # check-wayland-window-probe.py — verify tests/src/wayland-window-create.m
 # against the built Wayland.backend dylib BEFORE anything is built or run.
 #
-# WHY: the backend's sources were never committed and cannot be rebuilt (see
-# tests/vendor/wayland-backend/README.md), so the probe declares the backend's
-# private methods itself. Running a guest process needs root, and the first
+# WHY: the probe declares the backend's private methods itself instead of
+# importing its headers. Running a guest process needs root, and the first
 # thing an ABI mistake does is abort -- or worse, quietly write through a
 # garbage pointer -- in a way that looks like a backend bug. So the probe's
 # declarations are read out of its own source and compared against the

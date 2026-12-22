@@ -1,0 +1,32 @@
+Wayland: back window buffers with a file in the guest
+
+The sources take a window buffer from POSIX shm_open, while the binary the guest has been
+running used an unlinked file in the guest root. Only the descriptor travels to the
+compositor, so keep the file.
+
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index 1808e70..58568ef 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -53,9 +53,20 @@
+ static int _wayland_window_create_shm_fd(size_t size) {
+     int fd = -1;
+ 
+-#ifdef SHM_ANON
++/* START_WAYLAND_SHM_FILE */
++#ifdef DARLING
++    /* Only the descriptor goes to the compositor, so a file in the guest root, unlinked at once, serves
++     * as well as POSIX shared memory and is what the previous build of this backend did. */
++    static int fileCounter = 0;
++    char file[64];
++    snprintf(file, sizeof(file), "/.bsdos-wlshm-%d-%d", (int) getpid(), fileCounter++);
++    fd = open(file, O_RDWR | O_CREAT | O_EXCL, 0600);
++    if (fd >= 0)
++        unlink(file);
++#elif defined(SHM_ANON)
+     fd = shm_open(SHM_ANON, O_RDWR | O_CREAT | O_EXCL, 0600);
+ #endif
++/* END_WAYLAND_SHM_FILE */
+     if (fd < 0) {
+         static int counter = 0;
+         char path[64];

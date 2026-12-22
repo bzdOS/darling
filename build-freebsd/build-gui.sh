@@ -36,19 +36,11 @@
 #                        ImageIO, CoreServices (AppKit/CMakeLists.txt:
 #                        541-558), none of which exist in the overlay
 #                        either. Same FATAL-before-attempting treatment.
-#   4. Wayland.backend -- source now EXISTS (src/external/cocotron/AppKit/
-#                        Wayland.backend/{WaylandDisplay,WaylandWindow,
-#                        WaylandInput}.{h,m} -- written 2026-08-26, never
-#                        compiled). This stage now delegates to
-#                        build-freebsd/build-wayland-backend.sh, which
-#                        compiles+links it and installs the bundle into
-#                        $OVERLAY -- see that script's own header comment
-#                        for the two concrete compile-blocker risks it
-#                        already flags (an MRC-incompatible `__weak` ivar in
-#                        WaylandInput.h, and a missing HIToolbox/Events.h in
-#                        every SDK-header location this repo has). This
-#                        stage still stops the whole script (via `set -e`)
-#                        if that script FATALs, same as stages 1-3.
+#   4. Wayland.backend -- AppKit's NSDisplay bundle. build-freebsd/
+#                        build-wayland-backend.sh builds it from
+#                        src/external/cocotron/AppKit/Wayland.backend against
+#                        the AppKit just installed and puts the bundle into
+#                        $OVERLAY.
 #
 # Usage: sh build-freebsd/build-gui.sh
 # Run on the FreeBSD dev VM (185) -- never tested there (see above).

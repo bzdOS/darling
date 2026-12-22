@@ -1,6 +1,6 @@
 #!/bin/sh
 # build-wayland-window-test.sh — build tests/src/wayland-window-create.m into
-# tests/wayland-window-create-macho, a guest Mach-O that drives the vendored
+# tests/wayland-window-create-macho, a guest Mach-O that drives the overlay's
 # Wayland.backend from a real WaylandDisplay to a real wl_shm buffer.
 #
 # Usage: sh build-freebsd/build-wayland-window-test.sh
@@ -19,12 +19,11 @@
 # the overlay through vchroot. Building does not.
 #
 # WHY A GATE AT THE TOP: the probe declares the backend's private methods
-# itself, because the backend's sources were never committed and cannot be
-# rebuilt (see tests/vendor/wayland-backend/README.md). Those declarations are
-# the one thing that silently rots: get one signature wrong and the guest
-# crashes in a way that looks like a backend bug. So the declarations are
-# checked against the vendored dylib first, and a mismatch stops the build
-# rather than producing a binary that cannot work.
+# itself instead of importing its headers. Those declarations are the one
+# thing that silently rots: get one signature wrong and the guest crashes in a
+# way that looks like a backend bug. So the declarations are checked against
+# the installed dylib first, and a mismatch stops the build rather than
+# producing a binary that cannot work.
 #
 # It is not enough for the encoding to match, either -- see the comments in
 # the checker about the leading `^` and about which int is width.
@@ -39,21 +38,19 @@ export PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
 
 SRC_TEST="${SRC}/tests/src/wayland-window-create.m"
 OUT="${SRC}/tests/wayland-window-create-macho"
-VENDORED_BACKEND="${SRC}/tests/vendor/wayland-backend/Wayland"
+BACKEND="${OD}/System/Library/Frameworks/AppKit.framework/Versions/C/Resources/Backends/Wayland.backend/Contents/MacOS/Wayland"
 BUILD="${BD}/wayland-window-test"
 SDK_FLAT="${BUILD}/sdk-flat"
 
 [ -f "${SRC_TEST}" ] || { echo "FATAL: ${SRC_TEST} missing" >&2; exit 1; }
-[ -f "${VENDORED_BACKEND}" ] || {
-	echo "FATAL: ${VENDORED_BACKEND} missing." >&2
-	echo "  That dylib is the only copy of the backend in existence; see" >&2
-	echo "  tests/vendor/wayland-backend/README.md." >&2
+[ -f "${BACKEND}" ] || {
+	echo "FATAL: ${BACKEND} missing; run build-freebsd/build-wayland-backend.sh." >&2
 	exit 1
 }
 
 # --- Gate: the probe's declarations must match the backend ---------------
-echo "=== checking the probe against the vendored backend ==="
-python3 "${SRC}/build-freebsd/check-wayland-window-probe.py" "${VENDORED_BACKEND}" || {
+echo "=== checking the probe against the installed backend ==="
+python3 "${SRC}/build-freebsd/check-wayland-window-probe.py" "${BACKEND}" || {
 	echo >&2
 	echo "FATAL: the probe and the backend disagree -- NOT building a binary" >&2
 	echo "       that cannot work. Fix the declarations in ${SRC_TEST} first." >&2

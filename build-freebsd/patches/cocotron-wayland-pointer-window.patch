@@ -1,0 +1,27 @@
+Wayland: pointer events go to the window that is the pointer target
+
+The button and scroll handlers sent a selector that no class implements, which raised on the
+first click or wheel step. The NSWindow of a WaylandWindow is its delegate.
+
+diff --git a/AppKit/Wayland.backend/WaylandInput.m b/AppKit/Wayland.backend/WaylandInput.m
+index d838380..e810763 100644
+--- a/AppKit/Wayland.backend/WaylandInput.m
++++ b/AppKit/Wayland.backend/WaylandInput.m
+@@ -489,7 +489,7 @@
+     if (_currentPointerTarget == nil)
+         return;
+ 
+-    NSWindow *window = [_currentPointerTarget waylandEventWindow];
++    NSWindow *window = [_currentPointerTarget delegate];
+ 
+     // Double-click detection: same approach as X11Display
+     // (X11Display.m:1080-1087) - real wall-clock time via NSDate, not
+@@ -571,7 +571,7 @@
+     if (_currentPointerTarget == nil)
+         return;
+ 
+-    NSWindow *window = [_currentPointerTarget waylandEventWindow];
++    NSWindow *window = [_currentPointerTarget delegate];
+ 
+     // X11's Button4/Button5 wheel events arrive as one discrete
+     // "notch" per event, with no magnitude - X11Display hardcodes

@@ -1,0 +1,50 @@
+Wayland: remember that a window was asked to minimize
+
+xdg-shell takes a minimize request but never reports the state, so -isMiniaturized answers with
+what AppKit asked for, as the window did before the method was reduced to a constant.
+
+diff --git a/AppKit/Wayland.backend/WaylandWindow.h b/AppKit/Wayland.backend/WaylandWindow.h
+index 048c30b..567d783 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.h
++++ b/AppKit/Wayland.backend/WaylandWindow.h
+@@ -67,6 +67,7 @@ typedef struct {
+     struct xdg_surface *_xdgSurface;
+     struct xdg_toplevel *_xdgToplevel;
+     BOOL _hasPendingConfigure; // waiting for the first xdg_surface.configure
++    BOOL _minimized;           // what AppKit asked for, see -isMiniaturized
+ 
+     WaylandShmBuffer _buffers[WAYLAND_WINDOW_BUFFER_COUNT];
+ 
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index 58568ef..5f4bf06 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -735,6 +735,7 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+ }
+ 
+ - (void) miniaturize {
++    _minimized = YES;
+     if (_xdgToplevel != NULL)
+         xdg_toplevel_set_minimized(_xdgToplevel);
+ }
+@@ -743,14 +744,17 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+  * CGWindow raises for each of these and NSWindow calls them on ordinary
+  * paths (ordering, activation, sheets), so each needs a defined answer. */
+ 
+-/* xdg-shell has no way to ask whether a toplevel is minimized and none to
+- * restore it: it is never known to be miniaturized. */
++/* START_WAYLAND_MINIATURIZED */
++/* xdg-shell takes a minimize request but neither reports the state nor undoes
++ * it (the compositor does): the window answers with what AppKit asked for. */
+ - (BOOL) isMiniaturized {
+-    return NO;
++    return _minimized;
+ }
+ 
+ - (void) deminiaturize {
++    _minimized = NO;
+ }
++/* END_WAYLAND_MINIATURIZED */
+ 
+ /* core Wayland has no per surface opacity */
+ - (void) setAlphaValue: (CGFloat) value {
