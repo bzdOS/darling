@@ -6,7 +6,7 @@
  *   while one is being entered or left. One thread makes system calls without a pause; another sends it SIGCHLD,
  *   SIGUSR1 and SIGUSR2 (SA_ONSTACK, with a guest sigaltstack). Every handler checks that its own frame is on the
  *   thread's stack or on that sigaltstack, then waits in an interruptible call, so that the other signals land on top
- *   of it.
+ *   of it. The signals come in bursts: after each one the target must return to its own calls.
  * INTERFACE: env STORM_SECONDS (20) - how long to run. Prints one verdict line, exit 0 or 3:
  *   PROBE-OK guest-handler-stack-probe calls=<N> chld=<N> usr1=<N> usr2=<N> nested=<N>
  *   PROBE-FAIL guest-handler-stack-probe <what is wrong> ...
@@ -27,6 +27,7 @@
 #define NAME "guest-handler-stack-probe"
 #define ALT_SIZE (128 * 1024)
 #define STALL_SECONDS 15
+#define BURST 24 /* signals sent without waiting for the target */
 
 static char* thread_stack;
 static size_t stack_size;
@@ -118,7 +119,7 @@ int main(void) {
 	const char* env = getenv("STORM_SECONDS");
 	struct sigaction action;
 	pthread_t thread;
-	unsigned long round = 0, seen = 0;
+	unsigned long round = 0, seen;
 	double end, last;
 	size_t i;
 	int err;
@@ -142,7 +143,6 @@ int main(void) {
 	}
 
 	end = now() + (env ? atoi(env) : 20);
-	last = now();
 	while (now() < end) {
 		err = pthread_kill(thread, signals[round % 3]);
 		if (err != 0) {
@@ -150,12 +150,17 @@ int main(void) {
 		}
 		usleep((useconds_t)((round * 7919) % 300));
 		++round;
-		if (calls != seen) {
-			seen = calls;
-			last = now();
-		} else if (now() - last > STALL_SECONDS) {
-			fail_now("the target stalled, rounds", (int)round, NULL);
+		if (round % BURST != 0) {
+			continue;
 		}
+		/* START_BURST_DRAIN: a signal that is always pending again runs its handler for ever, over the unfinished
+		 * ones and the main loop. Between bursts the target has to get back to its own calls */
+		for (seen = calls, last = now(); calls == seen; usleep(1000)) {
+			if (now() - last > STALL_SECONDS) {
+				fail_now("the target stalled, rounds", (int)round, NULL);
+			}
+		}
+		/* END_BURST_DRAIN */
 	}
 	stop = 1;
 	pthread_join(thread, NULL);
