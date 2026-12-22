@@ -5,6 +5,11 @@
 # (1024x1024, Sub-filtered gradient, deterministic), both as C arrays.
 # Output: $DARLING_BUILD_DIR/imageio-png/png-scenario.h (+ the two .png files,
 # kept next to it so a probe log can be tied to the exact bytes by sha256).
+# START_PAK_IMAGES_DOC
+# Also reads chrome_100_percent.pak of the same bundle (read only) and embeds one icon per PNG kind: RGBA,
+# gray+alpha, palette+tRNS at 8 and at under 8 bits, interlaced RGBA; each with its straight RGBA pixels,
+# decoded here, as the reference. The kinds are chosen by the PNG header, not by resource id.
+# END_PAK_IMAGES_DOC
 # No network access. Env: DARLING_BUILD_DIR (required), CHROME_CFT_APP (optional
 # override for the "Google Chrome for Testing.app" bundle path).
 # Exit 0 and the header exists; exit 1 if python3 or the build dir is missing.
@@ -13,9 +18,12 @@ OUT="$BD/imageio-png"
 mkdir -p "$OUT" || exit 1
 command -v python3 >/dev/null 2>&1 || { echo "FATAL: python3 not found" >&2; exit 1; }
 APP="${CHROME_CFT_APP:-$(dirname "$BD")/chrome-cft/chrome-mac-x64/Google Chrome for Testing.app}"
+# no override and no bundle next to the build dir: the bundle the caller names in CHROME_APP
+[ -n "$CHROME_CFT_APP" ] || [ -d "$APP" ] || APP="${CHROME_APP:-$APP}"
 ICON=$(ls "$APP"/Contents/Frameworks/*/Resources/product_logo_32.png 2>/dev/null | head -1)
 [ -n "$ICON" ] || ICON=""
-exec python3 - "$OUT" "$ICON" <<'PYEOF'
+PAK=$(ls "$APP"/Contents/Frameworks/*/Resources/chrome_100_percent.pak 2>/dev/null | head -1)
+exec python3 - "$OUT" "$ICON" "$PAK" <<'PYEOF'
 import sys, zlib, struct, hashlib
 out = sys.argv[1]
 icon_path = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else None
@@ -74,9 +82,128 @@ hdr.append(carray('png_scenario_icon', icon))
 hdr.append('#define PNG_SCENARIO_ICON_N %d\n' % len(icon))
 hdr.append(carray('png_scenario_big', big))
 hdr.append('#define PNG_SCENARIO_BIG_N %d\n' % len(big))
+
+# START_PAK_IMAGES
+ADAM7 = ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2))
+KINDS = (('rgba', lambda ct, depth, trns, inter: ct == 6 and not inter),
+         ('graya', lambda ct, depth, trns, inter: ct == 4),
+         ('pal8_trns', lambda ct, depth, trns, inter: ct == 3 and depth == 8 and trns),
+         ('pallow_trns', lambda ct, depth, trns, inter: ct == 3 and depth < 8 and trns),
+         ('rgba_interlaced', lambda ct, depth, trns, inter: ct == 6 and inter))
+PAK_MAX_PIXELS = 128 * 128  # keeps the header small
+
+def read_pak(data):
+    ver = struct.unpack_from('<I', data, 0)[0]
+    if ver == 5:
+        n, off = struct.unpack_from('<H', data, 8)[0], 12
+    elif ver == 4:
+        n, off = struct.unpack_from('<I', data, 4)[0], 9
+    else:
+        sys.exit('FATAL: resource pack version %d is not handled' % ver)
+    ent = [struct.unpack_from('<HI', data, off + 6 * i) for i in range(n + 1)]
+    return [(rid, data[a:b]) for (rid, a), (_, b) in zip(ent, ent[1:])]
+
+def png_chunks(png):
+    found, idat, pos = {}, b'', 8
+    while pos + 8 <= len(png):
+        n = struct.unpack_from('>I', png, pos)[0]
+        kind, body = png[pos + 4:pos + 8], png[pos + 8:pos + 8 + n]
+        if kind == b'IDAT':
+            idat += body
+        else:
+            found[kind] = body
+        pos += 12 + n
+    return found, idat
+
+def straight_rgba(png):
+    """the pixels of a PNG of depth <= 8 as RGBA, not premultiplied"""
+    c, idat = png_chunks(png)
+    w, h, depth, ct, _, _, inter = struct.unpack('>IIBBBBB', c[b'IHDR'])
+    ncomp = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[ct]
+    raw, pos, bpp = zlib.decompress(idat), 0, max(1, ncomp * depth // 8)
+    out = bytearray(w * h * 4)
+    for x0, y0, dx, dy in (ADAM7 if inter else ((0, 0, 1, 1),)):
+        pw, ph = (w - x0 + dx - 1) // dx, (h - y0 + dy - 1) // dy
+        if pw <= 0 or ph <= 0:
+            continue
+        stride = (pw * ncomp * depth + 7) // 8
+        prev = bytearray(stride)
+        for j in range(ph):
+            ft, line = raw[pos], bytearray(raw[pos + 1:pos + 1 + stride])
+            pos += 1 + stride
+            for i in range(stride):
+                a = line[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                d = prev[i - bpp] if i >= bpp else 0
+                if ft == 1:
+                    line[i] = (line[i] + a) & 255
+                elif ft == 2:
+                    line[i] = (line[i] + b) & 255
+                elif ft == 3:
+                    line[i] = (line[i] + (a + b) // 2) & 255
+                elif ft == 4:
+                    pa, pb, pc = abs(b - d), abs(a - d), abs(a + b - 2 * d)
+                    line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else d)) & 255
+            prev = line
+            samples = line if depth == 8 else [
+                (line[k * depth // 8] >> (8 - depth - k * depth % 8)) & ((1 << depth) - 1) for k in range(pw * ncomp)]
+            for i in range(pw):
+                s = samples[i * ncomp:(i + 1) * ncomp]
+                if ct == 6:
+                    px = s
+                elif ct == 4:
+                    px = (s[0], s[0], s[0], s[1])
+                elif ct == 3:
+                    k, alpha = s[0], c.get(b'tRNS', b'')
+                    px = tuple(c[b'PLTE'][3 * k:3 * k + 3]) + (alpha[k] if k < len(alpha) else 255,)
+                elif ct == 2:
+                    keyed = b'tRNS' in c and struct.unpack('>HHH', c[b'tRNS']) == tuple(s)
+                    px = (s[0], s[1], s[2], 0 if keyed else 255)
+                else:
+                    keyed = b'tRNS' in c and struct.unpack('>H', c[b'tRNS'])[0] == s[0]
+                    g = s[0] * 255 // ((1 << depth) - 1)
+                    px = (g, g, g, 0 if keyed else 255)
+                o = ((y0 + j * dy) * w + x0 + i * dx) * 4
+                out[o:o + 4] = bytes(px)
+    return w, h, bytes(out)
+
+def pick(resources):
+    """per kind the small icon with the most semi-transparent pixels, lowest id on a tie"""
+    best = {}
+    for rid, d in resources:
+        if d[:8] != b'\x89PNG\r\n\x1a\n':
+            continue
+        w, h, depth, ct, _, _, inter = struct.unpack_from('>IIBBBBB', d, 16)
+        if depth > 8 or w * h > PAK_MAX_PIXELS:
+            continue
+        trns = b'tRNS' in png_chunks(d)[0]
+        for kind, match in KINDS:
+            if match(ct, depth, trns, inter):
+                _, _, rgba = straight_rgba(d)
+                semi = sum(1 for a in rgba[3::4] if 0 < a < 255)
+                if kind not in best or (semi, -rid) > (best[kind][0], -best[kind][1]):
+                    best[kind] = (semi, rid, w, h, d, rgba)
+    return [(kind,) + best[kind] for kind, _ in KINDS if kind in best]
+
+pak_path = sys.argv[3] if len(sys.argv) > 3 else ''
+picked = pick(read_pak(open(pak_path, 'rb').read())) if pak_path else []
+hdr.append('#define PNG_PAK_N %d\n' % len(picked))
+if picked:
+    hdr.append('struct pak_png { const char *name; unsigned id; unsigned long n, w, h; '
+               'const unsigned char *png, *rgba; };\n')
+    for i, (kind, semi, rid, w, h, d, rgba) in enumerate(picked):
+        hdr.append(carray('pak_png_%d' % i, d))
+        hdr.append(carray('pak_rgba_%d' % i, rgba))
+    hdr.append('static const struct pak_png png_pak[] = {\n%s};\n' % ''.join(
+        '\t{"%s", %d, %d, %d, %d, pak_png_%d, pak_rgba_%d},\n' % (kind, rid, len(d), w, h, i, i)
+        for i, (kind, semi, rid, w, h, d, rgba) in enumerate(picked)))
+# END_PAK_IMAGES
 open(out + '/png-scenario.h', 'w').write(''.join(hdr))
 open(out + '/scenario-icon.png', 'wb').write(icon)
 open(out + '/scenario-big.png', 'wb').write(big)
 print('PNG-GEN icon=%s icon_n=%d icon_sha256=%s' % (icon_name, len(icon), hashlib.sha256(icon).hexdigest()))
 print('PNG-GEN big_n=%d big_sha256=%s' % (len(big), hashlib.sha256(big).hexdigest()))
+print('PNG-GEN pak_n=%d %s' % (len(picked), ' '.join(
+    '%s=id%d:%dx%d:semi%d:sha256-%s' % (kind, rid, w, h, semi, hashlib.sha256(d).hexdigest()[:16])
+    for kind, semi, rid, w, h, d, rgba in picked) or 'pak=missing'))
 PYEOF

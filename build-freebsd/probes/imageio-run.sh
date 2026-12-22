@@ -8,6 +8,15 @@
 # 1024x1024 8-bit RGBA PNG through the crash chain of the PNG SIGBUS (CGImageSourceCreateImageAtIndex and
 # -[NSImage initWithData:]); their "SCEN-R name=... via=..." lines and a PROVENANCE git_head line land in the
 # log named below, so a SIGBUS there is attributable by grep.
+# START_PAK_LINES_DOC
+# Two more lines for the icons of the application's resource pack:
+#   IMAGEIO-PAK pass|FAIL images=<n>   size, alpha and every fully opaque or fully transparent pixel match the
+#                                      reference, and -[NSImage initWithData:] answers an image; "skipped no-pak"
+#                                      without the pack
+#   IMAGEIO-PREMULT pass|FAIL semi=<n> bad=<n>   semi-transparent pixels are premultiplied; "skipped
+#                                      incomplete" when not every icon was checked (IMAGEIO-PAK is FAIL then)
+# A generator that failed is IMAGEIO-PAK FAIL, not "no pack".
+# END_PAK_LINES_DOC
 # Usage: sh build-freebsd/probes/imageio-run.sh [wait-secs]   Env: DARLING_SRC_DIR DARLING_OVERLAY DARLING_BUILD_DIR
 # Only the darlingserver processes this run started are stopped (by pid).
 SRC="${DARLING_SRC_DIR:?}"; BD="${DARLING_BUILD_DIR:?}"; OD="${DARLING_OVERLAY:?}"; WAIT="${1:-90}"
@@ -18,7 +27,8 @@ cleanup() { rm -rf "$W"; }
 trap cleanup EXIT INT TERM HUP
 F1="IMAGEIO-DECODE FAIL"; F2="IMGREP-NULL FAIL"
 [ -d "$SDK_FLAT/usr/include" ] || { echo "$F1 [no flattened SDK]"; echo "$F2 [no flattened SDK]"; exit 1; }
-[ -d "$BD/imageio-png" ] && PNGGOUT=$(sh "$SRC/build-freebsd/probes/imageio-png-gen.sh" 2>/dev/null) || PNGGOUT=""
+# the generator makes its own directory: run it also in a fresh build directory
+PNGGOUT=$(sh "$SRC/build-freebsd/probes/imageio-png-gen.sh" 2>/dev/null) || PNGGOUT=""
 clang -target x86_64-apple-macos10.12 -nostdinc -D__DARWIN_ONLY_UNIX_CONFORMANCE=1 -O1 -w \
 	-I"$SRC/tests/vendor/fakesdk" -I"$SDK_FLAT/usr/include" -I"$BD/imageio-png" -c "$SRC/build-freebsd/probes/imageio-probe.c" -o "$W/probe.o" &&
 ld64.lld -arch x86_64 -platform_version macos 10.12 10.12 -syslibroot "$OD" -Z -o "$SRC/tests/$T" "$W/probe.o" \
@@ -39,6 +49,26 @@ PRE=" $(pgrep -x darlingserver | tr '\n' ' ') "
 i=0; while [ $i -lt "$WAIT" ]; do grep -qa "IMAGEIO-PROBE-DONE\|FATAL signal" "$LOG" 2>/dev/null && break; grep -qa "IMGREP-BEGIN" "$LOG" 2>/dev/null && [ $i -gt 20 ] && break; sleep 1; i=$((i+1)); done
 sleep 2
 for p in $(pgrep -x darlingserver); do case "$PRE" in *" $p "*) ;; *) sudo kill -9 "$p" 2>/dev/null;; esac; done
+# START_PAK_VERDICT
+RP=0
+want=$(sed -n 's/^PROVENANCE PNG-GEN pak_n=\([0-9]*\).*/\1/p' "$LOG" | head -1)
+if [ -z "$PNGGOUT" ]; then RP=1; echo "IMAGEIO-PAK FAIL images=0 [png-gen failed]"
+elif [ "${want:-0}" -gt 0 ]; then
+	got=$(grep -ac "^PAK-R .* read=1 alpha_bad=0 opaque_bad=0 " "$LOG"); ns=$(grep -ac "^PAK-NS .* ok=1" "$LOG")
+	if [ "$got" = "$want" ] && [ "$ns" = "$want" ]; then echo "IMAGEIO-PAK pass images=$want"
+	else
+		RP=1; line=$(grep -a "^PAK-R " "$LOG" | grep -v " read=1 alpha_bad=0 opaque_bad=0 " | head -1)
+		echo "IMAGEIO-PAK FAIL images=$got/$want nsimage=$ns/$want [${line:-$(grep -a "^PAK-" "$LOG" | tail -1)}]"
+	fi
+	semi=$(sed -n 's/^PAK-R .* semi=\([0-9]*\) semi_bad=.*/\1/p' "$LOG" | awk '{s+=$1} END {print s+0}')
+	bad=$(sed -n 's/^PAK-R .* semi_bad=\([0-9]*\).*/\1/p' "$LOG" | awk '{s+=$1} END {print s+0}')
+	if [ "$(grep -ac "^PAK-R " "$LOG")" != "$want" ]; then echo "IMAGEIO-PREMULT skipped incomplete"
+	# no semi-transparent pixel seen: nothing was checked, which is not a pass
+	elif [ "$semi" = 0 ]; then echo "IMAGEIO-PREMULT skipped incomplete [semi=0]"
+	elif [ "$bad" = 0 ]; then echo "IMAGEIO-PREMULT pass semi=$semi bad=$bad"
+	else RP=1; echo "IMAGEIO-PREMULT FAIL semi=$semi bad=$bad"; fi
+else echo "IMAGEIO-PAK skipped no-pak"; fi
+# END_PAK_VERDICT
 L=$(grep -a "^IMAGEIO-R " "$LOG" | tail -1)
 N=$(grep -a "^IMAGEIO-NSIMAGE " "$LOG" | tail -1); N=${N#*ok=}
 if [ -z "$L" ]; then echo "$F1 [no result] log=$LOG"; echo "$F2 [no result]"; exit 1; fi
@@ -48,4 +78,5 @@ else R1=1; echo "$F1 w=$w h=$h want=4x3 count=$c garbage=$g nsimage=${N:-none}";
 K=$(grep -a "^IMGREP-R " "$LOG" | tail -1)
 if [ -n "$K" ] && grep -qa "IMAGEIO-PROBE-DONE" "$LOG" && [ "${K#*canInit=}" = 0 ]; then echo "IMGREP-NULL pass rc=0 canInit=0"
 else echo "$F2 rc=crash canInit=${K#*canInit=} [$(grep -a 'FATAL signal\|SIGILL\|SIGTRAP\|int3' "$LOG" | tail -1)]"; fi
+[ "$RP" = 0 ] || R1=1
 exit $R1
