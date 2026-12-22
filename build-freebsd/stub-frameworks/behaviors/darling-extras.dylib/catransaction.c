@@ -1,11 +1,12 @@
 /* darling-extras behaviour: class level key value coding of CATransaction.
- * Chromium calls +[CATransaction setValue:forKey:] (kCATransactionDisableActions) and reads it back. The QuartzCore stub's
- * CATransaction has only +begin, +commit and +setDisableActions:, so the call fell through to NSObject's KVC and raised
- * NSUnknownKeyException (through +setValue:forUndefinedKey:).
+ * Chromium calls +[CATransaction setValue:forKey:] (kCATransactionDisableActions) and reads it back. A QuartzCore whose
+ * CATransaction has only +begin, +commit and +setDisableActions: lets the call fall through to NSObject's KVC, which raises
+ * NSUnknownKeyException (through +setValue:forUndefinedKey:). The real framework has these methods; only the commit
+ * handler below is then added.
  *
  * Added to the CATransaction metaclass once QuartzCore is mapped (add-image retry as in AppKitExtras screen.c):
  *   +setValue:forKey:, +valueForKey:, +disableActions, +animationDuration (0.25 when unset), +setAnimationDuration:
- * and +setDisableActions: replaced, so that the flag is kept. One process wide dictionary, no transaction stack:
+ * and, where +disableActions was missing, +setDisableActions: replaced, so that the flag is kept. One process wide dictionary, no transaction stack:
  * begin/commit do not scope the values. A nil value removes the key. */
 #include "../objc-proto.h"
 extern Class object_getClass(id obj);
@@ -89,8 +90,8 @@ static void put_duration(id self, SEL cmd, double d)
 /* START_CATRANSACTION_COMMIT_HANDLERS
  * Contract: +[CATransaction addCommitHandler:forPhase:] keeps the block (copied) for its
  * phase, and +commit runs the kept handlers once the outermost transaction commits, phase
- * ascending. +begin/+commit are wrapped because the stub's nesting level is private to
- * QuartzCore.m. A block is invoked through its own invoke pointer (this file is built
+ * ascending. +begin/+commit are wrapped because QuartzCore's nesting level is private to
+ * it. A block is invoked through its own invoke pointer (this file is built
  * without -fblocks). Measured as OBJC-FWD-MISS +[CATransaction addCommitHandler:forPhase:]
  * in the r46g22 canon. */
 #define HANDLERS_MAX 16
@@ -161,10 +162,14 @@ static void try_add(void)
     meta = object_getClass((id)c);
     class_addMethod(meta, sel_registerName("setValue:forKey:"), (IMP)set_value, "v32@0:8@16@24");
     class_addMethod(meta, sel_registerName("valueForKey:"), (IMP)get_value, "@24@0:8@16");
-    class_addMethod(meta, sel_registerName("disableActions"), (IMP)get_disable, "c16@0:8");
+    /* START_CATRANSACTION_DISABLE_PAIR
+     * The flag is replaced only together with its reader: a QuartzCore that has +disableActions of its own keeps the
+     * flag per transaction, and a setter that writes to the store above would never be read back by it. */
+    if (class_addMethod(meta, sel_registerName("disableActions"), (IMP)get_disable, "c16@0:8"))
+        class_replaceMethod(meta, sel_registerName("setDisableActions:"), (IMP)put_disable, "v20@0:8c16");
+    /* END_CATRANSACTION_DISABLE_PAIR */
     class_addMethod(meta, sel_registerName("animationDuration"), (IMP)get_duration, "d16@0:8");
     class_addMethod(meta, sel_registerName("setAnimationDuration:"), (IMP)put_duration, "v24@0:8d16");
-    class_replaceMethod(meta, sel_registerName("setDisableActions:"), (IMP)put_disable, "v20@0:8c16");
     /* START_CATRANSACTION_COMMIT_HANDLER_WIRING */
     class_addMethod(meta, sel_registerName("addCommitHandler:forPhase:"), (IMP)add_commit_handler, "v32@0:8@16q24");
     if (class_respondsToSelector(meta, sel_registerName("begin")) && class_respondsToSelector(meta, sel_registerName("commit"))) {
