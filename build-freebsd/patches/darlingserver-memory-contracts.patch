@@ -1,0 +1,28 @@
+diff --git a/duct-tape/src/memory.c b/duct-tape/src/memory.c
+--- a/duct-tape/src/memory.c
++++ b/duct-tape/src/memory.c
+@@ -300,7 +300,7 @@
+ 		return memory;
+ 	}
+ 
+-	memset(memory, 0, sizeof(size));
++	memset(memory, 0, size);
+ 	return memory;
+ };
+ 
+@@ -318,8 +318,14 @@
+ 	return KERN_SUCCESS;
+ };
+ 
++/* contract:
++ *   in:  map, start, size - the range to unmap and the map it belongs to: the kernel's (and its submaps) or a guest's
++ *   out: KERN_SUCCESS, or the Mach error of the map that owns the range
++ *   why: start is an address in map. The same number is also an address in the server, so unmapping it here for a guest
++ *        map tears a hole in the server itself
++ */
+ kern_return_t vm_deallocate(vm_map_t map, vm_offset_t start, vm_size_t size) {
+-	return munmap((void*)start, size) == 0;
++	return mach_vm_deallocate(map, start, size);
+ };
+ 
+ kern_return_t vm_allocate_kernel(vm_map_t map, vm_offset_t* addr, vm_size_t size, int flags, vm_tag_t tag) {
