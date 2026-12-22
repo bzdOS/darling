@@ -1,9 +1,9 @@
 #!/bin/sh
 # Control #121: narrow per-slice build of an arbitrary ninja target, without a
-# full tree build. Same method as narrow-build-kernel.sh (Control #120-2):
-# multi-arch clang hides per-arch objects in a temp dir, so compile each object
-# per slice with an explicit -o and lipo the two thin objects into the fat .o;
-# then link (thin ld per slice + lipo) or archive.
+# full tree build. For targets ninja cannot build whole: multi-arch clang
+# hides per-arch objects in a temp dir, so compile each object per slice with
+# an explicit -o and lipo the two thin objects into the fat .o; then link
+# (thin ld per slice + lipo) or archive.
 #
 # usage: sh build-freebsd/narrow-build-target.sh <ninja-target>
 set -e

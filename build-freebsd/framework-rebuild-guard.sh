@@ -4,7 +4,7 @@
 # PURPOSE: an installed image follows its sources: rebuild it when their content changed, and prove it.
 # INTENT: one row of the stage list = one build command, all the images it installs, all the sources it reads.
 #         Staleness is content only: a branch switch touches files without changing them.
-# DEPENDENCIES: framework-stage-list.txt, submodule-sync.py --key, md5.
+# DEPENDENCIES: framework-stage-list.txt, submodule-sync.py --key, md5, stat.
 # PUBLIC_API: framework-rebuild-guard.sh [--rebuild|--check|--key|--nm <binary> <expected-kct>]
 #   --rebuild  run the command of every stale row once and record md5 + sources of each image
 #   --check    fail with the image name when an installed image is not the recorded build of these sources
@@ -39,11 +39,14 @@ record() {
 
 # START_SOURCE_HASH
 # Contract: a source is a file, a directory (trailing /) or submodule:<name> (its recorded commit + patches/series).
-# A source that is not there is an error: a hash of nothing never changes and would keep the image forever.
+# A directory is its files and where its symlinks point. A source that is not there is an error: a hash of
+# nothing never changes and would keep the image forever.
 source_id() {
 	case "$1" in
 	submodule:*) DARLING_SRC_DIR="$SRC" python3 "$SRC/build-freebsd/submodule-sync.py" --key "${1#submodule:}" ;;
-	*/) [ -d "$SRC/$1" ] && (cd "$SRC/$1" && find . -type f -print0 | sort -z | xargs -0 md5 -r | md5 -q) ;;
+	# LC_ALL=C: the order of the files is part of the hash, and the gate and a run do not share a locale
+	*/) [ -d "$SRC/$1" ] && (cd "$SRC/$1" && { find . -type f -print0 | LC_ALL=C sort -z | xargs -0 md5 -r
+		find . -type l -print0 | LC_ALL=C sort -z | xargs -0 stat -f '%N %Y'; } | md5 -q) ;;
 	*) md5 -q "$SRC/$1" 2>/dev/null ;;
 	esac
 }

@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+# START_AI_HEADER
+# MODULE: build-freebsd/test-guest-images.py
+# PURPOSE: guest-images.sh on a throwaway tree with a stand-in cmake and ninja: what it builds, installs, refuses,
+#          and that the two guest launchers stop on stale images.
+# DEPENDENCIES: python3, sh, md5. Run: python3 build-freebsd/test-guest-images.py
+# END_AI_HEADER
+import hashlib
+import os
+import shutil
+import struct
+import subprocess
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+KERNEL = "usr/lib/system/libsystem_kernel.dylib"
+TARGET = "src/external/xnu/darling/src/libsystem_kernel/libsystem_kernel.dylib"
+DYLD = "usr/lib/dyld"
+PREBUILT = b"prebuilt dyld\n"
+KERNEL_ROW = KERNEL + " | src/libsimple/ build-freebsd/narrow-build-kernel.sh | sh build-freebsd/narrow-build-kernel.sh\n"
+PREBUILT_ROW = (DYLD + " | build-freebsd/guest-dyld.md5 build-freebsd/build-dyld-only.sh"
+                " | sh build-freebsd/build-dyld-only.sh --prebuilt\n")
+TREE_ROW = DYLD + " | src/libsimple/ build-freebsd/build-dyld-only.sh | sh build-freebsd/build-dyld-only.sh\n"
+# ninja -C <build> (-t inputs <target> | -t deps | <target>); the "image" is a Mach-O header plus the sources
+FAKE_NINJA = """#!/bin/sh
+bd=$2; shift 2
+case "$1 $2" in
+"-t inputs") cat "$FAKE/inputs" ;;
+"-t deps") [ ! -f "$FAKE/deps" ] || cat "$FAKE/deps" ;;
+*) echo "$1" >>"$FAKE/builds"; mkdir -p "$(dirname "$bd/$1")"; cat "$FAKE/header" "$DARLING_SRC_DIR"/src/libsimple/* >"$bd/$1" ;;
+esac
+"""
+FAKE_CMAKE = """#!/bin/sh
+while [ $# -gt 0 ]; do case "$1" in -S) s=$2; shift ;; -B) b=$2; shift ;; esac; shift; done
+mkdir -p "$b"; : >"$b/build.ninja"; echo configure >>"$FAKE/configures"
+printf '%s\n' "CMAKE_HOME_DIRECTORY:INTERNAL=$s" CMAKE_BUILD_TYPE:STRING= COMPONENTS:STRING=system >"$b/CMakeCache.txt"
+"""
+
+
+class GuestImages(unittest.TestCase):
+    def setUp(self):
+        self.top = tempfile.mkdtemp(prefix="guest-images-test.")
+        self.addCleanup(shutil.rmtree, self.top)
+        self.src, self.bd, self.od = (os.path.join(self.top, n) for n in ("src", "build", "overlay"))
+        for name in ("guest-images.sh", "framework-rebuild-guard.sh", "narrow-build-kernel.sh", "build-dyld-only.sh",
+                     "guest-probe.sh", "chrome-wl-run.sh"):
+            os.makedirs(self.src + "/build-freebsd", exist_ok=True)
+            shutil.copy(os.path.join(HERE, name), self.src + "/build-freebsd")
+        self.rows(KERNEL_ROW, PREBUILT_ROW)
+        self.put(self.src + "/build-freebsd/guest-dyld.md5", "# declared\n%s\n" % hashlib.md5(PREBUILT).hexdigest())
+        self.put(self.src + "/build-freebsd/submodule-sync.py", "")
+        self.put(self.src + "/build-freebsd/probe-launch.sh", "")
+        self.put(self.src + "/src/libsimple/a.c", "one\n")
+        self.put(self.src + "/src/other/x.h", "x\n")
+        self.put(self.src + "/build-host-tools/ld64/x86_64-apple-darwin20-ld", "", 0o755)
+        self.put(self.top + "/bin/ninja", FAKE_NINJA, 0o755)
+        self.put(self.top + "/bin/cmake", FAKE_CMAKE, 0o755)
+        self.put(self.top + "/inputs", self.src + "/src/libsimple/a.c\n")
+        self.filetype(6)
+        self.put(self.od + "/" + KERNEL, "old kernel\n")
+        self.put(self.od + "/" + DYLD, PREBUILT)
+
+    def put(self, path, data, mode=0o644):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data.encode() if isinstance(data, str) else data)
+        os.chmod(path, mode)
+
+    def get(self, path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    def rows(self, *rows):
+        self.put(self.src + "/build-freebsd/guest-image-list.txt", "".join(rows))
+
+    def filetype(self, n):
+        self.put(self.top + "/header", struct.pack("<IIII", 0xfeedfacf, 0x01000007, 3, n))
+
+    def run_guest(self, mode, rc=0, locale="C"):
+        env = dict(os.environ, DARLING_SRC_DIR=self.src, DARLING_BUILD_DIR=self.bd, DARLING_OVERLAY=self.od,
+                   FAKE=self.top, PATH=self.top + "/bin:" + os.environ["PATH"], LC_ALL=locale)
+        r = subprocess.run(["sh", self.src + "/build-freebsd/guest-images.sh", mode],
+                           env=env, capture_output=True, text=True)
+        log = self.bd + "/guest-rebuild.log"
+        out = r.stdout + r.stderr + (self.get(log).decode(errors="replace") if os.path.exists(log) else "")
+        self.assertEqual(r.returncode, rc, out)
+        return out
+
+    def launch(self, script, *args):
+        env = dict(os.environ, DARLING_SRC_DIR=self.src, DARLING_BUILD_DIR=self.bd, DARLING_OVERLAY=self.od,
+                   CHROME_APP=self.top, XDG_RUNTIME_DIR=self.top, WAYLAND_DISPLAY="wayland-test")
+        for name in ("CHROME_SR_LAUNCH", "BSD_SDK_FLAT"):
+            env.pop(name, None)
+        r = subprocess.run(["sh", self.src + "/build-freebsd/" + script, *args], env=env, capture_output=True, text=True)
+        return r.returncode, r.stdout, r.stderr
+
+    def lines(self, name):
+        path = self.top + "/" + name
+        return len(self.get(path).split()) if os.path.exists(path) else 0
+
+    def builds(self):
+        return self.lines("builds")
+
+    def test_builds_once_and_then_only_hashes(self):
+        self.run_guest("--rebuild")
+        self.assertTrue(self.get(self.od + "/" + KERNEL).endswith(b"one\n"))
+        self.assertEqual(self.get(self.od + "/" + KERNEL + ".prev"), b"old kernel\n")
+        self.run_guest("--check")
+        self.assertIn("keep fw=libsystem_kernel.dylib", self.run_guest("--rebuild"))
+        self.assertEqual(self.builds(), 1)
+
+    def test_changed_source_stops_the_check_until_rebuilt(self):
+        self.run_guest("--rebuild")
+        self.put(self.src + "/src/libsimple/a.c", "two\n")
+        self.assertIn("reason=source-changed", self.run_guest("--check", rc=1))
+        self.run_guest("--rebuild")
+        self.run_guest("--check")
+        self.assertTrue(self.get(self.od + "/" + KERNEL).endswith(b"two\n"))
+
+    def test_retargeted_symlink_is_a_changed_source(self):
+        link = self.src + "/src/libsimple/link"
+        os.symlink("a.c", link)
+        self.run_guest("--rebuild")
+        self.run_guest("--check")
+        os.remove(link)
+        os.symlink("../other/x.h", link)
+        self.assertIn("reason=source-changed", self.run_guest("--check", rc=1))
+
+    def test_refused_submodule_sync_builds_and_records_nothing(self):
+        self.put(self.src + "/build-freebsd/submodule-sync.py", "raise SystemExit(1)\n")
+        self.assertIn("submodules are not the recorded commits plus patches/series", self.run_guest("--rebuild", rc=1))
+        self.assertEqual(self.builds(), 0)
+        self.assertEqual(self.get(self.od + "/" + KERNEL), b"old kernel\n")
+        self.assertFalse(os.path.exists(self.od + "/usr/lib/guest-build-md5.txt"))
+
+    def test_record_holds_under_another_locale(self):
+        # C orders B.c before a.c, a language locale orders them the other way round
+        self.put(self.src + "/src/libsimple/B.c", "upper\n")
+        self.run_guest("--rebuild")
+        self.run_guest("--check", locale="en_US.UTF-8")
+
+    def test_installed_image_of_somebody_else_is_caught_and_replaced(self):
+        self.run_guest("--rebuild")
+        built = self.get(self.od + "/" + KERNEL)
+        self.put(self.od + "/" + KERNEL, "hand relinked\n")
+        self.assertIn("reason=md5-drift", self.run_guest("--check", rc=1))
+        self.run_guest("--rebuild")
+        self.assertEqual(self.get(self.od + "/" + KERNEL), built)
+
+    def test_overlay_without_record_does_not_pass(self):
+        out = self.run_guest("--check", rc=1)
+        self.assertIn("STAGECHK FAIL framework=libsystem_kernel.dylib", out)
+        self.assertIn("reason=no-record", out)
+
+    def test_other_prebuilt_dyld_is_refused(self):
+        self.run_guest("--rebuild")
+        self.put(self.od + "/" + DYLD, "another dyld\n")
+        self.assertIn("reason=md5-drift", self.run_guest("--check", rc=1))
+        self.assertIn("not the declared prebuilt", self.run_guest("--rebuild", rc=1))
+        self.assertEqual(self.get(self.od + "/" + DYLD), b"another dyld\n")
+
+    def test_source_that_no_row_names_is_refused(self):
+        self.put(self.top + "/inputs", self.src + "/src/libsimple/a.c\n" + TARGET + ".o\n")
+        self.put(self.top + "/deps", "%s.o: #deps 1, deps mtime 1 (VALID)\n    %s/src/other/x.h\n\n" % (TARGET, self.src))
+        self.assertIn("reads src/other/x.h, the row of %s names no source for it" % KERNEL, self.run_guest("--rebuild", rc=1))
+        self.assertEqual(self.get(self.od + "/" + KERNEL), b"old kernel\n")
+        self.run_guest("--check", rc=1)
+
+    def test_image_of_the_wrong_type_stays_out_of_the_overlay(self):
+        self.rows(KERNEL_ROW, TREE_ROW)
+        self.filetype(2)
+        self.assertIn("filetype", self.run_guest("--rebuild", rc=1))
+        self.assertEqual(self.get(self.od + "/" + DYLD), PREBUILT)
+        self.assertEqual(self.get(self.od + "/" + KERNEL), b"old kernel\n")
+
+    def test_dyld_from_the_tree_replaces_the_prebuilt_one(self):
+        # one fake header for both targets: the kernel row would refuse a dylinker, so it is left out
+        self.rows(TREE_ROW)
+        self.filetype(7)
+        self.run_guest("--rebuild")
+        self.assertNotEqual(self.get(self.od + "/" + DYLD), PREBUILT)
+        self.assertEqual(self.get(self.od + "/" + DYLD + ".prev"), PREBUILT)
+
+    def test_build_dir_of_another_tree_is_refused(self):
+        self.put(self.bd + "/build.ninja", "")
+        self.put(self.bd + "/CMakeCache.txt", "CMAKE_HOME_DIRECTORY:INTERNAL=%s\n" % self.top)
+        self.assertIn("is configured for", self.run_guest("--rebuild", rc=1))
+        self.assertEqual(self.builds(), 0)
+
+    def test_build_dir_with_other_options_is_configured_again(self):
+        self.run_guest("--rebuild")
+        self.assertEqual(self.lines("configures"), 1)
+        for n, (name, value) in enumerate((("CMAKE_BUILD_TYPE", "Release"), ("COMPONENTS", "stock")), 2):
+            cache = self.get(self.bd + "/CMakeCache.txt").decode()
+            self.put(self.bd + "/CMakeCache.txt",
+                     "".join(line if not line.startswith(name + ":") else "%s:STRING=%s\n" % (name, value)
+                             for line in cache.splitlines(True)))
+            self.put(self.src + "/src/libsimple/a.c", "%d\n" % n)
+            self.run_guest("--rebuild")
+            self.assertEqual(self.lines("configures"), n)
+
+    def test_probe_does_not_run_on_stale_images(self):
+        os.makedirs(self.bd)
+        rc, out, err = self.launch("guest-probe.sh", "x")
+        self.assertEqual((rc, out), (2, "PROBE-FAIL x not run: guest images are stale\n"), err)
+        self.run_guest("--rebuild")
+        # current images: the probe goes on to its own setup, which this tree does not have
+        self.assertIn("no flattened SDK", self.launch("guest-probe.sh", "x")[2])
+
+    def test_chrome_does_not_run_on_stale_images(self):
+        os.makedirs(self.bd)
+        rc, out, err = self.launch("chrome-wl-run.sh", "t", "1")
+        self.assertEqual(rc, 1, out + err)
+        self.assertIn("STAGECHK FAIL guest images are not the build of this tree", out)
+        self.assertEqual(os.listdir(self.bd), [])
+
+    def test_provenance_names_bytes_and_sources(self):
+        self.run_guest("--rebuild")
+        out = self.run_guest("--provenance")
+        for image, origin in ((KERNEL, "tree"), (DYLD, "prebuilt")):
+            md5 = hashlib.md5(self.get(self.od + "/" + image)).hexdigest()
+            self.assertRegex(out, "PROVENANCE guest image=%s md5=%s inputs=[0-9a-f]{32} from=%s state=current"
+                             % (os.path.basename(image), md5, origin))
+        self.put(self.src + "/src/libsimple/a.c", "two\n")
+        self.assertIn("state=source-changed", self.run_guest("--provenance"))
+
+    def test_rows_of_this_tree_name_existing_sources(self):
+        src = os.environ.get("DARLING_SRC_DIR") or os.path.dirname(HERE)
+        text = self.get(HERE + "/guest-image-list.txt").decode()
+        rows = [line.lstrip("#").split("|") for line in text.splitlines() if line.count("|") == 2]
+        self.assertEqual(sorted({r[0].strip() for r in rows if r[0].strip().startswith("usr/")}), [DYLD, KERNEL])
+        links = subprocess.run(["git", "-C", src, "ls-files", "-s", "src/external"],
+                               capture_output=True, text=True, check=True).stdout
+        for row in (r for r in rows if r[0].strip().startswith("usr/")):
+            for name in row[1].split():
+                if name.startswith("submodule:"):
+                    self.assertIn("\tsrc/external/%s\n" % name[len("submodule:"):], links)
+                else:
+                    base = os.path.dirname(HERE) if name.startswith("build-freebsd/") else src
+                    self.assertTrue(os.path.exists(os.path.join(base, name)), name)
+
+
+if __name__ == "__main__":
+    unittest.main()

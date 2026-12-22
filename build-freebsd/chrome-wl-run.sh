@@ -53,6 +53,11 @@ S=$1; T=$2; shift 2
 for _p in "$@"; do case "$_p" in *=*) eval "export $_p"; esac; done
 : "${DARLING_SRC_DIR:?}" "${DARLING_OVERLAY:?}" "${DARLING_BUILD_DIR:?}"
 : "${CHROME_APP:?}" "${XDG_RUNTIME_DIR:?}" "${WAYLAND_DISPLAY:?}"
+# START_CHECK_GUEST_IMAGES
+# Contract: no guest starts on a kernel library or dyld that is not the recorded build of this tree.
+# A stand-in launcher (CHROME_SR_LAUNCH, chrome-series.sh --dump-selftest) starts no guest.
+[ -n "${CHROME_SR_LAUNCH:-}" ] || sh "$DARLING_SRC_DIR/build-freebsd/guest-images.sh" --check || exit 1
+# END_CHECK_GUEST_IMAGES
 LOG=$DARLING_BUILD_DIR/${CHROME_LOG_PREFIX:-chrome-wl}-$S.log
 # START_LOG_ROTATE
 # Rotate previous full logs of this chrome-* series before starting a new run:
@@ -217,6 +222,13 @@ PROV_LIBEXEC=${DARLING_INSTALLED_LIBEXEC:-/usr/local/libexec/darling/usr/libexec
 	_prov_staged appkitextras_staged /tmp/darling-local-overlay/usr/lib/AppKitExtras.dylib "$DARLING_OVERLAY/usr/lib/AppKitExtras.dylib"
 	_prov_staged fonts_staged /tmp/darling-local-overlay/usr/local/share/fonts/AnthropicSans.ttf "$DARLING_OVERLAY/usr/local/share/fonts/AnthropicSans.ttf"
 	# END_PROV_STAGED_SOURCE
+	# START_PROV_GUEST_IMAGES
+	# Contract: the run names the guest kernel library and dyld: installed md5, fingerprint of the sources they
+	# were built from, whether that is still this tree, and the copy in the guest root.
+	sh "$DARLING_SRC_DIR/build-freebsd/guest-images.sh" --provenance
+	_prov_staged libsystem_kernel_staged "$_LOCAL/usr/lib/system/libsystem_kernel.dylib" "$DARLING_OVERLAY/usr/lib/system/libsystem_kernel.dylib"
+	_prov_staged dyld_staged "$_LOCAL/usr/lib/dyld" "$DARLING_OVERLAY/usr/lib/dyld"
+	# END_PROV_GUEST_IMAGES
 	# START_PROV_EXTRAS_PAIR
 	# Contract: internal-log PROVENANCE for the marker extras, mirroring the mldr installed/build pair.
 	# In a KEEP_LOCAL run the guest loads the staged local overlay ($_LOCAL), not the base DARLING_OVERLAY;

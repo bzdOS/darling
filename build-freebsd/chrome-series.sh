@@ -250,6 +250,8 @@ sh "$DARLING_SRC_DIR/build-freebsd/env-preflight.sh" || exit 1
 # supplement images: the guest root must carry exactly the images the build overlay holds
 # (a stale or mixed suppl pair kills the framework at dlopen, before any counter means anything)
 sh "$DARLING_SRC_DIR/build-freebsd/stale-overlay-check.sh" || exit 1
+# guest kernel library and dyld: a run on images older than the tree measures code the tree does not have
+sh "$DARLING_SRC_DIR/build-freebsd/guest-images.sh" --check || exit 1
 # md5 gate: built vs overlay vs staged copy of mldr and every rebuilt stub image (stage-gate.sh); mismatch -> exit 1
 # TMPDIR is swept between runs; gate probe markers live in scratch (stage-gate.sh:23-24,118-122) — ensure it exists
 [ -n "$DARLING_BUILD_DIR" ] && mkdir -p "$DARLING_BUILD_DIR/scratch"

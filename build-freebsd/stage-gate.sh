@@ -92,6 +92,11 @@ if [ -f "$_FGHERE/framework-rebuild-guard.sh" ]; then
 		sh "$_FGHERE/framework-rebuild-guard.sh" --rebuild || { echo "STAGECHK FAIL framework-rebuild=FAIL"; stage_fail; }
 fi
 # END_FRAMEWORK_REBUILD
+# START_GUEST_IMAGES_CHECK
+# Contract: the guest kernel library and dyld are the recorded build of this tree (guest-image-list.txt),
+# checked before the gate starts its first guest.
+sh "$_FGHERE/guest-images.sh" --check || stage_fail
+# END_GUEST_IMAGES_CHECK
 # START_BROWSER_IMPORTS
 # Contract: a name the browser framework binds hard and no overlay image defines kills the process at
 # dlopen, one name per run; the static check lists all of them before a guest is started.
@@ -470,8 +475,6 @@ grep -q SERIES_DISK_MAX "$HERE/chrome-series.sh" && grep -q SERIES_DISK_STOP "$H
 if [ "$dg" = FAIL ]; then
 	echo "STAGECHK FAIL diskguard=FAIL (SERIES_DISK_MAX/SERIES_DISK_STOP guard or disk-guard-selftest.sh missing)"; stage_fail
 fi
-# Relink reproducibility: static flag check only (relink-repro-check.sh without --static does two relinks; opt-in).
-sh "$HERE/relink-repro-check.sh" --static || { echo "STAGECHK FAIL relinkrepro=FAIL"; stage_fail; }
 # STAGED-DRIFT: no .c may be compiled from a staged copy (it would shadow the tree the series patches). Table: fixed strings that
 # name a staged source directory (literal and shell variable spellings); scanned in build-*.sh, comments ignored. pass files=0 when none.
 sd=0; sdf=""

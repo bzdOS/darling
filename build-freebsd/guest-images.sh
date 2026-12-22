@@ -1,0 +1,191 @@
+#!/bin/sh
+# START_AI_HEADER
+# MODULE: build-freebsd/guest-images.sh
+# PURPOSE: the guest libsystem_kernel.dylib and usr/lib/dyld follow their sources, or build and run say so.
+# INTENT: one build path per image (guest-image-list.txt), built as a whole cmake target, never relinked
+#         from hand-picked objects. Staleness is content only (framework-rebuild-guard.sh); the record sits
+#         in the overlay next to the images, so a copied overlay carries it.
+# DEPENDENCIES: framework-rebuild-guard.sh, submodule-sync.py, guest-image-list.txt, cmake, ninja, python3, md5.
+# PUBLIC_API: guest-images.sh --rebuild | --check | --provenance
+#             guest-images.sh --build <target> <image> <filetype> | --covered <target> <image>
+#   --rebuild     sync the submodules, then build and install every image whose sources changed since its record
+#   --check       fail when an installed image is not the recorded build of the sources in this tree
+#   --provenance  one line per image: installed md5, fingerprint of the sources it was built from, state
+#   --build       where the list commands end; it records nothing, --rebuild does
+#   --covered     fail when ninja reads a source file that the row of <image> does not name
+#   Env: DARLING_SRC_DIR, DARLING_OVERLAY, DARLING_BUILD_DIR.
+# END_AI_HEADER
+set -e
+
+mode="${1:---check}"
+SRC="${DARLING_SRC_DIR:-$(cd "$(dirname "$0")/.." && pwd -P)}"
+OVERLAY="${DARLING_OVERLAY:?set DARLING_OVERLAY}"
+BUILD="${DARLING_BUILD_DIR:?set DARLING_BUILD_DIR}"
+export DARLING_SRC_DIR="$SRC" DARLING_OVERLAY="$OVERLAY" DARLING_BUILD_DIR="$BUILD"
+LIST="$SRC/build-freebsd/guest-image-list.txt"
+RECORD="$OVERLAY/usr/lib/guest-build-md5.txt"
+
+guard() {
+	OVERLAY="$OVERLAY" BUILD="$BUILD" FRAMEWORK_LIST="$LIST" FRAMEWORK_MD5="$RECORD" \
+		FRAMEWORK_LOG="$BUILD/guest-rebuild.log" sh "$SRC/build-freebsd/framework-rebuild-guard.sh" "$1"
+}
+
+fail() { echo "BUILD-FAIL guest-images: $*"; exit 1; }
+
+# START_CONFIGURE
+# Contract: $BUILD is a cmake tree of $SRC, configured as below, that links the guest with ld64. A tree of
+# other sources or other options would build and record an image that has nothing to do with this one.
+configure() {
+	[ -x "$SRC/build-host-tools/ld64/x86_64-apple-darwin20-ld" ] ||
+		fail "no ld64 under $SRC/build-host-tools: cmake would take another linker"
+	_cache="$BUILD/CMakeCache.txt"
+	if [ -f "$_cache" ]; then
+		_home=$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$_cache")
+		[ "$(cd "$_home" 2>/dev/null && pwd -P)" = "$(cd "$SRC" && pwd -P)" ] ||
+			fail "$BUILD is configured for '$_home', not for $SRC"
+	fi
+	if [ ! -f "$BUILD/build.ninja" ] || ! grep -q '^CMAKE_BUILD_TYPE:[^=]*=$' "$_cache" ||
+		! grep -q '^COMPONENTS:[^=]*=system$' "$_cache"; then
+		cmake -G Ninja -S "$SRC" -B "$BUILD" -DCOMPONENTS=system -DCMAKE_BUILD_TYPE= -DDARLING_OVERLAY="$OVERLAY"
+	fi
+}
+# END_CONFIGURE
+
+# START_SOURCES_COVERED
+# Contract: every file of $SRC that ninja read for target $1 is under a source of the row of image $2.
+# A source the row does not name would never make the image stale.
+covered() {
+	python3 - "$SRC" "$BUILD" "$1" "$2" "$LIST" <<'PY'
+import os
+import shlex
+import subprocess
+import sys
+
+src, bd, target, image, listfile = sys.argv[1:]
+src, bd = os.path.realpath(src), os.path.realpath(bd)
+
+
+def ninja(*args):
+    return subprocess.run(["ninja", "-C", bd, "-t", *args], check=True, capture_output=True,
+                          text=True, errors="replace").stdout
+
+
+rows = [line.split("|", 2) for line in open(listfile) if not line.startswith("#") and line.count("|") >= 2]
+names = next((srcs.split() for images, srcs, _ in rows if image in images.split()), None)
+if names is None:
+    sys.exit("BUILD-FAIL guest-images: no row for %s" % image)
+prefixes, files = [], set()
+for name in names:
+    if name.startswith("submodule:"):
+        prefixes.append("src/external/%s/" % name[len("submodule:"):])
+    elif name.endswith("/"):
+        prefixes.append(name)
+    else:
+        files.add(name)
+
+inputs = {shlex.split(line)[0] if line.startswith("'") else line for line in ninja("inputs", target).splitlines()}
+read, mine = set(inputs), False
+for line in ninja("deps").splitlines():
+    if line and not line.startswith(" "):
+        mine = line.split(":", 1)[0] in inputs
+    elif mine and line.strip():
+        read.add(line.strip())
+
+missing = {}
+for path in read:
+    real = os.path.realpath(os.path.join(bd, path))
+    if not os.path.isfile(real) or real.startswith(bd + os.sep) or not real.startswith(src + os.sep):
+        continue
+    rel = real[len(src) + 1:]
+    # build-host-tools: compiler-side tools of the host, not sources of the branch
+    if rel.startswith("build-host-tools/") or rel in files or rel.startswith(tuple(prefixes)):
+        continue
+    parts = rel.split("/")
+    depth = 3 if parts[:2] == ["src", "external"] else 2 if parts[0] == "src" else 1
+    missing.setdefault("/".join(parts[:depth]), rel)
+for root, example in sorted(missing.items()):
+    print("BUILD-FAIL guest-images: %s reads %s, the row of %s names no source for it (%s)"
+          % (target, example, image, root))
+sys.exit(1 if missing else 0)
+PY
+}
+# END_SOURCES_COVERED
+
+# START_MACHO_TYPE
+# Contract: every slice of $1 has Mach-O filetype $2 (6 dylib, 7 dynamic linker); the guest loader
+# rejects anything else, and it must not reach the overlay.
+macho_type() {
+	python3 - "$1" "$2" <<'PY'
+import struct
+import sys
+
+path, want = sys.argv[1], int(sys.argv[2])
+with open(path, "rb") as f:
+    data = f.read()
+offsets = [0]
+if data[:4] == b"\xca\xfe\xba\xbe":
+    offsets = [struct.unpack_from(">I", data, 16 + 20 * i)[0] for i in range(struct.unpack_from(">I", data, 4)[0])]
+got = sorted({struct.unpack_from("<I", data, off + 12)[0] for off in offsets})
+if got != [want]:
+    sys.exit("BUILD-FAIL guest-images: %s has Mach-O filetype %s, wanted %d" % (path, got, want))
+PY
+}
+# END_MACHO_TYPE
+
+# START_INSTALL_IMAGE
+# Contract: the overlay gets the image by rename, so nobody reads half a file; the replaced one stays as .prev.
+install_image() {
+	if cmp -s "$1" "$2"; then echo "GUEST-IMAGE same ${2##*/}"; return 0; fi
+	_new=$(mktemp "$2.XXXXXX")
+	cp "$1" "$_new"
+	chmod 755 "$_new"
+	[ ! -f "$2" ] || ln -f "$2" "$2.prev"
+	mv -f "$_new" "$2"
+}
+# END_INSTALL_IMAGE
+
+# START_PROVENANCE
+# Contract: never fails; a run log names the bytes it ran and the sources they were built from.
+provenance() {
+	_checked=$(guard --check 2>&1) || :
+	while IFS='|' read -r rel _ cmd; do
+		case "$rel" in ''|'#'*) continue ;; esac
+		rel=${rel%% *}
+		_n=${rel##*/}
+		case "$cmd" in *--prebuilt*) _from=prebuilt ;; *) _from=tree ;; esac
+		_state=$(printf '%s\n' "$_checked" |
+			sed -n "s/^FRAMEWORK-CHK ok framework=$_n .*/current/p; s/^STAGECHK FAIL framework=$_n .*reason=//p")
+		_in=$(awk -v k="$rel" '$1 == k { print $3; exit }' "$RECORD" 2>/dev/null) || _in=
+		_md5=$(md5 -q "$OVERLAY/$rel" 2>/dev/null) || _md5=MISSING
+		echo "PROVENANCE guest image=$_n md5=$_md5 inputs=${_in:-none} from=$_from state=${_state:-unknown}"
+	done <"$LIST"
+}
+# END_PROVENANCE
+
+case "$mode" in
+--rebuild)
+	mkdir -p "$BUILD"
+	# the sources are named by commit and series: the trees ninja reads must be exactly that
+	python3 "$SRC/build-freebsd/submodule-sync.py" ||
+		fail "submodules are not the recorded commits plus patches/series"
+	rc=0
+	guard --rebuild || rc=$?
+	# the record travels with the overlay: whoever copies the images must be able to read it
+	[ ! -f "$RECORD" ] || chmod 644 "$RECORD" 2>/dev/null || :
+	exit "$rc" ;;
+--check)
+	guard --check || {
+		echo "STAGECHK FAIL guest images are not the build of this tree: run build-freebsd/guest-images.sh --rebuild"
+		exit 1
+	} ;;
+--provenance) provenance ;;
+--covered) covered "$2" "$3" ;;
+--build)
+	configure
+	ninja -C "$BUILD" "$2"
+	[ -s "$BUILD/$2" ] || fail "ninja made no $2"
+	covered "$2" "$3"
+	macho_type "$BUILD/$2" "$4"
+	install_image "$BUILD/$2" "$OVERLAY/$3" ;;
+*) echo "usage: guest-images.sh --rebuild|--check|--provenance|--build <target> <image> <filetype>|--covered <target> <image>"; exit 2 ;;
+esac

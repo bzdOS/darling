@@ -9,9 +9,9 @@
 #      they do not depend on the RPC being alive, unlike the old
 #      ___simple_printf-to-fd-1 notes family D runs lost) and mldr's kill trap
 #      prints KILL-AUDIT/KILL-STACK unconditionally. The darling trunk by
-#      itself carries NONE of that instrumentation: the dylib must be relinked
-#      from the series-applied xnu tree (relink-libsystem-kernel-dirty.sh,
-#      INSTALL=1). Without it the reason lines are absent and the block reports
+#      itself carries NONE of that instrumentation: the dylib must be rebuilt
+#      from a tree whose patch series holds it (guest-images.sh --rebuild).
+#      Without it the reason lines are absent and the block reports
 #      "none" -- it does not imply trunk prints them.
 #  (2) a ud2 abort death: mldr "FATAL signal 4" from a Darwin abort routine
 #      (e.g. __os_unfair_lock_recursive_abort). These never call kill, so the

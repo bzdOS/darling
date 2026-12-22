@@ -10,12 +10,18 @@
 #   Env: DARLING_SRC_DIR, DARLING_BUILD_DIR, DARLING_OVERLAY; PROBE_ENV - extra VAR=value words for the guest;
 #   DARLING_NODE_LOCK - lock of the guest root when several build directories share it; DARLING_SMOKE_REFRESH=1 - stage
 #   the guest root anew (over a minute); by default it is reused, each tree checked against the overlay by md5.
-#   Prints the verdict line. Exit 0 pass, 1 fail or no verdict, 2 not run (setup, lock busy).
+#   Prints the verdict line. Exit 0 pass, 1 fail or no verdict, 2 not run (setup, stale guest images, lock busy).
 # END_AI_HEADER
 NAME="${1:?usage: guest-probe.sh <probe> [wait-secs] [verdict]}"; WAIT="${2:-180}"; VERDICT="${3:-PROBE}"
 SRC="${DARLING_SRC_DIR:?}"; BD="${DARLING_BUILD_DIR:?}"; OD="${DARLING_OVERLAY:?}"
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
 . "${SRC}/build-freebsd/probe-launch.sh"
+
+# START_CHECK_GUEST_IMAGES
+# Contract: a verdict is about the tree, so no probe runs on a kernel library or dyld that is not its recorded build.
+sh "${SRC}/build-freebsd/guest-images.sh" --check >&2 ||
+	{ echo "${VERDICT}-FAIL ${NAME} not run: guest images are stale"; exit 2; }
+# END_CHECK_GUEST_IMAGES
 
 # START_BUILD_PROBE
 SDK_FLAT="${BSD_SDK_FLAT:-${BD}/bundle-principal-class-test/sdk-flat}"
