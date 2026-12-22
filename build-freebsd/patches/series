@@ -182,3 +182,7 @@ darlingserver darlingserver-saved-replies-queue.patch
 # within one generation of the S2C state, so exec in between does not leave the new slot busy. Applies after
 # darlingserver-saved-replies-queue.patch.
 darlingserver darlingserver-s2c-late-reply.patch
+# darlingserver-fork-wait.patch: fork_wait_for_child returned at once: the wait was satisfied before the child
+# had checked in. The parent now waits for the check-in or the death of the child it has just created. Applies
+# after darlingserver-s2c-late-reply.patch.
+darlingserver darlingserver-fork-wait.patch

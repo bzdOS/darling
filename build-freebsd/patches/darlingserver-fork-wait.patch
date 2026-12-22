@@ -1,0 +1,211 @@
+--- a/internal-include/darlingserver/process.hpp
++++ b/internal-include/darlingserver/process.hpp
+@@ -25,6 +25,7 @@
+ #include <vector>
+ #include <mutex>
+ #include <shared_mutex>
++#include <atomic>
+ #include <unordered_map>
+ #include <unordered_set>
+ 
+@@ -101,6 +102,12 @@
+ 		std::unordered_map<uintptr_t, std::shared_ptr<Kqchan>> _kqchannels;
+ 		std::unordered_map<uintptr_t, std::weak_ptr<Kqchan::Process>> _listeningKqchannels;
+ 		dtape_semaphore_t* _dtapeForkWaitSemaphore;
++		/* START_FORK_ARRIVAL_STATE */
++		// arrivals posted to _dtapeForkWaitSemaphore and not consumed by a wait yet
++		std::atomic<int> _forkArrivals{0};
++		// set once this process has reported its arrival to its parent
++		std::atomic<bool> _forkArrived{false};
++		/* END_FORK_ARRIVAL_STATE */
+ 		Architecture _architecture;
+ 		std::weak_ptr<Process> _tracerProcess;
+ 		std::string _executablePath;
+@@ -131,6 +138,8 @@
+ 
+ 		std::shared_ptr<Thread> _pickS2CThread(void) const;
+ 
++		bool _hasUnarrivedChild() const;
++
+ 		void _dispose();
+ 
+ 		void _setEternalID(EternalID eid);
+@@ -173,7 +182,7 @@
+ 		bool readMemory(uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode = nullptr) const;
+ 		bool writeMemory(uintptr_t remoteAddress, const void* localBuffer, size_t length, int* errorCode = nullptr) const;
+ 
+-		void notifyCheckin(Architecture architecture, std::shared_ptr<Thread> checkinThread = nullptr);
++		void notifyCheckin(Architecture architecture, std::shared_ptr<Thread> checkinThread = nullptr, bool isFork = false);
+ 		void setPendingReplacement();
+ 
+ 		void registerKqchan(std::shared_ptr<Kqchan> kqchan);
+@@ -182,7 +191,8 @@
+ 		void registerListeningKqchan(std::shared_ptr<Kqchan::Process> kqchan);
+ 		void unregisterListeningKqchan(uintptr_t kqchanID);
+ 
+-		void waitForChildAfterFork();
++		// false: the wait was interrupted and the caller has to repeat it
++		bool waitForChildAfterFork();
+ 
+ 		bool is64Bit() const;
+ 		Architecture architecture() const;
+--- a/src/call.cpp
++++ b/src/call.cpp
+@@ -369,7 +369,7 @@
+ 		if (auto process = thread->process()) {
+ 			// the process needs to know when the checkin occurs, in case it has a pending replacement
+ 			// and also to notify its parent about when the fork is complete
+-			process->notifyCheckin(static_cast<Process::Architecture>(_header.architecture), thread);
++			process->notifyCheckin(static_cast<Process::Architecture>(_header.architecture), thread, _body.is_fork);
+ 		} else {
+ 			code = -ESRCH;
+ 		}
+@@ -798,7 +798,12 @@
+ 			// runs this wait in the parent handler even when clone failed (ENOSYS in
+ 			// mldr), and no child will ever check in to release the semaphore.
+ 			if (getenv("DARLING_SKIP_FORK_WAIT") == nullptr) {
+-				process->waitForChildAfterFork();
++				/* START_FORK_WAIT_REPLY */
++				// the guest repeats the call on EINTR
++				if (!process->waitForChildAfterFork()) {
++					code = DSERVER_GUEST_ERR(EINTR);
++				}
++				/* END_FORK_WAIT_REPLY */
+ 			}
+ 		} else {
+ 			code = -ESRCH;
+--- a/src/process.cpp
++++ b/src/process.cpp
+@@ -40,6 +40,7 @@
+ #ifdef DARLING_FREEBSD
+ #include <sys/sysctl.h> /* KERN_PROC_PID — parent pid, see the constructor */
+ #include <sys/user.h>   /* struct kinfo_proc */
++#include <sys/proc.h>   /* SZOMB */
+ #endif
+ #include <sys/ptrace.h> /* PT_ATTACH/PT_DETACH — #198 process_vm_readv/writev shim needs an active attach */
+ #include <sys/wait.h>   /* waitpid — sync with PT_ATTACH's stop before PT_IO */
+@@ -495,7 +496,7 @@
+ 	return _readOrWriteMemory(true, remoteAddress, const_cast<void*>(localBuffer), length, errorCode);
+ };
+ 
+-void DarlingServer::Process::notifyCheckin(Architecture architecture, std::shared_ptr<Thread> checkinThread) {
++void DarlingServer::Process::notifyCheckin(Architecture architecture, std::shared_ptr<Thread> checkinThread, bool isFork) {
+ 	std::unique_lock lock(_rwlock);
+ 
+ 	bool didExec = _pendingReplacement;
+@@ -555,6 +556,7 @@
+ 		// destroy the fork-wait semaphore
+ 		dtape_semaphore_destroy(_dtapeForkWaitSemaphore);
+ 		_dtapeForkWaitSemaphore = nullptr;
++		_forkArrivals = 0;
+ 
+ 		// release the main thread's old duct-taped thread
+ 		dtape_thread_release(oldThread);
+@@ -595,13 +597,28 @@
+ 	if (didExec) {
+ 		// notify listeners that we have exec'd (i.e. been replaced)
+ 		_notifyListeningKqchannels(NOTE_EXEC, 0);
+-	} else {
+-		// notify the parent process (if we have one) that we've arrived
++	/* START_FORK_ARRIVAL */
++	} else if (isFork) {
++		// new threads check in too; only the check-in made by fork() is an arrival
+ 		if (auto parent = _parentProcess.lock()) {
+-			dtape_semaphore_up(parent->_dtapeForkWaitSemaphore);
+-			parent->_notifyListeningKqchannels(NOTE_FORK, nsid());
++			bool posted = false;
++			{
++				// the parent may be dying; its semaphore goes away under the unique lock
++				std::shared_lock parentLock(parent->_rwlock);
++				if (parent->_dtapeForkWaitSemaphore) {
++					++parent->_forkArrivals;
++					dtape_semaphore_up(parent->_dtapeForkWaitSemaphore);
++					posted = true;
++				}
++			}
++			if (posted) {
++				parent->_notifyListeningKqchannels(NOTE_FORK, nsid());
++			}
+ 		}
++		// set after the count: whoever sees the flag also sees the arrival
++		_forkArrived = true;
+ 	}
++	/* END_FORK_ARRIVAL */
+ };
+ 
+ void DarlingServer::Process::setPendingReplacement() {
+@@ -624,10 +641,52 @@
+ 	_kqchannels.erase(kqchan->_idForProcess());
+ };
+ 
+-void DarlingServer::Process::waitForChildAfterFork() {
++/* START_FORK_WAIT */
++bool DarlingServer::Process::waitForChildAfterFork() {
+ 	// this function is always called within a microthread
+-	dtape_semaphore_down_simple(_dtapeForkWaitSemaphore);
++	if (dtape_semaphore_down_simple(_dtapeForkWaitSemaphore)) {
++		--_forkArrivals;
++		return true;
++	}
++
++	// interrupted. a child that died before checking in will never release us, so
++	// the wait is repeated only while there is something left to wait for.
++	// children are examined first: one that arrives meanwhile is still counted
++	bool unarrived = _hasUnarrivedChild();
++	return !(unarrived || _forkArrivals > 0);
++};
++
++bool DarlingServer::Process::_hasUnarrivedChild() const {
++#ifdef DARLING_FREEBSD
++	int mib[3] = { CTL_KERN, KERN_PROC, KERN_PROC_PROC };
++	size_t len = 0;
++
++	// if the process table cannot be read, keep waiting
++	if (sysctl(mib, 3, nullptr, &len, nullptr, 0) != 0) {
++		return true;
++	}
++
++	std::vector<struct kinfo_proc> table(len / sizeof(struct kinfo_proc) + 64);
++	len = table.size() * sizeof(struct kinfo_proc);
++
++	if (sysctl(mib, 3, table.data(), &len, nullptr, 0) != 0) {
++		return true;
++	}
++
++	for (size_t i = 0; i < len / sizeof(struct kinfo_proc); ++i) {
++		if (table[i].ki_ppid != _pid || table[i].ki_stat == SZOMB) {
++			continue;
++		}
++
++		auto child = processRegistry().lookupEntryByID(table[i].ki_pid);
++		if (!child || !(*child)->_forkArrived) {
++			return true;
++		}
++	}
++#endif
++	return false;
+ };
++/* END_FORK_WAIT */
+ 
+ void DarlingServer::Process::registerListeningKqchan(std::shared_ptr<Kqchan::Process> kqchan) {
+ 	std::unique_lock lock(_rwlock);
+@@ -1006,10 +1065,17 @@
+ 	// dtape_thread_release needs a microthread context, so we call it within a kernel microthread
+ 	// also destroy the fork-wait semaphore here
+ 	Thread::kernelAsync([self = shared_from_this()]() {
+-		if (self->_dtapeForkWaitSemaphore) {
+-			dtape_semaphore_destroy(self->_dtapeForkWaitSemaphore);
++		/* START_FORK_SEMAPHORE_DEATH */
++		dtape_semaphore_t* forkWaitSemaphore;
++		{
++			std::unique_lock lock(self->_rwlock);
++			forkWaitSemaphore = self->_dtapeForkWaitSemaphore;
+ 			self->_dtapeForkWaitSemaphore = nullptr;
+ 		}
++		if (forkWaitSemaphore) {
++			dtape_semaphore_destroy(forkWaitSemaphore);
++		}
++		/* END_FORK_SEMAPHORE_DEATH */
+ 		dtape_task_release(self->_dtapeTask);
+ 		self->_dtapeTask = nullptr;
+ 	});
