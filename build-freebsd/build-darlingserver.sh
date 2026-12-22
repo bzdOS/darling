@@ -13,6 +13,8 @@ set -eu
 . "$(dirname "$0")/install-under-canon-lock.sh"
 # submodule trees = recorded commits + patches/series (a tree already in that state is not touched)
 python3 "$(dirname "$0")/submodule-sync.py" || exit 1
+# the server links libdtape.a: building it here keeps the archive from outliving its sources
+sh "$(dirname "$0")/build-dtape.sh" || exit 1
 
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="${DARLING_BUILD_DIR:?set DARLING_BUILD_DIR (darling.toml [env])}/dserver"
@@ -115,7 +117,7 @@ target_include_directories(simple PUBLIC
 )
 target_compile_definitions(simple PUBLIC LIBSIMPLE_FREEBSD=1)
 
-# Prebuilt duct-tape (real XNU Mach IPC emulation, replaces dtape_stubs.c)
+# duct-tape (real XNU Mach IPC emulation), built by build-dtape.sh above
 add_library(dtape STATIC IMPORTED)
 set_target_properties(dtape PROPERTIES
   IMPORTED_LOCATION ${DTAPE_LIB}

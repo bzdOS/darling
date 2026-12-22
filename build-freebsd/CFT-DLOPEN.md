@@ -15413,10 +15413,6 @@ committed there) and is exported as `build-freebsd/patches/darlingserver-mach-me
 existing darlingserver patches still check against their HEAD files (`rpc-log OK`,
 `skip-fork-wait OK`, `sendsignal-log OK`).
 
-Narrow rebuild: `sh build-freebsd/rebuild-dtape-object.sh src/memory.c` (new; recompiles
-one object with `build-dtape.sh`'s flags into `libdtape.a`, archive kept as
-`libdtape.a.pre-unwind`), then `build-darlingserver.sh` (its final `install` reports "same
-file", because the canonical path is a symlink to the build output; the binary is built).
 Server backup `darlingserver.pre-unwind` (md5 `3bf570ea0b9c0e639724593a629f9533`).
 
 ### (5) md5: built == installed == staged
@@ -15545,7 +15541,6 @@ Series check in a temp directory against `git show HEAD:<file>`, in order: rpc-l
 sendsignal-log, mach-memory-entry, mach-named-entry: all `APPLY_OK`, and the resulting six files are
 byte-identical to the working tree.
 
-Rebuild: `sh build-freebsd/rebuild-dtape-object.sh src/memory.c` and `src/kernelrpc_stubs.c`,
 `sh build-freebsd/build-darlingserver.sh`, `sh build-freebsd/build-mldr-only.sh`, and
 `cc -o $DARLING_BUILD_DIR/launch-dynamic tests/launch-dynamic-smoke.c -lpthread`. Backups:
 `dserver/darlingserver.pre-mementry` (md5 `b8e878bf5a1a704b4edd524c2398770d`),
@@ -15871,7 +15866,6 @@ fix logs it as a warning). Fix: log the flavor, return `KERN_INVALID_ARGUMENT`. 
 darlingserver submodule; only the hunk is exported:
 `build-freebsd/patches/darlingserver-task-info-flavor.patch` (the file had no earlier patch). Apply-check of
 the patch against `git show HEAD:duct-tape/src/task.c` in a temporary repository: `APPLY_OK`.
-Rebuild: `rebuild-dtape-object.sh src/task.c`, `build-darlingserver.sh`.
 
 Number of Chrome logs containing the server-gone line (`failed with code -61` / `BAD SEND STATUS: -61`):
 step 55 y1..y6 3 of 6, z1..z8 3 of 8, `chrome-sr-a1..a10` (mldr fix only) 8 of 10, `chrome-sr-b1..b10`

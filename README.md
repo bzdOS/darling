@@ -57,13 +57,11 @@ obvious and is where most porting bugs live.
 pkg install cmake ninja llvm git bison flex epoll-shim
 ```
 
-Build order matters: `libdtape.a` is a prebuilt static library that
-`build-darlingserver.sh` links against, so editing anything under
-`src/external/darlingserver/duct-tape/` requires rebuilding dtape *first* —
-otherwise the change silently does not take effect.
+`build-darlingserver.sh` builds `libdtape.a` from
+`src/external/darlingserver/duct-tape/` itself, so an edit there needs no
+separate step.
 
 ```
-sh build-freebsd/build-dtape.sh          # only when duct-tape changed
 sh build-freebsd/build-darlingserver.sh
 sh build-freebsd/build-mldr-only.sh
 sh build-freebsd/build-real-macho-tests.sh   # Foundation + Mach-O test binaries

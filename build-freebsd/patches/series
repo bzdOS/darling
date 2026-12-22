@@ -144,3 +144,6 @@ darlingserver darlingserver-mutex-try-lock-owner.patch
 # overwrote it and then jumped into its own dead frame (SIGSEGV in Thread::suspend). Applies after
 # darlingserver-mutex-try-lock-owner.patch.
 darlingserver darlingserver-interrupt-own-context.patch
+# darlingserver-semaphore-wait-result.patch: a failed semaphore wait was reported as a bare "error",
+# its kernel code dropped; the code is logged. Applies after darlingserver-interrupt-own-context.patch.
+darlingserver darlingserver-semaphore-wait-result.patch

@@ -20,13 +20,11 @@
 «4000 строк, которые придётся переписать», третий нашёл настоящий баг, который
 человек пропустил. Все три случая выявились чтением кода, а не спором.
 
-**Порядок сборки значим.** `libdtape.a` — отдельно собираемая статическая
-библиотека. Правка в `src/external/darlingserver/duct-tape/` **не подействует**,
-пока не пересобран dtape. Это уже один раз стоило часа отладки «почему
-изменение ничего не меняет».
+**Сервер собирается целиком.** `build-darlingserver.sh` сам собирает `libdtape.a`
+из `src/external/darlingserver/duct-tape/`: раньше её собирали отдельно, и правка
+без этого шага молча не действовала.
 
 ```sh
-sh build-freebsd/build-dtape.sh          # только если менялся duct-tape
 sh build-freebsd/build-darlingserver.sh
 sh build-freebsd/build-mldr-only.sh
 sh build-freebsd/build-real-macho-tests.sh

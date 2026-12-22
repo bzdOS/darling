@@ -403,26 +403,26 @@ DTFLAGS="\
 DTCXXFLAGS="${DTFLAGS} -std=c++17"
 
 # ── Compile loop ──────────────────────────────────────────────────────────────
-ERRS=0
-PASS=0
+# START_COMPILE
+# contract: compile_one <source> <flags> [object] - start clang in the background, at most JOBS at a
+#   time; compile_wait - wait for all of them. A failure leaves <object>.err, counted afterwards.
+JOBS="${JOBS:-$(sysctl -n hw.ncpu)}"
+RUNNING=0
+rm -f "${DTBUILD}/objs"/*
 
 compile_one() {
-    SRC="$1"
-    CFLAGS="$2"
-    OBJ="${DTBUILD}/objs/$(echo "${SRC}" | tr '/' '_' | tr ' ' '_').o"
-    OUT=$(clang ${CFLAGS} -c "${SRC}" -o "${OBJ}" 2>&1)
-    EC=$?
-    if [ ${EC} -ne 0 ]; then
-        echo "FAIL: $(basename ${SRC})"
-        echo "${OUT}" | grep 'error:' | head -5 || true
-        ERRS=$((ERRS+1))
-    else
-        PASS=$((PASS+1))
-    fi
+    OBJ="${3:-${DTBUILD}/objs/$(echo "$1" | tr '/ ' '__').o}"
+    [ "${RUNNING}" -lt "${JOBS}" ] || compile_wait
+    RUNNING=$((RUNNING+1))
+    # shellcheck disable=SC2086
+    { clang $2 -c "$1" -o "${OBJ}" 2>"${OBJ}.log" || mv "${OBJ}.log" "${OBJ}.err"; } &
 }
 
+compile_wait() { wait; RUNNING=0; }
+# END_COMPILE
+
 for src in ${DT_SRCS}; do
-    [ -f "${src}" ] || { echo "MISSING: ${src}"; continue; }
+    [ -f "${src}" ] || { echo "MISSING: ${src}"; : > "${DTBUILD}/objs/$(basename "${src}").o.err"; continue; }
     case "${src}" in
         *.cpp) compile_one "${src}" "${DTCXXFLAGS}" ;;
         *.s|*.S) compile_one "${src}" "" ;;
@@ -447,16 +447,19 @@ compile_one "${DT}/src/freebsd_compat.c" "${COMPAT_FLAGS}"
 # pthread-staged/ supplies headers only (no .c is compiled from it).
 PTHREAD_STAGED="${SCRIPT_DIR}/build-freebsd/pthread-staged"
 
-OBJ="${DTBUILD}/objs/kern_synch.o"
 # "kern/..." includes resolve from PTHREAD_STAGED
-OUT=$(clang ${DTFLAGS} -I${PTHREAD_STAGED} -c "${DT_PTHREAD_SRCS}" -o "${OBJ}" 2>&1)
-if [ $? -ne 0 ]; then
-    echo "FAIL: kern_synch.c"
-    echo "${OUT}" | grep 'error:' | head -5 || true
+OBJ="${DTBUILD}/objs/kern_synch.o"
+compile_one "${DT_PTHREAD_SRCS}" "${DTFLAGS} -I${PTHREAD_STAGED}" "${OBJ}"
+compile_wait
+
+ERRS=0
+for e in "${DTBUILD}/objs"/*.err; do
+    [ -e "${e}" ] || continue
+    echo "FAIL: $(basename "${e}" .o.err)"
+    grep 'error:' "${e}" | head -5
     ERRS=$((ERRS+1))
-else
-    PASS=$((PASS+1))
-fi
+done
+PASS=$(ls "${DTBUILD}/objs" | grep -c '\.o$')
 
 # kern_synch.o must carry the series (psynch ring): symbol check
 if [ -f "${OBJ}" ] && ! nm "${OBJ}" 2>/dev/null | grep -q dtape_psynch_ring_rec; then
@@ -470,6 +473,7 @@ echo "=== SUMMARY: ${PASS} compiled OK, ${ERRS} failed ==="
 if [ ${ERRS} -eq 0 ]; then
     echo ""
     echo "=== Step 4: Linking libdtape.a ==="
+    rm -f "${DTBUILD}/libdtape.a"
     ar rcs "${DTBUILD}/libdtape.a" "${DTBUILD}/objs"/*.o
     echo "Built: ${DTBUILD}/libdtape.a ($(du -sh ${DTBUILD}/libdtape.a | cut -f1))"
 fi

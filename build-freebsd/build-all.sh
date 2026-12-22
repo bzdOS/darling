@@ -40,14 +40,10 @@ sudo GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=
 echo "mldr OK"
 
 # START_BUILD_PREREQS
-# Contract: after the mldr step, build-dtape then build-darlingserver (dtape first;
-# darlingserver links libdtape.a), ensure $BD/bundle-principal-class-test/sdk-flat
+# Contract: after the mldr step, build-darlingserver (builds libdtape.a too), ensure $BD/bundle-principal-class-test/sdk-flat
 # from the vendor tarball when absent, and stage the slot overlay from the lower
 # overlay when AppKitExtras.dylib is missing and DARLING_LOWER_OVERLAY is set.
-# ── 2b. duct-tape + darlingserver (prereq chain; dtape first: darlingserver links libdtape.a) ──
-log "dtape"
-sudo DARLING_BUILD_DIR="${BD}" DARLING_SRC_DIR="${SRC}" sh "${SRC}/build-freebsd/build-dtape.sh"
-echo "dtape OK"
+# ── 2b. duct-tape + darlingserver (build-darlingserver.sh builds libdtape.a itself) ──
 log "darlingserver"
 sudo ${DARLING_INSTALLED_LIBEXEC:+DARLING_INSTALLED_LIBEXEC="${DARLING_INSTALLED_LIBEXEC}"} DARLING_BUILD_DIR="${BD}" DARLING_SRC_DIR="${SRC}" sh "${SRC}/build-freebsd/build-darlingserver.sh"
 echo "darlingserver OK"
