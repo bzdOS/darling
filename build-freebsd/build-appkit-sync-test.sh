@@ -1,11 +1,11 @@
 #!/bin/sh
 # build-appkit-sync-test.sh - static check (compiles nothing, runs nothing from either script): the AppKit step of
-# build-appkit.sh must stay a faithful copy of build-gui.sh's. Compared: the compiler flags (CLANG_BASE, SDK_*),
-# the AppKit include flags (AK, AK_FLAGS), the sources variable and the compile_component call, the bodies of
-# extract_sources and compile_component, LD_FLAGS and the AppKit link line (with ${STAGED_OVERLAY} read as ${OVERLAY},
+# build-appkit.sh must stay a faithful copy of build-gui.sh's. Compared: both take the compiler flags and the compile
+# step from gui-compile.sh, the AppKit include flags (AK, AK_FLAGS), the sources variable and the compile_component
+# call, LD_FLAGS and the AppKit link line (with ${STAGED_OVERLAY} read as ${OVERLAY},
 # the one intended difference, and without the -o line), and that the AppKit_sources list exists in cocotron.
 # Also compared: the full set of include-path flags (-I, -iquote, -isystem, -F, -include) on the AppKit compile
-# path (every such token in the AK_FLAGS lines, CLANG_BASE and SDK_* lines, one per line, order-sensitive), and any
+# path (every such token in the AK_FLAGS lines, one per line, order-sensitive), and any
 # header copy commands (cp/ln/install/rsync lines naming include or .h) in each script.
 # Negative control: with BUILD_APPKIT_SYNC_NEGCTL=1 the test copies both scripts to a mktemp dir, removes the
 # QuartzCore -I from the copy of build-appkit.sh, runs itself on the copies, and passes only if that run fails.
@@ -32,14 +32,12 @@ cmp_part() { # name, command producing the part from file $1
 	if [ -z "${_g}" ] || [ -z "${_a}" ]; then fails="${fails} ${_n}(empty)"; return; fi
 	[ "${_g}" = "${_a}" ] || fails="${fails} ${_n}"
 }
-p_flags() { grep -E '^(CLANG_BASE|SDK_SYSTEM_INCLUDES|SDK_INCLUDES|COCOTRON|SDK_FLAT)=' "$1"; }
+p_flags() { grep -E '^(COCOTRON|SDK_FLAT)=|^\. .*/gui-compile\.sh' "$1"; }
 p_ak() { grep -E '^(AK|AK_FLAGS)=' "$1"; }
 p_call() { grep -E '^ak_objs=\$\(compile_component AppKit ' "$1"; }
 p_ldflags() { grep -E '^LD_FLAGS=' "$1"; }
-p_extract() { sed -n '/^extract_sources() {/,/^}/p' "$1"; }
-p_compile() { sed -n '/^compile_component() {/,/^}/p' "$1"; }
 p_link() { sed -n '/-install_name \/System\/Library\/Frameworks\/AppKit.framework/,/libfontconfig.dylib"$/p' "$1" | grep -v -e '^[[:space:]]*-o '; }
-p_incs() { grep -E '^(AK_FLAGS|CLANG_BASE|SDK_SYSTEM_INCLUDES|SDK_INCLUDES)=' "$1" | tr ' ' '\n' | grep -E '^(-I|-iquote|-isystem|-F|-include)'; }
+p_incs() { grep -E '^AK_FLAGS=' "$1" | tr ' ' '\n' | grep -E '^(-I|-iquote|-isystem|-F|-include)'; }
 p_hdrcp() { grep -E '^[[:space:]]*(cp|ln|install|rsync)[[:space:]].*(include|\.h)' "$1"; }
 cmp_part flags p_flags
 cmp_part include-paths p_incs
@@ -62,15 +60,9 @@ for _f in "${G}" "${A}"; do
 	grep -E '^AK_FLAGS=' "${_f}" | grep -q '\${COCOTRON}/CoreData/include' || fails="${fails} coredata-include-missing"
 	grep -E '^AK_FLAGS=' "${_f}" | grep -q 'frameworks/CoreServices/include' || fails="${fails} coreservices-include-missing"
 done
-# APPKIT_KEEP_GOING: the keep-going compile_component wrapper (indented, so not part of the compared column-0 body)
-# is allowed in build-appkit.sh only.
-grep -q 'APPKIT_KEEP_GOING' "${A}" || fails="${fails} keep-going-missing-in-appkit"
-! grep -q 'APPKIT_KEEP_GOING' "${G}" || fails="${fails} keep-going-in-build-gui"
 cmp_part ak-flags p_ak
 cmp_part sources-call p_call
 cmp_part ld-flags-modulo-sysroot p_ldflags
-cmp_part extract_sources p_extract
-cmp_part compile_component p_compile
 cmp_part link-line p_link
 # version literals: the dylib id of AppKit comes from the FW_VERSION_FLAGS canon, never from a literal on a link line
 _verlit=$(grep -nE 'compatibility_version [0-9]|current_version [0-9]' "${G}" "${A}" | grep -v 'FW_VERSION_FLAGS')

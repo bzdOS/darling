@@ -1,19 +1,16 @@
 #!/bin/sh
-# framework-rebuild-guard.sh - rebuild a staged framework when its source changed since the
-# installed binary was built, and gate that installed == freshly-built md5 for every framework
-# in the stage list. The old chain compared only overlay/stub-data md5s, so a merged source
-# change left a stale binary running (class: stale stage binary).
-# usage: framework-rebuild-guard.sh [--rebuild|--check|--key|--nm <binary> <expected-kct>]
-# Env: DARLING_SRC_DIR, OVERLAY, BUILD (same meaning as build-gui.sh);
-#      FRAMEWORK_LIST (default $SRC/build-freebsd/framework-stage-list.txt)
-#      FRAMEWORK_MD5  (default $BUILD/framework-build-md5.txt)
-#      FRAMEWORK_LOG  (default $BUILD/framework-rebuild.log)
-# Stage-list line: binary-relpath-under-OVERLAY | source-relpaths-under-SRC | build-command(sh -c)
-# START_FRAMEWORK_REBUILD_GUARD
-# Contract: one entry per staged framework that a source change can affect. --rebuild installs a
-# fresh binary when any listed source hash changed, the binary is missing, or its md5 drifted from
-# the recorded build; --check fails with the framework name on any installed-vs-build mismatch.
-# END_FRAMEWORK_REBUILD_GUARD
+# START_AI_HEADER
+# MODULE: build-freebsd/framework-rebuild-guard.sh
+# PURPOSE: an installed image follows its sources: rebuild it when their content changed, and prove it.
+# INTENT: one row of the stage list = one build command, all the images it installs, all the sources it reads.
+#         Staleness is content only: a branch switch touches files without changing them.
+# DEPENDENCIES: framework-stage-list.txt, submodule-sync.py --key, md5.
+# PUBLIC_API: framework-rebuild-guard.sh [--rebuild|--check|--key|--nm <binary> <expected-kct>]
+#   --rebuild  run the command of every stale row once and record md5 + sources of each image
+#   --check    fail with the image name when an installed image is not the recorded build of these sources
+#   --key      installed==recorded md5 of every image, for a PROVENANCE line
+#   Env: DARLING_SRC_DIR, OVERLAY, BUILD (as in build-gui.sh); FRAMEWORK_LIST, FRAMEWORK_MD5, FRAMEWORK_LOG.
+# END_AI_HEADER
 
 mode="${1:---check}"
 SRC="${DARLING_SRC_DIR:-$(cd "$(dirname "$0")/.." && pwd -P)}"
@@ -26,21 +23,39 @@ LOG="${FRAMEWORK_LOG:-$BUILD/framework-rebuild.log}"
 [ -n "$OVERLAY" ] && [ -n "$BUILD" ] || { echo "FRAMEWORK-GUARD FAIL OVERLAY/BUILD unset"; exit 1; }
 
 m() { md5 -q "$1" 2>/dev/null || echo none; }
-mt() { [ -f "$1" ] && stat -f %m "$1" 2>/dev/null || echo 0; }
+trim() { sed 's/^[[:space:]]*//;s/[[:space:]]*$//'; }
 log() { printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" >>"$LOG"; }
-fields() { grep -m1 "^$1 " "$MD5F" 2>/dev/null || :; }
-rec_inst() { fields "$1" | awk '{print $2}'; }
-rec_src() { fields "$1" | awk '{print $3}'; }
+
+# START_BUILD_RECORD
+# Contract: $MD5F holds "image md5 source-hash" for the last successful build of each image.
+recorded() { awk -v k="$1" -v n="$2" '$1 == k { print $n; exit }' "$MD5F" 2>/dev/null; }
 record() {
 	_tmp=$(mktemp "${MD5F}.XXXXXX") || return 1
-	[ -f "$MD5F" ] && grep -v "^$1 " "$MD5F" >"$_tmp" || : >"$_tmp"
+	awk -v k="$1" '$1 != k' "$MD5F" >"$_tmp" 2>/dev/null
 	printf '%s %s %s\n' "$1" "$2" "$3" >>"$_tmp"
 	mv -f "$_tmp" "$MD5F"
 }
+# END_BUILD_RECORD
+
+# START_SOURCE_HASH
+# Contract: a source is a file, a directory (trailing /) or submodule:<name> (its recorded commit + patches/series).
+# A source that is not there is an error: a hash of nothing never changes and would keep the image forever.
+source_id() {
+	case "$1" in
+	submodule:*) DARLING_SRC_DIR="$SRC" python3 "$SRC/build-freebsd/submodule-sync.py" --key "${1#submodule:}" ;;
+	*/) [ -d "$SRC/$1" ] && (cd "$SRC/$1" && find . -type f -print0 | sort -z | xargs -0 md5 -r | md5 -q) ;;
+	*) md5 -q "$SRC/$1" 2>/dev/null ;;
+	esac
+}
 src_hash() {
-	_h=""; for s in $1; do _h="${_h}${s}:$(m "$SRC/$s") "; done
+	_h=""
+	for s in $1; do
+		_id=$(source_id "$s") && [ -n "$_id" ] || { echo "$s"; return 1; }
+		_h="${_h}${s}:${_id} "
+	done
 	printf '%s' "$_h" | md5 -q
 }
+# END_SOURCE_HASH
 
 if [ "$mode" = "--nm" ]; then
 	_bin="${2:-}"; _want="${3:-10}"
@@ -52,59 +67,71 @@ if [ "$mode" = "--nm" ]; then
 	echo "FRAMEWORK-NM ok framework=CoreText kCT=$_got"; exit 0
 fi
 
+# START_IMAGE_STATE
+# Contract: why the installed image is not the recorded build of sources $2, or nothing when it is.
+image_state() {
+	_ib=$(m "$OVERLAY/$1"); _rs=$(recorded "$1" 3)
+	if [ "$_ib" = none ]; then echo missing
+	elif [ -z "$_rs" ]; then echo no-record
+	elif [ "$_rs" != "$2" ]; then echo source-changed
+	elif [ "$_ib" != "$(recorded "$1" 2)" ]; then echo md5-drift
+	fi
+}
+# END_IMAGE_STATE
+
+# START_REBUILD_ROW
+# Contract: run $cmd once when any image of the row is stale, then record every image it installed.
+rebuild_row() {
+	why=""
+	for rel in $images; do
+		_w=$(image_state "$rel" "$sh"); [ -z "$_w" ] || why="$why${why:+,}$(basename "$rel"):$_w"
+	done
+	if [ -z "$why" ]; then
+		for rel in $images; do echo "FRAMEWORK-REBUILD keep fw=$(basename "$rel") installed=$(m "$OVERLAY/$rel")"; done
+		return 0
+	fi
+	[ -n "$cmd" ] || { echo "STAGECHK FAIL framework-rebuild=FAIL reason=$why: the row has no command"; return 1; }
+	echo "FRAMEWORK-REBUILD stale $why"
+	log "REBUILD reason=$why src_hash=$sh command: $cmd"
+	if ! (cd "$SRC" && env SRC="$SRC" OVERLAY="$OVERLAY" BUILD="$BUILD" sh -c "$cmd") >>"$LOG" 2>&1 </dev/null; then
+		log "REBUILD FAIL reason=$why"
+		echo "STAGECHK FAIL framework-rebuild=FAIL reason=$why log=$LOG"; tail -5 "$LOG"; return 1
+	fi
+	for rel in $images; do
+		_nb=$(m "$OVERLAY/$rel")
+		[ "$_nb" != none ] || { echo "STAGECHK FAIL framework=$(basename "$rel") the command did not install it"; return 1; }
+		record "$rel" "$_nb" "$sh" || { echo "STAGECHK FAIL framework=$(basename "$rel") record=FAIL"; return 1; }
+		log "REBUILD OK fw=$(basename "$rel") md5_after=$_nb src_hash=$sh"
+		echo "FRAMEWORK-REBUILD rebuilt fw=$(basename "$rel") md5_after=$_nb"
+	done
+}
+# END_REBUILD_ROW
+
 rc=0
-while IFS='|' read -r rel srcs cmd; do
-	rel=$(printf '%s' "$rel" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-	case "$rel" in ''|'#'*) continue;; esac
-	srcs=$(printf '%s' "$srcs" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-	cmd=$(printf '%s' "$cmd" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-	name=$(basename "$rel")
-	inst="$OVERLAY/$rel"
-	ib=$(m "$inst"); imt=$(mt "$inst"); sh=$(src_hash "$srcs")
-	ri=$(rec_inst "$rel"); rs=$(rec_src "$rel")
-	smt=0; for s in $srcs; do _t=$(mt "$SRC/$s"); [ "$_t" -gt "$smt" ] 2>/dev/null && smt=$_t; done
-
-	if [ "$mode" = "--rebuild" ]; then
-		why=keep
-		[ ! -f "$inst" ] && why=missing
-		if [ "$why" = keep ] && [ -z "$rs" ]; then why=no-record; fi
-		if [ "$why" = keep ] && [ "$smt" -gt "$imt" ] 2>/dev/null; then why=source-newer; fi
-		if [ "$why" = keep ] && [ "$sh" != "$rs" ]; then why=source-changed; fi
-		if [ "$why" = keep ] && [ "$ri" != "$ib" ]; then why=md5-drift; fi
-		if [ "$why" = keep ]; then
-			log "KEEP fw=$name installed=$ib src_hash=$sh bin_mtime=$imt"; echo "FRAMEWORK-REBUILD keep fw=$name installed=$ib"; continue
-		fi
-		[ -z "$cmd" ] && { echo "STAGECHK FAIL framework=$name rebuild-command-empty"; rc=1; continue; }
-		log "REBUILD fw=$name reason=$why src_hash=$sh src_mtime=$smt bin_mtime=$imt md5_before=$ib"
-		if ! (cd "$SRC" && env SRC="$SRC" OVERLAY="$OVERLAY" BUILD="$BUILD" sh -c "$cmd") >>"$LOG" 2>&1; then
-			log "REBUILD FAIL fw=$name reason=$why"; echo "STAGECHK FAIL framework=$name rebuild=FAIL reason=$why"; rc=1; continue
-		fi
-		nb=$(m "$inst"); record "$rel" "$nb" "$sh" || { echo "STAGECHK FAIL framework=$name record=FAIL"; rc=1; continue; }
-		log "REBUILD OK fw=$name md5_before=$ib md5_after=$nb src_hash=$sh"; echo "FRAMEWORK-REBUILD rebuilt fw=$name reason=$why md5_before=$ib md5_after=$nb"
-		continue
+while IFS='|' read -r images srcs cmd; do
+	images=$(printf '%s' "$images" | trim)
+	case "$images" in ''|'#'*) continue;; esac
+	srcs=$(printf '%s' "$srcs" | trim); cmd=$(printf '%s' "$cmd" | trim)
+	if ! sh=$(src_hash "$srcs"); then
+		echo "STAGECHK FAIL framework=$(basename "${images%% *}") no such source: $sh"; rc=1; continue
 	fi
-
-	if [ "$mode" = "--key" ]; then
-		printf 'fw=%s:%s==%s ' "$name" "$ib" "${ri:-none}"
-		continue
-	fi
-
-	if [ "$mode" = "--check" ]; then
-		if [ ! -f "$inst" ] || [ "$ib" = none ]; then
-			echo "STAGECHK FAIL framework=$name installed=$ib reason=missing"; rc=1
-		elif [ -z "$ri" ]; then
-			echo "STAGECHK FAIL framework=$name installed=$ib reason=no-build-record"; rc=1
-		elif [ "$ib" != "$ri" ]; then
-			echo "STAGECHK FAIL framework=$name installed=$ib build=$ri reason=installed-vs-build"; rc=1
-		elif [ "$sh" != "$rs" ]; then
-			echo "STAGECHK FAIL framework=$name installed=$ib reason=source-changed"; rc=1
-		else
-			echo "FRAMEWORK-CHK ok framework=$name installed=$ib build=$ri"
-		fi
-		continue
-	fi
-
-	echo "FRAMEWORK-GUARD FAIL unknown mode $mode"; exit 1
+	case "$mode" in
+	--rebuild) rebuild_row || rc=1 ;;
+	--check)
+		for rel in $images; do
+			why=$(image_state "$rel" "$sh")
+			if [ -n "$why" ]; then
+				echo "STAGECHK FAIL framework=$(basename "$rel") installed=$(m "$OVERLAY/$rel") reason=$why"; rc=1
+			else
+				echo "FRAMEWORK-CHK ok framework=$(basename "$rel") installed=$(m "$OVERLAY/$rel")"
+			fi
+		done ;;
+	--key)
+		for rel in $images; do
+			_ri=$(recorded "$rel" 2); printf 'fw=%s:%s==%s ' "$(basename "$rel")" "$(m "$OVERLAY/$rel")" "${_ri:-none}"
+		done ;;
+	*) echo "FRAMEWORK-GUARD FAIL unknown mode $mode"; exit 1 ;;
+	esac
 done <<EOT
 $(cat "$LIST")
 EOT

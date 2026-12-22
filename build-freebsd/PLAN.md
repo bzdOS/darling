@@ -1011,14 +1011,12 @@ rax есть isa-слово объекта по rsi, и оно мусорное.
 
 **Где стоим (08.12):** транк несёт noreturn-стабы (генератор check-data-as-code: _abort и прочие noreturn-символы — немедленная ловушка ud2/int3 вместо ret) и влитые пробы psynch-маркера code=-111 (доставка сигнала потоку, припаркованному в psynch_mutexwait). Фронт — ветка с явным логированием отказа sigprocess при чекине (на приёмке); за ней — канон-прогон на новом транке и перемер гейта окна (кадр окна не двигался с 29.11).
 
-**Где стоим (2026-12-17):** ПРИНЯТ этап «страж тухлых снапшот-архивов»:
-`build-freebsd/restore-submodule-snapshot.sh` сверяет tar-архив с lock ДО любой
-мутации, при расхождении печатает именованный `REFUSE` и ничего не меняет; тест
-`build-freebsd/test-snapshot-precheck.sh` проходит 3/3. Транк: `be712d5d3`.
-Проверка принятого:
+**Где стоим (2026-12-17):** транк `be712d5d3`. Снимков подмодулей с 2026-12-22 нет: содержимое
+подмодуля — записанный коммит плюс `build-freebsd/patches/series`, его ставит
+`build-freebsd/submodule-sync.py`. Проверка:
 
 ```sh
-sh build-freebsd/test-snapshot-precheck.sh   # rc0; три строки test_snapshot_precheck_* rc=0
+python3 build-freebsd/test-submodule-sync.py   # OK
 ```
 
 **Следующий этап:** разбор owner-dead слова `os_unfair_lock` — печать итогового

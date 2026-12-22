@@ -1,10 +1,9 @@
-# framework-stage-list.txt - staged frameworks whose installed binary must follow its source.
-# Format: binary-relpath-under-OVERLAY | source-relpaths-under-SRC (space separated) | rebuild command (sh -c from SRC)
+# framework-stage-list.txt - installed images that must follow their sources (framework-rebuild-guard.sh).
+# Format: images under OVERLAY | sources under SRC | build command (sh -c from SRC). Lists are space separated.
 # START_FRAMEWORK_STAGE_LIST
-# Contract: every line is one framework that a merged source change can affect. The rebuild
-# command must regenerate and install the binary listed in field one. Field two drives the
-# mtime/md5 staleness decision; name a source that actually feeds the binary.
+# Contract: one row per build command; it names every image the command installs and every source that feeds them.
+# A source is a file, a directory (trailing /) or submodule:<name> (recorded commit + patches/series).
 System/Library/Frameworks/MediaAccessibility.framework/Versions/A/MediaAccessibility | src/frameworks/MediaAccessibility/src/MediaAccessibility.c | env DARLING_SRC_DIR=$SRC DARLING_OVERLAY=$OVERLAY DARLING_BUILD_DIR=$BUILD sh build-freebsd/restage-ma-r58.sh
-System/Library/Frameworks/CoreText.framework/Versions/A/CoreText | build-freebsd/stub-frameworks/CoreText.m build-freebsd/stub-frameworks/behaviors/CoreText/coretext.c | env DARLING_SRC_DIR="$SRC" DARLING_OVERLAY="$OVERLAY" DARLING_BUILD_DIR="$BUILD" sh build-freebsd/build-gui.sh
+System/Library/PrivateFrameworks/Onyx2D.framework/Versions/A/Onyx2D System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics System/Library/Frameworks/CoreData.framework/Versions/A/CoreData System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore System/Library/Frameworks/CoreText.framework/Versions/A/CoreText System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO System/Library/Frameworks/CoreImage.framework/Versions/A/CoreImage System/Library/Frameworks/LaunchServices.framework/Versions/A/LaunchServices System/Library/Frameworks/AppKit.framework/Versions/C/AppKit System/Library/Frameworks/AppKit.framework/Versions/C/Resources/Backends/Wayland.backend/Contents/MacOS/Wayland | submodule:cocotron submodule:foundation build-freebsd/build-gui.sh build-freebsd/gui-compile.sh build-freebsd/build-imageio.sh build-freebsd/build-wayland-backend.sh build-freebsd/rebuild-stub-data.py build-freebsd/stub-data-images.txt build-freebsd/stub-frameworks/ src/frameworks/ImageIO/ src/frameworks/OpenGL/include/ src/frameworks/CoreServices/include/ src/freebsd-shims/missing-headers/ tests/vendor/fakesdk/ | env DARLING_SRC_DIR="$SRC" DARLING_OVERLAY="$OVERLAY" DARLING_BUILD_DIR="$BUILD" sh build-freebsd/build-gui.sh
 usr/lib/suppl.dylib | build-freebsd/build-suppl-stubs.sh build-freebsd/gen-cg-supl.py build-freebsd/stub_data_rules.py build-freebsd/stub-frameworks/SystemConfigurationExtras.c | env DARLING_SRC_DIR="$SRC" DARLING_OVERLAY="$OVERLAY" DARLING_BUILD_DIR="$BUILD" sh build-freebsd/build-suppl-stubs.sh
 # END_FRAMEWORK_STAGE_LIST

@@ -174,6 +174,22 @@ class SubmoduleSync(unittest.TestCase):
         self.assertIn("DIFFERS foo", self.sync("--check"))
         self.assertEqual(get(self.ssub, "a.c"), "one\n")
 
+    def test_key_follows_the_commit_and_the_patches_only(self):
+        first = self.sync("--key", "foo")
+        put(self.ssub, "a.c", "edited, not recorded\n")
+        self.assertEqual(self.sync("--key", "foo"), first)
+        self.add_patch("p1.patch", "one", "two")
+        self.record()
+        self.pull()
+        patched = self.sync("--key", "foo")
+        self.assertNotEqual(patched, first)
+        put(self.tsub, "b.c", "newer\n")
+        self.commit_sub("second")
+        self.record()
+        self.pull()
+        self.assertNotIn(self.sync("--key", "foo"), (first, patched))
+        self.sync("--key", "nosuch", rc=1)
+
 
 if __name__ == "__main__":
     unittest.main()

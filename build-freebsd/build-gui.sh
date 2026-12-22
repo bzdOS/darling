@@ -8,14 +8,6 @@
 # cmake/use_ld64.cmake, which only makes sense inside a full from-scratch
 # tree build, not a standalone script).
 #
-# THIS SCRIPT HAS NEVER BEEN RUN. It was written by reading CMakeLists.txt
-# files and the existing build-freebsd/*.sh scripts, without a FreeBSD box
-# to test on. Read docs/SPEC-gui-build.md's "honest" section before trusting
-# any of this. The script is deliberately structured to FATAL loudly and
-# stop at the first missing dependency instead of limping on and producing a
-# half-built, half-broken dylib -- per this repo's CLAUDE.md ("не собирать
-# половину молча").
-#
 # What it can plausibly build, in order, and why each next stage is expected
 # to fail (see docs/SPEC-gui-build.md for the full accounting):
 #   1. Onyx2D.dylib   -- ALL its DEPENDENCIES (objc, system, CoreFoundation,
@@ -194,33 +186,7 @@ fi
 # because that's what the sqlite/objc/cf tests wanted -- GUI code was written
 # for 10.10 and mixing minimums across a dependency chain is asking for
 # trouble, so this script uses 10.10 throughout instead).
-# Base clang flags WITHOUT any -I / -F paths. The include order is critical:
-# component-specific paths (passed as extra_flags to compile_component()) must
-# come BEFORE the SDK / fakesdk fallback paths, otherwise fakesdk's stub
-# CoreGraphics/*.h wins over cocotron's real headers and CoreGraphics dies
-# with "unknown type name 'bool' / 'CGRect'" (see the build notes above).
-CLANG_BASE="-target x86_64-apple-macos10.10 -nostdinc -D__DARWIN_ONLY_UNIX_CONFORMANCE=1"
-CLANG_BASE="${CLANG_BASE} -fblocks -fconstant-cfstrings -fobjc-runtime=macosx-10.10"
-CLANG_BASE="${CLANG_BASE} -DOBJC_OLD_DISPATCH_PROTOTYPES=1 -DDARLING"
-# SDK system headers must come BEFORE component paths like -I/usr/local/include
-# so that <objc/objc.h> resolves to the SDK copy (which pulls in objc-api.h and
-# defines OBJC_SWIFT_UNAVAILABLE / OBJC_ARC_UNAVAILABLE) instead of the host's
-# bare stub in /usr/local/include/objc.
-SDK_SYSTEM_INCLUDES="-I${SDK_FLAT}/usr/include"
-# SDK / framework fallback paths. These are appended AFTER extra_flags in
-# compile_component() so component headers always win.
-SDK_INCLUDES="-I${SRC}/tests/vendor/fakesdk"
-SDK_INCLUDES="${SDK_INCLUDES} -I${SDK_FLAT}/corefoundation-headers"
-SDK_INCLUDES="${SDK_INCLUDES} -I${COCOTRON}/../foundation/include -I${COCOTRON}/../foundation/include/Foundation"
-# -F, not just -I. The flat corefoundation-headers/ directory is not enough on
-# its own: those headers include each other as <CoreFoundation/CFBase.h>, and
-# nothing in the flat layout provides that prefix. The SDK also ships a proper
-# Frameworks/CoreFoundation.framework/Headers/ tree, and a framework search
-# path is what makes the prefixed form resolve — this is how
-# build-real-macho-tests.sh builds Foundation. Without it the very first
-# Onyx2D file dies on "CoreFoundation/CoreFoundation.h file not found", which
-# reads like a missing framework but is only a missing flag.
-SDK_INCLUDES="${SDK_INCLUDES} -F${SDK_FLAT}/Frameworks"
+. "${SCRIPT_DIR}/build-freebsd/gui-compile.sh"
 LD_FLAGS="-arch x86_64 -platform_version macos 10.10 10.10 -syslibroot ${STAGED_OVERLAY} -Z"
 # Provider versions for every framework linked below. ld64.lld writes
 # LC_ID_DYLIB current/compat 0.0.0 when the link line names neither, and Chrome
@@ -231,55 +197,6 @@ LD_FLAGS="-arch x86_64 -platform_version macos 10.10 10.10 -syslibroot ${STAGED_
 # START_FW_VERSION_FLAGS
 FW_VERSION_FLAGS="-compatibility_version 65535.255.255 -current_version 65535.255.255"
 # END_FW_VERSION_FLAGS
-
-# Extract a CMake `set(<varname> ... )` list of source files, skipping
-# comments and commented-out entries, deduping (AppKit_sources genuinely
-# lists NSTreeNode.m twice -- see AppKit/CMakeLists.txt:333,419 -- CMake's
-# own dedup makes that harmless there, but a second `clang -c` on the same
-# file produces a second .o with the same symbols, which ld64.lld errors on
-# as a duplicate symbol at link time; build-real-macho-tests.sh hit the same
-# thing with Foundation's list and dedupes for the same reason).
-extract_sources() {
-	varname="$1"
-	cmakelists="$2"
-	python3 - "${cmakelists}" "${varname}" <<'PYEOF'
-import re, sys
-txt = open(sys.argv[1]).read()
-varname = sys.argv[2]
-m = re.search(r"set\(" + re.escape(varname) + r"\n(.*?)\n\)", txt, re.S)
-if not m:
-	sys.exit("FATAL: could not find set(%s ...) in %s" % (varname, sys.argv[1]))
-seen = set()
-for line in m.group(1).splitlines():
-	f = line.split("#")[0].strip()
-	if f and f not in seen:
-		seen.add(f)
-		print(f)
-PYEOF
-}
-
-compile_component() {
-	comp_name="$1"        # e.g. Onyx2D
-	comp_dir="$2"         # e.g. ${COCOTRON}/Onyx2D
-	sources_var="$3"      # e.g. Onyx2D_sources
-	extra_flags="$4"      # component-specific -I / -include
-	obj_dir="${BUILD}/${comp_name}-build"
-	mkdir -p "${obj_dir}"
-	objs=""
-	extract_sources "${sources_var}" "${comp_dir}/CMakeLists.txt" > "${obj_dir}/sources.txt"
-	if [ ! -s "${obj_dir}/sources.txt" ]; then
-		echo "FATAL: ${sources_var} extracted empty from ${comp_dir}/CMakeLists.txt -- CMakeLists.txt format changed, extract_sources()'s regex needs updating." >&2
-		exit 1
-	fi
-	while IFS= read -r rel; do
-		[ -z "${rel}" ] && continue
-		obj="${obj_dir}/$(echo "${rel}" | tr '/' '_').o"
-		# shellcheck disable=SC2086
-		clang ${CLANG_BASE} ${SDK_SYSTEM_INCLUDES} ${extra_flags} ${SDK_INCLUDES} -w -O0 -c "${comp_dir}/${rel}" -o "${obj}"
-		objs="${objs} ${obj}"
-	done < "${obj_dir}/sources.txt"
-	echo "${objs}"
-}
 
 # require_frameworks NAME fw1 fw2 ... -- FATAL if any $STAGED_OVERLAY
 # .../Frameworks/<fw>.framework/Versions/*/<fw> binary is missing, printing

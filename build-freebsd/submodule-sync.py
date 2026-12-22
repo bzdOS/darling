@@ -6,11 +6,13 @@
 #         patches/series. git computes that tree; nothing else (archives, checksum lists) is a source.
 # DEPENDENCIES: git, python3. Called by build-all.sh, build-mldr-only.sh, build-darlingserver.sh,
 #         build-stub-data.sh, build-appkit.sh.
-# PUBLIC_API: submodule-sync.py [--check] [submodule ...]
+#         framework-rebuild-guard.sh asks --key whether the images built from a submodule are current.
+# PUBLIC_API: submodule-sync.py [--check] [submodule ...] | --key <submodule>
 # END_AI_HEADER
 """Sync submodule working trees to <recorded commit> + patches/series.
 
   submodule-sync.py [--check] [name ...]     name = directory under src/external (default: all)
+  submodule-sync.py --key name               print the identity of the wanted content, touch nothing
 
 --check says what a sync would do (is every commit here, does every patch apply, which files differ)
 and touches no working file.
@@ -89,6 +91,15 @@ def gitlinks(repo, *tree):
     return links
 
 
+def content_key(commit, patches):
+    """Identity of commit + patches: equal keys mean equal content."""
+    digest = hashlib.sha256(commit.encode())
+    for patch in patches:
+        with open(patch, "rb") as f:
+            digest.update(hashlib.sha256(f.read()).digest())
+    return digest.hexdigest()
+
+
 def wanted_tree(repo, commit, patches, scratch):
     """Tree of commit with patches applied in order, built in a scratch index."""
     git(repo, "read-tree", commit, index=scratch)
@@ -143,11 +154,7 @@ def sync_one(name, worktree, gitdir, commit, patches, mirror, check):
         with open(state_file) as f:
             state = json.load(f)
 
-    digest = hashlib.sha256(commit.encode())
-    for patch in patches:
-        with open(patch, "rb") as f:
-            digest.update(hashlib.sha256(f.read()).digest())
-    key = digest.hexdigest()
+    key = content_key(commit, patches)
     try:
         want = state["tree"] if state.get("key") == key else wanted_tree(worktree, commit, patches, scratch)
         nested = gitlinks(worktree, want)
@@ -243,6 +250,13 @@ def reexec_as_owner():
 def main(argv):
     if "-h" in argv or "--help" in argv:
         print(__doc__)
+        return 0
+    if argv[:1] == ["--key"]:
+        path = EXTERNAL + argv[1]
+        links = gitlinks(SRC)
+        if path not in links:
+            raise SyncError("not a submodule under src/external: " + argv[1])
+        print(content_key(links[path], read_series().get(argv[1], [])))
         return 0
     check = "--check" in argv
     names = [a for a in argv if a != "--check"]
