@@ -72,6 +72,9 @@ xnu xnu-stub-files.patch
 # code had blocked. It replaced the mask with the handler's own, so a second handler could start
 # over the first before its frame was left, and each of the two let the other one in again.
 xnu xnu-sigexc-keep-interrupted-mask.patch
+# xnu-handler-uc-sigmask-write-back.patch: a handler's edits of uc_sigmask go back to the loader, as the
+# edits of the machine context do.
+xnu xnu-handler-uc-sigmask-write-back.patch
 # xnu-iokit-error-tables-skip.patch: mach/error_codes.c defines TARGET_OS_DRIVERKIT unconditionally: the port SDK stages no IOKit framework headers (IOReturn.h only exists under xnu/iokit/, usb/USB.h and firewire/IOFireWireLib.h exist nowhere in the tree), so the libkern/iokit error string tables cannot compile; skipping them nulls error systems 0x37/0x38 only, kern/ipc/unix tables intact — same shape as the real-tree libsyscall variant. Repro: ninja the mach/error_codes.c.o TU of libsyscall in the port build tree, fatal IOKit/IOReturn.h before, clean after.
 # darlingserver-dispatch-coalesce.patch: coalesce redundant per-thread WorkQueue dispatches
 # (resume/condvar-signal flood) and re-dispatch an idle non-suspended thread whose direct

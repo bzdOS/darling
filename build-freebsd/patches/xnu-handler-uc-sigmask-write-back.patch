@@ -1,0 +1,14 @@
+--- a/darling/src/libsystem_kernel/emulation/src/conversion/signal/sigaction.c
++++ b/darling/src/libsystem_kernel/emulation/src/conversion/signal/sigaction.c
+@@ -73,6 +73,11 @@
+ 	if (lc != NULL)
+ 	{
+ 		mcontext_bsd_to_linux(bc.uc_mcontext, &lc->uc_mcontext);
++// START_HANDLER_UC_SIGMASK_WRITE_BACK
++		// sigreturn takes the mask of the interrupted code from the context the handler was
++		// given, edits included.
++		sigset_bsd_to_linux(&bc.uc_sigmask, &lc->uc_sigmask);
++// END_HANDLER_UC_SIGMASK_WRITE_BACK
+ 	}
+ 	
+ 	// __simple_printf("Signal handled\n");
