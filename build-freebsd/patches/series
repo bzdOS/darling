@@ -255,3 +255,9 @@ libplatform libplatform-guest-trace-gate.patch
 # import slot of the caller. dladdr locks too, so an unlock inside dyld or a signal handler entered it again and
 # the process died. Applies after libplatform-guest-trace-gate.patch.
 libplatform libplatform-no-unlock-slot-probe.patch
+# xnu-guest-syscall-wrapper-args.patch: wrappers that handed the kernel something else than the call takes:
+# pselect the address of a mask that was out of scope, sigpending the set instead of its address,
+# getpriority the raw 20 - nice result, futimes timevals for timespecs, waitid a host signal number as
+# si_status, fsetxattr no flags, listxattr and removexattr the guest path instead of the expanded one.
+# Needs a loader that dispatches these calls.
+xnu xnu-guest-syscall-wrapper-args.patch

@@ -1,0 +1,178 @@
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/signal/sigpending.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/signal/sigpending.h
+@@ -3,6 +3,6 @@
+ 
+ #include <darling/emulation/conversion/signal/duct_signals.h>
+ 
+-long sys_sigpending(sigset_t set);
++long sys_sigpending(sigset_t* set);
+ 
+ #endif // LINUX_SIGPENDING_H
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/getpriority.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/getpriority.c
+@@ -1,7 +1,14 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/process/getpriority.h>
+ 
++#include <darling/emulation/conversion/errno.h>
++
+ int sys_getpriority(int which, id_t who) {
+-	return LINUX_SYSCALL(__NR_getpriority, which, who);
++	int ret = LINUX_SYSCALL(__NR_getpriority, which, who);
++
++	if (ret < 0)
++		return errno_linux_to_bsd(ret);
+ 
+-	// TODO: Errors
++	// The raw Linux call returns 20 - nice. A negative nice value cannot be told
++	// from an error by the BSD return convention of this layer.
++	return 20 - ret;
+ }
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/waitid.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/waitid.c
+@@ -37,7 +37,9 @@
+ 	si->si_code = linux_si->si_code;
+ 	si->si_pid = linux_si->linux_si_pid;
+ 	si->si_uid = linux_si->linux_si_uid;
+-	si->si_status = linux_si->linux_si_status;
++	// si_status is a signal number for every code but CLD_EXITED
++	si->si_status = (linux_si->si_code == CLD_EXITED) ? linux_si->linux_si_status
++		: signum_linux_to_bsd(linux_si->linux_si_status);
+ 	si->si_addr = linux_si->linux_si_addr;
+ 	si->si_value = linux_si->linux_si_value;
+ 	si->si_band = linux_si->linux_si_band;
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/select/pselect.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/select/pselect.c
+@@ -22,6 +22,7 @@
+ 	// shrinking every timeout by 1000x. Convert properly.
+ 	struct linux_timespec { long tv_sec; long tv_nsec; } lts;
+ 	long data[2];
++	linux_sigset_t lmask;
+ 
+ 	if (timeout != NULL)
+ 	{
+@@ -30,11 +31,10 @@
+ 	}
+ 	if (mask != NULL)
+ 	{
+-		linux_sigset_t lmask;
+-
+ 		sigset_bsd_to_linux(mask, &lmask);
+ 
+-		data[0] = (long)lmask;
++		// pselect6 takes the address of the set, not the set
++		data[0] = (long)&lmask;
+ 		data[1] = 65/8; // _NSIG / 8
+ 	}
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigpending.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigpending.c
+@@ -7,17 +7,17 @@
+ #include <darling/emulation/conversion/signal/duct_signals.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ 
+-long sys_sigpending(sigset_t set)
++long sys_sigpending(sigset_t* set)
+ {
+ 	linux_sigset_t set_linux;
+ 	int ret;
+ 
+-	sigset_bsd_to_linux(&set, &set_linux);
+-
+ 	ret = LINUX_SYSCALL(__NR_rt_sigpending, &set_linux, 8);
+ 
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);
++	else if (set != NULL)
++		sigset_linux_to_bsd(&set_linux, set);
+ 
+ 	return ret;
+ }
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/time/futimes.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/time/futimes.c
+@@ -10,14 +10,18 @@
+ long sys_futimes(int fd, struct bsd_timeval* tv)
+ {
+ 	int ret;
+-	struct linux_timeval ltv[2];
++	// utimensat takes timespecs; a NULL array sets both times to now
++	struct { long tv_sec; long tv_nsec; } lts[2];
+ 
+-	ltv[0].tv_sec = tv[0].tv_sec;
+-	ltv[0].tv_usec = tv[0].tv_usec;
+-	ltv[1].tv_sec = tv[1].tv_sec;
+-	ltv[1].tv_usec = tv[1].tv_usec;
++	if (tv != NULL)
++	{
++		lts[0].tv_sec = tv[0].tv_sec;
++		lts[0].tv_nsec = (long)tv[0].tv_usec * 1000L;
++		lts[1].tv_sec = tv[1].tv_sec;
++		lts[1].tv_nsec = (long)tv[1].tv_usec * 1000L;
++	}
+ 
+-	ret = LINUX_SYSCALL(__NR_utimensat, fd, NULL, ltv, 0);
++	ret = LINUX_SYSCALL(__NR_utimensat, fd, NULL, (tv != NULL) ? lts : NULL, 0);
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/fsetxattr.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/fsetxattr.c
+@@ -14,7 +14,10 @@
+ 	if (pos != 0)
+ 		return -ERANGE;
+ 
+-	ret = LINUX_SYSCALL(__NR_fsetxattr, fd, name, value, size);
++	// macOS XATTR_CREATE 0x2 / XATTR_REPLACE 0x4 -> Linux XATTR_CREATE 1 / XATTR_REPLACE 2.
++	int lflags = ((options & 0x2) ? 1 : 0) | ((options & 0x4) ? 2 : 0);
++
++	ret = LINUX_SYSCALL(__NR_fsetxattr, fd, name, value, size, lflags);
+ 
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/listxattr.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/listxattr.c
+@@ -23,9 +23,9 @@ long sys_listxattr(const char* path, char* namebuf, unsigned long size, int opti
+ 		return errno_linux_to_bsd(ret);
+ 
+ 	if (options & XATTR_NOFOLLOW)
+-		ret = LINUX_SYSCALL(__NR_llistxattr, path, namebuf, size);
++		ret = LINUX_SYSCALL(__NR_llistxattr, vc.path, namebuf, size);
+ 	else
+-		ret = LINUX_SYSCALL(__NR_listxattr, path, namebuf, size);
++		ret = LINUX_SYSCALL(__NR_listxattr, vc.path, namebuf, size);
+ 
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/removexattr.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/removexattr.c
+@@ -3,17 +3,29 @@
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++#include <darling/emulation/linux_premigration/vchroot_expand.h>
++#include <darling/emulation/common/bsdthread/per_thread_wd.h>
+ 
+ #define XATTR_NOFOLLOW	1
+ 
+ long sys_removexattr(const char* path, const char* name, int options)
+ {
+ 	int ret;
++	struct vchroot_expand_args vc;
++
++	// the kernel takes the host path, as in setxattr
++	vc.flags = (options & XATTR_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
++	vc.dfd = get_perthread_wd();
++
++	strcpy(vc.path, path);
++	ret = vchroot_expand(&vc);
++	if (ret < 0)
++		return errno_linux_to_bsd(ret);
+ 
+ 	if (options & XATTR_NOFOLLOW)
+-		ret = LINUX_SYSCALL(__NR_lremovexattr, path, name);
++		ret = LINUX_SYSCALL(__NR_lremovexattr, vc.path, name);
+ 	else
+-		ret = LINUX_SYSCALL(__NR_removexattr, path, name);
++		ret = LINUX_SYSCALL(__NR_removexattr, vc.path, name);
+ 
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
