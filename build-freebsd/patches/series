@@ -167,3 +167,7 @@ darlingserver darlingserver-s2c-slot-owner.patch
 # which level the running code belongs to. exec drops the records of the old image; interrupt_exit without a
 # matching enter is refused. Applies after darlingserver-s2c-slot-owner.patch.
 darlingserver darlingserver-interrupt-record.patch
+# darlingserver-task-hook-errors.patch: The hooks that allocate, map, protect and sync guest memory turned every
+# system error into a bare failure code. The cause is now in the log with the process and the hook. Applies
+# after darlingserver-interrupt-record.patch.
+darlingserver darlingserver-task-hook-errors.patch

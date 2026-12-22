@@ -1,0 +1,63 @@
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -467,10 +467,19 @@
+ 		return true;
+ 	};
+ 
++	// START_TASK_HOOK_ERRORS
++	// the callers of these hooks only get a mach error code: log the cause, or it is lost
++	static void dtape_hook_task_failed(void* task_context, const char* hook, const std::system_error& error) {
++		static const auto taskLog = DarlingServer::Log("task");
++		taskLog.error() << *static_cast<DarlingServer::Process*>(task_context) << ": " << hook << " failed: " << error.what() << taskLog.endLog;
++	};
++	// END_TASK_HOOK_ERRORS
++
+ 	static uintptr_t dtape_hook_task_allocate_pages(void* task_context, size_t page_count, int protection, uintptr_t address_hint, dtape_memory_flags_t flags) {
+ 		try {
+ 			return static_cast<DarlingServer::Process*>(task_context)->allocatePages(page_count, protection, address_hint, flags & dtape_memory_flag_fixed, flags & dtape_memory_flag_overwrite);
+-		} catch (std::system_error e) {
++		} catch (const std::system_error& e) {
++			dtape_hook_task_failed(task_context, __func__, e);
+ 			return 0;
+ 		}
+ 	};
+@@ -479,7 +488,8 @@
+ 		try {
+ 			static_cast<DarlingServer::Process*>(task_context)->freePages(address, page_count);
+ 			return 0;
+-		} catch (std::system_error e) {
++		} catch (const std::system_error& e) {
++			dtape_hook_task_failed(task_context, __func__, e);
+ 			return -1;
+ 		}
+ 	};
+@@ -487,7 +497,8 @@
+ 	static uintptr_t dtape_hook_task_map_file(void* task_context, int fd, size_t page_count, int protection, uintptr_t address_hint, size_t page_offset, dtape_memory_flags_t flags) {
+ 		try {
+ 			return static_cast<DarlingServer::Process*>(task_context)->mapFile(fd, page_count, protection, address_hint, page_offset, flags & dtape_memory_flag_fixed, flags & dtape_memory_flag_overwrite);
+-		} catch (std::system_error e) {
++		} catch (const std::system_error& e) {
++			dtape_hook_task_failed(task_context, __func__, e);
+ 			return 0;
+ 		}
+ 	};
+@@ -500,7 +511,8 @@
+ 		try {
+ 			static_cast<DarlingServer::Process*>(task_context)->changeProtection(address, page_count, protection);
+ 			return true;
+-		} catch (std::system_error e) {
++		} catch (const std::system_error& e) {
++			dtape_hook_task_failed(task_context, __func__, e);
+ 			return false;
+ 		}
+ 	};
+@@ -509,7 +521,8 @@
+ 		try {
+ 			static_cast<DarlingServer::Process*>(task_context)->syncMemory(address, size, sync_flags);
+ 			return true;
+-		} catch (std::system_error e) {
++		} catch (const std::system_error& e) {
++			dtape_hook_task_failed(task_context, __func__, e);
+ 			return false;
+ 		}
+ 	};
