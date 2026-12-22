@@ -119,6 +119,8 @@ darlingserver darlingserver-parked-uaf-refguard.patch
 # Includes the declaring header in the two files. Applies to gitlink ed31b2d6 after
 # darlingserver-parked-uaf-refguard.patch.
 darlingserver darlingserver-dtape-decl.patch
+# darlingserver-s2c-reply-match.patch: match S2C replies to their calls, so an interrupted call no longer hands its late reply to the next one
+darlingserver darlingserver-s2c-reply-match.patch
 # cocotron-appkit-best-representation.patch: -[NSImage bestRepresentationForRect:context:hints:] is sent by
 # Chrome but absent from the cocotron AppKit (only -bestRepresentationForDevice: exists); a forward miss
 # returns nil and drawing picks nothing. Picks the smallest representation that covers the rect, else the
@@ -130,3 +132,10 @@ cocotron cocotron-appkit-best-representation.patch
 # its colour space name); drawInRect composites the image (sub-rect, scaled, blend mode mapped by
 # name, alpha, flipped-context aware) through CoreGraphics. Applies after cocotron-appkit-canInit-null.
 cocotron cocotron-appkit-bitmap-colorspace-draw.patch
+# darlingserver-mutex-try-lock-owner.patch: dtape_mutex_try_lock read the owner without the
+# queue lock and then released a queue lock it had never taken. A holder without a microthread
+# (the server's main loop) owns the mutex by holding that queue lock, with no owner recorded, so
+# the attempt succeeded on a held lock and dropped the holder's: waitq_pull_thread_locked removed
+# a waiter the holder had just selected and re_queue_tail panicked on its cleared links.
+# Applies to gitlink 2c11fe2 after darlingserver-s2c-reply-match.patch.
+darlingserver darlingserver-mutex-try-lock-owner.patch

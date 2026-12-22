@@ -1,0 +1,39 @@
+diff --git a/duct-tape/src/locks.c b/duct-tape/src/locks.c
+index f916b95..d30fd68 100644
+--- a/duct-tape/src/locks.c
++++ b/duct-tape/src/locks.c
+@@ -158,16 +158,26 @@ bool dtape_mutex_try_lock(dtape_mutex_t* mutex) {
+ 
+ 	dtape_mutex_assert(mutex, false);
+ 
+-	if (mutex->dtape_owner == 0 || mutex->dtape_owner == (uintptr_t)xthread) {
+-		// lock successfully acquired
+-		mutex->dtape_owner = (uintptr_t)xthread;
+-		libsimple_lock_unlock(&mutex->dtape_queue_lock);
+-		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+-		return TRUE;
++	/* START_MUTEX_TRY_LOCK_OWNER */
++	/* contract:
++	 *   in:  thread - a microthread, possibly holding other locks
++	 *   out: TRUE - the microthread owns the mutex; FALSE - somebody holds it or is taking it
++	 *   why: a holder without a microthread owns the mutex by holding the queue lock, with no owner recorded, so
++	 *        the owner may only be read under the queue lock. The queue lock is only tried: its holder may be waiting
++	 *        for a lock of ours (waitq_pull_thread_locked is called with the thread lock taken)
++	 */
++	if (!libsimple_lock_try_lock(&mutex->dtape_queue_lock)) {
++		return FALSE;
+ 	}
+ 
+-	// lock not acquired
+-	return FALSE;
++	bool acquired = mutex->dtape_owner == 0;
++	if (acquired) {
++		mutex->dtape_owner = (uintptr_t)xthread;
++	}
++	libsimple_lock_unlock(&mutex->dtape_queue_lock);
++	/* END_MUTEX_TRY_LOCK_OWNER */
++	__atomic_thread_fence(__ATOMIC_ACQUIRE);
++	return acquired;
+ };
+ 
+ void dtape_mutex_unlock(dtape_mutex_t* mutex) {

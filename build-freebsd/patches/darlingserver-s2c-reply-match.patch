@@ -1,0 +1,623 @@
+diff --git a/internal-include/darlingserver/thread.hpp b/internal-include/darlingserver/thread.hpp
+index 7cad9a3..176423b 100644
+--- a/internal-include/darlingserver/thread.hpp
++++ b/internal-include/darlingserver/thread.hpp
+@@ -20,7 +20,9 @@
+ #ifndef _DARLINGSERVER_THREAD_HPP_
+ #define _DARLINGSERVER_THREAD_HPP_
+ 
++#include <array>
+ #include <atomic>
++#include <deque>
+ #include <memory>
+ #include <sys/types.h>
+ #include <mutex>
+@@ -108,7 +110,12 @@ namespace DarlingServer {
+ 		bool _pendingCallOverride = false;
+ 		dtape_semaphore_t* _s2cPerformSempahore = nullptr;
+ 		dtape_semaphore_t* _s2cReplySempahore = nullptr;
+-		std::optional<Message> _s2cReply = std::nullopt;
++		// replies received and not yet matched; _s2cReplySempahore only says "look again", this queue is the state
++		std::deque<Message> _s2cReplies;
++		// by S2C number: calls given up while an interrupted client frame held them; their replies are still to come
++		std::array<uint32_t, dserver_s2c_msgnum_msync + 1> _s2cOutstanding{};
++		// the microthread performing an S2C call on this thread (compared, never dereferenced)
++		const Thread* _s2cWaiter = nullptr;
+ 		std::condition_variable_any _runningCondvar;
+ 		DeferralState _deferralState = DeferralState::NotDeferred;
+ 		uint32_t _bsdReturnValue = 0;
+@@ -122,7 +129,7 @@ namespace DarlingServer {
+ 		bool _deferReplyForS2C = false;
+ 		// thread_suspended was called by the current signal handler: its interrupt_exit re-checks the suspend count
+ 		bool _suspendHandlerSeen = false;
+-		std::optional<Message> _deferredReply = std::nullopt;
++		std::deque<Message> _deferredReplies;
+ 
+ 		struct InterruptContext {
+ 			std::optional<Message> savedReply = std::nullopt;
+@@ -150,7 +157,10 @@ namespace DarlingServer {
+ 
+ 		friend struct ::DTapeHooks;
+ 
+-		std::optional<Message> _s2cPerform(Message&& call, dserver_s2c_msgnum_t expectedReplyNumber, size_t expectedReplySize);
++		dtape_semaphore_wait_result_t _s2cDown(dtape_semaphore_t* Thread::* semaphore);
++		dtape_semaphore_wait_result_t _s2cExchange(Message&& call, dserver_s2c_msgnum_t number, std::optional<Message>& reply);
++		std::optional<Message> _s2cPerform(Message&& call, dserver_s2c_msgnum_t number, size_t expectedReplySize, int& outErrno);
++		uintptr_t _mapPages(int flags, int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite);
+ 
+ 		uintptr_t _mmap(uintptr_t address, size_t length, int protection, int flags, int fd, off_t offset, int& outErrno);
+ 		int _munmap(uintptr_t address, size_t length, int& outErrno);
+diff --git a/src/call.cpp b/src/call.cpp
+index 8962cf0..969c769 100644
+--- a/src/call.cpp
++++ b/src/call.cpp
+@@ -176,14 +176,23 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
+ 	if (header->number == dserver_callnum_s2c) {
+ 		// this is an S2C reply
+ 
++		if (requestMessage.data().size() < sizeof(dserver_s2c_replyhdr_t)) {
++			throw std::invalid_argument("S2C reply is too short");
++		}
++		auto s2cNumber = reinterpret_cast<const dserver_s2c_replyhdr_t*>(requestMessage.data().data())->s2c_number;
++		if (s2cNumber <= dserver_s2c_msgnum_invalid || s2cNumber > dserver_s2c_msgnum_msync) {
++			throw std::invalid_argument("S2C reply with an unknown S2C number");
++		}
++
+ 		{
+ 			std::unique_lock lock(thread->_rwlock);
+ 
+-			if (thread->_s2cReply) {
+-				throw std::runtime_error("Received S2C reply but thread already had one pending");
++			if (thread->_dead) {
++				// nobody waits for it, and the semaphores may already be gone
++				return nullptr;
+ 			}
+ 
+-			thread->_s2cReply = std::move(requestMessage);
++			thread->_s2cReplies.push_back(std::move(requestMessage));
+ 		}
+ 
+ 		dtape_semaphore_up(thread->_s2cReplySempahore);
+@@ -883,7 +892,12 @@ void DarlingServer::Call::InterruptExit::processCall() {
+ 		if (tmp.savedReply) {
+ 			callLog.debug() << *thread << ": Going to send saved reply" << callLog.endLog;
+ 			dsdiagRingEvent(3, thread->_tid, thread->_nstid, 0);
+-			Server::sharedInstance().sendMessage(std::move(*tmp.savedReply));
++			if (thread->_deferReplyForS2C) {
++				// the reply to this very call is deferred: the saved one must stay behind it
++				thread->_deferredReplies.push_back(std::move(*tmp.savedReply));
++			} else {
++				Server::sharedInstance().sendMessage(std::move(*tmp.savedReply));
++			}
+ 			tmp.savedReply = std::nullopt;
+ 		}
+ 	}
+@@ -1107,7 +1121,8 @@ void DarlingServer::Call::S2CPerform::processCall() {
+ 
+ 	if (auto thread = _thread.lock()) {
+ 		dtape_semaphore_up(thread->_s2cInterruptEnterSemaphore);
+-		dtape_semaphore_down_simple(thread->_s2cInterruptExitSemaphore);
++		// a signal that interrupts this wait must not let the client leave s2c_perform while the exchange is running
++		thread->_s2cDown(&Thread::_s2cInterruptExitSemaphore);
+ 	} else {
+ 		code = -ESRCH;
+ 	}
+diff --git a/src/process.cpp b/src/process.cpp
+index 9df1a1e..ffeeeac 100644
+--- a/src/process.cpp
++++ b/src/process.cpp
+@@ -565,6 +565,16 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, std::share
+ 		// create a new fork-wait semaphore for the new task
+ 		_dtapeForkWaitSemaphore = dtape_semaphore_create(_dtapeTask, 0);
+ 
++		// calls and replies of the old image mean nothing to the new one
++		{
++			std::unique_lock threadLock(mainThread->_rwlock);
++			mainThread->_s2cReplies.clear();
++			mainThread->_s2cOutstanding.fill(0);
++			mainThread->_s2cWaiter = nullptr;
++			mainThread->_deferReplyForS2C = false;
++			mainThread->_deferredReplies.clear();
++		}
++
+ 		// create new S2C semaphores for the main thread
+ 		mainThread->_s2cPerformSempahore = dtape_semaphore_create(_dtapeTask, 1);
+ 		mainThread->_s2cReplySempahore = dtape_semaphore_create(_dtapeTask, 0);
+diff --git a/src/thread.cpp b/src/thread.cpp
+index d0b3b37..f5af9e5 100644
+--- a/src/thread.cpp
++++ b/src/thread.cpp
+@@ -57,6 +57,7 @@
+ #include <sys/user.h>
+ #include <sys/wait.h>
+ #include <vector>
++#include <algorithm>
+ #ifdef DARLING_FREEBSD
+ #include <sys/thr.h>  /* thr_self() — FreeBSD LWP ID */
+ #endif
+@@ -1307,30 +1308,187 @@ void DarlingServer::Thread::setPendingCallOverride(bool pendingCallOverride) {
+ 
+ static DarlingServer::Log s2cLog("s2c");
+ 
+-std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message&& call, dserver_s2c_msgnum_t expectedReplyNumber, size_t expectedReplySize) {
++// START_S2C_DOWN
++/* contract:
++ *   in:  semaphore - one of this thread's S2C semaphores; the caller is any microthread and holds no lock
++ *   out: ok - got the token; interrupted - this thread is dead, no token; error - the semaphores were destroyed
++ *        (exec replaced them) and must not be touched again
++ *   why: a signal of the waiting microthread interrupts the wait, but the client's half of the handshake goes on;
++ *        leaving early would strand it, so only the death of the client thread ends the wait
++ */
++dtape_semaphore_wait_result_t DarlingServer::Thread::_s2cDown(dtape_semaphore_t* Thread::* semaphore) {
++	while (true) {
++		dtape_semaphore_t* current = nullptr;
++		{
++			std::shared_lock lock(_rwlock);
++			if (_dead) {
++				return dtape_semaphore_wait_result_interrupted;
++			}
++			current = this->*semaphore;
++		}
++		auto result = dtape_semaphore_down(current);
++		if (result != dtape_semaphore_wait_result_interrupted) {
++			return result;
++		}
++	}
++};
++// END_S2C_DOWN
++
++// a call that changes nothing in the client, whatever it returns there
++static DarlingServer::Message _s2cProbe(dserver_s2c_msgnum_t number) {
++	size_t size = (number == dserver_s2c_msgnum_mprotect) ? sizeof(dserver_s2c_call_mprotect_t)
++		: (number == dserver_s2c_msgnum_munmap) ? sizeof(dserver_s2c_call_munmap_t)
++		: sizeof(dserver_s2c_call_msync_t);
++	DarlingServer::Message message(size, 0);
++	// address, length, protection and flags are all zero
++	memset(message.data().data(), 0, message.data().size());
++	auto header = reinterpret_cast<dserver_s2c_callhdr_t*>(message.data().data());
++	header->call_number = dserver_callnum_s2c;
++	header->s2c_number = number;
++	return message;
++};
++
++// START_S2C_EXCHANGE
++/* contract:
++ *   in:  call, number - the message and its S2C number; the caller holds _s2cPerformSempahore, and the client sits in
++ *        a receive loop it cannot leave before we are done (we process its call, its reply is deferred, or it is
++ *        in s2c_perform)
++ *   out: ok - reply is the answer to this very call; interrupted - the thread is dead, or the call is held by a client
++ *        frame that a signal interrupted between receiving the call and answering it: the client will run it when that
++ *        frame resumes; error - the semaphores were destroyed
++ *   why: a reply carries only the number of its call. Only the innermost client frame reads the socket and the socket
++ *        is FIFO, so a probe (a no-op call with another number) answered ahead of the call proves an outer frame holds
++ *        the call. Waiting for it then is a deadlock: that frame resumes only after the handler, and the handler
++ *        waits for us. A held call is counted in _s2cOutstanding, so its late reply is dropped and never answers
++ *        the next call.
++ */
++dtape_semaphore_wait_result_t DarlingServer::Thread::_s2cExchange(Message&& call, dserver_s2c_msgnum_t number, std::optional<Message>& reply) {
++	struct Sent {
++		dserver_s2c_msgnum_t number;
++		bool answered;
++	};
++	std::vector<Sent> sent; // [0] is the call, the rest are probes
++	uint64_t entersSeen = 0;
++
++	std::unique_lock lock(_rwlock);
++
++	auto send = [&](Message&& message, dserver_s2c_msgnum_t messageNumber) {
++		message.setAddress(_address);
++		// a handler entered from here on may have interrupted the frame that took this message
++		entersSeen = _interruptEnters.load();
++		sent.push_back({ messageNumber, false });
++		Server::sharedInstance().sendMessage(std::move(message));
++	};
++	auto unanswered = [&](dserver_s2c_msgnum_t messageNumber) {
++		return std::find_if(sent.begin(), sent.end(), [&](const Sent& message) {
++			return !message.answered && message.number == messageNumber;
++		});
++	};
++
++	if (!_dead) {
++		send(std::move(call), number);
++	}
++
++	while (!_dead) {
++		while (!_s2cReplies.empty()) {
++			auto received = std::move(_s2cReplies.front());
++			_s2cReplies.pop_front();
++			auto receivedNumber = reinterpret_cast<const dserver_s2c_replyhdr_t*>(received.data().data())->s2c_number;
++			auto message = unanswered(receivedNumber);
++			if (message != sent.end()) {
++				message->answered = true;
++				if (message == sent.begin()) {
++					reply = std::move(received);
++				}
++			} else if (_s2cOutstanding[receivedNumber] > 0) {
++				--_s2cOutstanding[receivedNumber];
++				s2cLog.info() << *this << ": Dropped the late reply of S2C call " << receivedNumber << s2cLog.endLog;
++			} else {
++				s2cLog.error() << *this << ": Dropped an S2C reply nobody asked for: " << receivedNumber << s2cLog.endLog;
++			}
++		}
++
++		if (sent.back().answered) {
++			break;
++		}
++
++		if (_interruptEnters.load() != entersSeen) {
++			// prefer a number with no late reply pending; with none free, just wait
++			auto probe = dserver_s2c_msgnum_invalid;
++			for (auto candidate : { dserver_s2c_msgnum_mprotect, dserver_s2c_msgnum_munmap, dserver_s2c_msgnum_msync }) {
++				if (unanswered(candidate) == sent.end() && (probe == dserver_s2c_msgnum_invalid || _s2cOutstanding[probe] > _s2cOutstanding[candidate])) {
++					probe = candidate;
++				}
++			}
++			if (probe != dserver_s2c_msgnum_invalid) {
++				send(_s2cProbe(probe), probe);
++			} else {
++				entersSeen = _interruptEnters.load();
++			}
++			continue;
++		}
++
++		auto semaphore = _s2cReplySempahore;
++		lock.unlock();
++		auto waited = dtape_semaphore_down(semaphore);
++		if (waited == dtape_semaphore_wait_result_error) {
++			return waited;
++		}
++		lock.lock();
++	}
++
++	for (const auto& message : sent) {
++		if (!message.answered) {
++			++_s2cOutstanding[message.number];
++			s2cLog.info() << *this << ": S2C call " << message.number << " is held by an interrupted client frame" << s2cLog.endLog;
++		}
++	}
++
++	return reply ? dtape_semaphore_wait_result_ok : dtape_semaphore_wait_result_interrupted;
++};
++// END_S2C_EXCHANGE
++
++// START_S2C_PERFORM
++/* contract:
++ *   in:  call, number, expectedReplySize - the request and the shape of its answer
++ *   out: the answer; or nullopt with outErrno: EINTR - the call is held by an interrupted client frame (see
++ *        _s2cExchange) and the client may still run it, ESRCH - the client thread is gone
++ *   why: every way out must undo what it did to the client: let its deferred replies go, let it leave s2c_perform,
++ *        and hand the S2C slot to the next caller. _scheduleRelease takes the slot before destroying the semaphores,
++ *        so they are valid here until the slot is returned, except after exec (error)
++ */
++std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message&& call, dserver_s2c_msgnum_t number, size_t expectedReplySize, int& outErrno) {
+ 	std::optional<Message> reply = std::nullopt;
+ 	bool usingInterrupt = false;
+ 
++	// in order to wait for the S2C reply, we need the calling thread to be a microthread,
++	// so that waiting on the duct-taped semaphore will work
++	if (!currentThread()) {
++		throw std::runtime_error("Must be in a microthread (any microthread) to wait for S2C reply");
++	}
++
++	outErrno = ESRCH;
++
+ 	// make sure we're the only one performing an S2C call on this thread
+-	if (!dtape_semaphore_down_simple(_s2cPerformSempahore)) {
+-		// got interrupted while waiting
++	if (_s2cDown(&Thread::_s2cPerformSempahore) != dtape_semaphore_wait_result_ok) {
+ 		return std::nullopt;
+ 	}
+ 
+ 	s2cLog.debug() << *this << ": Going to perform S2C call" << s2cLog.endLog;
+ 
++	bool lateReplies = false;
+ 	{
+ 		std::unique_lock lock(_rwlock);
+ 
+-		if (!_activeCall) {
++		_s2cWaiter = currentThread().get();
++
++		if (!_dead && !_activeCall) {
+ 			// signal the thread that we want to perform an S2C call and wait for it to give us the green light
+ 			lock.unlock();
+ 			s2cLog.debug() << *this << ": Sending S2C signal" << s2cLog.endLog;
+ 			usingInterrupt = true;
+ 			sendSignal(LINUX_SIGRTMIN + 1);
+-			if (!dtape_semaphore_down_simple(_s2cInterruptEnterSemaphore)) {
+-				// got interrupted while waiting
+-				dtape_semaphore_up(_s2cPerformSempahore);
++			if (_s2cDown(&Thread::_s2cInterruptEnterSemaphore) == dtape_semaphore_wait_result_error) {
+ 				return std::nullopt;
+ 			}
+ 			s2cLog.debug() << *this << ": Got green light to perform S2C call" << s2cLog.endLog;
+@@ -1342,57 +1500,45 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
+ 			_deferReplyForS2C = true;
+ 		}
+ 
+-		call.setAddress(_address);
++		for (auto count : _s2cOutstanding) {
++			lateReplies = lateReplies || count > 0;
++		}
+ 	}
+ 
+-	// at least for now, in order to wait for the S2C reply, we need the calling thread to be a microthread,
+-	// so that waiting on the duct-taped semaphore will work
+-	if (!currentThread()) {
+-		dtape_semaphore_up(_s2cPerformSempahore);
+-		throw std::runtime_error("Must be in a microthread (any microthread) to wait for S2C reply");
++	auto result = dtape_semaphore_wait_result_ok;
++	if (lateReplies) {
++		// a call given up earlier was held by a client frame that may have resumed by now. once a probe is answered,
++		// everything that was on its way has arrived, and what has not stays held until we are done
++		std::optional<Message> probeReply = std::nullopt;
++		result = _s2cExchange(_s2cProbe(dserver_s2c_msgnum_mprotect), dserver_s2c_msgnum_mprotect, probeReply);
+ 	}
+-
+-	s2cLog.debug() << *this << ": Going to send S2C message" << s2cLog.endLog;
+-
+-	// send the call
+-	Server::sharedInstance().sendMessage(std::move(call));
+-
+-	// now let's wait for the reply
+-	if (!dtape_semaphore_down_simple(_s2cReplySempahore)) {
+-		// got interrupted while waiting
+-		dtape_semaphore_up(_s2cPerformSempahore);
++	if (result != dtape_semaphore_wait_result_error) {
++		result = _s2cExchange(std::move(call), number, reply);
++	}
++	if (result == dtape_semaphore_wait_result_error) {
+ 		return std::nullopt;
+ 	}
+ 
+-	s2cLog.debug() << *this << ": Received S2C reply" << s2cLog.endLog;
++	s2cLog.debug() << *this << ": Done performing S2C call" << s2cLog.endLog;
+ 
+-	// extract the reply
+ 	{
+ 		std::unique_lock lock(_rwlock);
+ 
+-		if (!_s2cReply) {
+-			// impossible, but just in case
+-			dtape_semaphore_up(_s2cPerformSempahore);
+-			throw std::runtime_error("S2C reply semaphore incremented, but no reply present");
+-		}
+-
+-		reply = std::move(_s2cReply);
+-		_s2cReply = std::nullopt;
++		_s2cWaiter = nullptr;
++		_deferReplyForS2C = false;
+ 
+ 		// if we had replies deferred, now's the time to send them
+-		if (_deferReplyForS2C) {
+-			_deferReplyForS2C = false;
+-			if (_deferredReply) {
+-				Server::sharedInstance().sendMessage(std::move(*_deferredReply));
+-				_deferredReply = std::nullopt;
++		for (auto& deferred : _deferredReplies) {
++			if (!_dead) {
++				Server::sharedInstance().sendMessage(std::move(deferred));
+ 			}
+ 		}
+-	}
+-
+-	s2cLog.debug() << *this << ": Done performing S2C call" << s2cLog.endLog;
++		_deferredReplies.clear();
+ 
+-	// we're done performing the call; allow others to have a chance at performing an S2C call on this thread
+-	dtape_semaphore_up(_s2cPerformSempahore);
++		if (!_dead) {
++			outErrno = EINTR;
++		}
++	}
+ 
+ 	if (usingInterrupt) {
+ 		// if we used the S2C signal to perform the call, then the s2c_perform call is currently waiting for us to finish;
+@@ -1401,19 +1547,16 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
+ 		dtape_semaphore_up(_s2cInterruptExitSemaphore);
+ 	}
+ 
+-	// partially validate the reply
++	// we're done performing the call; allow others to have a chance at performing an S2C call on this thread
++	dtape_semaphore_up(_s2cPerformSempahore);
+ 
+-	if (reply->data().size() != expectedReplySize) {
++	if (reply && reply->data().size() != expectedReplySize) {
+ 		throw std::runtime_error("Invalid S2C reply: unxpected size");
+ 	}
+ 
+-	auto replyHeader = reinterpret_cast<dserver_s2c_replyhdr_t*>(reply->data().data());
+-	if (replyHeader->s2c_number != expectedReplyNumber) {
+-		throw std::runtime_error("Invalid S2C reply: unexpected S2C reply number");
+-	}
+-
+-	return std::move(*reply);
++	return reply;
+ };
++// END_S2C_PERFORM
+ 
+ // The S2C mmap request is executed by the guest through its Linux-ABI syscall layer, so its flags travel in
+ // Linux numbering. The server builds them from host constants, which differ on non-Linux hosts
+@@ -1474,10 +1617,9 @@ uintptr_t DarlingServer::Thread::_mmap(uintptr_t address, size_t length, int pro
+ 
+ 	s2cLog.debug() << "Performing _mmap with address=" << call->address << ", length=" << call->length << ", protection=" << call->protection << ", flags=" << call->flags << ", fd=" << call->fd << " (" << fd << ")" << ", offset=" << call->offset << s2cLog.endLog;
+ 
+-	auto maybeReplyMessage = _s2cPerform(std::move(callMessage), dserver_s2c_msgnum_mmap, sizeof(dserver_s2c_reply_mmap_t));
++	auto maybeReplyMessage = _s2cPerform(std::move(callMessage), dserver_s2c_msgnum_mmap, sizeof(dserver_s2c_reply_mmap_t), outErrno);
+ 	if (!maybeReplyMessage) {
+ 		s2cLog.debug() << "_mmap call interrupted" << s2cLog.endLog;
+-		outErrno = EINTR;
+ 		return (uintptr_t)MAP_FAILED;
+ 	}
+ 
+@@ -1501,11 +1643,11 @@ int DarlingServer::Thread::_munmap(uintptr_t address, size_t length, int& outErr
+ 
+ 	s2cLog.debug() << "Performing _munmap with address=" << call->address << ", length=" << call->length << s2cLog.endLog;
+ 
+-	auto maybeReplyMessage = _s2cPerform(std::move(callMessage), dserver_s2c_msgnum_munmap, sizeof(dserver_s2c_reply_munmap_t));
++	auto maybeReplyMessage = _s2cPerform(std::move(callMessage), dserver_s2c_msgnum_munmap, sizeof(dserver_s2c_reply_munmap_t), outErrno);
+ 	if (!maybeReplyMessage) {
+ 		s2cLog.debug() << "_munmap call interrupted" << s2cLog.endLog;
+-		outErrno = EINTR;
+-		return -1;
++		// a held call is as good as done: the client runs it before it gets back to the code that was interrupted
++		return (outErrno == EINTR) ? 0 : -1;
+ 	}
+ 
+ 	auto replyMessage = std::move(*maybeReplyMessage);
+@@ -1529,11 +1671,11 @@ int DarlingServer::Thread::_mprotect(uintptr_t address, size_t length, int prote
+ 
+ 	s2cLog.debug() << "Performing _mprotect with address=" << call->address << ", length=" << call->length << ", protection=" << call->protection << s2cLog.endLog;
+ 
+-	auto maybeReplyMessage = _s2cPerform(std::move(callMessage), dserver_s2c_msgnum_mprotect, sizeof(dserver_s2c_reply_mprotect_t));
++	auto maybeReplyMessage = _s2cPerform(std::move(callMessage), dserver_s2c_msgnum_mprotect, sizeof(dserver_s2c_reply_mprotect_t), outErrno);
+ 	if (!maybeReplyMessage) {
+ 		s2cLog.debug() << "_mprotect call interrupted" << s2cLog.endLog;
+-		outErrno = EINTR;
+-		return -1;
++		// a held call is as good as done: the client runs it before it gets back to the code that was interrupted
++		return (outErrno == EINTR) ? 0 : -1;
+ 	}
+ 
+ 	auto replyMessage = std::move(*maybeReplyMessage);
+@@ -1557,11 +1699,11 @@ int DarlingServer::Thread::_msync(uintptr_t address, size_t size, int sync_flags
+ 
+ 	s2cLog.debug() << "Performing _msync with address=" << call->address << ", size=" << call->size << ", sync_flags=" << call->sync_flags << s2cLog.endLog;
+ 
+-	auto maybeReplyMessage = _s2cPerform(std::move(callMessage), dserver_s2c_msgnum_msync, sizeof(dserver_s2c_reply_msync_t));
++	auto maybeReplyMessage = _s2cPerform(std::move(callMessage), dserver_s2c_msgnum_msync, sizeof(dserver_s2c_reply_msync_t), outErrno);
+ 	if (!maybeReplyMessage) {
+ 		s2cLog.debug() << "_msync call interrupted" << s2cLog.endLog;
+-		outErrno = EINTR;
+-		return -1;
++		// a held call is as good as done: the client runs it before it gets back to the code that was interrupted
++		return (outErrno == EINTR) ? 0 : -1;
+ 	}
+ 
+ 	auto replyMessage = std::move(*maybeReplyMessage);
+@@ -1573,29 +1715,37 @@ int DarlingServer::Thread::_msync(uintptr_t address, size_t size, int sync_flags
+ 	return reply->return_value;
+ };
+ 
+-uintptr_t DarlingServer::Thread::allocatePages(size_t pageCount, int protection, uintptr_t addressHint, bool fixed, bool overwrite) {
+-	int err = 0;
+-	int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+-	if (fixed && overwrite) {
+-		flags |= MAP_FIXED;
+-	} else if (fixed) {
+-		flags |= MAP_FIXED_NOREPLACE;
+-	}
+-	// the S2C call reports EINTR when the wait for the guest was interrupted (suspend/signal traffic on the
+-	// thread); the allocation did not happen, so retry instead of failing the Mach message copyout
+-	// (task_threads then returned MACH_RCV_BODY_ERROR|VM_KERNEL and libobjc aborted)
+-	uintptr_t result = (uintptr_t)MAP_FAILED;
+-	for (int attempt = 0; attempt < 256; ++attempt) {
+-		err = 0;
+-		result = _mmap(addressHint, pageCount * sysconf(_SC_PAGESIZE), protection, flags, -1, 0, err);
+-		if (result != (uintptr_t)MAP_FAILED || err != EINTR) {
+-			break;
++// START_MAP_PAGES
++/* contract:
++ *   in:  flags - MAP_SHARED or MAP_PRIVATE | MAP_ANONYMOUS; fd - the file, or -1; fixed/overwrite - as in the hooks
++ *   out: the address the client mapped the pages at; throws std::system_error with the client's errno
++ *   why: EINTR means the call is held by an interrupted client frame, which will run it on its own. Over a fixed
++ *        address the outcome is already known, and a repeat would put pages in use that the held call then wipes.
++ *        Anywhere else we need an address now: ask again, the handler's frame answers, and the held call leaves an
++ *        unused mapping behind (or fails, with MAP_FIXED_NOREPLACE)
++ */
++uintptr_t DarlingServer::Thread::_mapPages(int flags, int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite) {
++	if (fixed) {
++		flags |= overwrite ? MAP_FIXED : MAP_FIXED_NOREPLACE;
++	}
++	while (true) {
++		int err = 0;
++		auto result = _mmap(addressHint, pageCount * sysconf(_SC_PAGESIZE), protection, flags, fd, pageOffset * sysconf(_SC_PAGESIZE), err);
++		if (result != (uintptr_t)MAP_FAILED) {
++			return result;
++		}
++		if (err != EINTR) {
++			throw std::system_error(err, std::generic_category(), "S2C mmap call failed");
++		}
++		if (fixed && overwrite) {
++			return addressHint;
+ 		}
+ 	}
+-	if (result == (uintptr_t)MAP_FAILED) {
+-		throw std::system_error(err, std::generic_category(), "S2C mmap call failed");
+-	}
+-	return result;
++};
++// END_MAP_PAGES
++
++uintptr_t DarlingServer::Thread::allocatePages(size_t pageCount, int protection, uintptr_t addressHint, bool fixed, bool overwrite) {
++	return _mapPages(MAP_PRIVATE | MAP_ANONYMOUS, -1, pageCount, protection, addressHint, 0, fixed, overwrite);
+ };
+ 
+ void DarlingServer::Thread::freePages(uintptr_t address, size_t pageCount) {
+@@ -1606,18 +1756,7 @@ void DarlingServer::Thread::freePages(uintptr_t address, size_t pageCount) {
+ };
+ 
+ uintptr_t DarlingServer::Thread::mapFile(int fd, size_t pageCount, int protection, uintptr_t addressHint, size_t pageOffset, bool fixed, bool overwrite) {
+-	int err = 0;
+-	int flags = MAP_SHARED;
+-	if (fixed && overwrite) {
+-		flags |= MAP_FIXED;
+-	} else if (fixed) {
+-		flags |= MAP_FIXED_NOREPLACE;
+-	}
+-	auto result = _mmap(addressHint, pageCount * sysconf(_SC_PAGESIZE), protection, flags, fd, pageOffset * sysconf(_SC_PAGESIZE), err);
+-	if (result == (uintptr_t)MAP_FAILED) {
+-		throw std::system_error(err, std::generic_category(), "S2C mmap call failed");
+-	}
+-	return result;
++	return _mapPages(MAP_SHARED, fd, pageCount, protection, addressHint, pageOffset, fixed, overwrite);
+ };
+ 
+ void DarlingServer::Thread::changeProtection(uintptr_t address, size_t pageCount, int protection) {
+@@ -1713,7 +1852,7 @@ void DarlingServer::Thread::pushCallReply(std::shared_ptr<Call> expectedCall, Me
+ 
+ 		_interrupts.top().savedReply = std::move(reply);
+ 	} else if (_deferReplyForS2C) {
+-		_deferredReply = std::move(reply);
++		_deferredReplies.push_back(std::move(reply));
+ 	} else if (!_dead) {
+ 		Server::sharedInstance().sendMessage(std::move(reply));
+ 	}
+@@ -1886,6 +2025,11 @@ void DarlingServer::Thread::_scheduleRelease() {
+ 	threadLog.debug() << *this << ": scheduling release" << threadLog.endLog;
+ 	kernelAsync([self = shared_from_this()]() {
+ 		if (self->_s2cPerformSempahore) {
++			// the client will not answer any more: whoever waits for its green light or its reply has to look at `_dead`
++			// and return the slot; until then it uses the semaphores
++			dtape_semaphore_up(self->_s2cInterruptEnterSemaphore);
++			dtape_semaphore_up(self->_s2cReplySempahore);
++			while (dtape_semaphore_down(self->_s2cPerformSempahore) == dtape_semaphore_wait_result_interrupted);
+ 			dtape_semaphore_destroy(self->_s2cPerformSempahore);
+ 			self->_s2cPerformSempahore = nullptr;
+ 		}
+@@ -1910,10 +2054,13 @@ static thread_local std::function<void()> interruptedContinuation = nullptr;
+ 
+ void DarlingServer::Thread::_handleInterruptEnterForCurrentThread() {
+ 	// FIXME: this currently does not work properly if the thread was suspended waiting for a lock
++	bool wakeS2CWaiter = false;
+ 
+ 	{
+ 		std::unique_lock lock(currentThreadVar->_rwlock);
+ 
++		wakeS2CWaiter = currentThreadVar->_s2cWaiter && currentThreadVar->_s2cWaiter != currentThreadVar.get();
++
+ 		if (currentThreadVar->_pendingSavedReply) {
+ 			if (currentThreadVar->_interrupts.top().savedReply) {
+ 				throw std::runtime_error("Pending saved reply would overwrite saved reply");
+@@ -1931,6 +2078,12 @@ void DarlingServer::Thread::_handleInterruptEnterForCurrentThread() {
+ 
+ 	dtape_thread_sigexc_enter(currentThreadVar->_dtapeThread);
+ 
++	if (wakeS2CWaiter) {
++		// this signal may have caught the client holding an S2C call of another microthread; let it find out
++		// (our own wait has just been interrupted by sigexc_enter)
++		dtape_semaphore_up(currentThreadVar->_s2cReplySempahore);
++	}
++
+ 	currentThreadVar->_didSyscallReturnDuringInterrupt = false;
+ 	getcontext(&currentThreadVar->_syscallReturnHereDuringInterrupt);
+ 
