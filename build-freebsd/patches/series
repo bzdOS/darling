@@ -139,3 +139,8 @@ cocotron cocotron-appkit-bitmap-colorspace-draw.patch
 # a waiter the holder had just selected and re_queue_tail panicked on its cleared links.
 # Applies to gitlink 2c11fe2 after darlingserver-s2c-reply-match.patch.
 darlingserver darlingserver-mutex-try-lock-owner.patch
+# darlingserver-interrupt-own-context.patch: the resume context of an interrupted call lived in the
+# thread, not next to its saved stack. An interrupt_enter microthread that parked on a contended lock
+# overwrote it and then jumped into its own dead frame (SIGSEGV in Thread::suspend). Applies after
+# darlingserver-mutex-try-lock-owner.patch.
+darlingserver darlingserver-interrupt-own-context.patch

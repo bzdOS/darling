@@ -1,0 +1,80 @@
+darlingserver: an interrupted call resumes from its own saved context
+
+A signal parks the interrupted microthread's stack in _interrupts, but its resume
+context stayed in Thread::_resumeContext, which the interrupt_enter microthread
+shares. When that microthread parked on a contended lock (sigexc_enter takes the
+thread lock) before jumping back to the interrupted call, suspend() overwrote the
+context, and the jump landed in the handler's own dead frame: SIGSEGV in
+Thread::suspend with a garbage `this`. Keep the context next to the stack it
+belongs to. Reproduced by tests/src/s2c-reply-match-probe.c (S2CR_MODE=suspend).
+
+diff --git a/internal-include/darlingserver/thread.hpp b/internal-include/darlingserver/thread.hpp
+index 176423b..570b63e 100644
+--- a/internal-include/darlingserver/thread.hpp
++++ b/internal-include/darlingserver/thread.hpp
+@@ -135,6 +135,11 @@ namespace DarlingServer {
+ 			std::optional<Message> savedReply = std::nullopt;
+ 			std::shared_ptr<Call> interruptedCall = nullptr;
+ 			StackPool::Stack savedStack;
++			/* START_INTERRUPTED_OWN_CONTEXT */
++			// where the interrupted microthread parked on savedStack. The handler gets its own _resumeContext: it can park
++			// too (on a lock) before it jumps back here
++			ucontext_t savedContext;
++			/* END_INTERRUPTED_OWN_CONTEXT */
+ 			int signal = 0;
+ 		};
+ 		std::stack<InterruptContext> _interrupts;
+@@ -173,7 +178,7 @@ namespace DarlingServer {
+ 		void _deactivateCallLocked(std::shared_ptr<Call> expectedCall);
+ 
+ 		[[noreturn]]
+-		void jumpToResume(void* stack, size_t stackSize);
++		void jumpToResume(const ucontext_t& context, void* stack, size_t stackSize);
+ 
+ 		void _dispose();
+ 		void _scheduleRelease();
+diff --git a/src/thread.cpp b/src/thread.cpp
+index f5af9e5..2eeb8b6 100644
+--- a/src/thread.cpp
++++ b/src/thread.cpp
+@@ -629,7 +629,10 @@ void DarlingServer::Thread::doWork() {
+ 
+ 		if (!_pendingCallOverride && _pendingCall && _pendingCall->number() == Call::Number::InterruptEnter) {
+ 			_interrupts.emplace();
++			/* START_INTERRUPT_SAVE_CONTEXT */
+ 			_interrupts.top().savedStack = _stack;
++			_interrupts.top().savedContext = _resumeContext;
++			/* END_INTERRUPT_SAVE_CONTEXT */
+ 			_stack = StackPool::Stack();
+ 			_interruptedContinuation = _continuationCallback;
+ 			_continuationCallback = nullptr;
+@@ -1932,13 +1935,15 @@ void DarlingServer::Thread::sendSignal(int signal) const {
+ 	}
+ };
+ 
+-void DarlingServer::Thread::jumpToResume(void* stack, size_t stackSize) {
++// START_JUMP_TO_RESUME
++void DarlingServer::Thread::jumpToResume(const ucontext_t& context, void* stack, size_t stackSize) {
+ #if DSERVER_ASAN
+ 	__sanitizer_start_switch_fiber(&asanOldFakeStack, stack, stackSize);
+ #endif
+-	setcontext(&_resumeContext);
++	setcontext(&context);
+ 	__builtin_unreachable();
+ };
++// END_JUMP_TO_RESUME
+ 
+ void DarlingServer::Thread::notifyDead() {
+ 	bool canRelease = false;
+@@ -2093,7 +2098,10 @@ void DarlingServer::Thread::_handleInterruptEnterForCurrentThread() {
+ 		} else if (currentThreadVar->_interrupts.top().interruptedCall) {
+ 			currentThreadVar->_handlingInterruptedCall = true;
+ 			currentThreadVar->_pendingCallOverride = true;
+-			currentThreadVar->jumpToResume(currentThreadVar->_interrupts.top().savedStack.base, currentThreadVar->_interrupts.top().savedStack.size);
++			/* START_INTERRUPT_JUMP_BACK */
++			auto& interrupted = currentThreadVar->_interrupts.top();
++			currentThreadVar->jumpToResume(interrupted.savedContext, interrupted.savedStack.base, interrupted.savedStack.size);
++			/* END_INTERRUPT_JUMP_BACK */
+ 		}
+ 	} else if (currentThreadVar->_handlingInterruptedCall) {
+ #if DSERVER_ASAN
