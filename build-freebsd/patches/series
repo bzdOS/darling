@@ -243,3 +243,11 @@ xnu xnu-dserver-rpc-exit-foreign-reply.patch
 # forever. Each fork now has a pipe of its own: a byte when this child has checked in, end of file when it has
 # died. posix_spawn no longer takes an interrupted read for a successful exec. Goes with darlingserver-fork-wait.patch.
 xnu xnu-fork-wait-child-pipe.patch
+# xnu-guest-trace-gate.patch: every delivered signal made dozens of server calls to print register dumps, and the
+# futex wrappers wrote a line for each contended lock. The guest trace is now on only when the environment has
+# DARLING_TRAP_LOG; one line for a fault or an abort is always printed. Applies after
+# xnu-dserver-rpc-frame-token.patch.
+xnu xnu-guest-trace-gate.patch
+# libplatform-guest-trace-gate.patch: a line was written for every lock and unlock. Now the slow path is traced
+# with DARLING_TRAP_LOG=1 and every operation with DARLING_TRAP_LOG=2.
+libplatform libplatform-guest-trace-gate.patch

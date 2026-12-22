@@ -956,15 +956,18 @@ sat_guest_handler_trampoline(int native_signo, siginfo_t *native_info,
         if (native_info->si_code == TRAP_BRKPT)
             __atomic_store_n(&sat_sigtrap_primary_brkpt, 1, __ATOMIC_RELAXED);
     }
-    /* Probe: log the handler address and sa_flags that will be used for this
-     * signal delivery. Helps distinguish "registry bug (handler=_linux_syscall)"
-     * from "real handler called abort". */
-    TRAPLOG(
-        "[darling-mldr] SIGDELIVERY-PRE: signo=%d handler=%p"
-        " ent_sa_flags=0x%llx ent_valid=%d\n",
-        native_signo, handler,
-        (unsigned long long)ent->wire.sa_flags,
-        ent->valid ? 1 : 0);
+    /* START_SIGDELIVERY_TRACE
+     * Handler address and sa_flags used for this delivery: tells a registry bug
+     * from a real handler that aborted. One write per delivered signal, so it is
+     * printed only when tracing is on. */
+    if (mldr_trap_log_enabled && mldr_trap_log_handlers)
+        TRAPLOG(
+            "[darling-mldr] SIGDELIVERY-PRE: signo=%d handler=%p"
+            " ent_sa_flags=0x%llx ent_valid=%d\n",
+            native_signo, handler,
+            (unsigned long long)ent->wire.sa_flags,
+            ent->valid ? 1 : 0);
+    /* END_SIGDELIVERY_TRACE */
     mldr_call_guest_handler(native_uctx,
                             (ent->wire.sa_flags & SAT_LINUX_SA_ONSTACK) != 0,
                             sat_guest_call_run, &call);

@@ -1,0 +1,226 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/common/guest_trace.h b/darling/src/libsystem_kernel/emulation/include/common/guest_trace.h
+new file mode 100644
+index 0000000..0857b79
+--- /dev/null
++++ b/darling/src/libsystem_kernel/emulation/include/common/guest_trace.h
+@@ -0,0 +1,16 @@
++#ifndef _DARLING_EMULATION_COMMON_GUEST_TRACE_H_
++#define _DARLING_EMULATION_COMMON_GUEST_TRACE_H_
++
++/* START_GUEST_TRACE_DECL */
++/*
++ * Verbose guest tracing. Off unless the process environment carries DARLING_TRAP_LOG
++ * (set, non-empty, not starting with '0'). Every traced line costs a system call or a
++ * server round trip, so nothing on a per-signal or per-lock path may print while it is off.
++ * The environment is read once, before the signal handlers are installed; a forked child
++ * inherits the value and an exec'ed image reads its own environment again.
++ */
++extern int darling_guest_trace;
++void darling_guest_trace_init(const char** envp);
++/* END_GUEST_TRACE_DECL */
++
++#endif
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+index 008e273..7521095 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -7,6 +7,7 @@
+ 
+ #include <darling/emulation/xnu_syscall/bsd/impl/signal/sigaction.h>
+ #include <darling/emulation/common/base.h>
++#include <darling/emulation/common/guest_trace.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/exit.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/signal/sigaltstack.h>
+@@ -68,12 +69,37 @@ static void float_state_to_mcontext(const arm_neon_state64_t_linux* s, unsigned
+ static void state_from_kernel(struct linux_ucontext* ctxt, const void* tstate, const void* fstate);
+ static void state_to_kernel(struct linux_ucontext* ctxt, void* tstate, void* fstate);
+ 
+-#define DEBUG_SIGEXC
+-#ifdef DEBUG_SIGEXC
+-#define kern_printf(...) __simple_kprintf(__VA_ARGS__)
+-#else
+-#define kern_printf(...)
+-#endif
++// START_GUEST_TRACE
++int darling_guest_trace = 0;
++
++// No libc and no RPC here: this runs before the signal handlers exist.
++void darling_guest_trace_init(const char** envp)
++{
++	static const char name[] = "DARLING_TRAP_LOG=";
++
++	for (; envp != NULL && *envp != NULL; envp++)
++	{
++		const char* entry = *envp;
++		int i = 0;
++
++		while (name[i] != '\0' && entry[i] == name[i])
++			i++;
++
++		if (name[i] == '\0')
++		{
++			darling_guest_trace = entry[i] != '\0' && entry[i] != '0';
++			return;
++		}
++	}
++}
++// END_GUEST_TRACE
++
++// Each kprintf is a server round trip, and one delivered signal produces dozens of them.
++#define kern_printf(...) \
++	do { \
++		if (darling_guest_trace) \
++			__simple_kprintf(__VA_ARGS__); \
++	} while (0)
+ 
+ // Log a degraded-RPC fault straight to fd 2 with the raw write syscall. Both kprintf and
+ // printf go through the server RPC, which is exactly what just failed, so their output is
+@@ -88,6 +114,42 @@ static void sigexc_note(const char* what, int code)
+ }
+ // END_SIGEXC_NOTE
+ 
++// START_SIGEXC_FAULT_LINE
++// One line for every signal that reports a fault or an abort, printed whether or not tracing
++// is on: it is what tells where a process died. Raw write only, no server round trip.
++static void sigexc_fault_note(int linux_signum, const struct linux_siginfo* info, const struct linux_ucontext* ctxt)
++{
++	unsigned long long pc;
++	char buf[160];
++
++	switch (linux_signum)
++	{
++		case LINUX_SIGILL:
++		case LINUX_SIGTRAP:
++		case LINUX_SIGABRT:
++		case LINUX_SIGBUS:
++		case LINUX_SIGFPE:
++		case LINUX_SIGSEGV:
++			break;
++		default:
++			return;
++	}
++
++#if defined(__x86_64__)
++	pc = ctxt->uc_mcontext.gregs.rip;
++#elif defined(__i386__)
++	pc = ctxt->uc_mcontext.gregs.eip;
++#elif defined(__aarch64__) || defined(__arm64__)
++	pc = ctxt->uc_mcontext.gregs.pc;
++#endif
++
++	int len = __simple_sprintf(buf, "sigexc: fault linux_signal=%d code=%d rip=0x%llx addr=%p\n",
++		linux_signum, info->si_code, pc, info->si_addr);
++	if (len > 0)
++		LINUX_SYSCALL(__NR_write, 2, buf, len);
++}
++// END_SIGEXC_FAULT_LINE
++
+ void sigexc_setup1(void)
+ {
+ 	handle_rt_signal(SIGNAL_SIGEXC_SUSPEND);
+@@ -221,7 +283,7 @@ void sigrt_handler(int signum, struct linux_siginfo* info, struct linux_ucontext
+ 	}
+ // END_SIGEXC_DEGRADE_THREAD_SUSPENDED
+ 	} else if (signum == SIGNAL_S2C) {
+-		__simple_kprintf("sigexc: sigrt_handler S2C");
++		kern_printf("sigexc: sigrt_handler S2C");
+ 
+ 		int ret = dserver_rpc_s2c_perform();
+ // START_SIGEXC_DEGRADE_S2C_PERFORM
+@@ -245,7 +307,7 @@ void darling_sigexc_self(void)
+ {
+ 	am_i_ptraced = true;
+ 
+-	__simple_kprintf("darling_sigexc_self()\n");
++	kern_printf("darling_sigexc_self()\n");
+ 	// Make sigexc_handler the handler for all signals in the process
+ 	for (int i = 1; i <= 31; i++)
+ 	{
+@@ -331,6 +393,7 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
+ 	}
+ // END_SIGEXC_DEGRADE_INTERRUPT_ENTER_HANDLER
+ 
++	sigexc_fault_note(linux_signum, info, ctxt);
+ 	kern_printf("sigexc_handler(%d, %p, %p)\n", linux_signum, info, ctxt);
+ 
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wait.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wait.c
+index 460e314..b48a51e 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wait.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wait.c
+@@ -5,6 +5,7 @@
+ #include <stddef.h>
+ 
+ #include <darling/emulation/common/base.h>
++#include <darling/emulation/common/guest_trace.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/conversion/duct_errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+@@ -49,7 +50,7 @@ long sys_ulock_wait(uint32_t operation, void* addr, uint64_t value, uint32_t tim
+ 			/* RAW probe (06:3x V1): log every wait return for unfair-lock ops
+ 			 * (and the legacy target addr) with raw linux ret BEFORE mapping. */
+ 			unsigned long _a = (unsigned long)addr;
+-			if ((op == XNU_UL_UNFAIR_LOCK) || (_a == 0x000031f121c05940UL))
++			if (darling_guest_trace && ((op == XNU_UL_UNFAIR_LOCK) || (_a == 0x000031f121c05940UL)))
+ 			{
+ 				char _b[192];
+ 				__simple_sprintf(_b, "ULOCK-PROBE wait op=0x%x opcode=0x%x addr=%p val=0x%llx to=%u noerr=%d raw=%d\n",
+@@ -87,6 +88,7 @@ long sys_ulock_wait(uint32_t operation, void* addr, uint64_t value, uint32_t tim
+ 	else
+ 	{
+ /* START_ULOCK_RET_PROBE_BADOP */
++		if (darling_guest_trace)
+ 		{
+ 			char _b[160];
+ 			__simple_sprintf(_b, "ULOCK-PROBE wait-badop op=0x%x opcode=0x%x addr=%p val=0x%llx noerr=%d\n",
+@@ -116,7 +118,7 @@ long sys_ulock_wait(uint32_t operation, void* addr, uint64_t value, uint32_t tim
+ 			ret = ulock_noerrno_encode(ret);
+ 		/* END_ULOCK_NOERRNO_CONTRACT */
+ /* START_ULOCK_RET_PROBE_WAITFAIL */
+-		if (op == XNU_UL_UNFAIR_LOCK || op == XNU_UL_COMPARE_AND_WAIT)
++		if (darling_guest_trace && (op == XNU_UL_UNFAIR_LOCK || op == XNU_UL_COMPARE_AND_WAIT))
+ 		{
+ 			char _b[192];
+ 			__simple_sprintf(_b, "ULOCK-PROBE wait-fail op=0x%x opcode=0x%x addr=%p val=0x%llx noerr=%d raw=%d bsd=%d\n",
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wake.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wake.c
+index 6ce50cb..9acf098 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wake.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wake.c
+@@ -6,6 +6,7 @@
+ 
+ #include <darling/emulation/xnu_syscall/bsd/impl/psynch/ulock_wait.h>
+ #include <darling/emulation/common/base.h>
++#include <darling/emulation/common/guest_trace.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ /* START_ULOCK_RET_PROBE_INC */
+@@ -42,7 +43,7 @@ long sys_ulock_wake(uint32_t operation, void* addr, uint64_t wake_value)
+ 		{
+ 			/* PROBE lens-17: log wake return on the post-nul unfair-lock word */
+ 			unsigned long _a = (unsigned long)addr;
+-			if ((op == XNU_UL_UNFAIR_LOCK) || (_a == 0x000031f121c05940UL))
++			if (darling_guest_trace && ((op == XNU_UL_UNFAIR_LOCK) || (_a == 0x000031f121c05940UL)))
+ 			{
+ 				char _b[160];
+ 				__simple_sprintf(_b, "ULOCK-PROBE wake op=0x%x addr=%p noerr=%d raw=%d\n",
+diff --git a/libsyscall/wrappers/_libkernel_init.c b/libsyscall/wrappers/_libkernel_init.c
+index d348189..2f96f19 100644
+--- a/libsyscall/wrappers/_libkernel_init.c
++++ b/libsyscall/wrappers/_libkernel_init.c
+@@ -36,6 +36,7 @@
+ #ifdef DARLING
+ extern int mach_init(const char** applep);
+ extern void sigexc_setup(void);
++extern void darling_guest_trace_init(const char** envp);
+ #else
+ extern int mach_init(void);
+ #endif
+@@ -88,6 +89,7 @@ __libkernel_init(_libkernel_functions_t fns,
+ 	}
+ 
+ #ifdef DARLING
++	darling_guest_trace_init(envp); // first: the RPCs made below already report according to it
+ 	mach_init(apple);
+ 	sigexc_setup();
+ #else
