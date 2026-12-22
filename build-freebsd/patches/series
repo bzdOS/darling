@@ -175,3 +175,10 @@ darlingserver darlingserver-task-hook-errors.patch
 # dropped or raised an error, and the client waited forever. Replies are queued per level and sent after the
 # reply of interrupt_exit in the order the client expects. Applies after darlingserver-task-hook-errors.patch.
 darlingserver darlingserver-saved-replies-queue.patch
+# darlingserver-s2c-late-reply.patch: A reply to an S2C call that was given up could already be queued when the
+# next call with the same number started, and that call took it as its own. Its error code was lost and the
+# server went on before the client had acted. Replies queued before the first message is sent now count as late,
+# and the probe that drains them uses the number with the fewest replies to come. The slot is taken and returned
+# within one generation of the S2C state, so exec in between does not leave the new slot busy. Applies after
+# darlingserver-saved-replies-queue.patch.
+darlingserver darlingserver-s2c-late-reply.patch
