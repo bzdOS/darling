@@ -16,15 +16,27 @@ probe_launch() {
 	: > "$_pl_log"
 	"$@" >> "$_pl_log" 2>&1 &
 	_pl_pid=$!
-	_pl_i=0
-	while [ "$_pl_i" -lt "$_pl_wait" ]; do
-		grep -qa "$_pl_pat" "$_pl_log" 2>/dev/null && return 0
-		case "$(ps -o state= -p "$_pl_pid" 2>/dev/null)" in
-			""|Z*) grep -qa "$_pl_pat" "$_pl_log" 2>/dev/null && return 0; return 1;;
-		esac
-		sleep 1; _pl_i=$((_pl_i+1))
+	_pl_from=0
+	_pl_until=$(($(date +%s) + _pl_wait))
+	while [ "$(date +%s)" -lt "$_pl_until" ]; do
+		# the state is read before the log: what a command wrote before it ended is still searched
+		_pl_state=$(ps -o state= -p "$_pl_pid" 2>/dev/null)
+		_pl_seen "$_pl_pat" "$_pl_log" && return 0
+		case "$_pl_state" in ""|Z*) return 1;; esac
+		sleep 1
 	done
+	_pl_seen "$_pl_pat" "$_pl_log" && return 0
 	return 2
+}
+
+# _pl_seen PATTERN LOG - is PATTERN in the part of LOG written since the last call. A guest writes
+# hundreds of megabytes, and a search from the start on every turn takes longer than the wait itself.
+# The last 4 KB are read again: a line may be half written when the search passes over it.
+_pl_seen() {
+	_ps_size=$(stat -f %z "$2" 2>/dev/null) || return 1
+	tail -c "+$((_pl_from + 1))" "$2" | head -c "$((_ps_size - _pl_from))" | grep -qa "$1" && return 0
+	_pl_from=$((_ps_size > 4096 ? _ps_size - 4096 : 0))
+	return 1
 }
 
 # _pl_descendants PID - print every descendant of PID (children, grandchildren, ...),

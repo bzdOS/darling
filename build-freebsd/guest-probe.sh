@@ -44,7 +44,9 @@ probe_launch "$LOG" "$WAIT" "^${VERDICT}-OK\|^${VERDICT}-FAIL\|^${VERDICT} pass\
 	"${BD}/launch-dynamic" 8>&- 9>&-
 probe_owned_kill
 echo "log=$LOG" >&2
-grep -a "^${VERDICT}-OK\|^${VERDICT}-FAIL\|^${VERDICT} pass\|^${VERDICT} fail" "$LOG" | head -1 | grep . ||
-	echo "${VERDICT}-FAIL ${NAME} no verdict: the probe died or hung"
-grep -qa "^${VERDICT}-OK\|^${VERDICT} pass" "$LOG"
+# the fixed-string filter goes first: an alternation over a log of this size takes minutes
+_line=$(grep -aF "${VERDICT}" "$LOG" | grep -a "^${VERDICT}-OK\|^${VERDICT}-FAIL\|^${VERDICT} pass\|^${VERDICT} fail" | head -1)
+echo "${_line:-${VERDICT}-FAIL ${NAME} no verdict: the probe died or hung}"
+case "$_line" in "${VERDICT}-OK"*|"${VERDICT} pass"*) exit 0;; esac
+exit 1
 # END_RUN_PROBE
