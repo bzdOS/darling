@@ -142,6 +142,15 @@ cocotron cocotron-appkit-bitmap-colorspace-draw.patch
 # cocotron-appkit-nextstep-frame.patch: NSNextStepFrame was only a generated stand-in class without a superclass, so
 # a subclass of it could not be instantiated: a borderless window got no frame view, -[contentView window] stayed nil.
 cocotron cocotron-appkit-nextstep-frame.patch
+# cocotron-onyx2d-premultiplied-alpha.patch: ImageIO declares a decoded image premultiplied but kept the straight
+# alpha of the file (PNG only clamped colour to alpha: translucent edges came out too bright; BMP and GIF alike),
+# and the PNG encoder wrote premultiplied bytes into a format that carries straight alpha.
+# A PNG with an sBIT chunk also had its samples shifted down to that depth and read back as 8-bit.
+cocotron cocotron-onyx2d-premultiplied-alpha.patch
+# cocotron-onyx2d-png-straight-alpha-layouts.patch: the PNG encoder divides colour back only in the two layouts it
+# writes channel for channel; elsewhere (RGBA planes filled by an application, order Default) the byte it took for
+# alpha was red and the real alpha was destroyed. Applies after cocotron-onyx2d-premultiplied-alpha.patch.
+cocotron cocotron-onyx2d-png-straight-alpha-layouts.patch
 # darlingserver-mutex-try-lock-owner.patch: dtape_mutex_try_lock read the owner without the
 # queue lock and then released a queue lock it had never taken. A holder without a microthread
 # (the server's main loop) owns the mutex by holding that queue lock, with no owner recorded, so

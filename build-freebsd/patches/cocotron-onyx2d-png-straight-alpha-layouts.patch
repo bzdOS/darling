@@ -1,0 +1,35 @@
+diff --git a/Onyx2D/O2Encoder_PNG.m b/Onyx2D/O2Encoder_PNG.m
+--- a/Onyx2D/O2Encoder_PNG.m
++++ b/Onyx2D/O2Encoder_PNG.m
+@@ -54,22 +54,24 @@
+     uint8_t *straight = NULL;
+     O2BitmapInfo info = O2ImageGetBitmapInfo(image);
+     int alpha = info & kO2BitmapAlphaInfoMask;
+-    if ((alpha == kO2ImageAlphaPremultipliedLast || alpha == kO2ImageAlphaPremultipliedFirst) &&
++    // only the layouts written below channel for channel, R,G,B,A and B,G,R,A: alpha is byte 3 in both. Elsewhere the
++    // place of alpha depends on who filled the buffer (order Default), and a wrong guess destroys it
++    int order = info & kO2BitmapByteOrderMask;
++    if (((alpha == kO2ImageAlphaPremultipliedLast && order == kO2BitmapByteOrder32Big) ||
++         (alpha == kO2ImageAlphaPremultipliedFirst &&
++          (order == kO2BitmapByteOrder32Little || order == kO2BitmapByteOrderDefault))) &&
+         O2ImageGetBitsPerComponent(image) == 8 && O2ImageGetBitsPerPixel(image) == 32 && bytes != NULL &&
+         (straight = malloc(width * 4 * height)) != NULL) {
+-        int little = (info & kO2BitmapByteOrderMask) != kO2BitmapByteOrder32Big; // default order is read as host order
+-        int at = (alpha == kO2ImageAlphaPremultipliedFirst) == little ? 3 : 0; // alpha byte of a pixel
+         for (size_t y = 0; y < height; ++y) {
+             uint8_t *row = straight + y * width * 4;
+             memcpy(row, bytes + y * bpr, width * 4);
+             row_pointers[y] = row;
+             for (size_t x = 0; x < width; ++x, row += 4) {
+-                unsigned a = row[at];
++                unsigned a = row[3];
+                 if (a == 0 || a == 255)
+                     continue;
+-                for (int k = 0; k < 4; ++k)
+-                    if (k != at)
+-                        row[k] = MIN(255, (row[k] * 255 + a / 2) / a);
++                for (int k = 0; k < 3; ++k)
++                    row[k] = MIN(255, (row[k] * 255 + a / 2) / a);
+             }
+         }
+     }
