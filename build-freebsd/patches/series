@@ -156,3 +156,8 @@ darlingserver darlingserver-delay-spins.patch
 # An abandoned wait returns the result it already had instead of always "interrupted". Applies after
 # darlingserver-delay-spins.patch.
 darlingserver darlingserver-wait-timer-cancel.patch
+# darlingserver-s2c-slot-owner.patch: An S2C call that failed or threw kept the slot, and the next call on that
+# thread waited for it forever. One owner object now returns the slot, sends the deferred replies and lets the
+# client leave s2c_perform. A semaphore wait that fails without taking its token is repeated, so the token is
+# not left to the next call. Applies after darlingserver-wait-timer-cancel.patch.
+darlingserver darlingserver-s2c-slot-owner.patch

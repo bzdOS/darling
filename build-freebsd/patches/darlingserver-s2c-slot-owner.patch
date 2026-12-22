@@ -1,0 +1,261 @@
+--- a/internal-include/darlingserver/thread.hpp
++++ b/internal-include/darlingserver/thread.hpp
+@@ -162,6 +162,7 @@
+ 
+ 		friend struct ::DTapeHooks;
+ 
++		dtape_semaphore_wait_result_t _s2cWait(dtape_semaphore_t* Thread::* semaphore, const dtape_thread_t* generation);
+ 		dtape_semaphore_wait_result_t _s2cDown(dtape_semaphore_t* Thread::* semaphore);
+ 		dtape_semaphore_wait_result_t _s2cExchange(Message&& call, dserver_s2c_msgnum_t number, std::optional<Message>& reply);
+ 		std::optional<Message> _s2cPerform(Message&& call, dserver_s2c_msgnum_t number, size_t expectedReplySize, int& outErrno);
+--- a/src/thread.cpp
++++ b/src/thread.cpp
+@@ -1311,26 +1311,58 @@
+ 
+ static DarlingServer::Log s2cLog("s2c");
+ 
+-// START_S2C_DOWN
++// a permanent failure must not spin the server
++static constexpr int s2cWaitFailureLimit = 8;
++
++// START_S2C_WAIT
+ /* contract:
+- *   in:  semaphore - one of this thread's S2C semaphores; the caller is any microthread and holds no lock
+- *   out: ok - got the token; interrupted - this thread is dead, no token; error - the semaphores were destroyed
+- *        (exec replaced them) and must not be touched again
+- *   why: a signal of the waiting microthread interrupts the wait, but the client's half of the handshake goes on;
+- *        leaving early would strand it, so only the death of the client thread ends the wait
++ *   in:  semaphore - one of this thread's S2C semaphores; generation - _dtapeThread as it was when the caller started
++ *        on the S2C state; the caller is any microthread and holds no lock
++ *   out: ok - got the token; interrupted - a signal of the waiting microthread broke the wait, or this thread is dead;
++ *        error - exec has replaced the S2C state, or the wait keeps failing
++ *   why: a wait that fails for any other reason took no token. Giving up then leaves the token that still comes to the
++ *        next call, which would not wait for the client, so wait again. exec gives the thread a new duct-taped thread
++ *        before it destroys the semaphores, which tells the two cases apart
+  */
+-dtape_semaphore_wait_result_t DarlingServer::Thread::_s2cDown(dtape_semaphore_t* Thread::* semaphore) {
+-	while (true) {
++dtape_semaphore_wait_result_t DarlingServer::Thread::_s2cWait(dtape_semaphore_t* Thread::* semaphore, const dtape_thread_t* generation) {
++	for (int failures = 0; failures < s2cWaitFailureLimit; ++failures) {
+ 		dtape_semaphore_t* current = nullptr;
+ 		{
+ 			std::shared_lock lock(_rwlock);
+ 			if (_dead) {
+ 				return dtape_semaphore_wait_result_interrupted;
+ 			}
++			if (_dtapeThread != generation) {
++				return dtape_semaphore_wait_result_error;
++			}
+ 			current = this->*semaphore;
+ 		}
+ 		auto result = dtape_semaphore_down(current);
+-		if (result != dtape_semaphore_wait_result_interrupted) {
++		if (result != dtape_semaphore_wait_result_error) {
++			return result;
++		}
++	}
++	s2cLog.error() << *this << ": S2C semaphore wait keeps failing, giving up" << s2cLog.endLog;
++	return dtape_semaphore_wait_result_error;
++};
++// END_S2C_WAIT
++
++// START_S2C_DOWN
++/* contract:
++ *   in:  semaphore - as for _s2cWait
++ *   out: ok - got the token; interrupted - this thread is dead, no token; error - as for _s2cWait
++ *   why: a signal of the waiting microthread interrupts the wait, but the client's half of the handshake goes on;
++ *        leaving early would strand it, so only the death of the client thread ends the wait
++ */
++dtape_semaphore_wait_result_t DarlingServer::Thread::_s2cDown(dtape_semaphore_t* Thread::* semaphore) {
++	const dtape_thread_t* generation = nullptr;
++	{
++		std::shared_lock lock(_rwlock);
++		generation = _dtapeThread;
++	}
++	while (true) {
++		auto result = _s2cWait(semaphore, generation);
++		if (result != dtape_semaphore_wait_result_interrupted || isDead()) {
+ 			return result;
+ 		}
+ 	}
+@@ -1375,6 +1407,12 @@
+ 
+ 	std::unique_lock lock(_rwlock);
+ 
++	// exec resets the slot: then the client we meant to call is gone
++	if (_s2cWaiter != currentThread().get()) {
++		return dtape_semaphore_wait_result_error;
++	}
++	const dtape_thread_t* generation = _dtapeThread;
++
+ 	auto send = [&](Message&& message, dserver_s2c_msgnum_t messageNumber) {
+ 		message.setAddress(_address);
+ 		// a handler entered from here on may have interrupted the frame that took this message
+@@ -1431,13 +1469,20 @@
+ 			continue;
+ 		}
+ 
+-		auto semaphore = _s2cReplySempahore;
+ 		lock.unlock();
+-		auto waited = dtape_semaphore_down(semaphore);
++		auto waited = _s2cWait(&Thread::_s2cReplySempahore, generation);
++		lock.lock();
+ 		if (waited == dtape_semaphore_wait_result_error) {
++			// after exec the books are new and not ours to write
++			if (_s2cWaiter == currentThread().get()) {
++				for (const auto& message : sent) {
++					if (!message.answered) {
++						++_s2cOutstanding[message.number];
++					}
++				}
++			}
+ 			return waited;
+ 		}
+-		lock.lock();
+ 	}
+ 
+ 	for (const auto& message : sent) {
+@@ -1457,12 +1502,13 @@
+  *   out: the answer; or nullopt with outErrno: EINTR - the call is held by an interrupted client frame (see
+  *        _s2cExchange) and the client may still run it, ESRCH - the client thread is gone
+  *   why: every way out must undo what it did to the client: let its deferred replies go, let it leave s2c_perform,
+- *        and hand the S2C slot to the next caller. _scheduleRelease takes the slot before destroying the semaphores,
+- *        so they are valid here until the slot is returned, except after exec (error)
++ *        and hand the S2C slot to the next caller, so one owner (Slot) does it for return and throw alike. A microthread
++ *        that is never resumed does not run it; the target's death does not do that, it wakes the waits here.
++ *        _scheduleRelease takes the slot before destroying the semaphores, so they are valid until the slot is returned,
++ *        except after exec, which replaces the whole S2C state
+  */
+ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message&& call, dserver_s2c_msgnum_t number, size_t expectedReplySize, int& outErrno) {
+ 	std::optional<Message> reply = std::nullopt;
+-	bool usingInterrupt = false;
+ 
+ 	// in order to wait for the S2C reply, we need the calling thread to be a microthread,
+ 	// so that waiting on the duct-taped semaphore will work
+@@ -1477,20 +1523,60 @@
+ 		return std::nullopt;
+ 	}
+ 
++	// START_S2C_SLOT
++	struct Slot {
++		Thread& thread;
++		const Thread* waiter = nullptr;
++		bool inInterrupt = false;
++
++		~Slot() {
++			std::unique_lock lock(thread._rwlock);
++
++			// exec has replaced the semaphores and reset this state: then there is nothing of ours to return
++			if (thread._s2cWaiter != waiter || !thread._s2cPerformSempahore) {
++				return;
++			}
++
++			thread._s2cWaiter = nullptr;
++			thread._deferReplyForS2C = false;
++
++			// if we had replies deferred, now's the time to send them
++			for (auto& deferred : thread._deferredReplies) {
++				if (!thread._dead) {
++					Server::sharedInstance().sendMessage(std::move(deferred));
++				}
++			}
++			thread._deferredReplies.clear();
++			lock.unlock();
++
++			if (inInterrupt) {
++				// if we used the S2C signal to perform the call, then the s2c_perform call is currently waiting for us
++				// to finish; let it know that we're done
++				s2cLog.debug() << thread << ": Allowing thread to resume from S2C interrupt" << s2cLog.endLog;
++				dtape_semaphore_up(thread._s2cInterruptExitSemaphore);
++			}
++
++			// we're done performing the call; allow others to have a chance at performing an S2C call on this thread
++			dtape_semaphore_up(thread._s2cPerformSempahore);
++		}
++	} slot{*this};
++	// END_S2C_SLOT
++
+ 	s2cLog.debug() << *this << ": Going to perform S2C call" << s2cLog.endLog;
+ 
+ 	bool lateReplies = false;
+ 	{
+ 		std::unique_lock lock(_rwlock);
+ 
+-		_s2cWaiter = currentThread().get();
++		_s2cWaiter = slot.waiter = currentThread().get();
+ 
+ 		if (!_dead && !_activeCall) {
+ 			// signal the thread that we want to perform an S2C call and wait for it to give us the green light
+ 			lock.unlock();
+ 			s2cLog.debug() << *this << ": Sending S2C signal" << s2cLog.endLog;
+-			usingInterrupt = true;
+ 			sendSignal(LINUX_SIGRTMIN + 1);
++			// from here on the client will enter s2c_perform and wait there
++			slot.inInterrupt = true;
+ 			if (_s2cDown(&Thread::_s2cInterruptEnterSemaphore) == dtape_semaphore_wait_result_error) {
+ 				return std::nullopt;
+ 			}
+@@ -1524,35 +1610,10 @@
+ 
+ 	s2cLog.debug() << *this << ": Done performing S2C call" << s2cLog.endLog;
+ 
+-	{
+-		std::unique_lock lock(_rwlock);
+-
+-		_s2cWaiter = nullptr;
+-		_deferReplyForS2C = false;
+-
+-		// if we had replies deferred, now's the time to send them
+-		for (auto& deferred : _deferredReplies) {
+-			if (!_dead) {
+-				Server::sharedInstance().sendMessage(std::move(deferred));
+-			}
+-		}
+-		_deferredReplies.clear();
+-
+-		if (!_dead) {
+-			outErrno = EINTR;
+-		}
++	if (!isDead()) {
++		outErrno = EINTR;
+ 	}
+ 
+-	if (usingInterrupt) {
+-		// if we used the S2C signal to perform the call, then the s2c_perform call is currently waiting for us to finish;
+-		// let it know that we're done
+-		s2cLog.debug() << *this << ": Allowing thread to resume from S2C interrupt" << s2cLog.endLog;
+-		dtape_semaphore_up(_s2cInterruptExitSemaphore);
+-	}
+-
+-	// we're done performing the call; allow others to have a chance at performing an S2C call on this thread
+-	dtape_semaphore_up(_s2cPerformSempahore);
+-
+ 	if (reply && reply->data().size() != expectedReplySize) {
+ 		throw std::runtime_error("Invalid S2C reply: unxpected size");
+ 	}
+@@ -2034,9 +2095,24 @@
+ 			// and return the slot; until then it uses the semaphores
+ 			dtape_semaphore_up(self->_s2cInterruptEnterSemaphore);
+ 			dtape_semaphore_up(self->_s2cReplySempahore);
+-			while (dtape_semaphore_down(self->_s2cPerformSempahore) == dtape_semaphore_wait_result_interrupted);
++			/* START_S2C_RELEASE_SLOT */
++			// `_dead` is set, so _s2cWait does not apply. A wait that failed has not taken the slot
++			auto taken = dtape_semaphore_wait_result_interrupted;
++			for (int failures = 0; taken != dtape_semaphore_wait_result_ok && failures < s2cWaitFailureLimit;) {
++				taken = dtape_semaphore_down(self->_s2cPerformSempahore);
++				if (taken == dtape_semaphore_wait_result_error) {
++					++failures;
++				}
++			}
++			if (taken != dtape_semaphore_wait_result_ok) {
++				// its holder may still be using the semaphores. They die with the task and the duct-taped thread holds
++				// the task, so neither is released; _selfReference keeps this Thread for as long as that one exists
++				s2cLog.error() << *self << ": Cannot take back the S2C slot, leaking the thread and its S2C semaphores" << s2cLog.endLog;
++				return;
++			}
+ 			dtape_semaphore_destroy(self->_s2cPerformSempahore);
+ 			self->_s2cPerformSempahore = nullptr;
++			/* END_S2C_RELEASE_SLOT */
+ 		}
+ 		if (self->_s2cReplySempahore) {
+ 			dtape_semaphore_destroy(self->_s2cReplySempahore);
