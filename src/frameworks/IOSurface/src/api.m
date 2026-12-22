@@ -19,6 +19,8 @@
 
 #import <IOSurface/IOSurface.h>
 #import <IOSurface/IOSurfaceObjC.h>
+#import <xpc/private/mach_send.h>
+#import "IOSurfaceInternal.h"
 
 CFTypeID IOSurfaceGetTypeID(void)
 {
@@ -30,6 +32,22 @@ IOSurfaceRef _Nullable IOSurfaceCreate(CFDictionaryRef properties)
 	return (IOSurfaceRef) [[IOSurface alloc] initWithProperties: (NSDictionary*) properties];
 }
 
+IOSurfaceRef _Nullable IOSurfaceLookup(IOSurfaceID csid)
+{
+	return (IOSurfaceRef) [[IOSurface alloc] initWithSurfaceID: csid];
+}
+
+IOSurfaceID IOSurfaceGetID(IOSurfaceRef buffer)
+{
+	return [(IOSurface*)buffer surfaceID];
+}
+
+/* START_IOSURFACE_TRANSPORT */
+mach_port_t IOSurfaceCreateMachPort(IOSurfaceRef buffer)
+{
+	return [(IOSurface*)buffer copyMachPort];
+}
+
 IOSurfaceRef _Nullable IOSurfaceLookupFromMachPort(mach_port_t port)
 {
 	return (IOSurfaceRef) [[IOSurface alloc] initWithMachPort: port];
@@ -37,29 +55,42 @@ IOSurfaceRef _Nullable IOSurfaceLookupFromMachPort(mach_port_t port)
 
 xpc_object_t IOSurfaceCreateXPCObject(IOSurfaceRef surface)
 {
-	return 0;
+	mach_port_t port = IOSurfaceCreateMachPort(surface);
+	xpc_object_t object;
+
+	if (!MACH_PORT_VALID(port))
+		return NULL;
+	object = xpc_mach_send_create(port);	/* takes a reference of its own */
+	mach_port_deallocate(mach_task_self(), port);
+	return object;
 }
 
 IOSurfaceRef IOSurfaceLookupFromXPCObject(xpc_object_t obj)
 {
-#if NOTYET
-	if (xpc_get_type(obj) == _xpc_type_mach_send)
-	{
-		mach_port_t port = xpc_mach_send_get_right(obj);
-		return IOSurfaceLookupFromMachPort(port);
-	}
-#endif
-	return NULL;
+	if (obj == NULL || xpc_get_type(obj) != XPC_TYPE_MACH_SEND)
+		return NULL;
+	return IOSurfaceLookupFromMachPort(xpc_mach_send_get_right(obj));
 }
+/* END_IOSURFACE_TRANSPORT */
 
 kern_return_t IOSurfaceLock(IOSurfaceRef buffer, IOSurfaceLockOptions options, uint32_t * _Nullable seed)
 {
+	/* a message to nil would report success */
+	if (buffer == NULL)
+		return KERN_INVALID_ARGUMENT;
 	return [(IOSurface*)buffer lockWithOptions: options seed: seed];
 }
 
 kern_return_t IOSurfaceUnlock(IOSurfaceRef buffer, IOSurfaceLockOptions options, uint32_t * _Nullable seed)
 {
+	if (buffer == NULL)
+		return KERN_INVALID_ARGUMENT;
 	return [(IOSurface*)buffer unlockWithOptions: options seed: seed];
+}
+
+size_t IOSurfaceGetAllocSize(IOSurfaceRef buffer)
+{
+	return [(IOSurface*)buffer allocationSize];
 }
 
 size_t IOSurfaceGetWidth(IOSurfaceRef buffer)
@@ -82,40 +113,41 @@ OSType IOSurfaceGetPixelFormat(IOSurfaceRef buffer)
 	return [(IOSurface*)buffer pixelFormat];
 }
 
+/* START_IOSURFACE_VALUES_API */
 void IOSurfaceSetValue(IOSurfaceRef buffer, CFStringRef key, CFTypeRef value)
 {
-	return [(IOSurface*)buffer setAttachment: (id) value forKey: (NSString*) key];
+	[(IOSurface*)buffer setAttachment: (id) value forKey: (NSString*) key];
 }
-
 
 CFTypeRef _Nullable IOSurfaceCopyValue(IOSurfaceRef buffer, CFStringRef key)
 {
-	return (CFTypeRef) [[(IOSurface*) buffer attachmentForKey: (NSString*) key] retain];
+	@autoreleasepool {
+		return (CFTypeRef) [[(IOSurface*) buffer attachmentForKey: (NSString*) key] retain];
+	}
 }
-
 
 void IOSurfaceRemoveValue(IOSurfaceRef buffer, CFStringRef key)
 {
 	[(IOSurface*)buffer removeAttachmentForKey: (NSString*) key];
 }
 
-
 void IOSurfaceSetValues(IOSurfaceRef buffer, CFDictionaryRef keysAndValues)
 {
 	[(IOSurface*)buffer setAllAttachments: (NSDictionary*)keysAndValues];
 }
 
-
 CFDictionaryRef _Nullable IOSurfaceCopyAllValues(IOSurfaceRef buffer)
 {
-	return (CFDictionaryRef) [[(IOSurface*)buffer allAttachments] retain];
+	@autoreleasepool {
+		return (CFDictionaryRef) [[(IOSurface*)buffer allAttachments] retain];
+	}
 }
-
 
 void IOSurfaceRemoveAllValues(IOSurfaceRef buffer)
 {
-	return [(IOSurface*)buffer removeAllAttachments];
+	[(IOSurface*)buffer removeAllAttachments];
 }
+/* END_IOSURFACE_VALUES_API */
 
 size_t IOSurfaceGetBytesPerRow(IOSurfaceRef buffer)
 {
@@ -127,12 +159,10 @@ void IOSurfaceIncrementUseCount(IOSurfaceRef buffer)
 	[(IOSurface*)buffer incrementUseCount];
 }
 
-
 void IOSurfaceDecrementUseCount(IOSurfaceRef buffer)
 {
 	[(IOSurface*)buffer decrementUseCount];
 }
-
 
 int32_t IOSurfaceGetUseCount(IOSurfaceRef buffer)
 {
@@ -154,36 +184,30 @@ size_t IOSurfaceGetWidthOfPlane(IOSurfaceRef buffer, size_t planeIndex)
 	return [(IOSurface*)buffer widthOfPlaneAtIndex: planeIndex];
 }
 
-
 size_t IOSurfaceGetHeightOfPlane(IOSurfaceRef buffer, size_t planeIndex)
 {
 	return [(IOSurface*)buffer heightOfPlaneAtIndex: planeIndex];
 }
-
 
 size_t IOSurfaceGetBytesPerElementOfPlane(IOSurfaceRef buffer, size_t planeIndex)
 {
 	return [(IOSurface*)buffer bytesPerElementOfPlaneAtIndex: planeIndex];
 }
 
-
 size_t IOSurfaceGetBytesPerRowOfPlane(IOSurfaceRef buffer, size_t planeIndex)
 {
 	return [(IOSurface*)buffer bytesPerRowOfPlaneAtIndex: planeIndex];
 }
-
 
 void *IOSurfaceGetBaseAddressOfPlane(IOSurfaceRef buffer, size_t planeIndex)
 {
 	return [(IOSurface*)buffer baseAddressOfPlaneAtIndex: planeIndex];
 }
 
-
 size_t IOSurfaceGetElementWidthOfPlane(IOSurfaceRef buffer, size_t planeIndex)
 {
 	return [(IOSurface*)buffer elementWidthOfPlaneAtIndex: planeIndex];
 }
-
 
 size_t IOSurfaceGetElementHeightOfPlane(IOSurfaceRef buffer, size_t planeIndex)
 {
@@ -192,19 +216,60 @@ size_t IOSurfaceGetElementHeightOfPlane(IOSurfaceRef buffer, size_t planeIndex)
 
 size_t IOSurfaceGetBytesPerElement(IOSurfaceRef buffer)
 {
-	return [(IOSurface*)buffer bytesPerElementOfPlaneAtIndex: 0];
+	return [(IOSurface*)buffer bytesPerElement];
 }
-
 
 size_t IOSurfaceGetElementWidth(IOSurfaceRef buffer)
 {
-	return [(IOSurface*)buffer widthOfPlaneAtIndex: 0];
+	return [(IOSurface*)buffer elementWidth];
 }
-
 
 size_t IOSurfaceGetElementHeight(IOSurfaceRef buffer)
 {
-	return [(IOSurface*)buffer heightOfPlaneAtIndex: 0];
+	return [(IOSurface*)buffer elementHeight];
+}
+
+/* START_IOSURFACE_COMPONENTS */
+/* the component layout of a plane is not recorded, so every query answers "unknown" */
+size_t IOSurfaceGetNumberOfComponentsOfPlane(IOSurfaceRef buffer, size_t planeIndex)
+{
+	return 0;
+}
+
+IOSurfaceComponentName IOSurfaceGetNameOfComponentOfPlane(IOSurfaceRef buffer, size_t planeIndex, size_t componentIndex)
+{
+	return kIOSurfaceComponentNameUnknown;
+}
+
+IOSurfaceComponentType IOSurfaceGetTypeOfComponentOfPlane(IOSurfaceRef buffer, size_t planeIndex, size_t componentIndex)
+{
+	return kIOSurfaceComponentTypeUnknown;
+}
+
+IOSurfaceComponentRange IOSurfaceGetRangeOfComponentOfPlane(IOSurfaceRef buffer, size_t planeIndex, size_t componentIndex)
+{
+	return kIOSurfaceComponentRangeUnknown;
+}
+
+size_t IOSurfaceGetBitDepthOfComponentOfPlane(IOSurfaceRef buffer, size_t planeIndex, size_t componentIndex)
+{
+	return 0;
+}
+
+size_t IOSurfaceGetBitOffsetOfComponentOfPlane(IOSurfaceRef buffer, size_t planeIndex, size_t componentIndex)
+{
+	return 0;
+}
+
+IOSurfaceSubsampling IOSurfaceGetSubsampling(IOSurfaceRef buffer)
+{
+	return kIOSurfaceSubsamplingUnknown;
+}
+/* END_IOSURFACE_COMPONENTS */
+
+Boolean IOSurfaceAllowsPixelSizeCasting(IOSurfaceRef buffer)
+{
+	return [(IOSurface*)buffer allowsPixelSizeCasting];
 }
 
 Boolean IOSurfaceIsInUse(IOSurfaceRef buffer)
@@ -214,5 +279,7 @@ Boolean IOSurfaceIsInUse(IOSurfaceRef buffer)
 
 kern_return_t IOSurfaceSetPurgeable(IOSurfaceRef buffer, uint32_t newState, uint32_t * _Nullable oldState)
 {
+	if (buffer == NULL)
+		return KERN_INVALID_ARGUMENT;
 	return [(IOSurface*)buffer setPurgeable:newState oldState:oldState];
 }

@@ -12,20 +12,25 @@ generate_sdk_framework(IOSurface
     HEADER "include/IOSurface"
 )
 
+set(IOSurface_sources
+    src/api.m
+    src/constants.m
+    src/IOSurfaceObjC.m
+    src/IOSurfaceMemory.c
+    src/IOSurfaceProperties.c
+)
+
 add_framework(IOSurface
     FAT
     CURRENT_VERSION
     VERSION ${FRAMEWORK_VERSION}
 
     SOURCES
-        src/stubs.m
-        src/api.m
-        src/constants.m
-        src/IOSurfaceObjC.m
+        ${IOSurface_sources}
 
     DEPENDENCIES
         system
         objc
         Foundation
-        IOKit
+        CoreFoundation
 )

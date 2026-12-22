@@ -422,6 +422,27 @@ mkdir -p "${OVERLAY}/System/Library/Frameworks/LaunchServices.framework/Versions
 cp "${STAGED_OVERLAY}/System/Library/Frameworks/LaunchServices.framework/Versions/A/LaunchServices" \
 	"${OVERLAY}/System/Library/Frameworks/LaunchServices.framework/Versions/A/LaunchServices"
 
+# START_IOSURFACE
+# IOSurface: the real implementation (src/frameworks/IOSurface). The surface is a named memory entry, so it
+# needs no IOKit, only CoreFoundation, Foundation and libSystem.
+IOS="${SRC}/src/frameworks/IOSurface"
+IOS_IMAGE="System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface"
+iosurface_objs=$(compile_component IOSurface "${IOS}" IOSurface_sources "-I${IOS}/include")
+mkdir -p "${STAGED_OVERLAY}/${IOS_IMAGE%/*}" "${OVERLAY}/${IOS_IMAGE%/*}"
+# shellcheck disable=SC2086
+ld64.lld ${LD_FLAGS} ${FW_VERSION_FLAGS} -dylib \
+	-install_name "/${IOS_IMAGE}" \
+	-o "${STAGED_OVERLAY}/${IOS_IMAGE}" \
+	${iosurface_objs} \
+	"${STAGED_OVERLAY}/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation" \
+	"${STAGED_OVERLAY}/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation" \
+	"${STAGED_OVERLAY}/usr/lib/libobjc.A.dylib" "${STAGED_OVERLAY}/usr/lib/libSystem.B.dylib"
+cp "${STAGED_OVERLAY}/${IOS_IMAGE}" "${OVERLAY}/${IOS_IMAGE}"
+# stage-gate.sh compares this reference with the overlay and the staged copy
+mkdir -p "${DARLING_BUILD_DIR}/stub-data"
+cp "${STAGED_OVERLAY}/${IOS_IMAGE}" "${DARLING_BUILD_DIR}/stub-data/IOSurface"
+# END_IOSURFACE
+
 echo "=== [4/4] AppKit ==="
 # Contract: AppKit is built from the cocotron gitlink recorded by the superproject, not from a
 # snapshot-restore gitlink. A mismatch must fail before a single source is compiled; otherwise the

@@ -26,7 +26,6 @@
 /System/Library/Frameworks/DiskArbitration.framework/Versions/A/DiskArbitration
 /System/Library/Frameworks/ForceFeedback.framework/Versions/A/ForceFeedback
 /System/Library/Frameworks/GameController.framework/Versions/A/GameController
-/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface
 /System/Library/Frameworks/MediaPlayer.framework/Versions/A/MediaPlayer
 /System/Library/Frameworks/Metal.framework/Versions/A/Metal
 /System/Library/Frameworks/MetalKit.framework/Versions/A/MetalKit

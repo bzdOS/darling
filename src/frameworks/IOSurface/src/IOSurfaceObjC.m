@@ -19,116 +19,183 @@
 
 #import <IOSurface/IOSurface.h>
 #import <IOSurface/IOSurfaceObjC.h>
-#import <IOSurface/IOSurfacePriv.h>
 #import <Foundation/Foundation.h>
-#import <IOKit/IOCFSerialize.h>
-#include <stdatomic.h>
+#include <pthread.h>
+#include <stdlib.h>
+#import "IOSurfaceInternal.h"
 
-static io_service_t g_surfaceService;
+extern id objc_initWeak(id *location, id value);
+extern id objc_loadWeakRetained(id *location);
+extern void objc_destroyWeak(id *location);
 
-typedef struct
+/* START_IOSURFACE_REGISTRY */
+/*
+ * IOSurfaceLookup finds the surfaces alive in this process. There is no system wide table without a kernel service; another
+ * process gets a surface through its mach port (global lookup by ID is deprecated on macOS for the same reason).
+ */
+typedef struct ios_registration {
+	struct ios_registration *next;
+	id surface;		/* weak */
+	uint32_t surface_id;
+} ios_registration;
+
+static pthread_mutex_t g_registryLock = PTHREAD_MUTEX_INITIALIZER;
+static ios_registration *g_registry;
+
+static ios_registration *ios_registry_add(id surface, uint32_t surface_id)
 {
-	struct _IOSurfaceObjectRetval* surface;
+	ios_registration *entry = calloc(1, sizeof(*entry));
+
+	if (entry == NULL)
+		return NULL;
+	entry->surface_id = surface_id;
+	objc_initWeak(&entry->surface, surface);
+
+	pthread_mutex_lock(&g_registryLock);
+	entry->next = g_registry;
+	g_registry = entry;
+	pthread_mutex_unlock(&g_registryLock);
+	return entry;
+}
+
+static void ios_registry_remove(ios_registration *entry)
+{
+	ios_registration **link;
+
+	if (entry == NULL)
+		return;
+	pthread_mutex_lock(&g_registryLock);
+	for (link = &g_registry; *link != NULL; link = &(*link)->next) {
+		if (*link == entry) {
+			*link = entry->next;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_registryLock);
+	objc_destroyWeak(&entry->surface);
+	free(entry);
+}
+
+/* +1, or nil */
+static id ios_registry_copy(uint32_t surface_id)
+{
+	ios_registration *entry;
+	id found = nil;
+
+	pthread_mutex_lock(&g_registryLock);
+	for (entry = g_registry; entry != NULL && found == nil; entry = entry->next) {
+		if (entry->surface_id == surface_id)
+			found = objc_loadWeakRetained(&entry->surface);
+	}
+	pthread_mutex_unlock(&g_registryLock);
+	return found;
+}
+/* END_IOSURFACE_REGISTRY */
+
+typedef struct {
+	mach_port_t entry;		/* one send right is held on it */
+	ios_header *shared;
+	ios_geometry geometry;		/* private, validated copy */
 	_Atomic int32_t localUseCount;
+	_Atomic int32_t lockCount;
+	ios_registration *registration;
 } ImplData;
+
+/* plane 0 of a surface without planes is the surface itself */
+static const ios_plane *ios_plane_at(const ImplData *impl, NSUInteger index)
+{
+	if (impl->geometry.plane_count == 0)
+		return index == 0 ? &impl->geometry.surface : NULL;
+	return index < impl->geometry.plane_count ? &impl->geometry.planes[index] : NULL;
+}
+
+static void *ios_pixels(const ImplData *impl, const ios_plane *plane)
+{
+	return (uint8_t *)impl->shared + impl->geometry.data_offset + plane->offset;
+}
 
 @implementation IOSurface
 
-+ (void)initialize
+/* START_IOSURFACE_LIFETIME */
+/* takes over the mapping and the send right; releases both when the object cannot be completed */
+- (instancetype)adoptEntry:(mach_port_t)entry header:(ios_header *)shared geometry:(const ios_geometry *)geometry
 {
-	if (self == [IOSurface self])
-	{
-		CFMutableDictionaryRef matching = IOServiceNameMatching("IOSurfaceRoot");
+	ImplData *impl = calloc(1, sizeof(*impl));
 
-		g_surfaceService = IOServiceGetMatchingService(kIOMasterPortDefault, matching);
-
-		CFRelease(matching);
-
-		if (!g_surfaceService)
-			NSLog(@"Cannot obtain IOSurfaceRoot!\n");
+	if (impl == NULL) {
+		ios_memory_destroy(entry, shared, geometry->total_size);
+		[self release];
+		return nil;
 	}
-}
-
-- (nullable instancetype)initWithResponse:(const void*)bytes length:(size_t)length
-{
-	ImplData* idata = (ImplData*) malloc(sizeof(ImplData));
-	idata->surface = malloc(length);
-	memcpy(idata->surface, bytes, length);
-
-	idata->localUseCount = 0;
-	self->_impl = idata;
-
+	impl->entry = entry;
+	impl->shared = shared;
+	impl->geometry = *geometry;
+	_impl = impl;
+	impl->registration = ios_registry_add(self, geometry->surface_id);
 	return self;
 }
 
 - (nullable instancetype)initWithProperties:(NSDictionary <IOSurfacePropertyKey, id> *)properties
 {
-	CFDataRef data = IOCFSerialize((CFTypeRef) properties, kIOCFSerializeToBinary);
-	uint8_t responseBuffer[3500];
+	ios_geometry geometry;
+	mach_port_t entry = MACH_PORT_NULL;
+	ios_header *shared = NULL;
 
-	const void* bytes = CFDataGetBytePtr(data);
-	size_t length = CFDataGetLength(data);
-	size_t responseLength = sizeof(responseBuffer);
-
-	kern_return_t ret = IOConnectCallMethod(g_surfaceService, kIOSurfaceMethodCreate, NULL, 0, bytes, length, NULL, 0, responseBuffer, &responseLength);
-	CFRelease(data);
-
-	if (ret != kIOSurfaceSuccess)
-	{
+	if (ios_geometry_from_properties((CFDictionaryRef)properties, &geometry))
+		shared = ios_memory_create(&geometry, &entry);
+	if (shared == NULL) {
 		[self release];
 		return nil;
 	}
+	return [self adoptEntry: entry header: shared geometry: &geometry];
+}
 
-	return [self initWithResponse: responseBuffer length: responseLength];
+- (nullable instancetype)initWithMachPort:(mach_port_t)port
+{
+	ios_geometry geometry;
+	ios_header *shared = ios_memory_import(port, &geometry);
+
+	if (shared == NULL) {
+		[self release];
+		return nil;
+	}
+	return [self adoptEntry: port header: shared geometry: &geometry];
 }
 
 - (nullable instancetype)initWithSurfaceID:(IOSurfaceID)surfaceID
 {
-	uint8_t responseBuffer[3500];
-	size_t responseLength = sizeof(responseBuffer);
+	id found = ios_registry_copy(surfaceID);
 
-	uint64_t scalar = surfaceID;
-	kern_return_t ret = IOConnectCallMethod(g_surfaceService, kIOSurfaceMethodLookupByID, &scalar, 1, NULL, 0, NULL, 0, responseBuffer, &responseLength);
-
-	if (ret != kIOSurfaceSuccess)
-	{
-		[self release];
-		return nil;
-	}
-
-	return [self initWithResponse: responseBuffer length: responseLength];
+	[self release];
+	return found;
 }
 
 - (void) dealloc
 {
-	ImplData* data = (ImplData*) _impl;
-	if (data != NULL)
+	ImplData* impl = (ImplData*) _impl;
+	if (impl != NULL)
 	{
-		if (data->surface != NULL)
-		{
-			IOConnectCallMethod(g_surfaceService, kIOSurfaceMethodRelease, NULL, 0, &data->surface->surfaceID, 1, NULL, 0, NULL, 0);
-
-			free(data->surface);
-		}
-
-		free(data);
+		ios_registry_remove(impl->registration);
+		if (atomic_load(&impl->localUseCount) > 0)
+			atomic_fetch_sub(&impl->shared->use_count, 1);
+		ios_memory_destroy(impl->entry, impl->shared, impl->geometry.total_size);
+		free(impl);
 	}
 	[super dealloc];
 }
+/* END_IOSURFACE_LIFETIME */
 
 - (NSUInteger) hash
 {
-	ImplData* data = (ImplData*) _impl;
-	return data->surface->surfaceID;
+	return ((ImplData*) _impl)->geometry.surface_id;
 }
 
 - (BOOL)isEqual:(id)object
 {
-	if (![object isKindOfClass: [self class]])
+	if (![object isKindOfClass: [IOSurface class]])
 		return NO;
 
-	IOSurface* that = (IOSurface*) object;
-	return ((ImplData*) self->_impl)->surface->surfaceID == ((ImplData*) that->_impl)->surface->surfaceID;
+	return [self surfaceID] == [(IOSurface*) object surfaceID];
 }
 
 - (CFTypeID) _cfTypeID
@@ -136,158 +203,287 @@ typedef struct
     return IOSurfaceGetTypeID();
 }
 
+- (IOSurfaceID) surfaceID
+{
+	return ((ImplData*) _impl)->geometry.surface_id;
+}
+
+/* a new send right on the memory entry, owned by the caller */
+- (mach_port_t) copyMachPort
+{
+	ImplData* impl = (ImplData*) _impl;
+
+	if (mach_port_mod_refs(mach_task_self(), impl->entry, MACH_PORT_RIGHT_SEND, 1) != KERN_SUCCESS)
+		return MACH_PORT_NULL;
+	return impl->entry;
+}
+
+/* START_IOSURFACE_GEOMETRY_ACCESSORS */
+- (NSInteger) allocationSize
+{
+	return ((ImplData*) _impl)->geometry.alloc_size;
+}
+
 - (NSInteger) width
 {
-	return [self widthOfPlaneAtIndex: 0];
+	return ((ImplData*) _impl)->geometry.surface.width;
 }
 
 - (NSInteger) height
 {
-	return [self heightOfPlaneAtIndex: 0];
+	return ((ImplData*) _impl)->geometry.surface.height;
 }
 
 - (void *) baseAddress
 {
-	return [self baseAddressOfPlaneAtIndex: 0];
+	ImplData* impl = (ImplData*) _impl;
+	return ios_pixels(impl, &impl->geometry.surface);
 }
 
 - (NSInteger) bytesPerRow
 {
-	return [self bytesPerRowOfPlaneAtIndex: 0];
+	return ((ImplData*) _impl)->geometry.surface.bytes_per_row;
 }
 
 - (NSInteger) bytesPerElement
 {
-	return [self bytesPerElementOfPlaneAtIndex: 0];
+	return ((ImplData*) _impl)->geometry.surface.bytes_per_element;
 }
 
 - (NSInteger) elementWidth
 {
-	return [self elementWidthOfPlaneAtIndex: 0];
+	return ((ImplData*) _impl)->geometry.surface.element_width;
 }
 
 - (NSInteger) elementHeight
 {
-	return [self elementHeightOfPlaneAtIndex: 0];
+	return ((ImplData*) _impl)->geometry.surface.element_height;
 }
 
 - (OSType) pixelFormat
 {
-	return ((ImplData*) _impl)->surface->pixelFormat;
+	return ((ImplData*) _impl)->geometry.pixel_format;
 }
 
 - (NSUInteger) planeCount
 {
-	return ((ImplData*) _impl)->surface->planeCount;
+	return ((ImplData*) _impl)->geometry.plane_count;
+}
+
+- (BOOL) allowsPixelSizeCasting
+{
+	return ((ImplData*) _impl)->geometry.allows_pixel_size_casting != 0;
 }
 
 - (NSInteger)widthOfPlaneAtIndex:(NSUInteger)planeIndex
 {
-	if (planeIndex >= [self planeCount])
-		return 0;
-
-	ImplData* data = (ImplData*) _impl;
-	return data->surface->planes[planeIndex].width;
+	const ios_plane *plane = ios_plane_at((ImplData*) _impl, planeIndex);
+	return plane != NULL ? plane->width : 0;
 }
 
 - (NSInteger)heightOfPlaneAtIndex:(NSUInteger)planeIndex
 {
-	if (planeIndex >= [self planeCount])
-		return 0;
-
-	ImplData* data = (ImplData*) _impl;
-	return data->surface->planes[planeIndex].height;
+	const ios_plane *plane = ios_plane_at((ImplData*) _impl, planeIndex);
+	return plane != NULL ? plane->height : 0;
 }
 
 - (NSInteger)bytesPerRowOfPlaneAtIndex:(NSUInteger)planeIndex
 {
-	if (planeIndex >= [self planeCount])
-		return 0;
-
-	ImplData* data = (ImplData*) _impl;
-	return data->surface->planes[planeIndex].bytesPerRow;
+	const ios_plane *plane = ios_plane_at((ImplData*) _impl, planeIndex);
+	return plane != NULL ? plane->bytes_per_row : 0;
 }
 
 - (NSInteger)bytesPerElementOfPlaneAtIndex:(NSUInteger)planeIndex
 {
-	if (planeIndex >= [self planeCount])
-		return 0;
-
-	ImplData* data = (ImplData*) _impl;
-	return data->surface->planes[planeIndex].bytesPerElement;
+	const ios_plane *plane = ios_plane_at((ImplData*) _impl, planeIndex);
+	return plane != NULL ? plane->bytes_per_element : 0;
 }
 
 - (NSInteger)elementWidthOfPlaneAtIndex:(NSUInteger)planeIndex
 {
-	return 1;
+	const ios_plane *plane = ios_plane_at((ImplData*) _impl, planeIndex);
+	return plane != NULL ? plane->element_width : 0;
 }
 
 - (NSInteger)elementHeightOfPlaneAtIndex:(NSUInteger)planeIndex
 {
-	return 1;
+	const ios_plane *plane = ios_plane_at((ImplData*) _impl, planeIndex);
+	return plane != NULL ? plane->element_height : 0;
 }
 
 - (void *)baseAddressOfPlaneAtIndex:(NSUInteger)planeIndex
 {
-	if (planeIndex >= [self planeCount])
-		return NULL;
+	ImplData* impl = (ImplData*) _impl;
+	const ios_plane *plane = ios_plane_at(impl, planeIndex);
+	return plane != NULL ? ios_pixels(impl, plane) : NULL;
+}
+/* END_IOSURFACE_GEOMETRY_ACCESSORS */
 
-	ImplData* data = (ImplData*) _impl;
-	return (void*)(data->surface->address + data->surface->planes[planeIndex].memoryOffset);
+/* START_IOSURFACE_VALUE_ACCESSORS */
+- (void)setAttachment:(id)anObject forKey:(NSString *)key
+{
+	CFDictionaryRef one;
+
+	if (key == nil)
+		return;
+	if (anObject == nil) {
+		[self removeAttachmentForKey: key];
+		return;
+	}
+	one = CFDictionaryCreate(kCFAllocatorDefault, (const void **)&key, (const void **)&anObject, 1,
+				 &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	if (one != NULL) {
+		ios_values_edit(((ImplData*) _impl)->shared, 0, NULL, one);
+		CFRelease(one);
+	}
 }
 
+- (nullable id)attachmentForKey:(NSString *)key
+{
+	CFDictionaryRef values;
+	id value = nil;
+
+	if (key == nil)
+		return nil;
+	values = ios_values_copy(((ImplData*) _impl)->shared);
+	if (values != NULL) {
+		value = [[(id)CFDictionaryGetValue(values, (CFStringRef)key) retain] autorelease];
+		CFRelease(values);
+	}
+	return value;
+}
+
+- (void)removeAttachmentForKey:(NSString *)key
+{
+	if (key != nil)
+		ios_values_edit(((ImplData*) _impl)->shared, 0, (CFStringRef)key, NULL);
+}
+
+/* adds to what is attached, as IOSurfaceSetValues does */
+- (void)setAllAttachments:(NSDictionary<NSString *, id> *)dict
+{
+	if (dict != nil)
+		ios_values_edit(((ImplData*) _impl)->shared, 0, NULL, (CFDictionaryRef)dict);
+}
+
+- (nullable NSDictionary<NSString *, id> *)allAttachments
+{
+	return [(id)ios_values_copy(((ImplData*) _impl)->shared) autorelease];
+}
+
+- (void)removeAllAttachments
+{
+	ios_values_edit(((ImplData*) _impl)->shared, 1, NULL, NULL);
+}
+/* END_IOSURFACE_VALUE_ACCESSORS */
+
+/* START_IOSURFACE_USE_AND_LOCK */
+/* the shared counter counts holders: it moves only when the local count leaves or reaches zero */
 - (void)incrementUseCount
 {
-	ImplData* data = (ImplData*) _impl;
-	if ((data->localUseCount++) == 0)
-	{
-		uint64_t scalar = data->surface->surfaceID;
-		IOConnectCallMethod(g_surfaceService, kIOSurfaceMethodIncrementUseCount, &scalar, 1, NULL, 0, NULL, 0, NULL, 0);
-	}
+	ImplData* impl = (ImplData*) _impl;
+	if (atomic_fetch_add(&impl->localUseCount, 1) == 0)
+		atomic_fetch_add(&impl->shared->use_count, 1);
 }
 
 - (void)decrementUseCount
 {
-	ImplData* data = (ImplData*) _impl;
-	if (--data->localUseCount == 0)
-	{
-		uint64_t scalar = data->surface->surfaceID;
-		IOConnectCallMethod(g_surfaceService, kIOSurfaceMethodDecrementUseCount, &scalar, 1, NULL, 0, NULL, 0, NULL, 0);
-	}
+	ImplData* impl = (ImplData*) _impl;
+	int32_t count = atomic_load(&impl->localUseCount);
+
+	do {
+		if (count <= 0)
+			return;
+	} while (!atomic_compare_exchange_weak(&impl->localUseCount, &count, count - 1));
+
+	if (count == 1)
+		atomic_fetch_sub(&impl->shared->use_count, 1);
 }
 
 - (int32_t) localUseCount
 {
-	ImplData* data = (ImplData*) _impl;
-	return data->localUseCount;
+	return atomic_load(&((ImplData*) _impl)->localUseCount);
 }
 
+- (BOOL) isInUse
+{
+	return atomic_load(&((ImplData*) _impl)->shared->use_count) > 0;
+}
+
+- (uint32_t) seed
+{
+	return atomic_load(&((ImplData*) _impl)->shared->seed);
+}
+
+/* The pixels are ordinary shared memory: there is nothing to page in or flush, only the pairing and the seed. */
 - (kern_return_t)lockWithOptions:(IOSurfaceLockOptions)options seed:(nullable uint32_t *)seed
 {
-	ImplData* data = (ImplData*) _impl;
-	struct _IOSurfaceLockUnlock args = {
-		.surfaceID = data->surface->surfaceID,
-		.options = options,
-	};
-	return IOConnectCallMethod(g_surfaceService, kIOSurfaceMethodLock, NULL, 0, &args, sizeof(args), NULL, 0, NULL, 0);
+	ImplData* impl = (ImplData*) _impl;
+
+	if (options & ~(kIOSurfaceLockReadOnly | kIOSurfaceLockAvoidSync))
+		return KERN_INVALID_ARGUMENT;
+	atomic_fetch_add(&impl->lockCount, 1);
+	if (seed != NULL)
+		*seed = atomic_load(&impl->shared->seed);
+	return KERN_SUCCESS;
 }
 
 - (kern_return_t)unlockWithOptions:(IOSurfaceLockOptions)options seed:(nullable uint32_t *)seed
 {
-	ImplData* data = (ImplData*) _impl;
-	struct _IOSurfaceLockUnlock args = {
-		.surfaceID = data->surface->surfaceID,
-		.options = options,
-	};
-	return IOConnectCallMethod(g_surfaceService, kIOSurfaceMethodUnlock, NULL, 0, &args, sizeof(args), NULL, 0, NULL, 0);
+	ImplData* impl = (ImplData*) _impl;
+	int32_t count = atomic_load(&impl->lockCount);
+	uint32_t value;
+
+	if (options & ~(kIOSurfaceLockReadOnly | kIOSurfaceLockAvoidSync))
+		return KERN_INVALID_ARGUMENT;
+	do {
+		if (count <= 0)
+			return KERN_FAILURE;
+	} while (!atomic_compare_exchange_weak(&impl->lockCount, &count, count - 1));
+
+	if (options & kIOSurfaceLockReadOnly)
+		value = atomic_load(&impl->shared->seed);
+	else
+		value = atomic_fetch_add(&impl->shared->seed, 1) + 1;
+	if (seed != NULL)
+		*seed = value;
+	return KERN_SUCCESS;
 }
 
-- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector {
-    return [NSMethodSignature signatureWithObjCTypes: "v@:"];
+/* memory is never purged; the state is recorded so that callers read back what they set */
+- (kern_return_t)setPurgeable:(IOSurfacePurgeabilityState)newState oldState:(IOSurfacePurgeabilityState * _Nullable)oldState
+{
+	ImplData* impl = (ImplData*) _impl;
+	uint32_t previous;
+
+	if (newState > kIOSurfacePurgeableKeepCurrent)
+		return KERN_INVALID_ARGUMENT;
+	if (newState == kIOSurfacePurgeableKeepCurrent)
+		previous = atomic_load(&impl->shared->purge_state);
+	else
+		previous = atomic_exchange(&impl->shared->purge_state, newState);
+	if (oldState != NULL)
+		*oldState = previous;
+	return KERN_SUCCESS;
+}
+/* END_IOSURFACE_USE_AND_LOCK */
+
+/* START_IOSURFACE_CODING */
++ (BOOL)supportsSecureCoding
+{
+	return YES;
 }
 
-- (void)forwardInvocation:(NSInvocation *)anInvocation {
-    NSLog(@"Stub called: %@ in %@", NSStringFromSelector([anInvocation selector]), [self class]);
+/* a send right cannot be put into an archive: a surface travels as a mach port or an XPC object */
+- (void)encodeWithCoder:(NSCoder *)coder
+{
 }
+
+- (nullable instancetype)initWithCoder:(NSCoder *)coder
+{
+	[self release];
+	return nil;
+}
+/* END_IOSURFACE_CODING */
 
 @end
