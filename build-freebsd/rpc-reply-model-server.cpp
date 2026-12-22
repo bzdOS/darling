@@ -1,0 +1,456 @@
+// The server half of rpc-reply-model-check. The code that routes replies is the server's own, cut out of
+// call.cpp and thread.cpp by rpc-own-reply-check.sh; Thread, Message and Server around it are stand-ins.
+// One thread receives the datagrams (a pushed reply is routed there at once), another runs the calls in order.
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <darlingserver/rpc-supplement.h>
+#include "rpc.h"
+#include "rpc-reply-model.h"
+
+static std::mutex modelMutex;
+static std::condition_variable modelChanged;
+static long datagramsSent;
+static long datagramsHandled;
+static long pushesHandled;
+static std::string serverLog;
+static bool parked;
+static bool parkedUntilPush;
+
+namespace DarlingServer {
+
+struct Address {
+	sockaddr_un address;
+	socklen_t length;
+};
+
+class Message {
+	std::vector<uint8_t> _data;
+	std::vector<int> _descriptors;
+	Address _address = {};
+	msghdr _header = {};
+
+public:
+	Message(size_t size = 0, size_t = 0): _data(size) {}
+	std::vector<uint8_t>& data() { return _data; }
+	std::vector<int>& descriptors() { return _descriptors; }
+	Address address() const { return _address; }
+	void setAddress(const Address& address) { _address = address; }
+	const msghdr& rawHeader() { _header.msg_name = &_address.address; return _header; }
+	void pushDescriptor(int descriptor) { _descriptors.push_back(descriptor); }
+	void replaceDescriptors(const std::vector<int>& descriptors) { _descriptors = descriptors; }
+	int extractDescriptorAtIndex(size_t index) {
+		if (index >= _descriptors.size()) {
+			return -1;
+		}
+		int descriptor = _descriptors[index];
+		_descriptors.erase(_descriptors.begin() + index);
+		return descriptor;
+	}
+};
+
+struct Log {
+	static constexpr char endLog = '\n';
+	bool keep;
+	Log& debug() { keep = false; return *this; }
+	Log& info() { keep = false; return *this; }
+	Log& warning() { keep = true; return *this; }
+	Log& error() { keep = true; return *this; }
+	Log& operator<<(const char* text) { if (keep) { serverLog += text; } return *this; }
+	Log& operator<<(char c) { if (keep) { serverLog += c; } return *this; }
+	template<class T> Log& operator<<(const T&) { return *this; }
+};
+static Log callLog;
+static Log rpcReplyLog;
+
+template<class... T> static void dsdiagRingEvent(T...) {}
+template<class... T> static void dsdiagRingEventRet(T...) {}
+static uint64_t dsdiagAddrHash(const sockaddr_un*) { return 0; }
+
+class Call;
+
+class Server {
+public:
+	int socket = -1;
+	static Server& sharedInstance() {
+		static Server server;
+		return server;
+	}
+	void sendMessage(Message&& message) {
+		Address to = message.address();
+		if (sendto(socket, message.data().data(), message.data().size(), 0, reinterpret_cast<sockaddr*>(&to.address), to.length) < 0) {
+			perror("model server: sendto");
+		}
+	}
+};
+
+static void dsAckPushReply(int descriptor) {
+	char byte = 1;
+	if (write(descriptor, &byte, 1) != 1) {
+		perror("model server: ack");
+	}
+	close(descriptor);
+}
+
+// the client of this model is this very process
+struct Process {
+	bool readMemory(uint64_t address, void* destination, size_t length) {
+		memcpy(destination, reinterpret_cast<const void*>(address), length);
+		return true;
+	}
+};
+
+struct Thread {
+	struct InterruptContext {
+		std::optional<Message> savedReply;
+		std::deque<Message> pushedReplies;
+		std::deque<Message> heldReplies;
+		std::shared_ptr<Call> interruptedCall;
+		bool suspendHandlerSeen = false;
+	};
+	// both spellings the server code has used for its records
+	struct Records: std::deque<InterruptContext> {
+		InterruptContext& top() { return back(); }
+		void pop() { pop_back(); }
+	};
+
+	std::shared_mutex _rwlock;
+	Records _interrupts;
+	size_t _runningLevel = 0;
+	size_t _waitingInterruptEnters = 0;
+	std::deque<Message> _pendingPushedReplies;
+	std::optional<Message> _pendingSavedReply;
+	std::deque<std::pair<std::shared_ptr<Call>, std::deque<Message>>> _unansweredExits;
+	std::deque<Message> _deferredReplies;
+	std::shared_ptr<Call> _pendingCall;
+	std::shared_ptr<Call> _activeCall;
+	bool _deferReplyForS2C = false;
+	bool _interruptedForSignal = false;
+	bool _suspendHandlerSeen = false;
+	bool _dead = false;
+	std::atomic<uint64_t> _callSeq{0};
+	int _tid = 1;
+	int _nstid = 1;
+	void* _dtapeThread = nullptr;
+
+	// the calls that arrived and have not been run yet
+	std::deque<std::shared_ptr<Call>> arrived;
+	bool running = false;
+	bool parkNextExit = false;
+
+	void setPendingCall(std::shared_ptr<Call> newPendingCall);
+	void makeCallActive(std::shared_ptr<Call> call);
+	void pushCallReply(std::shared_ptr<Call> expectedCall, Message&& reply);
+	InterruptContext* _interruptedRecordLocked(const std::shared_ptr<Call>& call);
+	std::deque<Message> _takeReturnedRepliesLocked(const Call* exit);
+	void _sendSavedReplyLocked(Message&& reply);
+	void _deactivateCallLocked(std::shared_ptr<Call> call) {
+		if (_activeCall == call) {
+			_activeCall = nullptr;
+		}
+	}
+};
+
+class Call {
+public:
+	enum class Number {
+		InterruptEnter = dserver_callnum_interrupt_enter,
+		InterruptExit = dserver_callnum_interrupt_exit,
+		ThreadSelfTrap = dserver_callnum_thread_self_trap,
+	};
+	class InterruptEnter;
+	class InterruptExit;
+
+	std::weak_ptr<Thread> _thread;
+	Address _replyAddress;
+	dserver_rpc_callhdr_t _header;
+
+	Call(std::shared_ptr<Thread> thread, Address address, dserver_rpc_callhdr_t* header): _thread(thread), _replyAddress(address), _header(*header) {}
+	virtual ~Call() {}
+	virtual Number number() const = 0;
+	virtual void processCall() = 0;
+	virtual void sendBasicReply(int resultCode) = 0;
+	static void sendReply(Message&& reply) { Server::sharedInstance().sendMessage(std::move(reply)); }
+
+	static std::shared_ptr<Call> routePush(std::shared_ptr<Thread> thread, Message& requestMessage) {
+		static Process processStandIn;
+		Process* process = &processStandIn;
+		const dserver_rpc_callhdr_t* header = reinterpret_cast<const dserver_rpc_callhdr_t*>(requestMessage.data().data());
+		if (header->number == dserver_callnum_push_reply) {
+#include "push_branch.inc"
+		return nullptr;
+	}
+};
+
+#include "interrupt_enter.inc"
+#include "interrupt_exit.inc"
+
+// stands for any ordinary call of the guest
+class TrapCall: public Call, public std::enable_shared_from_this<TrapCall> {
+public:
+	static bool holdNext;
+	static std::shared_ptr<TrapCall> held;
+
+	TrapCall(std::shared_ptr<Thread> thread, Address address, dserver_rpc_callhdr_t* header): Call(thread, address, header) {}
+	Number number() const override { return Number::ThreadSelfTrap; }
+	Message reply() {
+		Message message(sizeof(dserver_rpc_reply_thread_self_trap_t), 0);
+		auto replyStruct = reinterpret_cast<dserver_rpc_reply_thread_self_trap_t*>(message.data().data());
+		replyStruct->header.number = dserver_callnum_thread_self_trap;
+		replyStruct->header.code = 0;
+		replyStruct->body.port_name = 1234;
+		message.setAddress(_replyAddress);
+		return message;
+	}
+	void sendBasicReply(int) override {
+		if (auto thread = _thread.lock()) {
+			thread->pushCallReply(shared_from_this(), reply());
+		}
+	}
+	void processCall() override {
+		{
+			std::unique_lock lock(modelMutex);
+			if (holdNext) {
+				holdNext = false;
+				held = shared_from_this();
+				return;
+			}
+		}
+		sendBasicReply(0);
+	}
+};
+bool TrapCall::holdNext = false;
+std::shared_ptr<TrapCall> TrapCall::held;
+
+static std::shared_ptr<Thread> guest;
+
+static bool dtape_thread_wait_while_user_suspended_exit(void*) {
+	std::unique_lock lock(modelMutex);
+	const long before = pushesHandled;
+	parked = true;
+	modelChanged.notify_all();
+	parkedUntilPush = modelChanged.wait_for(lock, std::chrono::seconds(MODEL_PATIENCE), [&] { return pushesHandled > before; });
+	// the park goes on for a while after the push: a server that answers it at once lets the client read the
+	// same reply again and again
+	lock.unlock();
+	std::this_thread::sleep_for(std::chrono::milliseconds(200));
+	return true;
+}
+static void dtape_thread_sigexc_exit(void*) {}
+
+void Thread::setPendingCall(std::shared_ptr<Call> newPendingCall) {
+	std::unique_lock lock(_rwlock);
+	if (!_pendingCall) {
+		_pendingCall = newPendingCall;
+	}
+#include "pending_call.inc"
+	std::unique_lock model(modelMutex);
+	arrived.push_back(newPendingCall);
+	modelChanged.notify_all();
+}
+
+// what the server does before it runs a call: the record of an interrupt_enter is in place first
+void Thread::makeCallActive(std::shared_ptr<Call> call) {
+	std::unique_lock lock(_rwlock);
+	if (call->number() == Call::Number::InterruptEnter) {
+		_interrupts.push_back({});
+		_interrupts.back().interruptedCall = _activeCall;
+		if (parkNextExit) {
+			parkNextExit = false;
+			_interrupts.back().suspendHandlerSeen = true;
+			_suspendHandlerSeen = true;
+		}
+		_runningLevel = _interrupts.size();
+	}
+	_activeCall = call;
+	{
+		std::unique_lock model(modelMutex);
+		_pendingCall = arrived.empty() ? nullptr : arrived.front();
+	}
+#include "make_active.inc"
+}
+
+#include "push_call_reply.inc"
+#include "record.inc"
+#include "returned.inc"
+
+}
+
+using namespace DarlingServer;
+
+#include "interrupt_exit_process.inc"
+
+void DarlingServer::Call::InterruptEnter::processCall() {
+	// an earlier server kept a reply pushed while this call was pending aside until here
+	if (auto thread = _thread.lock()) {
+		std::unique_lock lock(thread->_rwlock);
+		if (thread->_pendingSavedReply && !thread->_interrupts.empty()) {
+			if (thread->_interrupts.back().savedReply) {
+				serverLog += "a pending saved reply would overwrite the saved one\n";
+			}
+			thread->_interrupts.back().savedReply = std::move(*thread->_pendingSavedReply);
+			thread->_pendingSavedReply = std::nullopt;
+		}
+	}
+	_sendReply(0);
+}
+
+static void receiveCalls() {
+	auto& server = Server::sharedInstance();
+	for (;;) {
+		Message request(4096, 0);
+		Address from = {};
+		union {
+			cmsghdr header;
+			char space[CMSG_SPACE(sizeof(int) * 4)];
+		} control;
+		iovec data = { request.data().data(), request.data().size() };
+		msghdr message = {};
+		message.msg_name = &from.address;
+		message.msg_namelen = sizeof(from.address);
+		message.msg_iov = &data;
+		message.msg_iovlen = 1;
+		message.msg_control = control.space;
+		message.msg_controllen = sizeof(control.space);
+		ssize_t length = recvmsg(server.socket, &message, 0);
+		if (length < 0) {
+			return;
+		}
+		from.length = message.msg_namelen;
+		request.setAddress(from);
+		request.data().resize(length);
+		for (cmsghdr* cmsg = CMSG_FIRSTHDR(&message); cmsg; cmsg = CMSG_NXTHDR(&message, cmsg)) {
+			if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+				int descriptor;
+				memcpy(&descriptor, CMSG_DATA(cmsg), sizeof(descriptor));
+				request.pushDescriptor(descriptor);
+			}
+		}
+
+		auto header = reinterpret_cast<dserver_rpc_callhdr_t*>(request.data().data());
+		bool push = header->number == dserver_callnum_push_reply;
+		std::shared_ptr<Call> call;
+		if (push) {
+			Call::routePush(guest, request);
+		} else if (header->number == dserver_callnum_interrupt_enter) {
+			call = std::make_shared<Call::InterruptEnter>(guest, reinterpret_cast<dserver_rpc_call_interrupt_enter_t*>(header), std::move(request));
+		} else if (header->number == dserver_callnum_interrupt_exit) {
+			call = std::make_shared<Call::InterruptExit>(guest, reinterpret_cast<dserver_rpc_call_interrupt_exit_t*>(header), std::move(request));
+		} else {
+			call = std::make_shared<TrapCall>(guest, request.address(), header);
+		}
+		if (call) {
+			guest->setPendingCall(call);
+		}
+
+		std::unique_lock lock(modelMutex);
+		++datagramsHandled;
+		if (push) {
+			++pushesHandled;
+		}
+		modelChanged.notify_all();
+	}
+}
+
+static void runCalls() {
+	for (;;) {
+		std::shared_ptr<Call> call;
+		{
+			std::unique_lock lock(modelMutex);
+			modelChanged.wait(lock, [] { return !guest->arrived.empty(); });
+			call = guest->arrived.front();
+			guest->arrived.pop_front();
+			guest->running = true;
+		}
+		guest->makeCallActive(call);
+		call->processCall();
+		std::unique_lock lock(modelMutex);
+		guest->running = false;
+		modelChanged.notify_all();
+	}
+}
+
+extern "C" void model_server_start(int socket) {
+	guest = std::make_shared<Thread>();
+	Server::sharedInstance().socket = socket;
+	std::thread(receiveCalls).detach();
+	std::thread(runCalls).detach();
+}
+
+extern "C" void model_server_sent(void) {
+	std::unique_lock lock(modelMutex);
+	++datagramsSent;
+}
+
+extern "C" int model_server_settle(void) {
+	std::unique_lock lock(modelMutex);
+	return modelChanged.wait_for(lock, std::chrono::seconds(MODEL_PATIENCE), [] {
+		return datagramsHandled >= datagramsSent && guest->arrived.empty() && !guest->running;
+	});
+}
+
+extern "C" void model_server_hold_trap(void) {
+	std::unique_lock lock(modelMutex);
+	TrapCall::holdNext = true;
+}
+
+static std::shared_ptr<TrapCall> heldTrap() {
+	model_server_settle();
+	std::unique_lock lock(modelMutex);
+	auto call = TrapCall::held;
+	TrapCall::held = nullptr;
+	if (!call) {
+		serverLog += "no unanswered thread_self_trap\n";
+	}
+	return call;
+}
+
+extern "C" void model_server_answer_trap(void) {
+	if (auto call = heldTrap()) {
+		call->sendBasicReply(0);
+	}
+}
+
+extern "C" void model_server_leak_trap(void) {
+	if (auto call = heldTrap()) {
+		Server::sharedInstance().sendMessage(call->reply());
+	}
+}
+
+extern "C" void model_server_park_next_exit(void) {
+	model_server_settle();
+	std::unique_lock lock(guest->_rwlock);
+	guest->parkNextExit = true;
+}
+
+extern "C" int model_server_wait_parked(void) {
+	std::unique_lock lock(modelMutex);
+	return modelChanged.wait_for(lock, std::chrono::seconds(MODEL_PATIENCE), [] { return parked; });
+}
+
+extern "C" int model_server_parked_until_push(void) {
+	std::unique_lock lock(modelMutex);
+	return parkedUntilPush;
+}
+
+extern "C" const char* model_server_log(void) {
+	return serverLog.c_str();
+}
