@@ -22,7 +22,6 @@
 /System/Library/Frameworks/CoreMedia.framework/Versions/A/CoreMedia
 /System/Library/Frameworks/CoreMediaIO.framework/Versions/A/CoreMediaIO
 /System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices
-/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo
 /System/Library/Frameworks/DiskArbitration.framework/Versions/A/DiskArbitration
 /System/Library/Frameworks/ForceFeedback.framework/Versions/A/ForceFeedback
 /System/Library/Frameworks/GameController.framework/Versions/A/GameController

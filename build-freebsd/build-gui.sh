@@ -443,6 +443,35 @@ mkdir -p "${DARLING_BUILD_DIR}/stub-data"
 cp "${STAGED_OVERLAY}/${IOS_IMAGE}" "${DARLING_BUILD_DIR}/stub-data/IOSurface"
 # END_IOSURFACE
 
+# START_COREVIDEO
+# CoreVideo: the real implementation (src/frameworks/CoreVideo): display links that call back on a thread of
+# their own, pixel buffers over IOSurface. CVDisplayLink.h includes the ApplicationServices umbrella, hence
+# the long include list.
+CV="${SRC}/src/frameworks/CoreVideo"
+CV_IMAGE="System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo"
+AS="${SRC}/src/frameworks/ApplicationServices"
+CV_FLAGS="-I${CV}/include -I${IOS}/include -I${AS}/include -I${AS}/ATS/include -I${AS}/ColorSyncLegacy/include"
+CV_FLAGS="${CV_FLAGS} -I${AS}/HIServices/include -I${AS}/LangAnalysis/include -I${AS}/PrintCore/include"
+CV_FLAGS="${CV_FLAGS} -I${AS}/QD/include -I${AS}/SpeechSynthesis/include -I${SRC}/src/frameworks/ColorSync/include"
+CV_FLAGS="${CV_FLAGS} -I${SRC}/src/frameworks/CoreServices/include -I${SRC}/src/frameworks/ImageIO/include"
+CV_FLAGS="${CV_FLAGS} -I${SRC}/src/frameworks/OpenGL/include -I${COCOTRON}/CoreText/include"
+CV_FLAGS="${CV_FLAGS} -I${COCOTRON}/CoreGraphics/include -I${SRC}/src/freebsd-shims/missing-headers"
+corevideo_objs=$(compile_component CoreVideo "${CV}" CoreVideo_sources "${CV_FLAGS}")
+mkdir -p "${STAGED_OVERLAY}/${CV_IMAGE%/*}" "${OVERLAY}/${CV_IMAGE%/*}"
+# shellcheck disable=SC2086
+ld64.lld ${LD_FLAGS} ${FW_VERSION_FLAGS} -dylib \
+	-install_name "/${CV_IMAGE}" \
+	-o "${STAGED_OVERLAY}/${CV_IMAGE}" \
+	${corevideo_objs} \
+	"${STAGED_OVERLAY}/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation" \
+	"${STAGED_OVERLAY}/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation" \
+	"${STAGED_OVERLAY}/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics" \
+	"${STAGED_OVERLAY}/${IOS_IMAGE}" \
+	"${STAGED_OVERLAY}/usr/lib/libobjc.A.dylib" "${STAGED_OVERLAY}/usr/lib/libSystem.B.dylib"
+cp "${STAGED_OVERLAY}/${CV_IMAGE}" "${OVERLAY}/${CV_IMAGE}"
+cp "${STAGED_OVERLAY}/${CV_IMAGE}" "${DARLING_BUILD_DIR}/stub-data/CoreVideo"
+# END_COREVIDEO
+
 echo "=== [4/4] AppKit ==="
 # Contract: AppKit is built from the cocotron gitlink recorded by the superproject, not from a
 # snapshot-restore gitlink. A mismatch must fail before a single source is compiled; otherwise the

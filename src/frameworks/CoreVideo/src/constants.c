@@ -32,3 +32,33 @@ const CFStringRef kCVPixelBufferMetalCompatibilityKey = CFSTR("MetalCompatibilit
 const CFStringRef kCVPixelBufferBytesPerRowAlignmentKey = CFSTR("BytesPerRowAlignment");
 const CFStringRef kCVPixelBufferHeightKey = CFSTR("Height");
 const CFStringRef kCVPixelBufferWidthKey = CFSTR("Width");
+
+/* START_CVIMAGEBUFFER_COLOUR_AND_APERTURE_KEYS */
+const CFStringRef kCVImageBufferCleanApertureKey = CFSTR("CVCleanAperture");
+const CFStringRef kCVImageBufferCleanApertureWidthKey = CFSTR("Width");
+const CFStringRef kCVImageBufferCleanApertureHeightKey = CFSTR("Height");
+const CFStringRef kCVImageBufferCleanApertureHorizontalOffsetKey = CFSTR("HorizontalOffset");
+const CFStringRef kCVImageBufferCleanApertureVerticalOffsetKey = CFSTR("VerticalOffset");
+
+const CFStringRef kCVImageBufferAmbientViewingEnvironmentKey = CFSTR("AmbientViewingEnvironment");
+const CFStringRef kCVImageBufferContentLightLevelInfoKey = CFSTR("ContentLightLevelInfo");
+const CFStringRef kCVImageBufferMasteringDisplayColorVolumeKey = CFSTR("MasteringDisplayColorVolume");
+
+const CFStringRef kCVImageBufferColorPrimaries_DCI_P3 = CFSTR("DCI_P3");
+const CFStringRef kCVImageBufferColorPrimaries_P3_D65 = CFSTR("P3_D65");
+const CFStringRef kCVImageBufferColorPrimaries_ITU_R_2020 = CFSTR("ITU_R_2020");
+
+const CFStringRef kCVImageBufferYCbCrMatrix_ITU_R_2020 = CFSTR("ITU_R_2020");
+
+const CFStringRef kCVImageBufferTransferFunction_ITU_R_2020 = CFSTR("ITU_R_2020");
+const CFStringRef kCVImageBufferTransferFunction_ITU_R_2100_HLG = CFSTR("ITU_R_2100_HLG");
+const CFStringRef kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ = CFSTR("SMPTE_ST_2084_PQ");
+const CFStringRef kCVImageBufferTransferFunction_SMPTE_ST_428_1 = CFSTR("SMPTE_ST_428_1");
+const CFStringRef kCVImageBufferTransferFunction_Linear = CFSTR("Linear");
+const CFStringRef kCVImageBufferTransferFunction_sRGB = CFSTR("IEC_sRGB");
+
+const CFStringRef kCVPixelBufferPoolAllocationThresholdKey = CFSTR("kCVPixelBufferPoolAllocationThresholdKey");
+const CFStringRef kCVPixelFormatComponentRange = CFSTR("ComponentRange");
+const CFStringRef kCVPixelFormatComponentRange_FullRange = CFSTR("FullRange");
+const CFStringRef kCVPixelFormatComponentRange_VideoRange = CFSTR("VideoRange");
+/* END_CVIMAGEBUFFER_COLOUR_AND_APERTURE_KEYS */

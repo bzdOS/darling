@@ -14,20 +14,29 @@ generate_sdk_framework(CoreVideo
     HEADER "include/CoreVideo"
 )
 
+# START_COREVIDEO_SOURCES
+# build-freebsd/build-gui.sh reads this list too
+set(CoreVideo_sources
+    src/constants.c
+    src/CVDisplayLink.m
+    src/CVPixelBuffer.m
+)
+# END_COREVIDEO_SOURCES
+
 add_framework(CoreVideo
     FAT
     CURRENT_VERSION
     VERSION ${FRAMEWORK_VERSION}
 
     SOURCES
-	    src/constants.c
-	    src/stubs.c
-        src/CVDisplayLink.mm
+        ${CoreVideo_sources}
 
     DEPENDENCIES
         system
+        objc
         Foundation
+        CoreFoundation
         CoreGraphics
-        cxx
+        IOSurface
 )
 
