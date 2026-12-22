@@ -1,0 +1,16 @@
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c	2026-12-23 00:26:14.773539585 +0300
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c	2026-12-23 00:26:14.816568737 +0300
+@@ -405,6 +405,13 @@
+ 			if (!(sig_flags[linux_signum] & LINUX_SA_NODEFER))
+ 				set |= (1ull << (linux_signum-1));
+ 
++// START_SIGEXC_KEEP_INTERRUPTED_MASK
++			// sa_mask is added to the mask that was in force where the signal arrived, it does not
++			// replace it: a handler interrupted by this one keeps its own signal blocked, or two
++			// signals sent in turn nest without limit until the stack runs out.
++			set |= ctxt->uc_sigmask;
++// END_SIGEXC_KEEP_INTERRUPTED_MASK
++
+ 			LINUX_SYSCALL(__NR_rt_sigprocmask, 2 /* LINUX_SIG_SETMASK */,
+ 				&set, NULL, sizeof(linux_sigset_t));
+ 

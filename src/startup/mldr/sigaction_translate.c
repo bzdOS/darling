@@ -355,6 +355,45 @@ sat_freebsd_signo_to_linux(int native_signo)
     return 0;
 }
 
+/* START_SIGSET_TO_LINUX
+ * purpose:  A native signal set as the guest's 8-byte linux_sigset_t (bit
+ *           ls-1 is Linux signal ls). Only 1..31 have a counterpart.
+ * sideEffects: none; async-signal-safe. */
+static uint64_t
+sat_sigset_to_linux(const sigset_t *native)
+{
+    uint64_t mask = 0;
+
+    for (int ls = 1; ls <= 31; ls++) {
+        int ns = sat_linux_signo_to_freebsd(ls);
+        if (ns > 0 && sigismember(native, ns) == 1)
+            mask |= (1ULL << (ls - 1));
+    }
+    return mask;
+}
+/* END_SIGSET_TO_LINUX */
+
+/* START_INTERRUPTED_MASK_TO_LINUX
+ * purpose:  The mask the guest had where the signal interrupted it, written
+ *           to the uc_sigmask it reads.
+ * contract: SIGILL and SIGSYS are left out. They are blocked in the native
+ *           context whenever the signal landed inside mldr's own trap handler;
+ *           the guest never asked for that, and a guest handler that blocked
+ *           them could not make a syscall. */
+static void
+sat_interrupted_mask_to_linux(const ucontext_t *native, struct linux_ucontext_compat *out)
+{
+    sigset_t set = native->uc_sigmask;
+    uint64_t mask;
+
+    sigdelset(&set, SIGILL);
+    sigdelset(&set, SIGSYS);
+    mask = sat_sigset_to_linux(&set);
+    _Static_assert(sizeof(mask) == sizeof(out->uc_sigmask), "linux_sigset_t is 8 bytes");
+    memcpy(out->uc_sigmask, &mask, sizeof(mask));
+}
+/* END_INTERRUPTED_MASK_TO_LINUX */
+
 typedef void (*sat_guest_handler_t)(int, struct linux_siginfo_compat *, void *);
 
 struct sat_guest_call {
@@ -906,6 +945,7 @@ sat_guest_handler_trampoline(int native_signo, siginfo_t *native_info,
 
     mldr_siginfo_freebsd_to_linux(native_info, linux_signo, &linfo);
     mldr_ucontext_freebsd_to_linux((const ucontext_t *)native_uctx, &luctx);
+    sat_interrupted_mask_to_linux((const ucontext_t *)native_uctx, &luctx);
 
     /* Never run the guest handler on mldr's signal stack: switch to the guest's. */
     struct sat_guest_call call = { (sat_guest_handler_t)handler, linux_signo, &linfo, &luctx };
@@ -1419,12 +1459,7 @@ mldr_sys_rt_sigaction(int linux_signo, const void *act, void *oldact,
         wire_old->lsa_handler = (void *)native_old.sa_handler;
         wire_old->sa_flags = sat_flags_native_to_linux(native_old.sa_flags);
 
-        wire_old->sa_mask = 0;
-        for (int ls = 1; ls <= 31; ls++) {
-            int ns = sat_linux_signo_to_freebsd(ls);
-            if (ns > 0 && sigismember(&native_old.sa_mask, ns))
-                wire_old->sa_mask |= (1ULL << (ls - 1));
-        }
+        wire_old->sa_mask = sat_sigset_to_linux(&native_old.sa_mask);
 
         /* FreeBSD's sigaction(2) has no sa_restorer field to read this
          * back from at all (SPEC §7 step 5) — the only source of truth is

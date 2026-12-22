@@ -174,29 +174,13 @@ struct linux_ucontext_compat {
     struct linux_stack_compat      uc_stack;
     struct linux_mcontext_compat   uc_mcontext;
     /*
-     * uc_sigmask: intentionally left as raw zeroed bytes, NOT translated.
-     *
-     * Rationale (per task spec): translating a signal mask between Linux's
-     * and FreeBSD's signal-number spaces requires the same
-     * mldr_linux_signo_to_freebsd()-style per-bit table that already exists
-     * in freebsd_syscall_trap.c (see mldr_linux_signo_to_freebsd(),
-     * freebsd_syscall_trap.c:319-341) plus its inverse. Duplicating that
-     * table here would create two sources of truth for the same mapping.
-     * The caller (whoever owns signal delivery / rt_sigaction /
-     * rt_sigprocmask emulation) is responsible for populating/consuming the
-     * mask using the existing table; this converter only moves register
-     * state.
-     *
-     * Sized as a raw byte array (not `linux_sigset_t`, a guest type we do
-     * not include) matching the Linux x86-64 kernel sigset_t ABI, which is a
-     * 64-bit (8-byte) bitmask on x86-64 (NOT glibc's 128-byte userspace
-     * sigset_t — the ucontext installed by the *kernel* on the signal frame
-     * uses the kernel's __kernel_sigset_t, 8 bytes on x86-64/64 signals).
-     * UNVERIFIED: this project has not confirmed against a live Linux
-     * x86-64 kernel header that the kernel-frame uc_sigmask is exactly 8
-     * bytes here rather than glibc's wider __NSIG_WORDS*8 (a debugger
-     * dumping the actual struct captured at signal delivery would settle
-     * it) — flagged in the task report as a known uncertainty.
+     * uc_sigmask: the kernel-frame linux_sigset_t, 8 bytes on x86-64 (not the
+     * 128-byte userspace sigset_t). mldr_ucontext_freebsd_to_linux() moves
+     * register state only and zeroes it; whoever delivers the signal fills it
+     * from the native context with the signal-number table it owns
+     * (sigaction_translate.c, sat_interrupted_mask_to_linux()). The guest
+     * computes the mask of its own handler from it, so a delivery path that
+     * leaves it zero lets a nested handler unblock what it interrupted.
      */
     unsigned char uc_sigmask[8];
 };

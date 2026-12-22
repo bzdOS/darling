@@ -99,7 +99,7 @@ mldr_ucontext_freebsd_to_linux(const ucontext_t *native,
      * the consequence (a handler reading FPU state sees none). */
     out->uc_mcontext.fpregs = (struct linux_fpstate_compat *)0;
 
-    /* uc_sigmask: intentionally left zeroed — see the struct
+    /* uc_sigmask: filled by the delivery path — see the struct
      * linux_ucontext_compat.uc_sigmask comment in linux_ucontext.h. */
 }
 
