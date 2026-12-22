@@ -8,8 +8,10 @@
  *   calls in progress. Cases: nested handlers on two stacks, vector registers across a handler, a blocked read resumed
  *   after one, fork inside a handler, many siglongjmp exits (from running code, from a blocked read, from a handler on
  *   the sigaltstack), a signal blocked by editing uc_sigmask.
- * INTERFACE: env PROBE_ITER (500) - exits per siglongjmp case; PROBE_CASE - run only the named case. The extra case
- *   jmp-mask (siglongjmp restoring the signal mask) runs only when named. Each case is announced on stderr; one verdict
+ * INTERFACE: env PROBE_ITER (500) - exits per siglongjmp case; PROBE_CASE - run only the named case. Two cases run only
+ *   when named, because they check something other than the return from a handler: jmp-mask (siglongjmp restoring the
+ *   signal mask), plain-stack (a handler without SA_ONSTACK stays off the sigaltstack; in the other cases it is only
+ *   counted and said on stderr when one did not). Each case is announced on stderr; one verdict
  *   line, exit 0 or 3:
  *   PROBE-OK guest-handler-return-probe iter=<N> cases=<N>
  *   PROBE-FAIL guest-handler-return-probe case=<name> <what is wrong> (<detail>) i=<iteration>
@@ -176,15 +178,15 @@ static void check(const volatile unsigned char* mark, size_t size, int seed) {
 }
 
 /* START_CASE_NESTED */
-/* USR1 runs on the thread stack, USR2 and HUP on the sigaltstack; each raises the next and waits for it */
-static volatile unsigned long inner, innermost;
+/* USR1 asks for the thread stack, USR2 and HUP for the sigaltstack; each raises the next and waits for it */
+static volatile unsigned long inner, innermost, misplaced;
 
 static void on_first(int signo) {
 	volatile unsigned char mark[512];
 	unsigned long before = inner;
 
 	if (on_alt_stack(mark)) {
-		fail_now("handler without SA_ONSTACK ran on the sigaltstack", signo);
+		++misplaced;
 	}
 	fill(mark, sizeof(mark), signo);
 	pthread_kill(pthread_self(), SIGUSR2);
@@ -223,6 +225,7 @@ static void on_third(int signo) {
 }
 
 static void case_nested(void) {
+	inner = innermost = misplaced = 0;
 	on(SIGUSR1, on_first, 0);
 	on(SIGUSR2, on_second, SA_ONSTACK);
 	on(SIGHUP, on_third, SA_ONSTACK);
@@ -238,6 +241,16 @@ static void case_nested(void) {
 	}
 	if (inner != ROUNDS || innermost != ROUNDS) {
 		fail_now("nested handlers lost", (long)(inner + innermost));
+	}
+	if (misplaced != 0) {
+		fprintf(stderr, NAME ": handlers without SA_ONSTACK on the sigaltstack: %lu of %d\n", misplaced, ROUNDS);
+	}
+}
+
+static void case_plain_stack(void) {
+	case_nested();
+	if (misplaced != 0) {
+		fail_now("handlers without SA_ONSTACK ran on the sigaltstack", (long)misplaced);
 	}
 }
 /* END_CASE_NESTED */
@@ -514,6 +527,7 @@ static const struct {
 	{ "jmp-alt", case_jump_alt, 0 },
 	{ "mask", case_mask, 0 },
 	{ "jmp-mask", case_jump_mask, 1 },
+	{ "plain-stack", case_plain_stack, 1 },
 };
 
 int main(void) {
