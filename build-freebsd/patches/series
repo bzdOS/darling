@@ -261,3 +261,11 @@ libplatform libplatform-no-unlock-slot-probe.patch
 # si_status, fsetxattr no flags, listxattr and removexattr the guest path instead of the expanded one.
 # Needs a loader that dispatches these calls.
 xnu xnu-guest-syscall-wrapper-args.patch
+# darlingserver-shared-memory-lifetime.patch: The server recorded every shared mapping it made and kept the object's
+# descriptor open for as long as the record lived, but a guest ends a mapping with a plain system call, so the memory of
+# a destroyed region stayed allocated until the task exited, and a stale record could make a later memory entry or
+# remap use an object that was no longer at that address. A record no longer keeps the descriptor open: it stays open
+# while a memory entry holds it or the link count of the object says that something maps it, and a record is used only
+# after the kernel's map of the task confirms it. Nothing is added to the guest's unmap path.
+# Applies after darlingserver-guest-memory.patch.
+darlingserver darlingserver-shared-memory-lifetime.patch

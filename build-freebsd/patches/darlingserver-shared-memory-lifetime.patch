@@ -1,0 +1,623 @@
+diff --git a/duct-tape/include/darlingserver/duct-tape/hooks.h b/duct-tape/include/darlingserver/duct-tape/hooks.h
+index fcd3a62..d2e3b76 100644
+--- a/duct-tape/include/darlingserver/duct-tape/hooks.h
++++ b/duct-tape/include/darlingserver/duct-tape/hooks.h
+@@ -57,6 +57,8 @@ typedef dtape_task_t* (*dtape_hook_task_lookup_f)(int id, bool id_is_nsid, bool
+ typedef dtape_task_t* (*dtape_hook_task_lookup_eternal_f)(dtape_eternal_id_t eid, bool retain);
+ typedef void (*dtape_hook_task_get_memory_info_f)(void* task_context, dtape_memory_info_t* memory_info);
+ typedef bool (*dtape_hook_task_get_memory_region_info_f)(void* task_context, uintptr_t address, dtape_memory_region_info_t* memory_region_info);
++// how many bytes of the range are a shared mapping of a shm object at the object offsets that start at `offset`
++typedef size_t (*dtape_hook_task_shared_memory_bytes_f)(void* task_context, uintptr_t address, size_t length, uint64_t offset);
+ typedef uintptr_t (*dtape_hook_task_allocate_pages_f)(void* task_context, size_t page_count, int protection, uintptr_t address_hint, dtape_memory_flags_t flags);
+ typedef int (*dtape_hook_task_free_pages_f)(void* task_context, uintptr_t address, size_t page_count);
+ typedef uintptr_t (*dtape_hook_task_map_file_f)(void* task_context, int fd, size_t page_count, int protection, uintptr_t address_hint, size_t page_offset, dtape_memory_flags_t flags);
+@@ -110,6 +112,7 @@ typedef struct dtape_hooks {
+ 	dtape_hook_task_lookup_eternal_f task_lookup_eternal;
+ 	dtape_hook_task_get_memory_info_f task_get_memory_info;
+ 	dtape_hook_task_get_memory_region_info_f task_get_memory_region_info;
++	dtape_hook_task_shared_memory_bytes_f task_shared_memory_bytes;
+ 	dtape_hook_task_allocate_pages_f task_allocate_pages;
+ 	dtape_hook_task_free_pages_f task_free_pages;
+ 	dtape_hook_task_map_file_f task_map_file;
+diff --git a/duct-tape/internal-include/darlingserver/duct-tape/memory.h b/duct-tape/internal-include/darlingserver/duct-tape/memory.h
+index 11ebb41..09f94ae 100644
+--- a/duct-tape/internal-include/darlingserver/duct-tape/memory.h
++++ b/duct-tape/internal-include/darlingserver/duct-tape/memory.h
+@@ -4,6 +4,7 @@
+ #include <stdint.h>
+ #include <mach/vm_types.h>
+ #include <os/refcnt.h>
++#include <sys/queue.h>
+ #include <sys/tree.h>
+ 
+ #include <darlingserver/duct-tape/locks.h>
+@@ -11,9 +12,15 @@
+ struct dtape_task;
+ 
+ typedef struct dtape_map_shared_descriptor {
++	// holders and recorded mappings: keeps this structure
+ 	os_refcnt_t refcount;
++	// memory entries and operations in progress: they need the memfd whatever is mapped
++	uint32_t holders;
++	// -1 once it has no holder and no mapping of the object is left; never reopened
+ 	int memfd;
+ 	uint64_t size;
++	// queued exactly while holders == 0 and memfd >= 0
++	TAILQ_ENTRY(dtape_map_shared_descriptor) unheld_link;
+ } dtape_map_shared_descriptor_t;
+ 
+ typedef struct dtape_map_shared_entry {
+diff --git a/duct-tape/src/freebsd_compat.c b/duct-tape/src/freebsd_compat.c
+index 2027535..02f3606 100644
+--- a/duct-tape/src/freebsd_compat.c
++++ b/duct-tape/src/freebsd_compat.c
+@@ -36,3 +36,15 @@ int memfd_create(const char *name, unsigned int flags)
+     }
+     return fd;
+ }
++
++/* START_SHM_UNMAPPED */
++/* A POSIX shared memory object has one reference for itself and one per mapping entry in any process; the kernel
++ * reports the total as the link count of a descriptor of it, so 1 means that nothing maps it. */
++#include <sys/stat.h>
++
++int dtape_shm_is_unmapped(int fd)
++{
++    struct stat st;
++    return fstat(fd, &st) == 0 && st.st_nlink == 1;
++}
++/* END_SHM_UNMAPPED */
+diff --git a/duct-tape/src/memory.c b/duct-tape/src/memory.c
+index be2792d..187a6d3 100644
+--- a/duct-tape/src/memory.c
++++ b/duct-tape/src/memory.c
+@@ -35,6 +35,8 @@ long sysconf(int name);
+ 
+ /* memfd_create provided by freebsd_compat.c (shim over shm_open(SHM_ANON)) */
+ int memfd_create(const char *name, unsigned int flags);
++/* freebsd_compat.c: no process maps the shm object behind fd */
++int dtape_shm_is_unmapped(int fd);
+ 
+ int close(int fd);
+ int ftruncate(int fd, off_t length);
+@@ -54,8 +56,12 @@ int ftruncate(int fd, off_t length);
+ 
+ #define MFD_CLOEXEC 0x1
+ 
+-void dtape_memory_init(void) {
++// the sweep queue, holders and memfd of every shared descriptor; no other lock is taken under it
++static dtape_mutex_t dtape_shared_descriptor_lock;
++static TAILQ_HEAD(, dtape_map_shared_descriptor) dtape_unheld_descriptors = TAILQ_HEAD_INITIALIZER(dtape_unheld_descriptors);
+ 
++void dtape_memory_init(void) {
++	dtape_mutex_init(&dtape_shared_descriptor_lock);
+ };
+ 
+ static uint64_t dtape_byte_count_to_page_count_round_up(uint64_t byte_count) {
+@@ -98,6 +104,38 @@ vm_map_t dtape_vm_map_create(struct dtape_task* task) {
+ 	return map;
+ };
+ 
++/* START_SHARED_DESCRIPTOR_LIFETIME */
++// Two things keep a memfd open: a holder (a memory entry, or an operation about to map it) and a mapping
++// of the object. The records in the shared-entry trees keep neither, because nobody tells the server
++// when a guest mapping ends (munmap, mach_vm_deallocate, MAP_FIXED over it, exec, exit). So a
++// descriptor without holders waits on a queue until the kernel reports no mapping of it.
++
++// how many queued descriptors one operation examines. Each operation queues at most one, so the queue is
++// walked faster than it grows: an unmapped descriptor is reached within (queue length / batch) operations
++#define DTAPE_SHARED_SWEEP_BATCH 16
++
++static void dtape_map_shared_descriptor_sweep_locked(void) {
++	dtape_map_shared_descriptor_t* first_kept = NULL;
++
++	for (int i = 0; i < DTAPE_SHARED_SWEEP_BATCH; ++i) {
++		dtape_map_shared_descriptor_t* desc = TAILQ_FIRST(&dtape_unheld_descriptors);
++		if (!desc || desc == first_kept) {
++			break;
++		}
++		TAILQ_REMOVE(&dtape_unheld_descriptors, desc, unheld_link);
++		if (dtape_shm_is_unmapped(desc->memfd)) {
++			close(desc->memfd);
++			desc->memfd = -1;
++		} else {
++			TAILQ_INSERT_TAIL(&dtape_unheld_descriptors, desc, unheld_link);
++			if (!first_kept) {
++				first_kept = desc;
++			}
++		}
++	}
++};
++
++// The caller of this becomes the first holder.
+ static dtape_map_shared_descriptor_t* dtape_map_shared_descriptor_create(int memfd, uint64_t size) {
+ 	dtape_map_shared_descriptor_t* desc = malloc(sizeof(dtape_map_shared_descriptor_t));
+ 	if (!desc) {
+@@ -106,25 +144,68 @@ static dtape_map_shared_descriptor_t* dtape_map_shared_descriptor_create(int mem
+ 
+ 	os_ref_init(&desc->refcount, NULL);
+ 
++	desc->holders = 1;
+ 	desc->memfd = memfd;
+ 	desc->size = size;
+ 
++	dtape_mutex_lock(&dtape_shared_descriptor_lock);
++	dtape_map_shared_descriptor_sweep_locked();
++	dtape_mutex_unlock(&dtape_shared_descriptor_lock);
++
+ 	return desc;
+ };
+ 
++// for a record
+ static void dtape_map_shared_descriptor_retain(dtape_map_shared_descriptor_t* desc) {
+ 	os_ref_retain(&desc->refcount);
+ };
+ 
+-static void dtape_map_shared_descriptor_release(dtape_map_shared_descriptor_t* desc) {
++static void dtape_map_shared_descriptor_release_locked(dtape_map_shared_descriptor_t* desc) {
+ 	if (os_ref_release(&desc->refcount) != 0) {
+ 		return;
+ 	}
+ 
+-	close(desc->memfd);
++	// no holder is left, so it is queued unless already closed
++	if (desc->memfd >= 0) {
++		TAILQ_REMOVE(&dtape_unheld_descriptors, desc, unheld_link);
++		close(desc->memfd);
++	}
+ 	free(desc);
+ };
+ 
++static void dtape_map_shared_descriptor_release(dtape_map_shared_descriptor_t* desc) {
++	dtape_mutex_lock(&dtape_shared_descriptor_lock);
++	dtape_map_shared_descriptor_release_locked(desc);
++	dtape_mutex_unlock(&dtape_shared_descriptor_lock);
++};
++
++// False when the object is already gone.
++static bool dtape_map_shared_descriptor_hold(dtape_map_shared_descriptor_t* desc) {
++	dtape_mutex_lock(&dtape_shared_descriptor_lock);
++	bool open = desc->memfd >= 0;
++	if (open) {
++		if (desc->holders++ == 0) {
++			TAILQ_REMOVE(&dtape_unheld_descriptors, desc, unheld_link);
++		}
++		os_ref_retain(&desc->refcount);
++	}
++	dtape_mutex_unlock(&dtape_shared_descriptor_lock);
++	return open;
++};
++
++// Drop a hold only once the mappings the holder made exist.
++static void dtape_map_shared_descriptor_unhold(dtape_map_shared_descriptor_t* desc) {
++	dtape_mutex_lock(&dtape_shared_descriptor_lock);
++	if (--desc->holders == 0) {
++		// at the head: the usual teardown unmaps first and drops the memory entry second
++		TAILQ_INSERT_HEAD(&dtape_unheld_descriptors, desc, unheld_link);
++	}
++	dtape_map_shared_descriptor_release_locked(desc);
++	dtape_map_shared_descriptor_sweep_locked();
++	dtape_mutex_unlock(&dtape_shared_descriptor_lock);
++};
++/* END_SHARED_DESCRIPTOR_LIFETIME */
++
+ static dtape_map_shared_entry_t* dtape_map_shared_entry_create(uint64_t address, uint64_t size, uint64_t page_offset, dtape_map_shared_descriptor_t* descriptor) {
+ 	dtape_map_shared_entry_t* shared_entry = malloc(sizeof(dtape_map_shared_entry_t));
+ 	if (!shared_entry) {
+@@ -147,47 +228,57 @@ static void dtape_map_shared_entry_destroy(dtape_map_shared_entry_t* shared_entr
+ 	free(shared_entry);
+ };
+ 
+-static void dtape_map_insert_shared_entry_locked(dtape_map_t* map, dtape_map_shared_entry_t* shared_entry) {
+-	RB_INSERT(dtape_map_shared_entry_head, &map->shared_entries, shared_entry);
+-};
++/* START_SHARED_ENTRY_LOOKUP */
++// A record says what was mapped at an address, not what is there now: the guest may have unmapped it and
++// reused the address without a word. Only the kernel knows, so every lookup asks it.
++
++// The descriptor of the record that covers [start, end), held for the caller, if the whole range still
++// maps it; NULL otherwise.
++static dtape_map_shared_descriptor_t* dtape_map_hold_mapped_descriptor(dtape_map_t* map, uint64_t start, uint64_t end, uint64_t* out_offset, int* out_protection) {
++	const uint64_t page_size = sysconf(_SC_PAGESIZE);
++	dtape_map_shared_descriptor_t* descriptor = NULL;
++	dtape_map_shared_entry_t* it;
+ 
+-static void dtape_map_insert_shared_entry(dtape_map_t* map, dtape_map_shared_entry_t* shared_entry) {
+ 	dtape_mutex_lock(&map->shared_entry_lock);
+-	dtape_map_insert_shared_entry_locked(map, shared_entry);
++	RB_FOREACH(it, dtape_map_shared_entry_head, &map->shared_entries) {
++		if (it->address <= start && end <= it->address + it->size) {
++			uint64_t offset = (it->page_offset * page_size) + (start - it->address);
++			if (dtape_hooks->task_shared_memory_bytes(map->dtape_task->context, start, end - start, offset) == end - start && dtape_map_shared_descriptor_hold(it->descriptor)) {
++				descriptor = it->descriptor;
++				*out_offset = offset;
++				*out_protection = it->protection;
++			}
++			break;
++		}
++	}
+ 	dtape_mutex_unlock(&map->shared_entry_lock);
+-};
+ 
+-/**
+- * Returns entries in-order.
+- * If the number of entries returned is equal to the space provided and the address of the last entry returned still falls
+- * within the target region, there may be additional entries intersecting the region. You can call this function again with
+- * the address just after the last entry to continue searching.
+- */
+-static size_t dtape_map_find_shared_entries_locked(dtape_map_t* map, uint64_t address, uint64_t size, dtape_map_shared_entry_t** out_entries, size_t entry_count) {
+-	dtape_map_shared_entry_t* entry;
+-	size_t count = 0;
++	return descriptor;
++};
+ 
+-	if (entry_count == 0) {
+-		return count;
+-	}
++// Whether anything in [start, end) still maps a recorded object.
++static bool dtape_map_has_shared_memory(dtape_map_t* map, uint64_t start, uint64_t end) {
++	const uint64_t page_size = sysconf(_SC_PAGESIZE);
++	dtape_map_shared_entry_t* it;
++	bool found = false;
+ 
+-	RB_FOREACH(entry, dtape_map_shared_entry_head, &map->shared_entries) {
+-		if (entry->address + entry->size <= address || entry->address >= address + size) {
++	dtape_mutex_lock(&map->shared_entry_lock);
++	RB_FOREACH(it, dtape_map_shared_entry_head, &map->shared_entries) {
++		uint64_t from = (it->address > start) ? it->address : start;
++		uint64_t to = (it->address + it->size < end) ? it->address + it->size : end;
++		if (from >= to || it->descriptor->memfd < 0) {
+ 			continue;
+ 		}
+-
+-		out_entries[count++] = entry;
+-
+-		if (count == entry_count) {
++		if (dtape_hooks->task_shared_memory_bytes(map->dtape_task->context, from, to - from, (it->page_offset * page_size) + (from - it->address)) != 0) {
++			found = true;
+ 			break;
+ 		}
+ 	}
++	dtape_mutex_unlock(&map->shared_entry_lock);
+ 
+-	return count;
++	return found;
+ };
+-
+-// TODO: we should have the process inform us when it unmaps a shared entry that we remapped;
+-//       right now, we only close the memfd when the process dies (so the memory is potentially in-use needlessly).
++/* END_SHARED_ENTRY_LOOKUP */
+ 
+ void dtape_vm_map_destroy(vm_map_t map) {
+ 	if (os_ref_release(&map->map_refcnt) != 0) {
+@@ -550,7 +641,7 @@ kern_return_t mach_vm_allocate_kernel(vm_map_t map, mach_vm_offset_t* addr, mach
+ // mach_vm_map() of such a port asks the owning process (server-to-client mmap, the descriptor
+ // travels as SCM_RIGHTS) to mmap(MAP_SHARED) the window, and records the mapping in the task's
+ // shared-entry tree so that a later memory entry made from that address range finds the same
+-// descriptor. The descriptor lives until the port is destroyed AND every recorded mapping is gone.
++// descriptor. Its memfd stays open while a memory entry names it or a mapping of it exists.
+ 
+ static dtape_map_shared_descriptor_t* dtape_named_entry_descriptor(vm_named_entry_t entry) {
+ 	if (entry->is_object || entry->is_sub_map || entry->is_copy) {
+@@ -571,11 +662,11 @@ static vm_named_entry_t dtape_named_entry_from_port(ipc_port_t port) {
+ 	return entry;
+ };
+ 
+-// Consumes the caller's reference on `descriptor` (also when it fails).
++// Takes over the caller's hold on `descriptor` (drops it when it fails).
+ static kern_return_t dtape_named_entry_make(dtape_map_shared_descriptor_t* descriptor, uint64_t offset, uint64_t size, vm_prot_t protection, ipc_port_t* out_port) {
+ 	vm_named_entry_t entry = (vm_named_entry_t)kalloc(sizeof(*entry));
+ 	if (!entry) {
+-		dtape_map_shared_descriptor_release(descriptor);
++		dtape_map_shared_descriptor_unhold(descriptor);
+ 		return KERN_RESOURCE_SHORTAGE;
+ 	}
+ 	bzero(entry, sizeof(*entry));
+@@ -590,26 +681,27 @@ static kern_return_t dtape_named_entry_make(dtape_map_shared_descriptor_t* descr
+ 	if (*out_port == IP_NULL) {
+ 		named_entry_lock_destroy(entry);
+ 		kfree(entry, sizeof(*entry));
+-		dtape_map_shared_descriptor_release(descriptor);
++		dtape_map_shared_descriptor_unhold(descriptor);
+ 		return KERN_RESOURCE_SHORTAGE;
+ 	}
+ 	return KERN_SUCCESS;
+ };
+ 
+ // Records a mapping, first dropping every recorded mapping it overlaps (those can only be stale:
+-// the new mapping replaced them, or they were unmapped by the guest, which does not tell us).
++// the new mapping replaced them, or they were unmapped by the guest, which does not tell us) and
++// every record of an object that is gone.
+ static void dtape_map_replace_shared_entry(dtape_map_t* map, dtape_map_shared_entry_t* shared_entry) {
+ 	dtape_map_shared_entry_t* entry;
+ 	dtape_map_shared_entry_t* tmp;
+ 
+ 	dtape_mutex_lock(&map->shared_entry_lock);
+ 	RB_FOREACH_SAFE(entry, dtape_map_shared_entry_head, &map->shared_entries, tmp) {
+-		if (entry->address < shared_entry->address + shared_entry->size && shared_entry->address < entry->address + entry->size) {
++		if (entry->descriptor->memfd < 0 || (entry->address < shared_entry->address + shared_entry->size && shared_entry->address < entry->address + entry->size)) {
+ 			RB_REMOVE(dtape_map_shared_entry_head, &map->shared_entries, entry);
+ 			dtape_map_shared_entry_destroy(entry);
+ 		}
+ 	}
+-	dtape_map_insert_shared_entry_locked(map, shared_entry);
++	RB_INSERT(dtape_map_shared_entry_head, &map->shared_entries, shared_entry);
+ 	dtape_mutex_unlock(&map->shared_entry_lock);
+ };
+ 
+@@ -692,43 +784,27 @@ kern_return_t _mach_make_memory_entry(vm_map_t target_map, memory_object_size_t*
+ 		}
+ 		entry_offset = parent->offset + offset;
+ 		descriptor = dtape_named_entry_descriptor(parent);
+-		dtape_map_shared_descriptor_retain(descriptor);
++		dtape_map_shared_descriptor_hold(descriptor); // the parent holds it, so it is open
+ 	} else {
+ 		if (!target_map) {
+ 			return KERN_INVALID_ARGUMENT;
+ 		}
+ 		uint64_t start = mach_vm_trunc_page(offset);
+ 		uint64_t end = mach_vm_round_page(offset + *size);
+-		dtape_map_shared_entry_t* found = NULL;
+-		vm_prot_t found_protection = VM_PROT_NONE;
+-		dtape_map_shared_entry_t* it;
++		int found_protection = VM_PROT_NONE;
+ 
+ 		if (end < start) {
+ 			return KERN_INVALID_ARGUMENT;
+ 		}
+ 
+-		dtape_mutex_lock(&target_map->shared_entry_lock);
+-		RB_FOREACH(it, dtape_map_shared_entry_head, &target_map->shared_entries) {
+-			if (it->address <= start && end <= it->address + it->size) {
+-				found = it;
+-				break;
+-			}
+-		}
+-		if (found) {
+-			descriptor = found->descriptor;
+-			found_protection = found->protection;
+-			dtape_map_shared_descriptor_retain(descriptor);
+-			entry_offset = (found->page_offset * page_size) + (start - found->address);
+-		}
+-		dtape_mutex_unlock(&target_map->shared_entry_lock);
+-
+-		if (!found) {
++		descriptor = dtape_map_hold_mapped_descriptor(target_map, start, end, &entry_offset, &found_protection);
++		if (!descriptor) {
+ 			return KERN_NOT_SUPPORTED;
+ 		}
+ 
+ 		// the new entry may not grant more than the mapping itself allows
+ 		if (prot & ~found_protection) {
+-			dtape_map_shared_descriptor_release(descriptor);
++			dtape_map_shared_descriptor_unhold(descriptor);
+ 			return KERN_PROTECTION_FAILURE;
+ 		}
+ 		entry_size = end - start;
+@@ -859,20 +935,20 @@ kern_return_t mach_vm_map_external(vm_map_t target_map, mach_vm_offset_t* addres
+ 
+ 	dtape_map_shared_descriptor_t* descriptor = dtape_named_entry_descriptor(entry);
+ 	uint64_t page_offset = (entry->offset + offset) / page_size;
+-	dtape_map_shared_descriptor_retain(descriptor);
++	dtape_map_shared_descriptor_hold(descriptor); // the entry holds it, so it is open
+ 
+ 	addr = dtape_hooks->task_map_file(target_map->dtape_task->context, descriptor->memfd, map_size / page_size, dtape_vm_prot_to_posix(cur_protection), (flags & VM_FLAGS_ANYWHERE) ? 0 : *address, page_offset, memflags);
+ 	if (!addr) {
+-		dtape_map_shared_descriptor_release(descriptor);
++		dtape_map_shared_descriptor_unhold(descriptor);
+ 		return KERN_NO_SPACE;
+ 	}
+ 
+ 	dtape_map_shared_entry_t* shared_entry = dtape_map_shared_entry_create(addr, map_size, page_offset, descriptor);
+-	dtape_map_shared_descriptor_release(descriptor); // the shared entry holds its own reference
+ 	if (shared_entry) {
+ 		shared_entry->protection = max_protection & VM_PROT_ALL;
+ 		dtape_map_replace_shared_entry(target_map, shared_entry);
+ 	}
++	dtape_map_shared_descriptor_unhold(descriptor); // the mapping exists now
+ 	// if the bookkeeping allocation failed the mapping still works; it just cannot be re-shared
+ 
+ 	*address = addr;
+@@ -1111,8 +1187,8 @@ static kern_return_t mach_vm_remap_external_shared(vm_map_t target_map, mach_vm_
+ 	dtape_map_shared_descriptor_t* descriptor = NULL;
+ 	dtape_map_shared_entry_t* src_shared_entry = NULL;
+ 	dtape_map_shared_entry_t* target_shared_entry = NULL;
+-	dtape_map_shared_entry_t* src_existing_entries[8];
+-	size_t src_existing_entry_count = 0;
++	uint64_t window_offset = 0; // of the remapped range in the descriptor's object
++	int window_protection = VM_PROT_ALL;
+ 
+ 	uintptr_t end_memaddr = mach_vm_round_page(memory_address + size);
+ 	uintptr_t start_memaddr = mach_vm_trunc_page(memory_address);
+@@ -1136,22 +1212,17 @@ static kern_return_t mach_vm_remap_external_shared(vm_map_t target_map, mach_vm_
+ 		vm_prot |= VM_PROT_EXECUTE;
+ 	}
+ 
+-	dtape_mutex_lock(&src_map->shared_entry_lock);
+-
+-	src_existing_entry_count = dtape_map_find_shared_entries_locked(src_map, start_memaddr, map_size, src_existing_entries, sizeof(src_existing_entries) / sizeof(*src_existing_entries));
+-
+-	if (src_existing_entry_count == 1 && src_existing_entries[0]->address == start_memaddr && src_existing_entries[0]->size >= map_size) {
+-		// special case for what LLDB does with dyld info
+-		dtape_map_shared_descriptor_retain(src_existing_entries[0]->descriptor);
+-		descriptor = src_existing_entries[0]->descriptor;
+-		dtape_mutex_unlock(&src_map->shared_entry_lock);
++	// already shared (e.g. what LLDB does with dyld info): map the same window of the same object
++	descriptor = dtape_map_hold_mapped_descriptor(src_map, start_memaddr, end_memaddr, &window_offset, &window_protection);
++	if (descriptor) {
+ 		goto src_setup_done;
+-	} else if (src_existing_entry_count != 0) {
+-		// TODO: handle this case gracefully
+-		dtape_stub_unsafe("Cannot complexly remap existing shared regions yet");
+ 	}
+-
+-	dtape_mutex_unlock(&src_map->shared_entry_lock);
++	// copying a partly shared range into a new object would cut what it is shared with
++	if (dtape_map_has_shared_memory(src_map, start_memaddr, end_memaddr)) {
++		dtape_log_error("remap: 0x%llx+0x%llx is only partly one shared region, not supported", (unsigned long long)start_memaddr, (unsigned long long)map_size);
++		kr = KERN_NOT_SUPPORTED;
++		goto out;
++	}
+ 
+ 	memfd = memfd_create("darling-remapped", MFD_CLOEXEC);
+ 	if (memfd < 0) {
+@@ -1202,23 +1273,24 @@ static kern_return_t mach_vm_remap_external_shared(vm_map_t target_map, mach_vm_
+ 		goto out;
+ 	}
+ 
+-	dtape_map_insert_shared_entry(src_map, src_shared_entry);
++	dtape_map_replace_shared_entry(src_map, src_shared_entry);
+ 	src_shared_entry = NULL; // the map now owns the shared entry
+ 
+ src_setup_done:
+-	target_addr = dtape_hooks->task_map_file(target_map->dtape_task->context, descriptor->memfd, dtape_byte_count_to_page_count_round_up(map_size), prot, 0, 0, dtape_memory_flag_none);
++	target_addr = dtape_hooks->task_map_file(target_map->dtape_task->context, descriptor->memfd, dtape_byte_count_to_page_count_round_up(map_size), prot, 0, window_offset / sysconf(_SC_PAGESIZE), dtape_memory_flag_none);
+ 	if (!target_addr) {
+ 		kr = KERN_FAILURE;
+ 		goto out;
+ 	}
+ 
+-	target_shared_entry = dtape_map_shared_entry_create(target_addr, map_size, 0, descriptor);
++	target_shared_entry = dtape_map_shared_entry_create(target_addr, map_size, window_offset / sysconf(_SC_PAGESIZE), descriptor);
+ 	if (!target_shared_entry) {
+ 		kr = KERN_RESOURCE_SHORTAGE;
+ 		goto out;
+ 	}
+ 
+-	dtape_map_insert_shared_entry(target_map, target_shared_entry);
++	target_shared_entry->protection = window_protection; // a second mapping grants no more than the first
++	dtape_map_replace_shared_entry(target_map, target_shared_entry);
+ 	target_shared_entry = NULL; // the map now owns the shared entry
+ 
+ 	*max_protection = VM_PROT_ALL;
+@@ -1237,7 +1309,7 @@ out:
+ 	}
+ 
+ 	if (descriptor) {
+-		dtape_map_shared_descriptor_release(descriptor);
++		dtape_map_shared_descriptor_unhold(descriptor);
+ 	}
+ 
+ 	if (src_shared_entry) {
+@@ -1736,7 +1808,7 @@ mach_destroy_memory_entry(
+ 			vm_map_copy_discard(named_entry->backing.copy);
+ 		} else if (named_entry->backing.copy != VM_MAP_COPY_NULL) {
+ 			// a duct-taped entry: the backing is a shared-memory descriptor (see _mach_make_memory_entry)
+-			dtape_map_shared_descriptor_release((dtape_map_shared_descriptor_t*)named_entry->backing.copy);
++			dtape_map_shared_descriptor_unhold((dtape_map_shared_descriptor_t*)named_entry->backing.copy);
+ 		} else {
+ 			assert(named_entry->backing.copy == VM_MAP_COPY_NULL);
+ 		}
+diff --git a/internal-include/darlingserver/process.hpp b/internal-include/darlingserver/process.hpp
+index 07b617f..6f8f7c2 100644
+--- a/internal-include/darlingserver/process.hpp
++++ b/internal-include/darlingserver/process.hpp
+@@ -199,6 +199,7 @@ namespace DarlingServer {
+ 
+ 		MemoryInfo memoryInfo() const;
+ 		MemoryRegionInfo memoryRegionInfo(uintptr_t address) const;
++		size_t sharedMemoryBytes(uintptr_t address, size_t length, uint64_t offset) const;
+ 
+ 		std::shared_ptr<Process> tracerProcess() const;
+ 		bool setTracerProcess(std::shared_ptr<Process> tracerProcess);
+diff --git a/src/process.cpp b/src/process.cpp
+index a93c260..2152ec6 100644
+--- a/src/process.cpp
++++ b/src/process.cpp
+@@ -21,8 +21,10 @@
+ 
+ #if defined(DARLING_FREEBSD)
+ #include <sys/types.h>
++#include <sys/sysctl.h>
+ #include <sys/user.h>
+ #include <libutil.h>
++#include <cerrno>
+ #include <cstdlib>
+ #include <algorithm>
+ #include <atomic>
+@@ -868,6 +870,62 @@ DarlingServer::Process::MemoryInfo DarlingServer::Process::memoryInfo() const {
+ 	return info;
+ };
+ 
++/* START_SHARED_MEMORY_BYTES */
++// What of [address, address + length) still maps a shm object at the object offsets that start at `offset`: memory
++// that was unmapped, reused for something else, mapped from a named shm or remapped copy-on-write does not count.
++size_t DarlingServer::Process::sharedMemoryBytes(uintptr_t address, size_t length, uint64_t offset) const {
++#if defined(DARLING_FREEBSD)
++	if (isDead()) {
++		return 0;
++	}
++
++	// The kernel walks the whole map on every read and this is the server's only worker thread, so read it once into a
++	// buffer that is kept. kinfo_getvmmap() reads it twice and gives up if the map outgrows the size it has just asked for.
++	static thread_local std::vector<char> buffer(64 * 1024);
++	int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, _pid };
++	size_t size = buffer.size();
++	while (sysctl(mib, 4, buffer.data(), &size, nullptr, 0) != 0) {
++		if (errno != ENOMEM || buffer.size() >= 64 * 1024 * 1024) {
++			processLog.warning() << *this << ": cannot read the vm map" << processLog.endLog;
++			return 0;
++		}
++		buffer.resize(buffer.size() * 2);
++		size = buffer.size();
++	}
++
++	size_t matched = 0;
++	// the records are packed: each is as long as its path needs
++	for (size_t at = 0; at < size;) {
++		const auto* entry = reinterpret_cast<const struct kinfo_vmentry*>(buffer.data() + at);
++		if (entry->kve_structsize <= 0) {
++			break;
++		}
++		at += entry->kve_structsize;
++
++		uint64_t from = std::max<uint64_t>(entry->kve_start, address);
++		uint64_t to = std::min<uint64_t>(entry->kve_end, address + length);
++		if (from >= to || entry->kve_type != KVME_TYPE_SWAP) {
++			continue;
++		}
++		if ((entry->kve_flags & (KVME_FLAG_POSIXSHM | KVME_FLAG_COW)) != KVME_FLAG_POSIXSHM) {
++			continue;
++		}
++		// anonymous objects cannot be told apart, but a named shm (the guest's own shm_open) has a path
++		if (entry->kve_path[0] == '/') {
++			continue;
++		}
++		if (entry->kve_offset + (from - entry->kve_start) != offset + (from - address)) {
++			continue;
++		}
++		matched += to - from;
++	}
++	return matched;
++#else
++	return length; // nothing to check with on this host: the record stands
++#endif
++};
++/* END_SHARED_MEMORY_BYTES */
++
+ static const std::regex memoryRegionEntryRegex("([0-9a-fA-F]+)\\-([0-9a-fA-F]+)\\s+((?:r|w|x|p|s|\\-)+)\\s+([0-9a-fA-F]+)");
+ 
+ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInfo(uintptr_t address) const {
+diff --git a/src/server.cpp b/src/server.cpp
+index b0abee9..4072a52 100644
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -503,6 +503,10 @@ struct DTapeHooks {
+ 		}
+ 	};
+ 
++	static size_t dtape_hook_task_shared_memory_bytes(void* task_context, uintptr_t address, size_t length, uint64_t offset) {
++		return static_cast<DarlingServer::Process*>(task_context)->sharedMemoryBytes(address, length, offset);
++	};
++
+ 	static uintptr_t dtape_hook_task_get_next_region(void* task_context, uintptr_t address) {
+ 		return static_cast<DarlingServer::Process*>(task_context)->getNextRegion(address);
+ 	};
+@@ -599,6 +603,7 @@ struct DTapeHooks {
+ 		.task_lookup_eternal = dtape_hook_task_lookup_eternal,
+ 		.task_get_memory_info = dtape_hook_task_get_memory_info,
+ 		.task_get_memory_region_info = dtape_hook_task_get_memory_region_info,
++		.task_shared_memory_bytes = dtape_hook_task_shared_memory_bytes,
+ 		.task_allocate_pages = dtape_hook_task_allocate_pages,
+ 		.task_free_pages = dtape_hook_task_free_pages,
+ 		.task_map_file = dtape_hook_task_map_file,
