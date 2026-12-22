@@ -63,12 +63,6 @@ SKIP_NAMES = {
     "___sincos_stret", "___sincosf_stret", "___stack_chk_fail",
     "___strlcat_chk", "___strlcpy_chk", "___tolower", "___toupper",
     "___ulock_wait", "___ulock_wake",
-    # _CGColorCreateCopyByMatchingToColorSpace: CoreGraphics implements it now
-    # (CGColor.m) and build-suppl-stubs.sh re-exports CoreGraphics, so the
-    # CFT's two-level import binds to the real function. A zero-returning stub
-    # here made the caption path get count=0 and trap on count < 4
-    # (CoreGraphics caller +0x23e18ac).
-    "_CGColorCreateCopyByMatchingToColorSpace",
 }
 
 # Always emitted, never skipped and never data (their names start with "___", which
@@ -172,14 +166,25 @@ DATA_VALUES = {
 }
 DEF_INSTALL = "/usr/lib/suppl.dylib"
 
-# START_REEXPORT_GUARD
-# The suppl wrapper's REEXPORTS set (build-suppl-stubs.sh) must make these symbols
-# reachable for two-level binds that name suppl. The wrapper must export itself.
-REQUIRED_SUPPL_REEXPORTS = [
+# START_WRAPPER_REEXPORTS
+# Contract: what each wrapper re-exports besides the libSystem closure, in link order. This is the
+# only list: the generator drops the stub of every name one of these images defines and
+# build-suppl-stubs.sh links exactly the same images, so a dropped name is always reachable through
+# the wrapper. The wrapper's own export list is the input of its next build, so a name dropped once
+# never comes back as a stub; while one builder re-exported SystemConfigurationExtras and another
+# did not, one run of the wrong builder removed 31 names the browser framework binds here.
+_CF = "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+_COMMON = [
     "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics",
     "/usr/lib/CoreGraphicsExtras.dylib",
+    "/usr/lib/SystemConfigurationExtras.dylib",
 ]
-# END_REEXPORT_GUARD
+WRAPPER_REEXPORTS = {
+    "suppl": _COMMON,
+    # CoreFoundation first: the CFString isa binds to it, not to a provider that also lists it
+    "cg-supl": [_CF] + _COMMON,
+}
+# END_WRAPPER_REEXPORTS
 
 # The dylibs build-suppl-stubs.sh re-exports from the supplement: every image that
 # libSystem.B.dylib itself re-exports (see closure_providers). The framework binds
@@ -208,36 +213,34 @@ def closure_providers(overlay_root):
     return paths
 
 
-def provider_exports(overlay_root):
-    """Names defined in the export trie of any closure provider."""
-    defined = set()
-    for path in closure_providers(overlay_root):
-        defined |= dylib_exports(path)
-    return defined
+def reexports(wrapper, overlay_root):
+    """Paths of every image the wrapper re-exports, in link order."""
+    return [overlay_root + p for p in WRAPPER_REEXPORTS[wrapper]] + closure_providers(overlay_root)
 
 
 def dylib_exports(path):
+    """Names in the export trie of one image; an unreadable image stops the build."""
     defined = set()
-    if True:
-        r = subprocess.run(["llvm-objdump", "--macho", "--exports-trie", path],
-                           capture_output=True, text=True)
-        # Two line shapes define a name: "0x<addr> <name>" and, for an alias
-        # the provider re-exports from another image, "[re-export] <name>
-        # (<target> from <image>)". libsystem_c defines _memmove, _memcpy,
-        # _memchr, _memset, _strlen and _strchr only in the second form. Taking
-        # only the first form left a stub (xorl %eax,%eax; ret) shadowing them:
-        # the framework's std::string appends copied nothing.
-        for l in r.stdout.splitlines():
-            f = l.split()
-            if len(f) > 1 and (f[0].startswith("0x") or f[0] == "[re-export]"):
-                defined.add(f[1])
+    r = subprocess.run(["llvm-objdump", "--macho", "--exports-trie", path],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f"gen-cg-supl: cannot read the exports of {path}")
+    # Two line shapes define a name: "0x<addr> <name>" and, for an alias
+    # the provider re-exports from another image, "[re-export] <name>
+    # (<target> from <image>)". libsystem_c defines _memmove, _memcpy,
+    # _memchr, _memset, _strlen and _strchr only in the second form. Taking
+    # only the first form left a stub (xorl %eax,%eax; ret) shadowing them:
+    # the framework's std::string appends copied nothing.
+    for l in r.stdout.splitlines():
+        f = l.split()
+        if len(f) > 1 and (f[0].startswith("0x") or f[0] == "[re-export]"):
+            defined.add(f[1])
     return defined
 
 
-
-if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--providers":
-    # build-suppl-stubs.sh: print the -reexport_library list, one path per line
-    print("\n".join(closure_providers(sys.argv[2])))
+if __name__ == "__main__" and len(sys.argv) == 4 and sys.argv[1] == "--reexports":
+    # build-suppl-stubs.sh: gen-cg-supl.py --reexports <wrapper> <overlay>, one path per line
+    print("\n".join(reexports(sys.argv[2], sys.argv[3])))
     sys.exit(0)
 
 
@@ -265,10 +268,8 @@ def main():
     names = [l.strip() for l in open(src) if l.strip()]
     shadow = set()
     if overlay:
-        shadow = (provider_exports(overlay) & set(names)) - explicit_names()
-        # GEN_EXTRA_PROVIDERS: dylibs the built image re-exports besides the libSystem closure
-        for extra in filter(None, os.environ.get("GEN_EXTRA_PROVIDERS", "").split(":")):
-            shadow |= (dylib_exports(extra) & set(names)) - explicit_names()
+        for path in reexports(argv[4], overlay):
+            shadow |= (dylib_exports(path) & set(names)) - explicit_names()
     # always-emit: a body name is emitted even when the installed export
     # list does not carry it — the forward that ends on it must find it here
     for extra in ASM_BODIES:
@@ -327,13 +328,6 @@ def main():
     print(f"    -install_name {install} -current_version 1.0.0 \\")
     print(f"    -compatibility_version 1.0.0 -o {dst}.dylib {dst}.o")
 
-
-# START_REEXPORT_GUARD_CLI
-if __name__ == "__main__" and len(sys.argv) == 2 and sys.argv[1] == "--required-reexports":
-    # build-suppl-stubs.sh: print the required re-export install names (one per line)
-    print("\n".join(REQUIRED_SUPPL_REEXPORTS))
-    sys.exit(0)
-# END_REEXPORT_GUARD_CLI
 
 if __name__ == "__main__":
     main()

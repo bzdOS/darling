@@ -6,4 +6,5 @@
 # mtime/md5 staleness decision; name a source that actually feeds the binary.
 System/Library/Frameworks/MediaAccessibility.framework/Versions/A/MediaAccessibility | src/frameworks/MediaAccessibility/src/MediaAccessibility.c | env DARLING_SRC_DIR=$SRC DARLING_OVERLAY=$OVERLAY DARLING_BUILD_DIR=$BUILD sh build-freebsd/restage-ma-r58.sh
 System/Library/Frameworks/CoreText.framework/Versions/A/CoreText | build-freebsd/stub-frameworks/CoreText.m build-freebsd/stub-frameworks/behaviors/CoreText/coretext.c | env DARLING_SRC_DIR="$SRC" DARLING_OVERLAY="$OVERLAY" DARLING_BUILD_DIR="$BUILD" sh build-freebsd/build-gui.sh
+usr/lib/suppl.dylib | build-freebsd/build-suppl-stubs.sh build-freebsd/gen-cg-supl.py build-freebsd/stub_data_rules.py build-freebsd/stub-frameworks/SystemConfigurationExtras.c | env DARLING_SRC_DIR="$SRC" DARLING_OVERLAY="$OVERLAY" DARLING_BUILD_DIR="$BUILD" sh build-freebsd/build-suppl-stubs.sh
 # END_FRAMEWORK_STAGE_LIST

@@ -1,7 +1,9 @@
 #!/bin/sh
-# build-suppl-stubs.sh — regenerate the two supplement stub dylibs
-# (suppl.dylib and cg-supl.dylib) from their current export lists with
-# build-freebsd/gen-cg-supl.py.
+# build-suppl-stubs.sh — build and install SystemConfigurationExtras.dylib and the two supplement
+# wrappers that re-export it (suppl.dylib and cg-supl.dylib). The only builder of the three: they
+# are linked against each other, so they are always built and installed together. The wrappers come
+# from their current export lists with build-freebsd/gen-cg-supl.py; what they re-export is the list
+# WRAPPER_REEXPORTS there. framework-stage-list.txt rebuilds them when one of the sources changes.
 #
 # The export list of the installed dylib is the generator's input, so a rebuild
 # keeps every symbol it had and changes only how the generator types them (the
@@ -24,7 +26,10 @@
 # is really data fails the build (set -e). ObjC classes come out of the generator as a
 # real Objective-C source (<name>.s.m) linked into the image.
 #
-# Usage: sh build-freebsd/build-suppl-stubs.sh [outdir]
+# Nothing but SystemConfigurationExtras.dylib (hand written answers, no configd) is installed before
+# both wrappers pass their checks. The guest root is refreshed by the launcher, not from here.
+#
+# Usage: DARLING_OVERLAY= DARLING_BUILD_DIR= sh build-freebsd/build-suppl-stubs.sh [outdir]
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
@@ -36,7 +41,25 @@ OUT="${1:-${BUILD}/suppl-stubs}"
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
 export PATH
 
-mkdir -p "$OUT"
+mkdir -p "$OUT" "${BUILD}/stub-data"
+CFW="${OVERLAY}/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+install_image() { cp "$1" "$2.new" && mv -f "$2.new" "$2"; }
+
+# START_SC_EXTRAS
+# Contract: the hand written SystemConfiguration answers, built first because both wrappers link to
+# the installed copy; stub-data keeps the build reference stage-gate.sh compares the overlay with.
+SCX=SystemConfigurationExtras
+clang -target x86_64-apple-macos10.12 -O1 -w -fconstant-cfstrings \
+    -c "${SRC}/build-freebsd/stub-frameworks/${SCX}.c" -o "${OUT}/${SCX}.o"
+ld64.lld -dylib -arch x86_64 -platform_version macos 10.12 10.12 \
+    -undefined dynamic_lookup -syslibroot "$OVERLAY" \
+    -install_name "/usr/lib/${SCX}.dylib" \
+    -compatibility_version 65535.255.255 -current_version 65535.255.255 \
+    -o "${OUT}/${SCX}.dylib" "${OUT}/${SCX}.o" "$CFW" "${OVERLAY}/usr/lib/libSystem.B.dylib"
+install_image "${OUT}/${SCX}.dylib" "${OVERLAY}/usr/lib/${SCX}.dylib"
+install_image "${OUT}/${SCX}.dylib" "${BUILD}/stub-data/${SCX}_dylib"
+# END_SC_EXTRAS
+
 # classification pass over the installed state; its exit status is the old state's, not ours
 python3 "${SRC}/build-freebsd/check-data-as-code.py" --overlay "$OVERLAY" \
     --emit-data "${OUT}/data-names.txt" > "${OUT}/check-before.txt" 2>&1 || true
@@ -51,13 +74,8 @@ for pair in "suppl:/usr/lib/supl.dylib" "cg-supl:/usr/lib/suppl.dylib"; do
         | awk '$1 ~ /^0x/ {print $2}' > "${OUT}/${name}.names.txt"
 
     echo "=== ${name} (install_name ${install}, $(wc -l < "${OUT}/${name}.names.txt") symbols)"
-    CFW="${OVERLAY}/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
-    # cg-supl defines a few names CoreFoundation owns (_NSCocoaErrorDomain ...): it re-exports
-    # CoreFoundation and drops them, so the real object is found instead of a shadow.
-    EXTRA="${GEN_EXTRA_PROVIDERS:-}"
-    [ "$name" = cg-supl ] && EXTRA="$CFW"
-    GEN_EXTRA_PROVIDERS="$EXTRA" python3 "${SRC}/build-freebsd/gen-cg-supl.py" \
-        "${OUT}/${name}.names.txt" "${OUT}/${name}.s" "$install" "${OVERLAY}" --data-list "${OUT}/data-names.txt"
+    python3 "${SRC}/build-freebsd/gen-cg-supl.py" "${OUT}/${name}.names.txt" "${OUT}/${name}.s" \
+        "$install" "$OVERLAY" "$name" --data-list "${OUT}/data-names.txt"
     clang -target x86_64-apple-macos10.12 -c "${OUT}/${name}.s" -o "${OUT}/${name}.o"
     OBJS="${OUT}/${name}.o"
     if [ -f "${OUT}/${name}.s.m" ]; then
@@ -65,38 +83,13 @@ for pair in "suppl:/usr/lib/supl.dylib" "cg-supl:/usr/lib/suppl.dylib"; do
             -c "${OUT}/${name}.s.m" -o "${OUT}/${name}.m.o"
         OBJS="${OBJS} ${OUT}/${name}.m.o"
     fi
-    # The providers are re-exported so that the names the generator omits are
-    # still found in this image: the framework's imports are two-level and name
-    # suppl, so dyld looks them up here and follows the re-exports.
-    # The re-exported set is every dylib libSystem.B.dylib re-exports: the
-    # generator drops a stub for any name one of them defines, so each of them
-    # must be reachable from here.
-    REEXPORTS=""
-    # cg-supl: CoreFoundation first, so the CFString isa binds to it (not to a provider that also lists it)
-    [ "$name" = cg-supl ] && REEXPORTS=" -reexport_library $CFW"
     # START_REEXPORTS
-    # CoreGraphics: suppl re-exports it so CoreGraphics symbols stay reachable.
-    # NOTE: _CGColorCreateCopyByMatchingToColorSpace is NOT in CoreGraphics.framework;
-    # it lives in CoreGraphicsExtras.dylib (see below). Re-exporting CoreGraphics
-    # alone is insufficient; CoreGraphicsExtras must also be re-exported.
-    REEXPORTS="${REEXPORTS} -reexport_library ${OVERLAY}/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"
-    # CoreGraphicsExtras: _CGColorCreateCopyByMatchingToColorSpace lives here (not in
-    # CoreGraphics.framework), so the wrapper must re-export it too (law: the
-    # wrapper must export itself).
-    REEXPORTS="${REEXPORTS} -reexport_library ${OVERLAY}/usr/lib/CoreGraphicsExtras.dylib"
-    for prov in $(python3 "${SRC}/build-freebsd/gen-cg-supl.py" --providers "${OVERLAY}"); do
-        REEXPORTS="${REEXPORTS} -reexport_library ${prov}"
-    done
-    [ "$name" = cg-supl ] || for x in $(echo "$EXTRA" | tr : " "); do REEXPORTS="${REEXPORTS} -reexport_library ${x}"; done
-    # START_REEXPORT_GUARD
-    # Guard the whole REEXPORTS set: required install names must be present.
-    for _req in $(python3 "${SRC}/build-freebsd/gen-cg-supl.py" --required-reexports); do
-        case "$REEXPORTS" in
-            *" -reexport_library ${OVERLAY}${_req}"*) ;;
-            *) echo "FATAL: suppl REEXPORTS missing required ${_req}" >&2; exit 1 ;;
-        esac
-    done
-    # END_REEXPORT_GUARD
+    # Contract: link every image the generator dropped stubs for (one list, gen-cg-supl.py). The
+    # framework's imports are two-level and name suppl: dyld looks a name up here first and then
+    # follows the re-exports.
+    LINKED="$(python3 "${SRC}/build-freebsd/gen-cg-supl.py" --reexports "$name" "$OVERLAY")"
+    REEXPORTS=""
+    for prov in $LINKED; do REEXPORTS="${REEXPORTS} -reexport_library ${prov}"; done
     # END_REEXPORTS
     NEEDCF="-needed_library $CFW"
     [ "$name" = cg-supl ] && NEEDCF=""
@@ -119,3 +112,5 @@ for pair in "suppl:/usr/lib/supl.dylib" "cg-supl:/usr/lib/suppl.dylib"; do
     python3 "${SRC}/build-freebsd/check-data-as-code.py" --overlay "$OVERLAY" --no-discover \
         --stub "${OUT}/${name}.dylib=/usr/lib/${name}.dylib"
 done
+for name in suppl cg-supl; do install_image "${OUT}/${name}.dylib" "${OVERLAY}/usr/lib/${name}.dylib"; done
+echo "build-suppl-stubs: installed ${SCX}, suppl and cg-supl into ${OVERLAY}/usr/lib"

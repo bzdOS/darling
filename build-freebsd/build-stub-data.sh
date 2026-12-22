@@ -10,8 +10,8 @@
 #      as data is not shadowed. The old image is kept as <image>.pre-dataascode.
 #   3. the gate runs again and must pass (set -e).
 #
-# Images with their own generator keep it: suppl.dylib and cg-supl.dylib
-# (build-suppl-stubs.sh), SystemConfigurationExtras.dylib (build-sc-stubs.sh, hand written behaviour), the OpenDirectory stand-in (build-opendirectory-stub.sh).
+# Images with their own generator keep it: suppl.dylib, cg-supl.dylib and
+# SystemConfigurationExtras.dylib (build-suppl-stubs.sh), the OpenDirectory stand-in (build-opendirectory-stub.sh).
 # The Chrome framework root for the string-constant providers is NULLCONST_CHROME_ROOT, default <overlay>/Frameworks (as null-const-probe.sh).
 # Set CHROME_APP so the Chrome framework is a consumer (rule c of the check).
 #

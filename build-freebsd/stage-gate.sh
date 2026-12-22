@@ -92,6 +92,11 @@ if [ -f "$_FGHERE/framework-rebuild-guard.sh" ]; then
 		sh "$_FGHERE/framework-rebuild-guard.sh" --rebuild || { echo "STAGECHK FAIL framework-rebuild=FAIL"; stage_fail; }
 fi
 # END_FRAMEWORK_REBUILD
+# START_BROWSER_IMPORTS
+# Contract: a name the browser framework binds hard and no overlay image defines kills the process at
+# dlopen, one name per run; the static check lists all of them before a guest is started.
+python3 "$_FGHERE/browser-imports-check.py" "$DARLING_OVERLAY" "${CHROME_APP:-}" || { echo "STAGECHK FAIL browser-imports=FAIL"; stage_fail; }
+# END_BROWSER_IMPORTS
 [ -f "$DARLING_BUILD_DIR/stub-data/images.txt" ] || { echo "STAGECHK FAIL no $DARLING_BUILD_DIR/stub-data/images.txt (run build-stub-data.sh)"; exit 1; }
 m() { md5 -q "$1" 2>/dev/null || echo none; }
 # BEGIN stage-once helpers (stage-once-test.sh extracts this block; keep it free of other gate state)
@@ -176,7 +181,7 @@ if [ "$ML" = none ]; then
 fi
 # END_MLDR_REASON
 # images with their own generator that build-stub-data.sh leaves out of images.txt but whose md5 is still gated
-# (SystemConfigurationExtras.dylib: build-sc-stubs.sh; it was counted until it was excluded from images.txt)
+# (SystemConfigurationExtras.dylib: build-suppl-stubs.sh; it was counted until it was excluded from images.txt)
 # (AppKit: build-appkit.sh stages it into the overlay only; there is no stub-data copy, so the line compares overlay vs staged:
 # a missing built file leaves built=overlay below, a stale staged copy is refreshed or reported like any other image)
 EXTRA_IMAGES="usr/lib/SystemConfigurationExtras.dylib System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"

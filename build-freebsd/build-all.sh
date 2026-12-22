@@ -76,6 +76,14 @@ log "Foundation"
 sh "${SRC}/build-freebsd/build-foundation-only.sh" 2>&1 | tail -2
 echo "Foundation OK"
 
+# START_BUILD_STAGED_IMAGES
+# Contract: every image of framework-stage-list.txt follows its sources, and the overlay defines every
+# name the browser framework binds hard: a branch that breaks either is red here, not in a browser run.
+log "staged images"
+OVERLAY="${OD}" BUILD="${BD}" DARLING_SRC_DIR="${SRC}" sh "${SRC}/build-freebsd/framework-rebuild-guard.sh" --rebuild
+python3 "${SRC}/build-freebsd/browser-imports-check.py" "${OD}" "${CHROME_APP:-}"
+# END_BUILD_STAGED_IMAGES
+
 # ── 4. launch-dynamic (rebuild from source) ────────────────────────────────
 log "launch-dynamic"
 cc -o "${BD}/launch-dynamic" "${SRC}/tests/launch-dynamic-smoke.c" -lpthread

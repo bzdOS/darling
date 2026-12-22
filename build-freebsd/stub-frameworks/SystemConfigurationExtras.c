@@ -3,7 +3,7 @@
  * headers): CF types are opaque pointers. Nothing here returns NULL where a caller
  * dereferences the result: proxies is a non-empty dictionary, key builders return strings,
  * reachability returns an object that reports "reachable", the interface list is an empty
- * array. Built by build-sc-stubs.sh; checked by sc-stubs-check.sh. */
+ * array. Built by build-suppl-stubs.sh; checked by sc-stubs-check.sh. */
 typedef const void *CFTypeRef, *CFStringRef, *CFDictionaryRef, *CFArrayRef, *CFAllocatorRef;
 typedef unsigned char Boolean;
 typedef long CFIndex;
