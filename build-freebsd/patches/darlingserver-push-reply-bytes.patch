@@ -1,0 +1,41 @@
+--- a/src/call.cpp
++++ b/src/call.cpp
+@@ -45,6 +45,7 @@
+ }
+ #include <time.h>
+ #include <sys/un.h>
++#include <cstring>
+ 
+ 
+ /*
+@@ -202,6 +203,10 @@
+ 		// this is a reply push
+ 		// (used to send interrupted replies back to the server)
+ 
++		if (requestMessage.data().size() < sizeof(dserver_rpc_call_push_reply_t)) {
++			throw std::invalid_argument("Message buffer was too small for dserver_callnum_push_reply");
++		}
++
+ 		auto pushReplyCall = reinterpret_cast<const dserver_rpc_call_push_reply_t*>(requestMessage.data().data());
+ 		Message replyToSave(pushReplyCall->reply_size, 0);
+ 
+@@ -215,7 +220,18 @@
+ 
+ 		// the client may already be dead (or its memory unreadable) by the time we read the pushed reply: that is the
+ 		// client's problem, never the server's. Drop the reply, but release the synchronization pipe so nobody blocks on it.
+-		if (!process->readMemory(pushReplyCall->reply, replyToSave.data().data(), pushReplyCall->reply_size)) {
++		// START_PUSH_REPLY_BYTES
++		// The bytes follow the call in the same datagram. Reading them from the client's memory is only right while the
++		// client is still blocked, which cannot be checked from here.
++		const bool hasInlineReply = requestMessage.data().size() - sizeof(dserver_rpc_call_push_reply_t) == pushReplyCall->reply_size;
++		if (hasInlineReply) {
++			memcpy(replyToSave.data().data(), requestMessage.data().data() + sizeof(dserver_rpc_call_push_reply_t), pushReplyCall->reply_size);
++		} else {
++			callLog.warning() << "Client-pushed reply is not in the datagram; reading client memory" << callLog.endLog;
++		}
++		// END_PUSH_REPLY_BYTES
++
++		if (!hasInlineReply && !process->readMemory(pushReplyCall->reply, replyToSave.data().data(), pushReplyCall->reply_size)) {
+ 			callLog.warning() << "Dropping client-pushed reply: client memory unreadable (client dead?)" << callLog.endLog;
+ 			dsAckPushReply(pipeDesc);
+ 			return nullptr;

@@ -186,3 +186,9 @@ darlingserver darlingserver-s2c-late-reply.patch
 # had checked in. The parent now waits for the check-in or the death of the child it has just created. Applies
 # after darlingserver-s2c-late-reply.patch.
 darlingserver darlingserver-fork-wait.patch
+# darlingserver-push-reply-bytes.patch: push_reply carried the address of a buffer on the client's stack. When
+# the client went on before the server had read it, the server copied whatever was there by then and delivered
+# it as the reply of the interrupted call: eight bytes of a siginfo, read as message 6. The bytes now arrive in
+# the datagram. A client that sends only the address is served as before. Applies after darlingserver-fork-
+# wait.patch.
+darlingserver darlingserver-push-reply-bytes.patch
