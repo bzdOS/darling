@@ -7,6 +7,7 @@
 # END_AI_HEADER
 import hashlib
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -48,7 +49,7 @@ echo mldr >>"$FAKE/builds"
 mkdir -p CMakeFiles/mldr.dir
 : >CMakeFiles/mldr.dir/mldr.c.o
 { printf 'CMakeFiles/mldr.dir/mldr.c.o: \\\n'; sed 's/$/ \\/' "$FAKE/mldr-reads"; echo; } >CMakeFiles/mldr.dir/mldr.c.o.d
-cat "$src"/startup/mldr/* >mldr
+cat "$src"/startup/mldr/*.c >mldr
 """
 
 
@@ -348,6 +349,40 @@ class GuestImages(unittest.TestCase):
         self.assertNotEqual(self.get(self.bd + "/" + MLDR), built)
         self.put(self.bd + "/" + MLDR, "of somebody else\n", 0o755)
         self.assertRegex(self.run_guest("--check", rc=1), "framework=mldr installed=[0-9a-f]+ reason=md5-drift")
+
+    def test_change_of_the_loader_leaves_the_guest_images_of_this_tree_current(self):
+        self.mldr_tree()
+        self.checked_against("# rules one\n")   # the prebuilt dyld row, against the generator of this tree
+        self.real_rows(("usr/", "build:"))
+
+        def stale():
+            out = self.run_guest("--provenance")
+            return sorted(re.findall(r"PROVENANCE \w+ image=(\S+) .* state=(?!current)", out))
+
+        self.run_guest("--rebuild")
+        self.assertEqual(stale(), [])
+        self.put(self.src + "/src/startup/mldr/mldr.c", "mldr two\n")
+        self.assertEqual(stale(), ["mldr"])
+        self.run_guest("--rebuild")
+        # the other sources of elfcalls/ are the loader's alone, the headers there are compiled by both sides
+        self.put(self.src + "/src/startup/mldr/elfcalls/threads.c", "two\n")
+        self.assertEqual(stale(), ["mldr"])
+        self.run_guest("--rebuild")
+        both = ["libsystem_kernel.dylib", "libsystem_platform.dylib", "mldr"]
+        self.put(self.src + "/src/startup/mldr/elfcalls/elfcalls.h", "two\n")
+        self.assertEqual(stale(), both)
+        self.run_guest("--rebuild")
+        self.put(self.src + "/src/external/darlingserver/include/darlingserver/shared.h", "two\n")
+        self.assertEqual(stale(), both)
+        self.run_guest("--rebuild")
+        self.put(self.src + "/src/startup/rtsig.c", "two\n")
+        self.assertEqual(stale(), ["libsystem_kernel.dylib", "libsystem_platform.dylib"])
+        # a guest build that starts to read the directory of the loader is refused, not left unseen
+        header = self.src + "/src/startup/mldr/include/new.h"
+        self.put(header, "new\n")
+        self.put(self.top + "/inputs", self.src + "/src/libsimple/a.c\n" + header + "\n")
+        self.assertIn("reads src/startup/mldr/include/new.h, the row of %s names no source for it" % KERNEL,
+                      self.run_guest("--rebuild", rc=1))
 
     def test_rebuild_does_not_guess_where_the_loader_is_installed(self):
         self.mldr_tree()
