@@ -16,9 +16,11 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 KERNEL = "usr/lib/system/libsystem_kernel.dylib"
 TARGET = "src/external/xnu/darling/src/libsystem_kernel/libsystem_kernel.dylib"
+PLATFORM = "usr/lib/system/libsystem_platform.dylib"
 DYLD = "usr/lib/dyld"
 PREBUILT = b"prebuilt dyld\n"
-KERNEL_ROW = KERNEL + " | src/libsimple/ build-freebsd/narrow-build-kernel.sh | sh build-freebsd/narrow-build-kernel.sh\n"
+KERNEL_ROW = (KERNEL + " " + PLATFORM + " | src/libsimple/ build-freebsd/narrow-build-kernel.sh"
+              " | sh build-freebsd/narrow-build-kernel.sh\n")
 PREBUILT_ROW = (DYLD + " | build-freebsd/guest-dyld.md5 build-freebsd/build-dyld-only.sh"
                 " build-freebsd/guest-dyld.rpc src/external/darlingserver/scripts/generate-rpc-wrappers.py"
                 " | sh build-freebsd/build-dyld-only.sh --prebuilt\n")
@@ -118,6 +120,20 @@ class GuestImages(unittest.TestCase):
         r = subprocess.run(["sh", self.src + "/build-freebsd/" + script, *args], env=env, capture_output=True, text=True)
         return r.returncode, r.stdout, r.stderr
 
+    def real_rows(self):
+        """guest-image-list.txt of this tree, with a stand-in for every source it names."""
+        text = self.get(HERE + "/guest-image-list.txt").decode()
+        self.rows(text)
+        for row in (line.split("|") for line in text.splitlines() if line.startswith("usr/")):
+            for name in row[1].split():
+                if name.startswith("submodule:"):
+                    name = "src/external/%s/" % name[len("submodule:"):]
+                path = os.path.join(self.src, name)
+                if name.endswith("/"):
+                    self.put(path + "stand-in", "one\n")
+                elif not os.path.exists(path):
+                    self.put(path, "one\n")
+
     def lines(self, name):
         path = self.top + "/" + name
         return len(self.get(path).split()) if os.path.exists(path) else 0
@@ -131,7 +147,7 @@ class GuestImages(unittest.TestCase):
         self.assertEqual(self.get(self.od + "/" + KERNEL + ".prev"), b"old kernel\n")
         self.run_guest("--check")
         self.assertIn("keep fw=libsystem_kernel.dylib", self.run_guest("--rebuild"))
-        self.assertEqual(self.builds(), 1)
+        self.assertEqual(self.builds(), 2)   # one target for each image of the kernel row
 
     def test_changed_source_stops_the_check_until_rebuilt(self):
         self.run_guest("--rebuild")
@@ -263,6 +279,23 @@ class GuestImages(unittest.TestCase):
         self.assertIn("framework=dyld installed=%s reason=source-changed" % hashlib.md5(PREBUILT).hexdigest(),
                       self.run_guest("--check", rc=1))
 
+    def test_libplatform_of_this_tree_follows_its_bytes_and_sources(self):
+        self.real_rows()
+        self.put(self.od + "/" + PLATFORM, "old platform\n")
+        self.run_guest("--rebuild")
+        self.run_guest("--check")
+        self.assertRegex(self.run_guest("--provenance"),
+                         "image=libsystem_platform.dylib md5=%s .* from=tree state=current"
+                         % hashlib.md5(self.get(self.od + "/" + PLATFORM)).hexdigest())
+        self.put(self.od + "/" + PLATFORM, "of somebody else\n")
+        self.assertRegex(self.run_guest("--check", rc=1),
+                         "framework=libsystem_platform.dylib installed=[0-9a-f]+ reason=md5-drift")
+        self.run_guest("--rebuild")
+        self.run_guest("--check")
+        self.put(self.src + "/src/external/libplatform/src/os/lock.c", "changed\n")
+        self.assertRegex(self.run_guest("--check", rc=1),
+                         "framework=libsystem_platform.dylib installed=[0-9a-f]+ reason=source-changed")
+
     def test_provenance_names_bytes_and_sources(self):
         self.run_guest("--rebuild")
         out = self.run_guest("--provenance")
@@ -277,7 +310,8 @@ class GuestImages(unittest.TestCase):
         src = os.environ.get("DARLING_SRC_DIR") or os.path.dirname(HERE)
         text = self.get(HERE + "/guest-image-list.txt").decode()
         rows = [line.lstrip("#").split("|") for line in text.splitlines() if line.count("|") == 2]
-        self.assertEqual(sorted({r[0].strip() for r in rows if r[0].strip().startswith("usr/")}), [DYLD, KERNEL])
+        self.assertEqual(sorted({i for r in rows for i in r[0].split() if i.startswith("usr/")}),
+                         [DYLD, KERNEL, PLATFORM])
         links = subprocess.run(["git", "-C", src, "ls-files", "-s", "src/external"],
                                capture_output=True, text=True, check=True).stdout
         for row in (r for r in rows if r[0].strip().startswith("usr/")):

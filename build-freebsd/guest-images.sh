@@ -1,7 +1,8 @@
 #!/bin/sh
 # START_AI_HEADER
 # MODULE: build-freebsd/guest-images.sh
-# PURPOSE: the guest libsystem_kernel.dylib and usr/lib/dyld follow their sources, or build and run say so.
+# PURPOSE: the guest libsystem_kernel.dylib, libsystem_platform.dylib and usr/lib/dyld follow their sources,
+#          or build and run say so.
 # INTENT: one build path per image (guest-image-list.txt), built as a whole cmake target, never relinked
 #         from hand-picked objects. Staleness is content only (framework-rebuild-guard.sh); the record sits
 #         in the overlay next to the images, so a copied overlay carries it.
@@ -148,16 +149,17 @@ install_image() {
 # Contract: never fails; a run log names the bytes it ran and the sources they were built from.
 provenance() {
 	_checked=$(guard --check 2>&1) || :
-	while IFS='|' read -r rel _ cmd; do
-		case "$rel" in ''|'#'*) continue ;; esac
-		rel=${rel%% *}
-		_n=${rel##*/}
+	while IFS='|' read -r images _ cmd; do
+		case "$images" in ''|'#'*) continue ;; esac
 		case "$cmd" in *--prebuilt*) _from=prebuilt ;; *) _from=tree ;; esac
-		_state=$(printf '%s\n' "$_checked" |
-			sed -n "s/^FRAMEWORK-CHK ok framework=$_n .*/current/p; s/^STAGECHK FAIL framework=$_n .*reason=//p")
-		_in=$(awk -v k="$rel" '$1 == k { print $3; exit }' "$RECORD" 2>/dev/null) || _in=
-		_md5=$(md5 -q "$OVERLAY/$rel" 2>/dev/null) || _md5=MISSING
-		echo "PROVENANCE guest image=$_n md5=$_md5 inputs=${_in:-none} from=$_from state=${_state:-unknown}"
+		for rel in $images; do
+			_n=${rel##*/}
+			_state=$(printf '%s\n' "$_checked" |
+				sed -n "s/^FRAMEWORK-CHK ok framework=$_n .*/current/p; s/^STAGECHK FAIL framework=$_n .*reason=//p")
+			_in=$(awk -v k="$rel" '$1 == k { print $3; exit }' "$RECORD" 2>/dev/null) || _in=
+			_md5=$(md5 -q "$OVERLAY/$rel" 2>/dev/null) || _md5=MISSING
+			echo "PROVENANCE guest image=$_n md5=$_md5 inputs=${_in:-none} from=$_from state=${_state:-unknown}"
+		done
 	done <"$LIST"
 }
 # END_PROVENANCE
