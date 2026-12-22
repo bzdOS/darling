@@ -52,14 +52,22 @@ void setup_macos_syscall_trap(void);
 int mldr_setup_thread_signal_stack(void);
 
 /*
- * purpose:   Call fn(arg) as a guest signal handler. If the native signal was
- *            delivered on mldr's own signal stack, switch to the guest's stack
- *            first: the interrupted guest rsp minus the red zone, or the top of
- *            the guest's registered sigaltstack when sa_onstack is set and one
- *            exists. The handler never runs on mldr's stack.
- * input:     intr_uctx — native ucontext_t of the signal; sa_onstack — guest asked SA_ONSTACK.
+ * purpose:   Deliver a signal to a guest handler the way a kernel does, with no
+ *            mldr frame live under it. A signal taken on mldr's own signal stack
+ *            is finished with sigreturn(2) first: the interrupted context, data and
+ *            any interrupted mldr frames move to the stack the handler runs on (the
+ *            interrupted guest stack, or the guest's sigaltstack when sa_onstack is
+ *            set and one exists), and uctx is rewritten to run fn there. fn's return
+ *            ends in a sigreturn(2) of the saved context, so a handler that leaves
+ *            by siglongjmp leaves nothing behind.
+ * input:     uctx — native ucontext_t of the signal; sa_onstack — guest asked SA_ONSTACK;
+ *            fn — runs the guest handler with a copy of data[len] and folds its edits
+ *            into the interrupted context it is given; data must not point into itself.
+ * output:    1 — uctx now leads to fn: return from the signal handler without touching
+ *            it; 0 — the signal was not on mldr's stack and fn has already run.
  */
-void mldr_call_guest_handler(const void *intr_uctx, int sa_onstack, void (*fn)(void *), void *arg);
+int mldr_deliver_guest_signal(void *uctx, int sa_onstack,
+                              void (*fn)(void *data, void *interrupted), void *data, size_t len);
 
 #if defined(__x86_64__)
 /*

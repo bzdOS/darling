@@ -106,7 +106,9 @@
 #include <signal.h>
 #include <ucontext.h>
 #if defined(__x86_64__)
-#include <machine/sigframe.h> /* struct sigframe, see mldr_guest_rsp */
+#include <machine/psl.h>      /* PSL_D, PSL_T, see mldr_deliver_guest_signal */
+#include <machine/sigframe.h> /* struct sigframe, see mldr_guest_ucontext */
+#include <machine/sysarch.h>  /* AMD64_GET_FSBASE, see mldr_deliver_guest_signal */
 #endif
 #include <errno.h>
 #include <unistd.h>
@@ -368,9 +370,6 @@ int mldr_trap_log_handlers = 1;
  */
 #define SIGSYS_ALTSTACK_SIZE (128 * 1024)
 #define MLDR_SIGSTK_PAGE     4096
-/* What one trap needs of the signal stack: the kernel's frame with its XSAVE area
- * and mldr's deepest handler. */
-#define MLDR_SIGSTK_ROOM     (24 * 1024)
 #define MLDR_SIGSTK_MAGIC    0x6d6c64726b737431ULL
 
 /*
@@ -714,22 +713,30 @@ mldr_linux_sigaltstack(const void *ssp, void *ossp)
     return 0;
 }
 
-/* START_MLDR_GUEST_STACK_SWITCH */
+/* START_MLDR_GUEST_DELIVERY */
 #if defined(__x86_64__)
-struct mldr_sw_ctx {
-    struct mldr_sigstk_hdr *h;
-    uintptr_t alt_end;    /* end of mldr's altstack while the guest handler runs */
-    sigset_t  mask;       /* mask to put back after a section with all signals held */
-    void (*fn)(void *);
-    void *arg;
+static long freebsd_raw_syscall(long nr, long a1, long a2, long a3,
+                                long a4, long a5, long a6);
+
+/* What a thread keeps while a guest handler runs, on the stack the handler runs on.
+ * Nothing of it stays on mldr's signal stack, so a handler that leaves by siglongjmp
+ * just abandons it, as it would a kernel's signal frame. */
+struct mldr_guest_frame {
+    ucontext_t uc;          /* the interrupted context, for sigreturn(2) */
+    void (*fn)(void *data, void *interrupted);
+    void *data;
+    void *held_from;        /* interrupted mldr frames: where they belong, */
+    const void *held;       /* where they wait meanwhile */
+    size_t held_len;        /* and how much; 0 when guest code was interrupted */
+    sigset_t *below;        /* uc_sigmask of the trap frame among them, or NULL */
 };
 
 /* Set before the abort() below. The crash handler must not offer that SIGABRT to the
- * guest: its handler would come through the same switch, fail the same way and abort
- * again, one level deeper each time, until the signal stack overflows. */
+ * guest: its handler would be delivered the same way, fail the same way and abort
+ * again, without end. */
 static volatile sig_atomic_t mldr_stack_switch_failed;
 
-static void
+static void __attribute__((noreturn))
 mldr_stack_switch_fatal(const char *msg)
 {
     (void)!write(2, msg, strlen(msg));
@@ -738,18 +745,18 @@ mldr_stack_switch_fatal(const char *msg)
 }
 
 /*
- * The guest rsp under a signal. The interrupted rsp is the guest's unless mldr's own
- * frames were interrupted; then it is in the frame the kernel wrote at the top of the
+ * The guest context under a signal. It is uc itself unless mldr's own frames were
+ * interrupted; then it is the frame the kernel wrote at the top of the
  * altstack when the thread came onto it. That frame is valid from the first
  * instruction, unlike anything mldr records itself: libthr restores the signal mask
  * before it calls a trap handler, and a pending signal is delivered right there.
  */
-static uintptr_t
-mldr_guest_rsp(const struct mldr_sigstk_hdr *h, const ucontext_t *uc)
+static ucontext_t *
+mldr_guest_ucontext(const struct mldr_sigstk_hdr *h, ucontext_t *uc)
 {
     uintptr_t rsp = uc->uc_mcontext.mc_rsp;
     if (rsp < h->base || rsp >= h->base + h->size)
-        return rsp;
+        return uc;
 
     stack_t ss;
     if (sigaltstack(NULL, &ss) != 0)
@@ -763,95 +770,135 @@ mldr_guest_rsp(const struct mldr_sigstk_hdr *h, const ucontext_t *uc)
         xsave = p;
     }
     p = (p - sizeof(struct sigframe)) & ~(uintptr_t)15;
-    const mcontext_t *m = &((const struct sigframe *)p)->sf_uc.uc_mcontext;
+    ucontext_t *below = &((struct sigframe *)p)->sf_uc;
+    const mcontext_t *m = &below->uc_mcontext;
 
     if (m->mc_len != sizeof(mcontext_t) ||
         (xsave != 0 && (uintptr_t)m->mc_xfpustate != xsave) ||
         ((uintptr_t)m->mc_rsp >= h->base && (uintptr_t)m->mc_rsp < h->base + h->size))
         mldr_stack_switch_fatal("[darling-mldr] FATAL: no guest frame at the top of the signal stack\n");
-    return m->mc_rsp;
+    return below;
 }
 
-/*
- * Runs on the guest stack, entered and left with all signals held. mldr's altstack
- * can only be changed while off it, and until it ends below the live mldr frames a
- * signal delivered here would be written over them.
- */
-static void
-mldr_sw_entry(void *p)
+/* Entered by sigreturn(2) on the handler's stack, as if called. */
+static void __attribute__((noreturn, used))
+mldr_guest_frame_run(struct mldr_guest_frame *f)
 {
-    struct mldr_sw_ctx *c = p;
-    stack_t s, old;
-    sigset_t all;
+    sigset_t all, before = f->uc.uc_sigmask;
+    /* The handler's system calls run mldr code that sets errno, and the trap this
+     * signal cut may be about to read it. By address: the handler may leave another
+     * TLS base behind. */
+    int *err = &errno, saved_errno = *err;
 
-    s.ss_sp = (void *)c->h->base;
-    s.ss_size = c->alt_end - c->h->base;
-    s.ss_flags = 0;
-    if (sigaltstack(&s, &old) != 0)
-        mldr_stack_switch_fatal("[darling-mldr] FATAL: cannot shrink the signal stack\n");
-    sigprocmask(SIG_SETMASK, &c->mask, NULL);
+    f->fn(f->data, &f->uc);
+    *err = saved_errno;
 
-    c->fn(c->arg);
-
+    /* A signal taken after the copy would build its frame over what was just put back. */
     sigfillset(&all);
-    sigprocmask(SIG_SETMASK, &all, &c->mask);
-    old.ss_flags = 0;
-    if (sigaltstack(&old, NULL) != 0)
-        mldr_stack_switch_fatal("[darling-mldr] FATAL: cannot restore the signal stack\n");
-}
-
-static void
-mldr_run_on_stack(uintptr_t sp, void (*fn)(void *), void *arg)
-{
-    __asm__ volatile(
-        "movq %%rsp, %%r12\n\t"
-        "movq %1, %%rsp\n\t"
-        "call *%2\n\t"
-        "movq %%r12, %%rsp\n\t"
-        : "+D"(arg) : "r"(sp), "r"(fn)
-        : "r12", "rax", "rcx", "rdx", "rsi", "r8", "r9", "r10", "r11",
-          "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
-          "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
-          "memory", "cc");
+    freebsd_raw_syscall(SYS_sigprocmask, SIG_SETMASK, (long)&all, 0, 0, 0, 0);
+    if (f->held_len != 0)
+        memcpy(f->held_from, f->held, f->held_len);
+    /* A signal that interrupted a system call: the mask the guest returns to is the
+     * one in the trap frame, so the handler's edits of uc_sigmask go there too. */
+    if (f->below != NULL) {
+        for (int i = 0; i < _SIG_WORDS; i++) {
+            uint32_t added = f->uc.uc_sigmask.__bits[i] & ~before.__bits[i];
+            uint32_t removed = before.__bits[i] & ~f->uc.uc_sigmask.__bits[i];
+            f->below->__bits[i] = (f->below->__bits[i] | added) & ~removed;
+        }
+    }
+    freebsd_raw_syscall(SYS_sigreturn, (long)&f->uc, 0, 0, 0, 0, 0);
+    mldr_stack_switch_fatal("[darling-mldr] FATAL: cannot return from a guest signal handler\n");
 }
 #endif
 
-void
-mldr_call_guest_handler(const void *intr_uctx, int sa_onstack, void (*fn)(void *), void *arg)
+int
+mldr_deliver_guest_signal(void *uctx, int sa_onstack,
+                          void (*fn)(void *data, void *interrupted), void *data, size_t len)
 {
 #if defined(__x86_64__)
+    ucontext_t *uc = uctx;
     struct mldr_sigstk_hdr *h = mldr_cur_hdr();
-    uintptr_t cur = (uintptr_t)__builtin_frame_address(0);
 
-    if (h != NULL && cur >= h->base && cur < h->base + h->size) {
-        /* Delivered on mldr's signal stack: move to the guest's stack. */
-        uintptr_t ir = mldr_guest_rsp(h, intr_uctx);
-        uintptr_t target;
-        int g_on = sa_onstack && h->g_sp != 0 && !(h->g_flags & LINUX_SS_DISABLE);
-        if (g_on && !(ir >= h->g_sp && ir < h->g_sp + h->g_size))
-            target = h->g_sp + h->g_size;
-        else
-            target = ir - 128;    /* red zone */
-        target &= ~(uintptr_t)15;
-
-        struct mldr_sw_ctx c = { .h = h, .fn = fn, .arg = arg };
-        c.alt_end = (cur - 2048) & ~(uintptr_t)15;
-        if (c.alt_end < h->base + MLDR_SIGSTK_ROOM)
-            mldr_stack_switch_fatal("[darling-mldr] FATAL: signal stack used up by nested guest handlers\n");
-
-        sigset_t all;
+    if (h != NULL && (uintptr_t)uc >= h->base && (uintptr_t)uc < h->base + h->size) {
+        /* The frame is on mldr's signal stack. Another signal would be given the
+         * same place on the guest stack as this one while it is being filled. */
+        sigset_t all, handler_mask;
         sigfillset(&all);
-        sigprocmask(SIG_SETMASK, &all, &c.mask);
-        mldr_run_on_stack(target, mldr_sw_entry, &c);
-        sigprocmask(SIG_SETMASK, &c.mask, NULL);
-        return;
+        freebsd_raw_syscall(SYS_sigprocmask, SIG_SETMASK, (long)&all, (long)&handler_mask, 0, 0, 0);
+
+        ucontext_t *guest_uc = mldr_guest_ucontext(h, uc);
+        const mcontext_t *guest = &guest_uc->uc_mcontext;
+        uintptr_t ir = guest->mc_rsp;
+        int on_alt = h->g_sp != 0 && ir >= h->g_sp && ir < h->g_sp + h->g_size;
+        int to_alt = sa_onstack && h->g_sp != 0 && !(h->g_flags & LINUX_SS_DISABLE) && !on_alt;
+        uintptr_t sp = ir - 128;    /* red zone */
+        uintptr_t held_from = 0, held = 0;
+        size_t held_len = 0;
+
+        /* Interrupted mldr frames go to the interrupted stack even when the handler
+         * takes the guest's signal stack: that one may be small. */
+        if (guest_uc != uc) {
+            held_from = (uc->uc_mcontext.mc_rsp - 128) & ~(uintptr_t)15;
+            if (held_from < h->base)
+                held_from = h->base;
+            held_len = h->base + h->size - held_from;
+            sp = held = (sp - held_len) & ~(uintptr_t)63;
+        }
+        if (to_alt)
+            sp = h->g_sp + h->g_size;
+
+        size_t xlen = (uc->uc_mcontext.mc_flags & _MC_HASFPXSTATE)
+                          ? (size_t)uc->uc_mcontext.mc_xfpustate_len : 0;
+        uintptr_t xsave = sp = (sp - xlen) & ~(uintptr_t)63;
+        uintptr_t copy = sp = (sp - len) & ~(uintptr_t)15;
+        sp = (sp - sizeof(struct mldr_guest_frame)) & ~(uintptr_t)15;
+        struct mldr_guest_frame *f = (struct mldr_guest_frame *)sp;
+        sp -= 8;                    /* where a call would have put the return address */
+
+        if ((on_alt || to_alt) && sp < h->g_sp)
+            mldr_stack_switch_fatal("[darling-mldr] FATAL: guest signal stack used up\n");
+
+        if (held_len != 0)
+            memcpy((void *)held, (const void *)held_from, held_len);
+        f->uc = *uc;
+        if (xlen != 0) {
+            memcpy((void *)xsave, (const void *)uc->uc_mcontext.mc_xfpustate, xlen);
+            f->uc.uc_mcontext.mc_xfpustate = xsave;
+        }
+        memcpy((void *)copy, data, len);
+        f->fn = fn;
+        f->data = (void *)copy;
+        f->held_from = (void *)held_from;
+        f->held = (const void *)held;
+        f->held_len = held_len;
+        f->below = guest_uc != uc ? &guest_uc->uc_sigmask : NULL;
+        /* unwinders see the handler called from the guest code it interrupted */
+        *(uintptr_t *)sp = guest->mc_rip;
+
+        long fsbase = 0;
+        if (freebsd_raw_syscall(SYS_sysarch, AMD64_GET_FSBASE, (long)&fsbase, 0, 0, 0, 0) != 0)
+            mldr_stack_switch_fatal("[darling-mldr] FATAL: cannot read the TLS base\n");
+
+        mcontext_t *mc = &uc->uc_mcontext;
+        mc->mc_rbp = guest->mc_rbp;
+        mc->mc_rip = (register_t)(uintptr_t)mldr_guest_frame_run;
+        mc->mc_rdi = (register_t)(uintptr_t)f;
+        mc->mc_rsp = (register_t)sp;
+        mc->mc_rflags &= ~(register_t)(PSL_D | PSL_T);
+        mc->mc_fsbase = fsbase;             /* as a signal handler: the native TLS base */
+        mc->mc_ownedfp = _MC_FPOWNED_NONE;  /* and a clean FPU */
+        mc->mc_flags &= ~_MC_HASFPXSTATE;
+        uc->uc_sigmask = handler_mask;
+        return 1;
     }
 #else
-    (void)intr_uctx; (void)sa_onstack;
+    (void)sa_onstack; (void)len;
 #endif
-    fn(arg);
+    fn(data, uctx);
+    return 0;
 }
-/* END_MLDR_GUEST_STACK_SWITCH */
+/* END_MLDR_GUEST_DELIVERY */
 
 /* ── open(2) flag translation ──────────────────────────────────────────────── */
 
@@ -4204,7 +4251,7 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         return fds[0];
     }
     case LINUX_SYS_sigaltstack:
-        /* Guest altstack is stored per thread for mldr_call_guest_handler; the
+        /* Guest altstack is stored per thread for mldr_deliver_guest_signal; the
          * native altstack (mldr's own signal stack) is never touched. */
         return mldr_linux_sigaltstack((const void *)a1, (void *)a2);
     case LINUX_SYS_getrandom:
@@ -6471,6 +6518,14 @@ mldr_crash_claim(void)
     return __atomic_exchange_n(&mldr_crash_taken[(int)(tid & 63)], 1,
                                __ATOMIC_ACQ_REL) == 0;
 }
+
+static void
+mldr_crash_release(void)
+{
+    long tid = 0;
+    freebsd_raw_syscall(SYS_thr_self, (long)&tid, 0, 0, 0, 0, 0);
+    __atomic_store_n(&mldr_crash_taken[(int)(tid & 63)], 0, __ATOMIC_RELEASE);
+}
 /* END_CRASH_REENTRY_GUARD */
 
 /* START_ALTSTACK_UCTX_CHAIN */
@@ -7184,16 +7239,13 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
     if ((signo == SIGSEGV || signo == SIGBUS || signo == SIGABRT) &&
         !mldr_stack_switch_failed &&
         mldr_sat_chain_fatal(signo, info, uctx_void)) {
-        /* START_CRASH_EARLY_EXIT */
-        /* The guest handler ran. On this path its edits to the translated
-         * Linux ucontext are not written back, so resuming can only re-execute
-         * the faulting instruction and dump again; a re-delivered signal lands
-         * inside mldr's own trap path instead (ns16: FATAL#4 in the recvmsg
-         * traplog, FATAL#5 after it). One full dump is the trace: exit with the
-         * conventional 128+signo. A handler that leaves by siglongjmp never
-         * returns here. */
-        _exit(128 + signo);
-        /* END_CRASH_EARLY_EXIT */
+        /* START_CRASH_HANDOVER */
+        /* The context now leads to the guest handler; the process exits with
+         * 128+signo if that returns. It may also leave by siglongjmp, and the
+         * thread's next fatal signal is then a new one, not a duplicate. */
+        mldr_crash_release();
+        return;
+        /* END_CRASH_HANDOVER */
     }
     /* END_CRASH_CHAIN */
 
