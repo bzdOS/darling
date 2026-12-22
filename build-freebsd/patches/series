@@ -150,3 +150,9 @@ darlingserver darlingserver-semaphore-wait-result.patch
 # darlingserver-delay-spins.patch: delay() slept where XNU spins; under a lock retry the sleep was a second wait on a
 # thread still linked on a waitq (panic), or its timeout replaced the result of the first wait.
 darlingserver darlingserver-delay-spins.patch
+# darlingserver-wait-timer-cancel.patch: thread_unblock left the timer of a finished wait armed, unlike XNU. The
+# timer could then end the next wait of the same thread with a timeout that was not its own, or fire on a thread
+# being destroyed. The timer is now cancelled in one place, under the thread lock, by every way out of a wait.
+# An abandoned wait returns the result it already had instead of always "interrupted". Applies after
+# darlingserver-delay-spins.patch.
+darlingserver darlingserver-wait-timer-cancel.patch

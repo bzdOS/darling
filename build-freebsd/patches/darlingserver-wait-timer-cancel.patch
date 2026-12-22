@@ -1,0 +1,195 @@
+--- a/duct-tape/src/thread.c
++++ b/duct-tape/src/thread.c
+@@ -45,6 +45,21 @@
+ 
+ kern_return_t thread_get_state(thread_t thread, int flavor, thread_state_t state, mach_msg_type_number_t* state_count);
+ 
++/* START_WAIT_TIMER_CANCEL */
++// Thread locked. Every path that ends a wait takes its timeout off the timer queue, as XNU's thread_unblock() does:
++// a timeout left armed fires into the next wait of the thread, and an untimed wait then returns
++// KERN_OPERATION_TIMED_OUT. A FALSE cancel means the expiry has already left the queue: it finds
++// wait_timer_is_set clear (or a newer expiry counted in wait_timer_active) and ends nothing.
++static void dtape_thread_cancel_wait_timer_locked(dtape_thread_t* thread) {
++	if (thread->xnu_thread.wait_timer_is_set) {
++		if (timer_call_cancel(&thread->xnu_thread.wait_timer)) {
++			thread->xnu_thread.wait_timer_active--;
++		}
++		thread->xnu_thread.wait_timer_is_set = FALSE;
++	}
++}
++/* END_WAIT_TIMER_CANCEL */
++
+ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* context) {
+ 	dtape_thread_t* thread = malloc(sizeof(dtape_thread_t));
+ 	if (!thread) {
+@@ -131,19 +146,9 @@
+ 
+ 	thread_lock(&thread->xnu_thread);
+ 
+-	/*
+-	 *	Cancel wait timer, and wait for
+-	 *	concurrent expirations.
+-	 */
+-	if (thread->xnu_thread.wait_timer_is_set) {
+-		thread->xnu_thread.wait_timer_is_set = FALSE;
+-
+-		if (timer_call_cancel(&thread->xnu_thread.wait_timer)) {
+-			thread->xnu_thread.wait_timer_active--;
+-		}
+-	}
+-
+-	while (thread->xnu_thread.wait_timer_active > 0);
++	/* START_THREAD_DESTROY_WAIT_TIMER */
++	dtape_thread_cancel_wait_timer_locked(thread);
++	/* END_THREAD_DESTROY_WAIT_TIMER */
+ 
+ 	// pull the thread from any waitqs it might have been waiting on
+ 	thread->xnu_thread.state |= TH_TERMINATE;
+@@ -164,7 +169,20 @@
+ 
+ 	dtape_hooks->thread_context_dispose(thread->context);
+ 
+-	free(thread);
++	/* START_THREAD_DESTROY_FREE */
++	// An expiry that has already left the timer queue still has to lock this thread. It cannot be waited for here:
++	// expiries run in a kernel microthread, so a spin (delay() spins too) never lets the only worker run this one,
++	// and the caller may hold a queue lock. So the last such expiry frees the memory; the NULL context tells it
++	// that everything else is done.
++	thread_lock(&thread->xnu_thread);
++	thread->context = NULL;
++	bool expiry_pending = thread->xnu_thread.wait_timer_active > 0;
++	thread_unlock(&thread->xnu_thread);
++
++	if (!expiry_pending) {
++		free(thread);
++	}
++	/* END_THREAD_DESTROY_FREE */
+ };
+ 
+ void dtape_thread_entering(dtape_thread_t* thread) {
+@@ -480,6 +498,10 @@
+ 	if (thread->xnu_thread.wait_result == THREAD_WAITING) {
+ 		thread->xnu_thread.state &= ~(TH_UNINT | TH_WAIT);
+ 		thread->xnu_thread.wait_result = THREAD_INTERRUPTED;
++		/* START_SIGEXC_ENTER_WAIT_TIMER */
++		// TH_WAIT is already clear, so clear_wait_internal() will not reach thread_unblock()
++		dtape_thread_cancel_wait_timer_locked(thread);
++		/* END_SIGEXC_ENTER_WAIT_TIMER */
+ 		clear_wait_internal(&thread->xnu_thread, THREAD_INTERRUPTED);
+ 	}
+ 	thread_unlock(&thread->xnu_thread);
+@@ -559,6 +581,10 @@
+ 	thread->xnu_thread.state &= ~(TH_UNINT | TH_WAIT);
+ 	thread->xnu_thread.state |= TH_TERMINATE;
+ 	thread->xnu_thread.wait_result = THREAD_INTERRUPTED;
++	/* START_THREAD_DYING_WAIT_TIMER */
++	// a terminating thread is never passed to thread_unblock() by clear_wait_internal()
++	dtape_thread_cancel_wait_timer_locked(thread);
++	/* END_THREAD_DYING_WAIT_TIMER */
+ 	clear_wait_internal(&thread->xnu_thread, THREAD_INTERRUPTED);
+ 	thread_unlock(&thread->xnu_thread);
+ };
+@@ -588,15 +614,21 @@
+ 	return thread_deallocate(thread);
+ };
+ 
++/* START_ABANDON_PENDING_WAIT */
+ // Thread locked. The thread runs again although its wait is still pending (wait_result is THREAD_WAITING) and
+ // TH_WAIT is gone: dtape_thread_entering() cleared it because the client thread started a new call. Nobody will
+ // deliver a wakeup to this wait any more, and THREAD_WAITING is not a result (semaphore_block panicked on it):
+ // take the thread off its waitq and finish the wait as interrupted.
++// The result is read back: clear_wait_internal() can release the thread lock while the waitq is busy, and a waker
++// that got in then has already given its wakeup to this wait (a consumed semaphore signal must not become
++// KERN_ABORTED).
+ static wait_result_t dtape_abandon_pending_wait_locked(dtape_thread_t* thread) {
+ 	thread->xnu_thread.wait_result = THREAD_INTERRUPTED;
++	dtape_thread_cancel_wait_timer_locked(thread);
+ 	clear_wait_internal(&thread->xnu_thread, THREAD_INTERRUPTED);
+-	return THREAD_INTERRUPTED;
++	return thread->xnu_thread.wait_result;
+ }
++/* END_ABANDON_PENDING_WAIT */
+ 
+ static void thread_continuation_callback(void* context) {
+ 	dtape_thread_t* thread = context;
+@@ -678,13 +710,16 @@
+ 	return thread_block_parameter(continuation, NULL);
+ };
+ 
++/* START_THREAD_UNBLOCK */
+ // thread locked
+ boolean_t thread_unblock(thread_t xthread, wait_result_t wresult) {
+ 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
+ 	thread->xnu_thread.wait_result = wresult;
++	dtape_thread_cancel_wait_timer_locked(thread);
+ 	dtape_hooks->thread_resume(thread->context);
+ 	return TRUE;
+ };
++/* END_THREAD_UNBLOCK */
+ 
+ // thread locked
+ kern_return_t thread_go(thread_t thread, wait_result_t wresult, waitq_options_t option) {
+@@ -1810,13 +1845,17 @@
+ /*
+  *	Thread wait timer expiration.
+  */
++/* START_THREAD_TIMER_EXPIRE */
+ void
+ thread_timer_expire(
+ 	void                    *p0,
+ 	__unused void   *p1)
+ {
+ 	thread_t                thread = p0;
++	dtape_thread_t*         dthread = dtape_thread_for_xnu_thread(thread);
+ 	spl_t                   s;
++	bool                    referenced = false;
++	bool                    free_memory;
+ 
+ 	assert_thread_magic(thread);
+ 
+@@ -1825,12 +1864,26 @@
+ 	if (--thread->wait_timer_active == 0) {
+ 		if (thread->wait_timer_is_set) {
+ 			thread->wait_timer_is_set = FALSE;
+-			clear_wait_internal(thread, THREAD_TIMED_OUT);
++			// clear_wait_internal() can release the thread lock: keep the thread alive across it. With no reference
++			// left dtape_thread_destroy() is on its way and takes the thread off its waitq itself
++			referenced = os_ref_retain_try(&thread->ref_count);
++			if (referenced) {
++				clear_wait_internal(thread, THREAD_TIMED_OUT);
++			}
+ 		}
+ 	}
++	// destroy finished while this expiry was on its way here and left the memory to the last one
++	free_memory = thread->wait_timer_active == 0 && dthread->context == NULL;
+ 	thread_unlock(thread);
+ 	splx(s);
++
++	if (free_memory) {
++		free(dthread);
++	} else if (referenced) {
++		thread_deallocate(thread);
++	}
+ }
++/* END_THREAD_TIMER_EXPIRE */
+ 
+ /*
+  *	assert_wait_queue:
+--- a/duct-tape/src/timer.c
++++ b/duct-tape/src/timer.c
+@@ -73,9 +73,14 @@
+ 	return &timer_queue;
+ };
+ 
++/* START_TIMER_QUEUE_CANCEL */
++// The host timer is never pushed back or disarmed here. timer_call_enter() arms it before the call is on the
++// queue, so a cancel on another host thread (a dying process is handled by the main loop) does not see that call
++// in new_deadline, and arming new_deadline would drop its timeout. A spurious expiry costs one wakeup:
++// dtape_timer_fired() re-arms from the queue head.
+ void timer_queue_cancel(mpqueue_head_t* queue, uint64_t deadline, uint64_t new_deadline) {
+-	dtape_hooks->timer_arm(new_deadline, true);
+ };
++/* END_TIMER_QUEUE_CANCEL */
+ 
+ mpqueue_head_t* timer_queue_cpu(int cpu) {
+ 	return &timer_queue;
