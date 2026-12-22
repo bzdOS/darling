@@ -37,13 +37,30 @@ record() {
 }
 # END_BUILD_RECORD
 
+# START_SUBMODULE_KEYS
+# Contract: one run of submodule-sync.py identifies every submodule the list names, KEYS holds "name key"
+# lines. Starting it per source cost more than all the hashing. A name without a key is an error below.
+KEYS=
+load_keys() {
+	_names=$(awk -F'|' '/^[[:space:]]*#/ || NF < 3 { next }
+		{ n = split($2, s, " ")
+		  for (i = 1; i <= n; i++) if (sub(/^submodule:/, "", s[i]) && !seen[s[i]]++) print s[i] }' "$LIST")
+	[ -n "$_names" ] || return 0
+	_out=$(DARLING_SRC_DIR="$SRC" python3 "$SRC/build-freebsd/submodule-sync.py" --key $_names) ||
+		printf '%s\n' "$_out" | grep '^SUBMODULE-SYNC' >&2
+	KEYS=$(printf '%s\n' "$_out" |
+		awk -v names="$(echo $_names)" 'BEGIN { split(names, n, " ") } (NR in n) { print n[NR], $0 }')
+}
+# END_SUBMODULE_KEYS
+
 # START_SOURCE_HASH
 # Contract: a source is a file, a directory (trailing /) or submodule:<name> (its recorded commit + patches/series).
 # A directory is its files and where its symlinks point. A source that is not there is an error: a hash of
 # nothing never changes and would keep the image forever.
 source_id() {
 	case "$1" in
-	submodule:*) DARLING_SRC_DIR="$SRC" python3 "$SRC/build-freebsd/submodule-sync.py" --key "${1#submodule:}" ;;
+	submodule:*) printf '%s\n' "$KEYS" | awk -v s="${1#submodule:}" \
+		'$1 == s && length($2) == 64 && $2 !~ /[^0-9a-f]/ { print $2; ok = 1 } END { exit !ok }' ;;
 	# LC_ALL=C: the order of the files is part of the hash, and the gate and a run do not share a locale
 	*/) [ -d "$SRC/$1" ] && (cd "$SRC/$1" && { find . -type f -print0 | LC_ALL=C sort -z | xargs -0 md5 -r
 		find . -type l -print0 | LC_ALL=C sort -z | xargs -0 stat -f '%N %Y'; } | md5 -q) ;;
@@ -110,6 +127,7 @@ rebuild_row() {
 }
 # END_REBUILD_ROW
 
+load_keys
 rc=0
 while IFS='|' read -r images srcs cmd; do
 	images=$(printf '%s' "$images" | trim)

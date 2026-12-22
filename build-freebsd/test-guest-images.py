@@ -39,6 +39,20 @@ printf '%s\n' "CMAKE_HOME_DIRECTORY:INTERNAL=$s" CMAKE_BUILD_TYPE:STRING= COMPON
 """
 
 
+# the submodule-sync.py of the test tree: it notes each run; a submodule is what its directory holds
+FAKE_SYNC = """import hashlib, os, sys
+with open(os.environ["FAKE"] + "/syncs", "a") as log:
+    log.write(" ".join(["run"] + sys.argv[1:]) + "\\n")
+for name in sys.argv[2:] if sys.argv[1:2] == ["--key"] else []:
+    digest = hashlib.sha256(name.encode())
+    for top, dirs, files in sorted(os.walk(os.path.join(os.environ["DARLING_SRC_DIR"], "src/external", name))):
+        for leaf in sorted(files):
+            with open(os.path.join(top, leaf), "rb") as f:
+                digest.update(f.read())
+    print(digest.hexdigest())
+"""
+
+
 class GuestImages(unittest.TestCase):
     def setUp(self):
         self.top = tempfile.mkdtemp(prefix="guest-images-test.")
@@ -52,7 +66,7 @@ class GuestImages(unittest.TestCase):
         self.put(self.src + "/build-freebsd/guest-dyld.md5", "# declared\n%s\n" % hashlib.md5(PREBUILT).hexdigest())
         self.generator("rules one\n")
         self.checked_against("rules one\n")
-        self.put(self.src + "/build-freebsd/submodule-sync.py", "")
+        self.put(self.src + "/build-freebsd/submodule-sync.py", FAKE_SYNC)
         self.put(self.src + "/build-freebsd/probe-launch.sh", "")
         self.put(self.src + "/src/libsimple/a.c", "one\n")
         self.put(self.src + "/src/other/x.h", "x\n")
@@ -98,7 +112,7 @@ class GuestImages(unittest.TestCase):
 
     def launch(self, script, *args):
         env = dict(os.environ, DARLING_SRC_DIR=self.src, DARLING_BUILD_DIR=self.bd, DARLING_OVERLAY=self.od,
-                   CHROME_APP=self.top, XDG_RUNTIME_DIR=self.top, WAYLAND_DISPLAY="wayland-test")
+                   CHROME_APP=self.top, XDG_RUNTIME_DIR=self.top, WAYLAND_DISPLAY="wayland-test", FAKE=self.top)
         for name in ("CHROME_SR_LAUNCH", "BSD_SDK_FLAT"):
             env.pop(name, None)
         r = subprocess.run(["sh", self.src + "/build-freebsd/" + script, *args], env=env, capture_output=True, text=True)
@@ -237,6 +251,17 @@ class GuestImages(unittest.TestCase):
         self.assertEqual(rc, 1, out + err)
         self.assertIn("STAGECHK FAIL guest images are not the build of this tree", out)
         self.assertEqual(os.listdir(self.bd), [])
+
+    def test_check_starts_submodule_sync_once_for_all_submodules(self):
+        self.rows(KERNEL_ROW.replace("src/libsimple/", "src/libsimple/ submodule:aaa submodule:bbb"),
+                  PREBUILT_ROW.replace(" | build-freebsd/", " | submodule:bbb submodule:ccc build-freebsd/", 1))
+        self.run_guest("--rebuild")
+        os.remove(self.top + "/syncs")
+        self.run_guest("--check")
+        self.assertEqual(self.get(self.top + "/syncs"), b"run --key aaa bbb ccc\n")
+        self.put(self.src + "/src/external/ccc/x.c", "changed\n")
+        self.assertIn("framework=dyld installed=%s reason=source-changed" % hashlib.md5(PREBUILT).hexdigest(),
+                      self.run_guest("--check", rc=1))
 
     def test_provenance_names_bytes_and_sources(self):
         self.run_guest("--rebuild")

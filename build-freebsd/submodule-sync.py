@@ -7,12 +7,13 @@
 # DEPENDENCIES: git, python3. Called by build-all.sh, build-mldr-only.sh, build-darlingserver.sh,
 #         build-stub-data.sh, build-appkit.sh.
 #         framework-rebuild-guard.sh asks --key whether the images built from a submodule are current.
-# PUBLIC_API: submodule-sync.py [--check] [submodule ...] | --key <submodule>
+# PUBLIC_API: submodule-sync.py [--check] [submodule ...] | --key <submodule> [submodule ...]
 # END_AI_HEADER
 """Sync submodule working trees to <recorded commit> + patches/series.
 
   submodule-sync.py [--check] [name ...]     name = directory under src/external (default: all)
-  submodule-sync.py --key name               print the identity of the wanted content, touch nothing
+  submodule-sync.py --key name [name ...]    print the identity of the wanted content, one line per name
+                                             in order ("-" when it is no submodule), touch nothing
 
 --check says what a sync would do (is every commit here, does every patch apply, which files differ)
 and touches no working file.
@@ -115,6 +116,22 @@ def wanted_tree(repo, commit, patches, scratch):
             raise SyncError("%s does not apply to commit %s: %s" % (name, commit[:9], e))
     return git(repo, "write-tree", index=scratch)
 # END_WANTED
+
+
+# START_KEYS
+def print_keys(names):
+    """One line per name: the gitlinks and the series are read once for all of them."""
+    if not names:
+        raise SyncError("--key needs a submodule name")
+    links, series = gitlinks(SRC), read_series()
+    for name in names:
+        path = EXTERNAL + name
+        print(content_key(links[path], series.get(name, [])) if path in links else "-")
+    unknown = [n for n in names if EXTERNAL + n not in links]
+    if unknown:
+        raise SyncError("not a submodule under src/external: " + ", ".join(unknown))
+    return 0
+# END_KEYS
 
 
 # START_REPOSITORY
@@ -252,12 +269,7 @@ def main(argv):
         print(__doc__)
         return 0
     if argv[:1] == ["--key"]:
-        path = EXTERNAL + argv[1]
-        links = gitlinks(SRC)
-        if path not in links:
-            raise SyncError("not a submodule under src/external: " + argv[1])
-        print(content_key(links[path], read_series().get(argv[1], [])))
-        return 0
+        return print_keys(argv[1:])
     check = "--check" in argv
     names = [a for a in argv if a != "--check"]
     reexec_as_owner()

@@ -190,6 +190,11 @@ class SubmoduleSync(unittest.TestCase):
         self.assertNotIn(self.sync("--key", "foo"), (first, patched))
         self.sync("--key", "nosuch", rc=1)
 
+    def test_keys_of_several_names_are_one_line_each_in_order(self):
+        one = self.sync("--key", "foo")
+        self.assertEqual(self.sync("--key", "foo", "foo"), one * 2)
+        self.assertEqual(self.sync("--key", "nosuch", "foo", rc=1).splitlines()[:2], ["-", one.strip()])
+
 
 if __name__ == "__main__":
     unittest.main()
