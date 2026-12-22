@@ -1735,6 +1735,38 @@ dispatch_macos_bsd_syscall(unsigned int macos_nr,
 
 /* ── macOS Mach trap dispatcher ────────────────────────────────────────────── */
 
+/* START_WPORT_SEND_FAIL_LOG
+ * contract: a failed mach_msg (send or receive) is logged verbatim from the
+ * message header the guest passed: msgh_bits, msgh_remote_port and msgh_id,
+ * plus the trap's return code. The header layout mirrors mach_msg_header_t
+ * (src/external/xnu/osfmk/mach/message.h, "typedef struct{ ... } mach_msg_header_t")
+ * field for field; mldr keeps its own copy because it builds against FreeBSD
+ * headers, not the Mach ones. This only logs: the trap's return value and the
+ * guest-visible behaviour stay unchanged.
+ */
+struct mldr_mach_msg_hdr {
+    uint32_t bits;
+    uint32_t size;
+    uint32_t remote_port;
+    uint32_t local_port;
+    uint32_t voucher_port;
+    int32_t  id;
+};
+
+static void
+mldr_wport_log(const char *trap, int ret, const void *msg)
+{
+    const struct mldr_mach_msg_hdr *hdr = (const struct mldr_mach_msg_hdr *)msg;
+
+    if (hdr == NULL) {
+        TRAPLOG("[darling-mldr] WPORT %s ret=%d msg=null\n", trap, ret);
+        return;
+    }
+    TRAPLOG("[darling-mldr] WPORT %s ret=%d msgh_bits=0x%x msgh_remote_port=0x%x msgh_id=0x%x\n",
+        trap, ret, hdr->bits, hdr->remote_port, (uint32_t)hdr->id);
+}
+/* END_WPORT_SEND_FAIL_LOG */
+
 /*
  * purpose:  Dispatch a macOS Mach trap to darlingserver via RPC.
  *           The five early bootstrap traps (mach_reply_port, *_self_trap, and
@@ -1817,6 +1849,11 @@ dispatch_mach_trap(int trap_nr,
             0,                       /* priority (absent in 7-arg form) */
             (void*)stack_arg1        /* rcv_msg from caller's stack */
         );
+        /* START_WPORT_LOG_MSG_TRAP */
+        if (ret != 0) {
+            mldr_wport_log("mach_msg_trap", ret, (void*)a1);
+        }
+        /* END_WPORT_LOG_MSG_TRAP */
         if (ret < 0) {
             TRAPLOG(
                 "[darling-mldr] mach_trap: mach_msg_trap RPC failed: %d\n", ret);
@@ -1838,6 +1875,11 @@ dispatch_mach_trap(int trap_nr,
             (uint32_t)stack_arg1,    /* priority from caller's stack */
             (void*)a1                /* rcv_msg: default to msg (stack+16 TODO) */
         );
+        /* START_WPORT_LOG_MSG_OVERWRITE */
+        if (ret != 0) {
+            mldr_wport_log("mach_msg_overwrite", ret, (void*)a1);
+        }
+        /* END_WPORT_LOG_MSG_OVERWRITE */
         if (ret < 0) {
             TRAPLOG(
                 "[darling-mldr] mach_trap: mach_msg_overwrite RPC failed: %d\n", ret);
