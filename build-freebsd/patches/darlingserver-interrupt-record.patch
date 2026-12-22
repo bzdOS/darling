@@ -1,0 +1,571 @@
+--- a/internal-include/darlingserver/thread.hpp
++++ b/internal-include/darlingserver/thread.hpp
+@@ -119,16 +119,9 @@
+ 		std::condition_variable_any _runningCondvar;
+ 		DeferralState _deferralState = DeferralState::NotDeferred;
+ 		uint32_t _bsdReturnValue = 0;
+-		bool _interruptedForSignal = false;
+-		std::function<void()> _interruptedContinuation = nullptr;
+-		ucontext_t _syscallReturnHereDuringInterrupt;
+-		bool _didSyscallReturnDuringInterrupt = false;
+-		bool _handlingInterruptedCall = false;
+ 		dtape_semaphore_t* _s2cInterruptEnterSemaphore = nullptr;
+ 		dtape_semaphore_t* _s2cInterruptExitSemaphore = nullptr;
+ 		bool _deferReplyForS2C = false;
+-		// thread_suspended was called by the current signal handler: its interrupt_exit re-checks the suspend count
+-		bool _suspendHandlerSeen = false;
+ 		std::deque<Message> _deferredReplies;
+ 
+ 		struct InterruptContext {
+@@ -140,9 +133,26 @@
+ 			// too (on a lock) before it jumps back here
+ 			ucontext_t savedContext;
+ 			/* END_INTERRUPTED_OWN_CONTEXT */
++			// level of the code parked in savedContext or continuation (see _runningLevel)
++			size_t savedLevel = 0;
++			std::function<void()> continuation = nullptr;
++			// where this record's handler waits while the interrupted call is finished
++			ucontext_t returnContext;
++			bool returned = false;
++			bool jumpedBack = false;
++			bool priorOverride = false;
++			// thread_suspended was called by this handler: its interrupt_exit re-checks the suspend count
++			bool suspendHandlerSeen = false;
+ 			int signal = 0;
+ 		};
+-		std::stack<InterruptContext> _interrupts;
++		// START_INTERRUPT_LEVELS
++		// _interrupts[i] holds what the handler of level i+1 interrupted. All state of one interrupt lives in its record: a
++		// handler can park, and a nested one can run on top of it. deque: a push keeps references to the records below valid
++		std::deque<InterruptContext> _interrupts;
++		// level of the code running (or parked) on this thread, 0 outside any handler. Below _interrupts.size() while an
++		// interrupted call is being finished inside a handler; its call and reply then belong to _interrupts[_runningLevel]
++		size_t _runningLevel = 0;
++		// END_INTERRUPT_LEVELS
+ 		std::queue<std::shared_ptr<Call>> _pendingInterrupts;
+ 		std::optional<Message> _pendingSavedReply = std::nullopt;
+ 		bool _dead = false;
+@@ -177,6 +187,18 @@
+ 		void _undeferLocked(std::unique_lock<std::shared_mutex>& lock);
+ 
+ 		void _deactivateCallLocked(std::shared_ptr<Call> expectedCall);
++		// the record holding `call` as interrupted, or nullptr
++		InterruptContext* _interruptedRecordLocked(const std::shared_ptr<Call>& call);
++		// the record of the interrupted call the running code is finishing, or nullptr
++		InterruptContext* _runningInterruptedRecord();
++		// the record of the handler the running code belongs to; _interrupts must not be empty
++		size_t _signalRecordIndexLocked() const;
++		// the call the running code is finishing: the interrupted one of its level, else the active one
++		std::shared_ptr<Call> _runningCall();
++		// its handler has thrown: answer it with -EIO, so that the client does not wait for ever
++		void _failRunningCall();
++		// exec: the signal handlers of the old image are gone, and with them every reply somebody of it waited for
++		void _forgetInterrupts();
+ 
+ 		[[noreturn]]
+ 		void jumpToResume(const ucontext_t& context, void* stack, size_t stackSize);
+--- a/src/call.cpp
++++ b/src/call.cpp
+@@ -239,12 +239,12 @@
+ 					dsAckPushReply(pipeDesc);
+ 					return nullptr;
+ 				}
+-				if (thread->_interrupts.top().savedReply) {
++				if (thread->_interrupts.back().savedReply) {
+ 					callLog.error() << "Client-pushed reply would overwrite existing saved reply; dropping it" << callLog.endLog;
+ 					dsAckPushReply(pipeDesc);
+ 					return nullptr;
+ 				}
+-				thread->_interrupts.top().savedReply = std::move(replyToSave);
++				thread->_interrupts.back().savedReply = std::move(replyToSave);
+ 			}
+ 		}
+ 
+@@ -366,6 +366,9 @@
+ 	int code = 0;
+ 
+ 	if (auto thread = _thread.lock()) {
++		// exec gives the thread that checks in a new duct-taped thread
++		const auto oldDtapeThread = thread->_dtapeThread;
++
+ 		if (auto process = thread->process()) {
+ 			// the process needs to know when the checkin occurs, in case it has a pending replacement
+ 			// and also to notify its parent about when the fork is complete
+@@ -373,6 +376,13 @@
+ 		} else {
+ 			code = -ESRCH;
+ 		}
++
++		/* START_EXEC_FORGETS_INTERRUPTS */
++		// an execve from a signal handler never reaches its interrupt_exit
++		if (thread->_dtapeThread != oldDtapeThread) {
++			thread->_forgetInterrupts();
++		}
++		/* END_EXEC_FORGETS_INTERRUPTS */
+ 	} else {
+ 		code = -ESRCH;
+ 	}
+@@ -865,13 +875,26 @@
+ void DarlingServer::Call::InterruptExit::processCall() {
+ 	auto thread = _thread.lock();
+ 
+-	bool suspendHandler = false;
+-	{
+-		std::unique_lock lock(thread->_rwlock);
+-		suspendHandler = thread->_suspendHandlerSeen;
+-		thread->_suspendHandlerSeen = false;
+-	}
+-	if (suspendHandler) {
++	std::unique_lock lock(thread->_rwlock);
++
++	/* START_INTERRUPT_EXIT_WITHOUT_ENTER */
++	// the client's enters and exits do not match: there is no record to take and no duct-taped state to pop
++	if (thread->_interrupts.empty()) {
++		lock.unlock();
++		callLog.error() << *thread << ": interrupt_exit without an open interrupt_enter" << callLog.endLog;
++		_sendReply(-EINVAL);
++		return;
++	}
++	/* END_INTERRUPT_EXIT_WITHOUT_ENTER */
++
++	// take our own record before anything can park: a signal that arrives meanwhile pushes its record on top of ours
++	auto tmp = std::move(thread->_interrupts.back());
++	thread->_interrupts.pop_back();
++	thread->_runningLevel = thread->_interrupts.size();
++	lock.unlock();
++
++	// a handler nested in the suspend handler has its own record and does not park for it
++	if (tmp.suspendHandlerSeen) {
+ 		// a suspend that arrived while this handler was in flight sent no signal of its own: park here until resume,
+ 		// then end the in-flight state (under the suspend lock) so the next suspend signals again
+ 		bool parked = dtape_thread_wait_while_user_suspended_exit(thread->_dtapeThread);
+@@ -882,24 +905,17 @@
+ 
+ 	_sendReply(0);
+ 
+-	{
+-		std::unique_lock lock(thread->_rwlock);
+-
+-		auto tmp = std::move(thread->_interrupts.top());
+-
+-		thread->_interrupts.pop();
+-
+-		if (tmp.savedReply) {
+-			callLog.debug() << *thread << ": Going to send saved reply" << callLog.endLog;
+-			dsdiagRingEvent(3, thread->_tid, thread->_nstid, 0);
+-			if (thread->_deferReplyForS2C) {
+-				// the reply to this very call is deferred: the saved one must stay behind it
+-				thread->_deferredReplies.push_back(std::move(*tmp.savedReply));
+-			} else {
+-				Server::sharedInstance().sendMessage(std::move(*tmp.savedReply));
+-			}
+-			tmp.savedReply = std::nullopt;
++	if (tmp.savedReply) {
++		lock.lock();
++		callLog.debug() << *thread << ": Going to send saved reply" << callLog.endLog;
++		dsdiagRingEvent(3, thread->_tid, thread->_nstid, 0);
++		if (thread->_deferReplyForS2C) {
++			// the reply to this very call is deferred: the saved one must stay behind it
++			thread->_deferredReplies.push_back(std::move(*tmp.savedReply));
++		} else {
++			Server::sharedInstance().sendMessage(std::move(*tmp.savedReply));
+ 		}
++		tmp.savedReply = std::nullopt;
+ 	}
+ };
+ 
+@@ -1106,7 +1122,9 @@
+ 	if (auto thread = _thread.lock()) {
+ 		{
+ 			std::unique_lock lock(thread->_rwlock);
+-			thread->_suspendHandlerSeen = true;
++			if (!thread->_interrupts.empty()) {
++				thread->_interrupts.back().suspendHandlerSeen = true;
++			}
+ 		}
+ 		thread->waitWhileUserSuspended(_body.thread_state, _body.float_state);
+ 	} else {
+--- a/src/thread.cpp
++++ b/src/thread.cpp
+@@ -366,11 +366,69 @@
+ 	_pendingCall = nullptr;
+ };
+ 
++// START_INTERRUPT_CALL_OWNER
++DarlingServer::Thread::InterruptContext* DarlingServer::Thread::_interruptedRecordLocked(const std::shared_ptr<Call>& call) {
++	for (auto& record : _interrupts) {
++		if (call && record.interruptedCall == call) {
++			return &record;
++		}
++	}
++	return nullptr;
++};
++
++DarlingServer::Thread::InterruptContext* DarlingServer::Thread::_runningInterruptedRecord() {
++	return (_runningLevel < _interrupts.size()) ? &_interrupts[_runningLevel] : nullptr;
++};
++
++size_t DarlingServer::Thread::_signalRecordIndexLocked() const {
++	// not back(): a nested handler may have pushed its record while the running code was parked
++	auto level = std::min(_runningLevel, _interrupts.size());
++	return (level ? level : _interrupts.size()) - 1;
++};
++
++std::shared_ptr<DarlingServer::Call> DarlingServer::Thread::_runningCall() {
++	auto record = _runningInterruptedRecord();
++	return record ? record->interruptedCall : _activeCall;
++};
++
++void DarlingServer::Thread::_failRunningCall() {
++	try {
++		auto call = _runningCall();
++		if (!call) {
++			return;
++		}
++		// the two reply forms, as in syscallReturn
++		if (call->isBSDTrap()) {
++			call->sendBSDReply(-EIO, 0);
++		} else {
++			call->sendBasicReply(-EIO);
++		}
++	} catch (...) {}
++};
++// END_INTERRUPT_CALL_OWNER
++
++// START_FORGET_INTERRUPTS
++void DarlingServer::Thread::_forgetInterrupts() {
++	std::unique_lock lock(_rwlock);
++	for (auto& record : _interrupts) {
++		if (record.savedStack.isValid()) {
++			stackPool.free(record.savedStack);
++		}
++	}
++	_interrupts.clear();
++	_runningLevel = 0;
++	_pendingInterrupts = {};
++	_pendingSavedReply = std::nullopt;
++};
++// END_FORGET_INTERRUPTS
++
+ void DarlingServer::Thread::_deactivateCallLocked(std::shared_ptr<Call> expectedCall) {
+-	if ((_interruptedForSignal ? _interrupts.top().interruptedCall : _activeCall).get() != expectedCall.get()) {
++	auto record = _interruptedRecordLocked(expectedCall);
++	auto& slot = record ? record->interruptedCall : _activeCall;
++	if (slot.get() != expectedCall.get()) {
+ 		throw std::runtime_error("Upon deactivating the active call found active/interrupted call != expected call");
+ 	}
+-	(_interruptedForSignal ? _interrupts.top().interruptedCall : _activeCall) = nullptr;
++	slot = nullptr;
+ };
+ 
+ void DarlingServer::Thread::deactivateCall(std::shared_ptr<Call> expectedCall) {
+@@ -474,19 +532,20 @@
+ 		// the client died or its state is gone mid-call: end this call, keep the server
+ 		fprintf(stderr, "[dserver] call handler failed: %s\n", e.what());
+ 		fflush(stderr);
+-		try { if (currentThreadVar->_activeCall) currentThreadVar->_activeCall->sendBasicReply(-EIO); } catch (...) {}
++		currentThreadVar->_failRunningCall();
+ 	} catch (...) {
+ 		fprintf(stderr, "[dserver] call handler failed: unknown exception\n");
+ 		fflush(stderr);
+-		try { if (currentThreadVar->_activeCall) currentThreadVar->_activeCall->sendBasicReply(-EIO); } catch (...) {}
++		currentThreadVar->_failRunningCall();
+ 	}
+ 
+-	if (currentThreadVar->_handlingInterruptedCall) {
+-		currentThreadVar->_didSyscallReturnDuringInterrupt = true;
++	auto record = currentThreadVar->_runningInterruptedRecord();
++	if (record && record->jumpedBack) {
++		record->returned = true;
+ #if DSERVER_ASAN
+ 		__sanitizer_start_switch_fiber(NULL, currentThreadVar->_stack.base, currentThreadVar->_stack.size);
+ #endif
+-		setcontext(&currentThreadVar->_syscallReturnHereDuringInterrupt);
++		setcontext(&record->returnContext);
+ 	} else {
+ #if DSERVER_ASAN
+ 		// we're exiting normally, so we might not re-enter this microthread; tell ASAN to drop the fake stack
+@@ -513,21 +572,22 @@
+ 		} catch (const std::exception& e) {
+ 			fprintf(stderr, "[dserver] call continuation failed: %s\n", e.what());
+ 			fflush(stderr);
+-			try { if (currentThreadVar->_activeCall) currentThreadVar->_activeCall->sendBasicReply(-EIO); } catch (...) {}
++			currentThreadVar->_failRunningCall();
+ 		} catch (...) {
+ 			fprintf(stderr, "[dserver] call continuation failed: unknown exception\n");
+ 			fflush(stderr);
+-			try { if (currentThreadVar->_activeCall) currentThreadVar->_activeCall->sendBasicReply(-EIO); } catch (...) {}
++			currentThreadVar->_failRunningCall();
+ 		}
+ 		currentContinuation = nullptr;
+ 	}
+ 
+-	if (currentThreadVar->_handlingInterruptedCall) {
+-		currentThreadVar->_didSyscallReturnDuringInterrupt = true;
++	auto record = currentThreadVar->_runningInterruptedRecord();
++	if (record && record->jumpedBack) {
++		record->returned = true;
+ #if DSERVER_ASAN
+ 		__sanitizer_start_switch_fiber(NULL, currentThreadVar->_stack.base, currentThreadVar->_stack.size);
+ #endif
+-		setcontext(&currentThreadVar->_syscallReturnHereDuringInterrupt);
++		setcontext(&record->returnContext);
+ 	} else {
+ #if DSERVER_ASAN
+ 		// see microthreadWorker()
+@@ -628,15 +688,16 @@
+ 		_rwlock.lock();
+ 
+ 		if (!_pendingCallOverride && _pendingCall && _pendingCall->number() == Call::Number::InterruptEnter) {
+-			_interrupts.emplace();
++			_interrupts.emplace_back();
+ 			/* START_INTERRUPT_SAVE_CONTEXT */
+-			_interrupts.top().savedStack = _stack;
+-			_interrupts.top().savedContext = _resumeContext;
++			_interrupts.back().savedStack = _stack;
++			_interrupts.back().savedContext = _resumeContext;
++			_interrupts.back().savedLevel = _runningLevel;
+ 			/* END_INTERRUPT_SAVE_CONTEXT */
+ 			_stack = StackPool::Stack();
+-			_interruptedContinuation = _continuationCallback;
++			_interrupts.back().continuation = _continuationCallback;
+ 			_continuationCallback = nullptr;
+-			_interrupts.top().interruptedCall = _activeCall;
++			_interrupts.back().interruptedCall = _activeCall;
+ 			_activeCall = nullptr;
+ 		}
+ 
+@@ -686,6 +747,8 @@
+ 			}
+ 			++dsdiag_dowork_new_call;
+ 			_suspended = false;
++			// a new call, a handler's interrupt_enter included, runs above every record
++			_runningLevel = _interrupts.size();
+ 			_rwlock.unlock();
+ 
+ 			// we might've had a valid stack if we're overwriting a previous suspension, so handle that.
+@@ -1026,8 +1089,10 @@
+ 		throw std::runtime_error("syscallReturn() called with no current thread");
+ 	}
+ 
++	auto record = currentThreadVar->_runningInterruptedRecord();
++
+ 	{
+-		auto call = (currentThreadVar->_interruptedForSignal) ? currentThreadVar->_interrupts.top().interruptedCall : currentThreadVar->_activeCall;
++		auto call = currentThreadVar->_runningCall();
+ 		if (!call || !call->isXNUTrap()) {
+ 			throw std::runtime_error("Attempt to return from syscall on thread with no active syscall");
+ 		}
+@@ -1042,14 +1107,14 @@
+ 		}
+ 	}
+ 
+-	if (currentThreadVar->_interruptedForSignal) {
+-		currentThreadVar->_didSyscallReturnDuringInterrupt = true;
++	if (record) {
++		record->returned = true;
+ #if DSERVER_ASAN
+-		if (currentThreadVar->_handlingInterruptedCall) {
++		if (record->jumpedBack) {
+ 			__sanitizer_start_switch_fiber(nullptr, currentThreadVar->_stack.base, currentThreadVar->_stack.size);
+ 		}
+ #endif
+-		setcontext(&currentThreadVar->_syscallReturnHereDuringInterrupt);
++		setcontext(&record->returnContext);
+ 		__builtin_unreachable();
+ 	}
+ 
+@@ -1233,7 +1298,7 @@
+ 
+ int DarlingServer::Thread::pendingSignal() const {
+ 	std::shared_lock lock(_rwlock);
+-	return (_interrupts.empty()) ? 0 : _interrupts.top().signal;
++	return (_interrupts.empty()) ? 0 : _interrupts[_signalRecordIndexLocked()].signal;
+ };
+ 
+ int DarlingServer::Thread::setPendingSignal(int signal) {
+@@ -1242,8 +1307,9 @@
+ 	if (_interrupts.empty()) {
+ 		throw std::runtime_error("Can't set pending signal with no active interrupts");
+ 	} else {
+-		pendingSignal = _interrupts.top().signal;
+-		_interrupts.top().signal = signal;
++		auto& record = _interrupts[_signalRecordIndexLocked()];
++		pendingSignal = record.signal;
++		record.signal = signal;
+ 	}
+ 	return pendingSignal;
+ };
+@@ -1253,7 +1319,7 @@
+ 
+ 	{
+ 		std::unique_lock lock(_rwlock);
+-		_interrupts.top().signal = 0;
++		_interrupts[_signalRecordIndexLocked()].signal = 0;
+ 		_processingSignal = true;
+ 	}
+ 
+@@ -1275,7 +1341,7 @@
+ void DarlingServer::Thread::handleSignal(int signal) {
+ 	std::unique_lock lock(_rwlock);
+ 	if (_processingSignal) {
+-		_interrupts.top().signal = signal;
++		_interrupts[_signalRecordIndexLocked()].signal = signal;
+ 	} else {
+ 		throw std::runtime_error("Attempt to handle signal while not processing signal");
+ 	}
+@@ -1895,6 +1961,8 @@
+ void DarlingServer::Thread::pushCallReply(std::shared_ptr<Call> expectedCall, Message&& reply) {
+ 	std::unique_lock lock(_rwlock);
+ 
++	// an interrupted call's reply waits for the handler's interrupt_exit, whichever microthread sends it
++	auto interrupted = _interruptedRecordLocked(expectedCall);
+ 	if (expectedCall) {
+ 		_deactivateCallLocked(expectedCall);
+ 	}
+@@ -1905,16 +1973,16 @@
+ 	// sub 2 (delivery attempt and its errno) is written by MessageQueue::sendMany.
+ 	if (reply.data().size() >= sizeof(dserver_rpc_replyhdr_t) && reinterpret_cast<dserver_rpc_replyhdr_t*>(reply.data().data())->number == dserver_callnum_checkin) {
+ 		uint64_t ciHash = dsdiagAddrHash(reinterpret_cast<const sockaddr_un*>(reply.rawHeader().msg_name));
+-		uint64_t route = _interruptedForSignal ? 1 : (_deferReplyForS2C ? 2 : (_dead ? 3 : 0));
++		uint64_t route = interrupted ? 1 : (_deferReplyForS2C ? 2 : (_dead ? 3 : 0));
+ 		dsdiagRingEventRet(15, _tid, _nstid, ciHash, (1ull << 56) | route);
+ 		dsdiagRingEventRet(15, _tid, _nstid, ciHash, (3ull << 56) | (_callSeq.load() + 1));
+ 	}
+-	if (_interruptedForSignal) {
+-		if (_interrupts.top().savedReply) {
++	if (interrupted) {
++		if (interrupted->savedReply) {
+ 			throw std::runtime_error("New reply would overwrite existing saved reply");
+ 		}
+ 
+-		_interrupts.top().savedReply = std::move(reply);
++		interrupted->savedReply = std::move(reply);
+ 	} else if (_deferReplyForS2C) {
+ 		_deferredReplies.push_back(std::move(reply));
+ 	} else if (!_dead) {
+@@ -2131,11 +2199,20 @@
+ 	});
+ };
+ 
+-static thread_local std::function<void()> interruptedContinuation = nullptr;
+-
++// START_INTERRUPT_HANDLER
++/* contract:
++ *   in:  the current call is interrupt_enter and doWork has pushed the record of what it interrupted
++ *   out: the interrupted call, if any, has been finished and its reply saved in that record
++ *   why: the handler can park (on a lock), and a nested interrupt_enter then runs another handler above it on the same
++ *        thread. So everything this handler needs lives in its own record, taken on entry and never looked up as the
++ *        top one again, and _runningLevel says whose call the running code is finishing
++ */
+ void DarlingServer::Thread::_handleInterruptEnterForCurrentThread() {
+ 	// FIXME: this currently does not work properly if the thread was suspended waiting for a lock
+ 	bool wakeS2CWaiter = false;
++	// nothing has parked yet, so the top record is ours
++	const size_t level = currentThreadVar->_interrupts.size();
++	auto& context = currentThreadVar->_interrupts.back();
+ 
+ 	{
+ 		std::unique_lock lock(currentThreadVar->_rwlock);
+@@ -2143,18 +2220,13 @@
+ 		wakeS2CWaiter = currentThreadVar->_s2cWaiter && currentThreadVar->_s2cWaiter != currentThreadVar.get();
+ 
+ 		if (currentThreadVar->_pendingSavedReply) {
+-			if (currentThreadVar->_interrupts.top().savedReply) {
++			if (context.savedReply) {
+ 				throw std::runtime_error("Pending saved reply would overwrite saved reply");
+ 			}
+ 
+-			currentThreadVar->_interrupts.top().savedReply = std::move(*currentThreadVar->_pendingSavedReply);
++			context.savedReply = std::move(*currentThreadVar->_pendingSavedReply);
+ 			currentThreadVar->_pendingSavedReply = std::nullopt;
+ 		}
+-
+-		currentThreadVar->_interruptedForSignal = true;
+-
+-		interruptedContinuation = currentThreadVar->_interruptedContinuation;
+-		currentThreadVar->_interruptedContinuation = nullptr;
+ 	}
+ 
+ 	dtape_thread_sigexc_enter(currentThreadVar->_dtapeThread);
+@@ -2165,46 +2237,62 @@
+ 		dtape_semaphore_up(currentThreadVar->_s2cReplySempahore);
+ 	}
+ 
+-	currentThreadVar->_didSyscallReturnDuringInterrupt = false;
+-	getcontext(&currentThreadVar->_syscallReturnHereDuringInterrupt);
+-
+-	if (!currentThreadVar->_didSyscallReturnDuringInterrupt) {
+-		if (interruptedContinuation) {
+-			interruptedContinuation();
+-		} else if (currentThreadVar->_interrupts.top().interruptedCall) {
+-			currentThreadVar->_handlingInterruptedCall = true;
++	context.returned = false;
++	getcontext(&context.returnContext);
++	// both passes: coming back from the interrupted code restores our own level
++	currentThreadVar->_runningLevel = level;
++
++	if (!context.returned) {
++		if (context.continuation) {
++			currentThreadVar->_runningLevel = context.savedLevel;
++			// an exception belongs to the interrupted call, not to this interrupt_enter: answer it here, at its level
++			try {
++				context.continuation();
++			} catch (const std::exception& e) {
++				fprintf(stderr, "[dserver] interrupted call continuation failed: %s\n", e.what());
++				fflush(stderr);
++				currentThreadVar->_failRunningCall();
++			} catch (...) {
++				fprintf(stderr, "[dserver] interrupted call continuation failed: unknown exception\n");
++				fflush(stderr);
++				currentThreadVar->_failRunningCall();
++			}
++			currentThreadVar->_runningLevel = level;
++		} else if (context.interruptedCall) {
++			context.jumpedBack = true;
++			context.priorOverride = currentThreadVar->_pendingCallOverride;
+ 			currentThreadVar->_pendingCallOverride = true;
++			currentThreadVar->_runningLevel = context.savedLevel;
+ 			/* START_INTERRUPT_JUMP_BACK */
+-			auto& interrupted = currentThreadVar->_interrupts.top();
+-			currentThreadVar->jumpToResume(interrupted.savedContext, interrupted.savedStack.base, interrupted.savedStack.size);
++			currentThreadVar->jumpToResume(context.savedContext, context.savedStack.base, context.savedStack.size);
+ 			/* END_INTERRUPT_JUMP_BACK */
+ 		}
+-	} else if (currentThreadVar->_handlingInterruptedCall) {
++	} else if (context.jumpedBack) {
+ #if DSERVER_ASAN
+ 		const void* dummy;
+ 		size_t dummy2;
+ 		__sanitizer_finish_switch_fiber(nullptr, &dummy, &dummy2);
+ #endif
+ 
+-		currentThreadVar->_handlingInterruptedCall = false;
+-		currentThreadVar->_pendingCallOverride = false;
++		context.jumpedBack = false;
++		currentThreadVar->_pendingCallOverride = context.priorOverride;
+ 	}
+ 
+-	interruptedContinuation = nullptr;
++	context.continuation = nullptr;
+ 
+ 	{
+ 		std::unique_lock lock(currentThreadVar->_rwlock);
+ 
+-		if (currentThreadVar->_interrupts.top().savedStack.isValid()) {
+-			stackPool.free(currentThreadVar->_interrupts.top().savedStack);
++		if (context.savedStack.isValid()) {
++			stackPool.free(context.savedStack);
+ 		}
+ 
+-		currentThreadVar->_interruptedForSignal = false;
+-		currentThreadVar->_interrupts.top().interruptedCall = nullptr;
++		context.interruptedCall = nullptr;
+ 	}
+ 
+ 	dtape_thread_sigexc_enter2(currentThreadVar->_dtapeThread);
+ };
++// END_INTERRUPT_HANDLER
+ 
+ // Sigexc/RPC events for the diag ring (DSERVER_DIAG_RING); ret is 0 for these kinds.
+ // 3 = saved reply re-sent at interrupt_exit, 4 = client-pushed reply saved (n 1 = pending, 0 = normal),

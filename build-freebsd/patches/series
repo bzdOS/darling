@@ -161,3 +161,9 @@ darlingserver darlingserver-wait-timer-cancel.patch
 # client leave s2c_perform. A semaphore wait that fails without taking its token is repeated, so the token is
 # not left to the next call. Applies after darlingserver-wait-timer-cancel.patch.
 darlingserver darlingserver-s2c-slot-owner.patch
+# darlingserver-interrupt-record.patch: The continuation, the return context and the flags of an interrupted
+# call lived in the thread. A handler that parked on a lock let a nested interrupt_enter overwrite them, and a
+# reply or an error could go to a call of another level. Each level now has its own record, and the thread knows
+# which level the running code belongs to. exec drops the records of the old image; interrupt_exit without a
+# matching enter is refused. Applies after darlingserver-s2c-slot-owner.patch.
+darlingserver darlingserver-interrupt-record.patch
