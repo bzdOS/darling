@@ -22,7 +22,7 @@ sh -n "$SCRIPT" || fail "sh -n $SCRIPT"
 sh -n "$GUARD" || fail "sh -n $GUARD"
 
 OV="$SCRATCH/overlay"; BD="$SCRATCH/build"; SRC="$SCRATCH/src"; FB="$SCRATCH/fakebin"
-mkdir -p "$FB" "$OV/usr/lib/system" "$OV/$(dirname "$FW")" \
+mkdir -p "$FB" "$OV/usr/lib/system" \
          "$OV/System/Library/Frameworks/CoreFoundation.framework/Versions/A" \
          "$OV/System/Library/Frameworks/Foundation.framework/Versions/C" \
          "$OV/System/Library/Frameworks/CoreGraphics.framework/Versions/A" \
@@ -61,8 +61,13 @@ case "${1:-}" in
       [ -n "$emit" ] && echo fake_data_name >"$emit"
       echo "check-data-as-code: fake"; exit 0 ;;
  *rebuild-stub-data.py*)
-      work=""; prev=""
-      for a in "$@"; do [ "$prev" = "--work" ] && work="$a"; prev="$a"; done
+      work=""; ov=""; in=""; prev=""
+      for a in "$@"; do
+          [ "$prev" = "--work" ] && work="$a"; [ "$prev" = "--overlay" ] && ov="$a"; prev="$a"; in="$a"
+      done
+      # the generator's input is made by the script: a clean overlay has no framework to read
+      case "$in" in "$ov"/*) echo "generator input taken from the overlay: $in" >&2; exit 1 ;; esac
+      grep -q _kMACaptionAppearanceSettingsChangedNotification "$in" || { echo "no data name in $in" >&2; exit 1; }
       mkdir -p "$work"
       printf '.section __TEXT,__cstring\n_kMACaptionAppearanceSettingsChangedNotification\n' >"$work/ma.s"
       echo "rebuild-stub-data: fake"; exit 0 ;;
@@ -71,8 +76,6 @@ esac
 EOF
 chmod 755 "$FB/clang" "$FB/ld64.lld" "$FB/llvm-nm" "$FB/python3"
 
-echo "fake pre-r57 stub" >"$OV/$FW.pre-r57"
-echo "plain stub" >"$OV/$FW"
 echo "fake cf" >"$OV/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
 echo "fake ns" >"$OV/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"
 echo "fake cg" >"$OV/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"
@@ -93,7 +96,7 @@ set -e
 [ "$refuse_rc" -ne 0 ] || fail "refuse case exited 0"
 grep -q 'REFUSE' "$SCRATCH/refuse.log" || fail "refuse case has no REFUSE line: $(tail -8 "$SCRATCH/refuse.log")"
 [ ! -f "$BD/framework-build-md5.txt" ] || fail "refuse case wrote a baseline"
-[ "$(grep -ac CGColorCreateGenericGray "$OV/$FW")" -eq 0 ] || fail "refuse case wrote a CGColor binary"
+[ ! -e "$OV/$FW" ] || fail "refuse case wrote the image"
 
 run_restage 2 >"$SCRATCH/success.log" 2>&1 || fail "success case exited nonzero: $(tail -3 "$SCRATCH/success.log")"
 [ "$(grep -ac CGColorCreateGenericGray "$OV/$FW")" -eq 2 ] || fail "success case CGColor != 2"

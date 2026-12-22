@@ -24,7 +24,8 @@ W="$BUILD/ma-stage"
 SO="$W/staged-overlay"
 SRC_OBJ="$W/MediaAccessibility.o"
 DN="$W/data-names.txt"
-PRER57="$OVERLAY/$FW.pre-r57"
+PLAIN="$W/plain-stub"
+DATA=_kMACaptionAppearanceSettingsChangedNotification
 SRCREL="src/frameworks/MediaAccessibility/src/MediaAccessibility.c"
 log() { printf '%s %s\n' "$(date -u '+%H:%M:%SZ')" "$*"; }
 
@@ -38,10 +39,16 @@ for t in clang ld64.lld llvm-nm md5 python3 pax; do
 	command -v "$t" >/dev/null 2>&1 || { log "FATAL no tool $t"; exit 1; }
 done
 [ -f "$SRC_OBJ" ] || [ -f "$SRC/$SRCREL" ] || { log "FATAL no source $SRC/$SRCREL"; exit 1; }
-[ -f "$PRER57" ] || { log "FATAL no pre-r57 stub $PRER57"; exit 1; }
 
 rm -rf "$W"
 mkdir -p "$W/stub" "$SO/$(dirname "$FW")" "$SO/usr/lib/system"
+
+# the generator's input, made here and not taken from the overlay (a clean one has no such framework):
+# an image that exports the framework's data name as code
+printf '.globl %s\n%s:\n\tretq\n' "$DATA" "$DATA" >"$W/plain.s"
+clang -target x86_64-apple-macos10.10 -c "$W/plain.s" -o "$W/plain.o" &&
+	ld64.lld -arch x86_64 -platform_version macos 10.10 10.10 -dylib -install_name "/$FW" -o "$PLAIN" "$W/plain.o" ||
+	{ log "FATAL plain stub rc=$?"; exit 2; }
 
 # (1) data-names from the installed overlay via the machinery classifier
 python3 "$SRC/build-freebsd/check-data-as-code.py" --overlay "$OVERLAY" --emit-data "$DN" > "$W/check-data-names.txt" 2>&1 || true
@@ -49,7 +56,7 @@ log "data-names lines=$(grep -c . "$DN" || echo 0)"
 
 # (2) rebuild the stub data through the machinery by data-names (no install: writes to $W/stub)
 python3 "$SRC/build-freebsd/rebuild-stub-data.py" --overlay "$OVERLAY" --work "$W/stub" \
-	--data-list "$DN" "$PRER57" > "$W/rebuild-stub.log" 2>&1 || { log "FATAL rebuild-stub-data.py rc=$?"; tail -20 "$W/rebuild-stub.log"; exit 2; }
+	--data-list "$DN" "$PLAIN" > "$W/rebuild-stub.log" 2>&1 || { log "FATAL rebuild-stub-data.py rc=$?"; tail -20 "$W/rebuild-stub.log"; exit 2; }
 log "rebuild-stub-data: $(tail -1 "$W/rebuild-stub.log")"
 ASM=$(find "$W/stub" -name '*.s' | head -1)
 [ -n "$ASM" ] || { log "FATAL no generated asm"; exit 2; }
