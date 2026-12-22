@@ -171,3 +171,7 @@ darlingserver darlingserver-interrupt-record.patch
 # system error into a bare failure code. The cause is now in the log with the process and the hook. Applies
 # after darlingserver-interrupt-record.patch.
 darlingserver darlingserver-task-hook-errors.patch
+# darlingserver-saved-replies-queue.patch: One slot held the reply of the interrupted call. A second one was
+# dropped or raised an error, and the client waited forever. Replies are queued per level and sent after the
+# reply of interrupt_exit in the order the client expects. Applies after darlingserver-task-hook-errors.patch.
+darlingserver darlingserver-saved-replies-queue.patch

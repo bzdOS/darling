@@ -1,0 +1,215 @@
+--- a/internal-include/darlingserver/thread.hpp
++++ b/internal-include/darlingserver/thread.hpp
+@@ -125,7 +125,14 @@
+ 		std::deque<Message> _deferredReplies;
+ 
+ 		struct InterruptContext {
+-			std::optional<Message> savedReply = std::nullopt;
++			/* START_INTERRUPT_SAVED_REPLIES */
++			// replies that wait for this level's interrupt_exit and go out behind its reply: first pushedReplies, then
++			// heldReplies, each in order of arrival. Pushed ones were read off the socket by the handler and are older than
++			// anything held; held ones were never sent. The client reads its socket in order and every frame expects its own
++			// reply, so an older reply behind the interrupted call's own would be read by a later call of that frame
++			std::deque<Message> pushedReplies;
++			std::deque<Message> heldReplies;
++			/* END_INTERRUPT_SAVED_REPLIES */
+ 			std::shared_ptr<Call> interruptedCall = nullptr;
+ 			StackPool::Stack savedStack;
+ 			/* START_INTERRUPTED_OWN_CONTEXT */
+@@ -154,7 +161,12 @@
+ 		size_t _runningLevel = 0;
+ 		// END_INTERRUPT_LEVELS
+ 		std::queue<std::shared_ptr<Call>> _pendingInterrupts;
+-		std::optional<Message> _pendingSavedReply = std::nullopt;
++		/* START_PENDING_PUSHED_REPLIES */
++		// interrupt_enter calls received and not yet active. The handler of the newest one already waits and can push
++		// replies back before its record is in place; those wait here for the next of these calls to become active
++		size_t _waitingInterruptEnters = 0;
++		std::deque<Message> _pendingPushedReplies;
++		/* END_PENDING_PUSHED_REPLIES */
+ 		bool _dead = false;
+ 		std::shared_ptr<Thread> _selfReference = nullptr;
+ 		// suspend-signal watchdog and latency records (darlingserver-sigwatchdog.patch)
+--- a/src/call.cpp
++++ b/src/call.cpp
+@@ -226,30 +226,31 @@
+ 
+ 		replyToSave.setAddress(requestMessage.address());
+ 
++		/* START_ROUTE_PUSHED_REPLY */
++		// the handler that pushes is the newest frame of the client: either its interrupt_enter still waits here and its
++		// record is not in place, or it is the handler of the top record
++		size_t level = 0;
+ 		{
+ 			std::unique_lock lock(thread->_rwlock);
+-			if (thread->_pendingCall && thread->_pendingCall->number() == Call::Number::InterruptEnter) {
+-				// this means the client got interrupted after we had already sent a reply for the interrupted call,
+-				// the client saw this unexpected reply while waiting for interrupt_enter to respond and sent it back to us,
+-				// and we received both calls (interrupt_enter and push_reply) at the same time
+-				thread->_pendingSavedReply = std::move(replyToSave);
++			if (thread->_waitingInterruptEnters > 0) {
++				thread->_pendingPushedReplies.push_back(std::move(replyToSave));
++			} else if (!thread->_interrupts.empty()) {
++				thread->_interrupts.back().pushedReplies.push_back(std::move(replyToSave));
++				level = thread->_interrupts.size();
+ 			} else {
+-				if (thread->_interrupts.empty()) {
+-					callLog.error() << "Client tried to push reply outside of interrupt; dropping it" << callLog.endLog;
+-					dsAckPushReply(pipeDesc);
+-					return nullptr;
+-				}
+-				if (thread->_interrupts.back().savedReply) {
+-					callLog.error() << "Client-pushed reply would overwrite existing saved reply; dropping it" << callLog.endLog;
+-					dsAckPushReply(pipeDesc);
+-					return nullptr;
+-				}
+-				thread->_interrupts.back().savedReply = std::move(replyToSave);
++				callLog.error() << "Client tried to push reply outside of interrupt; dropping it" << callLog.endLog;
++				dsAckPushReply(pipeDesc);
++				return nullptr;
+ 			}
+ 		}
+ 
+-		dsdiagRingEvent(4, thread->_tid, thread->_nstid, thread->_pendingSavedReply ? 1 : 0);
+-		callLog.debug() << *thread << ": Saved client-pushed reply (" << ((thread->_pendingSavedReply) ? "pending" : "normal") << ")" << callLog.endLog;
++		dsdiagRingEvent(4, thread->_tid, thread->_nstid, level ? 0 : 1);
++		if (level) {
++			callLog.debug() << *thread << ": Saved client-pushed reply (normal), level " << level << callLog.endLog;
++		} else {
++			callLog.debug() << *thread << ": Saved client-pushed reply (pending)" << callLog.endLog;
++		}
++		/* END_ROUTE_PUSHED_REPLY */
+ 
+ 		// write a byte to the pipe so the caller can continue
+ 		dsAckPushReply(pipeDesc);
+@@ -903,20 +904,34 @@
+ 
+ 	dtape_thread_sigexc_exit(thread->_dtapeThread);
+ 
++	/* START_SEND_SAVED_REPLIES */
++	// a signal that arrived while we were parked above makes this very call an interrupted one: its reply then waits in
++	// that record, and the saved ones have to wait there behind it. Nothing parks or pops a record from here on
++	lock.lock();
++	auto outer = thread->_interruptedRecordLocked(shared_from_this());
++	lock.unlock();
++
+ 	_sendReply(0);
+ 
+-	if (tmp.savedReply) {
++	const auto count = tmp.pushedReplies.size() + tmp.heldReplies.size();
++	if (count > 0) {
+ 		lock.lock();
+-		callLog.debug() << *thread << ": Going to send saved reply" << callLog.endLog;
+-		dsdiagRingEvent(3, thread->_tid, thread->_nstid, 0);
+-		if (thread->_deferReplyForS2C) {
+-			// the reply to this very call is deferred: the saved one must stay behind it
+-			thread->_deferredReplies.push_back(std::move(*tmp.savedReply));
+-		} else {
+-			Server::sharedInstance().sendMessage(std::move(*tmp.savedReply));
++		callLog.debug() << *thread << ": Going to send saved reply (" << count << ")" << callLog.endLog;
++		for (auto* replies : { &tmp.pushedReplies, &tmp.heldReplies }) {
++			for (auto& reply : *replies) {
++				dsdiagRingEvent(3, thread->_tid, thread->_nstid, 0);
++				if (outer) {
++					outer->heldReplies.push_back(std::move(reply));
++				} else if (thread->_deferReplyForS2C) {
++					// the reply to this very call is deferred: the saved ones must stay behind it
++					thread->_deferredReplies.push_back(std::move(reply));
++				} else {
++					Server::sharedInstance().sendMessage(std::move(reply));
++				}
++			}
+ 		}
+-		tmp.savedReply = std::nullopt;
+ 	}
++	/* END_SEND_SAVED_REPLIES */
+ };
+ 
+ void DarlingServer::Call::ConsoleOpen::processCall() {
+--- a/src/thread.cpp
++++ b/src/thread.cpp
+@@ -310,6 +310,12 @@
+ 
+ void DarlingServer::Thread::setPendingCall(std::shared_ptr<Call> newPendingCall) {
+ 	std::unique_lock lock(_rwlock);
++	/* START_COUNT_WAITING_INTERRUPT_ENTER */
++	// counted on arrival: it may be queued behind another call, and pushes of its handler follow it at once
++	if (newPendingCall && newPendingCall->number() == Call::Number::InterruptEnter) {
++		++_waitingInterruptEnters;
++	}
++	/* END_COUNT_WAITING_INTERRUPT_ENTER */
+ 	if (newPendingCall && _pendingCall) {
+ 		if (newPendingCall->number() == Call::Number::InterruptEnter) {
+ 			// InterruptEnter calls can occur after we receive a call but before we start processing it,
+@@ -364,6 +370,19 @@
+ 	std::unique_lock lock(_rwlock);
+ 	_activeCall = _pendingCall;
+ 	_pendingCall = nullptr;
++	/* START_TAKE_PENDING_PUSHED_REPLIES */
++	// doWork has put the record of this interrupt_enter in place: what was pushed while it waited goes in first. Under
++	// the lock that changes the count, so a push that arrives now lands behind these
++	if (_activeCall && _activeCall->number() == Call::Number::InterruptEnter) {
++		--_waitingInterruptEnters;
++		if (!_interrupts.empty()) {
++			for (auto& reply : _pendingPushedReplies) {
++				_interrupts.back().pushedReplies.push_back(std::move(reply));
++			}
++			_pendingPushedReplies.clear();
++		}
++	}
++	/* END_TAKE_PENDING_PUSHED_REPLIES */
+ };
+ 
+ // START_INTERRUPT_CALL_OWNER
+@@ -418,7 +437,9 @@
+ 	_interrupts.clear();
+ 	_runningLevel = 0;
+ 	_pendingInterrupts = {};
+-	_pendingSavedReply = std::nullopt;
++	// only an interrupt_enter that is not started yet is left to be counted off (see makePendingCallActive)
++	_waitingInterruptEnters = (_pendingCall && _pendingCall->number() == Call::Number::InterruptEnter) ? 1 : 0;
++	_pendingPushedReplies.clear();
+ };
+ // END_FORGET_INTERRUPTS
+ 
+@@ -699,6 +720,11 @@
+ 			_continuationCallback = nullptr;
+ 			_interrupts.back().interruptedCall = _activeCall;
+ 			_activeCall = nullptr;
++			/* START_LOG_NESTED_INTERRUPT */
++			if (_interrupts.size() > 1) {
++				microthreadLog.debug() << _tid << "(" << _nstid << "): nested interrupt_enter, depth " << _interrupts.size() << microthreadLog.endLog;
++			}
++			/* END_LOG_NESTED_INTERRUPT */
+ 		}
+ 
+ 		if (_continuationCallback && _pendingCall) {
+@@ -1978,11 +2004,7 @@
+ 		dsdiagRingEventRet(15, _tid, _nstid, ciHash, (3ull << 56) | (_callSeq.load() + 1));
+ 	}
+ 	if (interrupted) {
+-		if (interrupted->savedReply) {
+-			throw std::runtime_error("New reply would overwrite existing saved reply");
+-		}
+-
+-		interrupted->savedReply = std::move(reply);
++		interrupted->heldReplies.push_back(std::move(reply));
+ 	} else if (_deferReplyForS2C) {
+ 		_deferredReplies.push_back(std::move(reply));
+ 	} else if (!_dead) {
+@@ -2218,15 +2240,6 @@
+ 		std::unique_lock lock(currentThreadVar->_rwlock);
+ 
+ 		wakeS2CWaiter = currentThreadVar->_s2cWaiter && currentThreadVar->_s2cWaiter != currentThreadVar.get();
+-
+-		if (currentThreadVar->_pendingSavedReply) {
+-			if (context.savedReply) {
+-				throw std::runtime_error("Pending saved reply would overwrite saved reply");
+-			}
+-
+-			context.savedReply = std::move(*currentThreadVar->_pendingSavedReply);
+-			currentThreadVar->_pendingSavedReply = std::nullopt;
+-		}
+ 	}
+ 
+ 	dtape_thread_sigexc_enter(currentThreadVar->_dtapeThread);
