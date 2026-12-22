@@ -1,0 +1,103 @@
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/select/pselect.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/select/pselect.h
+@@ -1,10 +1,11 @@
+ #ifndef LINUX_PSELECT_H
+ #define LINUX_PSELECT_H
+ 
+-#include <darling/emulation/xnu_syscall/bsd/impl/time/gettimeofday.h>
+ #include <darling/emulation/conversion/signal/duct_signals.h>
+ 
+-long sys_pselect(int nfds, void* rfds, void* wfds, void* efds, struct bsd_timeval* timeout, const sigset_t* mask);
+-long sys_pselect_nocancel(int nfds, void* rfds, void* wfds, void* efds, struct bsd_timeval* timeout, const sigset_t* mask);
++struct timespec;
++
++long sys_pselect(int nfds, void* rfds, void* wfds, void* efds, const struct timespec* timeout, const sigset_t* mask);
++long sys_pselect_nocancel(int nfds, void* rfds, void* wfds, void* efds, const struct timespec* timeout, const sigset_t* mask);
+ 
+ #endif // LINUX_PSELECT_H
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/recvfrom.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/recvfrom.c
+@@ -34,9 +34,9 @@
+ 
+ #ifdef __NR_socketcall
+ 	ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_RECVFROM, ((long[6]) { fd, buf, len,
+-			flags, name, name_len }));
++			linux_flags, name, name_len }));
+ #else
+-	ret = LINUX_SYSCALL(__NR_recvfrom, fd, buf, len, flags, name, name_len);
++	ret = LINUX_SYSCALL(__NR_recvfrom, fd, buf, len, linux_flags, name, name_len);
+ #endif
+ 
+ 	if (ret < 0)
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/select/pselect.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/select/pselect.c
+@@ -1,25 +1,23 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/select/pselect.h>
+ 
+ #include <stddef.h>
++#include <sys/_types/_timespec.h>
+ 
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+ 
+-long sys_pselect(int nfds, void* rfds, void* wfds, void* efds, struct bsd_timeval* timeout, const sigset_t* mask)
++long sys_pselect(int nfds, void* rfds, void* wfds, void* efds, const struct timespec* timeout, const sigset_t* mask)
+ {
+ 	CANCELATION_POINT();
+ 	return sys_pselect_nocancel(nfds, rfds, wfds, efds, timeout, mask);
+ }
+ 
+-long sys_pselect_nocancel(int nfds, void* rfds, void* wfds, void* efds, struct bsd_timeval* timeout, const sigset_t* mask)
++long sys_pselect_nocancel(int nfds, void* rfds, void* wfds, void* efds, const struct timespec* timeout, const sigset_t* mask)
+ {
+ 	int ret;
+-	// Linux pselect6 takes a TIMESPEC (sec + nanoseconds), not a TIMEVAL
+-	// (sec + microseconds). Upstream code passed a timeval-shaped struct
+-	// directly; the kernel re-interpreted the tv_usec field as tv_nsec,
+-	// shrinking every timeout by 1000x. Convert properly.
++	// both sides take seconds and nanoseconds; Linux writes the time left into its argument
+ 	struct linux_timespec { long tv_sec; long tv_nsec; } lts;
+ 	long data[2];
+ 	linux_sigset_t lmask;
+@@ -27,7 +25,7 @@
+ 	if (timeout != NULL)
+ 	{
+ 		lts.tv_sec = timeout->tv_sec;
+-		lts.tv_nsec = (long)timeout->tv_usec * 1000L;
++		lts.tv_nsec = timeout->tv_nsec;
+ 	}
+ 	if (mask != NULL)
+ 	{
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/select/select.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/select/select.c
+@@ -1,11 +1,13 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/select/select.h>
+ 
+ #include <stddef.h>
++#include <sys/_types/_timespec.h>
+ 
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/select/pselect.h>
+ 
+ long sys_select(int nfds, void* rfds, void* wfds, void* efds, struct bsd_timeval* timeout)
+ {
+@@ -37,6 +39,13 @@
+ 
+ 		return ret;
+ 	#else
+-		return sys_pselect_nocancel(nfds, rfds, wfds, efds, timeout, NULL);
++		struct timespec ts;
++
++		if (timeout != NULL)
++		{
++			ts.tv_sec = timeout->tv_sec;
++			ts.tv_nsec = (long)timeout->tv_usec * 1000L;
++		}
++		return sys_pselect_nocancel(nfds, rfds, wfds, efds, (timeout != NULL) ? &ts : NULL, NULL);
+ 	#endif
+ }

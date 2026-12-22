@@ -352,6 +352,7 @@ static void io_checks(void) {
 	char text[8];
 	int ends[2], server, client, accepted = -1, r;
 	ssize_t sent, got_bytes;
+	pid_t child;
 
 	if (pipe(ends) == 0) {
 		out[0].iov_base = (void*)"ab";
@@ -365,6 +366,23 @@ static void io_checks(void) {
 		got_bytes = readv(ends[0], in, 1);
 		check("readv_writev", sent == 4 && got_bytes == 4 && strcmp(text, "abcd") == 0, "sent=%d got=%d", (int)sent,
 		    (int)got_bytes);
+		close(ends[0]);
+		close(ends[1]);
+	}
+
+	/* the flags differ between the two systems: read as another one, MSG_DONTWAIT blocks until the signal */
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, ends) == 0) {
+		catch_signal(SIGUSR1);
+		child = signal_later(SIGUSR1, 300000);
+		errno = 0;
+		got_bytes = recv(ends[0], text, sizeof(text), MSG_DONTWAIT);
+		check("recv_dontwait", got_bytes == -1 && errno == EAGAIN && got == 0, "got=%d", (int)got_bytes);
+		reap(child);
+		write(ends[1], "xy", 2);
+		got_bytes = recv(ends[0], text, 1, MSG_PEEK);
+		sent = recv(ends[0], text, 2, MSG_WAITALL);
+		check("recv_peek_waitall", got_bytes == 1 && sent == 2 && text[0] == 'x' && text[1] == 'y', "peek=%d all=%d",
+		    (int)got_bytes, (int)sent);
 		close(ends[0]);
 		close(ends[1]);
 	}

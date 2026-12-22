@@ -281,3 +281,7 @@ darlingserver darlingserver-s2c-held-result.patch
 # or were written past their end. The address is now taken into a buffer of the wrapper's own and copied out as
 # XNU does it. bind and connect answer a NULL address with an error, sendmsg no longer passes an unset one.
 xnu xnu-socket-address-copyout.patch
+# xnu-pselect-timeout-recvfrom-flags.patch: pselect read its timespec as a timeval, so a timeout with a fraction of a
+# second failed with EINVAL, and recvfrom passed the flags of the caller instead of the translated ones, so
+# MSG_DONTWAIT blocked. Applies after xnu-guest-syscall-wrapper-args.patch and xnu-socket-address-copyout.patch.
+xnu xnu-pselect-timeout-recvfrom-flags.patch
