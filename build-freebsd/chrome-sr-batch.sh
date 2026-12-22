@@ -1,7 +1,7 @@
 #!/bin/sh
 # chrome-sr-batch.sh - N Chrome runs against an own headless sway, via chrome-wl-run.sh.
 # usage: chrome-sr-batch.sh FIRST_SUFFIX_PREFIX N [TIMEOUT]    logs: $DARLING_BUILD_DIR/chrome-sr-<PREFIX><i>.log
-# SNAP_AT (default 30): seconds after launch for a grim snapshot of the series' sway, if the run is alive.
+# SNAP_EVERY (default 2): seconds between grim snapshots of the series' sway; the last one with a view is kept.
 # Env: DARLING_SRC_DIR DARLING_OVERLAY DARLING_BUILD_DIR CHROME_APP. Starts its own sway (private 0700
 # XDG_RUNTIME_DIR, headless, pixman) for the batch and stops it afterwards. Runs without GUEST-EXEC are
 # invalid and repeated (up to 2N attempts). Prints chrome-run-summary.sh lines.
@@ -19,7 +19,12 @@ P=${1:?}; N=${2:?}; T=${3:-120}
 RUN=/tmp/sr56-run
 mkdir -p "$RUN" && chmod 700 "$RUN"
 : > "$RUN/sway.rc"
-[ -f "$RUN/page.html" ] || cp /tmp/or55-run/page.html "$RUN/page.html"
+# START_SNAP_PAGE
+# written every time: a page left by an older series, or none after a reboot, would make the frame check judge another page
+cat > "$RUN/page.html" <<'PAGE'
+<html><body style="background:#2040c0;color:#fff"><h1>DARLING CHROMIUM OK</h1><div style="width:200px;height:100px;background:#f00"></div></body></html>
+PAGE
+# END_SNAP_PAGE
 # own private runtime dir per series (a shared fixed dir collected sockets of every old/other sway and "ls | head -1" then
 # picked a foreign wayland-1 and sway-ipc: fix14 windows=unknown); the guest sees it via DARLING_GUEST_EXPOSE
 XR=$(mktemp -d /tmp/sr56-xdg.XXXXXX) && chmod 700 "$XR" || { echo "SERIES-ABORT reason=xdg-dir"; exit 1; }
@@ -129,20 +134,24 @@ while [ $valid -lt "$N" ] && [ $i -le $((2*N)) ]; do
 	L=$DARLING_BUILD_DIR/chrome-sr-$S.log
 	PNG=$DARLING_BUILD_DIR/chrome-sr-$S.png
 	(
-		sleep "${SNAP_AT:-30}"
-		if grep -aq GUEST-EXEC "$L" && ! grep -aq '^WRAPPER_RC=' "$L"; then
-			grim "$PNG" >/dev/null 2>&1
-			# swaymsg finds the series' own sway only through its IPC socket (private XDG_RUNTIME_DIR, no SWAYSOCK in the env):
-			# without it swaymsg printed "Unable to retrieve socket path" and the count was always 0, whatever was on screen
-			# (read-only get_tree; a view node carries a "shell" key, an app_id may be unset)
+		# START_SNAP_SERIES
+		# The window appears at an unknown second and the run may die a few seconds later, so one shot at a
+		# fixed time misses it: look every SNAP_EVERY s and keep the last frame that had a mapped view
+		# (until a view shows up, the last frame at all).
+		seen=0
+		# kill -0 $$: never outlive an interrupted batch
+		while sleep "${SNAP_EVERY:-2}" && kill -0 $$ 2>/dev/null; do
+			grep -aq GUEST-EXEC "$L" 2>/dev/null || continue
+			# swaymsg finds the series' own sway only through its IPC socket (private XDG_RUNTIME_DIR, no SWAYSOCK in the env);
+			# get_tree is one JSON text, tiling and floating views both carry "shell" (floating-count check: series-count-selftest.sh);
+			# no socket, or swaymsg failing/empty, is "unknown", never 0
 			SS=$SWAYSOCKF; [ -S "$SS" ] || SS=
-			# get_tree is one JSON text: tiling nodes and floating_nodes (a modal panel is floating) both sit in it and both views carry
-			# "shell", so the textual count includes floating windows (floating-count check: series-count-selftest.sh)
-			# self-check: no socket, or swaymsg failing/empty, is "unknown", never 0
 			TREE=$([ -n "$SS" ] && SWAYSOCK=$SS swaymsg -t get_tree 2>/dev/null)
 			if [ -n "$TREE" ]; then w=$(printf '%s\n' "$TREE" | grep -c '"shell"'); else w=unknown; fi
-			echo "SNAP windows=$w png=$PNG" >> "$L"
-		fi
+			case $w in 0|unknown) [ "$seen" = 1 ] && continue ;; *) seen=1 ;; esac
+			grim "$PNG.part" >/dev/null 2>&1 && mv -f "$PNG.part" "$PNG" && echo "SNAP windows=$w png=$PNG" >> "$L"
+		done
+		# END_SNAP_SERIES
 	) &
 	SNAPPID=$!
 	# START_RUN_WRAP_LOG
@@ -154,6 +163,7 @@ while [ $valid -lt "$N" ] && [ $i -le $((2*N)) ]; do
 	sh "$DARLING_SRC_DIR/build-freebsd/chrome-wl-run.sh" "$S" "$T" DARLING_KEEP_LOCAL=1 DARLING_SR_RUN=1 $CHROME_SR_EXTRA > "$DARLING_BUILD_DIR/chrome-sr-$S-runwrap.log" 2>&1
 	_WRAP_START=$(sed -n 's/^WRAPPER_START=\([0-9][0-9]*\).*/\1/p' "$L" 2>/dev/null | head -1)
 	# END_RUN_WRAP_LOG
+	kill $SNAPPID 2>/dev/null; wait $SNAPPID 2>/dev/null; rm -f "$PNG.part"
 	# START_LOADED_DYLIB_LOG
 	# Record the verified loaded-dylib md5 as the first line of the run's internal log.
 	if [ -f "$L" ] && ! grep -aq '^LOADED-DYLIB md5=' "$L"; then
@@ -165,7 +175,6 @@ while [ $valid -lt "$N" ] && [ $i -le $((2*N)) ]; do
 		fi
 	fi
 	# END_LOADED_DYLIB_LOG
-	kill $SNAPPID 2>/dev/null
 	# a run is invalid (not counted, retried; series-count.sh skips logs with RUN-INVALID) when the series' own sway was not healthy
 	# after it: that is a Wayland-side failure, not a Chrome result. A guest that never calls wl_display_connect with a healthy
 	# sway stays counted (that is a guest stall; SERIES_RETRY_NOWL=1 retries those as well).
