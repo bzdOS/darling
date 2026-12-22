@@ -925,7 +925,7 @@ sat_guest_handler_trampoline(int native_signo, siginfo_t *native_info,
         native_signo, handler,
         (unsigned long long)ent->wire.sa_flags,
         ent->valid ? 1 : 0);
-    mldr_call_guest_handler((uintptr_t)((const ucontext_t *)native_uctx)->uc_mcontext.mc_rsp,
+    mldr_call_guest_handler(native_uctx,
                             (ent->wire.sa_flags & SAT_LINUX_SA_ONSTACK) != 0,
                             sat_guest_call_run, &call);
     if (native_signo == SIGTRAP)
