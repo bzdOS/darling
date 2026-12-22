@@ -269,6 +269,7 @@ def main(argv):
         print(__doc__)
         return 0
     if argv[:1] == ["--key"]:
+        reexec_as_owner()   # git refuses a tree of another user, and a build asks as root
         return print_keys(argv[1:])
     check = "--check" in argv
     names = [a for a in argv if a != "--check"]

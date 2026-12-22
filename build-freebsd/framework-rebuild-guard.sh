@@ -4,12 +4,17 @@
 # PURPOSE: an installed image follows its sources: rebuild it when their content changed, and prove it.
 # INTENT: one row of the stage list = one build command, all the images it installs, all the sources it reads.
 #         Staleness is content only: a branch switch touches files without changing them.
+#         An image is a path under the overlay, or build:<path> under $BUILD.
 # DEPENDENCIES: framework-stage-list.txt, submodule-sync.py --key, md5, stat.
 # PUBLIC_API: framework-rebuild-guard.sh [--rebuild|--check|--key|--nm <binary> <expected-kct>]
+#             framework-rebuild-guard.sh --inputs <image> | --record <image> <inputs>
 #   --rebuild  run the command of every stale row once and record md5 + sources of each image
 #   --check    fail with the image name when an installed image is not the recorded build of these sources
 #   --key      installed==recorded md5 of every image, for a PROVENANCE line
-#   Env: DARLING_SRC_DIR, OVERLAY, BUILD (as in build-gui.sh); FRAMEWORK_LIST, FRAMEWORK_MD5, FRAMEWORK_LOG.
+#   --inputs   fingerprint of the sources of the row that lists <image>, for a build that records itself
+#   --record   record the md5 of <image> as built from the sources with fingerprint <inputs>
+#   Env: DARLING_SRC_DIR, OVERLAY, BUILD (as in build-gui.sh); FRAMEWORK_LIST, FRAMEWORK_MD5, FRAMEWORK_LOG,
+#        FRAMEWORK_BUILD_MD5 (record of the build: images; default FRAMEWORK_MD5).
 # END_AI_HEADER
 
 mode="${1:---check}"
@@ -20,20 +25,35 @@ LIST="${FRAMEWORK_LIST:-$SRC/build-freebsd/framework-stage-list.txt}"
 MD5F="${FRAMEWORK_MD5:-$BUILD/framework-build-md5.txt}"
 LOG="${FRAMEWORK_LOG:-$BUILD/framework-rebuild.log}"
 [ -f "$LIST" ] || { echo "FRAMEWORK-GUARD FAIL no stage list $LIST"; exit 1; }
-[ -n "$OVERLAY" ] && [ -n "$BUILD" ] || { echo "FRAMEWORK-GUARD FAIL OVERLAY/BUILD unset"; exit 1; }
+# --inputs reads only the tree, --record of a build: image needs no overlay
+case "$mode:${2:-}" in
+--inputs:*) ;;
+--record:build:*) [ -n "$BUILD" ] || { echo "FRAMEWORK-GUARD FAIL BUILD unset"; exit 1; } ;;
+*) [ -n "$OVERLAY" ] && [ -n "$BUILD" ] || { echo "FRAMEWORK-GUARD FAIL OVERLAY/BUILD unset"; exit 1; } ;;
+esac
 
 m() { md5 -q "$1" 2>/dev/null || echo none; }
 trim() { sed 's/^[[:space:]]*//;s/[[:space:]]*$//'; }
 log() { printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" >>"$LOG"; }
 
+# START_IMAGE_PATH
+# Contract: an image of the list is a path under the overlay; build:<path> is under $BUILD, for a host binary
+# that is run from there. Those are recorded apart, so their build script can record without an overlay.
+MD5B="${FRAMEWORK_BUILD_MD5:-$MD5F}"
+image_path() { case "$1" in build:*) printf '%s' "$BUILD/${1#build:}" ;; *) printf '%s' "$OVERLAY/$1" ;; esac; }
+record_file() { case "$1" in build:*) printf '%s' "$MD5B" ;; *) printf '%s' "$MD5F" ;; esac; }
+# END_IMAGE_PATH
+
 # START_BUILD_RECORD
-# Contract: $MD5F holds "image md5 source-hash" for the last successful build of each image.
-recorded() { awk -v k="$1" -v n="$2" '$1 == k { print $n; exit }' "$MD5F" 2>/dev/null; }
+# Contract: the record file holds "image md5 source-hash" for the last successful build of each image.
+recorded() { awk -v k="$1" -v n="$2" '$1 == k { print $n; exit }' "$(record_file "$1")" 2>/dev/null; }
 record() {
-	_tmp=$(mktemp "${MD5F}.XXXXXX") || return 1
-	awk -v k="$1" '$1 != k' "$MD5F" >"$_tmp" 2>/dev/null
+	_rf=$(record_file "$1")
+	_tmp=$(mktemp "${_rf}.XXXXXX") || return 1
+	awk -v k="$1" '$1 != k' "$_rf" >"$_tmp" 2>/dev/null
 	printf '%s %s %s\n' "$1" "$2" "$3" >>"$_tmp"
-	mv -f "$_tmp" "$MD5F"
+	# mktemp makes it private, and the run that checks may be another user than the one that built
+	chmod 644 "$_tmp" && mv -f "$_tmp" "$_rf"
 }
 # END_BUILD_RECORD
 
@@ -87,10 +107,17 @@ if [ "$mode" = "--nm" ]; then
 	echo "FRAMEWORK-NM ok framework=CoreText kCT=$_got"; exit 0
 fi
 
+if [ "$mode" = "--record" ]; then
+	_p=$(image_path "$2"); _md=$(m "$_p")
+	[ "$_md" != none ] || { echo "STAGECHK FAIL framework=$(basename "$2") nothing to record at $_p"; exit 1; }
+	record "$2" "$_md" "$3" || { echo "STAGECHK FAIL framework=$(basename "$2") record=FAIL"; exit 1; }
+	exit 0
+fi
+
 # START_IMAGE_STATE
 # Contract: why the installed image is not the recorded build of sources $2, or nothing when it is.
 image_state() {
-	_ib=$(m "$OVERLAY/$1"); _rs=$(recorded "$1" 3)
+	_ib=$(m "$(image_path "$1")"); _rs=$(recorded "$1" 3)
 	if [ "$_ib" = none ]; then echo missing
 	elif [ -z "$_rs" ]; then echo no-record
 	elif [ "$_rs" != "$2" ]; then echo source-changed
@@ -107,7 +134,7 @@ rebuild_row() {
 		_w=$(image_state "$rel" "$sh"); [ -z "$_w" ] || why="$why${why:+,}$(basename "$rel"):$_w"
 	done
 	if [ -z "$why" ]; then
-		for rel in $images; do echo "FRAMEWORK-REBUILD keep fw=$(basename "$rel") installed=$(m "$OVERLAY/$rel")"; done
+		for rel in $images; do echo "FRAMEWORK-REBUILD keep fw=$(basename "$rel") installed=$(m "$(image_path "$rel")")"; done
 		return 0
 	fi
 	[ -n "$cmd" ] || { echo "STAGECHK FAIL framework-rebuild=FAIL reason=$why: the row has no command"; return 1; }
@@ -118,7 +145,7 @@ rebuild_row() {
 		echo "STAGECHK FAIL framework-rebuild=FAIL reason=$why log=$LOG"; tail -5 "$LOG"; return 1
 	fi
 	for rel in $images; do
-		_nb=$(m "$OVERLAY/$rel")
+		_nb=$(m "$(image_path "$rel")")
 		[ "$_nb" != none ] || { echo "STAGECHK FAIL framework=$(basename "$rel") the command did not install it"; return 1; }
 		record "$rel" "$_nb" "$sh" || { echo "STAGECHK FAIL framework=$(basename "$rel") record=FAIL"; return 1; }
 		log "REBUILD OK fw=$(basename "$rel") md5_after=$_nb src_hash=$sh"
@@ -132,28 +159,31 @@ rc=0
 while IFS='|' read -r images srcs cmd; do
 	images=$(printf '%s' "$images" | trim)
 	case "$images" in ''|'#'*) continue;; esac
+	if [ "$mode" = --inputs ]; then case " $images " in *" ${2:-} "*) ;; *) continue ;; esac; fi
 	srcs=$(printf '%s' "$srcs" | trim); cmd=$(printf '%s' "$cmd" | trim)
 	if ! sh=$(src_hash "$srcs"); then
 		echo "STAGECHK FAIL framework=$(basename "${images%% *}") no such source: $sh"; rc=1; continue
 	fi
 	case "$mode" in
+	--inputs) printf '%s\n' "$sh"; exit 0 ;;
 	--rebuild) rebuild_row || rc=1 ;;
 	--check)
 		for rel in $images; do
 			why=$(image_state "$rel" "$sh")
 			if [ -n "$why" ]; then
-				echo "STAGECHK FAIL framework=$(basename "$rel") installed=$(m "$OVERLAY/$rel") reason=$why"; rc=1
+				echo "STAGECHK FAIL framework=$(basename "$rel") installed=$(m "$(image_path "$rel")") reason=$why"; rc=1
 			else
-				echo "FRAMEWORK-CHK ok framework=$(basename "$rel") installed=$(m "$OVERLAY/$rel")"
+				echo "FRAMEWORK-CHK ok framework=$(basename "$rel") installed=$(m "$(image_path "$rel")")"
 			fi
 		done ;;
 	--key)
 		for rel in $images; do
-			_ri=$(recorded "$rel" 2); printf 'fw=%s:%s==%s ' "$(basename "$rel")" "$(m "$OVERLAY/$rel")" "${_ri:-none}"
+			_ri=$(recorded "$rel" 2); printf 'fw=%s:%s==%s ' "$(basename "$rel")" "$(m "$(image_path "$rel")")" "${_ri:-none}"
 		done ;;
 	*) echo "FRAMEWORK-GUARD FAIL unknown mode $mode"; exit 1 ;;
 	esac
 done <<EOT
 $(cat "$LIST")
 EOT
+if [ "$mode" = --inputs ] && [ "$rc" = 0 ]; then echo "FRAMEWORK-GUARD FAIL no row lists ${2:-}"; rc=1; fi
 exit "$rc"

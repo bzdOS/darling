@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # START_AI_HEADER
 # MODULE: build-freebsd/test-guest-images.py
-# PURPOSE: guest-images.sh on a throwaway tree with a stand-in cmake and ninja: what it builds, installs, refuses,
-#          and that the two guest launchers stop on stale images.
+# PURPOSE: guest-images.sh on a throwaway tree with a stand-in cmake, ninja and make: what it builds, installs,
+#          refuses, and that the two guest launchers stop on stale images.
 # DEPENDENCIES: python3, sh, md5. Run: python3 build-freebsd/test-guest-images.py
 # END_AI_HEADER
 import hashlib
@@ -19,6 +19,7 @@ TARGET = "src/external/xnu/darling/src/libsystem_kernel/libsystem_kernel.dylib"
 PLATFORM = "usr/lib/system/libsystem_platform.dylib"
 DYLD = "usr/lib/dyld"
 PREBUILT = b"prebuilt dyld\n"
+MLDR = "dserver/mldr-real/mldr"
 KERNEL_ROW = (KERNEL + " " + PLATFORM + " | src/libsimple/ build-freebsd/narrow-build-kernel.sh"
               " | sh build-freebsd/narrow-build-kernel.sh\n")
 PREBUILT_ROW = (DYLD + " | build-freebsd/guest-dyld.md5 build-freebsd/build-dyld-only.sh"
@@ -35,9 +36,19 @@ case "$1 $2" in
 esac
 """
 FAKE_CMAKE = """#!/bin/sh
+[ "$1" != . ] || exit 0
 while [ $# -gt 0 ]; do case "$1" in -S) s=$2; shift ;; -B) b=$2; shift ;; esac; shift; done
 mkdir -p "$b"; : >"$b/build.ninja"; echo configure >>"$FAKE/configures"
 printf '%s\n' "CMAKE_HOME_DIRECTORY:INTERNAL=$s" CMAKE_BUILD_TYPE:STRING= COMPONENTS:STRING=system >"$b/CMakeCache.txt"
+"""
+# the make of the mldr build: one object, its depfile naming what $FAKE/mldr-reads lists, the sources as "binary"
+FAKE_MAKE = r"""#!/bin/sh
+src=$(sed -n 's/^set(SRC  *\(.*\))$/\1/p' CMakeLists.txt)
+echo mldr >>"$FAKE/builds"
+mkdir -p CMakeFiles/mldr.dir
+: >CMakeFiles/mldr.dir/mldr.c.o
+{ printf 'CMakeFiles/mldr.dir/mldr.c.o: \\\n'; sed 's/$/ \\/' "$FAKE/mldr-reads"; echo; } >CMakeFiles/mldr.dir/mldr.c.o.d
+cat "$src"/startup/mldr/* >mldr
 """
 
 
@@ -102,11 +113,14 @@ class GuestImages(unittest.TestCase):
     def filetype(self, n):
         self.put(self.top + "/header", struct.pack("<IIII", 0xfeedfacf, 0x01000007, 3, n))
 
+    def environ(self, locale="C"):
+        return dict(os.environ, DARLING_SRC_DIR=self.src, DARLING_BUILD_DIR=self.bd, DARLING_OVERLAY=self.od,
+                    FAKE=self.top, PATH=self.top + "/bin:" + os.environ["PATH"], LC_ALL=locale, TMPDIR=self.top,
+                    INSTALL_CANON_LOCK=self.top + "/install.lock", DARLING_INSTALLED_LIBEXEC=self.top + "/installed")
+
     def run_guest(self, mode, rc=0, locale="C"):
-        env = dict(os.environ, DARLING_SRC_DIR=self.src, DARLING_BUILD_DIR=self.bd, DARLING_OVERLAY=self.od,
-                   FAKE=self.top, PATH=self.top + "/bin:" + os.environ["PATH"], LC_ALL=locale)
         r = subprocess.run(["sh", self.src + "/build-freebsd/guest-images.sh", mode],
-                           env=env, capture_output=True, text=True)
+                           env=self.environ(locale), capture_output=True, text=True)
         log = self.bd + "/guest-rebuild.log"
         out = r.stdout + r.stderr + (self.get(log).decode(errors="replace") if os.path.exists(log) else "")
         self.assertEqual(r.returncode, rc, out)
@@ -120,11 +134,12 @@ class GuestImages(unittest.TestCase):
         r = subprocess.run(["sh", self.src + "/build-freebsd/" + script, *args], env=env, capture_output=True, text=True)
         return r.returncode, r.stdout, r.stderr
 
-    def real_rows(self):
-        """guest-image-list.txt of this tree, with a stand-in for every source it names."""
+    def real_rows(self, prefix):
+        """The rows of guest-image-list.txt of this tree whose image starts so, with stand-ins for their sources."""
         text = self.get(HERE + "/guest-image-list.txt").decode()
-        self.rows(text)
-        for row in (line.split("|") for line in text.splitlines() if line.startswith("usr/")):
+        rows = [line + "\n" for line in text.splitlines() if line.startswith(prefix)]
+        self.rows(*rows)
+        for row in (line.split("|") for line in rows):
             for name in row[1].split():
                 if name.startswith("submodule:"):
                     name = "src/external/%s/" % name[len("submodule:"):]
@@ -133,6 +148,27 @@ class GuestImages(unittest.TestCase):
                     self.put(path + "stand-in", "one\n")
                 elif not os.path.exists(path):
                     self.put(path, "one\n")
+
+    def mldr_tree(self):
+        """The mldr row of this tree and the script it names, compiled by a stand-in make."""
+        self.real_rows("build:")
+        for name in ("build-mldr-only.sh", "install-under-canon-lock.sh"):
+            shutil.copy(os.path.join(HERE, name), self.src + "/build-freebsd")
+        self.generator("# rules one\n")
+        self.put(self.src + "/src/startup/mldr/mldr.c", "mldr one\n")
+        self.put(self.top + "/bin/make", FAKE_MAKE, 0o755)
+        self.put(self.top + "/bin/sysctl", "#!/bin/sh\necho 1\n", 0o755)
+        self.put(self.top + "/mldr-reads", self.src + "/src/startup/mldr/mldr.c\n")
+        self.put(self.bd + "/" + MLDR, "old mldr\n", 0o755)
+
+    def build_mldr(self, rc=0):
+        """As build-all.sh calls it: no overlay and no source directory in the environment."""
+        env = self.environ()
+        del env["DARLING_SRC_DIR"], env["DARLING_OVERLAY"]
+        r = subprocess.run(["sh", self.src + "/build-freebsd/build-mldr-only.sh"],
+                           env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
+        return r.stdout + r.stderr
 
     def lines(self, name):
         path = self.top + "/" + name
@@ -280,7 +316,7 @@ class GuestImages(unittest.TestCase):
                       self.run_guest("--check", rc=1))
 
     def test_libplatform_of_this_tree_follows_its_bytes_and_sources(self):
-        self.real_rows()
+        self.real_rows("usr/")
         self.put(self.od + "/" + PLATFORM, "old platform\n")
         self.run_guest("--rebuild")
         self.run_guest("--check")
@@ -296,6 +332,41 @@ class GuestImages(unittest.TestCase):
         self.assertRegex(self.run_guest("--check", rc=1),
                          "framework=libsystem_platform.dylib installed=[0-9a-f]+ reason=source-changed")
 
+    def test_mldr_of_this_tree_follows_its_sources(self):
+        self.mldr_tree()
+        self.assertRegex(self.run_guest("--check", rc=1), "framework=mldr installed=[0-9a-f]+ reason=no-record")
+        self.build_mldr()
+        self.run_guest("--check")
+        built = self.get(self.bd + "/" + MLDR)
+        self.assertRegex(self.run_guest("--provenance"), "PROVENANCE host image=mldr md5=%s inputs=[0-9a-f]{32}"
+                         " from=tree state=current" % hashlib.md5(built).hexdigest())
+        self.put(self.src + "/src/startup/mldr/mldr.c", "mldr two\n")
+        self.assertRegex(self.run_guest("--check", rc=1), "framework=mldr installed=[0-9a-f]+ reason=source-changed")
+        self.assertIn("state=stale reason=source-changed", self.run_guest("--provenance"))
+        self.run_guest("--rebuild")
+        self.run_guest("--check")
+        self.assertNotEqual(self.get(self.bd + "/" + MLDR), built)
+        self.put(self.bd + "/" + MLDR, "of somebody else\n", 0o755)
+        self.assertRegex(self.run_guest("--check", rc=1), "framework=mldr installed=[0-9a-f]+ reason=md5-drift")
+
+    def test_rebuild_does_not_guess_where_the_loader_is_installed(self):
+        self.mldr_tree()
+        self.put(self.src + "/build-freebsd/build-mldr-only.sh", ': >"$FAKE/loader-built"\n')   # installs nothing
+        env = self.environ()
+        del env["DARLING_INSTALLED_LIBEXEC"]
+        r = subprocess.run(["sh", self.src + "/build-freebsd/guest-images.sh", "--rebuild"],
+                           env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("DARLING_INSTALLED_LIBEXEC", r.stdout)
+        self.assertFalse(os.path.exists(self.top + "/loader-built"))
+
+    def test_mldr_build_that_reads_outside_its_row_installs_nothing(self):
+        self.mldr_tree()
+        self.put(self.top + "/mldr-reads", "%s/src/startup/mldr/mldr.c\n%s/src/other/x.h\n" % (self.src, self.src))
+        self.assertIn("reads src/other/x.h, the row of build:%s names no source for it" % MLDR, self.build_mldr(rc=1))
+        self.assertEqual(self.get(self.bd + "/" + MLDR), b"old mldr\n")
+        self.assertIn("reason=no-record", self.run_guest("--check", rc=1))
+
     def test_provenance_names_bytes_and_sources(self):
         self.run_guest("--rebuild")
         out = self.run_guest("--provenance")
@@ -310,11 +381,11 @@ class GuestImages(unittest.TestCase):
         src = os.environ.get("DARLING_SRC_DIR") or os.path.dirname(HERE)
         text = self.get(HERE + "/guest-image-list.txt").decode()
         rows = [line.lstrip("#").split("|") for line in text.splitlines() if line.count("|") == 2]
-        self.assertEqual(sorted({i for r in rows for i in r[0].split() if i.startswith("usr/")}),
-                         [DYLD, KERNEL, PLATFORM])
+        self.assertEqual(sorted({i for r in rows for i in r[0].split() if i.startswith(("usr/", "build:"))}),
+                         ["build:" + MLDR, DYLD, KERNEL, PLATFORM])
         links = subprocess.run(["git", "-C", src, "ls-files", "-s", "src/external"],
                                capture_output=True, text=True, check=True).stdout
-        for row in (r for r in rows if r[0].strip().startswith("usr/")):
+        for row in (r for r in rows if r[0].strip().startswith(("usr/", "build:"))):
             for name in row[1].split():
                 if name.startswith("submodule:"):
                     self.assertIn("\tsrc/external/%s\n" % name[len("submodule:"):], links)

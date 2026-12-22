@@ -1,34 +1,42 @@
 #!/bin/sh
 # START_AI_HEADER
 # MODULE: build-freebsd/guest-images.sh
-# PURPOSE: the guest libsystem_kernel.dylib, libsystem_platform.dylib and usr/lib/dyld follow their sources,
-#          or build and run say so.
+# PURPOSE: the guest libsystem_kernel.dylib, libsystem_platform.dylib, usr/lib/dyld and the host loader mldr
+#          follow their sources, or build and run say so.
 # INTENT: one build path per image (guest-image-list.txt), built as a whole cmake target, never relinked
 #         from hand-picked objects. Staleness is content only (framework-rebuild-guard.sh); the record sits
-#         in the overlay next to the images, so a copied overlay carries it.
+#         in the overlay next to the images, so a copied overlay carries it. mldr is run from the build
+#         directory: its image is build:<path>, its record sits there, and build-mldr-only.sh writes it.
 # DEPENDENCIES: framework-rebuild-guard.sh, submodule-sync.py, guest-image-list.txt, cmake, ninja, python3, md5.
 # PUBLIC_API: guest-images.sh --rebuild | --check | --provenance
 #             guest-images.sh --build <target> <image> <filetype> | --covered <target> <image>
+#             guest-images.sh --inputs <image> | --covered-deps <image> <dir> | --record <image> <inputs>
 #   --rebuild     sync the submodules, then build and install every image whose sources changed since its record
 #   --check       fail when an installed image is not the recorded build of the sources in this tree
 #   --provenance  one line per image: installed md5, fingerprint of the sources it was built from, state
 #   --build       where the list commands end; it records nothing, --rebuild does
 #   --covered     fail when ninja reads a source file that the row of <image> does not name
-#   Env: DARLING_SRC_DIR, DARLING_OVERLAY, DARLING_BUILD_DIR.
+#   --inputs      fingerprint of the sources of <image>, which a build script takes before it compiles
+#   --covered-deps  --covered for a make tree in <dir>, from the compiler depfiles (*.o.d)
+#   --record      record <image> as built from the sources with the fingerprint <inputs>
+#   Env: DARLING_SRC_DIR, DARLING_BUILD_DIR, DARLING_OVERLAY (not needed by the last three).
 # END_AI_HEADER
 set -e
 
 mode="${1:---check}"
 SRC="${DARLING_SRC_DIR:-$(cd "$(dirname "$0")/.." && pwd -P)}"
-OVERLAY="${DARLING_OVERLAY:?set DARLING_OVERLAY}"
+case "$mode" in --inputs|--record|--covered-deps) ;; *) : "${DARLING_OVERLAY:?set DARLING_OVERLAY}" ;; esac
+OVERLAY="${DARLING_OVERLAY:-}"
 BUILD="${DARLING_BUILD_DIR:?set DARLING_BUILD_DIR}"
 export DARLING_SRC_DIR="$SRC" DARLING_OVERLAY="$OVERLAY" DARLING_BUILD_DIR="$BUILD"
 LIST="$SRC/build-freebsd/guest-image-list.txt"
 RECORD="$OVERLAY/usr/lib/guest-build-md5.txt"
+BUILD_RECORD="$BUILD/guest-build-md5.txt"
 
 guard() {
 	OVERLAY="$OVERLAY" BUILD="$BUILD" FRAMEWORK_LIST="$LIST" FRAMEWORK_MD5="$RECORD" \
-		FRAMEWORK_LOG="$BUILD/guest-rebuild.log" sh "$SRC/build-freebsd/framework-rebuild-guard.sh" "$1"
+		FRAMEWORK_BUILD_MD5="$BUILD_RECORD" FRAMEWORK_LOG="$BUILD/guest-rebuild.log" \
+		sh "$SRC/build-freebsd/framework-rebuild-guard.sh" "$@"
 }
 
 fail() { echo "BUILD-FAIL guest-images: $*"; exit 1; }
@@ -53,22 +61,50 @@ configure() {
 # END_CONFIGURE
 
 # START_SOURCES_COVERED
-# Contract: every file of $SRC that ninja read for target $1 is under a source of the row of image $2.
-# A source the row does not name would never make the image stale.
+# Contract: every file of $SRC that the build of image $3 read is under a source of its row. A source the
+# row does not name would never make the image stale. What was read comes from ninja ($1=ninja, $2 the
+# target) or from the compiler depfiles of a make tree ($1=depfiles, $2 its directory).
 covered() {
-	python3 - "$SRC" "$BUILD" "$1" "$2" "$LIST" <<'PY'
+	python3 - "$SRC" "$BUILD" "$LIST" "$1" "$2" "$3" <<'PY'
 import os
 import shlex
 import subprocess
 import sys
 
-src, bd, target, image, listfile = sys.argv[1:]
+src, bd, listfile, how, what, image = sys.argv[1:]
 src, bd = os.path.realpath(src), os.path.realpath(bd)
 
 
 def ninja(*args):
     return subprocess.run(["ninja", "-C", bd, "-t", *args], check=True, capture_output=True,
                           text=True, errors="replace").stdout
+
+
+def read_by_ninja(target):
+    inputs = {shlex.split(line)[0] if line.startswith("'") else line for line in ninja("inputs", target).splitlines()}
+    read, mine = set(inputs), False
+    for line in ninja("deps").splitlines():
+        if line and not line.startswith(" "):
+            mine = line.split(":", 1)[0] in inputs
+        elif mine and line.strip():
+            read.add(line.strip())
+    return read
+
+
+def read_by_depfiles(top):
+    """<object>.d lies next to each object the compiler made; relative names are from the top."""
+    read, objects = set(), 0
+    for where, _, entries in os.walk(top):
+        for obj in (os.path.join(where, e) for e in entries if e.endswith(".o")):
+            objects += 1
+            if not os.path.isfile(obj + ".d"):
+                sys.exit("BUILD-FAIL guest-images: %s has no depfile, what it read is unknown" % obj)
+            with open(obj + ".d", errors="replace") as f:
+                words = shlex.split(f.read().replace("\\\n", " "))
+            read.update(os.path.join(top, w) for w in words if not w.endswith(":"))
+    if not objects:
+        sys.exit("BUILD-FAIL guest-images: no object under %s, what the build read is unknown" % top)
+    return read
 
 
 rows = [line.split("|", 2) for line in open(listfile) if not line.startswith("#") and line.count("|") >= 2]
@@ -84,13 +120,10 @@ for name in names:
     else:
         files.add(name)
 
-inputs = {shlex.split(line)[0] if line.startswith("'") else line for line in ninja("inputs", target).splitlines()}
-read, mine = set(inputs), False
-for line in ninja("deps").splitlines():
-    if line and not line.startswith(" "):
-        mine = line.split(":", 1)[0] in inputs
-    elif mine and line.strip():
-        read.add(line.strip())
+if how == "ninja":
+    read, reader = read_by_ninja(what), what
+else:
+    read, reader = read_by_depfiles(os.path.realpath(what)), "the compile of " + os.path.basename(image)
 
 missing = {}
 for path in read:
@@ -106,7 +139,7 @@ for path in read:
     missing.setdefault("/".join(parts[:depth]), rel)
 for root, example in sorted(missing.items()):
     print("BUILD-FAIL guest-images: %s reads %s, the row of %s names no source for it (%s)"
-          % (target, example, image, root))
+          % (reader, example, image, root))
 sys.exit(1 if missing else 0)
 PY
 }
@@ -146,7 +179,8 @@ install_image() {
 # END_INSTALL_IMAGE
 
 # START_PROVENANCE
-# Contract: never fails; a run log names the bytes it ran and the sources they were built from.
+# Contract: never fails; a run log names the bytes it ran and the sources they were built from. A guest line
+# gives the reason as its state, the host line says state=current or state=stale reason=<reason>.
 provenance() {
 	_checked=$(guard --check 2>&1) || :
 	while IFS='|' read -r images _ cmd; do
@@ -154,11 +188,15 @@ provenance() {
 		case "$cmd" in *--prebuilt*) _from=prebuilt ;; *) _from=tree ;; esac
 		for rel in $images; do
 			_n=${rel##*/}
+			_kind=guest _path="$OVERLAY/$rel" _rec="$RECORD"
+			case "$rel" in build:*) _kind=host _path="$BUILD/${rel#build:}" _rec="$BUILD_RECORD" ;; esac
 			_state=$(printf '%s\n' "$_checked" |
 				sed -n "s/^FRAMEWORK-CHK ok framework=$_n .*/current/p; s/^STAGECHK FAIL framework=$_n .*reason=//p")
-			_in=$(awk -v k="$rel" '$1 == k { print $3; exit }' "$RECORD" 2>/dev/null) || _in=
-			_md5=$(md5 -q "$OVERLAY/$rel" 2>/dev/null) || _md5=MISSING
-			echo "PROVENANCE guest image=$_n md5=$_md5 inputs=${_in:-none} from=$_from state=${_state:-unknown}"
+			_in=$(awk -v k="$rel" '$1 == k { print $3; exit }' "$_rec" 2>/dev/null) || _in=
+			_md5=$(md5 -q "$_path" 2>/dev/null) || _md5=MISSING
+			_state=${_state:-unknown}
+			[ "$_kind" = guest ] || [ "$_state" = current ] || _state="stale reason=$_state"
+			echo "PROVENANCE $_kind image=$_n md5=$_md5 inputs=${_in:-none} from=$_from state=$_state"
 		done
 	done <"$LIST"
 }
@@ -181,13 +219,17 @@ case "$mode" in
 		exit 1
 	} ;;
 --provenance) provenance ;;
---covered) covered "$2" "$3" ;;
+--covered) covered ninja "$2" "$3" ;;
+--covered-deps) covered depfiles "$3" "$2" ;;
+--inputs) guard --inputs "$2" ;;
+--record) guard --record "$2" "$3" ;;
 --build)
 	configure
 	ninja -C "$BUILD" "$2"
 	[ -s "$BUILD/$2" ] || fail "ninja made no $2"
-	covered "$2" "$3"
+	covered ninja "$2" "$3"
 	macho_type "$BUILD/$2" "$4"
 	install_image "$BUILD/$2" "$OVERLAY/$3" ;;
-*) echo "usage: guest-images.sh --rebuild|--check|--provenance|--build <target> <image> <filetype>|--covered <target> <image>"; exit 2 ;;
+*) echo "usage: guest-images.sh --rebuild|--check|--provenance|--build <target> <image> <filetype>|--covered <target> <image>"
+	echo "       guest-images.sh --inputs <image>|--covered-deps <image> <dir>|--record <image> <inputs>"; exit 2 ;;
 esac

@@ -8,6 +8,9 @@
 #                        (/var/darling-build) differed from the directory the runs use, so a rebuild
 #                        installed into a place nothing reads and the next run used the old binary.
 #   DARLING_SRC_DIR    — root of this repository  (default: directory of this script/..)
+#
+# The build records itself (guest-images.sh, row build:dserver/mldr-real/mldr of guest-image-list.txt), so
+# guest-images.sh --check fails once a source changes. A new source directory needs a place in that row.
 set -e
 # Slot builds and the canon share one install lock (.install-canon.lock); the
 # helper resolves the canon's path from the committed canonical build root.
@@ -21,12 +24,19 @@ SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="${DARLING_BUILD_DIR}/dserver"
 # Build in /tmp so the freebsd user doesn't need write access to the build dir.
 # The resulting binary is then installed to the canonical path with root privileges.
-MLDR_TMP_BUILD="/tmp/mldr-build-$$"
+MLDR_TMP_BUILD="${TMPDIR:-/tmp}/mldr-build-$$"
 MLDR_REAL_BUILD="${BUILD}/mldr-real"
 SRC="${DARLING_SRC_DIR:-${SCRIPT_DIR}}/src"
 DS="${SRC}/external/darlingserver"
 # darlingserver RPC wrappers: generated into the build directory, never into the source tree
 DRPC="${DARLING_BUILD_DIR:?set DARLING_BUILD_DIR (darling.toml [env])}/dserver/generated-rpc"
+# START_MLDR_INPUTS
+# The fingerprint is taken before anything is read: a source changed while this runs shows as stale later.
+IMAGES="${SCRIPT_DIR}/build-freebsd/guest-images.sh"
+IMAGE=build:dserver/mldr-real/mldr
+export DARLING_SRC_DIR="${DARLING_SRC_DIR:-${SCRIPT_DIR}}"
+INPUTS=$(sh "$IMAGES" --inputs "$IMAGE") || { echo "$INPUTS"; exit 1; }
+# END_MLDR_INPUTS
 python3 "${DS}/scripts/generate-rpc-wrappers.py" "${DRPC}/include/darlingserver/rpc.h" \
   "${DRPC}/internal-include/darlingserver/rpc.internal.h" "${DRPC}/src/rpc.c" '"../include/darlingserver/rpc.h"' || exit 1
 
@@ -101,6 +111,8 @@ MLDR_EOF
 
 cmake .
 make -j$(sysctl -n hw.ncpu)
+# a file the compiler read that the row does not name would never make mldr stale: stop before installing
+sh "$IMAGES" --covered-deps "$IMAGE" "$MLDR_TMP_BUILD" || exit 1
 echo "=== Build done, installing to ${MLDR_REAL_BUILD}/mldr ==="
 # Install to canonical path (needs root if build dir is root-owned). The
 # directory creation and both install branches are inside the one canon lock.
@@ -120,4 +132,6 @@ INSTALLED_MLDR="${DARLING_INSTALLED_LIBEXEC:-/usr/local/libexec/darling/usr/libe
 install_canon_locked "${MLDR_REAL_BUILD}/mldr" "$INSTALLED_MLDR" || exit 1
 echo "Installed mldr to $INSTALLED_MLDR"
 # END_MLDR_INSTALLED_SYNC
+# recorded last: a build that could not install both copies must not pass the check
+sh "$IMAGES" --record "$IMAGE" "$INPUTS" || exit 1
 ls -lh "${MLDR_REAL_BUILD}/mldr" "$INSTALLED_MLDR"
