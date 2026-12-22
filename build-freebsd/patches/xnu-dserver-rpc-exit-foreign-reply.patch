@@ -1,0 +1,79 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/linux_premigration/resources/dserver-rpc-defs.h b/darling/src/libsystem_kernel/emulation/include/linux_premigration/resources/dserver-rpc-defs.h
+index 2011d701..8b7c43bb 100644
+--- a/darling/src/libsystem_kernel/emulation/include/linux_premigration/resources/dserver-rpc-defs.h
++++ b/darling/src/libsystem_kernel/emulation/include/linux_premigration/resources/dserver-rpc-defs.h
+@@ -309,6 +309,9 @@ static void dserver_rpc_hooks_atomic_end(dserver_rpc_hooks_atomic_save_t* atomic
+ extern void __dserver_rpc_hooks_push_reply(int socket, const dserver_rpc_hooks_msghdr_t* reply, size_t size);
+ #define dserver_rpc_hooks_push_reply __dserver_rpc_hooks_push_reply
+ 
++extern void __dserver_rpc_hooks_push_reply_behind_exit(int socket, const dserver_rpc_hooks_msghdr_t* reply, size_t size);
++#define dserver_rpc_hooks_push_reply_behind_exit __dserver_rpc_hooks_push_reply_behind_exit
++
+ // A full server receive queue makes sendmsg fail with ENOBUFS (or EAGAIN); a restarting dserver
+ // refuses the socket with ECONNREFUSED. Retry both with bounded backoff: sched_yield()s, then poll()
+ // sleeps of 1, 2, 4, 8 and then 10 ms, about 2 s total, then return the error as before. Any other
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/resources/dserver-rpc-defs.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/resources/dserver-rpc-defs.c
+index 6c89a83e..8f8fad11 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/resources/dserver-rpc-defs.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/resources/dserver-rpc-defs.c
+@@ -15,7 +15,7 @@
+ 	#define DSERVER_RPC_USE_LOG_FILE 1
+ #endif
+ 
+-void __dserver_rpc_hooks_push_reply(int socket, const dserver_rpc_hooks_msghdr_t* reply, size_t size) {
++static void __dserver_rpc_push_reply(int socket, const dserver_rpc_hooks_msghdr_t* reply, size_t size, int behind_exit) {
+ 	dserver_rpc_call_push_reply_t call = {
+ 		.header = {
+ 			.architecture = dserver_rpc_hooks_get_architecture(),
+@@ -27,10 +27,13 @@ void __dserver_rpc_hooks_push_reply(int socket, const dserver_rpc_hooks_msghdr_t
+ 		.reply_size = size,
+ 	};
+ 	/* START_PUSH_REPLY_BYTES */
+-	// the reply bytes travel with the call: the server must not depend on this buffer still being intact later
+-	dserver_rpc_hooks_iovec_t call_data[2] = {
++	// the reply bytes travel with the call: the server must not depend on this buffer still being intact later.
++	// 8 more bytes tell it that interrupt_exit returns this reply, to be sent behind the reply of that call
++	uint64_t mark = 1;
++	dserver_rpc_hooks_iovec_t call_data[3] = {
+ 		{ .iov_base = &call, .iov_len = sizeof(call) },
+ 		{ .iov_base = reply->msg_iov->iov_base, .iov_len = size },
++		{ .iov_base = &mark, .iov_len = behind_exit ? sizeof(mark) : 0 },
+ 	};
+ 	/* END_PUSH_REPLY_BYTES */
+ 	char controlbuf[DSERVER_RPC_HOOKS_CMSG_SPACE(sizeof(int) * (DSERVER_RPC_REPLY_MAX_FD_COUNT + 1))];
+@@ -39,7 +42,7 @@ void __dserver_rpc_hooks_push_reply(int socket, const dserver_rpc_hooks_msghdr_t
+ 		.msg_name = dserver_rpc_hooks_get_server_address(),
+ 		.msg_namelen = dserver_rpc_hooks_get_server_address_length(),
+ 		.msg_iov = call_data,
+-		.msg_iovlen = 2,
++		.msg_iovlen = sizeof(call_data) / sizeof(call_data[0]),
+ 		.msg_control = controlbuf,
+ 		.msg_controllen = DSERVER_RPC_HOOKS_CMSG_LEN(sizeof(int) * (fd_count + 1)),
+ 	};
+@@ -72,8 +75,9 @@ void __dserver_rpc_hooks_push_reply(int socket, const dserver_rpc_hooks_msghdr_t
+ 		__simple_abort_note("rpc_hooks_push_reply_send", long_status);
+ 	}
+ 
+-	if (long_status != sizeof(call) + size) {
+-		dserver_rpc_hooks_printf("*** %d:%d: %s: BAD SEND LENGTH: %ld (expected %zu) ***\n", dserver_rpc_hooks_get_pid(), dserver_rpc_hooks_get_tid(), __func__, long_status, sizeof(call) + size);
++	const size_t length = sizeof(call) + size + call_data[2].iov_len;
++	if (long_status != length) {
++		dserver_rpc_hooks_printf("*** %d:%d: %s: BAD SEND LENGTH: %ld (expected %zu) ***\n", dserver_rpc_hooks_get_pid(), dserver_rpc_hooks_get_tid(), __func__, long_status, length);
+ 		__simple_abort_note("rpc_hooks_push_reply_len", long_status);
+ 	}
+ 
+@@ -94,6 +98,14 @@ void __dserver_rpc_hooks_push_reply(int socket, const dserver_rpc_hooks_msghdr_t
+ 	close_internal(pipe_ends[0]);
+ }
+ 
++void __dserver_rpc_hooks_push_reply(int socket, const dserver_rpc_hooks_msghdr_t* reply, size_t size) {
++	__dserver_rpc_push_reply(socket, reply, size, 0);
++}
++
++void __dserver_rpc_hooks_push_reply_behind_exit(int socket, const dserver_rpc_hooks_msghdr_t* reply, size_t size) {
++	__dserver_rpc_push_reply(socket, reply, size, 1);
++}
++
+ #if !defined(VARIANT_DYLD) && DSERVER_RPC_USE_LOG_FILE
+ static int printf_file = -1;
+ static libsimple_once_t printf_file_token = LIBSIMPLE_ONCE_INITIALIZER;

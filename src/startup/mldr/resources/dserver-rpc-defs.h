@@ -149,6 +149,11 @@ static void dserver_rpc_hooks_push_reply(int socket, const dserver_rpc_hooks_msg
 	abort();
 };
 
+static void dserver_rpc_hooks_push_reply_behind_exit(int socket, const dserver_rpc_hooks_msghdr_t* reply, size_t size) {
+	// mldr makes no interrupt_exit call
+	abort();
+};
+
 static void dserver_rpc_hooks_fatal(const char* what, long int code) {
 	fprintf(stderr, "%s (code=%ld, aborting)\n", what, code);
 	abort();

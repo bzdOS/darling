@@ -228,3 +228,13 @@ darlingserver darlingserver-rpc-frame-token.patch
 # xnu-dserver-rpc-frame-token.patch: the abort hook the interrupt_enter wrapper calls on a reply without
 # a token. Applies after xnu-dserver-rpc-own-reply.patch.
 xnu xnu-dserver-rpc-frame-token.patch
+# darlingserver-rpc-exit-foreign-reply.patch: interrupt_exit failed with an error on a complete reply of
+# another call, and the server dropped a reply pushed while no interrupt level was open. interrupt_exit now hands
+# such a reply back with a marked push_reply, and the server sends it behind the reply of that very call: not into
+# an interrupt level, which is closing or would keep it from the frame that waits for it, and not at once, where
+# the same wrapper would read it again. A push without the mark and with no level open is returned as well.
+# Applies after darlingserver-rpc-frame-token.patch.
+darlingserver darlingserver-rpc-exit-foreign-reply.patch
+# xnu-dserver-rpc-exit-foreign-reply.patch: the push hook interrupt_exit calls; it marks the datagram. Applies
+# after xnu-dserver-rpc-frame-token.patch.
+xnu xnu-dserver-rpc-exit-foreign-reply.patch

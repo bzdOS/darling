@@ -1,0 +1,254 @@
+diff --git a/internal-include/darlingserver/thread.hpp b/internal-include/darlingserver/thread.hpp
+index 40d3cd6..585cc27 100644
+--- a/internal-include/darlingserver/thread.hpp
++++ b/internal-include/darlingserver/thread.hpp
+@@ -167,6 +167,13 @@ namespace DarlingServer {
+ 		size_t _waitingInterruptEnters = 0;
+ 		std::deque<Message> _pendingPushedReplies;
+ 		/* END_PENDING_PUSHED_REPLIES */
++		/* START_UNANSWERED_EXITS */
++		// interrupt_exit calls received and not yet answered, the newest last, each with the replies its handler
++		// returned: they go out behind the reply of that very call
++		std::deque<std::pair<std::shared_ptr<Call>, std::deque<Message>>> _unansweredExits;
++		std::deque<Message> _takeReturnedRepliesLocked(const Call* exit);
++		void _sendSavedReplyLocked(Message&& reply);
++		/* END_UNANSWERED_EXITS */
+ 		bool _dead = false;
+ 		std::shared_ptr<Thread> _selfReference = nullptr;
+ 		// suspend-signal watchdog and latency records (darlingserver-sigwatchdog.patch)
+diff --git a/scripts/generate-rpc-wrappers.py b/scripts/generate-rpc-wrappers.py
+index 8e50b2d..921df83 100755
+--- a/scripts/generate-rpc-wrappers.py
++++ b/scripts/generate-rpc-wrappers.py
+@@ -17,6 +17,7 @@ UNMANAGED_CALL         = 1 << 6
+ ALLOW_INTERRUPTIONS    = 1 << 7
+ PUSH_UNKNOWN_REPLIES   = 1 << 8
+ FRAME_TOKEN            = 1 << 9
++PUSH_BEHIND_OWN_REPLY  = 1 << 10
+ 
+ # NOTE: in Python 3.7+, we can rely on dictionaries having their items in insertion order.
+ #       unfortunately, we can't expect everyone building Darling to have Python 3.7+ installed.
+@@ -85,7 +86,7 @@ calls = [
+ 	#   PUSH_UNKNOWN_REPLIES
+ 	#     every call waits for its own reply. a message that is not a complete reply of any call is reported and ignored.
+ 	#     the vast majority of calls fail (spectacularly) when they receive a complete reply of another call:
+-	#     99% of the time, this is indicative of a critical RPC error. some calls (currently only one: interrupt_enter), however, need to gracefully handle
++	#     99% of the time, this is indicative of a critical RPC error. some calls (interrupt_enter and interrupt_exit), however, need to gracefully handle
+ 	#     mixed up replies because of race conditions.
+ 	#
+ 	#     for example, when a signal is received, interrupt_enter is called. sometimes, signals arrive while we're waiting for a reply from the server
+@@ -94,7 +95,7 @@ calls = [
+ 	#     call queued for delivery when the signal was received, the client will send interrupt_enter and immediately receive the reply to the interrupted
+ 	#     call. without handling this gracefully (by saving the reply for later), RPC communication becomes desynchronized and the program crashes.
+ 	#
+-	#     note that this flag should only be used in very special circumstances (interrupt_enter currently being the only such one),
++	#     note that this flag should only be used in very special circumstances (the two calls around a signal handler),
+ 	#     since it can mask legitimate RPC communication errors.
+ 	#
+ 	#     every wrapper allocates enough space in the reply buffer to hold all possible replies (a truncated one could not be
+@@ -107,6 +108,11 @@ calls = [
+ 	#     the reply. the public structures do not change, so a mixed pair shows in the datagram length: the server serves a
+ 	#     request without the token as before, and the wrapper aborts on a reply without it (with an older server it could
+ 	#     not tell its reply from an outer frame's). only usable together with PUSH_UNKNOWN_REPLIES.
++	#   PUSH_BEHIND_OWN_REPLY
++	#     for interrupt_exit, together with PUSH_UNKNOWN_REPLIES. the push is marked, and the server sends the reply back
++	#     behind this call's own reply instead of keeping it for an interrupt level: the level this call closes is going
++	#     away, an outer one would keep the reply from the frame that waits for it, and a reply sent back before this call
++	#     is answered would be read by the same wrapper again.
+ 	#
+ 	# TODO: we should probably add a class for these calls (so it's more readable).
+ 	#       we could even create a DSL (à-la-MIG), but that's probably overkill since
+@@ -192,7 +198,7 @@ calls = [
+ 
+ 	('interrupt_enter', [], [], PUSH_UNKNOWN_REPLIES | FRAME_TOKEN),
+ 
+-	('interrupt_exit', [], []),
++	('interrupt_exit', [], [], PUSH_UNKNOWN_REPLIES | PUSH_BEHIND_OWN_REPLY),
+ 
+ 	('console_open', [], [
+ 		('console', '@fd'),
+@@ -937,6 +943,10 @@ DSERVER_RPC_HOOKS_ATTRIBUTE void dserver_rpc_hooks_fatal(const char* what, long
+ DSERVER_RPC_HOOKS_ATTRIBUTE void dserver_rpc_hooks_push_reply(int socket, const dserver_rpc_hooks_msghdr_t* message, size_t size);
+ #endif
+ 
++#ifndef dserver_rpc_hooks_push_reply_behind_exit
++DSERVER_RPC_HOOKS_ATTRIBUTE void dserver_rpc_hooks_push_reply_behind_exit(int socket, const dserver_rpc_hooks_msghdr_t* message, size_t size);
++#endif
++
+ """.format(library_import))
+ 
+ internal_header.write("#define DSERVER_VALID_CALLNUM_CASES \\\n")
+@@ -1623,7 +1633,8 @@ for call in calls:
+ 	library_source.write("\t\tif (long_status >= (long int)sizeof(dserver_rpc_replyhdr_t) && (size_t)long_status == dserver_rpc_reply_length(reply_msg.reply.header.number)) {\n")
+ 	if (flags & PUSH_UNKNOWN_REPLIES) != 0:
+ 		# a complete reply of another call: an interrupted frame waits for it, the server sends it again later
+-		library_source.write("\t\t\tdserver_rpc_hooks_push_reply(server_socket, &replymsg, long_status);\n")
++		push_hook = "dserver_rpc_hooks_push_reply_behind_exit" if (flags & PUSH_BEHIND_OWN_REPLY) != 0 else "dserver_rpc_hooks_push_reply"
++		library_source.write("\t\t\t" + push_hook + "(server_socket, &replymsg, long_status);\n")
+ 		library_source.write("\t\t\tdserver_rpc_close_reply_fds(&replymsg);\n")
+ 		library_source.write("\t\t\tgoto retry_receive;\n")
+ 	else:
+diff --git a/src/call.cpp b/src/call.cpp
+index cc17433..7f60bab 100644
+--- a/src/call.cpp
++++ b/src/call.cpp
+@@ -222,8 +222,10 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
+ 		// client's problem, never the server's. Drop the reply, but release the synchronization pipe so nobody blocks on it.
+ 		// START_PUSH_REPLY_BYTES
+ 		// The bytes follow the call in the same datagram. Reading them from the client's memory is only right while the
+-		// client is still blocked, which cannot be checked from here.
+-		const bool hasInlineReply = requestMessage.data().size() - sizeof(dserver_rpc_call_push_reply_t) == pushReplyCall->reply_size;
++		// client is still blocked, which cannot be checked from here. interrupt_exit marks its push with 8 more bytes.
++		const size_t inlineSize = requestMessage.data().size() - sizeof(dserver_rpc_call_push_reply_t);
++		const bool returnedByExit = inlineSize == pushReplyCall->reply_size + sizeof(uint64_t);
++		const bool hasInlineReply = returnedByExit || inlineSize == pushReplyCall->reply_size;
+ 		if (hasInlineReply) {
+ 			memcpy(replyToSave.data().data(), requestMessage.data().data() + sizeof(dserver_rpc_call_push_reply_t), pushReplyCall->reply_size);
+ 		} else {
+@@ -243,25 +245,37 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
+ 		replyToSave.setAddress(requestMessage.address());
+ 
+ 		/* START_ROUTE_PUSHED_REPLY */
+-		// the handler that pushes is the newest frame of the client: either its interrupt_enter still waits here and its
+-		// record is not in place, or it is the handler of the top record
++		// interrupt_exit returns what it read ahead of its own reply: that goes out behind the reply and into no level.
++		// The one it closes is going away, an outer one would keep the reply from the frame that waits for it, and sent
++		// back before the reply it would be read by the same wrapper again.
++		// Any other push comes from interrupt_enter of the newest frame: either that call still waits here and its record
++		// is not in place, or it is the handler of the top record
+ 		size_t level = 0;
+ 		{
+ 			std::unique_lock lock(thread->_rwlock);
+-			if (thread->_waitingInterruptEnters > 0) {
++			if (returnedByExit) {
++				if (!thread->_unansweredExits.empty()) {
++					thread->_unansweredExits.back().second.push_back(std::move(replyToSave));
++				} else {
++					// answered already: its reply is queued ahead of this one
++					thread->_sendSavedReplyLocked(std::move(replyToSave));
++				}
++			} else if (thread->_waitingInterruptEnters > 0) {
+ 				thread->_pendingPushedReplies.push_back(std::move(replyToSave));
+ 			} else if (!thread->_interrupts.empty()) {
+ 				thread->_interrupts.back().pushedReplies.push_back(std::move(replyToSave));
+ 				level = thread->_interrupts.size();
+ 			} else {
+-				callLog.error() << "Client tried to push reply outside of interrupt; dropping it" << callLog.endLog;
+-				dsAckPushReply(pipeDesc);
+-				return nullptr;
++				// no level to keep it for and no interrupt_enter to wait for: its own reply is queued already
++				callLog.warning() << "Client-pushed reply outside of interrupt; returning it" << callLog.endLog;
++				thread->_sendSavedReplyLocked(std::move(replyToSave));
+ 			}
+ 		}
+ 
+ 		dsdiagRingEvent(4, thread->_tid, thread->_nstid, level ? 0 : 1);
+-		if (level) {
++		if (returnedByExit) {
++			callLog.debug() << *thread << ": Saved client-pushed reply (returned by interrupt_exit)" << callLog.endLog;
++		} else if (level) {
+ 			callLog.debug() << *thread << ": Saved client-pushed reply (normal), level " << level << callLog.endLog;
+ 		} else {
+ 			callLog.debug() << *thread << ": Saved client-pushed reply (pending)" << callLog.endLog;
+@@ -905,6 +919,10 @@ void DarlingServer::Call::InterruptExit::processCall() {
+ 		lock.unlock();
+ 		callLog.error() << *thread << ": interrupt_exit without an open interrupt_enter" << callLog.endLog;
+ 		_sendReply(-EINVAL);
++		lock.lock();
++		for (auto& reply : thread->_takeReturnedRepliesLocked(this)) {
++			thread->_sendSavedReplyLocked(std::move(reply));
++		}
+ 		return;
+ 	}
+ 	/* END_INTERRUPT_EXIT_WITHOUT_ENTER */
+@@ -934,20 +952,19 @@ void DarlingServer::Call::InterruptExit::processCall() {
+ 
+ 	_sendReply(0);
+ 
+-	const auto count = tmp.pushedReplies.size() + tmp.heldReplies.size();
++	// taken and queued under one lock: a reply returned after this finds no unanswered exit and goes out behind all of it
++	lock.lock();
++	auto returned = thread->_takeReturnedRepliesLocked(this);
++	const auto count = tmp.pushedReplies.size() + tmp.heldReplies.size() + returned.size();
+ 	if (count > 0) {
+-		lock.lock();
+ 		callLog.debug() << *thread << ": Going to send saved reply (" << count << ")" << callLog.endLog;
+-		for (auto* replies : { &tmp.pushedReplies, &tmp.heldReplies }) {
++		for (auto* replies : { &tmp.pushedReplies, &tmp.heldReplies, &returned }) {
+ 			for (auto& reply : *replies) {
+ 				dsdiagRingEvent(3, thread->_tid, thread->_nstid, 0);
+ 				if (outer) {
+ 					outer->heldReplies.push_back(std::move(reply));
+-				} else if (thread->_deferReplyForS2C) {
+-					// the reply to this very call is deferred: the saved ones must stay behind it
+-					thread->_deferredReplies.push_back(std::move(reply));
+ 				} else {
+-					Server::sharedInstance().sendMessage(std::move(reply));
++					thread->_sendSavedReplyLocked(std::move(reply));
+ 				}
+ 			}
+ 		}
+diff --git a/src/thread.cpp b/src/thread.cpp
+index ad4aec1..984189b 100644
+--- a/src/thread.cpp
++++ b/src/thread.cpp
+@@ -316,6 +316,12 @@ void DarlingServer::Thread::setPendingCall(std::shared_ptr<Call> newPendingCall)
+ 		++_waitingInterruptEnters;
+ 	}
+ 	/* END_COUNT_WAITING_INTERRUPT_ENTER */
++	/* START_OPEN_UNANSWERED_EXIT */
++	// registered on arrival too: its handler can return a reply to it before it is processed
++	if (newPendingCall && newPendingCall->number() == Call::Number::InterruptExit) {
++		_unansweredExits.emplace_back(newPendingCall, std::deque<Message>());
++	}
++	/* END_OPEN_UNANSWERED_EXIT */
+ 	if (newPendingCall && _pendingCall) {
+ 		if (newPendingCall->number() == Call::Number::InterruptEnter) {
+ 			// InterruptEnter calls can occur after we receive a call but before we start processing it,
+@@ -440,9 +446,33 @@ void DarlingServer::Thread::_forgetInterrupts() {
+ 	// only an interrupt_enter that is not started yet is left to be counted off (see makePendingCallActive)
+ 	_waitingInterruptEnters = (_pendingCall && _pendingCall->number() == Call::Number::InterruptEnter) ? 1 : 0;
+ 	_pendingPushedReplies.clear();
++	_unansweredExits.clear();
+ };
+ // END_FORGET_INTERRUPTS
+ 
++// START_RETURNED_REPLIES
++std::deque<DarlingServer::Message> DarlingServer::Thread::_takeReturnedRepliesLocked(const Call* exit) {
++	std::deque<Message> returned;
++	for (auto it = _unansweredExits.begin(); it != _unansweredExits.end(); ++it) {
++		if (it->first.get() == exit) {
++			returned = std::move(it->second);
++			_unansweredExits.erase(it);
++			break;
++		}
++	}
++	return returned;
++};
++
++void DarlingServer::Thread::_sendSavedReplyLocked(Message&& reply) {
++	if (_deferReplyForS2C) {
++		// replies are held back until the S2C call is over: this one must stay behind them
++		_deferredReplies.push_back(std::move(reply));
++	} else {
++		Server::sharedInstance().sendMessage(std::move(reply));
++	}
++};
++// END_RETURNED_REPLIES
++
+ void DarlingServer::Thread::_deactivateCallLocked(std::shared_ptr<Call> expectedCall) {
+ 	auto record = _interruptedRecordLocked(expectedCall);
+ 	auto& slot = record ? record->interruptedCall : _activeCall;
+diff --git a/tools/dserverdbg-rpc-defs.h b/tools/dserverdbg-rpc-defs.h
+index 5e9f9fd..65f0f1c 100644
+--- a/tools/dserverdbg-rpc-defs.h
++++ b/tools/dserverdbg-rpc-defs.h
+@@ -110,3 +110,8 @@ static void dserver_rpc_hooks_push_reply(int socket, const dserver_rpc_hooks_msg
+ 	// we shouldn't need to push any replies in dserverdbg
+ 	abort();
+ };
++
++static void dserver_rpc_hooks_push_reply_behind_exit(int socket, const dserver_rpc_hooks_msghdr_t* reply, size_t size) {
++	// dserverdbg makes no interrupt_exit call
++	abort();
++};

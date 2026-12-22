@@ -85,6 +85,7 @@ static struct pushed {
 	int number;
 	size_t length;
 	int descriptors;
+	int behind_exit;
 } pushed[PUSHED_MAX];
 static int pushed_count;
 
@@ -97,7 +98,13 @@ static void dserver_rpc_hooks_push_reply(int socket, const struct msghdr* reply,
 	memcpy(&pushed[pushed_count].number, reply->msg_iov->iov_base, sizeof(int));
 	pushed[pushed_count].length = size;
 	pushed[pushed_count].descriptors = (cmsg && cmsg->cmsg_type == SCM_RIGHTS) ? (int)((cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int)) : 0;
+	pushed[pushed_count].behind_exit = 0;
 	++pushed_count;
+}
+
+static void dserver_rpc_hooks_push_reply_behind_exit(int socket, const struct msghdr* reply, size_t size) {
+	dserver_rpc_hooks_push_reply(socket, reply, size);
+	pushed[pushed_count - 1].behind_exit = 1;
 }
 
 // a reply that leaves the protocol unusable: the real hooks abort, here the wrapper is left the same way
@@ -305,6 +312,24 @@ static void check_interrupt_enter(void) {
 	end(name, ok);
 }
 
+static void check_interrupt_exit(void) {
+	const char* name = "interrupt_exit: another call's reply, own";
+	int ok = 1;
+	int status;
+
+	begin();
+	queue_reply(dserver_callnum_mach_msg_overwrite, sizeof(dserver_rpc_reply_mach_msg_overwrite_t), 0, 0, token_none);
+	queue_reply(dserver_callnum_interrupt_exit, sizeof(dserver_rpc_reply_interrupt_exit_t), 0, 0, token_none);
+	status = dserver_rpc_interrupt_exit();
+
+	CHECK(status == 0);
+	CHECK(pushed_count == 1);
+	CHECK(pushed[0].number == dserver_callnum_mach_msg_overwrite);
+	CHECK(pushed[0].behind_exit == 1);
+	CHECK(socket_is_empty());
+	end(name, ok);
+}
+
 static void check_pushed_descriptor(void) {
 	const char* name = "interrupt_enter: stray, another call's reply with a descriptor, own";
 	int ok = 1;
@@ -366,7 +391,7 @@ static void check_ordinary_call(void) {
 	end(name, ok);
 }
 
-// no call but interrupt_enter may meet another call's reply: loud error, nothing handed back to the server
+// only the two calls around a handler may meet another call's reply: loud error, nothing handed back to the server
 static void check_invariant(void) {
 	const char* name = "thread_self_trap: complete reply of another call is an error";
 	int ok = 1;
@@ -446,6 +471,7 @@ int main(int argc, char** argv) {
 	setsockopt(client_socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 
 	check_interrupt_enter();
+	check_interrupt_exit();
 	check_pushed_descriptor();
 	check_pushed_descriptor_first();
 	check_ordinary_call();
