@@ -102,6 +102,11 @@ sh "$_FGHERE/guest-images.sh" --check || stage_fail
 # dlopen, one name per run; the static check lists all of them before a guest is started.
 python3 "$_FGHERE/browser-imports-check.py" "$DARLING_OVERLAY" "${CHROME_APP:-}" || { echo "STAGECHK FAIL browser-imports=FAIL"; stage_fail; }
 # END_BROWSER_IMPORTS
+# START_WRAPPER_NAMES
+# Contract: an *Extras wrapper adds to its framework and never stands in front of it: a name of a framework built
+# from its sources that the wrapper still defines is what the application gets instead of the framework.
+python3 "$_FGHERE/nm-audit.py" "$DARLING_OVERLAY" "$_DSRCD" || { echo "STAGECHK FAIL wrapper-names=FAIL"; stage_fail; }
+# END_WRAPPER_NAMES
 [ -f "$DARLING_BUILD_DIR/stub-data/images.txt" ] || { echo "STAGECHK FAIL no $DARLING_BUILD_DIR/stub-data/images.txt (run build-stub-data.sh)"; exit 1; }
 m() { md5 -q "$1" 2>/dev/null || echo none; }
 # BEGIN stage-once helpers (stage-once-test.sh extracts this block; keep it free of other gate state)
@@ -451,6 +456,10 @@ if [ "${STAGE_GATE_WINDOW_RUN:-0}" = 1 ]; then
 	# one line per window (plain, modal alert): both must pass
 	[ "$(echo "$wdv" | grep -c "^WINDOW-DRAW-VERDICT pass")" = 2 ] && ! echo "$wdv" | grep -q "verdict fail\|VERDICT fail" || { echo "STAGECHK FAIL window=FAIL"; stage_fail; }
 fi
+# LAYER-DRAW: layer output as a browser's software path uses it, in an own headless sway (LAYER-DRAW-VERDICT, about
+# 20 s): the pixels of the drawn layer tree and, inside the guest, the CA names taken from QuartzCoreExtras, layer
+# context detaching, transaction groups and the IOSurface use count.
+[ "${STAGE_GATE_LAYERDRAW_RUN:-1}" = 1 ] && gate_probe LAYER-DRAW layer-draw-probe.sh
 # STAGED-MUTATED: after the last shared-staging probe the staged overlay files must hash as they did right after staging.
 if [ "$STAGED_ONCE" = 1 ]; then
 	stage_check || { echo "STAGECHK FAIL staged-mutated=FAIL (staged tree mutated)"; stage_fail; }

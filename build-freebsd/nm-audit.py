@@ -9,13 +9,16 @@ duplicate: two sources of truth for one object (the wrapper's copy shadows the
 target's). Prints one header line per wrapper/target and one line per duplicate,
 then TOTAL duplicates=N. Exit 0 when TOTAL=0, exit 1 otherwise (gate step).
 
-One exception, kept and printed as `kept`: a class the wrapper's own behaviour
-(defines stub-frameworks/behaviors/<wrapper>/*.{c,m}) implements on purpose. The
-wrapper is the image a strong two-level bind names, and the reexport is not
-followed for every such bind, so the wrapper must own the class even though the
-target defines the same name. src-root defaults to $DARLING_SRC_DIR; without it
-no class is exempt.
+A target that is built from its sources (REAL_FRAMEWORKS of rebuild-stub-data.py)
+is stricter: any name of it that the wrapper defines is a duplicate, functions and
+classes included, with no exception.
+
+For other targets one exception, kept and printed as `kept`: a class the wrapper's
+own behaviour (defines stub-frameworks/behaviors/<wrapper>/*.{c,m}) implements on
+purpose, to answer instead of the target. src-root defaults to $DARLING_SRC_DIR;
+without it no class is exempt.
 """
+import importlib.util
 import os
 import re
 import subprocess
@@ -64,11 +67,21 @@ def behavior_class_syms(src, wrapper_fn):
     return res
 
 
+def real_frameworks():
+    """install names of the frameworks built from their sources; rebuild-stub-data.py holds the list"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    sp = importlib.util.spec_from_file_location("rebuild_stub_data", os.path.join(here, "rebuild-stub-data.py"))
+    mod = importlib.util.module_from_spec(sp)
+    sp.loader.exec_module(mod)
+    return mod.REAL_FRAMEWORKS
+
+
 def main():
     ov = sys.argv[1].rstrip("/")
     src = sys.argv[2].rstrip("/") if len(sys.argv) > 2 else os.environ.get("DARLING_SRC_DIR", "")
     lib = os.path.join(ov, "usr/lib")
     total = 0
+    built = real_frameworks()
     for fn in sorted(os.listdir(lib)):
         if not fn.endswith("Extras.dylib") or fn == "darling-extras.dylib":
             continue
@@ -81,10 +94,12 @@ def main():
             if not os.path.exists(real):
                 continue
             r = syms(real)
-            dups = [(s, wds[s], r[s]) for s in sorted(wds) if s in r]
-            kept = [d for d in dups if d[0] in keep]
-            dups = [d for d in dups if d[0] not in keep]
-            print("%s -> %s: wrapper B/D/S=%d dup=%d kept=%d" % (fn, target, len(wds), len(dups), len(kept)))
+            mine, what = (w, "names") if target in built else (wds, "B/D/S")
+            exempt = set() if target in built else keep
+            dups = [(s, mine[s], r[s]) for s in sorted(mine) if s in r]
+            kept = [d for d in dups if d[0] in exempt]
+            dups = [d for d in dups if d[0] not in exempt]
+            print("%s -> %s: wrapper %s=%d dup=%d kept=%d" % (fn, target, what, len(mine), len(dups), len(kept)))
             for s, wt, rt in kept:
                 print("    kept: %s %s (wrapper) / %s (target): two-level target, behaviour owns it" % (wt, s, rt))
             for s, wt, rt in dups:

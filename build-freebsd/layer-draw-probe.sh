@@ -1,14 +1,19 @@
 #!/bin/sh
-# layer-draw-probe.sh - CALayer contents on the Wayland backend (tests/src/layer-draw-probe.c, no Chrome), run like
-# window-draw-probe.sh (own headless sway in a private 0700 XDG_RUNTIME_DIR, launch-dynamic under sudo,
-# DARLING_GUEST_EXPOSE). After SNAP seconds: grim snapshot of the headless output, then count the pixels of the
-# colours the guest uses and place the red square inside the green area.
+# layer-draw-probe.sh - CALayer output as a browser's software path uses it, on the Wayland backend
+# (tests/src/layer-draw-probe.c, no Chrome), run like window-draw-probe.sh (own headless sway in a private 0700
+# XDG_RUNTIME_DIR, launch-dynamic under sudo, DARLING_GUEST_EXPOSE). The guest is linked against QuartzCoreExtras,
+# as Chrome is:
+# every CA name is bound two level to the wrapper (-no_implicit_dylibs; the linker would otherwise record QuartzCore),
+# and the build fails when it is not. After SNAP seconds: grim snapshot of the headless output, then count the pixels of the colours the
+# guest uses, place the red square inside the green area and the two halves of the picture of the flipped layer
+# against each other and against the square; the guest's own checks come from its CHECKS line.
 # Needs DARLING_SRC_DIR DARLING_OVERLAY DARLING_BUILD_DIR. Env: WAIT (default 40), SNAP (default 12).
-# Output, one line: LAYER-DRAW-VERDICT pass|fail green=<n> red=<n> blue=<n> surface=<n>
-# square=<lower-left|elsewhere|none> ; rc 0 on pass. green is the contents set after the first frame, blue the
-# contents before it, surface the pixels of the IOSurface backed layer (it needs a working IOSurface).
+# Output, one line: LAYER-DRAW-VERDICT pass|fail green=<n> red=<n> blue=<n> surface=<n> stale=<n> magenta=<n>
+# cyan=<n> square=<lower-left|elsewhere|none> picture=<upright|misplaced|none> checks=<ok|failed=...|none> ;
+# rc 0 on pass. green is the contents set after the first frame, blue the contents before it, surface the refilled
+# pixels of the IOSurface backed layer and stale the ones it had before (it needs a working IOSurface).
 V=LAYER-DRAW-VERDICT
-fail() { echo "$V fail ${2:-green=0 red=0 blue=0 surface=0 square=none} [$1]"; exit 1; }
+fail() { echo "$V fail ${2:-green=0 red=0 blue=0 surface=0 stale=0 magenta=0 cyan=0 square=none picture=none checks=none} [$1]"; exit 1; }
 SRC=$DARLING_SRC_DIR; BD=$DARLING_BUILD_DIR; OD=$DARLING_OVERLAY
 [ -n "$SRC" ] && [ -n "$BD" ] && [ -n "$OD" ] || fail "env not set"
 export PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
@@ -24,13 +29,15 @@ trap cleanup EXIT INT TERM HUP
 [ -d "$SDK_FLAT/usr/include" ] || fail "no flattened SDK"
 clang -target x86_64-apple-macos10.12 -nostdinc -D__DARWIN_ONLY_UNIX_CONFORMANCE=1 -O1 -w \
 	-I"$SRC/tests/vendor/fakesdk" -I"$SDK_FLAT/usr/include" -c "$SRC/tests/src/layer-draw-probe.c" -o "$W/probe.o" &&
-ld64.lld -arch x86_64 -platform_version macos 10.12 10.12 -syslibroot "$OD" -Z -o "$SRC/tests/$T" "$W/probe.o" \
-	"$OD/usr/lib/AppKitExtras.dylib" \
+ld64.lld -arch x86_64 -platform_version macos 10.12 10.12 -syslibroot "$OD" -Z -no_implicit_dylibs -o "$SRC/tests/$T" "$W/probe.o" \
+	"$OD/usr/lib/QuartzCoreExtras.dylib" "$OD/usr/lib/AppKitExtras.dylib" \
 	"$OD/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit" \
 	"$OD/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics" \
 	"$OD/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation" \
 	"$OD/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation" "$OD/usr/lib/libobjc.A.dylib" \
 	"$OD/usr/lib/libicucore.A.dylib" "$OD/usr/lib/libSystem.B.dylib" 2>"$W/link.err" || fail "build: $(tail -1 "$W/link.err")"
+llvm-nm -m --undefined-only "$SRC/tests/$T" | grep -q '_OBJC_CLASS_\$_CALayer (from QuartzCoreExtras)' ||
+	fail "build: CA names are not bound to the wrapper"
 RUN=$(mktemp -d /tmp/ld-probe-run.XXXXXX) || fail "mktemp rundir"; chmod 700 "$RUN"
 XR=$RUN/xdg; mkdir -p "$XR" && chmod 700 "$XR"
 XDG_RUNTIME_DIR=$XR WAYLAND_DISPLAY=wayland-ld WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman \
@@ -64,7 +71,8 @@ while pos < len(d):
     pos += 12 + n
 bpp = {2: 3, 6: 4}[ct]; raw = zlib.decompress(idat); st = w * bpp + 1
 colours = {"green": (0x20, 0xc0, 0x40), "red": (0xff, 0, 0), "blue": (0x20, 0x40, 0xc0),
-           "surface": (0xc0, 0xc0, 0x20)}
+           "surface": (0xff, 0x80, 0), "stale": (0xc0, 0xc0, 0x20), "magenta": (0xc0, 0x20, 0x80),
+           "cyan": (0x20, 0xc0, 0xc0)}
 found = {k: [0, 0, 0] for k in colours}  # pixels, sum of x, sum of y
 prev = bytes(w * bpp)
 for y in range(h):
@@ -89,15 +97,28 @@ square = "none"
 if g[0] and r[0]:
     # view coordinates go up, so the square at 50,50 sits left of and below the centre of the green area
     square = "lower-left" if r[1]/r[0] < g[1]/g[0] and r[2]/r[0] > g[2]/g[0] else "elsewhere"
-s = found["surface"]
-ok = g[0] > 40000 and 4000 < r[0] < 20000 and 4000 < s[0] < 20000 and found["blue"][0] < 500 and square == "lower-left"
-print("%s green=%d red=%d blue=%d surface=%d square=%s" % ("pass" if ok else "fail", g[0], r[0], found["blue"][0], s[0], square))
+s, m, c = found["surface"], found["magenta"], found["cyan"]
+picture = "none"
+if r[0] and m[0] and c[0]:
+    mx, my, cx, cy = m[1]/m[0], m[2]/m[0], c[1]/c[0], c[2]/c[0]
+    # image rows go down: magenta over cyan by half the picture; the picture hangs 40 from the top of a 300 high
+    # flipped container, which puts its upper half 150 above the centre of the square and 10 to the left of it
+    upright = abs(cx - mx) <= 3 and 30 <= cy - my <= 50 and 7 <= r[1]/r[0] - mx <= 13 and 145 <= r[2]/r[0] - my <= 155
+    picture = "upright" if upright else "misplaced"
+ok = (g[0] > 40000 and 4000 < r[0] < 20000 and 4000 < s[0] < 20000 and found["blue"][0] < 500 and
+      found["stale"][0] < 500 and 3500 < m[0] < 4500 and 3500 < c[0] < 4500 and square == "lower-left" and
+      picture == "upright")
+print("%s green=%d red=%d blue=%d surface=%d stale=%d magenta=%d cyan=%d square=%s picture=%s" % (
+      "pass" if ok else "fail", g[0], r[0], found["blue"][0], s[0], found["stale"][0], m[0], c[0], square, picture))
 PY
 	)
 fi
 probe_owned_kill
 kill $SWAYPID 2>/dev/null; sleep 1; kill -9 $SWAYPID 2>/dev/null; rm -rf "$RUN"
 [ -n "$result" ] || fail "no snapshot log=$LOG"
+checks=$(grep -a "^LAYER-DRAW-PROBE CHECKS " "$LOG" | tail -1 | sed 's/^LAYER-DRAW-PROBE CHECKS //')
+[ "$checks" = ok ] || case $result in pass*) result="fail${result#pass}";; esac
+result="$result checks=${checks:-none}"
 case $result in
 pass*) echo "$V $result"; exit 0;;
 *) echo "$V $result [log=$LOG png=$PNG]"; exit 1;;
