@@ -1,0 +1,71 @@
+--- a/src/thread.cpp
++++ b/src/thread.cpp
+@@ -1855,7 +1855,8 @@
+ 	auto maybeReplyMessage = _s2cPerform(std::move(callMessage), dserver_s2c_msgnum_munmap, sizeof(dserver_s2c_reply_munmap_t), outErrno);
+ 	if (!maybeReplyMessage) {
+ 		s2cLog.debug() << "_munmap call interrupted" << s2cLog.endLog;
+-		// a held call is as good as done: the client runs it before it gets back to the code that was interrupted
++		// a held munmap is as good as done: the client runs it before it gets back to the code that was interrupted. it
++		// is not asked again: the address would be free at once, and the held call would then wipe whatever took it
+ 		return (outErrno == EINTR) ? 0 : -1;
+ 	}
+ 
+@@ -1883,8 +1884,7 @@
+ 	auto maybeReplyMessage = _s2cPerform(std::move(callMessage), dserver_s2c_msgnum_mprotect, sizeof(dserver_s2c_reply_mprotect_t), outErrno);
+ 	if (!maybeReplyMessage) {
+ 		s2cLog.debug() << "_mprotect call interrupted" << s2cLog.endLog;
+-		// a held call is as good as done: the client runs it before it gets back to the code that was interrupted
+-		return (outErrno == EINTR) ? 0 : -1;
++		return -1;
+ 	}
+ 
+ 	auto replyMessage = std::move(*maybeReplyMessage);
+@@ -1911,8 +1911,7 @@
+ 	auto maybeReplyMessage = _s2cPerform(std::move(callMessage), dserver_s2c_msgnum_msync, sizeof(dserver_s2c_reply_msync_t), outErrno);
+ 	if (!maybeReplyMessage) {
+ 		s2cLog.debug() << "_msync call interrupted" << s2cLog.endLog;
+-		// a held call is as good as done: the client runs it before it gets back to the code that was interrupted
+-		return (outErrno == EINTR) ? 0 : -1;
++		return -1;
+ 	}
+ 
+ 	auto replyMessage = std::move(*maybeReplyMessage);
+@@ -1968,19 +1967,36 @@
+ 	return _mapPages(MAP_SHARED, fd, pageCount, protection, addressHint, pageOffset, fixed, overwrite);
+ };
+ 
++// START_HELD_RESULT
++/* contract:
++ *   in:  the range and what to do with it
++ *   out: returns once the client has done it; throws std::system_error with the client's errno
++ *   why: EINTR means the call is held by an interrupted client frame, so its result is not known: reported as done, a
++ *        protection the client refuses would pass for one that was set. Ask again, the handler's frame answers. The
++ *        held call then does the same thing to the same range once more
++ */
+ void DarlingServer::Thread::changeProtection(uintptr_t address, size_t pageCount, int protection) {
+ 	int err = 0;
+-	if (_mprotect(address, pageCount * sysconf(_SC_PAGESIZE), protection, err) < 0) {
++	int result = 0;
++	do {
++		result = _mprotect(address, pageCount * sysconf(_SC_PAGESIZE), protection, err);
++	} while (result < 0 && err == EINTR);
++	if (result < 0) {
+ 		throw std::system_error(err, std::generic_category(), "S2C mprotect call failed");
+ 	}
+ };
+ 
+ void DarlingServer::Thread::syncMemory(uintptr_t address, size_t size, int sync_flags) {
+ 	int err = 0;
+-	if (_msync(address, size, sync_flags, err) < 0) {
++	int result = 0;
++	do {
++		result = _msync(address, size, sync_flags, err);
++	} while (result < 0 && err == EINTR);
++	if (result < 0) {
+ 		throw std::system_error(err, std::generic_category(), "S2C msync call failed");
+ 	}
+ };
++// END_HELD_RESULT
+ 
+ void DarlingServer::Thread::waitUntilRunning() {
+ 	std::shared_lock lock(_rwlock);

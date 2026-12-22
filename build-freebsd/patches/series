@@ -272,3 +272,7 @@ xnu xnu-guest-syscall-wrapper-args.patch
 # after the kernel's map of the task confirms it. Nothing is added to the guest's unmap path.
 # Applies after darlingserver-guest-memory.patch.
 darlingserver darlingserver-shared-memory-lifetime.patch
+# darlingserver-s2c-held-result.patch: an mprotect or msync call held by an interrupted frame of the client was
+# reported as done, so a protection the client refuses passed for one that was set. It is asked again and the frame of
+# the signal handler gives the result. Applies after darlingserver-shared-memory-lifetime.patch.
+darlingserver darlingserver-s2c-held-result.patch
