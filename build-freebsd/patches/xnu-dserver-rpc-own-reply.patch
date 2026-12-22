@@ -1,0 +1,146 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/linux_premigration/resources/dserver-rpc-defs.h b/darling/src/libsystem_kernel/emulation/include/linux_premigration/resources/dserver-rpc-defs.h
+index 6befa890..2f58988c 100644
+--- a/darling/src/libsystem_kernel/emulation/include/linux_premigration/resources/dserver-rpc-defs.h
++++ b/darling/src/libsystem_kernel/emulation/include/linux_premigration/resources/dserver-rpc-defs.h
+@@ -88,8 +88,14 @@ static long int dserver_rpc_hooks_send_message(int socket, const dserver_rpc_hoo
+ 
+ static long int dserver_rpc_hooks_receive_message(int socket, dserver_rpc_hooks_msghdr_t* out_message) {
+ 	long int ret = 0;
++	// recvmsg writes the lengths it used back: every receive has to start from the caller's buffer sizes,
++	// or the message after an S2C call loses its sender and its descriptors
++	size_t control_space = out_message->msg_controllen;
++	linux_socklen_t name_space = out_message->msg_namelen;
+ 
+ retry:
++	out_message->msg_controllen = control_space;
++	out_message->msg_namelen = name_space;
+ #ifdef __NR_socketcall
+ 	ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_RECVMSG, ((long[6]) { socket, out_message, 0 }));
+ #else
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/resources/dserver-rpc-defs.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/resources/dserver-rpc-defs.c
+index 91c0d3eb..6c89a83e 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/resources/dserver-rpc-defs.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/resources/dserver-rpc-defs.c
+@@ -9,8 +9,9 @@
+ 
+ #include <darlingserver/rpc.h>
+ 
++// on by default: failures that happen before stderr exists, or in processes that closed it, are only seen there.
++// the growth of the file is bounded by the repeat limit in __dserver_rpc_hooks_printf
+ #ifndef DSERVER_RPC_USE_LOG_FILE
+-	// CHANGE TO 0 BEFORE COMMITTING
+ 	#define DSERVER_RPC_USE_LOG_FILE 1
+ #endif
+ 
+@@ -102,14 +103,74 @@ static void printf_file_init(void* context) {
+ }
+ #endif
+ 
++/* START_RPC_LOG_REPEAT_LIMIT */
++// a process that outlived its server repeats the same few lines without end: past the first occurrences
++// of a line only every power-of-two one is written. the table takes no locks: a race loses a count
++#define DSERVER_RPC_LOG_LINES 32
++#define DSERVER_RPC_LOG_FIRST 8
++
++static struct {
++	unsigned int hash;
++	unsigned int count;
++} printf_lines[DSERVER_RPC_LOG_LINES];
++
++// how many times this line has been seen, this time included
++static unsigned int printf_line_count(const char* line) {
++	unsigned int hash = 2166136261u;
++	int coldest = 0;
++	int i;
++
++	for (i = 0; line[i] != '\0'; ++i) {
++		hash = (hash ^ (unsigned char)line[i]) * 16777619u;
++	}
++
++	for (i = 0; i < DSERVER_RPC_LOG_LINES; ++i) {
++		if (printf_lines[i].count != 0 && printf_lines[i].hash == hash) {
++			return ++printf_lines[i].count;
++		}
++		if (printf_lines[i].count < printf_lines[coldest].count) {
++			coldest = i;
++		}
++	}
++
++	printf_lines[coldest].hash = hash;
++	printf_lines[coldest].count = 1;
++	return 1;
++}
++/* END_RPC_LOG_REPEAT_LIMIT */
++
+ void __dserver_rpc_hooks_printf(const char* format, ...) {
++	char line[512];
++	unsigned int count;
++	int length;
++	// stderr, not stdout: the guest program's output is not a place for these
++	int fd = 2;
+ 	va_list args;
++
+ 	va_start(args, format);
+-#if defined(VARIANT_DYLD) || !DSERVER_RPC_USE_LOG_FILE
+-	__simple_vprintf(format, args);
+-#else
++	__simple_vsnprintf(line, sizeof(line), format, args);
++	va_end(args);
++
++	count = printf_line_count(line);
++	if (count > DSERVER_RPC_LOG_FIRST && (count & (count - 1)) != 0) {
++		return;
++	}
++
++	length = __simple_strlen(line);
++	if (count > DSERVER_RPC_LOG_FIRST) {
++		if (length > 0 && line[length - 1] == '\n') {
++			--length;
++		}
++		__simple_snprintf(line + length, sizeof(line) - length, " (seen %u times)\n", count);
++		length = __simple_strlen(line);
++	}
++
++#if !defined(VARIANT_DYLD) && DSERVER_RPC_USE_LOG_FILE
+ 	libsimple_once(&printf_file_token, printf_file_init, NULL);
+-	__simple_vfprintf(printf_file, format, args);
++	if (printf_file >= 0) {
++		fd = printf_file;
++	}
+ #endif
+-	va_end(args);
++
++	LINUX_SYSCALL3(__NR_write, fd, line, length);
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+index a156bab9..008e2732 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -212,14 +212,14 @@ void sigrt_handler(int signum, struct linux_siginfo* info, struct linux_ucontext
+ 	int ret = dserver_rpc_thread_suspended(&tstate, &fstate);
+ // START_SIGEXC_DEGRADE_THREAD_SUSPENDED
+ 	if (ret < 0) {
+-		// the server did not take the state: leave the ucontext as captured and return
+-		// so the thread resumes natively (the server watchdog re-sends the suspend)
++		// the server did not take the state: leave the ucontext as captured
++		// so the thread resumes natively (the server watchdog re-sends the suspend).
++		// no return: interrupt_exit has to close the level interrupt_enter opened
+ 		sigexc_note("dserver_rpc_thread_suspended", ret);
+-		return;
++	} else {
++		state_from_kernel(ctxt, &tstate, &fstate);
+ 	}
+ // END_SIGEXC_DEGRADE_THREAD_SUSPENDED
+-
+-	state_from_kernel(ctxt, &tstate, &fstate);
+ 	} else if (signum == SIGNAL_S2C) {
+ 		__simple_kprintf("sigexc: sigrt_handler S2C");
+ 
+@@ -227,7 +227,6 @@ void sigrt_handler(int signum, struct linux_siginfo* info, struct linux_ucontext
+ // START_SIGEXC_DEGRADE_S2C_PERFORM
+ 		if (ret < 0) {
+ 			sigexc_note("dserver_rpc_s2c_perform", ret);
+-			return;
+ 		}
+ // END_SIGEXC_DEGRADE_S2C_PERFORM
+ 	} else {

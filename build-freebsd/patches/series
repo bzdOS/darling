@@ -209,3 +209,14 @@ darlingserver darlingserver-guest-memory.patch
 # reused before the server copied it and the reused bytes went out as the reply. The reply bytes now
 # travel in the datagram and the read is retried on EINTR.
 xnu xnu-dserver-rpc-push-reply-bytes.patch
+# darlingserver-rpc-own-reply.patch: a client wrapper that received a message with a foreign number
+# returned an error and left its own reply in the socket, so every later call of the thread got the
+# previous reply. Each wrapper now waits for its own reply and ignores, with a report, what is not a
+# complete reply of any call; a complete reply of another call stays an error everywhere but in
+# interrupt_enter, which hands it back to the server.
+darlingserver darlingserver-rpc-own-reply.patch
+# xnu-dserver-rpc-own-reply.patch: the receive hook restores the control and name lengths before the
+# receive that follows an S2C call; repeated RPC log lines are rate limited and the variant without
+# the log file writes to stderr; the failure exits of sigrt_handler go through interrupt_exit.
+# Applies after xnu-dserver-rpc-push-reply-bytes.patch.
+xnu xnu-dserver-rpc-own-reply.patch

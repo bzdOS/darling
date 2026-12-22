@@ -1,0 +1,218 @@
+diff --git a/scripts/generate-rpc-wrappers.py b/scripts/generate-rpc-wrappers.py
+index 6c6ba3a..94dd9fe 100755
+--- a/scripts/generate-rpc-wrappers.py
++++ b/scripts/generate-rpc-wrappers.py
+@@ -82,7 +82,8 @@ calls = [
+ 	#     this status is only returned when the RPC send operation is interrupted; when the RPC receive operation is interrupted, it is simply retried.
+ 	#     thus, even when interruptions are allowed, callers should still see a consistent RPC state.
+ 	#   PUSH_UNKNOWN_REPLIES
+-	#     the vast majority of calls should fail (spectacularly) when they receive an unexpected/unknown reply from the server.
++	#     every call waits for its own reply. a message that is not a complete reply of any call is reported and ignored.
++	#     the vast majority of calls fail (spectacularly) when they receive a complete reply of another call:
+ 	#     99% of the time, this is indicative of a critical RPC error. some calls (currently only one: interrupt_enter), however, need to gracefully handle
+ 	#     mixed up replies because of race conditions.
+ 	#
+@@ -92,13 +93,12 @@ calls = [
+ 	#     call queued for delivery when the signal was received, the client will send interrupt_enter and immediately receive the reply to the interrupted
+ 	#     call. without handling this gracefully (by saving the reply for later), RPC communication becomes desynchronized and the program crashes.
+ 	#
+-	#     note that this flag should only be used in very special circumstances (interrupt_enter currently being the only such one).
+-	#     not only can it mask legitimate RPC communication errors, but it also requires significantly more stack space to handle such calls,
+-	#     as the wrapper must create a buffer large enough to store any possible reply (including any potential descriptors).
++	#     note that this flag should only be used in very special circumstances (interrupt_enter currently being the only such one),
++	#     since it can mask legitimate RPC communication errors.
+ 	#
+-	#     the way this works is that calls with this flag allocate enough space in the reply buffer to hold all possible replies;
+-	#     if they receive an unexpected reply, they push it back to the server. the server then holds on to the reply
+-	#     and re-sends it when appropriate (e.g. for interrupt_enter, that's after interrupt_exit is called).
++	#     every wrapper allocates enough space in the reply buffer to hold all possible replies (a truncated one could not be
++	#     recognized). when a call with this flag receives another call's reply, it pushes it back to the server. the server then
++	#     holds on to the reply and re-sends it when appropriate (e.g. for interrupt_enter, that's after interrupt_exit is called).
+ 	#
+ 	# TODO: we should probably add a class for these calls (so it's more readable).
+ 	#       we could even create a DSL (à-la-MIG), but that's probably overkill since
+@@ -1248,6 +1248,64 @@ for call in calls:
+ 	if fd_count_in_reply > max_reply_fd_count:
+ 		max_reply_fd_count = fd_count_in_reply
+ 
++# START_RPC_REPLY_HELPERS
++library_source.write(textwrap.dedent("""\
++	// a unix socket address as the receive hook fills it in: a 2-byte prefix, then the path
++	#define DSERVER_RPC_SENDER_SPACE 112
++
++	// size of the reply the server sends for a call number; 0 if the number is not a call
++	__attribute__((unused)) static size_t dserver_rpc_reply_length(int number) {
++		switch (number) {
++	"""))
++for call in calls:
++	library_source.write("\t\tcase dserver_callnum_" + call[0] + ": return sizeof(dserver_rpc_reply_" + call[0] + "_t);\n")
++library_source.write(textwrap.dedent("""\
++			default: return 0;
++		}
++	}
++
++	// closes the descriptors that came with a message the caller does not keep
++	__attribute__((unused)) static void dserver_rpc_close_reply_fds(dserver_rpc_hooks_msghdr_t* message) {
++		dserver_rpc_hooks_cmsghdr_t* cmsg = DSERVER_RPC_HOOKS_CMSG_FIRSTHDR(message);
++		size_t count;
++		size_t i;
++		int fd;
++
++		if (!cmsg || cmsg->cmsg_level != DSERVER_RPC_HOOKS_SOL_SOCKET || cmsg->cmsg_type != DSERVER_RPC_HOOKS_SCM_RIGHTS) {
++			return;
++		}
++
++		count = (cmsg->cmsg_len - DSERVER_RPC_HOOKS_CMSG_LEN(0)) / sizeof(int);
++		for (i = 0; i < count; ++i) {
++			dserver_rpc_hooks_memcpy(&fd, (const char*)DSERVER_RPC_HOOKS_CMSG_DATA(cmsg) + i * sizeof(int), sizeof(int));
++			dserver_rpc_hooks_close_fd(fd);
++		}
++	}
++
++	__attribute__((unused)) static void dserver_rpc_report_reply(const char* function, const char* what, const dserver_rpc_hooks_msghdr_t* message, long int length, int expected_number, size_t expected_length) {
++		int header[2] = { 0, 0 };
++		char sender[DSERVER_RPC_SENDER_SPACE];
++		size_t sender_length = 0;
++
++		if (length >= (long int)sizeof(header)) {
++			dserver_rpc_hooks_memcpy(header, message->msg_iov->iov_base, sizeof(header));
++		}
++		if (message->msg_namelen > 2) {
++			sender_length = message->msg_namelen - 2;
++			if (sender_length > sizeof(sender) - 2) {
++				sender_length = sizeof(sender) - 2;
++			}
++			dserver_rpc_hooks_memcpy(sender, (const char*)message->msg_name + 2, sender_length);
++		}
++		sender[sender_length] = 0;
++
++		dserver_rpc_hooks_printf("*** %d:%d: %s: %s: number=%d (expected %d), code=%d, length=%ld (expected %zu), sender=%s ***\\n",
++			dserver_rpc_hooks_get_pid(), dserver_rpc_hooks_get_tid(), function, what, header[0], expected_number, header[1], length, expected_length, sender);
++	}
++
++	"""))
++# END_RPC_REPLY_HELPERS
++
+ for call in calls:
+ 	call_name = call[0]
+ 	call_parameters = call[1]
+@@ -1360,22 +1418,17 @@ for call in calls:
+ 	library_source.write("\t\tdserver_rpc_reply_" + call_name + "_t reply;\n")
+ 	library_source.write("\t\tdserver_s2c_call_t s2c;\n")
+ 
+-	# make room for any potetial replies if we need to handle unexpected replies
+-	if (flags & PUSH_UNKNOWN_REPLIES) != 0:
+-		for other_call in calls:
+-			other_call_name = other_call[0]
+-			other_call_parameters = other_call[1]
+-			other_reply_parameters = other_call[2]
+-			other_fd_count_in_reply = 0
+-			other_flags = other_call[3] if len(other_call) >= 4 else 0
+-			library_source.write("\t\tdserver_rpc_reply_" + other_call_name + "_t potential_reply_" + other_call_name + ";\n")
++	# make room for any potential reply: the wrapper has to recognize whatever arrives before its own reply
++	for other_call in calls:
++		library_source.write("\t\tdserver_rpc_reply_" + other_call[0] + "_t potential_reply_" + other_call[0] + ";\n")
+ 
+ 	library_source.write("\t} reply_msg;\n")
+ 
+ 	# we always allocate space for at least one FD, since S2C calls might send a descriptor
+-	library_source.write("\tint fds[" + str(max(1, fd_count_in_call, fd_count_in_reply, max_reply_fd_count if (flags & PUSH_UNKNOWN_REPLIES) != 0 else 0)) + "];\n")
++	library_source.write("\tint fds[" + str(max(1, fd_count_in_call, fd_count_in_reply, max_reply_fd_count)) + "];\n")
+ 	library_source.write("\tint valid_fd_count;\n")
+ 	library_source.write("\tchar controlbuf[DSERVER_RPC_HOOKS_CMSG_SPACE(sizeof(fds))];\n")
++	library_source.write("\tchar sender[DSERVER_RPC_SENDER_SPACE];\n")
+ 
+ 	if fd_count_in_call > 0:
+ 		library_source.write("\tvalid_fd_count = 0;\n")
+@@ -1427,8 +1480,8 @@ for call in calls:
+ 			.iov_len = sizeof(reply_msg),
+ 		};
+ 		dserver_rpc_hooks_msghdr_t replymsg = {
+-			.msg_name = NULL,
+-			.msg_namelen = 0,
++			.msg_name = sender,
++			.msg_namelen = sizeof(sender),
+ 			.msg_iov = &reply_data,
+ 			.msg_iovlen = 1,
+ 			.msg_control = controlbuf,
+@@ -1468,6 +1521,9 @@ for call in calls:
+ 	library_source.write("\t}\n\n")
+ 
+ 	library_source.write("retry_receive:\n")
++	# the previous receive left the actual lengths here: without this the next one gets a truncated control buffer
++	library_source.write("\treplymsg.msg_namelen = sizeof(sender);\n")
++	library_source.write("\treplymsg.msg_controllen = sizeof(controlbuf);\n")
+ 	library_source.write("\tlong_status = dserver_rpc_hooks_receive_message(server_socket, &replymsg);\n\n")
+ 
+ 	library_source.write("\tif (long_status == dserver_rpc_hooks_get_interrupt_status()) {\n")
+@@ -1481,30 +1537,40 @@ for call in calls:
+ 	library_source.write("\t\treturn (int)long_status;\n")
+ 	library_source.write("\t}\n\n")
+ 
+-	library_source.write("\tif (long_status < sizeof(dserver_rpc_replyhdr_t)) {\n")
+-	if (flags & ALLOW_INTERRUPTIONS) == 0:
+-		library_source.write("\t\tdserver_rpc_hooks_atomic_end(&atomic_save);\n")
+-	library_source.write("\t\tdserver_rpc_hooks_printf(\"*** %d:%d: %s: BAD RECEIVE MESSAGE: length=%ld (expected %zu) ***\\n\", dserver_rpc_hooks_get_pid(), dserver_rpc_hooks_get_tid(), __func__, long_status, sizeof(reply_msg.reply));\n")
++	# START_RPC_OWN_REPLY
++	# only this call's own reply ends the wait: signal handlers make calls on the same socket, so what arrives first
++	# may belong to another frame. a reply is never silently dropped, and each pass consumes one datagram
++	atomic_end = "\t\tdserver_rpc_hooks_atomic_end(&atomic_save);\n" if (flags & ALLOW_INTERRUPTIONS) == 0 else ""
++	report_args = "&replymsg, long_status, dserver_callnum_" + call_name + ", sizeof(reply_msg.reply));\n"
++
++	library_source.write("\tif (long_status == 0) {\n")
++	library_source.write(atomic_end)
++	library_source.write("\t\tdserver_rpc_report_reply(__func__, \"BAD RECEIVE MESSAGE\", " + report_args)
+ 	library_source.write("\t\treturn dserver_rpc_hooks_get_communication_error_status();\n")
+ 	library_source.write("\t}\n\n")
+ 
+-	library_source.write("\tif (reply_msg.reply.header.number != dserver_callnum_" + call_name + ") {\n")
++	library_source.write("\tif (long_status < (long int)sizeof(dserver_rpc_replyhdr_t) || reply_msg.reply.header.number != dserver_callnum_" + call_name + " || long_status != sizeof(reply_msg.reply)) {\n")
++	library_source.write("\t\tif (long_status >= (long int)sizeof(dserver_rpc_replyhdr_t) && (size_t)long_status == dserver_rpc_reply_length(reply_msg.reply.header.number)) {\n")
+ 	if (flags & PUSH_UNKNOWN_REPLIES) != 0:
+-		library_source.write("\t\tdserver_rpc_hooks_push_reply(server_socket, &replymsg, long_status);\n")
+-		library_source.write("\t\tgoto retry_receive;\n")
++		# a complete reply of another call: an interrupted frame waits for it, the server sends it again later
++		library_source.write("\t\t\tdserver_rpc_hooks_push_reply(server_socket, &replymsg, long_status);\n")
++		library_source.write("\t\t\tdserver_rpc_close_reply_fds(&replymsg);\n")
++		library_source.write("\t\t\tgoto retry_receive;\n")
+ 	else:
++		# no frame but interrupt_enter can meet another frame's reply: the protocol is out of step
+ 		if (flags & ALLOW_INTERRUPTIONS) == 0:
+-			library_source.write("\t\tdserver_rpc_hooks_atomic_end(&atomic_save);\n")
+-		library_source.write("\t\tdserver_rpc_hooks_printf(\"*** %d:%d: %s: BAD RECEIVE MESSAGE: number=%d (expected %d), code=%d, length=%ld (expected %zu) ***\\n\", dserver_rpc_hooks_get_pid(), dserver_rpc_hooks_get_tid(), __func__, reply_msg.reply.header.number, dserver_callnum_" + call_name + ", reply_msg.reply.header.code, long_status, sizeof(reply_msg.reply));\n")
+-		library_source.write("\t\treturn dserver_rpc_hooks_get_communication_error_status();\n")
++			library_source.write("\t\t\tdserver_rpc_hooks_atomic_end(&atomic_save);\n")
++		library_source.write("\t\t\tdserver_rpc_report_reply(__func__, \"BAD RECEIVE MESSAGE\", " + report_args)
++		library_source.write("\t\t\tdserver_rpc_close_reply_fds(&replymsg);\n")
++		library_source.write("\t\t\treturn dserver_rpc_hooks_get_communication_error_status();\n")
++	library_source.write("\t\t}\n")
++	# not the reply of any call, so nobody waits for it
++	library_source.write("\t\tdserver_rpc_report_reply(__func__, \"STRAY MESSAGE IGNORED\", " + report_args)
++	library_source.write("\t\tdserver_rpc_close_reply_fds(&replymsg);\n")
++	library_source.write("\t\tgoto retry_receive;\n")
+ 	library_source.write("\t}\n\n")
+ 
+-	library_source.write("\tif (long_status != sizeof(reply_msg.reply)) {\n")
+-	if (flags & ALLOW_INTERRUPTIONS) == 0:
+-		library_source.write("\t\tdserver_rpc_hooks_atomic_end(&atomic_save);\n")
+-	library_source.write("\t\tdserver_rpc_hooks_printf(\"*** %d:%d: %s: BAD RECEIVE MESSAGE: number=%d (expected %d), code=%d, length=%ld (expected %zu) ***\\n\", dserver_rpc_hooks_get_pid(), dserver_rpc_hooks_get_tid(), __func__, reply_msg.reply.header.number, dserver_callnum_" + call_name + ", reply_msg.reply.header.code, long_status, sizeof(reply_msg.reply));\n")
+-	library_source.write("\t\treturn dserver_rpc_hooks_get_communication_error_status();\n")
+-	library_source.write("\t}\n\n")
++	# END_RPC_OWN_REPLY
+ 
+ 	if (flags & ALLOW_INTERRUPTIONS) == 0:
+ 		library_source.write("\tdserver_rpc_hooks_atomic_end(&atomic_save);\n\n")
+@@ -1525,11 +1591,12 @@ for call in calls:
+ 			if (valid_fd_count > 0) {
+ 				dserver_rpc_hooks_cmsghdr_t* reply_cmsg = DSERVER_RPC_HOOKS_CMSG_FIRSTHDR(&replymsg);
+ 				if (!reply_cmsg || reply_cmsg->cmsg_level != DSERVER_RPC_HOOKS_SOL_SOCKET || reply_cmsg->cmsg_type != DSERVER_RPC_HOOKS_SCM_RIGHTS || reply_cmsg->cmsg_len != DSERVER_RPC_HOOKS_CMSG_LEN(sizeof(int) * valid_fd_count)) {
++					dserver_rpc_report_reply(__func__, "BAD RECEIVE MESSAGE: descriptors missing", &replymsg, long_status, dserver_callnum_CALL_NAME, sizeof(reply_msg.reply));
+ 					return dserver_rpc_hooks_get_bad_message_status();
+ 				}
+ 				dserver_rpc_hooks_memcpy(fds, DSERVER_RPC_HOOKS_CMSG_DATA(reply_cmsg), sizeof(int) * valid_fd_count);
+ 			}
+-			"""), '\t'))
++			"""), '\t').replace("CALL_NAME", call_name))
+ 
+ 	for param in reply_parameters:
+ 		param_name = param[0]
