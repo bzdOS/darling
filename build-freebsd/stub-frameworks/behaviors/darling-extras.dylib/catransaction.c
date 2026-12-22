@@ -14,6 +14,9 @@ extern unsigned char class_addMethod(Class cls, SEL name, IMP imp, const char *t
 extern IMP class_replaceMethod(Class cls, SEL name, IMP imp, const char *types);
 extern unsigned char class_respondsToSelector(Class cls, SEL sel);
 extern void *dlsym(void *handle, const char *symbol);
+extern void *realloc(void *ptr, unsigned long size);
+extern void free(void *ptr);
+extern void abort(void);
 struct mach_header;
 extern void _dyld_register_func_for_add_image(void (*func)(const struct mach_header *, long));
 
@@ -88,51 +91,53 @@ static void put_duration(id self, SEL cmd, double d)
 }
 
 /* START_CATRANSACTION_COMMIT_HANDLERS
- * Contract: +[CATransaction addCommitHandler:forPhase:] keeps the block (copied) for its
- * phase, and +commit runs the kept handlers once the outermost transaction commits, phase
- * ascending. +begin/+commit are wrapped because QuartzCore's nesting level is private to
- * it. A block is invoked through its own invoke pointer (this file is built
- * without -fblocks). Measured as OBJC-FWD-MISS +[CATransaction addCommitHandler:forPhase:]
- * in the r46g22 canon. */
-#define HANDLERS_MAX 16
-typedef void (*blk_invoke_fn)(void *);
+ * Contract: +[CATransaction addCommitHandler:forPhase:] keeps the block (copied) for its phase, and +commit runs the kept
+ * handlers once the outermost transaction of the thread commits, phase ascending, in the order of registration within a
+ * phase. +begin/+commit are wrapped because QuartzCore's nesting level is private to it.
+ * A transaction belongs to a thread, so the pending list and the nesting level are per thread.
+ * The list grows as needed: a handler is never dropped, whoever registered it waits for the call.
+ * Running takes the whole list away first: a handler may register another one or commit a transaction of its own, and
+ * that must go to a new list, not into the one being walked.
+ * This file is built without -fblocks, so a block is called through the layout below. The word after invoke is the
+ * descriptor, which is data: calling it faults. */
+struct block_literal { void *isa; int flags, reserved; void (*invoke)(void *); };
 struct commit_handler { long phase; id block; };
-static struct commit_handler handlers[HANDLERS_MAX];
-static int nhandlers;
-static long nesting;
+static __thread struct commit_handler *handlers;
+static __thread int nhandlers, handlers_cap;
+static __thread long nesting;
 static IMP orig_begin, orig_commit;
 
-static void run_block(id b)
-{
-    /* Block_literal: isa, flags, reserved, invoke, descriptor -> invoke is pointer 2 */
-    blk_invoke_fn fn = (blk_invoke_fn)((void **)b)[2];
-    fn(b);
-}
 static void add_commit_handler(id self, SEL cmd, id block, long phase)
 {
+    int i;
     (void)self; (void)cmd;
-    if (!block || nhandlers >= HANDLERS_MAX)
+    if (!block)
         return;
-    handlers[nhandlers].phase = phase;
-    handlers[nhandlers].block = MSG(id, id, SEL)(block, sel_registerName("copy"));
+    if (nhandlers == handlers_cap) {
+        struct commit_handler *grown = realloc(handlers, (handlers_cap + 8) * sizeof(*handlers));
+        if (!grown)
+            abort();
+        handlers = grown;
+        handlers_cap += 8;
+    }
+    /* kept sorted by phase */
+    for (i = nhandlers; i > 0 && handlers[i - 1].phase > phase; i--)
+        handlers[i] = handlers[i - 1];
+    handlers[i].phase = phase;
+    handlers[i].block = MSG(id, id, SEL)(block, sel_registerName("copy"));
     nhandlers++;
 }
 static void run_handlers(void)
 {
-    int n = nhandlers, i, j;
-    nhandlers = 0;
+    struct commit_handler *run = handlers;
+    int n = nhandlers, i;
+    handlers = 0;
+    nhandlers = handlers_cap = 0;
     for (i = 0; i < n; i++) {
-        int best = -1;
-        for (j = 0; j < n; j++)
-            if (handlers[j].phase >= 0 && (best < 0 || handlers[j].phase < handlers[best].phase))
-                best = j;
-        if (best < 0)
-            break;
-        run_block(handlers[best].block);
-        MSG(id, id, SEL)(handlers[best].block, sel_registerName("release"));
-        handlers[best].phase = -1;
-        handlers[best].block = 0;
+        ((struct block_literal *)run[i].block)->invoke(run[i].block);
+        MSG(id, id, SEL)(run[i].block, sel_registerName("release"));
     }
+    free(run);
 }
 static void cat_begin(id self, SEL cmd)
 {
