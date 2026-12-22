@@ -1,0 +1,14 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/linux_premigration/resources/dserver-rpc-defs.h b/darling/src/libsystem_kernel/emulation/include/linux_premigration/resources/dserver-rpc-defs.h
+index 2f58988c..2011d701 100644
+--- a/darling/src/libsystem_kernel/emulation/include/linux_premigration/resources/dserver-rpc-defs.h
++++ b/darling/src/libsystem_kernel/emulation/include/linux_premigration/resources/dserver-rpc-defs.h
+@@ -289,6 +289,9 @@ __attribute__((format(printf, 1, 2)))
+ void __dserver_rpc_hooks_printf(const char* format, ...);
+ #define dserver_rpc_hooks_printf __dserver_rpc_hooks_printf
+ 
++// a reply that leaves the protocol unusable: the reason goes to the guest's stderr and the process aborts
++#define dserver_rpc_hooks_fatal __simple_abort_note
++
+ #define dserver_rpc_hooks_atomic_save_t sigset_t
+ 
+ static void dserver_rpc_hooks_atomic_begin(dserver_rpc_hooks_atomic_save_t* atomic_save) {

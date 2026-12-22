@@ -1,0 +1,246 @@
+diff --git a/scripts/generate-rpc-wrappers.py b/scripts/generate-rpc-wrappers.py
+index 94dd9fe..8e50b2d 100755
+--- a/scripts/generate-rpc-wrappers.py
++++ b/scripts/generate-rpc-wrappers.py
+@@ -16,6 +16,7 @@ XNU_BSD_TRAP_CALL      = XNU_TRAP_CALL | XNU_TRAP_NOPREFIX | XNU_TRAP_NOSUFFIX |
+ UNMANAGED_CALL         = 1 << 6
+ ALLOW_INTERRUPTIONS    = 1 << 7
+ PUSH_UNKNOWN_REPLIES   = 1 << 8
++FRAME_TOKEN            = 1 << 9
+ 
+ # NOTE: in Python 3.7+, we can rely on dictionaries having their items in insertion order.
+ #       unfortunately, we can't expect everyone building Darling to have Python 3.7+ installed.
+@@ -99,6 +100,13 @@ calls = [
+ 	#     every wrapper allocates enough space in the reply buffer to hold all possible replies (a truncated one could not be
+ 	#     recognized). when a call with this flag receives another call's reply, it pushes it back to the server. the server then
+ 	#     holds on to the reply and re-sends it when appropriate (e.g. for interrupt_enter, that's after interrupt_exit is called).
++	#   FRAME_TOKEN
++	#     the call number cannot tell apart the replies of two calls of the same kind made by nested frames of one thread
++	#     (a signal arrives while interrupt_enter waits for its reply, and the handler calls interrupt_enter again).
++	#     with this flag the request is followed by 8 bytes that identify the calling frame, and the server appends them to
++	#     the reply. the public structures do not change, so a mixed pair shows in the datagram length: the server serves a
++	#     request without the token as before, and the wrapper aborts on a reply without it (with an older server it could
++	#     not tell its reply from an outer frame's). only usable together with PUSH_UNKNOWN_REPLIES.
+ 	#
+ 	# TODO: we should probably add a class for these calls (so it's more readable).
+ 	#       we could even create a DSL (à-la-MIG), but that's probably overkill since
+@@ -182,7 +190,7 @@ calls = [
+ 		('is_64_bit', 'bool'),
+ 	]),
+ 
+-	('interrupt_enter', [], [], PUSH_UNKNOWN_REPLIES),
++	('interrupt_enter', [], [], PUSH_UNKNOWN_REPLIES | FRAME_TOKEN),
+ 
+ 	('interrupt_exit', [], []),
+ 
+@@ -746,6 +754,9 @@ license_header = """\
+ public_header.write(license_header)
+ library_source.write(license_header)
+ internal_header.write(license_header)
++# the generated server code of FRAME_TOKEN calls uses fprintf and memcpy; C code built with XNU headers
++# includes this header too and must not see the host stdio.h
++internal_header.write("#ifdef __cplusplus\n#include <stdio.h>\n#include <string.h>\n#endif\n\n")
+ 
+ public_header.write("""\
+ #ifndef _DARLINGSERVER_API_H_
+@@ -918,6 +929,10 @@ DSERVER_RPC_HOOKS_ATTRIBUTE void dserver_rpc_hooks_atomic_end(dserver_rpc_hooks_
+ DSERVER_RPC_HOOKS_ATTRIBUTE int dserver_rpc_hooks_get_interrupt_status(void);
+ #endif
+ 
++#ifndef dserver_rpc_hooks_fatal
++DSERVER_RPC_HOOKS_ATTRIBUTE void dserver_rpc_hooks_fatal(const char* what, long int code);
++#endif
++
+ #ifndef dserver_rpc_hooks_push_reply
+ DSERVER_RPC_HOOKS_ATTRIBUTE void dserver_rpc_hooks_push_reply(int socket, const dserver_rpc_hooks_msghdr_t* message, size_t size);
+ #endif
+@@ -998,6 +1013,20 @@ for call in calls:
+ 			continue
+ 
+ 		internal_header.write("\t\t\t_body." + param_name + " = requestMessage.extractDescriptorAtIndex(_body." + param_name + "); \\\n")
++
++	if (flags & FRAME_TOKEN) != 0:
++		# a guest built before the token sends none: it is served as before, and the log says so once
++		internal_header.write(textwrap.indent(textwrap.dedent("""\
++			_hasFrameToken = requestMessage.data().size() >= sizeof(dserver_rpc_call_{0}_t) + sizeof(_frameToken); \\
++			if (_hasFrameToken) {{ \\
++				memcpy(&_frameToken, requestMessage.data().data() + sizeof(dserver_rpc_call_{0}_t), sizeof(_frameToken)); \\
++			}} else {{ \\
++				static char warned; \\
++				if (!__atomic_test_and_set(&warned, __ATOMIC_RELAXED)) {{ \\
++					fprintf(stderr, "[dserver] {0} without a frame token: received %zu bytes, expected %zu; the guest libraries are older than the server\\n", requestMessage.data().size(), sizeof(dserver_rpc_call_{0}_t) + sizeof(_frameToken)); \\
++				}} \\
++			}} \\
++			"""), '\t\t\t').format(call_name))
+ 	internal_header.write("\t\t}; \\\n")
+ 
+ 	internal_header.write("\t\t~" + camel_name + "() { \\\n")
+@@ -1020,6 +1049,11 @@ for call in calls:
+ 		private: \\
+ 		"""), '\t').format(camel_name))
+ 
++	reply_size = "sizeof(dserver_rpc_reply_" + call_name + "_t)"
++	if (flags & FRAME_TOKEN) != 0:
++		internal_header.write("\t\tuint64_t _frameToken; \\\n\t\tbool _hasFrameToken; \\\n")
++		reply_size += " + (_hasFrameToken ? sizeof(_frameToken) : 0)"
++
+ 	internal_header.write("\t\tvoid _sendReply(int resultCode")
+ 	for param in reply_parameters:
+ 		param_name = param[0]
+@@ -1040,13 +1074,18 @@ for call in calls:
+ 	internal_header.write("<< rpcReplyLog.endLog; \\\n")
+ 
+ 	internal_header.write(textwrap.indent(textwrap.dedent("""\
+-		Message reply(sizeof(dserver_rpc_reply_{0}_t), 0); \\
++		Message reply({1}, 0); \\
+ 		int fdIndex = 0; \\
+ 		reply.setAddress(_replyAddress); \\
+ 		auto replyStruct = reinterpret_cast<dserver_rpc_reply_{0}_t*>(reply.data().data()); \\
+ 		replyStruct->header.number = dserver_callnum_{0}; \\
+ 		replyStruct->header.code = resultCode; \\
+-		"""), '\t\t\t').format(call_name))
++		"""), '\t\t\t').format(call_name, reply_size))
++
++	if (flags & FRAME_TOKEN) != 0:
++		internal_header.write("\t\t\tif (_hasFrameToken) { \\\n")
++		internal_header.write("\t\t\t\tmemcpy(reply.data().data() + sizeof(dserver_rpc_reply_" + call_name + "_t), &_frameToken, sizeof(_frameToken)); \\\n")
++		internal_header.write("\t\t\t} \\\n")
+ 
+ 	fd_index = 0
+ 	for param in reply_parameters:
+@@ -1253,12 +1292,13 @@ library_source.write(textwrap.dedent("""\
+ 	// a unix socket address as the receive hook fills it in: a 2-byte prefix, then the path
+ 	#define DSERVER_RPC_SENDER_SPACE 112
+ 
+-	// size of the reply the server sends for a call number; 0 if the number is not a call
++	// size of the reply the server sends for a call number (with its token, if the call has one); 0 if the number is not a call
+ 	__attribute__((unused)) static size_t dserver_rpc_reply_length(int number) {
+ 		switch (number) {
+ 	"""))
+ for call in calls:
+-	library_source.write("\t\tcase dserver_callnum_" + call[0] + ": return sizeof(dserver_rpc_reply_" + call[0] + "_t);\n")
++	trailer = " + sizeof(uint64_t)" if len(call) >= 4 and (call[3] & FRAME_TOKEN) != 0 else ""
++	library_source.write("\t\tcase dserver_callnum_" + call[0] + ": return sizeof(dserver_rpc_reply_" + call[0] + "_t)" + trailer + ";\n")
+ library_source.write(textwrap.dedent("""\
+ 			default: return 0;
+ 		}
+@@ -1313,6 +1353,12 @@ for call in calls:
+ 	fd_count_in_call = 0
+ 	fd_count_in_reply = 0
+ 	flags = call[3] if len(call) >= 4 else 0
++	token = (flags & FRAME_TOKEN) != 0
++	call_length = "sizeof(call) + sizeof(token)" if token else "sizeof(call)"
++	reply_length = "sizeof(reply_msg.reply) + sizeof(token)" if token else "sizeof(reply_msg.reply)"
++
++	if token and (flags & PUSH_UNKNOWN_REPLIES) == 0:
++		sys.exit(call_name + ": FRAME_TOKEN needs PUSH_UNKNOWN_REPLIES")
+ 
+ 	# define the RPC call body structure
+ 	if len(call_parameters) > 0:
+@@ -1414,6 +1460,9 @@ for call in calls:
+ 		library_source.write("\t\t},\n")
+ 
+ 	library_source.write("\t};\n")
++	if token:
++		# live frames of one thread cannot share an address
++		library_source.write("\t// names this frame\n\tuint64_t token = (uint64_t)(uintptr_t)&call;\n")
+ 	library_source.write("\tunion {\n")
+ 	library_source.write("\t\tdserver_rpc_reply_" + call_name + "_t reply;\n")
+ 	library_source.write("\t\tdserver_s2c_call_t s2c;\n")
+@@ -1421,6 +1470,8 @@ for call in calls:
+ 	# make room for any potential reply: the wrapper has to recognize whatever arrives before its own reply
+ 	for other_call in calls:
+ 		library_source.write("\t\tdserver_rpc_reply_" + other_call[0] + "_t potential_reply_" + other_call[0] + ";\n")
++		if len(other_call) >= 4 and (other_call[3] & FRAME_TOKEN) != 0:
++			library_source.write("\t\tstruct { dserver_rpc_reply_" + other_call[0] + "_t reply; uint64_t token; } framed_reply_" + other_call[0] + ";\n")
+ 
+ 	library_source.write("\t} reply_msg;\n")
+ 
+@@ -1442,17 +1493,27 @@ for call in calls:
+ 			library_source.write("\t\tfds[valid_fd_count++] = " + param_name + ";\n")
+ 			library_source.write("\t}\n")
+ 
++	if token:
++		library_source.write(textwrap.indent(textwrap.dedent("""\
++			dserver_rpc_hooks_iovec_t call_data[] = {
++				{ .iov_base = &call, .iov_len = sizeof(call) },
++				{ .iov_base = &token, .iov_len = sizeof(token) },
++			};
++			"""), '\t'))
++	else:
++		library_source.write(textwrap.indent(textwrap.dedent("""\
++			dserver_rpc_hooks_iovec_t call_data = {
++				.iov_base = &call,
++				.iov_len = sizeof(call),
++			};
++			"""), '\t'))
++
+ 	library_source.write(textwrap.indent(textwrap.dedent("""\
+-		dserver_rpc_hooks_iovec_t call_data = {
+-			.iov_base = &call,
+-			.iov_len = sizeof(call),
+-		};
+ 		dserver_rpc_hooks_msghdr_t callmsg = {
+ 			.msg_name = dserver_rpc_hooks_get_server_address(),
+ 			.msg_namelen = dserver_rpc_hooks_get_server_address_length(),
+-			.msg_iov = &call_data,
+-			.msg_iovlen = 1,
+ 		"""), '\t'))
++	library_source.write("\t\t.msg_iov = call_data,\n\t\t.msg_iovlen = 2,\n" if token else "\t\t.msg_iov = &call_data,\n\t\t.msg_iovlen = 1,\n")
+ 
+ 	if fd_count_in_call == 0:
+ 		library_source.write("\t\t.msg_control = NULL,\n")
+@@ -1513,10 +1574,10 @@ for call in calls:
+ 	library_source.write("\t\treturn (int)long_status;\n")
+ 	library_source.write("\t}\n\n")
+ 
+-	library_source.write("\tif (long_status != sizeof(call)) {\n")
++	library_source.write("\tif (long_status != " + call_length + ") {\n")
+ 	if (flags & ALLOW_INTERRUPTIONS) == 0:
+ 		library_source.write("\t\tdserver_rpc_hooks_atomic_end(&atomic_save);\n")
+-	library_source.write("\t\tdserver_rpc_hooks_printf(\"*** %d:%d: %s: BAD SEND LENGTH: %ld (expected %zu) ***\\n\", dserver_rpc_hooks_get_pid(), dserver_rpc_hooks_get_tid(), __func__, long_status, sizeof(call));\n")
++	library_source.write("\t\tdserver_rpc_hooks_printf(\"*** %d:%d: %s: BAD SEND LENGTH: %ld (expected %zu) ***\\n\", dserver_rpc_hooks_get_pid(), dserver_rpc_hooks_get_tid(), __func__, long_status, " + call_length + ");\n")
+ 	library_source.write("\t\treturn dserver_rpc_hooks_get_communication_error_status();\n")
+ 	library_source.write("\t}\n\n")
+ 
+@@ -1541,7 +1602,7 @@ for call in calls:
+ 	# only this call's own reply ends the wait: signal handlers make calls on the same socket, so what arrives first
+ 	# may belong to another frame. a reply is never silently dropped, and each pass consumes one datagram
+ 	atomic_end = "\t\tdserver_rpc_hooks_atomic_end(&atomic_save);\n" if (flags & ALLOW_INTERRUPTIONS) == 0 else ""
+-	report_args = "&replymsg, long_status, dserver_callnum_" + call_name + ", sizeof(reply_msg.reply));\n"
++	report_args = "&replymsg, long_status, dserver_callnum_" + call_name + ", " + reply_length + ");\n"
+ 
+ 	library_source.write("\tif (long_status == 0) {\n")
+ 	library_source.write(atomic_end)
+@@ -1549,7 +1610,16 @@ for call in calls:
+ 	library_source.write("\t\treturn dserver_rpc_hooks_get_communication_error_status();\n")
+ 	library_source.write("\t}\n\n")
+ 
+-	library_source.write("\tif (long_status < (long int)sizeof(dserver_rpc_replyhdr_t) || reply_msg.reply.header.number != dserver_callnum_" + call_name + " || long_status != sizeof(reply_msg.reply)) {\n")
++	if token:
++		# our own call without a token: the server predates it, and no later reply could be told apart from an outer frame's
++		library_source.write("\tif (long_status == sizeof(reply_msg.reply) && reply_msg.reply.header.number == dserver_callnum_" + call_name + ") {\n")
++		library_source.write(atomic_end)
++		library_source.write("\t\tdserver_rpc_report_reply(__func__, \"BAD RECEIVE MESSAGE: no frame token\", " + report_args)
++		library_source.write("\t\tdserver_rpc_hooks_fatal(\"" + call_name + " reply without frame token, old server\", long_status);\n")
++		library_source.write("\t\treturn dserver_rpc_hooks_get_communication_error_status();\n")
++		library_source.write("\t}\n\n")
++
++	library_source.write("\tif (long_status < (long int)sizeof(dserver_rpc_replyhdr_t) || reply_msg.reply.header.number != dserver_callnum_" + call_name + " || long_status != " + reply_length + ") {\n")
+ 	library_source.write("\t\tif (long_status >= (long int)sizeof(dserver_rpc_replyhdr_t) && (size_t)long_status == dserver_rpc_reply_length(reply_msg.reply.header.number)) {\n")
+ 	if (flags & PUSH_UNKNOWN_REPLIES) != 0:
+ 		# a complete reply of another call: an interrupted frame waits for it, the server sends it again later
+@@ -1570,6 +1640,13 @@ for call in calls:
+ 	library_source.write("\t\tgoto retry_receive;\n")
+ 	library_source.write("\t}\n\n")
+ 
++	if token:
++		# the reply of an outer frame's call of the same kind
++		library_source.write("\tif (reply_msg.framed_reply_" + call_name + ".token != token) {\n")
++		library_source.write("\t\tdserver_rpc_hooks_push_reply(server_socket, &replymsg, long_status);\n")
++		library_source.write("\t\tdserver_rpc_close_reply_fds(&replymsg);\n")
++		library_source.write("\t\tgoto retry_receive;\n")
++		library_source.write("\t}\n\n")
+ 	# END_RPC_OWN_REPLY
+ 
+ 	if (flags & ALLOW_INTERRUPTIONS) == 0:

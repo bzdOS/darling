@@ -148,3 +148,8 @@ static void dserver_rpc_hooks_push_reply(int socket, const dserver_rpc_hooks_msg
 	// we shouldn't need to push any replies in mldr
 	abort();
 };
+
+static void dserver_rpc_hooks_fatal(const char* what, long int code) {
+	fprintf(stderr, "%s (code=%ld, aborting)\n", what, code);
+	abort();
+};

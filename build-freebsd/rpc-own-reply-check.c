@@ -3,6 +3,7 @@
 // before the wrapper starts to receive. Built and run by rpc-own-reply-check.sh.
 #include <errno.h>
 #include <fcntl.h>
+#include <setjmp.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -99,6 +100,21 @@ static void dserver_rpc_hooks_push_reply(int socket, const struct msghdr* reply,
 	++pushed_count;
 }
 
+// a reply that leaves the protocol unusable: the real hooks abort, here the wrapper is left the same way
+static jmp_buf fatal_jump;
+static int fatal_armed;
+static int fatal_count;
+
+static void dserver_rpc_hooks_fatal(const char* what, long int code) {
+	++fatal_count;
+	log_line("FATAL: %s code=%ld\n", what, code);
+	if (!fatal_armed) {
+		fputs(log_text, stdout);
+		exit(1);
+	}
+	longjmp(fatal_jump, 1);
+}
+
 #include "rpc.c"
 
 // one datagram the fake server answers with
@@ -106,51 +122,73 @@ struct datagram {
 	unsigned char bytes[256];
 	size_t length;
 	int with_descriptor;
+	// append to the reply the token the request carried, or a value no frame of this process has
+	enum { token_none, token_own, token_other } token;
 };
 
 static struct datagram script[8];
 static int script_length;
 
-static void queue(const void* bytes, size_t length, int with_descriptor) {
+static void queue(const void* bytes, size_t length, int with_descriptor, int token) {
 	struct datagram* d = &script[script_length++];
 	memset(d->bytes, 0, sizeof(d->bytes));
 	memcpy(d->bytes, bytes, length);
 	d->length = length;
 	d->with_descriptor = with_descriptor;
+	d->token = token;
 }
 
 // a complete reply of the given call, zeroed past the header
-static void queue_reply(int number, size_t length, int code, int with_descriptor) {
+static void queue_reply(int number, size_t length, int code, int with_descriptor, int token) {
 	unsigned char bytes[256] = {0};
 	dserver_rpc_replyhdr_t header = {0};
 	header.number = number;
 	header.code = code;
 	memcpy(bytes, &header, sizeof(header));
-	queue(bytes, length, with_descriptor);
+	queue(bytes, length, with_descriptor, token);
 }
+
+// length of the last request, the token included
+static size_t request_length;
 
 static void serve(const void* call, size_t length) {
 	static char buffer[1024];
 	struct sockaddr_un from;
 	socklen_t from_length = sizeof(from);
 	int descriptor = open("/dev/null", O_RDONLY);
+	ssize_t received;
 	int i;
 
 	(void)call;
 	(void)length;
-	if (recvfrom(server_socket_fd, buffer, sizeof(buffer), 0, (struct sockaddr*)&from, &from_length) < 0) {
+	received = recvfrom(server_socket_fd, buffer, sizeof(buffer), 0, (struct sockaddr*)&from, &from_length);
+	if (received < 0) {
 		perror("fake server: recvfrom");
 		exit(2);
 	}
+	request_length = received;
 
 	for (i = 0; i < script_length; ++i) {
 		struct datagram* d = &script[i];
-		struct iovec iov = { d->bytes, d->length };
+		unsigned char bytes[sizeof(d->bytes) + sizeof(uint64_t)];
+		struct iovec iov = { bytes, d->length };
 		union {
 			struct cmsghdr header;
 			char space[CMSG_SPACE(sizeof(int))];
 		} control;
 		struct msghdr message = { 0 };
+
+		memcpy(bytes, d->bytes, d->length);
+		// only a request with a token gets one back
+		if (d->token != token_none && request_length == sizeof(dserver_rpc_callhdr_t) + sizeof(uint64_t)) {
+			uint64_t token;
+			memcpy(&token, buffer + sizeof(dserver_rpc_callhdr_t), sizeof(token));
+			if (d->token == token_other) {
+				token += 4096;
+			}
+			memcpy(bytes + d->length, &token, sizeof(token));
+			iov.iov_len += sizeof(token);
+		}
 
 		message.msg_name = &from;
 		message.msg_namelen = from_length;
@@ -203,6 +241,8 @@ static void begin(void) {
 	script_length = 0;
 	pushed_count = 0;
 	interruptions = 0;
+	fatal_armed = 0;
+	fatal_count = 0;
 	log_text[0] = '\0';
 	descriptors_before = open_descriptors();
 }
@@ -235,26 +275,31 @@ static void end(const char* name, int ok) {
 // which is longer than that
 static void queue_stray(void) {
 	int bytes[2] = { dserver_callnum_get_tracer, (int)getpid() };
-	queue(bytes, sizeof(bytes), 0);
+	queue(bytes, sizeof(bytes), 0, token_none);
 }
 
 static void check_interrupt_enter(void) {
-	const char* name = "interrupt_enter: stray, short, another call's reply, own";
+	const char* name = "interrupt_enter: stray, short, another call's reply, outer frame's reply, own";
 	int ok = 1;
 	int status;
 
 	begin();
 	interruptions = 1;
 	queue_stray();
-	queue("abc", 3, 0);
-	queue_reply(dserver_callnum_mach_msg_overwrite, sizeof(dserver_rpc_reply_mach_msg_overwrite_t), 0, 0);
-	queue_reply(dserver_callnum_interrupt_enter, sizeof(dserver_rpc_reply_interrupt_enter_t), 0, 0);
+	queue("abc", 3, 0, token_none);
+	queue_reply(dserver_callnum_mach_msg_overwrite, sizeof(dserver_rpc_reply_mach_msg_overwrite_t), 0, 0, token_none);
+	queue_reply(dserver_callnum_interrupt_enter, sizeof(dserver_rpc_reply_interrupt_enter_t), 77, 0, token_other);
+	queue_reply(dserver_callnum_interrupt_enter, sizeof(dserver_rpc_reply_interrupt_enter_t), 0, 0, token_own);
 	status = dserver_rpc_interrupt_enter();
 
 	CHECK(status == 0);
-	CHECK(pushed_count == 1);
+	CHECK(pushed_count == 2);
 	CHECK(pushed[0].number == dserver_callnum_mach_msg_overwrite);
 	CHECK(pushed[0].length == sizeof(dserver_rpc_reply_mach_msg_overwrite_t));
+	CHECK(pushed[1].number == dserver_callnum_interrupt_enter);
+	// handed back with its token, so the outer frame still recognizes it
+	CHECK(pushed[1].length == sizeof(dserver_rpc_reply_interrupt_enter_t) + sizeof(uint64_t));
+	CHECK(request_length == sizeof(dserver_rpc_call_interrupt_enter_t) + sizeof(uint64_t));
 	CHECK(socket_is_empty());
 	CHECK(strstr(log_text, "STRAY MESSAGE IGNORED: number=6 (expected 14)") != NULL);
 	end(name, ok);
@@ -268,8 +313,8 @@ static void check_pushed_descriptor(void) {
 	begin();
 	// a message without ancillary data first: the next receive must offer the whole control buffer again
 	queue_stray();
-	queue_reply(dserver_callnum_kqchan_mach_port_open, sizeof(dserver_rpc_reply_kqchan_mach_port_open_t), 0, 1);
-	queue_reply(dserver_callnum_interrupt_enter, sizeof(dserver_rpc_reply_interrupt_enter_t), 0, 0);
+	queue_reply(dserver_callnum_kqchan_mach_port_open, sizeof(dserver_rpc_reply_kqchan_mach_port_open_t), 0, 1, token_none);
+	queue_reply(dserver_callnum_interrupt_enter, sizeof(dserver_rpc_reply_interrupt_enter_t), 0, 0, token_own);
 	status = dserver_rpc_interrupt_enter();
 
 	CHECK(status == 0);
@@ -288,12 +333,12 @@ static void check_ordinary_call(void) {
 
 	begin();
 	queue_stray();
-	queue("abc", 3, 0);
-	queue("0123456789abcdefghij", 20, 1);
+	queue("abc", 3, 0, token_none);
+	queue("0123456789abcdefghij", 20, 1, token_none);
 	memset(&own, 0, sizeof(own));
 	own.header.number = dserver_callnum_thread_self_trap;
 	own.body.port_name = 1234;
-	queue(&own, sizeof(own), 0);
+	queue(&own, sizeof(own), 0, token_none);
 	status = dserver_rpc_thread_self_trap(&port);
 
 	CHECK(status == 0);
@@ -311,13 +356,34 @@ static void check_invariant(void) {
 	unsigned int port = 0;
 
 	begin();
-	queue_reply(dserver_callnum_mach_msg_overwrite, sizeof(dserver_rpc_reply_mach_msg_overwrite_t), 0, 0);
+	queue_reply(dserver_callnum_mach_msg_overwrite, sizeof(dserver_rpc_reply_mach_msg_overwrite_t), 0, 0, token_none);
 	status = dserver_rpc_thread_self_trap(&port);
 
 	CHECK(status == dserver_rpc_hooks_get_communication_error_status());
 	CHECK(pushed_count == 0);
 	CHECK(strstr(log_text, "BAD RECEIVE MESSAGE: number=38 (expected 35)") != NULL);
 	CHECK(socket_is_empty());
+	end(name, ok);
+}
+
+// a server from before the token answers with the bare reply: the client says why and stops, it does not wait
+static void check_old_server(void) {
+	const char* name = "interrupt_enter: an older server replies without the token";
+	volatile int ok = 1;
+
+	begin();
+	queue_reply(dserver_callnum_interrupt_enter, sizeof(dserver_rpc_reply_interrupt_enter_t), 0, 0, token_none);
+	fatal_armed = 1;
+	if (setjmp(fatal_jump) == 0) {
+		dserver_rpc_interrupt_enter();
+	}
+	fatal_armed = 0;
+
+	CHECK(fatal_count == 1);
+	CHECK(pushed_count == 0);
+	CHECK(socket_is_empty());
+	CHECK(strstr(log_text, "BAD RECEIVE MESSAGE: no frame token") != NULL);
+	CHECK(strstr(log_text, "FATAL: interrupt_enter reply without frame token, old server") != NULL);
 	end(name, ok);
 }
 
@@ -365,6 +431,7 @@ int main(int argc, char** argv) {
 	check_pushed_descriptor();
 	check_ordinary_call();
 	check_invariant();
+	check_old_server();
 	check_server_gone();
 
 	printf("RPC-OWN-REPLY-CHECK %s n=%d bad=%d\n", failures ? "FAIL" : "pass", cases, failures);

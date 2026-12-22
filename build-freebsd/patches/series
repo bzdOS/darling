@@ -220,3 +220,11 @@ darlingserver darlingserver-rpc-own-reply.patch
 # the log file writes to stderr; the failure exits of sigrt_handler go through interrupt_exit.
 # Applies after xnu-dserver-rpc-push-reply-bytes.patch.
 xnu xnu-dserver-rpc-own-reply.patch
+# darlingserver-rpc-frame-token.patch: two interrupt_enter replies of one thread carry the same number,
+# so a frame could take an outer frame's reply. The request is now followed by a token of the calling
+# frame and the server appends it to the reply; a request without it is served as before, and a reply
+# without it makes the client abort with the reason. Applies after darlingserver-rpc-own-reply.patch.
+darlingserver darlingserver-rpc-frame-token.patch
+# xnu-dserver-rpc-frame-token.patch: the abort hook the interrupt_enter wrapper calls on a reply without
+# a token. Applies after xnu-dserver-rpc-own-reply.patch.
+xnu xnu-dserver-rpc-frame-token.patch
