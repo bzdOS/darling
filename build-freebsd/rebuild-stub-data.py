@@ -15,7 +15,8 @@ rebuilds such an image from its own export list and load commands:
     (_NSConcreteStackBlock and friends come from libsystem_blocks);
   * an INJECTED image (darling-extras.dylib: DYLD_INSERT_LIBRARIES puts it first in the flat lookup order, so a
     dlsym(RTLD_DEFAULT) or flat bind finds it before the framework) exports no name that a hand written behaviour
-    (stub-frameworks/behaviors/<image>/*.c) of a SHADOW_FROM image defines: the single implementation lives in the behaviour;
+    (stub-frameworks/behaviors/<image>/*.c) of a SHADOW_FROM image defines: the single implementation lives in the behaviour,
+    and no name that a REAL_FRAMEWORKS image exports: the framework is built from its sources;
   * everything else stays a function (`xorl %eax,%eax; ret`).
 Install name, versions, re-exports and dependencies are kept. An image with nothing
 to fix is left alone. With --install the old file is copied to
@@ -88,6 +89,9 @@ INJECTED = ("darling-extras.dylib",)
 # behaviour directories whose names an injected image must not shadow. Widen the list one image at a time, once the framework
 # that carries the behaviour is known to be loaded wherever the injected image is (a name left out of both has no provider).
 SHADOW_FROM = ("CoreText", "CoreTextExtras.dylib")
+# frameworks built from their sources. A return-zero copy of their names in an injected image answers a lookup by name
+# before the framework does. Every consumer must reach them by a two level bind or through the loaded framework.
+REAL_FRAMEWORKS = tuple("/System/Library/Frameworks/%s.framework/Versions/A/%s" % (n, n) for n in ("IOSurface", "CoreVideo"))
 BEHAVIORS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stub-frameworks", "behaviors")
 
 
@@ -243,6 +247,9 @@ def main():
         shadow = []
         if os.path.basename(path) in INJECTED:
             real = behavior_names(a.work, skip=os.path.basename(path))
+            for p in REAL_FRAMEWORKS:
+                if os.path.exists(ov + p):
+                    real |= set(exports(ov + p))
             shadow = sorted(n for n in funcs + datas if n in real)
             funcs = [n for n in funcs if n not in real]
             datas = [n for n in datas if n not in real]
@@ -346,7 +353,7 @@ def main():
         if drop:
             print("  dropped: " + " ".join(drop))
         if shadow:
-            print("  not exported (a behaviour of another image implements them): %d: %s" % (len(shadow), " ".join(shadow)))
+            print("  not exported (another image implements them): %d: %s" % (len(shadow), " ".join(shadow)))
         rebuilt += 1
         if a.install:
             bdir = os.path.join(backup_root, os.path.basename(path))
