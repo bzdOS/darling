@@ -1,0 +1,36 @@
+AppKit: release the window surface once the context holds it
+
+-createCGContextIfNeeded allocates an O2Surface and hands it to the context, which
+retains it. The allocation was never released, and a resize drops the context and
+builds a new one, so each size change kept width * height * 4 bytes.
+
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index 5f4bf06..943609b 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -433,6 +433,10 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+         O2ColorSpaceRelease(colorSpace);
+         _context = [[O2Context_builtin_FT alloc] initWithSurface: surface
+                                                          flipped: NO];
++        /* START_CONTEXT_SURFACE_OWNERSHIP */
++        /* The context retains the surface: without this every resize keeps the old pixels. */
++        [surface release];
++        /* END_CONTEXT_SURFACE_OWNERSHIP */
+     }
+     return _context;
+ }
+diff --git a/AppKit/X11.backend/X11Window.m b/AppKit/X11.backend/X11Window.m
+index f4925b6..e616c50 100644
+--- a/AppKit/X11.backend/X11Window.m
++++ b/AppKit/X11.backend/X11Window.m
+@@ -440,6 +440,10 @@ static NSData *makeWindowIcon() {
+         O2ColorSpaceRelease(colorSpace);
+         _context = [[O2Context_builtin_FT alloc] initWithSurface: surface
+                                                          flipped: NO];
++        /* START_CONTEXT_SURFACE_OWNERSHIP */
++        /* The context retains the surface: without this every resize keeps the old pixels. */
++        [surface release];
++        /* END_CONTEXT_SURFACE_OWNERSHIP */
+     }
+     return _context;
+ }

@@ -322,3 +322,6 @@ cocotron cocotron-wayland-shm-file.patch
 cocotron cocotron-wayland-miniaturized.patch
 # cocotron-wayland-pointer-window.patch: button and scroll events sent a selector nobody implements.
 cocotron cocotron-wayland-pointer-window.patch
+# cocotron-window-context-surface-release.patch: each window resize kept the previous surface.
+# Applies after cocotron-wayland-pointer-window.patch.
+cocotron cocotron-window-context-surface-release.patch
