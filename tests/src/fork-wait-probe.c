@@ -8,7 +8,7 @@
  *   plain    rounds of fork
  *   threads  new threads are created and joined before every fork
  *   vfork    a few vfork() calls, then the same check on fork
- *   signals  another thread floods the forking thread with SIGUSR1 while it forks
+ *   signals  another thread keeps one SIGUSR1 in flight at the forking thread while it forks
  *   spawn-missing  posix_spawn of a missing program under the same signals must report an error
  *            (early = success was returned before the child's exec failed)
  *   parallel several threads fork at once
@@ -37,8 +37,13 @@ extern char **environ;
 #define ROUNDS 40
 #define THREADS_PER_ROUND 4
 #define PARALLEL 4
+/* a phase under signals is as slow as the guest's signal delivery: it stops at the time limit,
+ * and fewer rounds than the minimum say nothing, so they count as broken */
+#define STORM_MS 30000
+#define STORM_MIN_ROUNDS 10
 
 static const char *volatile phase = "start";
+static volatile int phase_round;
 static int bad_total;
 static volatile sig_atomic_t signals_seen;
 
@@ -49,7 +54,10 @@ static void on_hang(int sig)
 	(void)sig;
 	write(1, "PROBE-FAIL fork-wait-probe hang phase=", 38);
 	write(1, p, strlen(p));
-	write(1, "\n", 1);
+	char num[8] = " r=000\n";
+	int r = phase_round;
+	num[3] = '0' + r / 100 % 10; num[4] = '0' + r / 10 % 10; num[5] = '0' + r % 10;
+	write(1, num, 7);
 	_exit(3);
 }
 /* END_HANG_GUARD */
@@ -85,9 +93,12 @@ static int reap(pid_t pid, int *status)
 	return r == pid;
 }
 
-/* START_STORM: SIGUSR1 aimed at one thread while `storm_on` is set */
+/* START_STORM: SIGUSR1 aimed at one thread while `storm_on` is set.
+ * The next signal goes out only after the last one was handled: signals sent faster than
+ * the guest handles them would keep the target in its handler, and it would never fork */
 static volatile int storm_on, storm_quit;
 static volatile unsigned storm_ticks;
+static volatile sig_atomic_t storm_sent;
 static pthread_t storm_target;
 
 static void on_usr1(int sig) { (void)sig; signals_seen++; }
@@ -96,8 +107,11 @@ static void *storm(void *arg)
 {
 	(void)arg;
 	while (!storm_quit) {
-		if (storm_on)
-			pthread_kill(storm_target, SIGUSR1);
+		if (storm_on && signals_seen == storm_sent) {
+			storm_sent++;
+			if (pthread_kill(storm_target, SIGUSR1) != 0)
+				storm_sent--;
+		}
 		__sync_add_and_fetch(&storm_ticks, 1);
 		usleep(200);
 	}
@@ -124,11 +138,12 @@ static void one_fork(struct tally *t, int stormed)
 	}
 	if (stormed) {
 		/* no signal may land in the lookup below: two ticks pass only after
-		 * an iteration that started with the storm off */
+		 * an iteration that started with the storm off, and the last signal
+		 * sent has been handled */
 		storm_on = 0;
 		__sync_synchronize();
 		unsigned seen = storm_ticks;
-		while (storm_ticks - seen < 2)
+		while (storm_ticks - seen < 2 || signals_seen != storm_sent)
 			;
 	}
 	close(hold[0]);
@@ -271,8 +286,13 @@ int main(void)
 	sigaction(SIGUSR1, &sa, NULL);
 	storm_target = pthread_self();
 	if (pthread_create(&stormer, NULL, storm, NULL) == 0) {
-		for (i = 0; i < ROUNDS * 3; i++)
+		long until = now_ms() + STORM_MS;
+		for (i = 0; i < ROUNDS * 3 && now_ms() < until; i++) {
+			phase_round = i;
 			one_fork(&stormy, 1);
+		}
+		if (stormy.rounds < STORM_MIN_ROUNDS)
+			stormy.broken++;
 	} else {
 		stormy.broken++;
 	}
@@ -289,7 +309,9 @@ int main(void)
 		missing.broken++; /* no error even undisturbed: the check says nothing */
 	sa.sa_flags = 0;
 	sigaction(SIGUSR1, &sa, NULL);
-	for (i = 0; i < ROUNDS && !missing.broken; i++) {
+	long missing_until = now_ms() + STORM_MS;
+	for (i = 0; i < ROUNDS && !missing.broken && now_ms() < missing_until; i++) {
+		phase_round = i;
 		missing.rounds++;
 		storm_on = 1;
 		int rc = posix_spawn(&gone_pid, gone[0], NULL, NULL, gone, environ);
@@ -297,6 +319,8 @@ int main(void)
 		if (rc == 0)
 			missing.early++;
 	}
+	if (missing.rounds < STORM_MIN_ROUNDS)
+		missing.broken++;
 	storm_quit = 1;
 	if (stormy.rounds)
 		pthread_join(stormer, NULL);
