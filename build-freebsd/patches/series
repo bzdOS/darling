@@ -192,3 +192,7 @@ darlingserver darlingserver-fork-wait.patch
 # the datagram. A client that sends only the address is served as before. Applies after darlingserver-fork-
 # wait.patch.
 darlingserver darlingserver-push-reply-bytes.patch
+# darlingserver-guest-memory.patch: Every copy from or to a guest attached to it with ptrace and detached again,
+# and each detach sent SIGCHLD to its guest parent. The memory file of the process is used instead; ptrace stays
+# as the logged fallback when that file is not available. Applies after darlingserver-push-reply-bytes.patch.
+darlingserver darlingserver-guest-memory.patch

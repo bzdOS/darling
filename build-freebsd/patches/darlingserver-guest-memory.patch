@@ -1,0 +1,326 @@
+diff --git a/src/process.cpp b/src/process.cpp
+index 9eafbbe..341ada5 100644
+--- a/src/process.cpp
++++ b/src/process.cpp
+@@ -24,6 +24,12 @@
+ #include <sys/user.h>
+ #include <libutil.h>
+ #include <cstdlib>
++#include <algorithm>
++#include <atomic>
++#include <fcntl.h>     /* open: guest memory through (lin)procfs */
++#include <sys/param.h>
++#include <sys/mount.h> /* statfs: which of them is mounted */
++#include <sys/proc.h>  /* SZOMB, P_INEXEC, P_WEXIT */
+ #endif
+ #include <darlingserver/registry.hpp>
+ #include <sys/syscall.h>
+@@ -281,30 +287,112 @@ void DarlingServer::Process::setStartSuspended(bool startSuspended) {
+ 	_startSuspended = startSuspended;
+ };
+ 
+-bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode) const {
+-	struct iovec local;
+-	struct iovec remote;
+-	const auto func = isWrite ? process_vm_writev : process_vm_readv;
+-	static DarlingServer::Log processMemoryAccessLog("procmem");
++/* START_DS_PROCMEM */
++#ifdef DARLING_FREEBSD
++/*
++ * Guest memory is reached through the `mem` node of (lin)procfs. The kernel copies the pages with the same
++ * routine as PT_IO, but nothing is attached, so the target is never stopped. An attach/detach pair around
++ * each copy was visible to the guest: SIGCHLD (CLD_CONTINUED) to the parent, EINTR in blocking calls of the
++ * target, and a job-control stopped process was resumed.
++ */
+ 
+-	if (isDead()) {
+-		processMemoryAccessLog.error()
+-			<< "Failed to "
+-			<< (isWrite ? "write " : "read ")
+-			<< length
+-			<< " byte(s) at 0x"
+-			<< std::hex << remoteAddress << std::dec
+-			<< " in process "
+-			<< id()
+-			<< " ("
+-			<< nsid()
+-			<< "): process dead"
+-			<< processMemoryAccessLog.endLog;
+-		if (errorCode) {
+-			*errorCode = ESRCH;
++// procfs if it is mounted, else linprocfs, else nullptr. Asked of the mount table and not by opening our own node:
++// a server that has given up root without execve (P_SUGID) gets mode 0 on it, while its guests stay accessible.
++static const char* dsProcMemRoot() {
++	static const char* const root = []() -> const char* {
++		for (const char* candidate: { "/proc", "/compat/linux/proc" }) {
++			struct statfs fs;
++			if (statfs(candidate, &fs) == 0 && (strcmp(fs.f_fstypename, "procfs") == 0 || strcmp(fs.f_fstypename, "linprocfs") == 0)) {
++				return candidate;
++			}
+ 		}
+-		return false;
++		return nullptr;
++	}();
++	return root;
++}
++
++// 0: alive; ESRCH: gone, exiting or a zombie (as for PT_ATTACH); EBUSY: inside execve (the node is hidden meanwhile)
++static int dsProcMemTargetState(pid_t pid) {
++	struct kinfo_proc* info = kinfo_getproc(pid);
++	if (info == nullptr) {
++		return ESRCH;
++	}
++	const bool exiting = info->ki_stat == SZOMB || (info->ki_flag & P_WEXIT) != 0;
++	const int state = exiting ? ESRCH : ((info->ki_flag & P_INEXEC) != 0) ? EBUSY : 0;
++	free(info);
++	return state;
++}
++
++// Returns 0 or an errno value. As with PT_IO, a failed copy leaves the bytes moved before the fault in place.
++static int dsProcMemTransfer(const char* root, pid_t pid, bool isWrite, uintptr_t remoteAddress, void* localBuffer, size_t length) {
++	constexpr size_t maxChunk = 1024 * 1024; // pseudofs refuses larger writes (PFS_MAXBUFSIZ)
++
++	if (remoteAddress > static_cast<uintptr_t>(INT64_MAX) - length) {
++		return EFAULT; // not a user address, and not a valid file offset
++	}
++
++	char path[64];
++	snprintf(path, sizeof(path), "%s/%d/mem", root, (int)pid);
++
++	char* local = static_cast<char*>(localBuffer);
++	size_t done = 0;
++	int fd = -1;
++	int result = 0;
++
++	for (int attempt = 0; done < length;) {
++		ssize_t moved = -1;
++		if (fd < 0) {
++			fd = ::open(path, (isWrite ? O_WRONLY : O_RDONLY) | O_CLOEXEC);
++		}
++		if (fd >= 0) {
++			const size_t chunk = std::min(length - done, maxChunk);
++			const off_t offset = static_cast<off_t>(remoteAddress + done);
++			moved = isWrite ? ::pwrite(fd, local + done, chunk, offset) : ::pread(fd, local + done, chunk, offset);
++		}
++		if (moved > 0) {
++			// linprocfs returns a short count at the first bad page; the next round reports the fault
++			done += static_cast<size_t>(moved);
++			continue;
++		}
++
++		int error = (moved == 0) ? EFAULT : errno;
++		if (error == EINTR) {
++			continue;
++		}
++		if (error == EIO) {
++			error = EFAULT; // linprocfs' spelling of a bad address
++		}
++
++		const int state = dsProcMemTargetState(pid);
++		if (state == ESRCH) {
++			result = ESRCH;
++			break;
++		}
++		// the node is hidden while the target is in execve
++		const bool transient = state == EBUSY || error == ENOENT || error == EBUSY || error == ENXIO;
++		if (!transient || ++attempt >= 50) {
++			// ENOENT for a process that stays alive: it may not be traced (procctl)
++			result = (error == ENOENT) ? EPERM : error;
++			break;
++		}
++		if (fd >= 0) {
++			::close(fd);
++			fd = -1;
++		}
++		usleep(1000);
++	}
++
++	if (fd >= 0) {
++		::close(fd);
+ 	}
++	return result;
++}
++
++// Only for a host with neither file system mounted: attach around the copy. The guest can observe it (see above).
++static int dsProcMemAttachTransfer(std::mutex& accessMutex, DarlingServer::Log& log, pid_t targetPid, bool isWrite, uintptr_t remoteAddress, void* localBuffer, size_t length) {
++	struct iovec local;
++	struct iovec remote;
++	const auto func = isWrite ? process_vm_writev : process_vm_readv;
+ 
+ 	local.iov_base = localBuffer;
+ 	local.iov_len = length;
+@@ -312,32 +400,20 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
+ 	remote.iov_base = (void*)remoteAddress;
+ 	remote.iov_len = length;
+ 
+-#ifdef DARLING_FREEBSD
+-	/*
+-	 * id() (`_pid`) comes from the AF_UNIX credential control message
+-	 * (cmsgcred/SCM_CREDS) attached to whichever message first registered
+-	 * this Process — a kernel-verified pid, meant to guard against a
+-	 * namespaced client lying about its own pid. Confirmed live on 185
+-	 * (#198): id() reads back as 0 for every Process on this port (the
+-	 * cmsgcred parsing path isn't yet reliable here — a separate, still-open
+-	 * gap), while nsid() (the client's self-reported pid from the RPC
+-	 * header) is always correct. FreeBSD has no PID/TID namespaces at all
+-	 * (see the identical reasoning already applied to threads' _tid, above
+-	 * in this file's Thread constructor) — there is no namespace boundary
+-	 * for a spoofed pid to hide behind here, so trusting nsid() directly
+-	 * for the actual ptrace/process_vm target is safe, not a shortcut. */
+-	const pid_t targetPid = nsid();
++	static std::atomic<uint64_t> uses{0};
++	const uint64_t use = ++uses;
++	::dsdiagRingEvent(14, -1, -1, (9ull << 56) | use); // ring kind 14 sub 9: attach fallback (counter)
++	if ((use & (use - 1)) == 0) {
++		log.warning()
++			<< "neither procfs (/proc) nor linprocfs (/compat/linux/proc) is mounted: guest memory is copied by attaching to the process, which the guest can observe; accesses so far: "
++			<< use
++			<< log.endLog;
++	}
+ 
+ 	// only one server thread may attach to a given target at a time (a second PT_ATTACH gets EBUSY)
+-	std::lock_guard<std::mutex> memoryAccessLock(_memoryAccessMutex);
++	std::lock_guard<std::mutex> memoryAccessLock(accessMutex);
+ 
+-	/*
+-	 * Linux's process_vm_readv/writev need no active ptrace attach — same-uid
+-	 * (or CAP_SYS_PTRACE) is enough. FreeBSD's ptrace(PT_IO) shim for them
+-	 * (freebsd_compat.h) has no such shortcut: PT_IO fails with EINVAL unless
+-	 * the target is currently PT_ATTACH-ed. Bracket the transfer with an
+-	 * attach/detach cycle; the caller is synchronously blocked on this RPC
+-	 * anyway, so briefly stopping it here is safe. */
++	// PT_IO, unlike Linux's process_vm_readv/writev, needs the target attached and stopped
+ 	int attachResult = -1;
+ 	// the target may still be held by something outside this process (a debugger, a stale attach): retry briefly on EBUSY
+ 	for (int attempt = 0; attempt < 50; ++attempt) {
+@@ -349,7 +425,7 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
+ 	}
+ 	if (attachResult == -1) {
+ 		int code = errno;
+-		processMemoryAccessLog.error()
++		log.error()
+ 			<< "Failed to PT_ATTACH before "
+ 			<< (isWrite ? "writing " : "reading ")
+ 			<< length
+@@ -362,11 +438,8 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
+ 			<< " ("
+ 			<< strerror(code)
+ 			<< ")"
+-			<< processMemoryAccessLog.endLog;
+-		if (errorCode) {
+-			*errorCode = code;
+-		}
+-		return false;
++			<< log.endLog;
++		return code;
+ 	}
+ 	// signal the PT_ATTACH stop reported instead of SIGSTOP (see below); handed back to the thread at PT_DETACH
+ 	int detachSignal = 0;
+@@ -377,7 +450,7 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
+ 		int status;
+ 		if (waitpid(targetPid, &status, 0) < 0) {
+ 			int code = errno;
+-			processMemoryAccessLog.error()
++			log.error()
+ 				<< "Failed to sync with PT_ATTACH stop for process "
+ 				<< targetPid
+ 				<< ": "
+@@ -385,12 +458,9 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
+ 				<< " ("
+ 				<< strerror(code)
+ 				<< ")"
+-				<< processMemoryAccessLog.endLog;
++				<< log.endLog;
+ 			ptrace(PT_DETACH, targetPid, (caddr_t)1, 0);
+-			if (errorCode) {
+-				*errorCode = code;
+-			}
+-			return false;
++			return code;
+ 		}
+ 		// The thread chosen to report the attach stop may be one that had a real signal in flight (a guest thread that was sent
+ 		// the thread_suspend signal 65 just before the attach): ptrace turns that signal into a debugger stop and the wait status
+@@ -403,14 +473,10 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
+ 			::dsdiagRingEvent(14, -1, -1, (5ull << 56) | (uint64_t)detachSignal);
+ 		}
+ 	}
+-#else
+-	const pid_t targetPid = id();
+-#endif
+ 
+-	bool ioFailed = func(targetPid, &local, 1, &remote, 1, 0) < 0;
+-	int ioErrno = errno;
++	const bool failed = func(targetPid, &local, 1, &remote, 1, 0) < 0;
++	const int result = failed ? errno : 0;
+ 
+-#ifdef DARLING_FREEBSD
+ 	::dsdiagRingEvent(14, -1, -1, (7ull << 56) | 1); // attach window completed (counter)
+ 	if (!windowStatusStopped) {
+ 		::dsdiagRingEvent(14, -1, -1, (7ull << 56) | 2); // detach with signal 0 although the wait status was not a stop (anomaly counter, expected 0)
+@@ -432,7 +498,7 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
+ 		detachSignal = 0;
+ 	}
+ 	if (ptrace(PT_DETACH, targetPid, (caddr_t)1, detachSignal) == -1) {
+-		processMemoryAccessLog.error()
++		log.error()
+ 			<< "Failed to PT_DETACH from process "
+ 			<< targetPid
+ 			<< " after memory access: "
+@@ -440,8 +506,57 @@ bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAd
+ 			<< " ("
+ 			<< strerror(errno)
+ 			<< ")"
++			<< log.endLog;
++	}
++	return result;
++}
++#endif
++/* END_DS_PROCMEM */
++
++bool DarlingServer::Process::_readOrWriteMemory(bool isWrite, uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode) const {
++	static DarlingServer::Log processMemoryAccessLog("procmem");
++
++	if (isDead()) {
++		processMemoryAccessLog.error()
++			<< "Failed to "
++			<< (isWrite ? "write " : "read ")
++			<< length
++			<< " byte(s) at 0x"
++			<< std::hex << remoteAddress << std::dec
++			<< " in process "
++			<< id()
++			<< " ("
++			<< nsid()
++			<< "): process dead"
+ 			<< processMemoryAccessLog.endLog;
++		if (errorCode) {
++			*errorCode = ESRCH;
++		}
++		return false;
+ 	}
++
++#ifdef DARLING_FREEBSD
++	const pid_t targetPid = id(); // the pid the kernel reported for the client, not the one it claims in its header
++
++	const char* procRoot = dsProcMemRoot();
++	const int ioErrno = procRoot
++		? dsProcMemTransfer(procRoot, targetPid, isWrite, remoteAddress, localBuffer, length)
++		: dsProcMemAttachTransfer(_memoryAccessMutex, processMemoryAccessLog, targetPid, isWrite, remoteAddress, localBuffer, length);
++	const bool ioFailed = ioErrno != 0;
++#else
++	struct iovec local;
++	struct iovec remote;
++	const auto func = isWrite ? process_vm_writev : process_vm_readv;
++
++	local.iov_base = localBuffer;
++	local.iov_len = length;
++
++	remote.iov_base = (void*)remoteAddress;
++	remote.iov_len = length;
++
++	const pid_t targetPid = id();
++	bool ioFailed = func(targetPid, &local, 1, &remote, 1, 0) < 0;
++	int ioErrno = errno;
+ #endif
+ 
+ 	if (ioFailed) {
