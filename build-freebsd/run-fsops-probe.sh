@@ -26,5 +26,13 @@ for p in $(pgrep -x darlingserver); do
 done
 for g in $(pgrep -f "mldr-real/mldr .*fsops-probe-macho"); do sudo kill -9 "$g" 2>/dev/null; done
 . "$(dirname "$0")/fsops-verdict-report.sh"
+# No verdict: the next run truncates $LOG, so keep a copy of this one first. The
+# truncate above stays synchronous in the parent (the child only appends).
+FSOPS_FAIL_LOG=
+if ! grep -qa 'FSOPS-VERDICT' "$LOG" 2>/dev/null; then
+	FSOPS_FAIL_LOG="${BD}/fsops-probe.fail-$(date +%Y%m%d-%H%M%S).log"
+	cp -p "$LOG" "$FSOPS_FAIL_LOG" 2>/dev/null || FSOPS_FAIL_LOG=
+fi
+export FSOPS_FAIL_LOG
 fsops_verdict_report "$LOG"
 exit $?

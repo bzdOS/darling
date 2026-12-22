@@ -1,14 +1,20 @@
 #!/bin/sh
-# probe-log-sync-test.sh - deterministic repro of the probe-log truncate race.
-# Pre-fills the log with a stale verdict (n=99), runs the (fixed) runner with a fake
-# launch-dynamic that sleeps 2s then prints n=27, WAIT=10. Passes only if the runner
-# reports n=27 and took >=2s (i.e., it did NOT read the stale verdict).
+# probe-log-sync-test.sh - deterministic repro of the probe-log truncate race and of
+# the no-verdict evidence loss.
+# Scenario 1 (race): pre-fills the log with a stale verdict (n=99), runs the (fixed)
+# runner with a fake launch-dynamic that sleeps 2s then prints n=27, WAIT=10. Passes
+# only if the runner reports n=27 and took >=2s (i.e., it did NOT read the stale verdict).
+# Scenario 2 (no verdict): a fake launch-dynamic that prints one line and then stays
+# silent past WAIT. Passes only if the runner fails AND its FAIL line names bytes=,
+# mtime=, prefix_files= and the saved copy (fsops-probe.fail-<ts>.log), and the copy
+# holds the guest line.
 # Self-sufficient: stages a temp SRC with the runner + a fake macho so no real build needed.
 # Usage: sh build-freebsd/probe-log-sync-test.sh
 set -u
 REAL_SRC="${DARLING_SRC_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 BD="${DARLING_BUILD_DIR:-/tmp/probe-log-sync-test-$$}"
 TMP_SRC="/tmp/probe-log-sync-src-$$"
+fail() { echo "FAIL: $*"; rm -rf "$BD" "$TMP_SRC" "${BD2:-}" "${DARLING_OVERLAY:-}"; exit 1; }
 rm -rf "$BD" "$TMP_SRC"; mkdir -p "$BD" "$TMP_SRC/build-freebsd" "$TMP_SRC/tests"
 # stage the runner and its sourced helpers into temp SRC
 cp "$REAL_SRC/build-freebsd/run-fsops-probe.sh" "$TMP_SRC/build-freebsd/"
@@ -35,10 +41,34 @@ RC=$?
 END=$(date +%s)
 ELAPSED=$((END - START))
 echo "probe-log-sync-test: rc=$RC elapsed=${ELAPSED}s"
-if [ "$RC" -ne 0 ]; then echo "FAIL: runner rc=$RC (expected 0)"; rm -rf "$BD" "$DARLING_OVERLAY" "$TMP_SRC"; exit 1; fi
-if ! grep -q "n=27" "$LOG"; then echo "FAIL: fresh verdict n=27 not in log"; rm -rf "$BD" "$DARLING_OVERLAY" "$TMP_SRC"; exit 1; fi
-if grep -q "n=99" "$LOG"; then echo "FAIL: stale verdict n=99 still in log"; rm -rf "$BD" "$DARLING_OVERLAY" "$TMP_SRC"; exit 1; fi
-if [ "$ELAPSED" -lt 2 ]; then echo "FAIL: elapsed ${ELAPSED}s < 2s (race not fixed)"; rm -rf "$BD" "$DARLING_OVERLAY" "$TMP_SRC"; exit 1; fi
+[ "$RC" -eq 0 ] || fail "runner rc=$RC (expected 0)"
+grep -q "n=27" "$LOG" || fail "fresh verdict n=27 not in log"
+grep -q "n=99" "$LOG" && fail "stale verdict n=99 still in log"
+[ "$ELAPSED" -ge 2 ] || fail "elapsed ${ELAPSED}s < 2s (race not fixed)"
 echo "probe-log-sync-test: PASS (n=27, elapsed=${ELAPSED}s)"
-rm -rf "$BD" "$DARLING_OVERLAY" "$TMP_SRC"
+# Scenario 2: no verdict at all -> the FAIL line carries bytes=/mtime=/prefix_files=
+# and the path of the saved copy, and the copy keeps what the guest printed.
+BD2="/tmp/probe-log-noverdict-$$"
+rm -rf "$BD2"; mkdir -p "$BD2"
+cat > "$BD2/launch-dynamic" <<'EOF'
+#!/bin/sh
+echo "guest started, no verdict follows"
+sleep 8
+EOF
+chmod +x "$BD2/launch-dynamic"
+OUT=$(DARLING_SRC_DIR="$TMP_SRC" DARLING_BUILD_DIR="$BD2" sh "$TMP_SRC/build-freebsd/run-fsops-probe.sh" 2 2>&1)
+RC=$?
+echo "probe-log-sync-test no-verdict: rc=$RC"
+printf '%s\n' "$OUT"
+[ "$RC" -eq 1 ] || fail "no-verdict runner rc=$RC (expected 1)"
+printf '%s\n' "$OUT" | grep -q 'FSOPS-VERDICT FAIL n=0' || fail "no-verdict FAIL line missing"
+printf '%s\n' "$OUT" | grep -Eq 'bytes=[0-9]+' || fail "bytes= missing from the FAIL line"
+printf '%s\n' "$OUT" | grep -Eq 'mtime=[0-9]+' || fail "mtime= missing from the FAIL line"
+printf '%s\n' "$OUT" | grep -q 'prefix_files=2' || fail "prefix_files=2 missing (log + saved copy)"
+SAVED=$(ls "$BD2"/fsops-probe.fail-*.log 2>/dev/null | head -1)
+[ -n "$SAVED" ] || fail "no saved copy fsops-probe.fail-<ts>.log"
+printf '%s\n' "$OUT" | grep -q "saved=$SAVED" || fail "saved=$SAVED missing from the FAIL line"
+grep -q "guest started" "$SAVED" || fail "saved copy has no guest line"
+echo "probe-log-sync-test: PASS no-verdict (saved=$SAVED)"
+rm -rf "$BD" "$BD2" "$DARLING_OVERLAY" "$TMP_SRC"
 exit 0

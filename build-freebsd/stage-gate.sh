@@ -273,15 +273,25 @@ fi
 #          needs tests/fsops-probe-macho (build-fsops-probe.sh).
 #   FORK:  fork/posix_spawn must return when the host cannot create the child (a stale _mach_fork_parent blocked in
 #          fork_wait_for_child); needs tests/fork-fail-probe-macho (build-fork-fail-probe.sh).
+# START_GATE_PROBE
+# Contract: gate_probe <name> <script> prints the probe's own "<name>-VERDICT ..." line
+# (last one wins) and fails the gate unless it says pass or skipped. A probe that gave
+# no verdict line at all is reported as "<name>-VERDICT FAIL no-verdict" AND its last 3
+# output lines are kept as "PROBE-DETAIL <name>: ..." (a no-verdict used to lose them).
 gate_probe() { # name script
 	orphan_begin
-	_o=$(if [ -n "$DARLING_LOCK_HELD" ]; then DARLING_SRC_DIR="$SRCD" sh "$HERE/$2" 2>&1
-	else lockf -t 0 "$DARLING_BUILD_DIR/.darling-run.lock" env DARLING_LOCK_HELD=1 DARLING_SRC_DIR="$SRCD" sh "$HERE/$2" 2>&1; [ $? -eq 75 ] && echo "$1-VERDICT skipped lock-busy"; fi | grep -a "^$1-VERDICT" | tail -1)
+	_raw=$(if [ -n "$DARLING_LOCK_HELD" ]; then DARLING_SRC_DIR="$SRCD" sh "$HERE/$2" 2>&1
+	else lockf -t 0 "$DARLING_BUILD_DIR/.darling-run.lock" env DARLING_LOCK_HELD=1 DARLING_SRC_DIR="$SRCD" sh "$HERE/$2" 2>&1; [ $? -eq 75 ] && echo "$1-VERDICT skipped lock-busy"; fi)
+	_o=$(printf '%s\n' "$_raw" | grep -a "^$1-VERDICT" | tail -1)
 	[ -n "$_o" ] || _o="$1-VERDICT FAIL no-verdict"
 	echo "$_o"
+	if [ "$_o" = "$1-VERDICT FAIL no-verdict" ] && [ -n "$_raw" ]; then
+		printf '%s\n' "$_raw" | tail -3 | sed "s/^/PROBE-DETAIL $1: /"
+	fi
 	case "$_o" in "$1-VERDICT pass"*|"$1-VERDICT skipped"*) ;; *) echo "STAGECHK FAIL $(echo "$1" | tr A-Z a-z)=FAIL"; stage_fail;; esac
 	orphan_end "$1"
 }
+# END_GATE_PROBE
 # START_STALE_INSTALLED_GUARD
 # Contract: refuse to run probes when the installed runtime binary differs from this
 # tree's build output. A stale installed mldr/darlingserver can make the guest die
