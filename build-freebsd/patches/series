@@ -139,6 +139,9 @@ cocotron cocotron-appkit-best-representation.patch
 # its colour space name); drawInRect composites the image (sub-rect, scaled, blend mode mapped by
 # name, alpha, flipped-context aware) through CoreGraphics. Applies after cocotron-appkit-canInit-null.
 cocotron cocotron-appkit-bitmap-colorspace-draw.patch
+# cocotron-appkit-nextstep-frame.patch: NSNextStepFrame was only a generated stand-in class without a superclass, so
+# a subclass of it could not be instantiated: a borderless window got no frame view, -[contentView window] stayed nil.
+cocotron cocotron-appkit-nextstep-frame.patch
 # darlingserver-mutex-try-lock-owner.patch: dtape_mutex_try_lock read the owner without the
 # queue lock and then released a queue lock it had never taken. A holder without a microthread
 # (the server's main loop) owns the mutex by holding that queue lock, with no owner recorded, so

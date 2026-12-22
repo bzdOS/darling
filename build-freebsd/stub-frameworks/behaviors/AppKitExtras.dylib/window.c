@@ -106,29 +106,6 @@ static void view_set_touch_types(id self, SEL cmd, unsigned long mask)
 static long win_titlebar_layout(id self, SEL cmd) { (void)self; (void)cmd; return 0; }
 /* END_NSWINDOW_TITLEBAR_LAYOUT_DIRECTION */
 
-/* START_FWD_CLASS_RETAIN
- * Contract: +[NativeWidgetMacNSWindowBorderlessFrame retain] answers the receiver class
- * (classes live for the process) instead of the forward handler's nil, and the balancing
- * +autorelease/+release answer it too. The class belongs to the Chrome framework, so no stub
- * image owns the method: it is added to the class named in the FWD-MISS line once that image
- * is loaded (add-image retry). */
-static id cls_retain(id self, SEL cmd) { (void)cmd; return self; }
-static int retain_done;
-static void add_class_retain(void)
-{
-    Class c;
-    if (retain_done)
-        return;
-    c = objc_getClass("NativeWidgetMacNSWindowBorderlessFrame");
-    if (!c)
-        return;
-    class_addMethod(object_getClass((id)c), sel_registerName("retain"), (IMP)cls_retain, "@16@0:8");
-    class_addMethod(object_getClass((id)c), sel_registerName("autorelease"), (IMP)cls_retain, "@16@0:8");
-    class_addMethod(object_getClass((id)c), sel_registerName("release"), (IMP)cls_retain, "@16@0:8");
-    retain_done = 1;
-}
-/* END_FWD_CLASS_RETAIN */
-
 static unsigned long ev_pressed_buttons(id self, SEL cmd) { (void)self; (void)cmd; return 0; }
 static signed char app_full_keyboard(id self, SEL cmd) { (void)self; (void)cmd; return 0; }
 static id img_symbol(id self, SEL cmd, id name, id desc) { (void)self; (void)cmd; (void)name; (void)desc; return 0; }
@@ -174,13 +151,12 @@ static void try_add(void)
     done = 1;
 }
 
-static void on_image(const struct mach_header *mh, long slide) { (void)mh; (void)slide; try_add(); add_class_retain(); }
+static void on_image(const struct mach_header *mh, long slide) { (void)mh; (void)slide; try_add(); }
 
 __attribute__((constructor)) static void appkit_extras_window(void)
 {
     try_add();
-    add_class_retain();
-    if (!done || !retain_done)
+    if (!done)
         _dyld_register_func_for_add_image(on_image);
 }
 /* END_APPKIT_WINDOW_FILL */

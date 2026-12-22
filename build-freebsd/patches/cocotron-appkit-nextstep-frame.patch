@@ -1,0 +1,20 @@
+diff --git a/AppKit/NSThemeFrame.m b/AppKit/NSThemeFrame.m
+--- a/AppKit/NSThemeFrame.m
++++ b/AppKit/NSThemeFrame.m
+@@ -156,3 +156,16 @@
+ }
+ 
+ @end
++
++// START_NSNEXTSTEPFRAME
++// Contract: NSNextStepFrame is the frame view class of a borderless window on
++// macOS, and applications subclass it by name to return their own frame view
++// from +frameViewClassForStyleMask:. It has to be a real view: as a stand-in
++// without an NSView superclass, +alloc of the subclass answers nil, the window
++// gets no frame view and its content view never learns its window.
++@interface NSNextStepFrame : NSThemeFrame
++@end
++
++@implementation NSNextStepFrame
++@end
++// END_NSNEXTSTEPFRAME

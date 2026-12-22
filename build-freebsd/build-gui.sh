@@ -493,6 +493,18 @@ APPKIT_GUARD_BINARY="${STAGED_OVERLAY}/System/Library/Frameworks/AppKit.framewor
 	sh "${SRC}/build-freebsd/appkit-md5-guard.sh" check-md5
 # END_APPKIT_MD5_GUARD
 
+# START_APPKIT_EXTRAS_DATA_PASS
+# Contract: the AppKit wrapper carries a stand-in for a class only while AppKit lacks it. The
+# data pass re-emits the wrapper against the AppKit just installed and drops the classes AppKit
+# defines; a stand-in left behind shadows the real class for every binary bound to the wrapper.
+# The work directory is the one the stage gate compares the installed image against.
+# No script installs this image. If one starts to, the pass refuses it and this script fails.
+if [ -f "${OVERLAY}/usr/lib/AppKitExtras.dylib" ]; then
+	python3 "${SRC}/build-freebsd/rebuild-stub-data.py" --overlay "${OVERLAY}" \
+		--work "${DARLING_BUILD_DIR}/stub-data" --install "${OVERLAY}/usr/lib/AppKitExtras.dylib"
+fi
+# END_APPKIT_EXTRAS_DATA_PASS
+
 echo "=== [5/4] Wayland.backend ==="
 # Delegates to build-wayland-backend.sh (compiles WaylandDisplay.m/
 # WaylandWindow.m/WaylandInput.m, generates xdg-shell-client-protocol.h/.c

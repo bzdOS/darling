@@ -90,5 +90,19 @@ mkdir -p "${OVERLAY}/System/Library/Frameworks/Foundation.framework/Versions/C"
 FDEST="${OVERLAY}/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"
 cp "${STAGED_OVERLAY}/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation" "${FDEST}.new-$$"
 mv -f "${FDEST}.new-$$" "${FDEST}"
+
+# START_STAND_IN_DATA_PASS
+# Contract: a stand-in image carries a class only while no real image defines it, and a behaviour
+# source takes effect only through this pass; nothing else runs it for these two. FoundationExtras
+# drops the classes the Foundation just installed defines; AuthenticationServices takes its
+# behaviours. The work directory is the one the stage gate compares the installed images against.
+# No script installs these images. If one starts to, the pass refuses it and this script fails.
+for img in usr/lib/FoundationExtras.dylib \
+	System/Library/Frameworks/AuthenticationServices.framework/Versions/A/AuthenticationServices; do
+	[ -f "${OVERLAY}/${img}" ] || continue
+	python3 "${SRC}/build-freebsd/rebuild-stub-data.py" --overlay "${OVERLAY}" \
+		--work "${DARLING_BUILD_DIR}/stub-data" --install "${OVERLAY}/${img}"
+done
+# END_STAND_IN_DATA_PASS
 echo "=== Foundation rebuilt and installed to overlay ==="
 file "${OVERLAY}/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"
