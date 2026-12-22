@@ -186,6 +186,12 @@ class GuestImages(unittest.TestCase):
         self.assertIn("keep fw=libsystem_kernel.dylib", self.run_guest("--rebuild"))
         self.assertEqual(self.builds(), 2)   # one target for each image of the kernel row
 
+    def test_lock_library_that_calls_the_loader_is_not_installed(self):
+        self.put(self.od + "/" + PLATFORM, "old platform\n")
+        self.put(self.src + "/src/libsimple/a.c", "\0_close\0_dladdr\0_mprotect\0")
+        self.assertIn("calls dladdr mprotect, a lock must not", self.run_guest("--rebuild", rc=1))
+        self.assertEqual(self.get(self.od + "/" + PLATFORM), b"old platform\n")
+
     def test_changed_source_stops_the_check_until_rebuilt(self):
         self.run_guest("--rebuild")
         self.put(self.src + "/src/libsimple/a.c", "two\n")

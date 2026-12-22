@@ -166,6 +166,23 @@ PY
 }
 # END_MACHO_TYPE
 
+# START_LOCK_IMPORTS
+# Contract: the library of the locks neither asks the dynamic loader for a symbol nor changes page protection.
+# dyld and signal handlers take these locks, so such a call from inside one waits for a lock its thread holds.
+lock_imports() {
+	[ "$2" = usr/lib/system/libsystem_platform.dylib ] || return 0
+	python3 - "$1" <<'PY'
+import re
+import sys
+
+with open(sys.argv[1], "rb") as f:
+    names = sorted(set(re.findall(rb"\0_(dladdr|dlopen|dlsym|mprotect)(?=\0)", f.read())))
+if names:
+    sys.exit("BUILD-FAIL guest-images: %s calls %s, a lock must not" % (sys.argv[1], b" ".join(names).decode()))
+PY
+}
+# END_LOCK_IMPORTS
+
 # START_INSTALL_IMAGE
 # Contract: the overlay gets the image by rename, so nobody reads half a file; the replaced one stays as .prev.
 install_image() {
@@ -229,6 +246,7 @@ case "$mode" in
 	[ -s "$BUILD/$2" ] || fail "ninja made no $2"
 	covered ninja "$2" "$3"
 	macho_type "$BUILD/$2" "$4"
+	lock_imports "$BUILD/$2" "$3"
 	install_image "$BUILD/$2" "$OVERLAY/$3" ;;
 *) echo "usage: guest-images.sh --rebuild|--check|--provenance|--build <target> <image> <filetype>|--covered <target> <image>"
 	echo "       guest-images.sh --inputs <image>|--covered-deps <image> <dir>|--record <image> <inputs>"; exit 2 ;;
