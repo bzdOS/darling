@@ -3008,6 +3008,10 @@ mldr_linux_sysinfo(void *out)
  */
 static long mldr_linux_fcntl(long fd, long cmd, long arg, mcontext_t *mc);
 
+/* START_LINUX_SYSCALLS_EXTRA_INCLUDE */
+#include "linux_syscalls_extra.h" /* needs the helpers above */
+/* END_LINUX_SYSCALLS_EXTRA_INCLUDE */
+
 static long
 dispatch_linux_syscall_host_errno(unsigned int linux_nr,
                        long a1, long a2, long a3,
@@ -4722,6 +4726,117 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
     case LINUX_SYS_fork:
     case LINUX_SYS_vfork:
         return mldr_host_fork();
+
+    /* START_LINUX_SYSCALLS_EXTRA_CASES
+     * Numbers and handlers: linux_syscalls_extra.h. */
+    case LINUX_SYS_select:
+        return linux_select(a1, a2, a3, a4, (const struct timeval *)a5);
+    case LINUX_SYS_pselect6:
+        return linux_pselect6(a1, a2, a3, a4, a5, (const uint64_t *)a6);
+    case LINUX_SYS_ppoll:
+        return linux_ppoll(a1, a2, a3, (const uint64_t *)a4, (size_t)a5);
+    case LINUX_SYS_nanosleep:
+        return freebsd_raw_syscall(SYS_nanosleep, a1, a2, 0, 0, 0, 0);
+    case LINUX_SYS_clock_nanosleep:
+        return linux_clock_nanosleep(a1, a2, a3, a4);
+    case LINUX_SYS_rt_sigsuspend:
+        return linux_rt_sigsuspend((const uint64_t *)a1, (size_t)a2);
+    case LINUX_SYS_rt_sigtimedwait:
+        return linux_rt_sigtimedwait((const uint64_t *)a1, (struct linux_siginfo_compat *)a2, a3,
+                                     (size_t)a4);
+    case LINUX_SYS_rt_sigpending:
+        return linux_rt_sigpending((uint64_t *)a1, (size_t)a2);
+    case LINUX_SYS_waitid:
+        return linux_waitid((int)a1, (int)a2, (struct linux_siginfo_compat *)a3, a4);
+    case LINUX_SYS_getitimer:
+        return freebsd_raw_syscall(SYS_getitimer, a1, a2, 0, 0, 0, 0);
+    case LINUX_SYS_setitimer:
+        return freebsd_raw_syscall(SYS_setitimer, a1, a2, a3, 0, 0, 0);
+    case LINUX_SYS_readv:
+        return freebsd_raw_syscall(SYS_readv, a1, a2, a3, 0, 0, 0);
+    case LINUX_SYS_writev:
+        return linux_writev(a1, a2, a3);
+    case LINUX_SYS_eventfd2:
+        return linux_eventfd2(a1, a2);
+    case LINUX_SYS_inotify_init:
+        return linux_inotify_init1(0);
+    case LINUX_SYS_inotify_init1:
+        return linux_inotify_init1(a1);
+    case LINUX_SYS_inotify_add_watch:
+        return freebsd_raw_syscall(SYS_inotify_add_watch_at, a1, AT_FDCWD, a2, a3, 0, 0);
+    case LINUX_SYS_inotify_rm_watch:
+        return freebsd_raw_syscall(SYS_inotify_rm_watch, a1, a2, 0, 0, 0, 0);
+    case LINUX_SYS_getsockname:
+        return linux_getname(SYS_getsockname, a1, (void *)a2, (int *)a3);
+    case LINUX_SYS_getpeername:
+        return linux_getname(SYS_getpeername, a1, (void *)a2, (int *)a3);
+    case LINUX_SYS_mincore:
+        return linux_mincore(a1, (size_t)a2, (unsigned char *)a3);
+    case LINUX_SYS_madvise:
+        return linux_madvise(a1, a2, a3);
+    case LINUX_SYS_mlock:
+        return freebsd_raw_syscall(SYS_mlock, a1, a2, 0, 0, 0, 0);
+    case LINUX_SYS_munlock:
+        return freebsd_raw_syscall(SYS_munlock, a1, a2, 0, 0, 0, 0);
+    case LINUX_SYS_getrusage:
+        return freebsd_raw_syscall(SYS_getrusage, a1, a2, 0, 0, 0, 0);
+    case LINUX_SYS_getpriority:
+        return linux_getpriority((int)a1, (int)a2);
+    case LINUX_SYS_setpriority:
+        return freebsd_raw_syscall(SYS_setpriority, a1, a2, a3, 0, 0, 0);
+    case LINUX_SYS_setpgid:
+        return freebsd_raw_syscall(SYS_setpgid, a1, a2, 0, 0, 0, 0);
+    case LINUX_SYS_getpgrp:
+        return freebsd_raw_syscall(SYS_getpgrp, 0, 0, 0, 0, 0, 0);
+    case LINUX_SYS_getpgid:
+        return freebsd_raw_syscall(SYS_getpgid, a1, 0, 0, 0, 0, 0);
+    case LINUX_SYS_getsid:
+        return freebsd_raw_syscall(SYS_getsid, a1, 0, 0, 0, 0, 0);
+    case LINUX_SYS_chdir:
+        return freebsd_raw_syscall(SYS_chdir, a1, 0, 0, 0, 0, 0);
+    case LINUX_SYS_fchdir:
+        return freebsd_raw_syscall(SYS_fchdir, a1, 0, 0, 0, 0, 0);
+    case LINUX_SYS_chmod:
+        return freebsd_raw_syscall(SYS_chmod, a1, a2, 0, 0, 0, 0);
+    case LINUX_SYS_fchmod:
+        return freebsd_raw_syscall(SYS_fchmod, a1, a2, 0, 0, 0, 0);
+    case LINUX_SYS_chown:
+        return freebsd_raw_syscall(SYS_chown, a1, a2, a3, 0, 0, 0);
+    case LINUX_SYS_fchown:
+        return freebsd_raw_syscall(SYS_fchown, a1, a2, a3, 0, 0, 0);
+    case LINUX_SYS_umask:
+        return freebsd_raw_syscall(SYS_umask, a1, 0, 0, 0, 0, 0);
+    case LINUX_SYS_truncate:
+        return freebsd_raw_syscall(SYS_truncate, a1, a2, 0, 0, 0, 0);
+    case LINUX_SYS_sync:
+        return freebsd_raw_syscall(SYS_sync, 0, 0, 0, 0, 0, 0);
+    case LINUX_SYS_utimes:
+        return freebsd_raw_syscall(SYS_utimes, a1, a2, 0, 0, 0, 0);
+    case LINUX_SYS_utimensat:
+        return linux_utimensat(a1, a2, (const struct timespec *)a3, a4);
+    case LINUX_SYS_mknod:
+        return linux_mknod(a1, a2);
+    case LINUX_SYS_linkat:
+        return linux_linkat(a1, a2, a3, a4, a5);
+    case LINUX_SYS_lsetxattr:
+        return linux_setxattr_at(SYS_extattr_get_link, SYS_extattr_set_link, a1, a2, a3, a4, a5);
+    case LINUX_SYS_fsetxattr:
+        return linux_setxattr_at(SYS_extattr_get_fd, SYS_extattr_set_fd, a1, a2, a3, a4, a5);
+    case LINUX_SYS_fgetxattr:
+        return linux_fgetxattr(a1, a2, a3, a4);
+    case LINUX_SYS_listxattr:
+        return linux_listxattr(SYS_extattr_list_file, a1, (char *)a2, (size_t)a3);
+    case LINUX_SYS_llistxattr:
+        return linux_listxattr(SYS_extattr_list_link, a1, (char *)a2, (size_t)a3);
+    case LINUX_SYS_flistxattr:
+        return linux_listxattr(SYS_extattr_list_fd, a1, (char *)a2, (size_t)a3);
+    case LINUX_SYS_removexattr:
+        return freebsd_raw_syscall(SYS_extattr_delete_file, a1, EXTATTR_NAMESPACE_USER, a2, 0, 0, 0);
+    case LINUX_SYS_lremovexattr:
+        return freebsd_raw_syscall(SYS_extattr_delete_link, a1, EXTATTR_NAMESPACE_USER, a2, 0, 0, 0);
+    case LINUX_SYS_fremovexattr:
+        return freebsd_raw_syscall(SYS_extattr_delete_fd, a1, EXTATTR_NAMESPACE_USER, a2, 0, 0, 0);
+    /* END_LINUX_SYSCALLS_EXTRA_CASES */
 
     /* Deliberately NOT translated (need real semantic redesign, not a
      * number swap — see file header comment):

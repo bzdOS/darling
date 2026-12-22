@@ -2,11 +2,18 @@
 """Generate linux-syscall-coverage.xml: which Linux x86_64 syscalls mldr handles.
 
 Usage: linux-syscall-coverage.py [--src FILE] [--logs DIR] [--out FILE]
+       linux-syscall-coverage.py --check [--src FILE] [--guest DIR]
 Handled numbers come from the dispatch switch in freebsd_syscall_trap.c;
 enosys-seen from "unhandled Linux syscall N" lines in logs; chrome="yes"
 when such a line is in a log whose name contains "chrome".
+
+--check compares the switch with the numbers the guest library can issue (every
+__NR_<name> used under darling/src/libsystem_kernel, outside comments and
+branches the x86_64 build drops) and fails on a number that is neither
+dispatched nor listed in NOT_HANDLED with a reason. It reads the sources only;
+callers of __linux_syscall() outside that directory are not seen.
 """
-import argparse, collections, glob, os, re
+import argparse, collections, glob, os, re, sys
 from xml.sax.saxutils import quoteattr
 
 NAMES = """read write open close stat fstat lstat poll lseek mmap mprotect munmap brk rt_sigaction
@@ -52,10 +59,34 @@ landlock_restrict_self memfd_secret process_mrelease futex_waitv set_mempolicy_h
 fchmodat2 map_shadow_stack futex_wake futex_wait futex_requeue""".split()):
     TABLE[424 + i] = n
 
+# Numbers the guest can issue and mldr answers with ENOSYS, each with the reason.
+NOT_HANDLED = {
+    25: "mremap: FreeBSD has none; the one caller, vm_map realloc, reports KERN_FAILURE",
+    64: "semget: the guest SysV semaphore wrappers are broken themselves",
+    65: "semop: see semget",
+    66: "semctl: see semget",
+    103: "syslog: kernel log ring, no FreeBSD counterpart",
+    135: "personality: posix_spawn DISABLE_ASLR only, result ignored",
+    161: "chroot: privileged, and the wrapper passes the unexpanded guest path",
+    170: "sethostname: changes host configuration",
+    171: "setdomainname: changes host configuration",
+    289: "signalfd4: no FreeBSD counterpart",
+    300: "fanotify_init: no FreeBSD counterpart",
+    301: "fanotify_mark: no FreeBSD counterpart",
+    303: "name_to_handle_at: handles are not Linux-compatible and need privilege",
+    304: "open_by_handle_at: see name_to_handle_at",
+}
+
 def handled(src):
     t = open(src, errors="replace").read()
+    # Numbers may be defined in a header that sits next to the switch.
+    text = t
+    for inc in re.findall(r'^#include\s+"([^"]+)"', t, re.M):
+        path = os.path.join(os.path.dirname(src), inc)
+        if os.path.isfile(path):
+            text += open(path, errors="replace").read()
     defs = {m.group(1): int(m.group(2)) for m in
-            re.finditer(r"#define\s+LINUX_SYS_(\w+)\s+(\d+)", t)}
+            re.finditer(r"#define\s+LINUX_SYS_(\w+)\s+(\d+)", text)}
     a = t.index("dispatch_linux_syscall_host_errno(unsigned")
     b = t.index("\ndispatch_linux_syscall(unsigned", a)
     body = t[a:b]
@@ -65,6 +96,97 @@ def handled(src):
         nrs.add(int(v) if v.isdigit() else defs.get(v[10:]))
     nrs.discard(None)
     return nrs, defs
+
+def condition(expr, table):
+    """True or False when the x86_64 guest build settles an #if expression, else None."""
+    if "(" in re.sub(r"defined\s*\(\s*\w+\s*\)", "", expr) or expr.endswith("\\"):
+        return None
+    def atom(a):
+        a = a.strip()
+        bare = a.lstrip("! ")
+        m = re.fullmatch(r"defined\s*(?:\(\s*(\w+)\s*\)|\s(\w+))", bare)
+        v = None
+        if bare in ("0", "1"):
+            v = bare == "1"
+        elif m:
+            x = m.group(1) or m.group(2)
+            if x.startswith("__NR_"):
+                v = x[5:] in table
+            elif x == "__x86_64__":
+                v = True
+            elif x in ("__i386__", "__arm__", "__arm64__", "__aarch64__"):
+                v = False
+        return None if v is None else v != (a[:len(a) - len(bare)].count("!") % 2 == 1)
+    alts = []
+    for alt in expr.split("||"):
+        terms = [atom(t) for t in alt.split("&&")]
+        alts.append(False if False in terms else None if None in terms else True)
+    return True if True in alts else None if None in alts else False
+
+def live_lines(text, table):
+    """(number, line) of the lines the x86_64 build may compile, comments removed."""
+    text = re.sub(r"/\*.*?\*/|//[^\n]*", lambda m: "\n" * m.group().count("\n"), text, flags=re.S)
+    stack = []  # [enclosing block is live, this block is live, an earlier branch was surely taken]
+    for ln, line in enumerate(text.split("\n"), 1):
+        d = re.match(r"\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)", line)
+        if not d:
+            if not stack or stack[-1][1]:
+                yield ln, line
+            continue
+        kind, expr = d.group(1), d.group(2).strip()
+        if kind in ("ifdef", "ifndef"):
+            expr = ("!" if kind == "ifndef" else "") + f"defined({expr})"
+        if kind == "endif":
+            if stack:
+                stack.pop()
+        elif kind.startswith("if"):
+            up, v = not stack or stack[-1][1], condition(expr, table)
+            stack.append([up, up and v is not False, v is True])
+        elif stack:
+            up, _, taken = stack[-1]
+            v = None if kind == "else" else condition(expr, table)
+            stack[-1][1] = up and not taken and v is not False
+            stack[-1][2] = taken or v is True
+
+def issued(guest):
+    """{number: "file:line"} of the first use of every __NR_<name> in the guest library."""
+    hdrs = os.path.join(guest, "emulation", "include", "linux_premigration", "linux-syscalls")
+    with open(os.path.join(hdrs, "linux-x86_64.h")) as f:
+        table = {m.group(1): int(m.group(2)) for m in
+                 re.finditer(r"^#define\s+__NR_(\w+)\s+(\d+)", f.read(), re.M)}
+    out = {}
+    for root, dirs, files in os.walk(guest):
+        # The number tables themselves are not callers.
+        dirs[:] = sorted(d for d in dirs if os.path.join(root, d) != hdrs)
+        for name in sorted(files):
+            if not name.endswith((".c", ".h", ".S", ".s", ".cpp", ".m")):
+                continue
+            path = os.path.join(root, name)
+            with open(path, errors="replace") as f:
+                text = f.read()
+            for ln, line in live_lines(text, table):
+                for call in re.findall(r"\b__NR_(\w+)", line):
+                    # Names absent from the x86_64 table belong to other architectures.
+                    if call in table:
+                        out.setdefault(table[call], f"{os.path.relpath(path, guest)}:{ln}")
+    return out
+
+def check(src, guest):
+    have, _ = handled(src)
+    need = issued(guest)
+    missing = sorted(n for n in need if n not in have and n not in NOT_HANDLED)
+    stale = sorted(n for n in NOT_HANDLED if n in have or n not in need)
+    for n in missing:
+        print(f"linux-syscalls: {n} {TABLE.get(n, 'unknown')} is issued at {need[n]} "
+              "and mldr does not dispatch it")
+    for n in stale:
+        why = "is dispatched" if n in have else "is not issued by the guest"
+        print(f"linux-syscalls: NOT_HANDLED lists {n} {TABLE.get(n, 'unknown')}, which {why}")
+    ok = bool(need) and not missing and not stale
+    print(f"LINUX-SYSCALLS {'pass' if ok else 'FAIL'} issued={len(need)} "
+          f"dispatched={len(have & set(need))} not-handled={len(NOT_HANDLED)} "
+          f"missing={len(missing)} stale={len(stale)}")
+    return 0 if ok else 1
 
 def seen(logdir):
     cnt = collections.Counter(); chrome = set()
@@ -86,7 +208,11 @@ def main():
     ap.add_argument("--src", default=os.path.join(here, "..", "src/startup/mldr/freebsd_syscall_trap.c"))
     ap.add_argument("--logs", default="/opt/darling/build")
     ap.add_argument("--out", default=os.path.join(here, "linux-syscall-coverage.xml"))
+    ap.add_argument("--check", action="store_true")
+    ap.add_argument("--guest", default=os.path.join(here, "..", "src/external/xnu/darling/src/libsystem_kernel"))
     a = ap.parse_args()
+    if a.check:
+        sys.exit(check(a.src, a.guest))
     h, defs = handled(a.src)
     for n, v in defs.items(): TABLE.setdefault(v, n)
     cnt, chrome = seen(a.logs)

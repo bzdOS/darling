@@ -486,6 +486,13 @@ done
 if [ "$sd" = 0 ]; then echo "STAGED-DRIFT pass files=0"; else echo "STAGED-DRIFT fail files=$sd in:$sdf"; echo "STAGECHK FAIL staged-drift=FAIL"; stage_fail; fi
 # darling.toml vs its generated files (gen-from-schema.py --check): one line SCHEMA-DRIFT pass|FAIL; FAIL fails the gate.
 python3 "$HERE/gen-from-schema.py" --check --out "$DARLING_BUILD_DIR" || { echo "STAGECHK FAIL schema-drift=FAIL"; stage_fail; }
+# START_LINUX_SYSCALLS
+# Every Linux syscall number the guest library can issue is dispatched by mldr or listed with a reason
+# (linux-syscall-coverage.py --check, sources only): one line LINUX-SYSCALLS pass|FAIL; FAIL fails the gate.
+python3 "$HERE/linux-syscall-coverage.py" --check --src "$SRCD/src/startup/mldr/freebsd_syscall_trap.c" \
+	--guest "$SRCD/src/external/xnu/darling/src/libsystem_kernel" \
+	|| { echo "STAGECHK FAIL linux-syscalls=FAIL"; stage_fail; }
+# END_LINUX_SYSCALLS
 # One tree, one final build, nothing grows: keep-one-check.sh --clean-sockets first removes stale mldr sockets (dead pid, unheld, >5 min; line KEEP-ONE sockets ...), the check itself is read-only.
 # keepone is reported as exactly three outcomes (decision 22.11 19:14; the gate never applies, only --clean-sockets):
 #   pass             KEEP-ONE verdict=pass.
