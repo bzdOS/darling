@@ -1,0 +1,353 @@
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/network/duct.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/network/duct.h
+@@ -18,6 +18,16 @@
+ 	};
+ };
+ 
++// Room for any address the Linux ABI can return (struct sockaddr_storage).
++struct sockaddr_kernel
++{
++	unsigned short linux_family;
++	char data[126];
++};
++
++int sockaddr_copyout_from_linux(void* bsd_sockaddr, int* bsd_sockaddr_len,
++		const struct sockaddr_kernel* from, int from_len);
++
+ unsigned long sockaddr_fixup_size_from_bsd(const void* bsd_sockaddr, int bsd_sockaddr_len);
+ int sockaddr_fixup_from_bsd(struct sockaddr_fixup* out, const void* bsd_sockaddr, int bsd_sockaddr_len);
+ int sockaddr_fixup_from_linux(struct sockaddr_fixup* out, const void* linux_sockaddr, int linux_sockaddr_len);
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/network/duct.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/network/duct.c
+@@ -1,5 +1,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/helper/network/duct.h>
+ 
++#include <stddef.h>
++#include <sys/errno.h>
+ #include <sys/socket.h>
+ 
+ #include <darling/emulation/conversion/network/duct.h>
+@@ -63,3 +65,54 @@
+ 
+ 	return ret;
+ }
++
++/* START_SOCKADDR_COPYOUT */
++// XNU copyout_sa: write no more than the caller's buffer holds and report the full length.
++// The kernel's answer is converted in a buffer of our own, never in the caller's: the caller's
++// may be shorter than a sockaddr_un, and the conversion rewrites a whole one.
++int sockaddr_copyout_from_linux(void* bsd_sockaddr, int* bsd_sockaddr_len,
++		const struct sockaddr_kernel* from, int from_len)
++{
++	struct sockaddr_fixup fixed;
++	unsigned int room = *bsd_sockaddr_len;
++	int len = 0;
++
++	memset(&fixed, 0, sizeof(fixed));
++
++	if (from_len >= (int)sizeof(from->linux_family))
++	{
++		// the last byte stays zero: the path is handled as a C string
++		if (from_len > (int)sizeof(fixed) - 1)
++			from_len = sizeof(fixed) - 1;
++
++		if (from->linux_family == LINUX_PF_LOCAL
++				&& (from_len == sizeof(from->linux_family) || from->data[0] == '\0'))
++		{
++			// an unnamed socket has no path to translate; XNU answers with its sun_noname
++			len = sizeof(struct sockaddr);
++			fixed.bsd_length = len;
++			fixed.bsd_family = PF_LOCAL;
++		}
++		else
++		{
++			len = sockaddr_fixup_from_linux(&fixed, from, from_len);
++			if (len < 0)
++				return len;
++		}
++	}
++
++	if (room > (unsigned int)len)
++		room = len;
++
++	if (room != 0)
++	{
++		if (bsd_sockaddr == NULL)
++			return -EFAULT;
++
++		memcpy(bsd_sockaddr, &fixed, room);
++	}
++
++	*bsd_sockaddr_len = len;
++	return 0;
++}
++/* END_SOCKADDR_COPYOUT */
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/accept.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/accept.c
+@@ -1,5 +1,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/network/accept.h>
+ 
++#include <stddef.h>
++#include <sys/errno.h>
+ #include <sys/fcntl.h>
+ 
+ #include <darling/emulation/common/base.h>
+@@ -22,21 +24,34 @@
+ long sys_accept_nocancel(int fd, void* from, int* socklen)
+ {
+ 	int ret;
+-	struct sockaddr_fixup* fixed;
++	struct sockaddr_kernel addr = { 0 };
++	int addr_len = sizeof(addr);
++	void* name = from != NULL ? &addr : NULL;
++	int* name_len = from != NULL ? &addr_len : NULL;
++
++	// XNU reads the length before it accepts anything, and only if an address is wanted
++	if (from != NULL && socklen == NULL)
++		return -EFAULT;
+ 
+ #ifdef __NR_socketcall
+-	ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_ACCEPT, ((long[6]) { fd, from, socklen }));
++	ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_ACCEPT, ((long[6]) { fd, name, name_len }));
+ #else
+-	ret = LINUX_SYSCALL(__NR_accept, fd, from, socklen);
++	ret = LINUX_SYSCALL(__NR_accept, fd, name, name_len);
+ #endif
+ 
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);
+ 	else
+ 	{
+-		fixed = (struct sockaddr_fixup*) from;
+-		fixed->bsd_family = sfamily_linux_to_bsd(fixed->linux_family);
+-		fixed->bsd_length = *socklen;
++		if (from != NULL)
++		{
++			int status = sockaddr_copyout_from_linux(from, socklen, &addr, addr_len);
++			if (status < 0)
++			{
++				LINUX_SYSCALL(__NR_close, ret);
++				return status;
++			}
++		}
+ 
+ 		// on macOS (and BSD), accept-ed sockets inherit O_NONBLOCK
+ 		int parent_flags = sys_fcntl_nocancel(fd, F_GETFL, 0);
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/bind.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/bind.c
+@@ -1,5 +1,6 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/network/bind.h>
+ 
++#include <stddef.h>
+ #include <sys/errno.h>
+ #include <sys/socket.h>
+ 
+@@ -25,6 +26,10 @@
+ 	if (socklen > 512)
+ 		return -EINVAL;
+ 
++	// XNU getsockaddr: the length is checked first, then the copy from NULL fails
++	if (name == NULL)
++		return socklen < 2 ? -EINVAL : -EFAULT;
++
+ 	fixed = __builtin_alloca(sockaddr_fixup_size_from_bsd(name, socklen));
+ 	ret = socklen = sockaddr_fixup_from_bsd(fixed, name, socklen);
+ 	if (ret < 0)
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/connect.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/connect.c
+@@ -1,5 +1,6 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/network/connect.h>
+ 
++#include <stddef.h>
+ #include <sys/socket.h>
+ #include <sys/errno.h>
+ 
+@@ -32,6 +33,10 @@
+ 	if (socklen > 512)
+ 		return -EINVAL;
+ 
++	// XNU getsockaddr: the length is checked first, then the copy from NULL fails
++	if (name == NULL)
++		return socklen < 2 ? -EINVAL : -EFAULT;
++
+ 	fixed = __builtin_alloca(sockaddr_fixup_size_from_bsd(name, socklen));
+ 	ret = socklen = sockaddr_fixup_from_bsd(fixed, name, socklen);
+ 	if (ret < 0)
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/getpeername.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/getpeername.c
+@@ -1,5 +1,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/network/getpeername.h>
+ 
++#include <stddef.h>
++#include <sys/errno.h>
+ #include <sys/socket.h>
+ 
+ #include <darling/emulation/common/base.h>
+@@ -15,24 +17,22 @@
+ long sys_getpeername(int fd, void* asa, int* socklen)
+ {
+ 	int ret;
+-	struct sockaddr_fixup* fixed;
++	struct sockaddr_kernel addr = { 0 };
++	int addr_len = sizeof(addr);
+ 
+ #ifdef __NR_socketcall
+ 	ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_GETPEERNAME,
+-		((long[6]) { fd, asa, socklen }));
++		((long[6]) { fd, &addr, &addr_len }));
+ #else
+-	ret = LINUX_SYSCALL(__NR_getpeername, fd, asa, socklen);
++	ret = LINUX_SYSCALL(__NR_getpeername, fd, &addr, &addr_len);
+ #endif
+ 
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);
++	else if (socklen == NULL)
++		ret = -EFAULT;
+ 	else
+-	{
+-		fixed = (struct sockaddr_fixup*) asa;
+-		ret = *socklen = sockaddr_fixup_from_linux(fixed, asa, *socklen);
+-		if (ret > 0)
+-			ret = 0;
+-	}
++		ret = sockaddr_copyout_from_linux(asa, socklen, &addr, addr_len);
+ 
+ 	return ret;
+ }
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/getsockname.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/getsockname.c
+@@ -1,5 +1,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/network/getsockname.h>
+ 
++#include <stddef.h>
++#include <sys/errno.h>
+ #include <sys/socket.h>
+ 
+ #include <darling/emulation/common/base.h>
+@@ -15,24 +17,22 @@
+ long sys_getsockname(int fd, void* asa, int* socklen)
+ {
+ 	int ret;
+-	struct sockaddr_fixup* fixed;
++	struct sockaddr_kernel addr = { 0 };
++	int addr_len = sizeof(addr);
+ 
+ #ifdef __NR_socketcall
+ 	ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_GETSOCKNAME,
+-			((long[6]) { fd, asa, socklen }));
++			((long[6]) { fd, &addr, &addr_len }));
+ #else
+-	ret = LINUX_SYSCALL(__NR_getsockname, fd, asa, socklen);
++	ret = LINUX_SYSCALL(__NR_getsockname, fd, &addr, &addr_len);
+ #endif
+ 
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);
++	else if (socklen == NULL)
++		ret = -EFAULT;
+ 	else
+-	{
+-		fixed = (struct sockaddr_fixup*) asa;
+-		ret = *socklen = sockaddr_fixup_from_linux(fixed, asa, *socklen);
+-		if (ret > 0)
+-			ret = 0;
+-	}
++		ret = sockaddr_copyout_from_linux(asa, socklen, &addr, addr_len);
+ 
+ 	return ret;
+ }
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/recvfrom.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/recvfrom.c
+@@ -23,24 +23,29 @@
+ 		int flags, void* from, int* socklen)
+ {
+ 	int ret, linux_flags;
+-	struct sockaddr_fixup* fixed;
++	struct sockaddr_kernel addr = { 0 };
++	int addr_len = sizeof(addr);
++	// XNU writes an address only into a buffer with room; a NULL length means there is none
++	int want_name = from != NULL && socklen != NULL && *socklen != 0;
++	void* name = want_name ? &addr : NULL;
++	int* name_len = want_name ? &addr_len : NULL;
+ 
+ 	linux_flags = msgflags_bsd_to_linux(flags);
+ 
+ #ifdef __NR_socketcall
+ 	ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_RECVFROM, ((long[6]) { fd, buf, len,
+-			flags, from, socklen }));
++			flags, name, name_len }));
+ #else
+-	ret = LINUX_SYSCALL(__NR_recvfrom, fd, buf, len, flags, from, socklen);
++	ret = LINUX_SYSCALL(__NR_recvfrom, fd, buf, len, flags, name, name_len);
+ #endif
+ 
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);
+-	else if (from != NULL)
++	else if (want_name)
+ 	{
+-		fixed = (struct sockaddr_fixup*) from;
+-		if ((*socklen = sockaddr_fixup_from_linux(fixed, from, *socklen)) < 0)
+-			ret = *socklen;
++		int status = sockaddr_copyout_from_linux(from, socklen, &addr, addr_len);
++		if (status < 0)
++			ret = status;
+ 	}
+ 
+ 	return ret;
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/recvmsg.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/recvmsg.c
+@@ -28,9 +28,12 @@
+ 	int ret, linux_flags;
+ 	struct linux_msghdr lmsg;
+ 	struct linux_cmsghdr* lchdr = NULL;
++	struct sockaddr_kernel addr = { 0 };
++	// XNU writes an address only into a buffer that exists and has room
++	int want_name = msg->msg_name != NULL && msg->msg_namelen != 0;
+ 
+-	lmsg.msg_name = msg->msg_name;
+-	lmsg.msg_namelen = msg->msg_namelen;
++	lmsg.msg_name = want_name ? (void*)&addr : NULL;
++	lmsg.msg_namelen = want_name ? sizeof(addr) : 0;
+ 	lmsg.msg_iov = msg->msg_iov;
+ 	lmsg.msg_iovlen = msg->msg_iovlen;
+ 
+@@ -110,10 +113,15 @@
+ 			}
+ 		}
+ 
+-		struct sockaddr_fixup* saddr = (struct sockaddr_fixup*) lmsg.msg_name;
+-		if (saddr != NULL && lmsg.msg_namelen > 0)
+-			saddr->bsd_family = sfamily_linux_to_bsd(saddr->linux_family);
+-		msg->msg_namelen = lmsg.msg_namelen;
++		if (want_name)
++		{
++			int name_len = msg->msg_namelen;
++			int status = sockaddr_copyout_from_linux(msg->msg_name, &name_len, &addr, lmsg.msg_namelen);
++			if (status < 0)
++				ret = status;
++			else
++				msg->msg_namelen = name_len;
++		}
+ 	}
+ 
+ 	if (lchdr != NULL)
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/sendmsg.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/sendmsg.c
+@@ -33,12 +33,13 @@
+ 		saddr->linux_family = sfamily_bsd_to_linux(saddr->bsd_family);
+ 		lmsg.msg_name = saddr;
+ 	}
+-	else if (msg->msg_namelen == 0)
++	else
+ 	{
+ 		lmsg.msg_name = NULL;
+ 	}
+ 
+-	lmsg.msg_namelen = msg->msg_namelen;
++	// XNU ignores the length of an address that is not there
++	lmsg.msg_namelen = lmsg.msg_name != NULL ? msg->msg_namelen : 0;
+ 	lmsg.msg_iov = msg->msg_iov;
+ 	lmsg.msg_iovlen = msg->msg_iovlen;
+ 
