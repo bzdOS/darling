@@ -17,6 +17,8 @@ rebuilds such an image from its own export list and load commands:
     dlsym(RTLD_DEFAULT) or flat bind finds it before the framework) exports no name that a hand written behaviour
     (stub-frameworks/behaviors/<image>/*.c) of a SHADOW_FROM image defines: the single implementation lives in the behaviour,
     and no name that a REAL_FRAMEWORKS image exports: the framework is built from its sources;
+  * an image that re-exports a REAL_FRAMEWORKS image exports none of its names, functions included: its own
+    copy is what a two level bind to the wrapper would get instead of the framework;
   * everything else stays a function (`xorl %eax,%eax; ret`).
 Install name, versions, re-exports and dependencies are kept. An image with nothing
 to fix is left alone. With --install the old file is copied to
@@ -89,9 +91,11 @@ INJECTED = ("darling-extras.dylib",)
 # behaviour directories whose names an injected image must not shadow. Widen the list one image at a time, once the framework
 # that carries the behaviour is known to be loaded wherever the injected image is (a name left out of both has no provider).
 SHADOW_FROM = ("CoreText", "CoreTextExtras.dylib")
-# frameworks built from their sources. A return-zero copy of their names in an injected image answers a lookup by name
-# before the framework does. Every consumer must reach them by a two level bind or through the loaded framework.
-REAL_FRAMEWORKS = tuple("/System/Library/Frameworks/%s.framework/Versions/A/%s" % (n, n) for n in ("IOSurface", "CoreVideo"))
+# frameworks built from their sources. A return-zero copy of their names answers in place of the framework: from an
+# injected image a lookup by name finds it first, from a wrapper that re-exports the framework a two level bind does.
+# Neither exports such a name; every consumer reaches it by a two level bind or through the loaded framework.
+REAL_FRAMEWORKS = tuple("/System/Library/Frameworks/%s.framework/Versions/A/%s" % (n, n)
+                        for n in ("IOSurface", "CoreVideo", "QuartzCore"))
 BEHAVIORS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stub-frameworks", "behaviors")
 
 
@@ -206,6 +210,13 @@ def main():
         for p in provs:
             if p not in pcache:
                 pcache[p] = exports(p)
+        # START_REAL_FRAMEWORK_OWNS
+        # an image that re-exports a framework built from its sources has none of its names of its own
+        owned_by_real = set()
+        for k, n in info["deps"]:
+            if k == "LC_REEXPORT_DYLIB" and n in REAL_FRAMEWORKS and ov + n in pcache:
+                owned_by_real |= set(pcache[ov + n])
+        # END_REAL_FRAMEWORK_OWNS
         funcs, datas, drop = [], [], []
         for n, (sg, sn) in sorted(ex.items()):
             if R.OBJC.match(n) and re.match(r"_OBJC_(CLASS|METACLASS)_", n):
@@ -213,9 +224,9 @@ def main():
             if n == "__objc_empty_cache":
                 continue  # re-emitted (hidden) with the classes
             text = (sg, sn) == ("__TEXT", "__text")
-            if any(n in pcache[p] and (pcache[p][n][0].startswith("__DATA") or
-                                      pcache[p][n] == ("__TEXT", "__const")) for p in provs):
-                drop.append(n)   # a real provider has the object: do not shadow it
+            if n in owned_by_real or any(n in pcache[p] and (pcache[p][n][0].startswith("__DATA") or
+                                         pcache[p][n] == ("__TEXT", "__const")) for p in provs):
+                drop.append(n)   # a real provider has it: do not shadow it
             elif not text:
                 datas.append(n)
             elif R.is_known_data(n) or n in datalist:

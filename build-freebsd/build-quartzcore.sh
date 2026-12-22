@@ -60,10 +60,9 @@ QC_FLAGS="${QC_FLAGS} -include math.h -include stdlib.h -include CoreFoundation/
 
 # START_QUARTZCORE_SOURCES
 # The CMakeLists.txt list, less the two Metal files (no Metal in this tree), CAWindowOpenGLContext.m (CGLRetainContext
-# does not exist; only the X11 and Win32 backends use the class) and four classes that QuartzCoreExtras also defines.
-# QuartzCoreExtras answers nil from +alloc for CAContext, CALayerHost, CAShapeLayer and CATransformLayer, and two
-# images must not give one class name two behaviours (the runtime picks one of them by name), so this image carries
-# the same nil classes instead of the cocotron ones.
+# does not exist; only the X11 and Win32 backends use the class) and CAContext, CALayerHost, CAShapeLayer and
+# CATransformLayer: nothing here can present them, so the classes of ${STUBS} stand in (+alloc answers nil).
+# QuartzCoreExtras has no copy of its own, it re-exports this image.
 extract_sources QuartzCore_sources "${QC}/CMakeLists.txt" |
 	grep -v -E '^(CAMetalLayer\.mm|CAMetalDrawable\.mm|CAWindowOpenGLContext\.m)$' |
 	grep -v -E '^(CAContext|CALayerHost|CAShapeLayer|CATransformLayer)\.m$' > "${BUILD}/sources.txt"
@@ -103,5 +102,14 @@ if [ "${1:-}" = "--install" ]; then
 	if [ -d "${DARLING_BUILD_DIR}/stub-data" ]; then
 		cp "${BUILD}/QuartzCore" "${DARLING_BUILD_DIR}/stub-data/QuartzCore"
 	fi
+	# START_QUARTZCORE_EXTRAS_DATA_PASS
+	# Contract: the wrapper has no name that the framework has. The data pass re-emits it against the QuartzCore
+	# just installed: a copy left behind is what a binary bound to the wrapper gets instead of the framework.
+	# The work directory is the one the stage gate compares the installed image against.
+	if [ -f "${OVERLAY}/usr/lib/QuartzCoreExtras.dylib" ]; then
+		python3 "${SRC}/build-freebsd/rebuild-stub-data.py" --overlay "${OVERLAY}" \
+			--work "${DARLING_BUILD_DIR}/stub-data" --install "${OVERLAY}/usr/lib/QuartzCoreExtras.dylib"
+	fi
+	# END_QUARTZCORE_EXTRAS_DATA_PASS
 	echo "Installed: ${OVERLAY}/${FW}"
 fi

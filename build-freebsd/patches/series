@@ -306,6 +306,9 @@ cocotron cocotron-quartzcore-layer-software-render.patch
 # cocotron-appkit-software-layers.patch: composite layer trees into the window where there is no GL
 # subwindow. Applies after cocotron-quartzcore-layer-software-render.patch.
 cocotron cocotron-appkit-software-layers.patch
+# cocotron-quartzcore-layer-lifetimes.patch: a layer kept a pointer to a released context, transaction groups
+# leaked, a shown surface was not marked in use. Applies after cocotron-appkit-software-layers.patch.
+cocotron cocotron-quartzcore-layer-lifetimes.patch
 # cocotron-wayland-buffer-fd.patch: a window buffer without a file closed descriptor 0.
 cocotron cocotron-wayland-buffer-fd.patch
 # cocotron-wayland-window-abstract-methods.patch: CGWindow methods the Wayland window left to raise.

@@ -1,21 +1,14 @@
-/* darling-extras behaviour: the CALayer / CALayerContext selectors the Chrome framework sends and the QuartzCore stub does not answer.
- * Measured as OBJC-FWD-MISS in every run of the fix25 series: +[CALayer layer] (inherited by +[NSViewBackingLayer layer]),
- * -[CALayer setAnchorPoint:], -[CALayer setAutoresizingMask:], -[CALayer setGeometryFlipped:],
- * -[CALayerContext setLayer:], -[CALayerContext setSubwindow:].
+/* darling-extras behaviour: CALayer / CALayerContext selectors the Chrome framework sends, for a QuartzCore that lacks them.
+ * Measured as OBJC-FWD-MISS against a stand-in QuartzCore of empty classes: +[CALayer layer] (inherited by
+ * +[NSViewBackingLayer layer]), -[CALayer setAnchorPoint:], -[CALayer setAutoresizingMask:],
+ * -[CALayer setGeometryFlipped:], -[CALayerContext setLayer:], -[CALayerContext setSubwindow:].
  *
- * The QuartzCore image of the overlay has no generator source in this tree (the stub is hand written: -[CALayer delegate],
- * +[CATransaction begin] ...), and its classes carry no room for new ivars, so each value is kept with an associated object
- * on the receiver, as catransaction.c adds its methods once QuartzCore is mapped (add-image retry).
- *
- * Taken from the cocotron QuartzCore sources (src/external/cocotron/QuartzCore):
- *   CALayer.m:85    -setAnchorPoint: stores the point; the default of a new layer is (0.5, 0.5) (CALayer.m:224);
- *   CALayerContext.m:53 -setLayer: keeps the layer retained and releases the previous one (here: the RETAIN association);
- *   CALayerContext.m:62 -setSubwindow: keeps the subwindow retained and releases the previous one (same).
- * Not taken: the context hand-off (_setContext:, the renderer, CGL window, show, setFrame:), which needs the cocotron
- * CARenderer / CGL stack that the stub does not link.
- * Written new: +layer (cocotron has none; an initialised instance with the default anchor), -setAutoresizingMask:,
- * -setGeometryFlipped: (not in cocotron either).
- * An existing method of the same name in the image is left alone (class_addMethod does not replace). */
+ * A QuartzCore built from the cocotron sources (build-quartzcore.sh) has methods of its own and they win:
+ * class_addMethod does not replace, so what follows answers only where the loaded image has no method of that name.
+ * The values are kept with associated objects on the receiver (the classes of such a stand-in have no room for new
+ * ivars), and the methods are added once QuartzCore is mapped (add-image retry, as in catransaction.c). There is no
+ * rendering behind them: the context hand-off (_setContext:, the renderer, show) belongs to the real framework.
+ */
 /* START_CALAYER_FILL */
 #include "../objc-proto.h"
 struct qc_point { double x, y; };
@@ -134,7 +127,7 @@ static void layer_set_bgcolor(id self, SEL cmd, void *color)
  * Contract: -[CALayer removeFromSuperlayer] takes the receiver out of its superlayer's
  * sublayer array (the same associations -addSublayer: fills: key_sublayers on the parent,
  * key_superlayer on the child) and clears the child's superlayer. Measured as
- * OBJC-FWD-MISS -[CALayer removeFromSuperlayer] in the r46g22 canon (stub had no method). */
+ * OBJC-FWD-MISS -[CALayer removeFromSuperlayer] with a stand-in that had no such method. */
 static void layer_remove_from_superlayer(id self, SEL cmd)
 {
     id parent = objc_getAssociatedObject(self, &key_superlayer);
@@ -152,8 +145,8 @@ static void layer_remove_from_superlayer(id self, SEL cmd)
 
 /* START_CALAYERCONTEXT_FRAME
  * Contract: -[CALayerContext setFrame:] / -[CALayerContext frame] round-trip one CGRect.
- * The stub class carries no room for new ivars here, so the value is boxed in an NSValue and
- * kept on the receiver. Measured as OBJC-FWD-MISS -[CALayerContext setFrame:] in r46g22. */
+ * A stand-in class has no room for new ivars, so the value is boxed in an NSValue and kept on the
+ * receiver. Measured as OBJC-FWD-MISS -[CALayerContext setFrame:] with such a stand-in. */
 static void context_set_frame(id self, SEL cmd, struct qc_rect r)
 {
     id v = MSG(id, id, SEL, const void *, const char *)(objc_getClass("NSValue"), sel_registerName("valueWithBytes:objCType:"), &r, "{CGRect={CGPoint=dd}{CGSize=dd}}");

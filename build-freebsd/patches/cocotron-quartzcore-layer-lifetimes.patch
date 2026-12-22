@@ -1,0 +1,232 @@
+QuartzCore: lifetimes of hosted layers, transaction groups and surface contents
+
+A layer does not retain its context and kept the pointer after the context was released, so the
+next change of the layer sent a message to freed memory. A context now takes the pointer back from
+its layer tree before it lets go of it (-dealloc and -setLayer:), and NSView no longer creates a
+second context over the first one.
+
++[CATransaction begin] and the implicit group kept the reference they had already handed to the
+stack, and a group did not release its values.
+
+A layer that shows an IOSurface holds a use count of it, so that the owner of the surface can tell
+that it is on screen.
+
+CATransform3DMakeTranslation had no implementation in the framework.
+
+diff --git a/AppKit/NSView.m b/AppKit/NSView.m
+index 0f765b9b4..04693b77a 100644
+--- a/AppKit/NSView.m
++++ b/AppKit/NSView.m
+@@ -1902,12 +1902,19 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+ }
+ 
+ - (void) _createLayerContextIfNeeded {
+-    if ([_superview layer] == nil) {
+-        _layerContext = [[CALayerContext alloc] initWithFrame: [self frame]];
++    if ([_superview layer] != nil)
++        return;
++
++    // a view keeps one context: -_setWindow: moves its subwindow, a new layer is handed to it
++    if (_layerContext != nil) {
+         [_layerContext setLayer: _layer];
+-        if (_window) {
+-            [_layerContext setSubwindow: [_window _createSubWindowWithFrame: [self frame]]];
+-        }
++        return;
++    }
++
++    _layerContext = [[CALayerContext alloc] initWithFrame: [self frame]];
++    [_layerContext setLayer: _layer];
++    if (_window) {
++        [_layerContext setSubwindow: [_window _createSubWindowWithFrame: [self frame]]];
+     }
+ }
+ 
+@@ -2019,6 +2026,9 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+             [_layer release];
+             _layer = value;
+             [_layer _setDisplayObserver: self];
++            // the view at the root of a layer tree presents it through its own context
++            if ([_superview layer] == nil)
++                [_layerContext setLayer: _layer];
+         }
+ 
+         [_subviews
+diff --git a/QuartzCore/CALayer.m b/QuartzCore/CALayer.m
+index 184d0aed8..6b811bf2c 100644
+--- a/QuartzCore/CALayer.m
++++ b/QuartzCore/CALayer.m
+@@ -205,6 +205,20 @@ static CGRect contentsDestination(NSString *gravity, CGRect bounds, CGSize size,
+ }
+ // END_CALAYER_CONTENTS_IMAGE
+ 
++// START_CALAYER_SURFACE_USE
++// A surface shown by a layer counts as in use, so that whoever fills a pool of surfaces, in this
++// process or another one, does not draw into the frame on screen.
++static void useSurfaceContents(id contents, BOOL use) {
++    if (contents == nil || CFGetTypeID(contents) != IOSurfaceGetTypeID())
++        return;
++
++    if (use)
++        IOSurfaceIncrementUseCount((IOSurfaceRef) contents);
++    else
++        IOSurfaceDecrementUseCount((IOSurfaceRef) contents);
++}
++// END_CALAYER_SURFACE_USE
++
+ // The 2D affine part of a layer transform.
+ static CGAffineTransform affineTransform(CATransform3D t) {
+     return CGAffineTransformMake(t.m11, t.m12, t.m21, t.m22, t.m41, t.m42);
+@@ -240,7 +254,8 @@ static CGAffineTransform affineTransform(CATransform3D t) {
+ 
+ - (void) _setContext: (CALayerContext *) context {
+     if (_context != context) {
+-        [_context deleteTextureId: _textureId];
++        if (_textureId != nil)
++            [_context deleteTextureId: _textureId];
+         [_textureId release];
+         _textureId = nil;
+     }
+@@ -250,6 +265,24 @@ static CGAffineTransform affineTransform(CATransform3D t) {
+                                 withObject: context];
+ }
+ 
++// START_CALAYER_CONTEXT_DETACH
++// A layer does not retain its context and can outlive it: a hosted layer that its owner keeps, or one
++// that moved under another root. So a context takes its pointer back from the whole tree before it
++// goes away or takes another layer. A layer that another context has taken over keeps that one.
++- (void) _detachContext: (CALayerContext *) context {
++    if (_context == context) {
++        if (_textureId != nil)
++            [_context deleteTextureId: _textureId];
++        [_textureId release];
++        _textureId = nil;
++        _context = nil;
++    }
++
++    for (CALayer *child in _sublayers)
++        [child _detachContext: context];
++}
++// END_CALAYER_CONTEXT_DETACH
++
+ - (CALayer *) superlayer {
+     return _superlayer;
+ }
+@@ -451,6 +484,8 @@ static void autoresizeSpan(CGFloat *origin, CGFloat *size, CGFloat delta,
+ 
+ - (void) setContents: (id) value {
+     value = [value retain];
++    useSurfaceContents(value, YES);
++    useSurfaceContents(_contents, NO);
+     [_contents release];
+     _contents = value;
+     [self _didChange];
+@@ -639,6 +674,7 @@ static void autoresizeSpan(CGFloat *origin, CGFloat *size, CGFloat delta,
+     for (CALayer *child in _sublayers)
+         child->_superlayer = nil;
+     [_sublayers release];
++    useSurfaceContents(_contents, NO);
+     [_contents release];
+     CGColorRelease(_backgroundColor);
+     [_contentsGravity release];
+diff --git a/QuartzCore/CALayerContext.m b/QuartzCore/CALayerContext.m
+index 63900e808..18514fbda 100644
+--- a/QuartzCore/CALayerContext.m
++++ b/QuartzCore/CALayerContext.m
+@@ -59,6 +59,7 @@
+     if (_cglWindow != NULL)
+         CGLDestroyWindow(_cglWindow);
+     [_subwindow release];
++    [_layer _detachContext: self];
+     [_layer release];
+     [super dealloc];
+ }
+@@ -70,6 +71,8 @@
+ 
+ - (void) setLayer: (CALayer *) layer {
+     layer = [layer retain];
++    if (layer != _layer)
++        [_layer _detachContext: self];
+     [_layer release];
+     _layer = layer;
+ 
+diff --git a/QuartzCore/CALayerInternal.h b/QuartzCore/CALayerInternal.h
+index 5ad375f80..01c47a288 100644
+--- a/QuartzCore/CALayerInternal.h
++++ b/QuartzCore/CALayerInternal.h
+@@ -21,6 +21,7 @@
+ 
+ @interface CALayer (Internal)
+ - (void) _setContext: (CALayerContext *) context;
++- (void) _detachContext: (CALayerContext *) context;
+ - (NSNumber *) _textureId;
+ - (void) _setTextureId: (NSNumber *) value;
+ @end
+diff --git a/QuartzCore/CATransaction.m b/QuartzCore/CATransaction.m
+index 5f7998b9f..08c2de4f1 100644
+--- a/QuartzCore/CATransaction.m
++++ b/QuartzCore/CATransaction.m
+@@ -42,6 +42,7 @@ static CATransactionGroup *createImplicitTransactionGroupIfNeeded() {
+         check = [[CATransactionGroup alloc] init];
+ 
+         [transactionStack() addObject: check];
++        [check release];
+         [[NSRunLoop currentRunLoop]
+                 performSelector: @selector(commit)
+                          target: [CATransaction class]
+@@ -99,6 +100,7 @@ static CATransactionGroup *createImplicitTransactionGroupIfNeeded() {
+     CATransactionGroup *group = [[CATransactionGroup alloc] init];
+ 
+     [transactionStack() addObject: group];
++    [group release];
+ }
+ 
+ + (void) commit {
+diff --git a/QuartzCore/CATransactionGroup.m b/QuartzCore/CATransactionGroup.m
+index 5a060cc34..4676535f4 100644
+--- a/QuartzCore/CATransactionGroup.m
++++ b/QuartzCore/CATransactionGroup.m
+@@ -16,6 +16,11 @@
+     return self;
+ }
+ 
++- (void) dealloc {
++    [_values release];
++    [super dealloc];
++}
++
+ - valueForKey: (NSString *) key {
+     return [_values objectForKey: key];
+ }
+diff --git a/QuartzCore/CATransform3D.m b/QuartzCore/CATransform3D.m
+index 32c5f4198..7e9092d80 100644
+--- a/QuartzCore/CATransform3D.m
++++ b/QuartzCore/CATransform3D.m
+@@ -1,4 +1,14 @@
+ #import <QuartzCore/CATransform3D.h>
+ 
+ const CATransform3D CATransform3DIdentity = {1, 0, 0, 0, 0, 1, 0, 0,
+-                                             0, 0, 1, 0, 0, 0, 0, 1};
+\ No newline at end of file
++                                             0, 0, 1, 0, 0, 0, 0, 1};
++
++CATransform3D CATransform3DMakeTranslation(CGFloat tx, CGFloat ty, CGFloat tz) {
++    CATransform3D result = CATransform3DIdentity;
++
++    result.m41 = tx;
++    result.m42 = ty;
++    result.m43 = tz;
++
++    return result;
++}
+diff --git a/QuartzCore/include/QuartzCore/CATransform3D.h b/QuartzCore/include/QuartzCore/CATransform3D.h
+index 29df93bba..1f1ff1cf8 100644
+--- a/QuartzCore/include/QuartzCore/CATransform3D.h
++++ b/QuartzCore/include/QuartzCore/CATransform3D.h
+@@ -9,3 +9,6 @@ typedef struct {
+ } CATransform3D;
+ 
+ CA_EXPORT const CATransform3D CATransform3DIdentity;
++
++CA_EXPORT CATransform3D CATransform3DMakeTranslation(CGFloat tx, CGFloat ty,
++                                                     CGFloat tz);
