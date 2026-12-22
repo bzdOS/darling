@@ -172,6 +172,15 @@ DATA_VALUES = {
 }
 DEF_INSTALL = "/usr/lib/suppl.dylib"
 
+# START_REEXPORT_GUARD
+# The suppl wrapper's REEXPORTS set (build-suppl-stubs.sh) must make these symbols
+# reachable for two-level binds that name suppl. The wrapper must export itself.
+REQUIRED_SUPPL_REEXPORTS = [
+    "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics",
+    "/usr/lib/CoreGraphicsExtras.dylib",
+]
+# END_REEXPORT_GUARD
+
 # The dylibs build-suppl-stubs.sh re-exports from the supplement: every image that
 # libSystem.B.dylib itself re-exports (see closure_providers). The framework binds
 # many imports (mmap, munmap, vm_allocate, getpid, malloc, pthread_*, dispatch_*,
@@ -223,6 +232,7 @@ def dylib_exports(path):
             if len(f) > 1 and (f[0].startswith("0x") or f[0] == "[re-export]"):
                 defined.add(f[1])
     return defined
+
 
 
 if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--providers":
@@ -317,6 +327,13 @@ def main():
     print(f"    -install_name {install} -current_version 1.0.0 \\")
     print(f"    -compatibility_version 1.0.0 -o {dst}.dylib {dst}.o")
 
+
+# START_REEXPORT_GUARD_CLI
+if __name__ == "__main__" and len(sys.argv) == 2 and sys.argv[1] == "--required-reexports":
+    # build-suppl-stubs.sh: print the required re-export install names (one per line)
+    print("\n".join(REQUIRED_SUPPL_REEXPORTS))
+    sys.exit(0)
+# END_REEXPORT_GUARD_CLI
 
 if __name__ == "__main__":
     main()

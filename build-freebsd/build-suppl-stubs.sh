@@ -74,15 +74,30 @@ for pair in "suppl:/usr/lib/supl.dylib" "cg-supl:/usr/lib/suppl.dylib"; do
     REEXPORTS=""
     # cg-supl: CoreFoundation first, so the CFString isa binds to it (not to a provider that also lists it)
     [ "$name" = cg-supl ] && REEXPORTS=" -reexport_library $CFW"
-    # CoreGraphics: _CGColorCreateCopyByMatchingToColorSpace is not stubbed here any
-    # more (gen-cg-supl.py skips it) because CoreGraphics implements it; the CFT's
-    # import is two-level and names this image, so the name must stay reachable
-    # through a re-export or dyld fails the load with "Symbol not found".
+    # START_REEXPORTS
+    # CoreGraphics: suppl re-exports it so CoreGraphics symbols stay reachable.
+    # NOTE: _CGColorCreateCopyByMatchingToColorSpace is NOT in CoreGraphics.framework;
+    # it lives in CoreGraphicsExtras.dylib (see below). Re-exporting CoreGraphics
+    # alone is insufficient; CoreGraphicsExtras must also be re-exported.
     REEXPORTS="${REEXPORTS} -reexport_library ${OVERLAY}/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"
+    # CoreGraphicsExtras: _CGColorCreateCopyByMatchingToColorSpace lives here (not in
+    # CoreGraphics.framework), so the wrapper must re-export it too (law: the
+    # wrapper must export itself).
+    REEXPORTS="${REEXPORTS} -reexport_library ${OVERLAY}/usr/lib/CoreGraphicsExtras.dylib"
     for prov in $(python3 "${SRC}/build-freebsd/gen-cg-supl.py" --providers "${OVERLAY}"); do
         REEXPORTS="${REEXPORTS} -reexport_library ${prov}"
     done
     [ "$name" = cg-supl ] || for x in $(echo "$EXTRA" | tr : " "); do REEXPORTS="${REEXPORTS} -reexport_library ${x}"; done
+    # START_REEXPORT_GUARD
+    # Guard the whole REEXPORTS set: required install names must be present.
+    for _req in $(python3 "${SRC}/build-freebsd/gen-cg-supl.py" --required-reexports); do
+        case "$REEXPORTS" in
+            *" -reexport_library ${OVERLAY}${_req}"*) ;;
+            *) echo "FATAL: suppl REEXPORTS missing required ${_req}" >&2; exit 1 ;;
+        esac
+    done
+    # END_REEXPORT_GUARD
+    # END_REEXPORTS
     NEEDCF="-needed_library $CFW"
     [ "$name" = cg-supl ] && NEEDCF=""
     # Set compatibility/current versions past Chrome's gate; 0.0.0 was the
