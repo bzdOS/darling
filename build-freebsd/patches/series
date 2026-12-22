@@ -204,3 +204,8 @@ darlingserver darlingserver-push-reply-bytes.patch
 # and each detach sent SIGCHLD to its guest parent. The memory file of the process is used instead; ptrace stays
 # as the logged fallback when that file is not available. Applies after darlingserver-push-reply-bytes.patch.
 darlingserver darlingserver-guest-memory.patch
+# xnu-dserver-rpc-push-reply-bytes.patch: push_reply passed the server the address of the reply buffer
+# and ignored the result of the acknowledgement read; when that read returned early, the buffer was
+# reused before the server copied it and the reused bytes went out as the reply. The reply bytes now
+# travel in the datagram and the read is retried on EINTR.
+xnu xnu-dserver-rpc-push-reply-bytes.patch

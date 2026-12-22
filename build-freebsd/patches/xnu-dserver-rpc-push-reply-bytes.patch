@@ -1,0 +1,59 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/resources/dserver-rpc-defs.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/resources/dserver-rpc-defs.c
+index 4411e9aa..91c0d3eb 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/resources/dserver-rpc-defs.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/resources/dserver-rpc-defs.c
+@@ -25,17 +25,20 @@ void __dserver_rpc_hooks_push_reply(int socket, const dserver_rpc_hooks_msghdr_t
+ 		.reply = reply->msg_iov->iov_base,
+ 		.reply_size = size,
+ 	};
+-	dserver_rpc_hooks_iovec_t call_data = {
+-		.iov_base = &call,
+-		.iov_len = sizeof(call),
++	/* START_PUSH_REPLY_BYTES */
++	// the reply bytes travel with the call: the server must not depend on this buffer still being intact later
++	dserver_rpc_hooks_iovec_t call_data[2] = {
++		{ .iov_base = &call, .iov_len = sizeof(call) },
++		{ .iov_base = reply->msg_iov->iov_base, .iov_len = size },
+ 	};
++	/* END_PUSH_REPLY_BYTES */
+ 	char controlbuf[DSERVER_RPC_HOOKS_CMSG_SPACE(sizeof(int) * (DSERVER_RPC_REPLY_MAX_FD_COUNT + 1))];
+ 	size_t fd_count = ((reply->msg_control && reply->msg_controllen >= sizeof(dserver_rpc_hooks_cmsghdr_t)) ? (((dserver_rpc_hooks_cmsghdr_t*)reply->msg_control)->cmsg_len - LINUX_CMSG_ALIGN(sizeof(dserver_rpc_hooks_cmsghdr_t))) : 0) / sizeof(int);
+ 	dserver_rpc_hooks_msghdr_t callmsg = {
+ 		.msg_name = dserver_rpc_hooks_get_server_address(),
+ 		.msg_namelen = dserver_rpc_hooks_get_server_address_length(),
+-		.msg_iov = &call_data,
+-		.msg_iovlen = 1,
++		.msg_iov = call_data,
++		.msg_iovlen = 2,
+ 		.msg_control = controlbuf,
+ 		.msg_controllen = DSERVER_RPC_HOOKS_CMSG_LEN(sizeof(int) * (fd_count + 1)),
+ 	};
+@@ -68,16 +71,24 @@ void __dserver_rpc_hooks_push_reply(int socket, const dserver_rpc_hooks_msghdr_t
+ 		__simple_abort_note("rpc_hooks_push_reply_send", long_status);
+ 	}
+ 
+-	if (long_status != sizeof(call)) {
+-		dserver_rpc_hooks_printf("*** %d:%d: %s: BAD SEND LENGTH: %ld (expected %zu) ***\n", dserver_rpc_hooks_get_pid(), dserver_rpc_hooks_get_tid(), __func__, long_status, sizeof(call));
++	if (long_status != sizeof(call) + size) {
++		dserver_rpc_hooks_printf("*** %d:%d: %s: BAD SEND LENGTH: %ld (expected %zu) ***\n", dserver_rpc_hooks_get_pid(), dserver_rpc_hooks_get_tid(), __func__, long_status, sizeof(call) + size);
+ 		__simple_abort_note("rpc_hooks_push_reply_len", long_status);
+ 	}
+ 
+ 	// close the write end
+ 	close_internal(pipe_ends[1]);
+ 
+-	// and wait for a byte from the server
+-	sys_read_nocancel(pipe_ends[0], &tmp, sizeof(tmp));
++	/* START_PUSH_REPLY_ACK */
++	// wait for a byte from the server, so that it has taken the reply before the next call is made
++	do {
++		long_status = sys_read_nocancel(pipe_ends[0], &tmp, sizeof(tmp));
++	} while (long_status == -LINUX_EINTR); // EINTR has the same number in the BSD errno the helper returns
++
++	if (long_status != sizeof(tmp)) {
++		dserver_rpc_hooks_printf("*** %d:%d: %s: BAD ACK: %ld ***\n", dserver_rpc_hooks_get_pid(), dserver_rpc_hooks_get_tid(), __func__, long_status);
++	}
++	/* END_PUSH_REPLY_ACK */
+ 
+ 	close_internal(pipe_ends[0]);
+ }
