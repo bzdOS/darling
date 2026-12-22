@@ -1,0 +1,25 @@
+delay() slept where XNU spins. clear_wait_internal() calls it between two attempts to take a waitq lock, on a thread
+that is still linked on that waitq. The sleep asserted a second wait on the same thread: panic "thread already waiting
+on", or, when the waker came first, the timeout of the sleep replaced the result of the finished wait (kr=0x31).
+Reproduced by tests/src/s2c-reply-match-probe.c (S2CR_MODE=suspend and signal).
+
+diff --git a/duct-tape/src/stubs.c b/duct-tape/src/stubs.c
+index 358c902..bcfaf11 100644
+--- a/duct-tape/src/stubs.c
++++ b/duct-tape/src/stubs.c
+@@ -139,9 +139,14 @@ boolean_t ml_set_interrupts_enabled(boolean_t enable) {
+ 	return TRUE;
+ };
+ 
++/* START_DELAY_SPINS */
++// delay() is the backoff of XNU's lock retry loops, and clear_wait_internal() reaches it on a thread that is still
++// linked on the waitq of its own pending wait. XNU spins there. Sleeping instead asserts a second wait on the same
++// thread ("thread already waiting on"), and the timeout of that sleep replaces the result of the first one.
+ boolean_t ml_delay_should_spin(uint64_t interval) {
+-	return FALSE;
++	return TRUE;
+ };
++/* END_DELAY_SPINS */
+ 
+ unsigned int ml_wait_max_cpus(void) {
+ 	return 0;
