@@ -7,11 +7,12 @@
  *     loops while it gets an event, so it spun at full speed (mach_msg with a zero timeout, ~2000 per sample);
  *   - nothing but the blocking dispatch in window creation ever read the compositor socket, so configure, frame, key
  *     and pointer events were never received in the event loop.
- * The Wayland.backend binary cannot be rebuilt (its shim sources are gone), so the method is replaced here once the
- * backend is loaded (add-image retry as in screen.c). The replacement waits on the Wayland socket and the run loop in
- * slices of at most 20 ms until an event is queued, a run loop source ran, or the deadline passed; a deadline that is
- * already due in NSModalPanelRunLoopMode is lifted to 50 ms. Reads events with wl_display_dispatch once poll reports the socket readable.
- * The same change is kept as a source patch (build-freebsd/patches/cocotron-wayland-event-wait.patch).
+ * The method is replaced here once the backend is loaded (add-image retry as in screen.c), because the replacement
+ * also applies compositor resizes after a dispatch. It ends in the base NSDisplay implementation: the backend built
+ * from the sources has a wait loop of its own, and going through it would lift a due modal deadline twice. The
+ * replacement waits on the Wayland socket and the run loop in slices of at most 20 ms until an event is queued, a run
+ * loop source ran, or the deadline passed; a deadline that is already due in NSModalPanelRunLoopMode is lifted to 50 ms.
+ * Reads events with wl_display_dispatch once poll reports the socket readable.
  * If the wl_* functions cannot be resolved the original method runs unchanged. */
 #include "../objc-proto.h"
 typedef void *Ivar;
@@ -20,6 +21,7 @@ struct pollfd { int fd; short events; short revents; };
 extern IMP class_replaceMethod(Class cls, SEL name, IMP imp, const char *types);
 extern Ivar class_getInstanceVariable(Class cls, const char *name);
 extern long ivar_getOffset(Ivar iv);
+extern IMP class_getMethodImplementation(Class cls, SEL name);
 extern void *dlopen(const char *path, int mode);
 extern void *dlsym(void *handle, const char *name);
 extern unsigned int _dyld_image_count(void);
@@ -198,7 +200,13 @@ static id wayland_next_event(id self, SEL cmd, unsigned long mask, id untilDate,
         if (((char (*)(id, SEL, id, id))objc_msgSend)(loop, S("runMode:beforeDate:"), mode, date_now()))
             break;
     }
-    return ((id (*)(id, SEL, unsigned long, id, id, char))orig_next)(self, cmd, mask, date_now(), mode, dequeue);
+    /* START_WAYLAND_EVENTS_BASE_CALL */
+    /* what the previous binary's method did before the base class: run loop sources may have queued requests */
+    p_dispatch_pending(d);
+    p_flush(d);
+    return ((id (*)(id, SEL, unsigned long, id, id, char))class_getMethodImplementation(objc_getClass("NSDisplay"), cmd))(
+        self, cmd, mask, date_now(), mode, dequeue);
+    /* END_WAYLAND_EVENTS_BASE_CALL */
 }
 
 static void *backend_handle(void)
