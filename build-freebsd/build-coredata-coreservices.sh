@@ -6,6 +6,13 @@
 # lists from CMakeLists.txt, compile each file with
 # `clang -target x86_64-apple-macos...`, link with `ld64.lld -syslibroot`.
 #
+# START_NO_OVERLAY_INSTALL
+# Nothing is installed into the overlay: CoreData is built by build-gui.sh and
+# CoreServices by the stub generator, and an image has one builder. To make this
+# the builder, take the image out of the other one in the same change
+# (image_owners.py --check fails otherwise).
+# END_NO_OVERLAY_INSTALL
+#
 # THIS SCRIPT HAS NEVER BEEN RUN. Written by reading CMakeLists.txt and the
 # existing build-freebsd/*.sh scripts only, without a FreeBSD box to test on.
 # Per this repo's CLAUDE.md ("не собирать половину молча"), it FATALs loudly
@@ -214,9 +221,6 @@ ld64.lld ${LD_FLAGS} -dylib \
 	"${STAGED_OVERLAY}/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation" \
 	"${STAGED_OVERLAY}/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation" \
 	"${STAGED_OVERLAY}/usr/lib/libobjc.A.dylib" "${STAGED_OVERLAY}/usr/lib/libSystem.B.dylib"
-mkdir -p "${OVERLAY}/System/Library/Frameworks/CoreData.framework/Versions/A"
-cp "${STAGED_OVERLAY}/System/Library/Frameworks/CoreData.framework/Versions/A/CoreData" \
-	"${OVERLAY}/System/Library/Frameworks/CoreData.framework/Versions/A/CoreData"
 echo "Built: ${STAGED_OVERLAY}/System/Library/Frameworks/CoreData.framework/Versions/A/CoreData"
 
 echo "=== [2/3] CoreServices subframeworks ==="
@@ -384,24 +388,11 @@ ld64.lld ${LD_FLAGS} -dylib \
 	-reexport_library "${cc_out}" \
 	"${STAGED_OVERLAY}/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation" \
 	"${STAGED_OVERLAY}/usr/lib/libSystem.B.dylib"
-mkdir -p "${OVERLAY}/System/Library/Frameworks/CoreServices.framework/Versions/A"
-cp "${cs_out}" "${OVERLAY}/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"
-# Subframeworks also need to land in the persistent overlay -- AppKit's own
-# build only require_frameworks-checks the umbrella's top-level binary (see
-# build-gui.sh:293), but anything that #imports <CarbonCore/...> etc. directly
-# at compile time (LaunchServices does; nothing in AppKit itself is known to)
-# would need these staged too.
-mkdir -p "${OVERLAY}/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks"
-cp -R "${CS_FRAMEWORKS}/." "${OVERLAY}/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/"
-
 echo "Built: ${cs_out}"
 echo ""
 echo "=== done ==="
 echo "CoreData.framework and CoreServices.framework (7 of 9 subframeworks --"
 echo "FSEvents and LaunchServices skipped, see banner above) staged into:"
-echo "  ${OVERLAY}/System/Library/Frameworks/CoreData.framework"
-echo "  ${OVERLAY}/System/Library/Frameworks/CoreServices.framework"
-echo "This narrows build-gui.sh's AppKit-stage require_frameworks call"
-echo "(build-freebsd/build-gui.sh:293) from 5 missing frameworks to 3"
-echo "(CoreText, QuartzCore, ImageIO -- all blocked on Onyx2D/CoreGraphics,"
-echo "see docs/SPEC-remaining-frameworks.md)."
+echo "  ${STAGED_OVERLAY}/System/Library/Frameworks/CoreData.framework"
+echo "  ${STAGED_OVERLAY}/System/Library/Frameworks/CoreServices.framework"
+echo "The overlay is not touched (see the note at the top)."

@@ -23,7 +23,10 @@ to fix is left alone. With --install the old file is copied to
 into the overlay besides the image itself; backup-dir defaults to ../backup next to the overlay) and
 replaced by the rebuilt one.
 
-Usage: rebuild-stub-data.py --overlay DIR --work DIR --data-list FILE [--install] IMAGE...
+An image that a build script installs (image_owners.py) is refused, and nothing is rebuilt, unless that script
+runs the pass (--owner). A run over a stub list that holds such images leaves them alone with --skip-owned.
+
+Usage: rebuild-stub-data.py --overlay DIR --work DIR --data-list FILE [--install] [--owner | --skip-owned] IMAGE...
 """
 import argparse
 import hashlib
@@ -34,6 +37,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import image_owners  # noqa: E402
 import stub_data_rules as R  # noqa: E402
 
 
@@ -128,6 +132,10 @@ def main():
     ap.add_argument("--chrome-providers", metavar="CHROME_ROOT",
                     help="also rebuild the stub images that provide a string constant the Chrome images under "
                          "CHROME_ROOT import as a zero object (data-only stubs are not in the stub list)")
+    ap.add_argument("--owner", action="store_true", help="the caller is the builder of the images: the data pass "
+                    "over what it has just built")
+    ap.add_argument("--skip-owned", action="store_true", help="a run over a stub list: images that have a builder "
+                    "are left alone instead of failing the run")
     ap.add_argument("images", nargs="+")
     a = ap.parse_args()
     ov = a.overlay.rstrip("/")
@@ -155,11 +163,26 @@ def main():
         l = l.strip()
         if l.endswith("reexport)") and l.startswith("/"):
             closure.append(ov + l.split(" (")[0])
+    # START_ONE_OWNER
+    # an image a build script installs is that script's: a rewrite here replaces its code with no-ops
+    owned = {} if a.owner else {os.path.realpath(ov + p): s for p, s in image_owners.owners().items()}
+    named = []
+    for i in a.images:
+        p = os.path.join(ov, i)   # an absolute name stays as it is
+        if os.path.realpath(p) in owned:
+            named.append("%s is built by %s" % (os.path.relpath(p, ov), " ".join(owned[os.path.realpath(p)])))
+    if named and not a.skip_owned:
+        sys.exit("rebuild-stub-data: FAIL nothing rebuilt: %s (--skip-owned for a run over a stub list)" % "; ".join(named))
+    # END_ONE_OWNER
     pcache = {}
     rebuilt = 0
     for img in a.images:
         path = img if os.path.isabs(img) else os.path.join(ov, img)
         if R.is_excluded_image(path):
+            continue
+        by = owned.get(os.path.realpath(path))
+        if by:
+            print("skipped %s: built by %s" % (os.path.relpath(path, ov), " ".join(by)))
             continue
         ex = exports(path)
         info = load_info(path)

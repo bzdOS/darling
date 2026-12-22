@@ -28,23 +28,12 @@
 @implementation CIDetector
 @end
 
-/* ---- CFStringRef detector constants (dyld audit of Chrome Framework) ----
- * CIDetectorTypeFace, CIDetectorTypeText, CIDetectorAccuracy,
- * CIDetectorAccuracyLow, CIDetectorAccuracyHigh are const CFStringRef
- * globals; exported as zero so dyld resolves them (nil, like a NULL
- * CFStringRef, is a valid message argument). */
-
-__asm(".globl _CIDetectorTypeFace");
-__asm("_CIDetectorTypeFace: .quad 0");
-
-__asm(".globl _CIDetectorTypeText");
-__asm("_CIDetectorTypeText: .quad 0");
-
-__asm(".globl _CIDetectorAccuracy");
-__asm("_CIDetectorAccuracy: .quad 0");
-
-__asm(".globl _CIDetectorAccuracyLow");
-__asm("_CIDetectorAccuracyLow: .quad 0");
-
-__asm(".globl _CIDetectorAccuracyHigh");
-__asm("_CIDetectorAccuracyHigh: .quad 0");
+/* START_CIDETECTOR_CONSTANTS */
+/* String constants a consumer reads through the symbol: the symbol has to be a
+ * pointer in a data section, not zero bytes in __text. */
+NSString *const CIDetectorTypeFace = @"CIDetectorTypeFace";
+NSString *const CIDetectorTypeText = @"CIDetectorTypeText";
+NSString *const CIDetectorAccuracy = @"CIDetectorAccuracy";
+NSString *const CIDetectorAccuracyLow = @"CIDetectorAccuracyLow";
+NSString *const CIDetectorAccuracyHigh = @"CIDetectorAccuracyHigh";
+/* END_CIDETECTOR_CONSTANTS */

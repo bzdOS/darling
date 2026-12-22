@@ -378,17 +378,16 @@ mkdir -p "${OVERLAY}/System/Library/Frameworks/CoreText.framework/Versions/A"
 cp "${STAGED_OVERLAY}/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText" \
 	"${OVERLAY}/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText"
 # START_CORETEXT_DATA_PASS
-# the standard data pass over the stub just built: the image to pass comes from
-# stub-data-images.txt, the data names from stub-data-names.txt and the kCT
+# the standard data pass over the stub just built (--owner: this script is the
+# image's builder), the data names from stub-data-names.txt and the kCT
 # attribute/trait keys from the K() list of behaviors/CoreText/coretext.c
 # (stub_data_rules reads it) -- no hand-written coretext-data-list.txt. Without
 # it the stub exports the keys as no-op code and dyld fails the consumer with
 # "Symbol not found: _kCTFontFamilyNameAttribute".
-CORETEXT_IMAGE=$(grep -m1 '^/System/Library/Frameworks/CoreText.framework/' \
-	"${SRC}/build-freebsd/stub-data-images.txt")
+CORETEXT_IMAGE=/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText
 mkdir -p "${BUILD}/stub-data"
 python3 "${SRC}/build-freebsd/rebuild-stub-data.py" --overlay "${OVERLAY}" \
-	--work "${BUILD}/stub-data" --install "${OVERLAY}${CORETEXT_IMAGE}"
+	--work "${BUILD}/stub-data" --install --owner "${OVERLAY}${CORETEXT_IMAGE}"
 # END_CORETEXT_DATA_PASS
 
 # ImageIO: the real implementation (src/frameworks/ImageIO), one build path -- build-imageio.sh (its own build dir)

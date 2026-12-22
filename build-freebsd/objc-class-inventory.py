@@ -27,6 +27,9 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import image_owners  # noqa: E402
+
 TOOLS = "/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
 
 UNDEF_RE = re.compile(
@@ -141,14 +144,8 @@ def read_file(path):
 
 
 def stub_image_bases(path):
-    bases = set()
-    if os.path.exists(path):
-        with open(path) as f:
-            for l in f:
-                l = l.strip()
-                if l and not l.startswith("#"):
-                    bases.add(os.path.basename(l))
-    return bases
+    # both stand-in lists: the generated stubs and the stand-ins with their own builder
+    return {os.path.basename(l) for f in (path, image_owners.owned_list(path)) for l in image_owners.declared(f)}
 
 
 def main():

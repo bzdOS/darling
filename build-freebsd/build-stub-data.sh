@@ -21,6 +21,10 @@
 set -e
 # submodule trees = recorded commits + patches/series (a tree already in that state is not touched)
 python3 "$(dirname "$0")/submodule-sync.py" || exit 1
+# START_ONE_OWNER
+# the generator rewrites every function of a listed image: none of them may have another builder
+python3 "$(dirname "$0")/image_owners.py" --check
+# END_ONE_OWNER
 SRC="${DARLING_SRC_DIR:?}"; OV="${DARLING_OVERLAY:?}"; BD="${DARLING_BUILD_DIR:?}"
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
 W="$BD/stub-data"
@@ -35,7 +39,8 @@ grep -v -e '/usr/lib/suppl.dylib$' -e '/usr/lib/cg-supl.dylib$' -e '/usr/lib/Sys
         -e '/OpenDirectory.framework/' -e '/ImageIO.framework/' -e '/usr/lib/system/' "$W/stubs.txt" > "$W/images.txt"
 # shellcheck disable=SC2046
 python3 "$SRC/build-freebsd/rebuild-stub-data.py" --overlay "$OV" --work "$W" \
-    --data-list "$W/data-names.txt" --chrome-providers "${NULLCONST_CHROME_ROOT:-$OV/Frameworks}" "$@" $(cat "$W/images.txt")
+    --data-list "$W/data-names.txt" --chrome-providers "${NULLCONST_CHROME_ROOT:-$OV/Frameworks}" --skip-owned "$@" \
+    $(cat "$W/images.txt")
 # the installed darling-extras.dylib is the image this step rebuilt, so the build reference the run
 # provenance compares against (chrome-wl-run.sh: CHECK extras_installed==extras_build, stage-gate.sh)
 # follows it. Left at the pre-rebuild image, every later run reports "no" and the ladder reads rung 0.

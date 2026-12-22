@@ -56,6 +56,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import image_owners  # noqa: E402
 from stub_data_rules import OBJC, BLOCKS, DATA_NAMES, LISTED  # noqa: E402
 
 MH_MAGIC_64 = 0xFEEDFACF
@@ -73,9 +74,10 @@ STUB_LIST_HEAD = """\
 # stub-data-images.txt -- the stub images this tree ships, one overlay-relative install
 # path per line. check-data-as-code.py --list-stubs prints these (resolved under the
 # overlay), and build-stub-data.sh re-emits them, so the set does not depend on the
-# shape of whatever image is installed right now. An image that got a real
-# implementation with its own builder is removed from here: re-emitting it would
-# overwrite the implementation with no-ops.
+# shape of whatever image is installed right now. An image that a build script
+# installs is not listed here (re-emitting it would overwrite it with no-ops):
+# a stand-in of that kind goes to stub-owned-images.txt, which the data check
+# also reads. image_owners.py --check enforces it.
 # Refresh deliberately with check-data-as-code.py --write-stub-list; hand-add a tree
 # stub the shape scan cannot see.
 """
@@ -269,6 +271,8 @@ def tree_stub_images(overlay, list_file=STUB_LIST):
 def write_stub_list(path, overlay, list_file=STUB_LIST):
     """Write the tree stub list: the declared list plus every image the shape scan finds."""
     paths = set(tree_stub_images(overlay, list_file)) | set(discover_stubs(overlay))
+    # the shape scan also finds stand-ins that a script builds: those never go back to the generator
+    paths -= {os.path.join(overlay, p.lstrip("/")) for p in image_owners.owners()}
     with open(path, "w") as f:
         f.write(STUB_LIST_HEAD)
         for p in sorted(paths):
@@ -442,7 +446,11 @@ def main():
 
     # the list of stubs is the tree's (stub-data-images.txt), never a scan of the overlay:
     # an image replaced by a real one is still a stub here and is re-emitted again
-    stubs = {} if a.no_discover else {p: nm_defined(p) for p in tree_stub_images(ov, a.stub_list)}
+    # START_STANDIN_COVERAGE
+    # stand-ins with their own builder are checked like the generated ones (the generator skips them)
+    stubs = {} if a.no_discover else {
+        p: nm_defined(p) for f in (a.stub_list, image_owners.owned_list(a.stub_list)) for p in tree_stub_images(ov, f)}
+    # END_STANDIN_COVERAGE
     loadpath = {}   # stub file -> the path consumers load it by (dyld uses the path, not the id)
     for spec in a.stub:
         p, _, lp = spec.partition("=")

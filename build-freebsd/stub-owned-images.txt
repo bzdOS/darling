@@ -1,0 +1,13 @@
+# stub-owned-images.txt -- stand-in images that a build script of this directory installs, one
+# overlay-relative install path per line. The generator never rewrites them; check-data-as-code.py
+# checks them together with stub-data-images.txt.
+/System/Library/Frameworks/CoreData.framework/Versions/A/CoreData
+/System/Library/Frameworks/CoreImage.framework/Versions/A/CoreImage
+/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText
+/System/Library/Frameworks/LaunchServices.framework/Versions/A/LaunchServices
+/System/Library/Frameworks/MediaAccessibility.framework/Versions/A/MediaAccessibility
+/System/Library/Frameworks/OpenDirectory.framework/Versions/A/OpenDirectory
+/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore
+/usr/lib/SystemConfigurationExtras.dylib
+/usr/lib/cg-supl.dylib
+/usr/lib/suppl.dylib

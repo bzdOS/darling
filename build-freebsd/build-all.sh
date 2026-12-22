@@ -8,6 +8,10 @@ set -e
 set -o pipefail
 # submodule trees = recorded commits + patches/series (a tree already in that state is not touched)
 python3 "$(dirname "$0")/submodule-sync.py" || exit 1
+# START_ONE_OWNER
+# an image has one builder: a second one overwrites the first
+python3 "$(dirname "$0")/image_owners.py" --check
+# END_ONE_OWNER
 
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="${DARLING_SRC_DIR:-${SCRIPT_DIR}}"
