@@ -4,7 +4,9 @@
  * MODULE: tests/src/s2c-late-reply-probe.c
  * PURPOSE: a child protects memory of its single-threaded parent (mach_vm_protect, an S2C mprotect in the parent) while
  *   it sends the parent SIGUSR1. A signal that lands between the parent receiving the S2C call and answering it makes the
- *   server give the call up; its reply comes later. Every round protects a page that may be protected and then one that
+ *   server give the call up; its reply comes later. The next signal waits until the parent's own code has moved: a
+ *   delivery costs more than the gap between two signals, and signals sent by the clock alone would keep the parent in
+ *   its handler for good. Every round protects a page that may be protected and then one that
  *   may not (a shared mapping of a file opened read-only cannot be made writable; an unmapped address would not do, the
  *   host accepts it): the second call must fail. If it succeeds, it got the reply of another call.
  * INTERFACE: env LATE_SECONDS (30) - how long to run. Prints one verdict line, exit 0 or 3:
@@ -39,6 +41,9 @@ static double now(void) {
 	return t.tv_sec + t.tv_usec / 1e6;
 }
 
+/* the steps the target made outside its handler, shared with the driver */
+static volatile unsigned long* steps;
+
 /* START_LATE_TARGET */
 static void server_call(void) {
 	mach_port_t port = mach_thread_self();
@@ -61,6 +66,7 @@ static int target(pid_t child, int progress_fd) {
 		while (now() < end) {
 		}
 		server_call();
+		++*steps;
 		if (write(progress_fd, "p", 1) != 1 && errno != EAGAIN && errno != EINTR) {
 			break; /* the child is done: it closed its end */
 		}
@@ -122,12 +128,16 @@ static void* watch(void* by_fd) {
 	return NULL;
 }
 
-/* the gap walks, so that some signal lands in the few microseconds the parent holds an S2C call */
+/* one signal per step of the target; the gap walks, so that some land in the few microseconds it holds an S2C call */
 static void* signaller(void* unused) {
-	unsigned long n = 0;
+	unsigned long n = 0, seen;
 	(void)unused;
 	while (!done) {
+		seen = *steps;
 		kill(getppid(), SIGUSR1);
+		while (!done && *steps == seen) {
+			usleep(20);
+		}
 		usleep((useconds_t)(20 + (n++ * 37) % 400));
 	}
 	return NULL;
@@ -189,7 +199,8 @@ int main(void) {
 	action.sa_handler = on_usr1;
 	action.sa_flags = SA_RESTART;
 	forbidden = map_forbidden();
-	if (!forbidden || sigaction(SIGUSR1, &action, NULL) != 0 || pipe(progress) != 0 ||
+	steps = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_SHARED, -1, 0);
+	if (!forbidden || steps == MAP_FAILED || sigaction(SIGUSR1, &action, NULL) != 0 || pipe(progress) != 0 ||
 	    fcntl(progress[0], F_SETFL, O_NONBLOCK) != 0 || fcntl(progress[1], F_SETFL, O_NONBLOCK) != 0) {
 		printf("PROBE-FAIL " NAME " setup errno=%d\n", errno);
 		return 3;
