@@ -20,6 +20,7 @@ DYLD = "usr/lib/dyld"
 PREBUILT = b"prebuilt dyld\n"
 KERNEL_ROW = KERNEL + " | src/libsimple/ build-freebsd/narrow-build-kernel.sh | sh build-freebsd/narrow-build-kernel.sh\n"
 PREBUILT_ROW = (DYLD + " | build-freebsd/guest-dyld.md5 build-freebsd/build-dyld-only.sh"
+                " build-freebsd/guest-dyld.rpc src/external/darlingserver/scripts/generate-rpc-wrappers.py"
                 " | sh build-freebsd/build-dyld-only.sh --prebuilt\n")
 TREE_ROW = DYLD + " | src/libsimple/ build-freebsd/build-dyld-only.sh | sh build-freebsd/build-dyld-only.sh\n"
 # ninja -C <build> (-t inputs <target> | -t deps | <target>); the "image" is a Mach-O header plus the sources
@@ -49,6 +50,8 @@ class GuestImages(unittest.TestCase):
             shutil.copy(os.path.join(HERE, name), self.src + "/build-freebsd")
         self.rows(KERNEL_ROW, PREBUILT_ROW)
         self.put(self.src + "/build-freebsd/guest-dyld.md5", "# declared\n%s\n" % hashlib.md5(PREBUILT).hexdigest())
+        self.generator("rules one\n")
+        self.checked_against("rules one\n")
         self.put(self.src + "/build-freebsd/submodule-sync.py", "")
         self.put(self.src + "/build-freebsd/probe-launch.sh", "")
         self.put(self.src + "/src/libsimple/a.c", "one\n")
@@ -60,6 +63,12 @@ class GuestImages(unittest.TestCase):
         self.filetype(6)
         self.put(self.od + "/" + KERNEL, "old kernel\n")
         self.put(self.od + "/" + DYLD, PREBUILT)
+
+    def generator(self, text):
+        self.put(self.src + "/src/external/darlingserver/scripts/generate-rpc-wrappers.py", text)
+
+    def checked_against(self, text):
+        self.put(self.src + "/build-freebsd/guest-dyld.rpc", "# checked\n%s\n" % hashlib.md5(text.encode()).hexdigest())
 
     def put(self, path, data, mode=0o644):
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -159,6 +168,20 @@ class GuestImages(unittest.TestCase):
         self.assertIn("reason=md5-drift", self.run_guest("--check", rc=1))
         self.assertIn("not the declared prebuilt", self.run_guest("--rebuild", rc=1))
         self.assertEqual(self.get(self.od + "/" + DYLD), b"another dyld\n")
+
+    def test_prebuilt_dyld_is_not_taken_for_an_unchecked_rpc_generator(self):
+        self.run_guest("--rebuild")
+        self.generator("rules two\n")
+        self.assertIn("framework=dyld installed=%s reason=source-changed" % hashlib.md5(PREBUILT).hexdigest(),
+                      self.run_guest("--check", rc=1))
+        self.assertIn("was not checked against the RPC generator", self.run_guest("--rebuild", rc=1))
+        self.checked_against("rules two\n")
+        self.run_guest("--rebuild")
+        self.run_guest("--check")
+        # the gate only runs --check, so the prebuilt row of this tree has to name the generator as its source
+        for row in self.get(HERE + "/guest-image-list.txt").decode().splitlines():
+            if row.startswith(DYLD + " ") and row.endswith(" --prebuilt"):
+                self.assertIn("src/external/darlingserver/scripts/generate-rpc-wrappers.py", row.split("|")[1].split())
 
     def test_source_that_no_row_names_is_refused(self):
         self.put(self.top + "/inputs", self.src + "/src/libsimple/a.c\n" + TARGET + ".o\n")
