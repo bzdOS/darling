@@ -493,6 +493,20 @@ python3 "$HERE/linux-syscall-coverage.py" --check --src "$SRCD/src/startup/mldr/
 	--guest "$SRCD/src/external/xnu/darling/src/libsystem_kernel" \
 	|| { echo "STAGECHK FAIL linux-syscalls=FAIL"; stage_fail; }
 # END_LINUX_SYSCALLS
+# START_SERVER_HOST_CHECKS
+# darlingserver code driven on the host, no guest: which call a reply belongs to (rpc-own-reply-check.sh) and how
+# long the memory of a shared region lives (shared-memory-selftest). One line each, <NAME> pass|FAIL; a check that
+# could not be built is a FAIL too.
+for _hc in "RPC-REPLY rpc-own-reply-check.sh" "SHARED-MEMORY shared-memory-selftest/run.sh"; do
+	_hcn=${_hc%% *}; _hcl=$(mktemp "${TMPDIR:-/tmp}/host-check.XXXXXX")
+	DARLING_SRC_DIR="$SRCD" sh "$HERE/${_hc#* }" > "$_hcl" 2>&1; _hcr=$?
+	if [ "$_hcr" = 0 ]; then echo "$_hcn pass"; rm -f "$_hcl"
+	else
+		echo "$_hcn FAIL rc=$_hcr"; tail -20 "$_hcl"; rm -f "$_hcl"
+		echo "STAGECHK FAIL $(echo "$_hcn" | tr A-Z a-z)=FAIL"; stage_fail
+	fi
+done
+# END_SERVER_HOST_CHECKS
 # One tree, one final build, nothing grows: keep-one-check.sh --clean-sockets first removes stale mldr sockets (dead pid, unheld, >5 min; line KEEP-ONE sockets ...), the check itself is read-only.
 # keepone is reported as exactly three outcomes (decision 22.11 19:14; the gate never applies, only --clean-sockets):
 #   pass             KEEP-ONE verdict=pass.
