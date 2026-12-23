@@ -516,3 +516,6 @@ xnu xnu-emulation-size-widths.patch
 # xnu-emulation-ioctl-command-width.patch: the ioctl request is an unsigned long all the way down, and one with
 # bits above 32 is ENOTTY instead of being taken for its low half.
 xnu xnu-emulation-ioctl-command-width.patch
+# xnu-emulation-gettimeofday-mach-time.patch: gettimeofday takes its third argument, the mach time, and leaves out
+# any output that is null.
+xnu xnu-emulation-gettimeofday-mach-time.patch

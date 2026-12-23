@@ -1,0 +1,68 @@
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/time/gettimeofday.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/time/gettimeofday.h
+@@ -5,6 +5,6 @@
+ 
+ struct timezone;
+ 
+-long sys_gettimeofday(struct bsd_timeval* tv, struct timezone* tz);
++long sys_gettimeofday(struct bsd_timeval* tv, struct timezone* tz, uint64_t* mach_time);
+ 
+ #endif // LINUX_GETTIMEOFDAY_H
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
+@@ -155,7 +155,7 @@
+ 	{
+ 		if (*oldlen < sizeof(*tv))
+ 			return -EINVAL;
+-		sys_gettimeofday(tv, NULL);
++		sys_gettimeofday(tv, NULL, NULL);
+ 
+ 		tv->tv_sec -= info.uptime;
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/synch/semwait_signal.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/synch/semwait_signal.c
+@@ -33,7 +33,7 @@
+ 		if (!relative)
+ 		{
+ 			struct bsd_timeval tv;
+-			sys_gettimeofday(&tv, NULL);
++			sys_gettimeofday(&tv, NULL, NULL);
+ 
+ 			if (tv.tv_usec*1000 < tv_nsec)
+ 				tv_nsec -= tv.tv_usec * 1000;
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/time/gettimeofday.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/time/gettimeofday.c
+@@ -1,10 +1,13 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/time/gettimeofday.h>
+ 
++#include <mach/mach_time.h>
++#include <stddef.h>
++
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ 
+-long sys_gettimeofday(struct bsd_timeval* tv, struct timezone* tz)
++long sys_gettimeofday(struct bsd_timeval* tv, struct timezone* tz, uint64_t* mach_time)
+ {
+ 	int ret;
+ 	struct linux_timeval ltv;
+@@ -16,8 +19,16 @@
+ 	}
+ 	else
+ 	{
+-		tv->tv_sec = ltv.tv_sec;
+-		tv->tv_usec = ltv.tv_usec;
++		/* START_GETTIMEOFDAY_OUTPUTS */
++		// every output is optional; the third takes the mach time that goes with the date
++		if (tv != NULL)
++		{
++			tv->tv_sec = ltv.tv_sec;
++			tv->tv_usec = ltv.tv_usec;
++		}
++		if (mach_time != NULL)
++			*mach_time = mach_absolute_time();
++		/* END_GETTIMEOFDAY_OUTPUTS */
+ 	}
+ 
+ 	return ret;
