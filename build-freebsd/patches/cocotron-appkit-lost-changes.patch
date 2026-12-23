@@ -1,0 +1,254 @@
+diff --git a/AppKit/NSView.m b/AppKit/NSView.m
+index f26e73a..3044154 100644
+--- a/AppKit/NSView.m
++++ b/AppKit/NSView.m
+@@ -19,6 +19,8 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ 
++#include <pthread.h>
++#include <stdint.h>
+ #include <stdlib.h>
+ #import <AppKit/NSApplication.h>
+ #import <AppKit/NSClipView.h>
+@@ -89,12 +91,31 @@ const NSViewFullScreenModeOptionKey NSFullScreenModeApplicationPresentationOptio
+ // A platform window that cannot make a GL subwindow (the Wayland one) has no surface a layer tree
+ // could be rendered onto. There the tree is composited by the CPU into the backing context of the
+ // window at the end of the outermost display pass.
+-static int softwareDisplayDepth = 0;
+-// set while the display pass itself changes layers, which is not a reason to display again
+-static BOOL ignoreLayerChanges = NO;
+ // until a view has a layer there is nothing to composite and display stays as it is
+ static BOOL layersInUse = NO;
+ 
++// Both belong to the display pass of one thread; the pass of another thread, and a change that another
++// thread makes meanwhile, must not see them.
++static pthread_key_t displayDepthKey;
++// non-zero while the pass writes layers itself, which is not a reason to display again
++static pthread_key_t ownWritesKey;
++static pthread_once_t displayKeysOnce = PTHREAD_ONCE_INIT;
++
++static void createDisplayKeys(void) {
++    pthread_key_create(&displayDepthKey, NULL);
++    pthread_key_create(&ownWritesKey, NULL);
++}
++
++static uintptr_t threadValue(pthread_key_t *key) {
++    pthread_once(&displayKeysOnce, createDisplayKeys);
++    return (uintptr_t) pthread_getspecific(*key);
++}
++
++// only after threadValue() of the same key
++static void setThreadValue(pthread_key_t *key, uintptr_t value) {
++    pthread_setspecific(*key, (void *) value);
++}
++
+ static BOOL windowNeedsSoftwareLayers(NSWindow *window) {
+     static int answer = -1;
+ 
+@@ -2056,7 +2077,13 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+     // the topmost layer backed view draws the whole tree below it: the layers of layer backed
+     // subviews are sublayers of its layer
+     if (_layer != nil) {
++        // Only the geometry written here is the pass's own. Whatever changes a layer while the tree
++        // is rendered (a delegate drawing, another thread) may miss this frame and asks for the next.
++        uintptr_t own = threadValue(&ownWritesKey);
++
++        setThreadValue(&ownWritesKey, 1);
+         [self _syncLayerGeometry];
++        setThreadValue(&ownWritesKey, own);
+         [_layer _setDisplayObserver: self];
+ 
+         if ([_layer respondsToSelector: @selector
+@@ -2091,23 +2118,22 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+     CGContextSetCTM(context, CGAffineTransformIdentity);
+     CGContextClipToRect(context, [self convertRect: rect toView: nil]);
+ 
+-    BOOL ignored = ignoreLayerChanges;
+-
+-    ignoreLayerChanges = YES;
+     [top _compositeLayerTreesInContext: context];
+-    ignoreLayerChanges = ignored;
+ 
+     CGContextRestoreGState(context);
+ }
+ 
+ - (void) _presentLayerTree {
+-    _layerPresentScheduled = NO;
++    // cleared before anything is read: a change from here on asks for a pass of its own
++    __atomic_store_n(&_layerPresentScheduled, NO, __ATOMIC_SEQ_CST);
+ 
+     if (getenv("DARLING_FRAME_TRACE") != NULL)
+         NSLog(@"FRAME-TRACE present view %p visible %d software %d", self,
+               (int) [_window isVisible], (int) ([_window isVisible] && windowNeedsSoftwareLayers(_window)));
+ 
+-    if (![_window isVisible] || !windowNeedsSoftwareLayers(_window))
++    // A window that is not on screen is marked all the same: it draws the mark once it is. Its
++    // layer mode is not asked for, as the answer would make its platform window.
++    if ([_window isVisible] && !windowNeedsSoftwareLayers(_window))
+         return;
+ 
+     if (_superview != nil)
+@@ -2116,16 +2142,19 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+         [self setNeedsDisplay: YES];
+ }
+ 
+-// The application changed a layer outside a display pass (new contents, new geometry): mark the
++// A layer changed (new contents, new geometry) by other than the pass's own writes: mark the
+ // region and let the normal display cycle repaint, composite and flush it.
+ - (void) _layerTreeDidChange {
++    BOOL own = threadValue(&ownWritesKey) != 0;
++
+     if (getenv("DARLING_FRAME_TRACE") != NULL)
+         NSLog(@"FRAME-TRACE changed view %p latched %d ignored %d", self,
+-              (int) _layerPresentScheduled, (int) ignoreLayerChanges);
+-    if (ignoreLayerChanges || _layerPresentScheduled)
++              (int) __atomic_load_n(&_layerPresentScheduled, __ATOMIC_SEQ_CST),
++              (int) own);
++    // one queued pass serves every change made before it starts
++    if (own || __atomic_exchange_n(&_layerPresentScheduled, YES, __ATOMIC_SEQ_CST))
+         return;
+ 
+-    _layerPresentScheduled = YES;
+     [self performSelectorOnMainThread: @selector(_presentLayerTree)
+                            withObject: nil
+                         waitUntilDone: NO
+@@ -2433,11 +2462,11 @@ static NSView *viewBeingPrinted = nil;
+         ([_layer isKindOfClass: [NSViewBackingLayer class]] ||
+          !windowNeedsSoftwareLayers(_window))) {
+         CGImageRef image = CGBitmapContextCreateImage(context);
+-        BOOL ignored = ignoreLayerChanges;
++        uintptr_t own = threadValue(&ownWritesKey);
+ 
+-        ignoreLayerChanges = YES;
++        setThreadValue(&ownWritesKey, 1);
+         [_layer setContents: image];
+-        ignoreLayerChanges = ignored;
++        setThreadValue(&ownWritesKey, own);
+         CGImageRelease(image);
+     }
+ 
+@@ -2672,18 +2701,19 @@ static NSView *viewBeingPrinted = nil;
+     if (_layer != nil)
+         rect = visibleRect;
+ 
+-    BOOL outermost = softwareDisplayDepth == 0;
++    uintptr_t depth = threadValue(&displayDepthKey);
++    BOOL outermost = depth == 0;
+ 
+     // nothing may reach the screen before the layers are on top
+     if (outermost)
+         [window disableFlushWindow];
+-    softwareDisplayDepth++;
++    setThreadValue(&displayDepthKey, depth + 1);
+     @try {
+         [self _displayViewTreeRect: rect];
+         if (outermost)
+             [self _compositeLayersInRect: rect];
+     } @finally {
+-        softwareDisplayDepth--;
++        setThreadValue(&displayDepthKey, depth);
+         if (outermost) {
+             [window enableFlushWindow];
+             [window flushWindow];
+diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
+index d8bd853..a1d2b0f 100644
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -132,7 +132,10 @@ NSInteger NSBitsPerPixelFromDepth(NSWindowDepth depth) {
+ - (void) layoutFrameSizeWithWidth: (CGFloat) width;
+ @end
+ 
+-@interface NSWindow ()
++@interface NSWindow () {
++    // a redisplay is queued and -displayIfNeeded has not run since
++    BOOL _displayScheduled;
++}
+ 
+ - (NSRect) zoomedFrame;
+ 
+@@ -1882,22 +1885,32 @@ static BOOL _allowsAutomaticWindowTabbing;
+     return _viewsNeedDisplay;
+ }
+ 
++// START_NSWINDOW_REDISPLAY_SCHEDULING
+ - (void) setViewsNeedDisplay: (BOOL) viewsNeedDisplay {
+-    if (viewsNeedDisplay == _viewsNeedDisplay) {
+-        // the desired state is already the active one; do nothing
+-        return;
+-    } else if (!viewsNeedDisplay && _viewsNeedDisplay) {
+-        // if we're told we don't need to display, set that
+-        // Apple's AppKit leaves the redraw queued, so lets do the same and not cancel the performer
+-        _viewsNeedDisplay = viewsNeedDisplay;
++    _viewsNeedDisplay = viewsNeedDisplay;
++
++    // Apple's AppKit leaves a queued redraw in place on NO, so nothing is cancelled. Whether one is
++    // queued is not what the flag says: it stays set when -displayIfNeeded could not draw.
++    if (!viewsNeedDisplay ||
++        __atomic_exchange_n(&_displayScheduled, YES, __ATOMIC_SEQ_CST))
+         return;
+-    }
+-    // otherwise, `viewsNeedDisplay && !_viewsNeedDisplay`, so let's set up a performer to re-draw us
+ 
+     // NSApplication does a _displayAllWindowsIfNeeded before every event, but
+     // there are some things which won't generate an event such as
+     // performOnMainThread, so we do the callout here too. There is probably a
+     // better way to do this.
++    NSArray *modes = @[
++        NSDefaultRunLoopMode, NSModalPanelRunLoopMode, NSEventTrackingRunLoopMode
++    ];
++
++    // the run loop of another thread need not ever run
++    if (![NSThread isMainThread]) {
++        [NSApp performSelectorOnMainThread: @selector(_displayAllWindowsIfNeeded)
++                                withObject: nil
++                             waitUntilDone: NO
++                                     modes: modes];
++        return;
++    }
+ 
+     // Be sure we don't accumulate unneeded perform operations.
+     NSRunLoop *runLoop = [NSRunLoop currentRunLoop];
+@@ -1908,12 +1921,9 @@ static BOOL _allowsAutomaticWindowTabbing;
+                       target: NSApp
+                     argument: nil
+                        order: 0
+-                       modes: @[
+-                           NSDefaultRunLoopMode, NSModalPanelRunLoopMode,
+-                           NSEventTrackingRunLoopMode
+-                       ]];
+-    _viewsNeedDisplay = viewsNeedDisplay;
++                       modes: modes];
+ }
++// END_NSWINDOW_REDISPLAY_SCHEDULING
+ 
+ - (void) disableFlushWindow {
+     _flushDisabled++;
+@@ -1952,6 +1962,9 @@ static BOOL _allowsAutomaticWindowTabbing;
+ }
+ 
+ - (void) displayIfNeeded {
++    // this call answers whatever was queued; a mark made from here on queues again
++    __atomic_store_n(&_displayScheduled, NO, __ATOMIC_SEQ_CST);
++
+     if (getenv("DARLING_FRAME_TRACE") != NULL && [self isVisible] && [self viewsNeedDisplay])
+         NSLog(@"FRAME-TRACE display window %p miniaturized %d depth %d", self,
+               (int) [self isMiniaturized], (int) _flushDisabled);
+@@ -1961,6 +1974,9 @@ static BOOL _allowsAutomaticWindowTabbing;
+         return;
+     }
+ 
++    // cleared before the views draw: one marked while they do must not be forgotten with this pass
++    [self setViewsNeedDisplay: NO];
++
+     @autoreleasepool {
+         if ([NSGraphicsContext quartzDebuggingIsEnabled]) {
+             // Show all the views getting redrawn.
+@@ -1976,7 +1992,6 @@ static BOOL _allowsAutomaticWindowTabbing;
+         [_backgroundView displayIfNeeded];
+         [self enableFlushWindow];
+         [self flushWindowIfNeeded];
+-        [self setViewsNeedDisplay: NO];
+     }
+ }
+ 

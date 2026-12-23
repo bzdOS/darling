@@ -523,3 +523,5 @@ xnu xnu-emulation-gettimeofday-mach-time.patch
 # traps: a passed deadline is an immediate ETIMEDOUT and too long a wait stays long. Applies after
 # xnu-emulation-gettimeofday-mach-time.patch.
 xnu xnu-emulation-semwait-timeout-width.patch
+# cocotron-appkit-lost-changes.patch: a change made during a display pass, or while nothing could be drawn, was forgotten.
+cocotron cocotron-appkit-lost-changes.patch
