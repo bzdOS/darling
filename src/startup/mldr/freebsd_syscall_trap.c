@@ -3014,6 +3014,92 @@ static long mldr_linux_fcntl(long fd, long cmd, long arg, mcontext_t *mc);
 #include "linux_syscalls_extra.h" /* needs the helpers above */
 /* END_LINUX_SYSCALLS_EXTRA_INCLUDE */
 
+/* START_MLDR_DARLING_MOUNTS */
+/*
+ * The guest cannot read the host mount table: it has no /proc/self/mounts, and Linux statfs carries no mount names.
+ * A private prctl option answers from statfs, fstatfs and getfsstat of the host in Darwin's statfs64 layout. The
+ * mount points are host paths, the guest library maps them. An older loader answers EINVAL to the unknown option.
+ */
+#define DARLING_PR_MOUNTS   0x444d4e54 /* "DMNT", the guest library has the same value */
+#define DARLING_MOUNTS_PATH 1
+#define DARLING_MOUNTS_FD   2
+#define DARLING_MOUNTS_ALL  3
+#define DARLING_MOUNTS_MAX  1024
+
+struct mldr_darwin_statfs64 {
+    uint32_t f_bsize;
+    int32_t  f_iosize;
+    uint64_t f_blocks, f_bfree, f_bavail, f_files, f_ffree;
+    int32_t  f_fsid[2];
+    uint32_t f_owner, f_type, f_flags, f_fssubtype;
+    char     f_fstypename[16];
+    char     f_mntonname[1024];
+    char     f_mntfromname[1024];
+    uint32_t f_reserved[8];
+};
+_Static_assert(sizeof(struct mldr_darwin_statfs64) == 2168, "Darwin statfs64 layout");
+
+static void
+mldr_darwin_statfs(const struct statfs *in, struct mldr_darwin_statfs64 *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->f_bsize  = (uint32_t)in->f_bsize;
+    out->f_iosize = in->f_iosize > INT32_MAX ? INT32_MAX : (int32_t)in->f_iosize;
+    out->f_blocks = in->f_blocks;
+    out->f_bfree  = in->f_bfree;
+    /* the host counts these below zero once the reserve is in use, Darwin's counters are unsigned */
+    out->f_bavail = in->f_bavail < 0 ? 0 : (uint64_t)in->f_bavail;
+    out->f_files  = in->f_files;
+    out->f_ffree  = in->f_ffree < 0 ? 0 : (uint64_t)in->f_ffree;
+    out->f_fsid[0] = in->f_fsid.val[0];
+    out->f_fsid[1] = in->f_fsid.val[1];
+    out->f_owner  = in->f_owner;
+    out->f_type   = in->f_type;
+    /* these bits have one value on both systems, the others do not (0x10 is MNT_NODEV there, NFSv4 ACLs here) */
+    out->f_flags  = (uint32_t)(in->f_flags & (MNT_RDONLY | MNT_SYNCHRONOUS | MNT_NOEXEC | MNT_NOSUID |
+        MNT_UNION | MNT_ASYNC | MNT_LOCAL | MNT_QUOTA | MNT_ROOTFS));
+    strlcpy(out->f_fstypename, in->f_fstypename, sizeof(out->f_fstypename));
+    strlcpy(out->f_mntonname, in->f_mntonname, sizeof(out->f_mntonname));
+    strlcpy(out->f_mntfromname, in->f_mntfromname, sizeof(out->f_mntfromname));
+}
+
+/* op PATH and FD fill one entry and return 0; ALL returns the number of entries, or of mounts when out is NULL. */
+static long
+mldr_darling_mounts(long op, long target, struct mldr_darwin_statfs64 *out, long count)
+{
+    if (op == DARLING_MOUNTS_PATH || op == DARLING_MOUNTS_FD) {
+        struct statfs one;
+        if (out == NULL)
+            return -EFAULT;
+        long r = freebsd_raw_syscall(op == DARLING_MOUNTS_FD ? SYS_fstatfs : SYS_statfs,
+            target, (long)&one, 0, 0, 0, 0);
+        if (r < 0)
+            return r;
+        mldr_darwin_statfs(&one, out);
+        return 0;
+    }
+    if (op != DARLING_MOUNTS_ALL)
+        return -EINVAL;
+    if (out == NULL)
+        return freebsd_raw_syscall(SYS_getfsstat, 0, 0, MNT_NOWAIT, 0, 0, 0);
+    if (count <= 0)
+        return 0;
+    if (count > DARLING_MOUNTS_MAX)
+        count = DARLING_MOUNTS_MAX;
+
+    /* a struct statfs is over 2 KiB and this runs on the trap stack: take the table from the kernel directly */
+    size_t bytes = (size_t)count * sizeof(struct statfs);
+    long all = freebsd_raw_syscall(SYS_mmap, 0, (long)bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (all < 0)
+        return all;
+    long n = freebsd_raw_syscall(SYS_getfsstat, all, (long)bytes, MNT_NOWAIT, 0, 0, 0);
+    for (long i = 0; i < n; i++)
+        mldr_darwin_statfs((const struct statfs *)all + i, out + i);
+    freebsd_raw_syscall(SYS_munmap, all, (long)bytes, 0, 0, 0, 0);
+    return n;
+}
+/* END_MLDR_DARLING_MOUNTS */
+
 static long
 dispatch_linux_syscall_host_errno(unsigned int linux_nr,
                        long a1, long a2, long a3,
@@ -4253,6 +4339,8 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         case 29: /* PR_SET_TIMERSLACK */
         case 38: /* PR_SET_NO_NEW_PRIVS */
             return 0;
+        case DARLING_PR_MOUNTS:
+            return mldr_darling_mounts(a2, a3, (struct mldr_darwin_statfs64 *)a4, a5);
         case 2:  /* PR_GET_PDEATHSIG: int *arg2 */
             if (a2 != 0) *(int *)a2 = 0;
             return 0;
