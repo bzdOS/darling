@@ -403,3 +403,6 @@ cocotron cocotron-wayland-display-mode.patch
 # call. Applies after xnu-fork-wait-child-pipe.patch and
 # xnu-emulation-guarded-descriptors.patch.
 xnu xnu-emulation-spawn-cloexec-default.patch
+# xnu-emulation-execve-nocancel.patch: execve opened and read the image through the cancelable wrappers. XNU's execve is
+# not a cancellation point, and posix_spawn runs this in a freshly forked child.
+xnu xnu-emulation-execve-nocancel.patch
