@@ -267,7 +267,8 @@ mldr_proc_host_path(const char *args, size_t len, const char **argv)
     const char *mldr_end = bang != NULL ? bang : next - 1;
 
     *argv = args;
-    if (mldr_end - args < 5 || memcmp(mldr_end - 5, "/mldr", 5) != 0)
+    /* the server starts the first process by the bare name */
+    if (mldr_end - args < 4 || memcmp(mldr_end - 4, "mldr", 4) != 0 || (mldr_end - args > 4 && mldr_end[-5] != '/'))
         return NULL;
     if (bang == NULL && (next >= args + len || *next != '/'))
         return NULL;
