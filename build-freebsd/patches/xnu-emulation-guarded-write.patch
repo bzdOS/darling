@@ -1,0 +1,244 @@
+diff --git a/darling/src/libsystem_kernel/emulation/CMakeLists.txt b/darling/src/libsystem_kernel/emulation/CMakeLists.txt
+--- a/darling/src/libsystem_kernel/emulation/CMakeLists.txt
++++ b/darling/src/libsystem_kernel/emulation/CMakeLists.txt
+@@ -136,6 +136,7 @@
+ 	src/xnu_syscall/bsd/impl/guarded/guarded_close_np.c
+ 	src/xnu_syscall/bsd/impl/guarded/guarded_kqueue_np.c
+ 	src/xnu_syscall/bsd/impl/guarded/guarded_open_np.c
++	src/xnu_syscall/bsd/impl/guarded/guarded_write_np.c
+ 	src/xnu_syscall/bsd/impl/hfs/stub.c
+ 	src/xnu_syscall/bsd/impl/ioctl/ioctl.c
+ 	src/xnu_syscall/bsd/impl/kqueue/kevent.c
+diff --git a/darling/src/libsystem_kernel/emulation/include/common/guarded/guest.h b/darling/src/libsystem_kernel/emulation/include/common/guarded/guest.h
+--- a/darling/src/libsystem_kernel/emulation/include/common/guarded/guest.h
++++ b/darling/src/libsystem_kernel/emulation/include/common/guarded/guest.h
+@@ -43,6 +43,9 @@
+ long guest_guard_change(int fd, const uint64_t* guard, unsigned int guardflags,
+ 	const uint64_t* nguard, unsigned int nguardflags, int* fdflagsp);
+ 
++// for the guarded write calls: the descriptor has to be guarded and the identifier has to match
++long guest_guard_check(int fd, uint64_t guard);
++
+ // takes the guard off for guarded_close_np: the identifier has to match
+ long guest_guard_release(int fd, uint64_t guard);
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/guarded/guarded_open_np.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/guarded/guarded_open_np.h
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/guarded/guarded_open_np.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/guarded/guarded_open_np.h
+@@ -4,5 +4,7 @@
+ #include <stdint.h>
+ 
+ long sys_guarded_open_np(const char* filename, const uint64_t* guardid, unsigned int guardflags, int flags, unsigned int mode);
++long sys_guarded_open_dprotected_np(const char* filename, const uint64_t* guardid, unsigned int guardflags, int flags,
++	int dpclass, int dpflags, unsigned int mode);
+ 
+ #endif // LINUX_GUARDED_OPEN_H
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/guarded/guarded_write_np.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/guarded/guarded_write_np.h
+new file mode 100644
+--- /dev/null
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/guarded/guarded_write_np.h
+@@ -0,0 +1,13 @@
++#ifndef LINUX_GUARDED_WRITE_H
++#define LINUX_GUARDED_WRITE_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++struct iovec;
++
++long sys_guarded_write_np(int fd, const uint64_t* guardid, const void* mem, size_t len);
++long sys_guarded_pwrite_np(int fd, const uint64_t* guardid, const void* mem, size_t len, long long ofs);
++long sys_guarded_writev_np(int fd, const uint64_t* guardid, struct iovec* iovp, int iovcnt);
++
++#endif // LINUX_GUARDED_WRITE_H
+diff --git a/darling/src/libsystem_kernel/emulation/src/common/guarded/guest.c b/darling/src/libsystem_kernel/emulation/src/common/guarded/guest.c
+--- a/darling/src/libsystem_kernel/emulation/src/common/guarded/guest.c
++++ b/darling/src/libsystem_kernel/emulation/src/common/guarded/guest.c
+@@ -112,6 +112,23 @@
+ 	return ret;
+ }
+ 
++// a guarded descriptor with this identifier; a mismatch is EPERM without an exception, as in XNU
++static long match_locked(int fd, uint64_t guard, struct guest_guard_entry** found)
++{
++	struct guest_guard_entry* entry = find_locked(fd);
++
++	if (entry == NULL || entry->attrs == 0)
++	{
++		int host_flags = host_fcntl(fd, LINUX_F_GETFD, 0);
++		return host_flags < 0 ? host_flags : -EINVAL;
++	}
++	if (entry->guard != guard)
++		return -EPERM;
++
++	*found = entry;
++	return 0;
++}
++
+ #endif // !VARIANT_DYLD
+ 
+ long guest_guard_validate(const uint64_t* guardid, unsigned int attrs)
+@@ -269,29 +286,33 @@
+ #endif
+ }
+ 
++long guest_guard_check(int fd, uint64_t guard)
++{
++#ifdef VARIANT_DYLD
++	return -ENOSYS;
++#else
++	struct guest_guard_entry* entry;
++
++	libsimple_lock_lock(&guest_guard_lock);
++	long ret = match_locked(fd, guard, &entry);
++	libsimple_lock_unlock(&guest_guard_lock);
++
++	return ret;
++#endif
++}
++
+ long guest_guard_release(int fd, uint64_t guard)
+ {
+ #ifdef VARIANT_DYLD
+ 	return -ENOSYS;
+ #else
+-	long ret = 0;
++	struct guest_guard_entry* entry;
+ 
+ 	libsimple_lock_lock(&guest_guard_lock);
+ 
+-	struct guest_guard_entry* entry = find_locked(fd);
+-	if (entry == NULL || entry->attrs == 0)
+-	{
+-		int host_flags = host_fcntl(fd, LINUX_F_GETFD, 0);
+-		ret = host_flags < 0 ? host_flags : -EINVAL;
+-	}
+-	else if (entry->guard != guard)
+-	{
+-		ret = -EPERM;
+-	}
+-	else
+-	{
++	long ret = match_locked(fd, guard, &entry);
++	if (ret == 0)
+ 		remove_locked(entry);
+-	}
+ 
+ 	libsimple_lock_unlock(&guest_guard_lock);
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
+@@ -26,6 +26,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/guarded/guarded_close_np.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/guarded/guarded_kqueue_np.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/guarded/guarded_open_np.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/guarded/guarded_write_np.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/hfs/stub.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/ioctl/ioctl.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/kqueue/kevent.h>
+@@ -487,6 +488,10 @@
+ 	[478] = sys_bsdthread_ctl,
+ 	[482] = sys_thread_selfusage,
+ 	[483] = sys_csrctl,
++	[484] = sys_guarded_open_dprotected_np,
++	[485] = sys_guarded_write_np,
++	[486] = sys_guarded_pwrite_np,
++	[487] = sys_guarded_writev_np,
+ 	[500] = sys_getentropy,
+ 	[515] = sys_ulock_wait,
+ 	[516] = sys_ulock_wake,
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/guarded/guarded_open_np.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/guarded/guarded_open_np.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/guarded/guarded_open_np.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/guarded/guarded_open_np.c
+@@ -26,3 +26,19 @@
+ 	return guest_guard_adopt(ret, *guardid, guardflags, 0);
+ #endif
+ }
++
++// values of XNU <sys/fcntl.h>
++#define BSD_O_DP_GETRAWENCRYPTED   0x0001
++#define BSD_O_DP_GETRAWUNENCRYPTED 0x0002
++
++// There is no data protection here, so dpclass has nothing to set: what is left
++// of guarded_open_dprotected_np is guarded_open_np and its refusal to write raw.
++long sys_guarded_open_dprotected_np(const char* filename, const uint64_t* guardid, unsigned int guardflags, int flags,
++	int dpclass, int dpflags, unsigned int mode)
++{
++	if ((dpflags & (BSD_O_DP_GETRAWENCRYPTED | BSD_O_DP_GETRAWUNENCRYPTED)) != 0
++		&& (flags & (BSD_O_WRONLY | BSD_O_RDWR)) != 0)
++		return -EINVAL;
++
++	return sys_guarded_open_np(filename, guardid, guardflags, flags, mode);
++}
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/guarded/guarded_write_np.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/guarded/guarded_write_np.c
+new file mode 100644
+--- /dev/null
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/guarded/guarded_write_np.c
+@@ -0,0 +1,66 @@
++#include <darling/emulation/xnu_syscall/bsd/impl/guarded/guarded_write_np.h>
++
++#include <sys/errno.h>
++
++#include <darling/emulation/common/base.h>
++#include <darling/emulation/common/guarded/guest.h>
++#include <darling/emulation/conversion/errno.h>
++#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++
++#define BSD_UIO_MAXIOV 1024
++
++/* START_GUARDED_WRITE */
++// The writes of the holder of the identifier: GUARD_WRITE does not stop them, so
++// they go to the host directly and not through the checks of write(2).
++static long check_guard(int fd, const uint64_t* guardid)
++{
++	if (guardid == NULL)
++		return -EFAULT;
++	return guest_guard_check(fd, *guardid);
++}
++
++VISIBLE // made visible for xtrace
++long sys_guarded_write_np(int fd, const uint64_t* guardid, const void* mem, size_t len)
++{
++	long ret = check_guard(fd, guardid);
++	if (ret < 0)
++		return ret;
++
++	ret = LINUX_SYSCALL3(__NR_write, fd, mem, len);
++	if (ret < 0)
++		return errno_linux_to_bsd(ret);
++
++	return ret;
++}
++
++VISIBLE // made visible for xtrace
++long sys_guarded_pwrite_np(int fd, const uint64_t* guardid, const void* mem, size_t len, long long ofs)
++{
++	long ret = check_guard(fd, guardid);
++	if (ret < 0)
++		return ret;
++
++	ret = LINUX_SYSCALL(__NR_pwrite64, fd, mem, len, LL_ARG(ofs));
++	if (ret < 0)
++		return errno_linux_to_bsd(ret);
++
++	return ret;
++}
++
++VISIBLE // made visible for xtrace
++long sys_guarded_writev_np(int fd, const uint64_t* guardid, struct iovec* iovp, int iovcnt)
++{
++	if (iovcnt <= 0 || iovcnt > BSD_UIO_MAXIOV)
++		return -EINVAL;
++
++	long ret = check_guard(fd, guardid);
++	if (ret < 0)
++		return ret;
++
++	ret = LINUX_SYSCALL3(__NR_writev, fd, iovp, iovcnt);
++	if (ret < 0)
++		return errno_linux_to_bsd(ret);
++
++	return ret;
++}
++/* END_GUARDED_WRITE */

@@ -354,3 +354,5 @@ xnu xnu-emulation-fileport-makefd.patch
 darlingserver darlingserver-host-facts.patch
 # thread CPU time is real, and a MAC policy that is not there says so
 xnu xnu-emulation-thread-selfusage.patch
+# the holder of a guard can write through it, and open with a protection class
+xnu xnu-emulation-guarded-write.patch
