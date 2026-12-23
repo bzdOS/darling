@@ -1,0 +1,75 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+index 17e2ab5..58c2a63 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -380,6 +380,36 @@ static void state_from_kernel(struct linux_ucontext* ctxt, const void* tstate, c
+ #endif
+ }
+ 
++// START_SIGEXC_HOST_DEFAULT
++// Puts the default action of the host in place of sigexc_handler.
++static void sigexc_host_default(int linux_signum)
++{
++	struct linux_sigaction sa;
++	sa.sa_sigaction = (linux_sig_handler*) NULL; // SIG_DFL
++	sa.sa_mask = 0x7fffffff; // all other standard Unix signals should be blocked while the handler is run
++	sa.sa_flags = LINUX_SA_RESTORER | LINUX_SA_SIGINFO | LINUX_SA_RESTART | LINUX_SA_ONSTACK;
++	sa.sa_restorer = sig_restorer;
++
++	LINUX_SYSCALL(__NR_rt_sigaction, linux_signum,
++			&sa, NULL,
++			sizeof(sa.sa_mask));
++}
++// END_SIGEXC_HOST_DEFAULT
++
++// START_SIGEXC_APP_HANDLER_RETURNED
++// The loader ends the process with 128+n when a handler of SEGV, BUS or ABRT returns. A handler that put SIG_DFL
++// back asked to die of the signal, and the loader sees that only in the host disposition, which sigaction() of the
++// guest leaves alone for these signals.
++static void sigexc_app_handler_returned(int linux_signum)
++{
++	if (sig_handlers[linux_signum])
++		return;
++
++	if (linux_signum == LINUX_SIGSEGV || linux_signum == LINUX_SIGBUS || linux_signum == LINUX_SIGABRT)
++		sigexc_host_default(linux_signum);
++}
++// END_SIGEXC_APP_HANDLER_RETURNED
++
+ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_ucontext* ctxt)
+ {
+ 	int status = dserver_rpc_interrupt_enter();
+@@ -440,6 +470,7 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
+ 		}
+ 		if (sig_handlers[linux_signum] && sig_handlers[linux_signum] != SIG_IGN) {
+ 			handler_linux_to_bsd(linux_signum, info, ctxt);
++			sigexc_app_handler_returned(linux_signum);
+ 		}
+ 		goto out;
+ 	}
+@@ -478,6 +509,7 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
+ 				&set, NULL, sizeof(linux_sigset_t));
+ 
+ 			handler_linux_to_bsd(linux_signum, info, ctxt);
++			sigexc_app_handler_returned(linux_signum);
+ 		}
+ 		else
+ 		{
+@@ -499,16 +531,7 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
+ 			else
+ 			{
+ 				kern_printf("sigexc: emulating default signal effects\n");
+-				// Set handler to SIG_DFL
+-				struct linux_sigaction sa;
+-				sa.sa_sigaction = (linux_sig_handler*) NULL; // SIG_DFL
+-				sa.sa_mask = 0x7fffffff; // all other standard Unix signals should be blocked while the handler is run
+-				sa.sa_flags = LINUX_SA_RESTORER | LINUX_SA_SIGINFO | LINUX_SA_RESTART | LINUX_SA_ONSTACK;
+-				sa.sa_restorer = sig_restorer;
+-
+-				LINUX_SYSCALL(__NR_rt_sigaction, linux_signum,
+-						&sa, NULL,
+-						sizeof(sa.sa_mask));
++				sigexc_host_default(linux_signum);
+ 
+ 				// Resend signal to self
+ 				linux_signal_own_thread(linux_signum);

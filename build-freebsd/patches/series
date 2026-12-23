@@ -370,3 +370,7 @@ xnu xnu-emulation-signal-stop.patch
 # (ignore, or a stop by SIGTTIN) left the host disposition at SIG_DFL, so a handler installed afterwards was never
 # called.
 xnu xnu-emulation-signal-default-keeps-handler.patch
+# xnu-emulation-signal-fatal-default-taken-back.patch: a SEGV, BUS or ABRT handler that set SIG_DFL and returned
+# ended the process with exit status 128+n, not with the signal: the reset stayed in the guest's table and the loader
+# never saw it.
+xnu xnu-emulation-signal-fatal-default-taken-back.patch
