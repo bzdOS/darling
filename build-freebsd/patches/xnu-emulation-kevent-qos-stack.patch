@@ -1,0 +1,14 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/kqueue/kevent_qos.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/kqueue/kevent_qos.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/kqueue/kevent_qos.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/kqueue/kevent_qos.c
+@@ -51,7 +51,9 @@
+ 		eventlist64 = (struct kevent64_s*) __builtin_alloca(nevents * sizeof(struct kevent64_s));
+ 	if (nevents == 0 && (flags & KEVENT_FLAG_WORKQ))
+ 	{
+-		eventlist = (struct kevent_qos_s*) __builtin_alloca(nevents * sizeof(struct kevent_qos_s));
++		// one event is received, into our own storage; the thread that handles it may
++		// hand back a longer list, up to XNU's WQ_KEVENT_LIST_LEN
++		eventlist = (struct kevent_qos_s*) __builtin_alloca(16 * sizeof(struct kevent_qos_s));
+ 		nevents = 1;
+ 		eventlist64 = (struct kevent64_s*) __builtin_alloca(nevents * sizeof(struct kevent64_s));
+ 	}

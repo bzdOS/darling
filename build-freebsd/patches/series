@@ -459,3 +459,5 @@ xnu xnu-emulation-caller-buffer-bounds.patch
 xnu xnu-emulation-legacy-statfs.patch
 # TIOCIXON and TIOCIXOFF return 0, not the number of characters written
 xnu xnu-emulation-tiocixon-return.patch
+# the work queue kevent call allocated no room for its event list
+xnu xnu-emulation-kevent-qos-stack.patch
