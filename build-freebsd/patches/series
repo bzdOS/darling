@@ -506,3 +506,5 @@ darlingserver darlingserver-kqchan-modify-ack.patch
 # darlingserver-kqchan-waiter-rearm.patch: the watcher of a port set could end up waiting for a read nobody owed it,
 # wait on the queue of a destroyed set, or leave that queue locked.
 darlingserver darlingserver-kqchan-waiter-rearm.patch
+# getdirentries goes back to the first record it had no room for, and basep is where the read began
+xnu xnu-emulation-getdirentries-give-back.patch

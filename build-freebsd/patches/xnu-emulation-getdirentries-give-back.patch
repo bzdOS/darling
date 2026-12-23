@@ -1,0 +1,108 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/dirent/getdirentries.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/dirent/getdirentries.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/dirent/getdirentries.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/dirent/getdirentries.c
+@@ -7,6 +7,7 @@
+ #include <darling/emulation/conversion/dirent/getdirentries.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/unistd/lseek.h>
+ 
+ #define LINUX_SEEK_SET 0
+ #define LINUX_SEEK_CUR 1
+@@ -46,8 +47,11 @@
+ 
+ 	char buf[max_entry_count * LINUX_DIRENT64_MIN_SIZE];
+ 
+-	if (basep)
+-		*basep = 0;
++	/* START_GETDIRENTRIES_POSITION */
++	// basep is where this read begins, as in XNU; resume follows what the caller got
++	long long start = sys_lseek(fd, 0, LINUX_SEEK_CUR);
++	long long resume = start;
++	/* END_GETDIRENTRIES_POSITION */
+ 
+ 	ret = LINUX_SYSCALL(__NR_getdents64, fd, buf, sizeof(buf));
+ 	if (ret < 0)
+@@ -79,7 +83,20 @@
+ 
+ 		opos += bsd->d_reclen;
+ 		bpos += l64->d_reclen;
++		resume = l64->d_off;
++	}
++
++	/* START_GETDIRENTRIES_GIVE_BACK */
++	// the two records differ in size, so the host may have handed over more than fits
++	// here. Those are read past already: go back, or no later call would see them.
++	// A position that cannot be restored is an error: entries would be lost in silence
++	if (bpos < ret)
++	{
++		long long back = sys_lseek(fd, resume, LINUX_SEEK_SET);
++		if (back < 0)
++			return back;
+ 	}
++	/* END_GETDIRENTRIES_GIVE_BACK */
+ 
+ 	/* START_GETDIRENTRIES_NO_ROOM */
+ 	// zero would read as the end of the directory. With no room even for "." the host
+@@ -88,6 +105,12 @@
+ 		return -EINVAL;
+ 	/* END_GETDIRENTRIES_NO_ROOM */
+ 
++	/* START_GETDIRENTRIES_BASEP */
++	// written only by a read that succeeds, as in XNU
++	if (basep)
++		*basep = start;
++	/* END_GETDIRENTRIES_BASEP */
++
+ 	return opos;
+ }
+ 
+@@ -105,8 +128,11 @@
+ 
+ 	char buf[max_entry_count * LINUX_DIRENT64_MIN_SIZE];
+ 
+-	if (basep)
+-		*basep = 0;
++	/* START_GETDIRENTRIES64_POSITION */
++	// basep is where this read begins, as in XNU; resume follows what the caller got
++	long long start = sys_lseek(fd, 0, LINUX_SEEK_CUR);
++	long long resume = start;
++	/* END_GETDIRENTRIES64_POSITION */
+ 
+ 	ret = LINUX_SYSCALL(__NR_getdents64, fd, buf, sizeof(buf));
+ 	if (ret < 0)
+@@ -139,13 +165,18 @@
+ 
+ 		opos += bsd->d_reclen;
+ 		bpos += l64->d_reclen;
++		resume = l64->d_off;
+ 	}
+ 
+-	/*
+-	if (bpos < ret) {
+-		__simple_printf("bpos < ret; %d < %d", bpos, ret);
++	/* START_GETDIRENTRIES64_GIVE_BACK */
++	// as above
++	if (bpos < ret)
++	{
++		long long back = sys_lseek(fd, resume, LINUX_SEEK_SET);
++		if (back < 0)
++			return back;
+ 	}
+-	*/
++	/* END_GETDIRENTRIES64_GIVE_BACK */
+ 
+ 	/* START_GETDIRENTRIES64_NO_ROOM */
+ 	// as above
+@@ -153,5 +184,11 @@
+ 		return -EINVAL;
+ 	/* END_GETDIRENTRIES64_NO_ROOM */
+ 
++	/* START_GETDIRENTRIES64_BASEP */
++	// as above
++	if (basep)
++		*basep = start;
++	/* END_GETDIRENTRIES64_BASEP */
++
+ 	return opos;
+ }
