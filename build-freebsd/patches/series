@@ -453,3 +453,5 @@ libsystem libsystem-atfork-kqueue-first.patch
 libkqueue libkqueue-atfork-drop-entries.patch
 # getattrlist writes within the caller's buffer; entry count and attribute order as XNU
 xnu xnu-emulation-attrlist-bounds.patch
+# sysctl, proc_pidinfo, getdirentries, getlogin and csrctl keep to the caller's size
+xnu xnu-emulation-caller-buffer-bounds.patch

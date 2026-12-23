@@ -1,0 +1,302 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
+@@ -130,13 +130,14 @@
+ 	int r;
+ 	int* ovalue = (int*) old;
+ 
++	// every value here goes out only if the caller's length holds it
++	sysctl_handle_size(sizeof(int));
++
+ 	r = sys_getrlimit(BSD_RLIMIT_STACK, &lim);
+ 	if (r < 0)
+ 		return r;
+ 
+-	if (ovalue != NULL)
+-		*ovalue = lim.rlim_cur / 4;
+-	*oldlen = sizeof(int);
++	*ovalue = lim.rlim_cur / 4;
+ 	return 0;
+ }
+ 
+@@ -251,13 +252,15 @@
+ sysctl_handler(handle_maxproc)
+ {
+ 	char buf[16];
+-	int fd = sys_open("/proc/sys/kernel/pid_max", BSD_O_RDONLY, 0);
++	int fd;
+ 	int value = 1024;
+ 	int* ovalue = (int*) old;
+ 	
+ 	if (!oldlen)
+ 		return -EINVAL;
++	sysctl_handle_size(sizeof(int));
+ 	
++	fd = sys_open("/proc/sys/kernel/pid_max", BSD_O_RDONLY, 0);
+ 	if (fd >= 0)
+ 	{
+ 		int rd = sys_read(fd, buf, sizeof(buf) - 1);
+@@ -270,9 +273,7 @@
+ 		}
+ 	}
+ 	
+-	if (ovalue != NULL)
+-		*ovalue = value;
+-	*oldlen = sizeof(int);
++	*ovalue = value;
+ 	
+ 	return 0;
+ }
+@@ -283,9 +284,8 @@
+ 	if (!oldlen)
+ 		return -EINVAL;
+ 
+-	if (*oldlen >= sizeof(int))
+-		*ovalue = 0;
+-	*oldlen = sizeof(int);
++	sysctl_handle_size(sizeof(int));
++	*ovalue = 0;
+ 
+ 	return 0;
+ }
+@@ -296,9 +296,8 @@
+ 	if (!oldlen)
+ 		return -EINVAL;
+ 
+-	if (*oldlen >= sizeof(int))
+-		*ovalue = 0;
+-	*oldlen = sizeof(int);
++	sysctl_handle_size(sizeof(int));
++	*ovalue = 0;
+ 
+ 	return 0;
+ }
+@@ -308,27 +307,24 @@
+ 	int* ovalue = (int*) old;
+ 	if (!oldlen)
+ 		return -EINVAL;
+-	if (*oldlen >= sizeof(int))
+-		*ovalue = -1;
+-	*oldlen = sizeof(int);
++	sysctl_handle_size(sizeof(int));
++	*ovalue = -1;
+ 	return 0;
+ }
+ 
+ sysctl_handler(handle_usrstack32)
+ {
+ 	unsigned int* ovalue = (unsigned int*) old;
+-	if (ovalue)
+-		*ovalue = __darling_thread_get_stack();
+-	*oldlen = sizeof(*ovalue);
++	sysctl_handle_size(sizeof(*ovalue));
++	*ovalue = __darling_thread_get_stack();
+ 	return 0;
+ }
+ 
+ sysctl_handler(handle_usrstack64)
+ {
+ 	unsigned long long* ovalue = (unsigned long long*) old;
+-	if (ovalue)
+-		*ovalue = __darling_thread_get_stack();
+-	*oldlen = sizeof(*ovalue);
++	sysctl_handle_size(sizeof(*ovalue));
++	*ovalue = __darling_thread_get_stack();
+ 	return 0;
+ }
+ 
+@@ -344,16 +340,14 @@
+ // 0: bare metal (the emulated machine is not a hypervisor guest).
+ static sysctl_handler(handle_hv_vmm_present) {
+ 	int* ovalue = (int*)old;
+-	if (ovalue)
+-		*ovalue = 0;
+-	*oldlen = sizeof(*ovalue);
++	sysctl_handle_size(sizeof(*ovalue));
++	*ovalue = 0;
+ 	return 0;
+ }
+ 
+ static sysctl_handler(handle_osrevision) {
+ 	int* ovalue = (int*)old;
+-	if (ovalue)
+-		*ovalue = EMULATED_OSREVISION;
+-	*oldlen = sizeof(*ovalue);
++	sysctl_handle_size(sizeof(*ovalue));
++	*ovalue = EMULATED_OSREVISION;
+ 	return 0;
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/dirent/getdirentries.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/dirent/getdirentries.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/dirent/getdirentries.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/dirent/getdirentries.c
+@@ -1,6 +1,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/dirent/getdirentries.h>
+ 
+ #include <sys/dirent.h>
++#include <sys/errno.h>
+ 
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/dirent/getdirentries.h>
+@@ -62,7 +63,9 @@
+ 		bsd = (struct bsd_dirent*) (ibuf + opos);
+ 		slen = strlen(l64->d_name);
+ 
+-		if (len-opos < sizeof(struct bsd_dirent) + slen + 1)
++		// the record is rounded up to 4, and it is the rounded length that has to
++		// fit: the count returned must not pass the caller's length
++		if (len-opos < ALIGN(sizeof(struct bsd_dirent) + slen + 1, 4))
+ 			break;
+ 
+ 		bsd->d_ino = l64->d_ino;
+@@ -78,6 +81,10 @@
+ 		bpos += l64->d_reclen;
+ 	}
+ 
++	// zero would read as the end of the directory
++	if (opos == 0 && ret > 0)
++		return -EINVAL;
++
+ 	return opos;
+ }
+ 
+@@ -112,7 +119,9 @@
+ 		bsd = (struct bsd_dirent64*) (ibuf + opos);
+ 		slen = strlen(l64->d_name);
+ 
+-		if (len-opos < sizeof(struct bsd_dirent64) + slen + 1)
++		// the record is rounded up to 4, and it is the rounded length that has to
++		// fit: the count returned must not pass the caller's length
++		if (len-opos < ALIGN(sizeof(struct bsd_dirent64) + slen + 1, 4))
+ 			break;
+ 
+ 		bsd->d_ino = l64->d_ino;
+@@ -135,5 +144,8 @@
+ 	}
+ 	*/
+ 
++	if (opos == 0 && ret > 0)
++		return -EINVAL;
++
+ 	return opos;
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/csrctl.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/csrctl.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/csrctl.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/csrctl.c
+@@ -2,6 +2,7 @@
+ 
+ #define PRIVATE
+ #include <sys/csr.h>
++#include <sys/errno.h>
+ 
+ #include <darling/emulation/conversion/duct_errno.h>
+ 
+@@ -13,10 +14,13 @@
+ 		} break;
+ 		case CSR_SYSCALL_GET_ACTIVE_CONFIG: {
+ 			// set everything to "allowed"
++			// XNU: the caller says how large its value is
++			if (!useraddr || usersize != sizeof(uint32_t))
++				return -EINVAL;
+ 			*(uint32_t*)useraddr = CSR_VALID_FLAGS;
+ 			return 0;
+ 		} break;
+ 		default:
+-			return ENOSYS;
++			return -ENOSYS;
+ 	}
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/getlogin.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/getlogin.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/getlogin.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/getlogin.c
+@@ -21,7 +21,8 @@
+ 	}
+ 	else
+ 	{
+-		*buf = '\0';
++		if (len > 0)
++			*buf = '\0';
+ 		return 0;
+ 	}
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
+@@ -186,7 +186,8 @@
+ 	if (bufsize < sizeof(*info))
+ 		return -ENOSPC;
+ 
+-	memset(buffer, 0, bufsize);
++	// the structure only, never the caller's size: a negative one passes the test above
++	memset(info, 0, sizeof(*info));
+ 
+ #warning Get UUID from kernel
+ 	memcpy(info->p_uuid, fakeuuid, sizeof(info->p_uuid));
+@@ -345,7 +346,7 @@
+ 	if (bufsize < sizeof(*info))
+ 		return -ENOSPC;
+ 
+-	memset(buffer, 0, bufsize);
++	memset(info, 0, sizeof(*info));
+ 
+ 	__simple_sprintf(path, "/proc/%d/task/%d/comm", pid, tid);
+ 	// __simple_printf("Reading thread name from %s\n", path);
+@@ -375,7 +376,7 @@
+ 	if (bufsize < sizeof(*info))
+ 		return -ENOSPC;
+ 
+-	memset(buffer, 0, bufsize);
++	memset(info, 0, sizeof(*info));
+ 
+ 	__simple_sprintf(path, "/proc/%d/stat", pid);
+ 	if (!read_string(path, stat, sizeof(stat)))
+@@ -654,6 +655,14 @@
+ 	struct vchroot_unexpand_args args;
+ 	uint64_t fullLength;
+ 
++	/* START_PROC_PIDPATH_SIZE */
++	// XNU's limits on the caller's size, before anything is written
++	if ((uint32_t) bufsize < PROC_PIDPATHINFO_SIZE)
++		return -ENOMEM;
++	if ((uint32_t) bufsize > PROC_PIDPATHINFO_MAXSIZE)
++		return -EOVERFLOW;
++	/* END_PROC_PIDPATH_SIZE */
++
+ 	int rv = dserver_rpc_get_executable_path(pid, args.path, sizeof(args.path), &fullLength);
+ 
+ 	if (rv < 0) 
+@@ -669,6 +678,9 @@
+ 	if (rv != 0)
+ 		return rv;
+ 
++	if (strlen(args.path) >= (uint32_t) bufsize)
++		return -ENOSPC;
++
+ 	strncpy(buffer, args.path, bufsize);
+ 	return strlen(args.path);
+ }
+@@ -684,7 +696,7 @@
+ 	char *statptr;
+ 	const char* elem;
+ 
+-	memset(buffer, 0, bufsize);
++	memset(buffer, 0, sizeof(struct proc_taskinfo));
+ 	struct proc_taskinfo* ti = (struct proc_taskinfo*) buffer;
+ 
+ 	__simple_sprintf(path, "/proc/%d/stat", pid);
+@@ -781,8 +793,15 @@
+ 	if (!buffer)
+ 		return -EFAULT;
+ 	
++	/* START_PROC_LISTTHREADS_ROOM */
++	// XNU: room for one id at the least. An id is stored before the count is
++	// compared, so none at all may not get that far
++	if ((uint32_t) bufsize < sizeof(uint64_t))
++		return -ENOMEM;
++	/* END_PROC_LISTTHREADS_ROOM */
++
+ 	uint64_t* threads = (uint64_t*)buffer;
+-	int32_t maxCount = bufsize / sizeof(uint64_t);
++	int32_t maxCount = (uint32_t) bufsize / sizeof(uint64_t);
+ 	int32_t count = 0;
+ 	int fd, ret;
+ 	long basep = 0;
