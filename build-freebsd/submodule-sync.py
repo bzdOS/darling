@@ -18,7 +18,9 @@
 --check says what a sync would do (is every commit here, does every patch apply, which files differ)
 and touches no working file.
 
-Only files whose content differs are rewritten, so an unchanged tree keeps its mtimes. A missing
+Only files whose content differs are rewritten, so an unchanged tree keeps its mtimes. A submodule
+found in the wanted state is remembered by the stat of every file and directory in it; while commit,
+patches, HEAD and all those stats stay the same, git is not asked about it again. A missing
 commit is fetched from the checkout this tree was cloned from (its local "origin" remote).
 
 Work that the branch does not record is never overwritten and never silently left out of a build:
@@ -47,6 +49,7 @@ EXTERNAL = "src/external/"
 # The work is one lstat per file. On a host at its vnode limit (kern.maxvnodes) each of them recycles a vnode under
 # one kernel lock, so more threads only wait for each other: all submodules took 10 to 18 s with 2, over 60 s with 20.
 WORKERS = 2
+UNCHANGED = []      # submodules the stamp answered for
 
 
 class SyncError(Exception):
@@ -84,14 +87,26 @@ def read_series():
     return series
 
 
-def gitlinks(repo, *tree):
-    """{path: commit} of the submodules recorded in a tree, or in the index when no tree is given."""
-    out = git(repo, "ls-tree", "-r", *tree) if tree else git(repo, "ls-files", "-s")
+def tree_entries(repo, tree):
+    """(files, {path: commit} of the submodules) of a tree."""
+    files, links = [], {}
+    for record in git(repo, "ls-tree", "-r", "-z", tree).split("\0"):
+        if record:
+            meta, path = record.split("\t", 1)
+            if meta.startswith("160000 "):
+                links[path] = meta.split()[2]
+            else:
+                files.append(path)
+    return files, links
+
+
+def gitlinks(repo):
+    """{path: commit} of the submodules recorded in the index."""
     links = {}
-    for line in out.splitlines():
+    for line in git(repo, "ls-files", "-s").splitlines():
         if line.startswith("160000 "):
             meta, path = line.split("\t", 1)
-            links[path] = meta.split()[2 if tree else 1]
+            links[path] = meta.split()[1]
     return links
 
 
@@ -162,9 +177,103 @@ def ensure_repository(worktree, gitdir, commit, mirror):
 # END_REPOSITORY
 
 
+# START_STAMP
+# The stamp stands for one full check: "with these stats the worktree held tree T of key K at HEAD H". A write,
+# a restored mtime included, moves ctime; a new, removed or renamed entry moves the mtime of its directory.
+def gitdir_of(worktree):
+    dot = os.path.join(worktree, ".git")
+    if os.path.isdir(dot):
+        return dot
+    with open(dot) as f:
+        line = f.read().strip()
+    if not line.startswith("gitdir: "):
+        raise ValueError(dot)
+    return os.path.realpath(os.path.join(worktree, line[len("gitdir: "):]))
+
+
+def head_of(worktree, real):
+    with open(os.path.join(real, "HEAD")) as f:
+        line = f.read().strip()
+    return git(worktree, "rev-parse", "-q", "--verify", "HEAD^{commit}", ok=True) if line.startswith("ref:") else line
+
+
+def stat_digest(worktree, paths):
+    """(digest of the stats of paths, newest ctime among them)."""
+    digest, newest, prefix = hashlib.sha256(), 0, worktree + "/"
+    for path in paths:
+        st = os.lstat(prefix + path)
+        newest = max(newest, st.st_ctime_ns)
+        digest.update(b"%d %d %d %d %d\n" % (st.st_mode, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+    return digest.hexdigest(), newest
+
+
+def directories(worktree, nested):
+    """Every directory, the ones without a tracked file too: a file added to any of them moves only its mtime."""
+    found, todo = ["."], [""]
+    while todo:
+        top = todo.pop()
+        with os.scandir(os.path.join(worktree, top)) as entries:
+            for entry in entries:
+                path = top + entry.name
+                if entry.name != ".git" and path not in nested and entry.is_dir(follow_symlinks=False):
+                    found.append(path)
+                    todo.append(path + "/")
+    return found
+
+
+def time_on_disk(real):
+    """The time the filesystem gives a file written now: its own clock and granularity, not ours."""
+    probe = os.path.join(real, "darling-sync.probe")
+    with open(probe, "w") as f:
+        f.write("probe")
+    written = os.lstat(probe).st_ctime_ns
+    os.unlink(probe)
+    return written
+
+
+def unchanged(worktree, commit, key):
+    """{path: commit} of the nested submodules when nothing moved since the last full check, else None."""
+    try:
+        real = gitdir_of(worktree)
+        with open(os.path.join(real, "darling-sync.stamp"), "rb") as f:
+            first, _, names = f.read().partition(b"\n")
+        stamp = json.loads(first)
+        with open(os.path.join(real, "darling-sync.json")) as f:
+            state = json.load(f)
+        if stamp["key"] != key or state["key"] != key or stamp["tree"] != state["tree"]:
+            return None
+        if head_of(worktree, real) != commit or stat_digest(worktree, os.fsdecode(names).split("\0"))[0] != stamp["stat"]:
+            return None
+        return stamp["nested"]
+    except (OSError, ValueError, KeyError):
+        return None     # no stamp, or a recorded file is gone: the full check answers
+
+
+def remember(worktree, real, key, tree, files, nested, checked_from):
+    """Record the stats after a full check that began at checked_from (time_on_disk)."""
+    try:
+        paths = [*directories(worktree, nested), *files]
+        digest, newest = stat_digest(worktree, paths)
+        if newest >= checked_from:
+            return      # written while it was checked (by this sync too): the next run checks again
+        stamp = os.path.join(real, "darling-sync.stamp")
+        with open(stamp + ".new", "wb") as f:
+            f.write(json.dumps({"key": key, "tree": tree, "stat": digest, "nested": nested}).encode() + b"\n")
+            f.write(os.fsencode("\0".join(paths)))
+        os.replace(stamp + ".new", stamp)
+    except (OSError, UnicodeError):
+        pass            # without a stamp every run does the full check
+# END_STAMP
+
+
 # START_SYNC_ONE
 def sync_one(name, worktree, gitdir, commit, patches, mirror, check):
     """Bring one submodule (and the submodules inside it) to commit + patches; return report lines."""
+    key = content_key(commit, patches)
+    nested = unchanged(worktree, commit, key)
+    if nested is not None:
+        UNCHANGED.append(name)
+        return sync_nested(name, worktree, gitdir_of(worktree), nested, mirror, check)
     if not ensure_repository(worktree, gitdir, commit, mirror):
         return ["ABSENT %s: never checked out here or in the mirror, left as it is" % name]
     real = git(worktree, "rev-parse", "--absolute-git-dir")
@@ -174,10 +283,10 @@ def sync_one(name, worktree, gitdir, commit, patches, mirror, check):
         with open(state_file) as f:
             state = json.load(f)
 
-    key = content_key(commit, patches)
     try:
         want = state["tree"] if state.get("key") == key else wanted_tree(worktree, commit, patches, scratch)
-        nested = gitlinks(worktree, want)
+        files, nested = tree_entries(worktree, want)
+        checked_from = time_on_disk(real)
         have = content_on_disk(worktree, want, nested, state, applied, scratch)
         head = git(worktree, "rev-parse", "-q", "--verify", "HEAD^{commit}", ok=True)
         if state:
@@ -191,10 +300,17 @@ def sync_one(name, worktree, gitdir, commit, patches, mirror, check):
                 json.dump({"key": key, "tree": want, "head": commit}, f)
             os.replace(scratch, applied)
             os.replace(state_file + ".new", state_file)
+        if have == want and (not check or head == commit and state.get("key") == key):
+            remember(worktree, real, key, want, files, nested, checked_from)
     finally:
         for leftover in (scratch, scratch + ".lock"):
             if os.path.exists(leftover):
                 os.unlink(leftover)
+    return report + sync_nested(name, worktree, real, nested, mirror, check)
+
+
+def sync_nested(name, worktree, real, nested, mirror, check):
+    report = []
     for path, sha in nested.items():
         report += sync_one(name + "/" + path, os.path.join(worktree, path), os.path.join(real, "modules", path),
                            sha, [], os.path.join(mirror, "modules", path), check)
@@ -300,8 +416,9 @@ def main(argv):
             except (SyncError, OSError) as e:
                 failed += 1
                 print("FAIL %s: %s" % (n, e))
-    print("SUBMODULE-SYNC %s submodules=%d patches=%d failed=%d seconds=%.1f" % (
-        "FAIL" if failed else "ok", len(todo), sum(len(series.get(n, [])) for n in todo), failed, time.time() - started))
+    print("SUBMODULE-SYNC %s submodules=%d patches=%d failed=%d unchanged=%d seconds=%.1f" % (
+        "FAIL" if failed else "ok", len(todo), sum(len(series.get(n, [])) for n in todo), failed, len(UNCHANGED),
+        time.time() - started))
     return 1 if failed else 0
 
 

@@ -195,6 +195,127 @@ class SubmoduleSync(unittest.TestCase):
         self.assertEqual(self.sync("--key", "foo", "foo"), one * 2)
         self.assertEqual(self.sync("--key", "nosuch", "foo", rc=1).splitlines()[:2], ["-", one.strip()])
 
+    # START_STAMP_CASES
+    def settle(self):
+        """Sync until the stamp answers: the run that writes files records none, the next one checks and records."""
+        self.sync()
+        self.sync()
+        self.assertIn(" unchanged=1 ", self.sync())
+
+    def patched(self):
+        self.add_patch("p1.patch", "one", "two")
+        self.record()
+        self.pull()
+        self.settle()
+
+    def shim_git(self):
+        """git that logs its arguments and, with RACE_FILE set, writes that file after the content was read."""
+        bin_dir, log = os.path.join(self.top, "bin"), os.path.join(self.top, "git.log")
+        put(bin_dir, "git", '#!/bin/sh\necho "$@" >>"%s"\n'
+            'if [ "$3" = write-tree ] && [ -n "$RACE_FILE" ]; then echo mine >"$RACE_FILE"; fi\n'
+            'exec %s "$@"\n' % (log, shutil.which("git")))
+        os.chmod(os.path.join(bin_dir, "git"), 0o755)
+        path = os.environ["PATH"]
+        os.environ["PATH"] = bin_dir + os.pathsep + path
+        self.addCleanup(os.environ.__setitem__, "PATH", path)
+        self.addCleanup(os.environ.pop, "RACE_FILE", None)
+        return log
+
+    def refused(self, name):
+        out = self.sync(rc=1)
+        self.assertIn("edits that the branch does not record", out)
+        self.assertIn(name, out)
+
+    def test_unchanged_submodule_is_answered_without_git(self):
+        self.patched()
+        log = self.shim_git()
+        self.sync()
+        self.sync("--check")
+        with open(log) as f:
+            self.assertEqual([line for line in f if line.startswith("-C %s " % self.ssub)], [])
+
+    def test_stamp_edit_of_a_patched_file_is_seen(self):
+        self.patched()
+        path = os.path.join(self.ssub, "a.c")
+        before = os.stat(path)
+        put(self.ssub, "a.c", "TWO\n")                                 # same size
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))     # same mtime
+        self.refused("a.c")
+        self.assertEqual(get(self.ssub, "a.c"), "TWO\n")
+
+    def test_stamp_edit_of_a_patch_is_seen(self):
+        self.patched()
+        name = os.path.join(self.trunk, "build-freebsd/patches/p1.patch")
+        with open(name) as f:
+            body = f.read()
+        with open(name, "w") as f:
+            f.write(body.replace("+two", "+six"))
+        self.record()
+        self.pull()
+        self.assertIn("SYNCED foo", self.sync())
+        self.assertEqual(get(self.ssub, "a.c"), "six\n")
+
+    def test_stamp_moved_pointer_is_seen(self):
+        self.settle()
+        put(self.tsub, "a.c", "newer\n")
+        self.commit_sub("second")
+        self.record()
+        self.pull()
+        self.assertIn("SYNCED foo", self.sync())
+        self.assertEqual(get(self.ssub, "a.c"), "newer\n")
+
+    def test_stamp_deleted_file_is_seen(self):
+        self.patched()
+        os.unlink(os.path.join(self.ssub, "a.c"))
+        self.refused("a.c")
+
+    def test_stamp_other_changes_of_the_worktree_are_seen(self):
+        os.makedirs(os.path.join(self.tsub, "dir"))
+        put(self.tsub, "dir/c.c", "c\n")
+        self.commit_sub("dir")
+        self.record()
+        self.pull()
+        self.settle()
+        os.makedirs(os.path.join(self.ssub, "dir/empty"))
+        self.settle()                                   # an empty directory is no change, and is watched from now on
+        put(self.ssub, "dir/empty/new.c", "x\n")
+        self.refused("dir/empty/new.c")
+        os.unlink(os.path.join(self.ssub, "dir/empty/new.c"))
+        self.settle()
+        os.chmod(os.path.join(self.ssub, "b.c"), 0o755)
+        self.refused("b.c")
+
+    def test_stamp_commit_inside_the_submodule_is_seen(self):
+        self.settle()
+        git(self.ssub, "commit", "-q", "--allow-empty", "-m", "local work")
+        self.assertIn("is not recorded by the branch", self.sync(rc=1))
+
+    def test_stamp_is_not_taken_of_a_file_written_during_the_check(self):
+        self.sync()
+        self.shim_git()
+        os.environ["RACE_FILE"] = os.path.join(self.ssub, "b.c")
+        self.assertIn(" unchanged=0 ", self.sync())     # checked, and written right after its content was read
+        del os.environ["RACE_FILE"]
+        self.refused("b.c")
+
+    def test_stamp_edit_in_a_nested_submodule_is_seen(self):
+        dep, modules = os.path.join(self.tsub, "dep"), os.path.join(self.trunk, ".git/modules", SUB, "modules/dep")
+        os.makedirs(dep)
+        os.makedirs(os.path.dirname(modules))
+        git(dep, "init", "-q", "-b", "main", "--separate-git-dir", modules, ".")
+        put(dep, "d.c", "d\n")
+        git(dep, "add", "-A")
+        git(dep, "commit", "-qm", "dep")
+        self.commit_sub("with dep")
+        self.record()
+        self.pull()
+        self.sync()
+        self.sync()
+        self.assertIn(" unchanged=2 ", self.sync())
+        put(os.path.join(self.ssub, "dep"), "d.c", "mine\n")
+        self.refused("d.c")
+    # END_STAMP_CASES
+
 
 if __name__ == "__main__":
     unittest.main()
