@@ -374,3 +374,6 @@ xnu xnu-emulation-signal-default-keeps-handler.patch
 # ended the process with exit status 128+n, not with the signal: the reset stayed in the guest's table and the loader
 # never saw it.
 xnu xnu-emulation-signal-fatal-default-taken-back.patch
+# xnu-emulation-signal-default-unblocked.patch: a signal with default action delivered under sigsuspend() was resent
+# and then left pending by the mask from before the call, so it never ended the process.
+xnu xnu-emulation-signal-default-unblocked.patch

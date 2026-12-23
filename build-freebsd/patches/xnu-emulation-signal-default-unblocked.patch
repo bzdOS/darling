@@ -1,0 +1,18 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+index 58c2a63..0fa262c 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -533,6 +533,13 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
+ 				kern_printf("sigexc: emulating default signal effects\n");
+ 				sigexc_host_default(linux_signum);
+ 
++// START_SIGEXC_DEFAULT_UNBLOCKED
++				// The resent signal is delivered when this handler returns, under the mask that sigreturn restores.
++				// Under sigsuspend() that is the mask from before the call, which may block the very signal that
++				// ended the wait: it would stay pending for good.
++				ctxt->uc_sigmask &= ~(1ull << (linux_signum-1));
++// END_SIGEXC_DEFAULT_UNBLOCKED
++
+ 				// Resend signal to self
+ 				linux_signal_own_thread(linux_signum);
+ 			}
