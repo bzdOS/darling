@@ -22,7 +22,7 @@ libplatform libplatform-ulock-r24-probe.patch
 xnu xnu-kernel-link-platform-firstpass-input.patch
 cocotron cocotron-wayland-font-families.patch
 # cocotron-o2font-missing-face.patch: a missing family (Helvetica, Arial, Times, Menlo, ...) resolves to the
-# shipped one (Anthropic Sans) before a face is built, and the failure path no longer frees an object whose
+# generic one before a face is built, and the failure path no longer frees an object whose
 # ivars were never set (the free of the half-built font object corrupted the heap).
 cocotron cocotron-o2font-missing-face.patch
 # libkqueue-kqchan-eintr-retry.patch: the kqchan request/reply record I/O (machport, proc filters)
