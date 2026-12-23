@@ -1,0 +1,86 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/signal/kill.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/signal/kill.h
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/signal/kill.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/signal/kill.h
+@@ -2,5 +2,6 @@
+ #define LINUX_KILL_H
+ 
+ long sys_kill(int pid, int signum, int posix);
++void linux_signal_own_thread(int linux_signum);
+ 
+ #endif // LINUX_KILL_H
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -234,7 +234,7 @@ void sigexc_setup(void)
+ 		}
+ 		if (tracer != 0) {
+ 			kern_printf("sigexc: already traced -> SIGTRAP\n");
+-			sys_kill(0, SIGTRAP, 0);
++			linux_signal_own_thread(LINUX_SIGTRAP);
+ 		}
+ 	}
+ #else
+@@ -484,7 +484,7 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
+ 			if (bsd_signum == SIGTSTP || bsd_signum == SIGSTOP)
+ 			{
+ 				kern_printf("sigexc: emulating SIGTSTP/SIGSTOP\n");
+-				LINUX_SYSCALL(__NR_kill, 0, LINUX_SIGSTOP);
++				linux_signal_own_thread(LINUX_SIGSTOP);
+ 			}
+ 			else
+ 			{
+@@ -501,7 +501,7 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
+ 						sizeof(sa.sa_mask));
+ 
+ 				// Resend signal to self
+-				LINUX_SYSCALL(__NR_kill, 0, linux_signum);
++				linux_signal_own_thread(linux_signum);
+ 			}
+ 		}
+ 	}
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/abort_with_payload.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/abort_with_payload.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/abort_with_payload.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/abort_with_payload.c
+@@ -4,6 +4,7 @@
+ 
+ #include <darling/emulation/xnu_syscall/bsd/impl/signal/kill.h>
+ #include <darling/emulation/common/simple.h>
++#include <darling/emulation/conversion/signal/duct_signals.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ 
+ long sys_abort_with_payload(unsigned int reason_namespace, unsigned long long reason_code, void *payload, unsigned int payload_size, const char *reason_string, unsigned long long reason_flags)
+@@ -14,7 +15,7 @@ long sys_abort_with_payload(unsigned int reason_namespace, unsigned long long re
+ 	// handler can run. Then ensure the process actually terminates — caller
+ 	// (dyld's abort_with_payload_wrapper) treats this as __noreturn__ and
+ 	// emits `brk #1` if we ever return.
+-	sys_kill(0, SIGABRT, 1);
++	linux_signal_own_thread(LINUX_SIGABRT);
+ 	LINUX_SYSCALL1(__NR_exit_group, 128 + SIGABRT);
+ 	__builtin_unreachable();
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/kill.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/kill.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/kill.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/kill.c
+@@ -37,3 +37,22 @@ long sys_kill(int pid, int signum, int posix)
+ 
+ 	return ret;
+ }
++
++// START_SIGNAL_OWN_THREAD
++/*
++ * Raise a signal the emulation owes this process: a default action or a stop.
++ *
++ * kill(2) with pid 0 is the whole process group. A signal sent to the process can
++ * be taken by another of its threads while this one is still in the handler that
++ * asked for it, so it goes to the calling thread and is taken on the way out.
++ */
++void linux_signal_own_thread(int linux_signum)
++{
++	int pid = LINUX_SYSCALL0(__NR_getpid);
++	int tid = LINUX_SYSCALL0(__NR_gettid);
++
++	// a host that routes no thread-directed send still gets this process alone
++	if (LINUX_SYSCALL(__NR_tgkill, pid, tid, linux_signum) < 0)
++		LINUX_SYSCALL(__NR_kill, pid, linux_signum);
++}
++// END_SIGNAL_OWN_THREAD

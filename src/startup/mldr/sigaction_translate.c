@@ -795,8 +795,26 @@ sat_delivery_run(void *data, void *native_uctx)
         }
     }
 
-    if (d->exit_status != 0)
+    if (d->exit_status != 0) {
+        /* START_FATAL_DEFAULT_TAKEN_BACK */
+        /* A handler that put the default disposition back asked to die of the signal,
+         * and the parent must see which one. These signals keep mldr's native handler,
+         * so the default has to be installed here. */
+        if (sat_registry[slot].wire.lsa_handler == SAT_LINUX_SIG_DFL) {
+            struct sigaction sa_dfl;
+            sigset_t one;
+
+            memset(&sa_dfl, 0, sizeof(sa_dfl));
+            sa_dfl.sa_handler = SIG_DFL;
+            sigaction(native_signo, &sa_dfl, NULL);
+            sigemptyset(&one);
+            sigaddset(&one, native_signo);
+            sigprocmask(SIG_UNBLOCK, &one, NULL);
+            raise(native_signo);
+        }
+        /* END_FATAL_DEFAULT_TAKEN_BACK */
         _exit(d->exit_status);
+    }
 }
 
 /* What FreeBSD calls for a signal the guest handles. */

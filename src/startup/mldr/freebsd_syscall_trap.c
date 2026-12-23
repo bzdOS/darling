@@ -293,6 +293,7 @@ int mldr_trap_log_handlers = 1;
 #define LINUX_SYS_exit          60
 #define LINUX_SYS_wait4         61
 #define LINUX_SYS_kill          62
+#define LINUX_SYS_tgkill       234
 /* process creation: only the plain-fork forms are translated (see mldr_host_fork) */
 #define LINUX_SYS_clone         56
 #define LINUX_SYS_fork          57
@@ -4492,7 +4493,18 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             *(int *)a2 = mldr_wait_status_to_linux(*(int *)a2);
         return r;
     }
+    case LINUX_SYS_tgkill:
     case LINUX_SYS_kill:
+        /* START_THREAD_DIRECTED_SEND */
+        /* tgkill(2) names (process, thread, signal) as thr_kill2(2) does, and gettid
+         * above is thr_self. The last two change places, so that the code below finds
+         * the signal where kill(2) has it. */
+        if (linux_nr == LINUX_SYS_tgkill) {
+            long target = a2;
+            a2 = a3;
+            a3 = target;
+        }
+        /* END_THREAD_DIRECTED_SEND */
         if (a2 == 4 || a2 == 5 || a2 == 6) {
             char kds[96];
             mldr_describe_addr((uintptr_t)mc->mc_rip, kds, sizeof(kds));
@@ -4544,6 +4556,8 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             int host_sig = bsdos_signo_guest_to_host((int)a2);
             if (host_sig < 0)
                 return -EINVAL;
+            if (linux_nr == LINUX_SYS_tgkill)
+                return freebsd_raw_syscall(SYS_thr_kill2, a1, a3, host_sig, 0, 0, 0);
             return freebsd_raw_syscall(SYS_kill, a1, host_sig, 0, 0, 0, 0);
         }
     case LINUX_SYS_rt_sigaction:

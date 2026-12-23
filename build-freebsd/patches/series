@@ -338,3 +338,7 @@ cocotron cocotron-wayland-registry-log.patch
 # cocotron-window-context-surface-release.patch: each window resize kept the previous surface.
 # Applies after cocotron-wayland-pointer-window.patch.
 cocotron cocotron-window-context-surface-release.patch
+# xnu-emulation-signal-self-only.patch: the emulated default action and stop, abort_with_payload and the dyld tracer
+# trap signalled pid 0, so one process that trapped killed or stopped its whole process group. Each now signals the
+# calling thread, and the process where the host has no thread-directed send.
+xnu xnu-emulation-signal-self-only.patch
