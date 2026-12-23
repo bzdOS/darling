@@ -681,6 +681,58 @@ static void c_kqueue_fork(void) {
 	}
 	CHECK(guarded_close_np(kq, &kGuard) == 0);
 }
+
+static int waited_kqueue;
+
+static void* wait_on_kqueue(void* unused) {
+	struct timespec limit = { 3, 0 };
+	struct kevent event;
+
+	(void)unused;
+	(void)kevent(waited_kqueue, NULL, 0, &event, 1, &limit);
+	return NULL;
+}
+
+/* a kevent() of another thread holds its kqueue when the process forks. The child has neither the thread nor the
+ * descriptor and must not take the next file of that number for the kqueue. Two waiters: with one, releasing the stale
+ * kqueue closes the file anyway */
+static void c_kqueue_fork_busy(void) {
+	pthread_t waiters[2];
+	int status;
+	pid_t pid;
+
+	waited_kqueue = kqueue();
+	CHECK(waited_kqueue >= 0);
+	for (int i = 0; i < 2; ++i) {
+		CHECK(pthread_create(&waiters[i], NULL, wait_on_kqueue, NULL) == 0);
+	}
+	usleep(500000);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		int fd;
+
+		do {
+			fd = open("/dev/null", O_RDONLY);
+			CHECK(fd >= 0);
+		} while (fd < waited_kqueue);
+		CHECK(fd == waited_kqueue);
+		CHECK(close(fd) == 0);
+		CHECK_ERRNO(fcntl(fd, F_GETFD), EBADF);
+		_exit(0);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 1) {
+		_exit(1); /* the child said why */
+	}
+	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+		fail("the child %s", describe(status));
+	}
+	for (int i = 0; i < 2; ++i) {
+		CHECK(pthread_join(waiters[i], NULL) == 0);
+	}
+	CHECK(close(waited_kqueue) == 0);
+}
 /* END_ALLOWED_CASES */
 
 /* START_FORBIDDEN_CASES */
@@ -762,6 +814,7 @@ static const struct probe_case {
 	{ "guarded-write", c_guarded_write, 0 },
 	{ "entry-count", c_entry_count, 0 },
 	{ "kqueue-fork", c_kqueue_fork, 0 },
+	{ "kqueue-fork-busy", c_kqueue_fork_busy, 0 },
 	{ "close", v_close, 1 },
 	{ "dup", v_dup, 1 },
 	{ "dupfd", v_dupfd, 1 },
