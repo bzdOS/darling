@@ -412,123 +412,6 @@ mldr_cur_hdr(void)
 static void mldr_crash_altstack_uctx(const char *label, ucontext_t *uctx);
 /* END_ALTSTACK_UCTX_CHAIN_FWD */
 
-/* epoll registrations of a dead pipe write end (see LINUX_SYS_epoll_ctl):
- * EVFILT_READ events on these (kqueue, fd) pairs are reported as
- * EPOLLOUT|EPOLLERR. A stale pair only matters if the fd number is reused for
- * an EPOLLIN registration on the same kqueue, which re-adding clears. */
-static struct { int kq, fd; } epoll_deadpipe[64];
-static int epoll_deadpipe_n;
-
-static int epoll_deadpipe_get(int kq, int fd)
-{
-    for (int i = 0; i < epoll_deadpipe_n; i++)
-        if (epoll_deadpipe[i].kq == kq && epoll_deadpipe[i].fd == fd)
-            return 1;
-    return 0;
-}
-
-static int epoll_deadpipe_set(int kq, int fd, int on)
-{
-    for (int i = 0; i < epoll_deadpipe_n; i++)
-        if (epoll_deadpipe[i].kq == kq && epoll_deadpipe[i].fd == fd) {
-            if (!on)
-                epoll_deadpipe[i] = epoll_deadpipe[--epoll_deadpipe_n];
-            return 0;
-        }
-    if (!on)
-        return 0;
-    if (epoll_deadpipe_n == 64)
-        return -1;
-    epoll_deadpipe[epoll_deadpipe_n].kq = kq;
-    epoll_deadpipe[epoll_deadpipe_n].fd = fd;
-    epoll_deadpipe_n++;
-    return 0;
-}
-
-/* epoll registrations that asked for EPOLLRDHUP (Linux 0x2000). kqueue has no
- * distinct half-close filter: the condition shows up as EV_EOF on the
- * EVFILT_READ event, so EPOLLRDHUP is registered as EVFILT_READ interest and
- * this table remembers that epoll_wait should surface it as EPOLLRDHUP (and
- * not only as EPOLLHUP). Cleared on EPOLL_CTL_DEL and on a MOD that drops the
- * bit. */
-static struct { int kq, fd; } epoll_rdhup[64];
-static int epoll_rdhup_n;
-
-static int epoll_rdhup_get(int kq, int fd)
-{
-    for (int i = 0; i < epoll_rdhup_n; i++)
-        if (epoll_rdhup[i].kq == kq && epoll_rdhup[i].fd == fd)
-            return 1;
-    return 0;
-}
-
-static int epoll_rdhup_set(int kq, int fd, int on)
-{
-    for (int i = 0; i < epoll_rdhup_n; i++)
-        if (epoll_rdhup[i].kq == kq && epoll_rdhup[i].fd == fd) {
-            if (!on)
-                epoll_rdhup[i] = epoll_rdhup[--epoll_rdhup_n];
-            return 0;
-        }
-    if (!on)
-        return 0;
-    if (epoll_rdhup_n == 64)
-        return -1;
-    epoll_rdhup[epoll_rdhup_n].kq = kq;
-    epoll_rdhup[epoll_rdhup_n].fd = fd;
-    epoll_rdhup_n++;
-    return 0;
-}
-
-/* START_EPOLL_REG_TABLE */
-/*
- * purpose:  Remember the event mask of the last epoll_ctl ADD/MOD per
- *           (kqueue, fd), so a MOD can replace the registration set instead
- *           of only upserting into it: kevent EV_ADD updates filters that are
- *           still requested, but never removes one whose bits left the set
- *           (a MOD from IN|OUT to IN kept EPOLLOUT firing, measured live).
- *           It also carries EPOLLET/EPOLLONESHOT into the filter's flags on
- *           every re-add.
- * input:    kq, fd — the epoll fd (a kqueue fd) and the watched fd;
- *           events — the guest's requested mask, 0 removes the entry.
- * output:   0, or -1 when the 64-entry table is full.
- * sideEffects: none outside the table. A stale entry only matters if the fd
- *           number is reused on the same kqueue, which the next ADD
- *           overwrites.
- */
-static struct { int kq, fd; uint32_t events; } epoll_reg[64];
-static int epoll_reg_n;
-
-static uint32_t *epoll_reg_find(int kq, int fd)
-{
-    for (int i = 0; i < epoll_reg_n; i++)
-        if (epoll_reg[i].kq == kq && epoll_reg[i].fd == fd)
-            return &epoll_reg[i].events;
-    return NULL;
-}
-
-static int epoll_reg_set(int kq, int fd, uint32_t events)
-{
-    for (int i = 0; i < epoll_reg_n; i++)
-        if (epoll_reg[i].kq == kq && epoll_reg[i].fd == fd) {
-            if (events == 0)
-                epoll_reg[i] = epoll_reg[--epoll_reg_n];
-            else
-                epoll_reg[i].events = events;
-            return 0;
-        }
-    if (events == 0)
-        return 0;
-    if (epoll_reg_n == 64)
-        return -1;
-    epoll_reg[epoll_reg_n].kq = kq;
-    epoll_reg[epoll_reg_n].fd = fd;
-    epoll_reg[epoll_reg_n].events = events;
-    epoll_reg_n++;
-    return 0;
-}
-/* END_EPOLL_REG_TABLE */
-
 /* START_EPOLL_XLATE
  * contract: the epoll operation codes and event bits come from the
  * const-schema tables mldr_xlate_epoll_op / mldr_xlate_epoll_event (one
@@ -537,7 +420,7 @@ static int epoll_reg_set(int kq, int fd, uint32_t events)
  * bit; no epoll constant is restated here.
  */
 static uint32_t
-mldr_epoll_bits(int flags_only)
+mldr_epoll_bits(void)
 {
     const mldr_const_xlate_entry *e;
     uint32_t bits = 0;
@@ -546,8 +429,6 @@ mldr_epoll_bits(int flags_only)
     for (i = 0; i < sizeof(mldr_xlate_epoll_event) / sizeof(mldr_xlate_epoll_event[0]); i++) {
         e = &mldr_xlate_epoll_event[i];
         if (e->direction[0] != 'l')
-            continue;
-        if (flags_only && mldr_xlate_dst_value(e) == 0)
             continue;
         bits |= (uint32_t)mldr_xlate_src_value(e);
     }
@@ -1466,6 +1347,40 @@ freebsd_raw_syscall(long nr, long a1, long a2, long a3,
 }
 
 #include "linux_ifioctl.h" /* Linux SIOCGIF* -> host ifreq ioctls (sysctl NET_RT_IFLIST); needs freebsd_raw_syscall */
+
+/* START_EPOLL_KNOTES
+ * An epoll registration is nothing but the knotes of the descriptor on the kqueue: close() and EPOLL_CTL_DEL take
+ * all of it with them. What else the guest asked for is kept in ext[2], which the kernel hands back with every event.
+ */
+#define MLDR_EPOLL_RDHUP    1u /* report the peer's half-close as EPOLLRDHUP */
+#define MLDR_EPOLL_DEADPIPE 2u /* a read knote standing for the write end of a pipe without a reader */
+/* bits of epoll_event.events Linux leaves unused: the errno of a socket that came up with EPOLLERR */
+#define MLDR_EPOLL_SOERROR_SHIFT 16
+
+static void
+mldr_epoll_drop(int epfd, int fd)
+{
+    static const short filters[] = { EVFILT_READ, EVFILT_WRITE };
+    struct kevent kev;
+    size_t i;
+
+    /* One at a time: deleting a filter that is not there fails, and a failed change stops the rest of a list. */
+    for (i = 0; i < sizeof(filters) / sizeof(filters[0]); i++) {
+        EV_SET(&kev, fd, filters[i], EV_DELETE, 0, 0, NULL);
+        (void)freebsd_raw_syscall(SYS_kevent, epfd, (long)&kev, 1, 0, 0, 0);
+    }
+}
+
+static long
+mldr_epoll_add(int epfd, int fd, short filter, int extra, uint64_t data, uint32_t marks)
+{
+    struct kevent kev;
+
+    EV_SET(&kev, fd, filter, EV_ADD | extra, 0, 0, (void *)(uintptr_t)data);
+    kev.ext[2] = marks;
+    return freebsd_raw_syscall(SYS_kevent, epfd, (long)&kev, 1, 0, 0, 0);
+}
+/* END_EPOLL_KNOTES */
 
 /* ── xattr: Linux getxattr/setxattr -> FreeBSD extattr (user namespace) ───── */
 
@@ -3576,19 +3491,17 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          * above. EPOLLIN, EPOLLOUT and EPOLLRDHUP are translated (the
          * readiness bits this codebase's socket/notification setup
          * registers); EPOLLRDHUP is registered as EVFILT_READ interest and
-         * remembered so epoll_wait can surface a half-close as EPOLLRDHUP.
-         * EPOLLET becomes EV_CLEAR and EPOLLONESHOT becomes EV_ONESHOT on the
-         * filter. Other bits are silently dropped rather than rejected,
-         * matching this file's general stance of covering the calls actually
-         * seen in practice over a from-scratch semantic redesign.
+         * marked on the knote so epoll_wait can surface a half-close as
+         * EPOLLRDHUP. EPOLLET becomes EV_CLEAR and EPOLLONESHOT becomes
+         * EV_ONESHOT on the filter. Other bits are silently dropped rather
+         * than rejected, matching this file's general stance of covering the
+         * calls actually seen in practice over a from-scratch semantic
+         * redesign.
          *
-         * MOD replaces the registration set instead of upserting into it
-         * (see epoll_reg above): a filter whose bits left the set is deleted,
-         * and a change of the ET/ONESHOT flags forces a delete + re-add,
-         * because EV_ADD on an existing knote never updates EV_CLEAR or
-         * EV_ONESHOT (kqueue_register keeps kn_flags). A MOD also re-adds the
-         * filters that stayed, which is what re-arms an EPOLLONESHOT
-         * registration after an event. */
+         * ADD and MOD both delete the two filters and add the requested ones:
+         * the set is replaced, EV_CLEAR and EV_ONESHOT follow the new mask
+         * (EV_ADD on an existing knote never updates them, kqueue_register
+         * keeps kn_flags) and a one-shot registration is re-armed. */
         struct linux_epoll_event {
             uint32_t events;
             uint64_t data;
@@ -3600,87 +3513,36 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         struct linux_epoll_event *ev = (struct linux_epoll_event *)a4;
 
         if (op == (int)mldr_epoll_op_bit("LINUX_EPOLL_CTL_DEL")) {
-            struct kevent kev[2];
-            EV_SET(&kev[0], fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-            EV_SET(&kev[1], fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
-            epoll_deadpipe_set(epfd, fd, 0);
-            epoll_rdhup_set(epfd, fd, 0);
-            epoll_reg_set(epfd, fd, 0);
-            /* Deleting a filter that was never added is a no-op; the two
-             * deletes go out one at a time so a missing one cannot abort
-             * the other (a failed changelist element stops the rest). */
-            (void)freebsd_raw_syscall(SYS_kevent, epfd, (long)&kev[0], 1, 0, 0, 0);
-            (void)freebsd_raw_syscall(SYS_kevent, epfd, (long)&kev[1], 1, 0, 0, 0);
+            mldr_epoll_drop(epfd, fd);
             return 0;
         }
 
         if (ev == NULL)
             return -EFAULT;
 
-        uint32_t want = ev->events & mldr_epoll_bits(0);
-        uint32_t *oldp = epoll_reg_find(epfd, fd);
-        uint32_t old = oldp ? *oldp : 0;
-
-        int want_read  = mldr_epoll_filter_set(want, "EVFILT_READ");
-        int want_write = mldr_epoll_filter_set(want, "EVFILT_WRITE");
-        int old_read   = mldr_epoll_filter_set(old, "EVFILT_READ");
-        int old_write  = mldr_epoll_filter_set(old, "EVFILT_WRITE");
-        int flags_changed = ((old ^ want) & mldr_epoll_bits(1)) != 0;
-
+        uint32_t want = ev->events & mldr_epoll_bits();
         int extra = (int)mldr_epoll_extra(want);
-
-        /* A MOD re-adds what stayed (re-arm); an ADD only upserts. */
-        int drop_read  = old_read  && (!want_read  || flags_changed);
-        int drop_write = old_write && (!want_write || flags_changed);
-        int add_read   = want_read  && (op == (int)mldr_epoll_op_bit("LINUX_EPOLL_CTL_MOD") || !old_read  || flags_changed);
-        int add_write  = want_write && (op == (int)mldr_epoll_op_bit("LINUX_EPOLL_CTL_MOD") || !old_write || flags_changed);
-
-        struct kevent kev;
-        /* Bookkeeping first: if a table is full, fail before the kqueue is
-         * touched. The tables record intent, so an entry whose kevent below
-         * fails is corrected by the next MOD (which always re-adds). */
-        if (epoll_reg_set(epfd, fd, want) < 0)
-            return -ENOMEM;
-        if (epoll_rdhup_set(epfd, fd, (want & mldr_epoll_bit("LINUX_EPOLLRDHUP")) != 0) < 0)
-            return -ENOMEM;
-        if (!want_write)
-            epoll_deadpipe_set(epfd, fd, 0);
-
-        if (drop_read) {
-            EV_SET(&kev, fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-            (void)freebsd_raw_syscall(SYS_kevent, epfd, (long)&kev, 1, 0, 0, 0);
-        }
-        if (drop_write) {
-            EV_SET(&kev, fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
-            (void)freebsd_raw_syscall(SYS_kevent, epfd, (long)&kev, 1, 0, 0, 0);
-        }
-
+        uint32_t marks = (want & mldr_epoll_bit("LINUX_EPOLLRDHUP")) ? MLDR_EPOLL_RDHUP : 0;
         long r = 0;
-        if (add_read) {
-            EV_SET(&kev, fd, EVFILT_READ, EV_ADD | extra, 0, 0, (void *)(uintptr_t)ev->data);
-            r = freebsd_raw_syscall(SYS_kevent, epfd, (long)&kev, 1, 0, 0, 0);
-        }
-        if (r >= 0 && add_write) {
-            EV_SET(&kev, fd, EVFILT_WRITE, EV_ADD | extra, 0, 0, (void *)(uintptr_t)ev->data);
-            r = freebsd_raw_syscall(SYS_kevent, epfd, (long)&kev, 1, 0, 0, 0);
-        }
-        if (r == -EPIPE && add_write) {
-            /* Write end of a pipe whose reader is gone: FreeBSD refuses
-             * EVFILT_WRITE with EPIPE, Linux registers it and reports
-             * EPOLLOUT|EPOLLERR at once (crashpad's child_port_handshake
-             * watches the pipe this way; the refusal became a guest kevent
-             * EBADF). EVFILT_READ on that end fires at once with EV_EOF;
-             * epoll_wait reports it as EPOLLOUT|EPOLLERR. */
-            EV_SET(&kev, fd, EVFILT_READ, EV_ADD, 0, 0, (void *)(uintptr_t)ev->data);
-            r = freebsd_raw_syscall(SYS_kevent, epfd, (long)&kev, 1, 0, 0, 0);
-            if (r >= 0 && epoll_deadpipe_set(epfd, fd, 1) < 0)
-                r = -ENOMEM;
-        }
 
+        mldr_epoll_drop(epfd, fd);
+        if (mldr_epoll_filter_set(want, "EVFILT_READ"))
+            r = mldr_epoll_add(epfd, fd, EVFILT_READ, extra, ev->data, marks);
+        if (r >= 0 && mldr_epoll_filter_set(want, "EVFILT_WRITE")) {
+            r = mldr_epoll_add(epfd, fd, EVFILT_WRITE, extra, ev->data, marks);
+            if (r == -EPIPE) {
+                /* Write end of a pipe whose reader is gone: FreeBSD refuses
+                 * EVFILT_WRITE with EPIPE, Linux registers it and reports
+                 * EPOLLOUT|EPOLLERR at once (crashpad's child_port_handshake
+                 * watches the pipe this way; the refusal became a guest kevent
+                 * EBADF). EVFILT_READ on that end fires at once with EV_EOF;
+                 * epoll_wait reports it as EPOLLOUT|EPOLLERR. */
+                mldr_epoll_drop(epfd, fd);
+                r = mldr_epoll_add(epfd, fd, EVFILT_READ, 0, ev->data, MLDR_EPOLL_DEADPIPE);
+            }
+        }
         if (r < 0) {
-            /* The kqueue kept its old registration: put the recorded set
-             * back so the next MOD diffs against reality, not intent. */
-            epoll_reg_set(epfd, fd, old);
+            mldr_epoll_drop(epfd, fd);
             return r;
         }
         return 0;
@@ -3767,7 +3629,7 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         for (long i = 0; i < n; i++) {
             uint32_t events = 0;
 
-            if (kev[i].filter == EVFILT_READ && epoll_deadpipe_get(epfd, (int)kev[i].ident))
+            if (kev[i].filter == EVFILT_READ && (kev[i].ext[2] & MLDR_EPOLL_DEADPIPE))
                 events |= lin_out | lin_err;
             else if (kev[i].filter == EVFILT_READ)
                 events |= lin_in;
@@ -3782,9 +3644,13 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
              * only for the fully-closed case. */
             if (kev[i].flags & EV_EOF) {
                 events |= lin_hup;
-                if (kev[i].filter == EVFILT_READ &&
-                    epoll_rdhup_get(epfd, (int)kev[i].ident))
+                if (kev[i].filter == EVFILT_READ && (kev[i].ext[2] & MLDR_EPOLL_RDHUP))
                     events |= lin_rdhup;
+                /* A socket error, a refused connect among them, is the fflags of this event. Linux reports EPOLLERR;
+                 * the errno goes along because reading SO_ERROR here would take it from the caller. */
+                if (kev[i].fflags != 0)
+                    events |= lin_err | (uint32_t)(bsdos_errno_host_to_guest((int)kev[i].fflags) & 0xff)
+                                            << MLDR_EPOLL_SOERROR_SHIFT;
             }
             if (kev[i].flags & EV_ERROR)
                 events |= lin_err;
