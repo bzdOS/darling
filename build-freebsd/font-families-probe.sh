@@ -1,13 +1,13 @@
 #!/bin/sh
 # font-families-probe.sh - in a live darling process (AppKitExtras.dylib linked and loaded), [[NSDisplay currentDisplay] allFontFamilyNames] must answer a non-empty set instead of
-# raising "-allFontFamilyNames only defined for abstract class" (WaylandDisplay did not override it), and -fontTypefacesForFamilyName:
+# raising "-allFontFamilyNames only defined for abstract class" (a backend that does not override it), and -fontTypefacesForFamilyName:
 # (the next call on the font path, from +[NSFontFamily buildFontFamilies]) must answer a non-empty array.
 # tests/src/font-families-probe.c is built into tests/font-families-probe-macho (links the same images as font-resolve-probe.sh).
 # Usage: sh build-freebsd/font-families-probe.sh [wait-secs]    Env: DARLING_SRC_DIR DARLING_OVERLAY DARLING_BUILD_DIR
 # One verdict line: FONT-FAMILIES-VERDICT pass|fail threw=<y|n> count=<n> imp=<image>; exit 0 on pass.
-# and the IMP serving -allFontFamilyNames must lie in the AppKitExtras image (dladdr; behaviour of stub-frameworks/behaviors/AppKitExtras.dylib/font.c).
-# Needs the deployed AppKitExtras.dylib (or the one under DARLING_OVERLAY) to carry that behaviour. Only the darlingserver processes this run started
-# are stopped (by pid).
+# and the IMP serving -allFontFamilyNames must lie in the Wayland backend bundle (dladdr; cocotron-wayland-font-families.patch): the backend owns the
+# method, so an older bundle or a second implementation in a wrapper image is a failure. Only the darlingserver processes this run started are
+# stopped (by pid).
 SRC="${DARLING_SRC_DIR:?}"; BD="${DARLING_BUILD_DIR:?}"; OD="${DARLING_OVERLAY:?}"; WAIT="${1:-90}"
 export PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
 SDK_FLAT="$BD/bundle-principal-class-test/sdk-flat"; T=font-families-probe-macho
@@ -41,6 +41,6 @@ if [ -z "$L" ]; then
 fi
 CNT=$(echo "$L" | sed 's/.*count=\([-0-9]*\).*/\1/'); FACES=$(echo "$L" | sed 's/.*faces=\([-0-9]*\).*/\1/')
 IMP=$(echo "$L" | sed 's/.* imp=//')
-case "$IMP" in *AppKitExtras*) INX=1;; *) INX=0;; esac
+case "$IMP" in */Backends/Wayland.backend/*) INX=1;; *) INX=0;; esac
 if [ "$THREW" = n ] && [ "$CNT" -gt 0 ] && [ "$FACES" -gt 0 ] && [ "$INX" = 1 ]; then echo "FONT-FAMILIES-VERDICT pass threw=n count=$CNT imp=$IMP"; exit 0; fi
 echo "FONT-FAMILIES-VERDICT fail threw=$THREW count=$CNT imp=$IMP [$L]"; exit 1

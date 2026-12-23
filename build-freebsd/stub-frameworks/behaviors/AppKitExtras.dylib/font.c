@@ -11,10 +11,7 @@
  *   +systemFontSize smallSystemFontSize labelFontSize buttonFontSize
  *   -ascender descender capHeight xHeight leading pointSize italicAngle underlinePosition underlineThickness numberOfGlyphs
  *   -fontName familyName displayName fontDescriptor isFixedPitch isVertical screenFont printerFont copyWithZone:
- * The Wayland AppKit backend bundle (loaded later, class WaylandDisplay) does not override NSDisplay -allFontFamilyNames and
- * -fontTypefacesForFamilyName:, so the first NSFontFamily build raised "only defined for abstract class". Once WaylandDisplay
- * exists (checked at every image load) both are installed on it (and on NSDisplay, see try_wayland): the family set comes from CTFontManagerCopyAvailableFontFamilyNames
- * (the shipped family when empty), one NSFontTypeface "Regular" per family. */
+ * The font families of the display are not here: the Wayland backend answers them itself (WaylandDisplay). */
 #include "../objc-proto.h"
 extern Class object_getClass(id obj);
 extern IMP class_replaceMethod(Class cls, SEL name, IMP imp, const char *types);
@@ -222,55 +219,11 @@ static void try_add(void)
     done = 1;
     try_mgr();
 }
-static id msg0(id o, const char *s) { return objc_msgSend(o, S(s)); }
-static id c_families(id self, SEL c)
-{
-    id set = msg0(msg0((id)objc_getClass("NSMutableSet"), "alloc"), "init");
-    const void *(*copy)(void) = ct("CTFontManagerCopyAvailableFontFamilyNames");
-    long (*cnt)(const void *) = ct("CFArrayGetCount");
-    const void *(*at)(const void *, long) = ct("CFArrayGetValueAtIndex");
-    void (*rel)(const void *) = ct("CFRelease");
-    const void *arr = copy && cnt && at ? copy() : 0;
-    if (arr) {
-        long i, n = cnt(arr);
-        Class sc = objc_getClass("NSString");
-        for (i = 0; i < n; i++) {
-            id name = (id)at(arr, i);
-            if (name && ((unsigned char (*)(id, SEL, Class))objc_msgSend)(name, S("isKindOfClass:"), sc))
-                objc_msgSend(set, S("addObject:"), name);
-        }
-        if (rel) rel(arr);
-    }
-    if (((unsigned long (*)(id, SEL))objc_msgSend)(set, S("count")) == 0) objc_msgSend(set, S("addObject:"), (id)cfs(shipped_family));
-    return msg0(set, "autorelease");
-}
-static id c_typefaces(id self, SEL c, id name)
-{
-    id f = objc_msgSend((id)objc_getClass("NSFontTypeface"), S("alloc"));
-    f = ((id (*)(id, SEL, id, id, unsigned))objc_msgSend)(f, S("initWithName:traitName:traits:"), name, (id)cfs("Regular"), 0);
-    return objc_msgSend((id)objc_getClass("NSArray"), S("arrayWithObject:"), msg0(f, "autorelease"));
-}
-static int nd_done, wl_done;
-static void install_display(Class c)
-{
-    class_replaceMethod(c, S("allFontFamilyNames"), (IMP)c_families, "@16@0:8");
-    class_replaceMethod(c, S("fontTypefacesForFamilyName:"), (IMP)c_typefaces, "@24@0:8@16");
-}
-/* The dyld add-image callback of the backend bundle runs before the objc runtime has registered its classes, so WaylandDisplay is
- * often not yet visible then. The base class NSDisplay (AppKit, loaded earlier) gets the methods as well: WaylandDisplay inherits them
- * until (and unless) it defines its own, which this never overwrites. */
-static void try_wayland(void)
-{
-    Class c;
-    if (!nd_done && (c = objc_getClass("NSDisplay"))) { install_display(c); nd_done = 1; }
-    if (!wl_done && (c = objc_getClass("WaylandDisplay"))) { install_display(c); wl_done = 1; }
-}
-static void on_image(const struct mach_header *mh, long slide) { (void)mh; (void)slide; try_add(); try_mgr(); try_wayland(); }
+static void on_image(const struct mach_header *mh, long slide) { (void)mh; (void)slide; try_add(); try_mgr(); }
 
 __attribute__((constructor)) static void appkit_extras_font(void)
 {
     try_add();
     try_mgr();
-    try_wayland();
     _dyld_register_func_for_add_image(on_image);
 }

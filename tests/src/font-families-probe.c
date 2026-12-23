@@ -1,6 +1,6 @@
 /* font-families-probe: in a live process, -[WaylandDisplay allFontFamilyNames] must answer a non-empty set (not raise
  * "only defined for abstract class"), -fontTypefacesForFamilyName: must answer a non-empty array, and the IMP serving
- * -allFontFamilyNames must lie in the AppKitExtras image (dladdr). An uncaught objc exception kills the process before the result
+ * -allFontFamilyNames must lie in the backend bundle (dladdr): it owns the method, a copy elsewhere hides it. An uncaught objc exception kills the process before the result
  * line; the script reads that as threw=y.
  * Output: "FAMILIES-R count=<n> faces=<n> display=<class> imp=<image path>" then "FAMILIES-DONE". */
 #include <stdio.h>
@@ -21,7 +21,7 @@ extern void *dlopen(const char *, int);
 extern char *dlerror(void);
 
 /* The compositor is not needed: [NSDisplay currentDisplay] would raise "Failed to connect to a window server" here. The backend bundle is
- * loaded directly and the IMPs of the live class WaylandDisplay are called (the replacements ignore the receiver). */
+ * loaded directly and the IMPs of the live class WaylandDisplay are called (both methods ignore the receiver). */
 int main(void)
 {
 	long count = -1, faces = -1;

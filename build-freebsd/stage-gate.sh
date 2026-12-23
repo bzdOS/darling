@@ -394,7 +394,7 @@ fi
 [ "${STAGE_GATE_CATXKVC_RUN:-1}" = 1 ] && { orphan_begin; _k=$(sh "$HERE/probes/catx-kvc-build.sh" >/dev/null 2>&1; if [ -n "$DARLING_LOCK_HELD" ]; then DARLING_SRC_DIR="$SRCD" sh "$HERE/probes/catx-kvc-run.sh" 2>/dev/null
 	else lockf -t 0 "$DARLING_BUILD_DIR/.darling-run.lock" env DARLING_LOCK_HELD=1 DARLING_SRC_DIR="$SRCD" sh "$HERE/probes/catx-kvc-run.sh" 2>/dev/null; [ $? -eq 75 ] && echo "CATX-KVC-PROOF skipped lock-busy"; fi | grep -a "^CATX-KVC-PROOF" | tail -1); echo "${_k:-CATX-KVC-PROOF no-verdict}"; case "$_k" in *"throws=n"*|"CATX-KVC-PROOF skipped"*) ;; *) echo "STAGECHK FAIL catx-kvc=FAIL"; stage_fail;; esac; orphan_end CATX-KVC; }
 #   FONT-FAMILIES: [[NSDisplay currentDisplay] allFontFamilyNames] answers a non-empty set and does not raise "only defined for abstract class";
-#          needs the AppKit Wayland backend with cocotron-wayland-font-families deployed, so default 0 until then (font-families-probe.sh).
+#          the method must come from the Wayland backend bundle itself (font-families-probe.sh).
 [ "${STAGE_GATE_FONTFAMILIES_RUN:-1}" = 1 ] && gate_probe FONT-FAMILIES font-families-probe.sh
 # IMAGEIO-DECODE + IMGREP-NULL (on by default, STAGE_GATE_IMAGEIO_RUN=0 turns it off): the real ImageIO decodes a generated 8-bit PNG (size matches) and gives a NULL source for garbage;
 #          +[NSBitmapImageRep canInitWithData:] on garbage answers NO without crashing (probes/imageio-run.sh, runs under the shared run lock).
