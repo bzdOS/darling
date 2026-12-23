@@ -536,10 +536,10 @@ sh build-freebsd/run-smoke.sh hello-appkit-macho`):
   строку (`drawInRect:withAttributes:` + `NSFont`). Окно `visible=1`, 0 падений —
   пиксели реально идут `Onyx2D → wl_shm → sway`. **Текст НЕ рисуется**: гостевой
   fontconfig (`O2Font_freetype.m → FcFontMatch`) в этом порту не резолвит ни один шрифт
-  ("No font found for name Anthropic Sans" / "San Francisco" — и раньше, до наших
-  правок). Шрифт `Anthropic Sans` стоит и в `/usr/local/share/fonts`, и в
+  ("No font found for name <поставляемый шрифт>" / "San Francisco" — и раньше, до наших
+  правок). Поставляемый шрифт стоит и в `/usr/local/share/fonts`, и в
   `$DARLING_OVERLAY/usr/local/share/fonts/` + есть `overlay/usr/local/etc/fonts/
-  fonts.conf` (алиас `San Francisco`→`Anthropic Sans`), `FONTCONFIG_PATH` форвардится в
+  fonts.conf` (алиас `San Francisco`→поставляемое семейство), `FONTCONFIG_PATH` форвардится в
   гостя — но `FcFontMatch` всё равно не находит файл. Вероятно, шим
   `overlay/usr/lib/native/libfontconfig.dylib` не вызывает хост-fontconfig корректно в
   гостевом контексте (ограничение порта). ЦВЕТНОЙ ПРЯМОУГОЛЬНИК рисуется нормально —

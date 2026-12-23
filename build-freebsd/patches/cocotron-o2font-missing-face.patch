@@ -1,13 +1,16 @@
+diff --git a/Onyx2D/O2Font_freetype.m b/Onyx2D/O2Font_freetype.m
 --- a/Onyx2D/O2Font_freetype.m
 +++ b/Onyx2D/O2Font_freetype.m
-@@ -90,11 +90,44 @@
+@@ -91,11 +91,46 @@
      return res;
  }
  
++/* the generic family: fontconfig answers it with a face of what is installed */
++static NSString *const O2FontDefaultName = @"sans";
++
 +static NSString *O2FontFaceName(NSString *name) {
-+    /* One family is shipped (Anthropic Sans). A macOS default family the
-+     * system does not have resolves to it here, before any face is built:
-+     * the free of a half-built font object corrupts the heap. */
++    /* A macOS default family resolves to the generic one here, before any
++     * face is built: the free of a half-built font object corrupts the heap. */
 +    static NSArray *aliases = nil;
 +    if (aliases == nil) {
 +        aliases = [[NSArray alloc] initWithObjects: @"Helvetica", @"HelveticaNeue",
@@ -16,16 +19,16 @@
 +                           @"SF Pro", @".SF NS", @".AppleSystemUIFont", nil];
 +    }
 +    if (name == nil || [name length] == 0) {
-+        return @"Anthropic Sans";
++        return O2FontDefaultName;
 +    }
 +    for (NSString *alias in aliases) {
 +        if ([name isEqualToString: alias]) {
-+            return @"Anthropic Sans";
++            return O2FontDefaultName;
 +        }
 +        if ([name hasPrefix: alias] && [name length] > [alias length]) {
 +            unichar c = [name characterAtIndex: [alias length]];
 +            if (c == '-' || c == ' ') {
-+                return @"Anthropic Sans";
++                return O2FontDefaultName;
 +            }
 +        }
 +    }
@@ -45,7 +48,7 @@
  
      const void *bytes = [provider bytes];
      size_t length = [provider length];
-@@ -113,7 +146,16 @@
+@@ -114,7 +149,16 @@
  }
  
  - (instancetype) initWithFontName: (NSString *) name {
@@ -62,13 +65,3 @@
  
      NSString *filename = [[self class] filenameForPattern: name];
      if (filename == nil) {
-@@ -134,6 +176,9 @@
-         }
-     }
-     if (filename == nil) {
-+        filename = [[self class] filenameForPattern: @"Anthropic Sans"];
-+    }
-+    if (filename == nil) {
-         NSLog(@"No font found for name %@", name);
-         [self release];
-         return nil;

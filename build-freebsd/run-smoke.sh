@@ -46,9 +46,9 @@ sudo rm -rf /tmp/darling-dynamic-smoke /tmp/darling-local-overlay
 # Env forwarded into the sudo child (guest sees these via mldr).
 SUDO_ENV="DARLING_SRC_DIR=${DARLING_SRC_DIR} DARLING_OVERLAY=${DARLING_OVERLAY} DARLING_BUILD_DIR=${DARLING_BUILD_DIR} DARLING_TEST_BINARY=${TEST} DARLING_SMOKE_REFRESH=1"
 # Forward fontconfig env so the host fontconfig shim (run as root under sudo)
-# finds the system config and scans /usr/local/share/fonts (where Anthropic Sans
-# lives). Without these, Onyx2D's NSFont/font matching logs
-# "No font found for name Anthropic Sans" and text fails to render.
+# finds the system config and scans /usr/local/share/fonts (where the shipped
+# font lives). Without these, Onyx2D's NSFont/font matching logs
+# "No font found for name ..." and text fails to render.
 # The fontconfig config lives inside the overlay; HOME/XDG belong to the
 # invoking user (sudo resets them to root's, which the guest cannot see).
 SUDO_ENV="${SUDO_ENV} FONTCONFIG_PATH=${DARLING_OVERLAY}/usr/local/etc/fonts XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-${HOME}/.config} HOME=${HOME}"

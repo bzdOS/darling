@@ -39,7 +39,7 @@ chrome-macho[40402:0] convertFont:toHaveTrait: failed, Helvetica-Bold 16777216
 CGRectApplyAffineTransform STUB
 ```
 
-The only font file in the overlay is `System/Library/Fonts/AnthropicSans.ttf`;
+The overlay ships a single font file in `System/Library/Fonts`;
 the AppKitExtras font shim hardcodes `Helvetica` / `Helvetica-Bold`. The guest's
 text path asks for a face that does not resolve, and the free of the
 half-built font object corrupts the heap.
@@ -68,5 +68,5 @@ re-raise block is the same heap-corruption abort seen from a thread-pool worker.
 
 The second-window path now works (visible=1, windows=1). The remaining death is a
 heap corruption in `_free` on the font path, because the guest asks for Helvetica
-and the overlay ships only AnthropicSans. Fix belongs in the font shim (make the
+and the overlay ships a single other face. Fix belongs in the font shim (make the
 guest's font request resolve to an existing face), not in the registry/trap chain.

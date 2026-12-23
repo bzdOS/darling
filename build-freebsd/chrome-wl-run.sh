@@ -222,7 +222,8 @@ PROV_LIBEXEC=${DARLING_INSTALLED_LIBEXEC:-/usr/local/libexec/darling/usr/libexec
 		echo "PROVENANCE $1=$_v"
 	}
 	_prov_staged appkitextras_staged /tmp/darling-local-overlay/usr/lib/AppKitExtras.dylib "$DARLING_OVERLAY/usr/lib/AppKitExtras.dylib"
-	_prov_staged fonts_staged /tmp/darling-local-overlay/usr/local/share/fonts/AnthropicSans.ttf "$DARLING_OVERLAY/usr/local/share/fonts/AnthropicSans.ttf"
+	_font=$(ls "$DARLING_OVERLAY/usr/local/share/fonts" 2>/dev/null | grep -E '\.(ttf|otf)$' | head -n 1)
+	_prov_staged fonts_staged "/tmp/darling-local-overlay/usr/local/share/fonts/$_font" "$DARLING_OVERLAY/usr/local/share/fonts/$_font"
 	# END_PROV_STAGED_SOURCE
 	# START_PROV_GUEST_IMAGES
 	# Contract: the run names the guest kernel library and dyld: installed md5, fingerprint of the sources they

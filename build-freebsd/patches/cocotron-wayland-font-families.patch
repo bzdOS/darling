@@ -1,5 +1,4 @@
 diff --git a/AppKit/Wayland.backend/WaylandDisplay.m b/AppKit/Wayland.backend/WaylandDisplay.m
-index f40a8734d0eafd780fbd7634374bfd9704d99d46..58aeafbfef07ee819c29a64fa1439f74ab52f4be 100644
 --- a/AppKit/Wayland.backend/WaylandDisplay.m
 +++ b/AppKit/Wayland.backend/WaylandDisplay.m
 @@ -670,7 +670,7 @@ static const struct wl_seat_listener _wayland_seat_listener = {
@@ -7,7 +6,7 @@ index f40a8734d0eafd780fbd7634374bfd9704d99d46..58aeafbfef07ee819c29a64fa1439f74
      }
      if ([result count] == 0)
 -        [result addObject: @"Helvetica"];
-+        [result addObject: @"Anthropic Sans"];
++        [result addObject: @"sans"];
      return result;
  }
  

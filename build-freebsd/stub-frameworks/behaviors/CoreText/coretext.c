@@ -91,13 +91,15 @@ static CFNumberRef inum(int v) { return CFNumberCreate(0, 3 /* kCFNumberSInt32Ty
 static int isdict(CFTypeRef o) { return o && CFGetTypeID(o) == CFDictionaryGetTypeID(); }
 
 // START_CT_FACE_RESOLVE
-/* One face is shipped (Anthropic Sans); the guest asks for the macOS defaults by
- * family name (Helvetica, Helvetica-Bold, Arial, Times, Menlo, ...). A name the
+/* The guest asks for the macOS defaults by family name (Helvetica,
+ * Helvetica-Bold, Arial, Times, Menlo, ...). A name the
  * system cannot match becomes a missing face in Onyx2D, whose half-built font
  * object is then freed (heap corruption). Resolving it here, before any CTFont
- * or CTFontDescriptor object is made, keeps every creator on a shipped face.
+ * or CTFontDescriptor object is made, keeps every creator on an installed face:
+ * the generic name is answered by fontconfig with what the system has.
  * The AppKitExtras font shim resolves the NSFont creators the same way. */
-static CFStringRef shipped_family(void) { return CFSTR("Anthropic Sans"); }
+static CFStringRef default_name(void) { return CFSTR("sans"); }
+static CFStringRef default_family(void);   /* the family of the face that name opens */
 static CFStringRef face_alias(CFStringRef name)
 {
     static const char *const missing[] = {
@@ -108,12 +110,12 @@ static CFStringRef face_alias(CFStringRef name)
     };
     char b[256];
     unsigned long i, n;
-    if (!name || CFGetTypeID(name) != CFStringGetTypeID()) return shipped_family();
-    if (!CFStringGetCString(name, b, sizeof b, UTF8)) return shipped_family();
+    if (!name || CFGetTypeID(name) != CFStringGetTypeID()) return default_name();
+    if (!CFStringGetCString(name, b, sizeof b, UTF8)) return default_name();
     for (i = 0; i < sizeof missing / sizeof missing[0]; i++) {
         n = (unsigned long)__builtin_strlen(missing[i]);
         if (!__builtin_strncmp(b, missing[i], n) && (b[n] == 0 || b[n] == '-' || b[n] == ' '))
-            return shipped_family();
+            return default_name();
     }
     return name;
 }
@@ -143,7 +145,7 @@ static CFStringRef font_name(CFTypeRef font)
         n = CFDictionaryGetValue(font, kFontName);
         if (!n) n = CFDictionaryGetValue(font, kCTFontNameAttribute);
     }
-    return n && CFGetTypeID(n) == CFStringGetTypeID() ? n : shipped_family();
+    return n && CFGetTypeID(n) == CFStringGetTypeID() ? n : default_name();
 }
 static double font_size(CFTypeRef font)
 {
@@ -160,9 +162,9 @@ static CFStringRef family_of(CFStringRef name)
     char b[256];
     char *d;
     name = face_alias(name);
-    if (!CFStringGetCString(name, b, sizeof b, UTF8)) return shipped_family();
+    if (!CFStringGetCString(name, b, sizeof b, UTF8)) return CFRetain(default_family());
     if ((d = __builtin_strchr(b, '-'))) *d = 0;
-    return cstr(b);
+    return __builtin_strcmp(b, "sans") ? cstr(b) : CFRetain(default_family());
 }
 /* START_CT_FACE */
 /* A CTFont holds the CGFont that draws it. CoreGraphics and Onyx2D are reached through dlsym. */
@@ -189,7 +191,7 @@ static CGFontRef open_face(CFStringRef name)
     CGFontRef (*mk)(CFStringRef) = sym("CGFontCreateWithFontName");
     CGFontRef face = mk ? mk(name) : 0;
     /* text code expects a font for every name */
-    return face || !mk ? face : mk(shipped_family());
+    return face || !mk ? face : mk(default_name());
 }
 static CGFontRef face_of(CFTypeRef font)
 {
@@ -201,6 +203,16 @@ static CFStringRef face_string(CGFontRef face, const char *copier)
 {
     CFStringRef (*copy)(CGFontRef) = face ? sym(copier) : 0;
     return copy ? copy(face) : 0;
+}
+static CFStringRef default_family(void)
+{
+    static CFStringRef family;
+    if (!family) {
+        CGFontRef face = open_face(default_name());
+        family = face_string(face, "O2FontCopyFamilyName");
+        if (face) CFRelease(face);
+    }
+    return family ? family : default_name();
 }
 /* points per font unit, 0 without a face */
 static double face_scale(CGFontRef face, double size)
@@ -259,7 +271,7 @@ static CFMutableDictionaryRef face_font(CGFontRef face, double size)
 {
     CFMutableDictionaryRef f = newdict();
     CFStringRef name = face_string(face, "O2FontCopyPostScriptName");
-    CFDictionarySetValue(f, kFontName, name ? name : shipped_family());
+    CFDictionarySetValue(f, kFontName, name ? name : default_name());
     if (name) CFRelease(name);
     put(f, kFontSize, dnum(size > 0 ? size : 12.0));
     CFDictionarySetValue(f, kFontFace, face);
@@ -676,6 +688,6 @@ CFArrayRef CTFontCollectionCreateMatchingFontDescriptorsForFamily(CFTypeRef coll
 CFArrayRef CTFontManagerCopyAvailableFontFamilyNames(void)
 {
     const void *v[1];
-    v[0] = shipped_family();
+    v[0] = default_family();
     return CFArrayCreate(0, v, 1, kCFTypeArrayCallBacks);
 }

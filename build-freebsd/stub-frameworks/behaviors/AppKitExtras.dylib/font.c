@@ -30,13 +30,14 @@ extern void _dyld_register_func_for_add_image(void (*func)(const struct mach_hea
 static Class nsfont;
 
 /* START_FONT_FACE_RESOLVE */
-/* One face is shipped (Anthropic Sans, AnthropicSans.ttf); the guest asks for the
+/* The guest asks for the
  * macOS defaults by family name (Helvetica, Helvetica-Bold, Arial, Times,
  * Menlo-Regular, ...). A name nothing can match becomes a missing face further
  * down (Onyx2D), and the free of that half-built font object corrupts the heap.
  * Resolving the family here, before any font object is created, keeps every
- * creator below on a shipped face: no missing-face path is left alive. */
-static const char *const shipped_family = "Anthropic Sans";
+ * creator below on an installed face: fontconfig answers the generic name with
+ * what the system has, and no missing-face path is left alive. */
+static const char *const default_family = "sans";
 static const char *face_alias(const char *name)
 {
     static const char *const missing[] = {
@@ -46,12 +47,12 @@ static const char *face_alias(const char *name)
         "SF Pro Display", ".SF NS Text", ".AppleSystemUIFont", ".Helvetica Neue DeskInterface",
     };
     unsigned long i, n;
-    if (!name || !name[0]) return shipped_family;
+    if (!name || !name[0]) return default_family;
     for (i = 0; i < sizeof missing / sizeof missing[0]; i++) {
         n = (unsigned long)__builtin_strlen(missing[i]);
         if (!__builtin_strncmp(name, missing[i], n) &&
             (name[n] == 0 || name[n] == '-' || name[n] == ' '))
-            return shipped_family;
+            return default_family;
     }
     return name;
 }
@@ -93,7 +94,7 @@ static id c_name(id s, SEL c, id name, double sz)
 static id c_desc(id s, SEL c, id desc, double sz)
 {
     const void *(*mk)(const void *, double, const void *) = ct("CTFontCreateWithFontDescriptor");
-    return wrap(mk && desc ? mk(desc, sz > 0 ? sz : 13.0, 0) : newct(cfs(shipped_family), sz));
+    return wrap(mk && desc ? mk(desc, sz > 0 ? sz : 13.0, 0) : newct(cfs(default_family), sz));
 }
 static double sz13(id s, SEL c) { return 13.0; }
 static double sz11(id s, SEL c) { return 11.0; }
@@ -116,7 +117,7 @@ static unsigned long i_glyphs(id s, SEL c)
 static id i_copy_str(id s, const char *sym)
 {
     const void *(*f)(const void *) = ct(sym);
-    return f ? (id)f(inner(s)) : (id)cfs(shipped_family);
+    return f ? (id)f(inner(s)) : (id)cfs(default_family);
 }
 static id i_fontName(id s, SEL c) { return i_copy_str(s, "CTFontCopyPostScriptName"); }
 static id i_family(id s, SEL c) { return i_copy_str(s, "CTFontCopyFamilyName"); }
@@ -155,8 +156,8 @@ static id i_convert_trait(id s, SEL c, id font, unsigned int trait)
 static id i_convert_trait_mgr(id s, SEL c, id font, unsigned int trait)
 {
     (void)s; (void)trait;
-    conv_mark("NSFontManager", font, shipped_family);
-    return font ? font : by_name(shipped_family, 13);
+    conv_mark("NSFontManager", font, default_family);
+    return font ? font : by_name(default_family, 13);
 }
 
 #define CM(sel, fn, types) class_replaceMethod(object_getClass(nsfont), S(sel), (IMP)fn, types)
