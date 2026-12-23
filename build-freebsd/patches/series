@@ -383,3 +383,6 @@ xnu xnu-emulation-signal-continue-handler.patch
 # darlingserver-task-policy-store.patch: task_policy_get() was an unsafe stub and ended the server on the first call;
 # task_policy_set() kept nothing. Checked by task-policy-probe.
 darlingserver darlingserver-task-policy-store.patch
+# darlingserver-host-answers.patch: the guest got uninitialised or made-up answers with success, and several questions
+# ended the server. Checked by host-facts-probe.
+darlingserver darlingserver-host-answers.patch

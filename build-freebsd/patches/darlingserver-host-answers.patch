@@ -1,0 +1,308 @@
+--- a/duct-tape/include/darlingserver/duct-tape/hooks.h
++++ b/duct-tape/include/darlingserver/duct-tape/hooks.h
+@@ -55,7 +55,7 @@
+ typedef bool (*dtape_hook_task_write_memory_f)(void* task_context, uintptr_t remote_address, const void* local_buffer, size_t length);
+ typedef dtape_task_t* (*dtape_hook_task_lookup_f)(int id, bool id_is_nsid, bool retain);
+ typedef dtape_task_t* (*dtape_hook_task_lookup_eternal_f)(dtape_eternal_id_t eid, bool retain);
+-typedef void (*dtape_hook_task_get_memory_info_f)(void* task_context, dtape_memory_info_t* memory_info);
++typedef bool (*dtape_hook_task_get_memory_info_f)(void* task_context, dtape_memory_info_t* memory_info);
+ typedef bool (*dtape_hook_task_get_memory_region_info_f)(void* task_context, uintptr_t address, dtape_memory_region_info_t* memory_region_info);
+ // how many bytes of the range are a shared mapping of a shm object at the object offsets that start at `offset`
+ typedef size_t (*dtape_hook_task_shared_memory_bytes_f)(void* task_context, uintptr_t address, size_t length, uint64_t offset);
+--- a/duct-tape/src/freebsd_compat.c
++++ b/duct-tape/src/freebsd_compat.c
+@@ -36,6 +36,23 @@
+ }
+ /* END_HOST_MEMORY */
+ 
++/* START_HOST_VM_PAGES: free, active, inactive and wired pages of the host */
++int dtape_host_vm_pages(uint32_t pages[4])
++{
++    static const char *const names[4] = { "vm.stats.vm.v_free_count", "vm.stats.vm.v_active_count",
++        "vm.stats.vm.v_inactive_count", "vm.stats.vm.v_wire_count" };
++    int i;
++
++    for (i = 0; i < 4; i++) {
++        size_t len = sizeof(pages[i]);
++
++        if (sysctlbyname(names[i], &pages[i], &len, NULL, 0) != 0 || len != sizeof(pages[i]))
++            return 0;
++    }
++    return 1;
++}
++/* END_HOST_VM_PAGES */
++
+ /* memfd_create: Linux syscall for anonymous file; FreeBSD uses shm_open(SHM_ANON).
+  * Used by dtape memory.c for mach_vm_remap shared descriptor backing. */
+ #include <sys/mman.h>
+--- a/duct-tape/src/host.c
++++ b/duct-tape/src/host.c
+@@ -7,6 +7,7 @@
+ 
+ /* START_HOST_FACTS: what the host really has, from freebsd_compat.c (this file sees the XNU headers only) */
+ uint64_t dtape_host_physical_memory(void);
++int dtape_host_vm_pages(uint32_t pages[4]);
+ int get_nprocs(void);
+ int get_nprocs_conf(void);
+ 
+@@ -132,13 +133,11 @@
+ 		};
+ 
+ 		case HOST_SCHED_INFO:
+-			dtape_stub_unsafe("HOST_SCHED_INFO");
+ 		case HOST_RESOURCE_SIZES:
+-			dtape_stub_unsafe("HOST_RESOURCE_SIZES");
+ 		case HOST_CAN_HAS_DEBUGGER:
+-			dtape_stub_unsafe("HOST_CAN_HAS_DEBUGGER");
+ 		case HOST_VM_PURGABLE:
+-			dtape_stub_unsafe("HOST_VM_PURGABLE");
++			dtape_stub_safe("unimplemented host_info flavor");
++			return KERN_INVALID_ARGUMENT;
+ 
+ 		case HOST_MACH_MSG_TRAP:
+ 		case HOST_SEMAPHORE_TRAPS:
+@@ -197,9 +196,19 @@
+ 				return KERN_FAILURE;
+ 			}
+ 
++			// only the four page counts are known; the event counters are not tracked and stay zero
+ 			dtape_stub_safe("HOST_VM_INFO");
+ 			memset(stat32, 0, (*count) * sizeof(integer_t));
+ 
++			uint32_t pages[4];
++			if (!dtape_host_vm_pages(pages)) {
++				return KERN_FAILURE;
++			}
++			stat32->free_count = pages[0];
++			stat32->active_count = pages[1];
++			stat32->inactive_count = pages[2];
++			stat32->wire_count = pages[3];
++
+ 			return KERN_SUCCESS;
+ 		}
+ 
+@@ -208,7 +217,8 @@
+ 			return KERN_INVALID_ARGUMENT;
+ 
+ 		default:
+-			dtape_stub_unsafe();
++			dtape_stub_safe("unimplemented host_statistics flavor");
++			return KERN_INVALID_ARGUMENT;
+ 	}
+ };
+ 
+@@ -220,7 +230,15 @@
+ 
+ 	memset(stat, 0, sizeof(*stat));
+ 
+-	dtape_stub("TODO: actually fill in the values with something useful");
++	// only the four page counts are known; the event counters are not tracked and stay zero
++	uint32_t pages[4];
++	if (!dtape_host_vm_pages(pages)) {
++		return KERN_FAILURE;
++	}
++	stat->free_count = pages[0];
++	stat->active_count = pages[1];
++	stat->inactive_count = pages[2];
++	stat->wire_count = pages[3];
+ 
+ 	*count = HOST_VM_INFO64_COUNT;
+ 
+--- a/duct-tape/src/memory.c
++++ b/duct-tape/src/memory.c
+@@ -1018,7 +1018,9 @@
+ };
+ 
+ kern_return_t mach_vm_purgable_control(vm_map_t map, mach_vm_offset_t address, vm_purgable_t control, int* state) {
+-	dtape_stub_unsafe();
++	// no memory here is purgeable (named entries refuse MAP_MEM_PURGABLE): XNU's answer for such an object
++	dtape_stub_safe();
++	return KERN_INVALID_ARGUMENT;
+ };
+ 
+ kern_return_t mach_vm_read_list(vm_map_t map, mach_vm_read_entry_t data_list, natural_t count) {
+@@ -1116,7 +1118,8 @@
+ 			return kr;
+ 		};
+ 		default:
+-			dtape_stub_unsafe("Unimplemented flavor");
++			dtape_stub_safe("Unimplemented flavor");
++			return KERN_INVALID_ARGUMENT;
+ 	}
+ };
+ 
+@@ -1146,7 +1149,8 @@
+ 	*size = region_info.page_count * sysconf(_SC_PAGESIZE);
+ 
+ 	if (*infoCnt == VM_REGION_SUBMAP_SHORT_INFO_COUNT_64) {
+-		vm_region_submap_info_64_t out = (vm_region_submap_info_64_t)info;
++		// the short structure has its own layout: through the full one share_mode landed in its padding
++		vm_region_submap_short_info_64_t out = (vm_region_submap_short_info_64_t)info;
+ 
+ 		memset(out, 0, sizeof(*out));
+ 
+@@ -1163,15 +1167,43 @@
+ 		out->offset = region_info.map_offset;
+ 		out->share_mode = region_info.shared ? SM_SHARED : SM_PRIVATE;
+ 		out->max_protection = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE;
++		kr = KERN_SUCCESS;
++	/* START_REGION_FULL_INFO: any other count used to get success with the reply buffer left as it was */
++	} else if (*infoCnt >= VM_REGION_SUBMAP_INFO_V0_COUNT_64) {
++		vm_region_submap_info_64_t out = (vm_region_submap_info_64_t)info;
++		mach_msg_type_number_t filled = VM_REGION_SUBMAP_INFO_V0_COUNT_64;
++
++		if (*infoCnt >= VM_REGION_SUBMAP_INFO_V2_COUNT_64) {
++			filled = VM_REGION_SUBMAP_INFO_V2_COUNT_64;
++		} else if (*infoCnt >= VM_REGION_SUBMAP_INFO_V1_COUNT_64) {
++			filled = VM_REGION_SUBMAP_INFO_V1_COUNT_64;
++		}
++
++		// page counts, tags and object ids are not tracked and stay zero
++		memset(out, 0, filled * sizeof(natural_t));
++
++		if (region_info.protection & dtape_memory_protection_read) {
++			out->protection |= VM_PROT_READ;
++		}
++		if (region_info.protection & dtape_memory_protection_write) {
++			out->protection |= VM_PROT_WRITE;
++		}
++		if (region_info.protection & dtape_memory_protection_execute) {
++			out->protection |= VM_PROT_EXECUTE;
++		}
++
++		out->offset = region_info.map_offset;
++		out->share_mode = region_info.shared ? SM_SHARED : SM_PRIVATE;
++		out->max_protection = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE;
++		*infoCnt = filled;
++		kr = KERN_SUCCESS;
++	/* END_REGION_FULL_INFO */
+ 	} else {
+-		// in the LKM, only VM_REGION_SUBMAP_SHORT_INFO_COUNT_64 was implemented and everything was fine,
+-		// so it's fine to return KERN_INVALID_ARGUMENT here; log a message just in case, though.
++		// smaller than any structure there is
+ 		dtape_stub_safe("unsupported structure size");
+ 		kr = KERN_INVALID_ARGUMENT;
+ 	}
+ 
+-	kr = KERN_SUCCESS;
+-
+ out:
+ 	return kr;
+ };
+--- a/duct-tape/src/task.c
++++ b/duct-tape/src/task.c
+@@ -311,7 +311,9 @@
+ 			uint64_t stimeus;
+ 			dtape_memory_info_t mem_info;
+ 
+-			dtape_hooks->task_get_memory_info(task->context, &mem_info);
++			if (!dtape_hooks->task_get_memory_info(task->context, &mem_info)) {
++				return KERN_FAILURE;
++			}
+ 
+ 			dtape_log_debug("%s: TODO: fetch utimeus and stimeus somehow", __FUNCTION__);
+ 			utimeus = 0;
+@@ -466,7 +468,9 @@
+ 			memset(info, 0, orig_info_count * sizeof(natural_t));
+ 
+ 			dtape_memory_info_t meminfo;
+-			dtape_hooks->task_get_memory_info(task->context, &meminfo);
++			if (!dtape_hooks->task_get_memory_info(task->context, &meminfo)) {
++				return KERN_FAILURE;
++			}
+ 
+ 			info->page_size = meminfo.page_size;
+ 			info->resident_size = meminfo.resident_size;
+--- a/duct-tape/src/thread.c
++++ b/duct-tape/src/thread.c
+@@ -1461,7 +1461,8 @@
+ 		};
+ 
+ 		default:
+-			dtape_stub_unsafe("Unimplemented flavor");
++			dtape_stub_safe("Unimplemented flavor");
++			return KERN_INVALID_ARGUMENT;
+ 	}
+ };
+ 
+@@ -1471,7 +1472,9 @@
+ };
+ 
+ kern_return_t thread_policy_get(thread_t thread, thread_policy_flavor_t flavor, thread_policy_t policy_info, mach_msg_type_number_t* count, boolean_t* get_default) {
+-	dtape_stub_unsafe();
++	// thread_policy_set() drops what it is given, so there is no policy to report
++	dtape_stub_safe();
++	return KERN_NOT_SUPPORTED;
+ };
+ 
+ kern_return_t thread_policy_set(thread_t thread, thread_policy_flavor_t flavor, thread_policy_t policy_info, mach_msg_type_number_t count) {
+--- a/src/process.cpp
++++ b/src/process.cpp
+@@ -854,6 +854,19 @@
+ 	}
+ 
+ 	MemoryInfo info;
++
++#if defined(DARLING_FREEBSD)
++	/* START_PROCESS_MEMORY_INFO: there is no /proc/<pid>/statm here, the process table has the sizes */
++	struct kinfo_proc* proc = kinfo_getproc(_pid);
++	if (!proc) {
++		throw std::system_error(errno, std::generic_category(), "kinfo_getproc");
++	}
++	info.virtualSize = proc->ki_size;
++	info.residentSize = static_cast<uint64_t>(proc->ki_rssize) * sysconf(_SC_PAGESIZE);
++	info.pageSize = sysconf(_SC_PAGESIZE);
++	free(proc);
++	/* END_PROCESS_MEMORY_INFO */
++#else
+ 	std::ifstream file("/proc/" + std::to_string(_pid) + "/statm");
+ 
+ 	file >> info.virtualSize >> info.residentSize;
+@@ -863,6 +876,7 @@
+ 
+ 	// CHECKME: can different processes have different page sizes on Linux?
+ 	info.pageSize = sysconf(_SC_PAGESIZE);
++#endif
+ 
+ 	// TODO
+ 	info.regionCount = 0;
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -432,14 +432,6 @@
+ 		return process->_dtapeTask;
+ 	};
+ 
+-	static void dtape_hook_task_get_memory_info(void* task_context, dtape_memory_info_t* memory_info) {
+-		auto info = static_cast<DarlingServer::Process*>(task_context)->memoryInfo();
+-		memory_info->virtual_size = info.virtualSize;
+-		memory_info->resident_size = info.residentSize;
+-		memory_info->page_size = info.pageSize;
+-		memory_info->region_count = info.regionCount;
+-	};
+-
+ 	static bool dtape_hook_task_get_memory_region_info(void* task_context, uintptr_t address, dtape_memory_region_info_t* memory_region_info) {
+ 		int protection;
+ 		try {
+@@ -475,6 +467,22 @@
+ 	};
+ 	// END_TASK_HOOK_ERRORS
+ 
++	/* START_TASK_MEMORY_INFO: sizes that cannot be read are an error for the caller, not numbers */
++	static bool dtape_hook_task_get_memory_info(void* task_context, dtape_memory_info_t* memory_info) {
++		try {
++			auto info = static_cast<DarlingServer::Process*>(task_context)->memoryInfo();
++			memory_info->virtual_size = info.virtualSize;
++			memory_info->resident_size = info.residentSize;
++			memory_info->page_size = info.pageSize;
++			memory_info->region_count = info.regionCount;
++		} catch (const std::system_error& e) {
++			dtape_hook_task_failed(task_context, __func__, e);
++			return false;
++		}
++		return true;
++	};
++	/* END_TASK_MEMORY_INFO */
++
+ 	static uintptr_t dtape_hook_task_allocate_pages(void* task_context, size_t page_count, int protection, uintptr_t address_hint, dtape_memory_flags_t flags) {
+ 		try {
+ 			return static_cast<DarlingServer::Process*>(task_context)->allocatePages(page_count, protection, address_hint, flags & dtape_memory_flag_fixed, flags & dtape_memory_flag_overwrite);
