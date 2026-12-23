@@ -1,0 +1,33 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/other/mach/lkm.c b/darling/src/libsystem_kernel/emulation/src/other/mach/lkm.c
+--- a/darling/src/libsystem_kernel/emulation/src/other/mach/lkm.c
++++ b/darling/src/libsystem_kernel/emulation/src/other/mach/lkm.c
+@@ -123,6 +123,20 @@
+ 
+ 	return 0;
+ }
++
++static int _lkm_fileport_makefd(void* arg)
++{
++	int fd = -1;
++	int ret = dserver_rpc_fileport_makefd((uint32_t)(uintptr_t)arg, &fd);
++
++	if (ret != 0) {
++		return (ret < 0) ? ret : -ret;
++	}
++
++	// XNU hands the descriptor out with UF_EXCLOSE
++	sys_fcntl(fd, F_SETFD, FD_CLOEXEC);
++	return fd;
++}
+ /* END_LKM_FILEPORT_DISPATCH */
+ 
+ __attribute__((visibility("default")))
+@@ -131,6 +145,8 @@
+ 	switch (call_nr) {
+ 		case NR_fileport_makeport:
+ 			return _lkm_fileport_makeport(arg);
++		case NR_fileport_makefd:
++			return _lkm_fileport_makefd(arg);
+ 		default:
+ 			break;
+ 	}

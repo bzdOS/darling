@@ -1,0 +1,82 @@
+diff --git a/duct-tape/include/darlingserver/duct-tape.h b/duct-tape/include/darlingserver/duct-tape.h
+--- a/duct-tape/include/darlingserver/duct-tape.h
++++ b/duct-tape/include/darlingserver/duct-tape.h
+@@ -30,6 +30,14 @@
+ 
+ DSERVER_DTAPE_DECLS;
+ 
++/**
++ * Looks up the file a fileport of the current task names.
++ *
++ * On success (`0`), @p out_fd is a new descriptor for that file, owned by the caller; the port keeps its own.
++ * Otherwise returns the errno fileport_makefd() has on XNU: `EINVAL` if @p port does not name a fileport.
++ */
++int dtape_fileport_makefd(uint32_t port, int* out_fd);
++
+ typedef void (*dtape_kqchan_mach_port_notification_callback_f)(void* context);
+ 
+ /**
+diff --git a/duct-tape/src/fileport.c b/duct-tape/src/fileport.c
+--- a/duct-tape/src/fileport.c
++++ b/duct-tape/src/fileport.c
+@@ -87,4 +87,25 @@
+ 	*retval = 0;
+ 	return 0;
+ }
++
++static int _fileport_dup_action(mach_port_name_t name, struct fileglob* fg, void* arg) {
++	int dupfd = dup(((struct fileport_fd_glob*)fg)->fd);
++	if (dupfd < 0) {
++		return EMFILE;
++	}
++
++	*(int*)arg = dupfd;
++	return 0;
++}
++
++int dtape_fileport_makefd(uint32_t port, int* out_fd) {
++	int result = 0;
++
++	/* the send right is held for the length of the action, so the port cannot drop the file meanwhile */
++	if (fileport_invoke(current_task(), port, _fileport_dup_action, out_fd, &result) != KERN_SUCCESS) {
++		return EINVAL;
++	}
++
++	return result;
++}
+ /* END_FILEPORT_FD_GLOB */
+diff --git a/scripts/generate-rpc-wrappers.py b/scripts/generate-rpc-wrappers.py
+--- a/scripts/generate-rpc-wrappers.py
++++ b/scripts/generate-rpc-wrappers.py
+@@ -669,6 +669,13 @@
+ 	], [
+ 		('retval', 'uint32_t'),
+ 	], XNU_BSD_TRAP_CALL | XNU_TRAP_NO_DTAPE_DEF),
++
++	# not a BSD trap: the reply of a trap is one number, and this one carries a descriptor
++	('fileport_makefd', [
++		('port', 'uint32_t'),
++	], [
++		('fd', '@fd'),
++	]),
+ ]
+ 
+ ALLOWED_PRIVATE_TYPES = [
+diff --git a/src/call.cpp b/src/call.cpp
+--- a/src/call.cpp
++++ b/src/call.cpp
+@@ -830,6 +830,14 @@
+ 	_sendReply(code, socket);
+ };
+ 
++void DarlingServer::Call::FileportMakefd::processCall() {
++	int fd = -1;
++	int code = dtape_fileport_makefd(_body.port, &fd);
++
++	// the reply owns the descriptor and closes it once it is sent
++	_sendReply((code == 0) ? 0 : DSERVER_GUEST_ERR(code), fd);
++};
++
+ void DarlingServer::Call::ForkWaitForChild::processCall() {
+ 	int code = 0;
+ 

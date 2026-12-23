@@ -345,3 +345,8 @@ xnu xnu-emulation-signal-self-only.patch
 # xnu-emulation-guarded-descriptors.patch: change_fdguard_np was missing and the guarded calls kept no guard and wrote into
 # the caller's identifier; Chromium's network process died on its first UDP socket.
 xnu xnu-emulation-guarded-descriptors.patch
+# darlingserver-fileport-makefd.patch, xnu-emulation-fileport-makefd.patch: a file could be turned into a Mach port but
+# not back: fileport_makefd answered ENOSYS, and a helper process that is handed its files and sockets that way exits at
+# start. The call is the last of the RPC list, the numbers and structures of the others do not change. Together only.
+darlingserver darlingserver-fileport-makefd.patch
+xnu xnu-emulation-fileport-makefd.patch
