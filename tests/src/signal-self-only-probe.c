@@ -9,7 +9,11 @@
  *   int3, int3 on a second thread, raise(SIGTRAP), SIGTERM, abort(), a write through a null pointer,
  *   abort_with_payload(): the victim ends with that signal (WIFSIGNALED, not an exit status), the two others get nothing
  *   and live on.
- *   raise(SIGTSTP), raise(SIGSTOP): the victim alone stops and the bystander answers meanwhile; continued, it exits 0.
+ *   raise(SIGTSTP), raise(SIGSTOP), kill(SIGSTOP) from the supervisor: the victim alone stops and the bystander
+ *   answers meanwhile; continued, it exits 0.
+ *   SIGWINCH, SIGIO, SIGTTIN: the signal takes its default action, which the victim outlives (ignored; SIGTTIN stops
+ *   it, to be continued, and its parent may be told SIGSTOP or SIGTTIN), then a handler is installed and the signal is
+ *   raised again: the handler is called and the victim exits 0. It exits 23 if the handler was never called.
  *   The stderr of a group goes to the guest file /tmp/signal-self-only.err: crash dumps of the victims belong there,
  *   not in the log of the run, where the launcher would take them for the death of the probe.
  * INTERFACE: no arguments. One line per case, then one verdict line, exit 0 or 3:
@@ -41,7 +45,7 @@ extern void abort_with_payload(unsigned int reason_namespace, unsigned long long
 	unsigned int payload_size, const char* reason_string, unsigned long long reason_flags);
 
 /* what a victim exits with when the signal did not do what it should have */
-enum { SURVIVED = 20, NOT_SENT = 21, NO_THREAD = 22 };
+enum { SURVIVED = 20, NOT_SENT = 21, NO_THREAD = 22, NOT_HANDLED = 23 };
 
 static void say(const char* format, ...) __attribute__((format(printf, 1, 2)));
 
@@ -131,22 +135,71 @@ static void v_tstp(void) {
 static void v_stop(void) {
 	v_stopped_by(SIGSTOP);
 }
+
+/* waits to be stopped from outside; the stop or the continue may cut the wait short */
+static void v_kill_stop(void) {
+	nap(3000);
+	_exit(0);
+}
+
+static volatile sig_atomic_t handled;
+
+static void note_handled(int number) {
+	handled = number;
+}
+
+/* the default action first, then a handler for the same signal, which must be called */
+static void v_default_then_handled(int number) {
+	int i;
+
+	if (signal(number, SIG_DFL) == SIG_ERR || raise(number) != 0) {
+		_exit(NOT_SENT);
+	}
+	nap(200);
+	if (signal(number, note_handled) == SIG_ERR || raise(number) != 0) {
+		_exit(NOT_SENT);
+	}
+	for (i = 0; i < 100 && handled != number; ++i) {
+		nap(10);
+	}
+	_exit(handled == number ? 0 : NOT_HANDLED);
+}
+
+static void v_winch(void) {
+	v_default_then_handled(SIGWINCH);
+}
+
+static void v_sigio(void) {
+	v_default_then_handled(SIGIO);
+}
+
+static void v_ttin(void) {
+	v_default_then_handled(SIGTTIN);
+}
 /* END_VICTIM_ACTIONS */
+
+/* what the supervisor expects of a victim */
+enum outcome { ENDS, STOPS, IS_STOPPED, EXITS };
 
 static const struct dcase {
 	const char* name;
 	void (*act)(void);
-	int signal; /* the signal the victim ends with; 0: it stops, is continued and exits 0 */
+	enum outcome outcome; /* STOPS: by itself, IS_STOPPED: by the supervisor; both are continued and exit 0 */
+	int signal;           /* ENDS: the signal it ends with; STOPS: what the parent may be told besides SIGSTOP */
 } cases[] = {
-	{ "int3", v_int3, SIGTRAP },
-	{ "int3-thread", v_int3_thread, SIGTRAP },
-	{ "raise-trap", v_raise_trap, SIGTRAP },
-	{ "sigterm", v_term, SIGTERM },
-	{ "abort", v_abort, SIGABRT },
-	{ "segv", v_segv, SIGSEGV },
-	{ "abort-with-payload", v_payload, SIGABRT },
-	{ "tstp", v_tstp, 0 },
-	{ "stop", v_stop, 0 },
+	{ "int3", v_int3, ENDS, SIGTRAP },
+	{ "int3-thread", v_int3_thread, ENDS, SIGTRAP },
+	{ "raise-trap", v_raise_trap, ENDS, SIGTRAP },
+	{ "sigterm", v_term, ENDS, SIGTERM },
+	{ "abort", v_abort, ENDS, SIGABRT },
+	{ "segv", v_segv, ENDS, SIGSEGV },
+	{ "abort-with-payload", v_payload, ENDS, SIGABRT },
+	{ "tstp", v_tstp, STOPS, 0 },
+	{ "stop", v_stop, STOPS, 0 },
+	{ "kill-stop", v_kill_stop, IS_STOPPED, 0 },
+	{ "winch", v_winch, EXITS, 0 },
+	{ "sigio", v_sigio, EXITS, 0 },
+	{ "ttin", v_ttin, STOPS, SIGTTIN },
 };
 
 /* START_GROUP_HELPERS */
@@ -331,13 +384,25 @@ static void supervise(const struct dcase* c, int report) {
 		goto report_back;
 	}
 
+	if (c->outcome == IS_STOPPED) {
+		nap(200);
+		if (kill(victim, SIGSTOP) != 0) {
+			add(problem, sizeof(problem), "kill(SIGSTOP) failed errno %d", errno);
+		}
+	}
+
 	if (wait_state(victim, &status, VICTIM_MS) != 0) {
 		add(problem, sizeof(problem), "the victim neither ended nor stopped");
-	} else if (c->signal != 0) {
+	} else if (c->outcome == ENDS) {
 		if (!WIFSIGNALED(status) || WTERMSIG(status) != c->signal) {
 			add(problem, sizeof(problem), "the victim %s, wanted signal %d", describe(status), c->signal);
 		}
-	} else if (!WIFSTOPPED(status) || WSTOPSIG(status) != SIGSTOP) {
+	} else if (c->outcome == EXITS) {
+		if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+			add(problem, sizeof(problem), "the victim %s, wanted exit 0", describe(status));
+		}
+	} else if (!WIFSTOPPED(status)
+			|| (WSTOPSIG(status) != SIGSTOP && (c->signal == 0 || WSTOPSIG(status) != c->signal))) {
 		add(problem, sizeof(problem), "the victim %s, wanted it stopped", describe(status));
 	} else {
 		if (ask_bystander(ask[1], answer[0]) < 0) {
