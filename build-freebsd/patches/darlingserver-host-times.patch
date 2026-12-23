@@ -1,0 +1,752 @@
+--- a/duct-tape/include/darlingserver/duct-tape/hooks.h
++++ b/duct-tape/include/darlingserver/duct-tape/hooks.h
+@@ -39,7 +39,8 @@
+ typedef void (*dtape_hook_thread_set_pending_call_override_f)(void* thread_context, bool pending_call_override);
+ typedef dtape_thread_t* (*dtape_hook_thread_lookup_f)(int id, bool id_is_nsid, bool retain);
+ typedef dtape_thread_t* (*dtape_hook_thread_lookup_eternal_f)(dtape_eternal_id_t eid, bool retain);
+-typedef dtape_thread_state_t (*dtape_hook_thread_get_state_f)(void* thread_context);
++// false: the host did not answer
++typedef bool (*dtape_hook_thread_get_usage_f)(void* thread_context, dtape_thread_usage_t* usage);
+ typedef int (*dtape_hook_thread_send_signal_f)(void* thread_context, int signal);
+ typedef void (*dtape_hook_thread_diag_event_f)(void* thread_context, int kind, uint64_t n);
+ typedef void (*dtape_hook_thread_context_dispose_f)(void* thread_context);
+@@ -56,6 +57,7 @@
+ typedef dtape_task_t* (*dtape_hook_task_lookup_f)(int id, bool id_is_nsid, bool retain);
+ typedef dtape_task_t* (*dtape_hook_task_lookup_eternal_f)(dtape_eternal_id_t eid, bool retain);
+ typedef bool (*dtape_hook_task_get_memory_info_f)(void* task_context, dtape_memory_info_t* memory_info);
++typedef bool (*dtape_hook_task_get_cpu_usage_f)(void* task_context, dtape_task_cpu_usage_t* usage);
+ typedef bool (*dtape_hook_task_get_memory_region_info_f)(void* task_context, uintptr_t address, dtape_memory_region_info_t* memory_region_info);
+ // how many bytes of the range are a shared mapping of a shm object at the object offsets that start at `offset`
+ typedef size_t (*dtape_hook_task_shared_memory_bytes_f)(void* task_context, uintptr_t address, size_t length, uint64_t offset);
+@@ -94,7 +96,7 @@
+ 	dtape_hook_thread_set_pending_call_override_f thread_set_pending_call_override;
+ 	dtape_hook_thread_lookup_f thread_lookup;
+ 	dtape_hook_thread_lookup_eternal_f thread_lookup_eternal;
+-	dtape_hook_thread_get_state_f thread_get_state;
++	dtape_hook_thread_get_usage_f thread_get_usage;
+ 	dtape_hook_thread_send_signal_f thread_send_signal;
+ 	dtape_hook_thread_diag_event_f thread_diag_event;
+ 	dtape_hook_thread_context_dispose_f thread_context_dispose;
+@@ -111,6 +113,7 @@
+ 	dtape_hook_task_lookup_f task_lookup;
+ 	dtape_hook_task_lookup_eternal_f task_lookup_eternal;
+ 	dtape_hook_task_get_memory_info_f task_get_memory_info;
++	dtape_hook_task_get_cpu_usage_f task_get_cpu_usage;
+ 	dtape_hook_task_get_memory_region_info_f task_get_memory_region_info;
+ 	dtape_hook_task_shared_memory_bytes_f task_shared_memory_bytes;
+ 	dtape_hook_task_allocate_pages_f task_allocate_pages;
+--- a/duct-tape/include/darlingserver/duct-tape/types.h
++++ b/duct-tape/include/darlingserver/duct-tape/types.h
+@@ -32,6 +32,7 @@
+ typedef struct dtape_memory_info {
+ 	uint64_t virtual_size;
+ 	uint64_t resident_size;
++	uint64_t resident_size_peak;
+ 	uint64_t page_size;
+ 	uint64_t region_count;
+ } dtape_memory_info_t;
+@@ -70,6 +71,25 @@
+ 	dtape_thread_state_uninterruptible,
+ } dtape_thread_state_t;
+ 
++/* START_CPU_USAGE_TYPES */
++typedef struct dtape_thread_usage {
++	uint64_t user_time_us;
++	uint64_t system_time_us;
++	// recent share of one processor, 0..1000
++	uint32_t cpu_usage;
++	// dtape_thread_state_dead: the host has no such thread
++	dtape_thread_state_t state;
++} dtape_thread_usage_t;
++
++// Mach reports the two parts separately: the threads that exist now and the threads that have exited
++typedef struct dtape_task_cpu_usage {
++	uint64_t live_user_us;
++	uint64_t live_system_us;
++	uint64_t exited_user_us;
++	uint64_t exited_system_us;
++} dtape_task_cpu_usage_t;
++/* END_CPU_USAGE_TYPES */
++
+ typedef struct dtape_load_info {
+ 	uint64_t task_count;
+ 	uint64_t thread_count;
+--- a/duct-tape/src/freebsd_compat.c
++++ b/duct-tape/src/freebsd_compat.c
+@@ -53,6 +53,71 @@
+ }
+ /* END_HOST_VM_PAGES */
+ 
++/* START_HOST_CPU_LOAD: processor time counters and load of the host, in the units of Mach */
++#include <stdlib.h>
++#include <sys/resource.h>
++#include <sys/time.h>
++
++/* Ticks of the cpu-th processor, or of all of them together when cpu < 0: 100 Hz, in the order user, system, idle,
++ * nice. The kernel counts statclock ticks, and interrupt time is system time to Mach. */
++int dtape_host_cpu_ticks(int cpu, uint32_t ticks[4])
++{
++    struct clockinfo clock;
++    size_t len = sizeof(clock);
++    long total[CPUSTATES];
++    long *rows = NULL;
++    const long *counters = NULL;
++
++    if (sysctlbyname("kern.clockrate", &clock, &len, NULL, 0) != 0 || clock.stathz <= 0)
++        return 0;
++
++    if (cpu < 0) {
++        len = sizeof(total);
++        if (sysctlbyname("kern.cp_time", total, &len, NULL, 0) != 0 || len != sizeof(total))
++            return 0;
++        counters = total;
++    } else {
++        /* a row for every processor ID up to the highest one; those of absent processors are all zero */
++        size_t i, state;
++        int seen = 0;
++
++        if (sysctlbyname("kern.cp_times", NULL, &len, NULL, 0) != 0 || (rows = malloc(len)) == NULL)
++            return 0;
++        if (sysctlbyname("kern.cp_times", rows, &len, NULL, 0) == 0) {
++            for (i = 0; counters == NULL && i < len / sizeof(total); i++) {
++                for (state = 0; state < CPUSTATES; state++) {
++                    if (rows[i * CPUSTATES + state] != 0) {
++                        if (seen++ == cpu)
++                            counters = &rows[i * CPUSTATES];
++                        break;
++                    }
++                }
++            }
++        }
++    }
++
++    if (counters != NULL) {
++        ticks[0] = (uint32_t)((uint64_t)counters[CP_USER] * 100 / clock.stathz);
++        ticks[1] = (uint32_t)((uint64_t)(counters[CP_SYS] + counters[CP_INTR]) * 100 / clock.stathz);
++        ticks[2] = (uint32_t)((uint64_t)counters[CP_IDLE] * 100 / clock.stathz);
++        ticks[3] = (uint32_t)((uint64_t)counters[CP_NICE] * 100 / clock.stathz);
++    }
++    free(rows);
++    return counters != NULL;
++}
++
++/* 1 minute load average, scaled by Mach's LOAD_SCALE (1000) */
++int dtape_host_load_average(uint32_t *load)
++{
++    double average;
++
++    if (getloadavg(&average, 1) != 1)
++        return 0;
++    *load = (uint32_t)(average * 1000);
++    return 1;
++}
++/* END_HOST_CPU_LOAD */
++
+ /* memfd_create: Linux syscall for anonymous file; FreeBSD uses shm_open(SHM_ANON).
+  * Used by dtape memory.c for mach_vm_remap shared descriptor backing. */
+ #include <sys/mman.h>
+--- a/duct-tape/src/host.c
++++ b/duct-tape/src/host.c
+@@ -8,6 +8,7 @@
+ /* START_HOST_FACTS: what the host really has, from freebsd_compat.c (this file sees the XNU headers only) */
+ uint64_t dtape_host_physical_memory(void);
+ int dtape_host_vm_pages(uint32_t pages[4]);
++int dtape_host_cpu_ticks(int cpu, uint32_t ticks[4]);
+ int get_nprocs(void);
+ int get_nprocs_conf(void);
+ 
+@@ -212,9 +213,27 @@
+ 			return KERN_SUCCESS;
+ 		}
+ 
+-		case HOST_CPU_LOAD_INFO:
+-			dtape_stub_safe("HOST_CPU_LOAD_INFO");
+-			return KERN_INVALID_ARGUMENT;
++		/* START_HOST_CPU_LOAD_INFO */
++		case HOST_CPU_LOAD_INFO: {
++			host_cpu_load_info_t load = (host_cpu_load_info_t)info;
++			uint32_t ticks[4];
++
++			if (*count < HOST_CPU_LOAD_INFO_COUNT) {
++				return KERN_FAILURE;
++			}
++			if (!dtape_host_cpu_ticks(-1, ticks)) {
++				return KERN_FAILURE;
++			}
++
++			load->cpu_ticks[CPU_STATE_USER] = ticks[0];
++			load->cpu_ticks[CPU_STATE_SYSTEM] = ticks[1];
++			load->cpu_ticks[CPU_STATE_IDLE] = ticks[2];
++			load->cpu_ticks[CPU_STATE_NICE] = ticks[3];
++			*count = HOST_CPU_LOAD_INFO_COUNT;
++
++			return KERN_SUCCESS;
++		}
++		/* END_HOST_CPU_LOAD_INFO */
+ 
+ 		default:
+ 			dtape_stub_safe("unimplemented host_statistics flavor");
+--- a/duct-tape/src/processor.c
++++ b/duct-tape/src/processor.c
+@@ -27,6 +27,10 @@
+ int get_nprocs(void);
+ int get_nprocs_conf(void);
+ 
++// freebsd_compat.c
++int dtape_host_cpu_ticks(int cpu, uint32_t ticks[4]);
++int dtape_host_load_average(uint32_t* load);
++
+ void dtape_processor_init(void) {
+ 	simple_lock_init(&processor_list_lock, 0);
+ 
+@@ -119,12 +123,15 @@
+ 				return KERN_FAILURE;
+ 			}
+ 
+-			dtape_stub_safe("PROCESSOR_CPU_LOAD_INFO");
++			uint32_t ticks[4];
++			if (!dtape_host_cpu_ticks(processor->cpu_id, ticks)) {
++				return KERN_FAILURE;
++			}
+ 
+-			info->cpu_ticks[CPU_STATE_USER] = 0;
+-			info->cpu_ticks[CPU_STATE_SYSTEM] = 0;
+-			info->cpu_ticks[CPU_STATE_IDLE] = 0;
+-			info->cpu_ticks[CPU_STATE_NICE] = 0;
++			info->cpu_ticks[CPU_STATE_USER] = ticks[0];
++			info->cpu_ticks[CPU_STATE_SYSTEM] = ticks[1];
++			info->cpu_ticks[CPU_STATE_IDLE] = ticks[2];
++			info->cpu_ticks[CPU_STATE_NICE] = ticks[3];
+ 
+ 			*count = PROCESSOR_CPU_LOAD_INFO_COUNT;
+ 			*host = &realhost;
+@@ -179,8 +186,17 @@
+ 				return KERN_FAILURE;
+ 			}
+ 
+-			info->mach_factor = 0;
+-			info->load_average = 0;
++			uint32_t load;
++			if (!dtape_host_load_average(&load)) {
++				return KERN_FAILURE;
++			}
++
++			// the run queues are the host's, so is the load; the Mach factor is XNU's formula applied to it
++			uint32_t cpus = get_nprocs();
++			info->load_average = load;
++			info->mach_factor = (load > cpus * LOAD_SCALE)
++				? (uint64_t)cpus * LOAD_SCALE * LOAD_SCALE / (load + LOAD_SCALE)
++				: cpus * LOAD_SCALE - load;
+ 
+ 			dtape_hooks->get_load_info(&load_info);
+ 			info->task_count = load_info.task_count;
+--- a/duct-tape/src/task.c
++++ b/duct-tape/src/task.c
+@@ -300,6 +300,13 @@
+ 	dtape_stub_unsafe();
+ };
+ 
++/* START_TASK_TIME_VALUE */
++static void dtape_time_value(uint64_t microseconds, time_value_t* value) {
++	value->seconds = microseconds / USEC_PER_SEC;
++	value->microseconds = microseconds % USEC_PER_SEC;
++}
++/* END_TASK_TIME_VALUE */
++
+ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_info_out, mach_msg_type_number_t* task_info_count) {
+ 	dtape_task_t* task = dtape_task_for_xnu_task(xtask);
+ 
+@@ -307,18 +314,15 @@
+ 		case TASK_BASIC_INFO_32:
+ 		case TASK_BASIC_INFO_64:
+ 		case MACH_TASK_BASIC_INFO: {
+-			uint64_t utimeus;
+-			uint64_t stimeus;
+ 			dtape_memory_info_t mem_info;
++			dtape_task_cpu_usage_t cpu;
+ 
+-			if (!dtape_hooks->task_get_memory_info(task->context, &mem_info)) {
++			// As in XNU, these flavors have the times of the threads that have exited only: TASK_THREAD_TIMES_INFO
++			// has those of the live ones, and a reader adds the two.
++			if (!dtape_hooks->task_get_memory_info(task->context, &mem_info) || !dtape_hooks->task_get_cpu_usage(task->context, &cpu)) {
+ 				return KERN_FAILURE;
+ 			}
+ 
+-			dtape_log_debug("%s: TODO: fetch utimeus and stimeus somehow", __FUNCTION__);
+-			utimeus = 0;
+-			stimeus = 0;
+-
+ 			if (flavor == TASK_BASIC_INFO_32) {
+ 				struct task_basic_info_32* info = (void*)task_info_out;
+ 
+@@ -331,11 +335,9 @@
+ 				info->suspend_count = task->xnu_task.user_stop_count;
+ 				info->virtual_size = mem_info.virtual_size;
+ 				info->resident_size = mem_info.resident_size;
+-				info->user_time.seconds = utimeus / USEC_PER_SEC;
+-				info->user_time.microseconds = utimeus % USEC_PER_SEC;
+-				info->system_time.seconds = stimeus / USEC_PER_SEC;
+-				info->system_time.microseconds = stimeus % USEC_PER_SEC;
+-				info->policy = 0;
++				dtape_time_value(cpu.exited_user_us, &info->user_time);
++				dtape_time_value(cpu.exited_system_us, &info->system_time);
++				info->policy = POLICY_TIMESHARE;
+ 			} else if (flavor == TASK_BASIC_INFO_64) {
+ 				struct task_basic_info_64* info = (void*)task_info_out;
+ 
+@@ -348,11 +350,9 @@
+ 				info->suspend_count = task->xnu_task.user_stop_count;
+ 				info->virtual_size = mem_info.virtual_size;
+ 				info->resident_size = mem_info.resident_size;
+-				info->user_time.seconds = utimeus / USEC_PER_SEC;
+-				info->user_time.microseconds = utimeus % USEC_PER_SEC;
+-				info->system_time.seconds = stimeus / USEC_PER_SEC;
+-				info->system_time.microseconds = stimeus % USEC_PER_SEC;
+-				info->policy = 0;
++				dtape_time_value(cpu.exited_user_us, &info->user_time);
++				dtape_time_value(cpu.exited_system_us, &info->system_time);
++				info->policy = POLICY_TIMESHARE;
+ 			} else {
+ 				struct mach_task_basic_info* info = (void*)task_info_out;
+ 
+@@ -365,11 +365,10 @@
+ 				info->suspend_count = task->xnu_task.user_stop_count;
+ 				info->virtual_size = mem_info.virtual_size;
+ 				info->resident_size = mem_info.resident_size;
+-				info->user_time.seconds = utimeus / USEC_PER_SEC;
+-				info->user_time.microseconds = utimeus % USEC_PER_SEC;
+-				info->system_time.seconds = stimeus / USEC_PER_SEC;
+-				info->system_time.microseconds = stimeus % USEC_PER_SEC;
+-				info->policy = 0;
++				info->resident_size_max = mem_info.resident_size_peak;
++				dtape_time_value(cpu.exited_user_us, &info->user_time);
++				dtape_time_value(cpu.exited_system_us, &info->system_time);
++				info->policy = POLICY_TIMESHARE;
+ 			}
+ 
+ 			return KERN_SUCCESS;
+@@ -381,19 +380,42 @@
+ 			if (*task_info_count < TASK_THREAD_TIMES_INFO_COUNT) {
+ 				return KERN_INVALID_ARGUMENT;
+ 			}
++
++			dtape_task_cpu_usage_t cpu;
++			if (!dtape_hooks->task_get_cpu_usage(task->context, &cpu)) {
++				return KERN_FAILURE;
++			}
++
+ 			*task_info_count = TASK_THREAD_TIMES_INFO_COUNT;
++			dtape_time_value(cpu.live_user_us, &info->user_time);
++			dtape_time_value(cpu.live_system_us, &info->system_time);
++
++			return KERN_SUCCESS;
++		};
++
++		/* START_TASK_ABSOLUTETIME_INFO */
++		case TASK_ABSOLUTETIME_INFO: {
++			task_absolutetime_info_t info = (task_absolutetime_info_t)task_info_out;
++
++			if (*task_info_count < TASK_ABSOLUTETIME_INFO_COUNT) {
++				return KERN_INVALID_ARGUMENT;
++			}
++
++			dtape_task_cpu_usage_t cpu;
++			if (!dtape_hooks->task_get_cpu_usage(task->context, &cpu)) {
++				return KERN_FAILURE;
++			}
+ 
+-			dtape_log_debug("%s: TODO: fetch utimeus and stimeus somehow", __FUNCTION__);
+-			uint64_t utimeus = 0;
+-			uint64_t stimeus = 0;
+-
+-			info->user_time.seconds = utimeus / USEC_PER_SEC;
+-			info->user_time.microseconds = utimeus % USEC_PER_SEC;
+-			info->system_time.seconds = stimeus / USEC_PER_SEC;
+-			info->system_time.microseconds = stimeus % USEC_PER_SEC;
++			*task_info_count = TASK_ABSOLUTETIME_INFO_COUNT;
++			// the guest's absolute time unit is the nanosecond (its mach_timebase_info is 1/1)
++			info->threads_user = cpu.live_user_us * NSEC_PER_USEC;
++			info->threads_system = cpu.live_system_us * NSEC_PER_USEC;
++			info->total_user = (cpu.live_user_us + cpu.exited_user_us) * NSEC_PER_USEC;
++			info->total_system = (cpu.live_system_us + cpu.exited_system_us) * NSEC_PER_USEC;
+ 
+ 			return KERN_SUCCESS;
+ 		};
++		/* END_TASK_ABSOLUTETIME_INFO */
+ 
+ 		case TASK_DYLD_INFO: {
+ 			task_dyld_info_t info = (task_dyld_info_t)task_info_out;
+@@ -474,37 +496,13 @@
+ 
+ 			info->page_size = meminfo.page_size;
+ 			info->resident_size = meminfo.resident_size;
+-			info->resident_size_peak = meminfo.resident_size;
++			info->resident_size_peak = meminfo.resident_size_peak;
+ 			info->virtual_size = meminfo.virtual_size;
+ 
+-			// TODO: fill in other stuff
+-
++			// Only revision 0 is answered: phys_footprint (revision 1), the address limits (revision 2) and what
++			// later revisions add are not known here, and the count tells the caller that they were not written.
+ 			*task_info_count = TASK_VM_INFO_REV0_COUNT;
+ 
+-			if (orig_info_count >= TASK_VM_INFO_REV1_COUNT) {
+-
+-				*task_info_count = TASK_VM_INFO_REV1_COUNT;
+-
+-				if (orig_info_count >= TASK_VM_INFO_REV2_COUNT) {
+-
+-					*task_info_count = TASK_VM_INFO_REV2_COUNT;
+-
+-					if (orig_info_count >= TASK_VM_INFO_REV3_COUNT) {
+-
+-						*task_info_count = TASK_VM_INFO_REV3_COUNT;
+-
+-						if (orig_info_count >= TASK_VM_INFO_REV4_COUNT) {
+-
+-							*task_info_count = TASK_VM_INFO_REV4_COUNT;
+-
+-							if (orig_info_count >= TASK_VM_INFO_REV5_COUNT) {
+-								*task_info_count = TASK_VM_INFO_REV5_COUNT;
+-							}
+-						}
+-					}
+-				}
+-			}
+-
+ 			return KERN_SUCCESS;
+ 		};
+ 
+--- a/duct-tape/src/thread.c
++++ b/duct-tape/src/thread.c
+@@ -1406,37 +1406,42 @@
+ 			*thread_info_count = THREAD_BASIC_INFO_COUNT;
+ 
+ 			thread_basic_info_t info = (thread_basic_info_t) thread_info_out;
+-			dtape_thread_state_t thread_state = -1;
++
++			// asks the host, which can block: no lock is held yet
++			dtape_thread_usage_t usage;
++			if (!dtape_hooks->thread_get_usage(thread->context, &usage)) {
++				return KERN_FAILURE;
++			}
++			if (usage.state == dtape_thread_state_dead) {
++				return KERN_TERMINATED;
++			}
++
++			// the host sees a caller that asks about itself as asleep: it is waiting for this very answer
++			dtape_thread_state_t thread_state = (xthread == current_thread()) ? dtape_thread_state_running : usage.state;
+ 
+ 			thread_lock(xthread);
+ 
+-			// TODO: fill in these values properly
+-			info->cpu_usage = 0;
++			info->user_time.seconds = usage.user_time_us / USEC_PER_SEC;
++			info->user_time.microseconds = usage.user_time_us % USEC_PER_SEC;
++			info->system_time.seconds = usage.system_time_us / USEC_PER_SEC;
++			info->system_time.microseconds = usage.system_time_us % USEC_PER_SEC;
++			info->cpu_usage = usage.cpu_usage;
++			info->policy = POLICY_TIMESHARE;
+ 			info->flags = 0;
+-			info->policy = 0;
++			// XNU reports no sleep time either
+ 			info->sleep_time = 0;
+-			info->system_time.seconds = 0;
+-			info->system_time.microseconds = 0;
+-			info->user_time.seconds = 0;
+-			info->user_time.microseconds = 0;
+ 
+ 			info->suspend_count = xthread->user_stop_count;
+ 
+ 			thread_unlock(xthread);
+ 
+-			// check if the thread is currently waiting suspended; in that case, the `thread_get_state` hook will
+-			// report that it is waiting interruptibly (because that's what Linux sees), but we know that it's
+-			// actually "stopped" waiting for us to resume it.
++			// a thread that waits suspended is asleep for the host, but for Mach it is stopped until resumed
+ 			dtape_mutex_lock(&thread->suspension_mutex);
+ 			if (thread->waiting_suspended) {
+ 				thread_state = dtape_thread_state_stopped;
+ 			}
+ 			dtape_mutex_unlock(&thread->suspension_mutex);
+ 
+-			if (thread_state == -1) {
+-				thread_state = dtape_hooks->thread_get_state(thread->context);
+-			}
+-
+ 			switch (thread_state) {
+ 				case dtape_thread_state_dead:
+ 					info->run_state = 0;
+--- a/internal-include/darlingserver/process.hpp
++++ b/internal-include/darlingserver/process.hpp
+@@ -22,6 +22,7 @@
+ 
+ #include <sys/types.h>
+ #include <memory>
++#include <optional>
+ #include <vector>
+ #include <mutex>
+ #include <shared_mutex>
+@@ -72,10 +73,27 @@
+ 		struct MemoryInfo {
+ 			uint64_t virtualSize;
+ 			uint64_t residentSize;
++			uint64_t residentSizePeak;
+ 			uint64_t pageSize;
+ 			uint64_t regionCount;
+ 		};
+ 
++		/* START_PROCESS_CPU_USAGE_TYPES */
++		struct CPUUsage {
++			uint64_t liveUserMicros;
++			uint64_t liveSystemMicros;
++			uint64_t exitedUserMicros;
++			uint64_t exitedSystemMicros;
++		};
++
++		struct ThreadUsage {
++			uint64_t userMicros;
++			uint64_t systemMicros;
++			uint32_t cpuPermille;
++			dtape_thread_state_t state;
++		};
++		/* END_PROCESS_CPU_USAGE_TYPES */
++
+ 		struct MemoryRegionInfo {
+ 			uintptr_t startAddress;
+ 			uint64_t pageCount;
+@@ -198,6 +216,9 @@
+ 		Architecture architecture() const;
+ 
+ 		MemoryInfo memoryInfo() const;
++		CPUUsage cpuUsage() const;
++		// no value: the host has no thread with this ID in this process
++		std::optional<ThreadUsage> threadUsage(pid_t tid) const;
+ 		MemoryRegionInfo memoryRegionInfo(uintptr_t address) const;
+ 		size_t sharedMemoryBytes(uintptr_t address, size_t length, uint64_t offset) const;
+ 
+--- a/src/process.cpp
++++ b/src/process.cpp
+@@ -863,6 +863,8 @@
+ 	}
+ 	info.virtualSize = proc->ki_size;
+ 	info.residentSize = static_cast<uint64_t>(proc->ki_rssize) * sysconf(_SC_PAGESIZE);
++	// ru_maxrss is in kilobytes, and is sampled by the clock: it can lag behind what is resident now
++	info.residentSizePeak = std::max(static_cast<uint64_t>(proc->ki_rusage.ru_maxrss) * 1024, info.residentSize);
+ 	info.pageSize = sysconf(_SC_PAGESIZE);
+ 	free(proc);
+ 	/* END_PROCESS_MEMORY_INFO */
+@@ -873,6 +875,7 @@
+ 
+ 	info.virtualSize *= sysconf(_SC_PAGESIZE);
+ 	info.residentSize *= sysconf(_SC_PAGESIZE);
++	info.residentSizePeak = info.residentSize;
+ 
+ 	// CHECKME: can different processes have different page sizes on Linux?
+ 	info.pageSize = sysconf(_SC_PAGESIZE);
+@@ -884,6 +887,113 @@
+ 	return info;
+ };
+ 
++/* START_PROCESS_CPU_USAGE */
++#if defined(DARLING_FREEBSD)
++// One entry per thread of the process. The kernel has no query for a single thread of another process: KERN_PROC_PID
++// given a thread ID answers for the whole process, and a thread CPU clock reads only the caller's own threads.
++static size_t readThreadTable(pid_t pid, std::vector<struct kinfo_proc>& table) {
++	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID | KERN_PROC_INC_THREAD, pid };
++
++	for (;;) {
++		size_t size = table.size() * sizeof(table[0]);
++
++		if (sysctl(mib, 4, table.data(), &size, nullptr, 0) == 0) {
++			return size / sizeof(table[0]);
++		}
++		if (errno != ENOMEM || table.size() >= 64 * 1024) {
++			throw std::system_error(errno, std::generic_category(), "sysctl(KERN_PROC_PID | KERN_PROC_INC_THREAD)");
++		}
++		table.resize(table.size() * 2);
++	}
++};
++
++// kept between calls, so that a frequent question does not allocate each time
++static thread_local std::vector<struct kinfo_proc> threadTable(64);
++
++static uint64_t microseconds(const struct timeval& time) {
++	return static_cast<uint64_t>(time.tv_sec) * 1000000 + time.tv_usec;
++};
++#endif
++
++DarlingServer::Process::CPUUsage DarlingServer::Process::cpuUsage() const {
++	if (isDead()) {
++		throw std::system_error(ESRCH, std::generic_category(), "dead process; can't call cpuUsage");
++	}
++
++	// the Linux build does not read these yet
++	CPUUsage usage = {};
++
++#if defined(DARLING_FREEBSD)
++	// The whole process first, its threads second: time the live threads spend in between must not count as exited.
++	struct kinfo_proc* proc = kinfo_getproc(_pid);
++	if (!proc) {
++		throw std::system_error(errno, std::generic_category(), "kinfo_getproc");
++	}
++	uint64_t wholeUser = microseconds(proc->ki_rusage.ru_utime);
++	uint64_t wholeSystem = microseconds(proc->ki_rusage.ru_stime);
++	free(proc);
++
++	size_t count = readThreadTable(_pid, threadTable);
++	for (size_t i = 0; i < count; ++i) {
++		usage.liveUserMicros += microseconds(threadTable[i].ki_rusage.ru_utime);
++		usage.liveSystemMicros += microseconds(threadTable[i].ki_rusage.ru_stime);
++	}
++
++	// What the process has spent and its threads have not is what exited threads spent. The kernel divides the two
++	// sums into user and system time separately, so only the total is exact: the division is kept within it.
++	uint64_t live = usage.liveUserMicros + usage.liveSystemMicros;
++	uint64_t exited = (wholeUser + wholeSystem > live) ? wholeUser + wholeSystem - live : 0;
++	uint64_t exitedUser = (wholeUser > usage.liveUserMicros) ? wholeUser - usage.liveUserMicros : 0;
++	usage.exitedUserMicros = std::min(exited, exitedUser);
++	usage.exitedSystemMicros = exited - usage.exitedUserMicros;
++#endif
++
++	return usage;
++};
++
++#if defined(DARLING_FREEBSD)
++std::optional<DarlingServer::Process::ThreadUsage> DarlingServer::Process::threadUsage(pid_t tid) const {
++	if (isDead()) {
++		throw std::system_error(ESRCH, std::generic_category(), "dead process; can't call threadUsage");
++	}
++
++	size_t count = readThreadTable(_pid, threadTable);
++	for (size_t i = 0; i < count; ++i) {
++		const struct kinfo_proc& entry = threadTable[i];
++		if (entry.ki_tid != tid) {
++			continue;
++		}
++
++		ThreadUsage usage;
++		usage.userMicros = microseconds(entry.ki_rusage.ru_utime);
++		usage.systemMicros = microseconds(entry.ki_rusage.ru_stime);
++		usage.cpuPermille = std::min<uint64_t>(static_cast<uint64_t>(entry.ki_pctcpu) * 1000 / FSCALE, 1000);
++		switch (entry.ki_stat) {
++			case SSTOP:
++				usage.state = dtape_thread_state_stopped;
++				break;
++			case SSLEEP:
++			case SWAIT:
++				usage.state = dtape_thread_state_interruptible;
++				break;
++			case SLOCK:
++				usage.state = dtape_thread_state_uninterruptible;
++				break;
++			case SZOMB:
++				usage.state = dtape_thread_state_dead;
++				break;
++			default:
++				usage.state = dtape_thread_state_running;
++				break;
++		}
++		return usage;
++	}
++
++	return std::nullopt;
++};
++#endif
++/* END_PROCESS_CPU_USAGE */
++
+ /* START_SHARED_MEMORY_BYTES */
+ // What of [address, address + length) still maps a shm object at the object offsets that start at `offset`: memory
+ // that was unmapped, reused for something else, mapped from a named shm or remapped copy-on-write does not count.
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -255,10 +255,6 @@
+ 		return thread->_dtapeThread;
+ 	};
+ 
+-	static dtape_thread_state_t dtape_hook_thread_get_state(void* thread_context) {
+-		return static_cast<dtape_thread_state_t>(static_cast<DarlingServer::Thread*>(thread_context)->getRunState());
+-	};
+-
+ 	// Host state of a guest thread for the suspend-signal loss measurement (ring kind 14 sub 4, sampled at the watchdog's first re-send):
+ 	// n = 4<<56 | wmesg(first 4 chars)<<16 | stat<<8 | ignored<<4 | caught<<3 | blocked<<2 | pending<<1 | found, from kinfo_proc of the thread
+ 	// (ki_siglist, ki_sigmask, ki_sigcatch, ki_sigignore for signal 65).
+@@ -473,6 +469,7 @@
+ 			auto info = static_cast<DarlingServer::Process*>(task_context)->memoryInfo();
+ 			memory_info->virtual_size = info.virtualSize;
+ 			memory_info->resident_size = info.residentSize;
++			memory_info->resident_size_peak = info.residentSizePeak;
+ 			memory_info->page_size = info.pageSize;
+ 			memory_info->region_count = info.regionCount;
+ 		} catch (const std::system_error& e) {
+@@ -483,6 +480,53 @@
+ 	};
+ 	/* END_TASK_MEMORY_INFO */
+ 
++	/* START_CPU_USAGE_HOOKS: like the sizes, times that cannot be read are an error for the caller */
++	static bool dtape_hook_task_get_cpu_usage(void* task_context, dtape_task_cpu_usage_t* usage) {
++		try {
++			auto info = static_cast<DarlingServer::Process*>(task_context)->cpuUsage();
++			usage->live_user_us = info.liveUserMicros;
++			usage->live_system_us = info.liveSystemMicros;
++			usage->exited_user_us = info.exitedUserMicros;
++			usage->exited_system_us = info.exitedSystemMicros;
++		} catch (const std::system_error& e) {
++			dtape_hook_task_failed(task_context, __func__, e);
++			return false;
++		}
++		return true;
++	};
++
++	static bool dtape_hook_thread_get_usage(void* thread_context, dtape_thread_usage_t* usage) {
++		auto thread = static_cast<DarlingServer::Thread*>(thread_context);
++
++		*usage = {};
++		usage->state = static_cast<dtape_thread_state_t>(thread->getRunState());
++
++#if defined(DARLING_FREEBSD)
++		auto process = thread->process();
++		if (!process || usage->state == dtape_thread_state_dead) {
++			return true;
++		}
++
++		try {
++			auto found = process->threadUsage(thread->id());
++			if (!found) {
++				usage->state = dtape_thread_state_dead;
++				return true;
++			}
++			usage->user_time_us = found->userMicros;
++			usage->system_time_us = found->systemMicros;
++			usage->cpu_usage = found->cpuPermille;
++			usage->state = found->state;
++		} catch (const std::system_error& e) {
++			dtape_hook_task_failed(process.get(), __func__, e);
++			return false;
++		}
++#endif
++
++		return true;
++	};
++	/* END_CPU_USAGE_HOOKS */
++
+ 	static uintptr_t dtape_hook_task_allocate_pages(void* task_context, size_t page_count, int protection, uintptr_t address_hint, dtape_memory_flags_t flags) {
+ 		try {
+ 			return static_cast<DarlingServer::Process*>(task_context)->allocatePages(page_count, protection, address_hint, flags & dtape_memory_flag_fixed, flags & dtape_memory_flag_overwrite);
+@@ -593,7 +637,7 @@
+ 		.thread_set_pending_call_override = dtape_hook_thread_set_pending_call_override,
+ 		.thread_lookup = dtape_hook_thread_lookup,
+ 		.thread_lookup_eternal = dtape_hook_thread_lookup_eternal,
+-		.thread_get_state = dtape_hook_thread_get_state,
++		.thread_get_usage = dtape_hook_thread_get_usage,
+ 		.thread_send_signal = dtape_hook_thread_send_signal,
+ 		.thread_diag_event = dtape_hook_thread_diag_event,
+ 		.thread_context_dispose = dtape_hook_thread_context_dispose,
+@@ -610,6 +654,7 @@
+ 		.task_lookup = dtape_hook_task_lookup,
+ 		.task_lookup_eternal = dtape_hook_task_lookup_eternal,
+ 		.task_get_memory_info = dtape_hook_task_get_memory_info,
++		.task_get_cpu_usage = dtape_hook_task_get_cpu_usage,
+ 		.task_get_memory_region_info = dtape_hook_task_get_memory_region_info,
+ 		.task_shared_memory_bytes = dtape_hook_task_shared_memory_bytes,
+ 		.task_allocate_pages = dtape_hook_task_allocate_pages,

@@ -439,3 +439,6 @@ xnu xnu-emulation-spawn-file-actions.patch
 # darlingserver-workers-spawn-for-backlog.patch: WorkQueue::push compares the queue length with the number of idle
 # workers, so that a burst does not wait for a single one. Applies after darlingserver-workers-available-leak.patch.
 darlingserver darlingserver-workers-spawn-for-backlog.patch
+# darlingserver-host-times.patch: CPU times of tasks and threads and the processor load were zeros with success.
+# Applies after darlingserver-host-answers.patch.
+darlingserver darlingserver-host-times.patch
