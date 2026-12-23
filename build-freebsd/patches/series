@@ -501,3 +501,5 @@ libkqueue libkqueue-kqchan-modify-reply.patch
 libkqueue libkqueue-proc-modify-fflags.patch
 # libkqueue-machport-vanished-eof.patch: a destroyed port was reported as EV_VANISHED to knotes that never asked for it, without EV_EOF.
 libkqueue libkqueue-machport-vanished-eof.patch
+# darlingserver-kqchan-modify-ack.patch: a notification the client dropped during a modify was never posted again.
+darlingserver darlingserver-kqchan-modify-ack.patch

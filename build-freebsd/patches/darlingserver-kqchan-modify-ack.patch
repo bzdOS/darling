@@ -1,0 +1,50 @@
+diff --git a/src/kqchan.cpp b/src/kqchan.cpp
+index 8731bcf..6f4978a 100644
+--- a/src/kqchan.cpp
++++ b/src/kqchan.cpp
+@@ -347,6 +347,15 @@ void DarlingServer::Kqchan::MachPort::_modify(uint64_t receiveBuffer, uint64_t r
+ 
+ 	auto thread = *maybeThread;
+ 
++	{
++		// our peer drops a notification it finds while waiting for the reply to this request,
++		// so the request acknowledges it; the check after the reply posts a new one if needed.
++		// see MachPort::_read() for why we defer notifications
++		std::unique_lock lock(_notificationMutex);
++		_canSendNotification = true;
++		_deferNotification = true;
++	}
++
+ 	auto self = shared_from_this();
+ 	Thread::kernelAsync([self, thread, receiveBuffer, receiveBufferSize, savedFilterFlags]() {
+ 		kqchanMachPortLog.debug() << *self << ": Handling modification request in microthread" << kqchanMachPortLog.endLog;
+@@ -365,6 +374,7 @@ void DarlingServer::Kqchan::MachPort::_modify(uint64_t receiveBuffer, uint64_t r
+ 		kqchanMachPortLog.debug() << *self << ": Sending modification reply/acknowledgement" << kqchanMachPortLog.endLog;
+ 
+ 		self->_outbox.push(std::move(msg));
++		self->_sendDeferredNotification();
+ 	});
+ };
+ 
+@@ -551,6 +561,13 @@ void DarlingServer::Kqchan::Process::_processMessages() {
+ };
+ 
+ void DarlingServer::Kqchan::Process::_modify(uint32_t flags) {
++	{
++		// see MachPort::_modify()
++		std::unique_lock lock(_notificationMutex);
++		_canSendNotification = true;
++		_deferNotification = true;
++	}
++
+ 	std::unique_lock lock(_mutex);
+ 
+ 	_flags = flags;
+@@ -566,6 +583,7 @@ void DarlingServer::Kqchan::Process::_modify(uint32_t flags) {
+ 
+ 	lock.unlock(); // the outbox has its own lock
+ 	_outbox.push(std::move(msg));
++	_sendDeferredNotification();
+ };
+ 
+ void DarlingServer::Kqchan::Process::_read() {
