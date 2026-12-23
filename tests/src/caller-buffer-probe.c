@@ -6,7 +6,8 @@
  *   getfsstat with and without 64-bit inodes, proc_pidinfo, sysctl, getlogin, csrctl, readlink, getsockname,
  *   getsockopt, recvmsg control data), each with sizes of 0, 4, 8, the exact one and more, in front of bytes that have
  *   to stay as they were. Also: ATTR_DIR_ENTRYCOUNT does not count "." and "..", does not move the caller's directory
- *   position, and TIOCIXON returns 0.
+ *   position, and TIOCIXON returns 0. More descriptors than the control buffer holds leave none open behind it, and
+ *   LOCAL_PEERPID names the peer of a socketpair and of a connection (a listening socket has none).
  * INTERFACE: no arguments (the argument "getlogin" is the probe's own, for its child without USER). One line per failed
  *   check, then one verdict line, exit 0 or 3:
  *   PROBE-OK caller-buffer: all checks
@@ -45,6 +46,7 @@
 #define FILE_PATH DIR_PATH "/a"
 #define LINK_PATH "/tmp/caller-buffer-probe.link"
 #define LINK_TARGET "0123456789abcdef"
+#define SOCKET_PATH "/tmp/caller-buffer-probe.sock"
 
 #define AREA 65536
 #define FILL 0xA5
@@ -554,6 +556,7 @@ static void group_sockopt(void) {
 	option_case("SO_RCVTIMEO", tcp, SOL_SOCKET, SO_RCVTIMEO, sizeof(struct timeval));
 	option_case("SO_SNDTIMEO", tcp, SOL_SOCKET, SO_SNDTIMEO, sizeof(struct timeval));
 	option_case("LOCAL_PEERCRED", pair[0], 0 /* SOL_LOCAL */, LOCAL_PEERCRED, sizeof(struct xucred));
+	option_case("LOCAL_PEERPID", pair[0], 0 /* SOL_LOCAL */, LOCAL_PEERPID, sizeof(pid_t));
 
 	memset(&got, 0, sizeof(got));
 	check(getsockopt(tcp, SOL_SOCKET, SO_RCVTIMEO, &got, &length) == 0 && got.tv_sec == 3 && got.tv_usec == 0,
@@ -564,6 +567,78 @@ static void group_sockopt(void) {
 	close(pair[1]);
 }
 /* END_SOCKOPT */
+
+/* START_PEERPID */
+static void peerpid_case(const char* what, int fd, pid_t expected) {
+	pid_t pid = -1;
+	socklen_t length = sizeof(pid);
+	int rc;
+
+	errno = 0;
+	rc = getsockopt(fd, 0 /* SOL_LOCAL */, LOCAL_PEERPID, &pid, &length);
+	check(rc == 0 && length == sizeof(pid) && pid == expected, what, pid);
+}
+
+static void group_peerpid(void) {
+	struct sockaddr_un address;
+	int pair[2] = { -1, -1 };
+	int go[2] = { -1, -1 };
+	int listener, accepted = -1, status = 0;
+	pid_t self = getpid(), child, pid = -1;
+	socklen_t length = sizeof(pid);
+	char byte;
+
+	/* a connector that fails would leave accept() waiting */
+	alarm(20);
+	if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) {
+		check(0, "socketpair for LOCAL_PEERPID", 0);
+		return;
+	}
+	peerpid_case("LOCAL_PEERPID of a socketpair", pair[0], self);
+	peerpid_case("LOCAL_PEERPID of its other end", pair[1], self);
+	close(pair[0]);
+	close(pair[1]);
+
+	memset(&address, 0, sizeof(address));
+	address.sun_family = AF_UNIX;
+	strlcpy(address.sun_path, SOCKET_PATH, sizeof(address.sun_path));
+	unlink(SOCKET_PATH);
+	listener = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (bind(listener, (struct sockaddr*)&address, sizeof(address)) != 0 || listen(listener, 1) != 0 || pipe(go) != 0) {
+		check(0, "listener for LOCAL_PEERPID", 0);
+		return;
+	}
+	errno = 0;
+	check(getsockopt(listener, 0 /* SOL_LOCAL */, LOCAL_PEERPID, &pid, &length) == -1 && errno == ENOTCONN,
+		"LOCAL_PEERPID of a listening socket is ENOTCONN", 0);
+
+	fflush(stdout);
+	child = fork();
+	if (child == 0) {
+		int client = socket(AF_UNIX, SOCK_STREAM, 0);
+
+		close(go[1]);
+		length = sizeof(pid);
+		if (connect(client, (struct sockaddr*)&address, sizeof(address)) != 0)
+			_exit(1);
+		if (getsockopt(client, 0 /* SOL_LOCAL */, LOCAL_PEERPID, &pid, &length) != 0 || pid != self)
+			_exit(2);
+		/* stays connected until the parent has asked */
+		read(go[0], &byte, 1);
+		_exit(0);
+	}
+	close(go[0]);
+	if (child > 0)
+		accepted = accept(listener, NULL, NULL);
+	peerpid_case("LOCAL_PEERPID of an accepted connection", accepted, child);
+	close(go[1]);
+	check(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+		"LOCAL_PEERPID of the connecting side", WEXITSTATUS(status));
+	close(accepted);
+	close(listener);
+	unlink(SOCKET_PATH);
+}
+/* END_PEERPID */
 
 /* START_RECVMSG */
 static void group_recvmsg(void) {
@@ -634,6 +709,77 @@ static void group_recvmsg(void) {
 }
 /* END_RECVMSG */
 
+/* START_RECVMSG_OVERFLOW */
+static int open_descriptors(void) {
+	int count = 0;
+
+	for (int fd = 0; fd < 256; fd++)
+		count += fcntl(fd, F_GETFD) >= 0;
+	return count;
+}
+
+static void group_recvmsg_overflow(void) {
+	static const char* const names[3] = { DIR_PATH "/a", DIR_PATH "/b", DIR_PATH "/c" };
+	int pair[2] = { -1, -1 };
+	int sent[3], received = -1, before, after;
+	char byte = 'x';
+	struct iovec vector = { &byte, 1 };
+	union {
+		struct cmsghdr header;
+		char space[CMSG_SPACE(sizeof(sent))];
+	} control;
+	struct cmsghdr* header = (struct cmsghdr*)area;
+	struct stat wanted, got;
+	struct msghdr message;
+	ssize_t rc;
+
+	for (int i = 0; i < 3; i++)
+		sent[i] = open(names[i], O_RDONLY);
+	if (sent[0] < 0 || sent[1] < 0 || sent[2] < 0 || socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) != 0) {
+		check(0, "three descriptors to send", 0);
+		return;
+	}
+	memset(&message, 0, sizeof(message));
+	message.msg_iov = &vector;
+	message.msg_iovlen = 1;
+	memset(&control, 0, sizeof(control));
+	message.msg_control = control.space;
+	message.msg_controllen = CMSG_LEN(sizeof(sent));
+	control.header.cmsg_len = CMSG_LEN(sizeof(sent));
+	control.header.cmsg_level = SOL_SOCKET;
+	control.header.cmsg_type = SCM_RIGHTS;
+	memcpy(CMSG_DATA(&control.header), sent, sizeof(sent));
+	check(sendmsg(pair[0], &message, 0) == 1, "sendmsg of three descriptors", 0);
+
+	/* room for one */
+	fresh();
+	message.msg_control = area;
+	message.msg_controllen = CMSG_SPACE(sizeof(int));
+	message.msg_flags = 0;
+	before = open_descriptors();
+	errno = 0;
+	rc = recvmsg(pair[1], &message, MSG_DONTWAIT);
+	after = open_descriptors();
+	check(intact(CMSG_SPACE(sizeof(int))), "three descriptors: control data stays within the buffer", 0);
+	check(rc == 1 && (message.msg_flags & MSG_CTRUNC) != 0, "three descriptors into room for one are marked cut", rc);
+	check(message.msg_controllen == CMSG_SPACE(sizeof(int)) && header->cmsg_len >= CMSG_LEN(sizeof(int))
+		&& header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS,
+		"three descriptors into room for one: one is described", message.msg_controllen);
+	if (message.msg_controllen >= CMSG_LEN(sizeof(int)))
+		memcpy(&received, CMSG_DATA(header), sizeof(received));
+	check(fstat(sent[0], &wanted) == 0 && fstat(received, &got) == 0 && got.st_ino == wanted.st_ino,
+		"the descriptor that arrives is the first one sent", received);
+	/* XNU installs all of them and leaves the cut ones open; this layer closes what it cuts off */
+	check(after == before + 1, "the descriptors that did not fit are closed", after - before);
+
+	close(received);
+	for (int i = 0; i < 3; i++)
+		close(sent[i]);
+	close(pair[0]);
+	close(pair[1]);
+}
+/* END_RECVMSG_OVERFLOW */
+
 /* START_TTY */
 static void group_tty(void) {
 	int master = posix_openpt(O_RDWR | O_NOCTTY);
@@ -680,6 +826,8 @@ int main(int argc, char** argv) {
 	run("small calls", group_small);
 	run("getsockopt", group_sockopt);
 	run("recvmsg", group_recvmsg);
+	run("more descriptors than room", group_recvmsg_overflow);
+	run("LOCAL_PEERPID", group_peerpid);
 	run("terminal", group_tty);
 
 	for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
