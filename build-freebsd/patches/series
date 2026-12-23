@@ -469,3 +469,8 @@ cocotron cocotron-coregraphics-font-data-and-glyph-positions.patch
 xnu xnu-emulation-getdirentries-no-room.patch
 # cocotron-appkit-frame-trace.patch: diagnostic only, names the step where a layer change stops short of a commit.
 cocotron cocotron-appkit-frame-trace.patch
+# xnu-emulation-host-mounts.patch: statfs, fstatfs and getfsstat read /proc/self/mounts, which the guest does not
+# have, so the first two reported a made-up file system as success and the third failed. They take the host's mount
+# table from the loader, with mount points translated back into guest paths. Applies after
+# xnu-emulation-legacy-statfs.patch.
+xnu xnu-emulation-host-mounts.patch

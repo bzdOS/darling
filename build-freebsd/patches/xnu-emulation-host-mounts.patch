@@ -1,0 +1,198 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/stat/statfs.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/stat/statfs.h
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/stat/statfs.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/stat/statfs.h
+@@ -2,8 +2,20 @@
+ #define LINUX_STATFS_H
+ 
+ #include <darling/emulation/conversion/stat/common.h>
++#include <darling/emulation/conversion/duct_errno.h>
+ 
+ long sys_statfs(const char* path, struct bsd_statfs* buf);
+ long sys_statfs64(const char* path, struct bsd_statfs64* buf);
+ 
++/* START_HOST_MOUNTS_API */
++/* what to ask the loader about: one path (a host path), one descriptor, or every mount */
++#define DARLING_MOUNTS_PATH	1
++#define DARLING_MOUNTS_FD	2
++#define DARLING_MOUNTS_ALL	3
++
++/* Mount data of the host with the mount points as the guest sees them. 0 (ALL: the number of entries), or a
++ * negative Linux errno; -LINUX_EINVAL also means a loader without this call. */
++long darling_host_mounts(int op, unsigned long target, struct bsd_statfs64* buf, long count);
++/* END_HOST_MOUNTS_API */
++
+ #endif // LINUX_STATFS_H
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstatfs.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstatfs.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstatfs.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstatfs.c
+@@ -1,4 +1,5 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/stat/fstatfs.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/stat/statfs.h>
+ 
+ #include <stddef.h>
+ #include <sys/fcntl.h>
+@@ -49,6 +50,12 @@ long sys_fstatfs64(int fd, struct bsd_statfs64* buf)
+ 	char path[1024];
+ 	int max_len = 0;
+ 
++	/* START_FSTATFS_HOST_MOUNTS */
++	ret = darling_host_mounts(DARLING_MOUNTS_FD, fd, buf, 0);
++	if (ret != -LINUX_EINVAL)
++		return ret < 0 ? errno_linux_to_bsd(ret) : 0;
++	/* END_FSTATFS_HOST_MOUNTS */
++
+ #ifdef __NR_fstatfs64
+ 	ret = LINUX_SYSCALL3(__NR_fstatfs64, fd, sizeof(lbuf), &lbuf);
+ #else
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/getfsstat.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/getfsstat.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/getfsstat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/getfsstat.c
+@@ -1,7 +1,9 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/stat/getfsstat.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/stat/statfs.h>
+ 
+ #include <stddef.h>
+ #include <sys/fcntl.h>
++#include <sys/mman.h>
+ 
+ #include <darling/emulation/conversion/stat/common.h>
+ #include <darling/emulation/common/base.h>
+@@ -9,12 +11,41 @@
+ #include <darling/emulation/common/simple.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/mman/mman.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ 
+ extern char *strtok_r(char *str, const char *delim, char **saveptr);
+ extern unsigned long strlcpy(char* dst, const char* src, unsigned long size);
+ extern void* memset(void* dest, int value, __SIZE_TYPE__ len);
+ 
++/* START_HOST_MOUNTS_LEGACY */
++// the loader answers in the 64-bit inode layout, so the older entries are converted from a scratch table.
++// Returns like darling_host_mounts.
++static long host_mounts_legacy(struct bsd_statfs* buf, long room)
++{
++	struct bsd_statfs64* full;
++	long n, i;
++
++	n = darling_host_mounts(DARLING_MOUNTS_ALL, 0, NULL, 0);
++	if (n < 0)
++		return n;
++	if (room > n)
++		room = n;
++	if (room <= 0)
++		return 0;
++
++	full = (struct bsd_statfs64*) sys_mmap(NULL, room * sizeof(*full), PROT_READ | PROT_WRITE,
++			MAP_ANON | MAP_PRIVATE, -1, 0);
++	if ((unsigned long)full > (unsigned long) -4096)
++		return -LINUX_ENOMEM;
++	n = darling_host_mounts(DARLING_MOUNTS_ALL, 0, full, room);
++	for (i = 0; i < n; i++)
++		statfs_bsd64_to_bsd(&full[i], &buf[i]);
++	sys_munmap(full, room * sizeof(*full));
++	return n;
++}
++/* END_HOST_MOUNTS_LEGACY */
++
+ /* START_GETFSSTAT_TABLE */
+ // one walk of the mount table for both structures: the room is counted in the
+ // caller's own entry size, and the older entry is filled through the 64-bit inode one
+@@ -26,6 +57,14 @@ static long getfsstat_table(struct bsd_statfs64* buf, struct bsd_statfs* legacy,
+ 	int count = 0;
+ 	__SIZE_TYPE__ entry_size = legacy != NULL ? sizeof(*legacy) : sizeof(*buf);
+ 
++	/* START_GETFSSTAT_HOST_MOUNTS */
++	long capacity = bufsize > 0 ? bufsize / (int)entry_size : 0;
++	long mounts = legacy != NULL ? host_mounts_legacy(legacy, capacity)
++		: darling_host_mounts(DARLING_MOUNTS_ALL, 0, buf, capacity);
++	if (mounts != -LINUX_EINVAL)
++		return mounts < 0 ? errno_linux_to_bsd(mounts) : mounts;
++	/* END_GETFSSTAT_HOST_MOUNTS */
++
+ 	fd = sys_open("/proc/self/mounts", O_RDONLY, 0);
+ 	if (fd < 0)
+ 		return errno_linux_to_bsd(fd);
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/statfs.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/statfs.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/statfs.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/statfs.c
+@@ -21,6 +21,64 @@ extern __SIZE_TYPE__ strlcpy(char* dst, const char* src, __SIZE_TYPE__ size);
+ extern __SIZE_TYPE__ strlen(const char* str);
+ extern int strncmp(const char* s1, const char* s2, __SIZE_TYPE__ len);
+ extern void* memset(void* dest, int value, __SIZE_TYPE__ len);
++extern int strcmp(const char* s1, const char* s2);
++
++/* START_HOST_MOUNTS */
++#define DARLING_PR_MOUNTS	0x444d4e54 /* private prctl option of the loader, see mldr */
++#define BSD_MNT_ROOTFS		0x00004000
++
++/* The mount that holds the guest root is the guest's "/", any other is unexpanded like a host path: inside the
++ * root without the prefix, outside it under /Volumes/SystemRoot. */
++static void guest_mount_name(struct bsd_statfs64* buf, const char* root_mount)
++{
++	struct vchroot_unexpand_args args;
++	__SIZE_TYPE__ len;
++
++	if (strcmp(buf->f_mntonname, root_mount) == 0)
++	{
++		strlcpy(buf->f_mntonname, "/", sizeof(buf->f_mntonname));
++		buf->f_flags |= BSD_MNT_ROOTFS;
++		return;
++	}
++	buf->f_flags &= ~BSD_MNT_ROOTFS;
++
++	strlcpy(args.path, buf->f_mntonname, sizeof(args.path));
++	vchroot_unexpand(&args);
++
++	/* the host root becomes "/Volumes/SystemRoot/" */
++	len = strlen(args.path);
++	if (len > 1 && args.path[len - 1] == '/')
++		args.path[len - 1] = '\0';
++	strlcpy(buf->f_mntonname, args.path, sizeof(buf->f_mntonname));
++}
++
++long darling_host_mounts(int op, unsigned long target, struct bsd_statfs64* buf, long count)
++{
++	struct vchroot_expand_args root;
++	struct bsd_statfs64 root_fs;
++	long ret, i, n;
++
++	root.flags = 0;
++	root.dfd = get_perthread_wd();
++	root.path[0] = '/';
++	root.path[1] = '\0';
++	ret = vchroot_expand(&root);
++	if (ret < 0)
++		return ret;
++	ret = LINUX_SYSCALL(__NR_prctl, DARLING_PR_MOUNTS, DARLING_MOUNTS_PATH, root.path, &root_fs, 0);
++	if (ret < 0)
++		return ret;
++
++	ret = LINUX_SYSCALL(__NR_prctl, DARLING_PR_MOUNTS, op, target, buf, count);
++	if (ret < 0 || buf == NULL)
++		return ret;
++
++	n = op == DARLING_MOUNTS_ALL ? ret : 1;
++	for (i = 0; i < n; i++)
++		guest_mount_name(&buf[i], root_fs.f_mntonname);
++	return ret;
++}
++/* END_HOST_MOUNTS */
+ 
+ long sys_statfs(const char* path, struct bsd_statfs* buf)
+ {
+@@ -59,6 +117,13 @@ long sys_statfs64(const char* path, struct bsd_statfs64* buf)
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
++	/* START_STATFS_HOST_MOUNTS */
++	ret = darling_host_mounts(DARLING_MOUNTS_PATH, (unsigned long)vc.path, buf, 0);
++	if (ret != -LINUX_EINVAL)
++		return ret < 0 ? errno_linux_to_bsd(ret) : 0;
++	/* a loader without the call: statfs here and the mount table of a Linux /proc */
++	/* END_STATFS_HOST_MOUNTS */
++
+ #ifdef __NR_statfs64
+ 	ret = LINUX_SYSCALL2(__NR_statfs64, vc.path, &lbuf);
+ #else
