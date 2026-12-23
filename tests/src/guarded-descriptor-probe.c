@@ -4,7 +4,7 @@
  * START_AI_HEADER
  * MODULE: tests/src/guarded-descriptor-probe.c
  * PURPOSE: change_fdguard_np and guarded_open_np, guarded_open_dprotected_np, guarded_kqueue_np, guarded_close_np and
- *   the guarded write calls (XNU bsd/kern/kern_guarded.c).
+ *   the guarded write calls (XNU bsd/kern/kern_guarded.c). fgetattrlist counts the entries of a guarded directory.
  *   Chromium guards the descriptor of every UDP socket and checks the result. A guard is an identifier and a set of
  *   forbidden operations kept per descriptor; the caller's identifier is only read, here it is in read-only memory.
  *   Every case runs in a child of its own, so one that faults or is killed does not hide the others. A forbidden
@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/attr.h>
 #include <sys/event.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -42,6 +43,7 @@
 #define NAME "guarded-descriptor"
 #define ERR_FILE "/tmp/guarded-descriptor.err"
 #define DATA_FILE "/tmp/guarded-descriptor.data"
+#define DIR_NAME "/tmp/guarded-descriptor.dir"
 #define CASE_SECONDS 30
 #define SURVIVED 20 /* a victim that did what it must not be able to do */
 
@@ -218,6 +220,23 @@ static int receive_descriptor(int channel) {
 	}
 	memcpy(&fd, CMSG_DATA(&control.header), sizeof(fd));
 	return fd;
+}
+
+/* the number of entries of a directory, or -1; one call for each open, counting moves the position */
+static long entry_count(int fd) {
+	struct attrlist wanted;
+	struct {
+		uint32_t length;
+		uint32_t count;
+	} reply;
+
+	memset(&wanted, 0, sizeof(wanted));
+	wanted.bitmapcount = ATTR_BIT_MAP_COUNT;
+	wanted.dirattr = ATTR_DIR_ENTRYCOUNT;
+	if (fgetattrlist(fd, &wanted, &reply, sizeof(reply), 0) != 0) {
+		return -1;
+	}
+	return (long)reply.count;
 }
 /* END_HELPERS */
 
@@ -577,6 +596,50 @@ static void c_guarded_write(void) {
 	CHECK(guarded_close_np(fd, &kGuard) == 0);
 	CHECK(unlink(DATA_FILE) == 0);
 }
+
+/* the count goes through a duplicate the guest never sees; the guest's own dup stays forbidden */
+static void c_entry_count(void) {
+	static const char* const files[3] = { DIR_NAME "/a", DIR_NAME "/b", DIR_NAME "/c" };
+	long plain_count, count;
+	int plain, guarded, status;
+	pid_t pid;
+
+	(void)mkdir(DIR_NAME, 0755);
+	for (int i = 0; i < 3; ++i) {
+		int fd = open(files[i], O_WRONLY | O_CREAT, 0644);
+
+		CHECK(fd >= 0 && close(fd) == 0);
+	}
+
+	plain = open(DIR_NAME, O_RDONLY);
+	CHECK(plain >= 0);
+	plain_count = entry_count(plain);
+	/* XNU leaves "." and ".." out, the emulation counts them */
+	CHECK(plain_count == 3 || plain_count == 5);
+	CHECK(close(plain) == 0);
+
+	guarded = guarded_open_np(DIR_NAME, &kGuard, GUARD_DUP, O_RDONLY | O_CLOEXEC);
+	CHECK(guarded >= 0);
+	count = entry_count(guarded);
+	CHECK(count == plain_count);
+
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		(void)dup(guarded);
+		_exit(SURVIVED);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) {
+		fail("dup of the guarded directory: the child %s", describe(status));
+	}
+
+	CHECK(guarded_close_np(guarded, &kGuard) == 0);
+	for (int i = 0; i < 3; ++i) {
+		CHECK(unlink(files[i]) == 0);
+	}
+	CHECK(rmdir(DIR_NAME) == 0);
+}
 /* END_ALLOWED_CASES */
 
 /* START_FORBIDDEN_CASES */
@@ -656,6 +719,7 @@ static const struct probe_case {
 	{ "spawn", c_spawn, 0 },
 	{ "fchdir", c_fchdir, 0 },
 	{ "guarded-write", c_guarded_write, 0 },
+	{ "entry-count", c_entry_count, 0 },
 	{ "close", v_close, 1 },
 	{ "dup", v_dup, 1 },
 	{ "dupfd", v_dupfd, 1 },
