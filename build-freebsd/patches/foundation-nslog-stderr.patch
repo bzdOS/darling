@@ -1,0 +1,54 @@
+diff --git a/src/NSLog.m b/src/NSLog.m
+index 9ae32fd..1395585 100644
+--- a/src/NSLog.m
++++ b/src/NSLog.m
+@@ -9,11 +9,17 @@
+ #import "CFInternal.h"
+ #import <Foundation/NSException.h>
+ #include <sys/time.h>
++#include <sys/uio.h>
++#include <pthread.h>
++#include <unistd.h>
+ 
+ typedef void (*CFLogFunc)(int32_t lev, const char *message, size_t length, char withBanner);
+ 
+ CF_EXPORT void _CFLogvEx(CFLogFunc logit, CFStringRef (*copyDescFunc)(void *, const void *), CFDictionaryRef formatOptions, int32_t lev, CFStringRef format, va_list args);
+ 
++/* START_NSLOG_SINK */
++// NSLog goes to standard error without buffering, as on macOS: a line left in the buffer of standard output is lost
++// when the process is killed, and until then it trails behind what was written to standard error after it.
+ static void __NSLogCString(int32_t lev, const char *message, size_t length, char withBanner)
+ {
+     int millis = 0;
+@@ -33,16 +39,23 @@ static void __NSLogCString(int32_t lev, const char *message, size_t length, char
+     millis = (1000 * tod.tv_usec / USEC_PER_SEC);
+     strftime(dateFormat, 80, "%Y-%m-%d %T", timeinfo);
+ 
+-    if (message[length - 1] == '\n')
+-    {
+-        printf("%s.%03d %s[%d:%x] %.*s", dateFormat, millis, processName, pid, uid, (int)length, message);
+-    }
+-    else
+-    {
+-        printf("%s.%03d %s[%d:%x] %.*s\n", dateFormat, millis, processName, pid, uid, (int)length, message);
+-    }
++    char banner[256];
++    int bannerLength = snprintf(banner, sizeof(banner), "%s.%03d %s[%d:%x] ", dateFormat, millis, processName, pid, uid);
++    if (bannerLength > (int) sizeof(banner) - 1)
++        bannerLength = sizeof(banner) - 1;
+ 
++    struct iovec line[] = {
++        { banner, (size_t) bannerLength },
++        { (void *) message, length },
++        { "\n", length > 0 && message[length - 1] == '\n' ? 0 : 1 },
++    };
++    // a line longer than a pipe takes in one piece must not be split by another thread's line
++    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++    pthread_mutex_lock(&lock);
++    writev(STDERR_FILENO, line, 3);
++    pthread_mutex_unlock(&lock);
+ }
++/* END_NSLOG_SINK */
+ 
+ void NSLogv(NSString *fmt, va_list args)
+ {

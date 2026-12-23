@@ -20,5 +20,6 @@ proc-info-probe 60
 spawn-sigign-probe 120
 spawn-file-actions-probe 60
 exec-environment-probe 60
+nslog-stderr-probe 60
 fork-wait-probe 150 full
 cancel-point-cost-probe 60 full

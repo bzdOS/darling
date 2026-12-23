@@ -488,3 +488,6 @@ xnu xnu-emulation-spawn-sigign.patch
 cctools-port cctools-ld64-join-input-threads.patch
 # ld -r of objects with unwind information died with SIGILL: an iterator formed as &v[v.size()]
 cctools-port cctools-ld64-fixups-range.patch
+# foundation-nslog-stderr.patch: NSLog printed to buffered standard output, so its lines trailed behind standard error
+# and were lost when the process was killed. It now writes each line to standard error at once, as on macOS.
+foundation foundation-nslog-stderr.patch
