@@ -44,6 +44,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.abspath(os.environ.get("DARLING_SRC_DIR") or os.path.dirname(HERE))
 PATCHES = os.path.join(SRC, "build-freebsd", "patches")
 EXTERNAL = "src/external/"
+# The work is one lstat per file. On a host at its vnode limit (kern.maxvnodes) each of them recycles a vnode under
+# one kernel lock, so more threads only wait for each other: all submodules took 10 to 18 s with 2, over 60 s with 20.
+WORKERS = 2
 
 
 class SyncError(Exception):
@@ -286,7 +289,7 @@ def main(argv):
         raise SyncError("not a submodule under src/external: " + ", ".join(sorted(set(unknown))))
     todo = names or sorted(links)
     failed = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as pool:
         runs = {n: pool.submit(sync_one, n, os.path.join(SRC, EXTERNAL, n), os.path.join(common, "modules", EXTERNAL, n),
                                links[n], series.get(n, []), os.path.join(origin, ".git", "modules", EXTERNAL, n), check)
                 for n in todo}
