@@ -22,14 +22,17 @@ mkdir -p "$RUN" && chmod 700 "$RUN"
 # START_SNAP_PAGE
 # written every time: a page left by an older series, or none after a reboot, would make the frame check judge another page
 # The page says in the log (with --enable-logging=stderr) that it was parsed and how many frames it was given, so a white
-# window tells a page that never loaded from frames that never reach the window.
+# window tells a page that never loaded from frames that never reach the window. The seconds counter changes the picture once
+# a second: a page that stays still gives the window nothing to show, and a stopped window would look the same.
 cat > "$RUN/page.html" <<'PAGE'
-<html><head><title>PAGE-PARSED</title></head><body style="background:#2040c0;color:#fff"><h1>DARLING CHROMIUM OK</h1><div style="width:200px;height:100px;background:#f00"></div>
+<html><head><title>PAGE-PARSED</title></head><body style="background:#2040c0;color:#fff"><h1>DARLING CHROMIUM OK</h1><div style="width:200px;height:100px;background:#f00"></div><p id="seconds">0</p>
 <script>
 let frames = 0;
 const tick = () => { if (++frames === 1) console.log("PAGE-FRAME-FIRST"); requestAnimationFrame(tick); };
 console.log("PAGE-SCRIPT-RAN");
 requestAnimationFrame(tick);
+let seconds = 0;
+setInterval(() => { document.getElementById("seconds").textContent = ++seconds; }, 1000);
 setInterval(() => console.log("PAGE-FRAMES n=" + frames + " " + document.visibilityState), 5000);
 </script></body></html>
 PAGE
