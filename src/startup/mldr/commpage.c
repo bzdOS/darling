@@ -192,70 +192,134 @@ uint64_t get_cpu_caps(void)
 #endif /* DARLING_FREEBSD */
 
 #else /* x86 */
+	/* START_X86_CPU_CAPABILITIES */
+	/* The bits XNU puts in the word (osfmk/i386/commpage/commpage.c); guest libraries pick their code by them. */
 	{
-		union cpu_flags1 eax;
-		union cpu_flags2 ecx;
-		union cpu_flags3 edx;
-		uint32_t ebx;
+		union cpu_flags2 leaf1_edx;
+		union cpu_flags3 leaf1_ecx;
+		union cpu_flags4 leaf7_ebx;
+		union cpu_flags5 leaf7_ecx;
+		unsigned int eax, ebx = 0, leaf7_edx = 0;
+		uint64_t xcr0 = 0;
+		bool avx, avx512;
 
-		eax.reg = ecx.reg = edx.reg = 0;
-		__cpuid(1, eax.reg, ebx, ecx.reg, edx.reg);
+		leaf1_edx.reg = leaf1_ecx.reg = leaf7_ebx.reg = leaf7_ecx.reg = 0;
+		__get_cpuid(1, &eax, &ebx, &leaf1_ecx.reg, &leaf1_edx.reg);
+		/* leaf 7 is indexed by ECX: ask for subleaf 0, and only if the processor has the leaf */
+		__get_cpuid_count(7, 0, &eax, &leaf7_ebx.reg, &leaf7_ecx.reg, &leaf7_edx);
 
-		if (ecx.mmx)
+		/* The wide registers are usable only while the host kernel saves them; XCR0 says which it does. */
+		if (leaf1_ecx.osxsave)
+		{
+			uint32_t low, high;
+
+			__asm__ volatile ("xgetbv" : "=a" (low), "=d" (high) : "c" (0));
+			xcr0 = (uint64_t) high << 32 | low;
+		}
+		avx = leaf1_ecx.avx && (xcr0 & 0x06) == 0x06;	/* XMM and YMM state */
+		avx512 = avx && (xcr0 & 0xe0) == 0xe0;		/* opmask and ZMM state */
+
+		if (leaf1_edx.mmx)
 			caps |= kHasMMX;
-		if (ecx.sse)
+		if (leaf1_edx.sse)
 			caps |= kHasSSE;
-		if (ecx.sse2)
+		if (leaf1_edx.sse2)
 			caps |= kHasSSE2;
-		if (edx.sse3)
+		if (leaf1_ecx.sse3)
 			caps |= kHasSSE3;
-		if (ecx.ia64)
-			caps |= k64Bit;
-		if (edx.ssse3)
+		if (leaf1_ecx.ssse3)
 			caps |= kHasSupplementalSSE3;
-		if (edx.sse41)
+		if (leaf1_ecx.sse41)
 			caps |= kHasSSE4_1;
-		if (edx.sse42)
+		if (leaf1_ecx.sse42)
 			caps |= kHasSSE4_2;
-		if (edx.aes)
+		if (leaf1_ecx.aes)
 			caps |= kHasAES;
-		if (edx.avx)
-			caps |= kHasAVX1_0;
-		if (edx.rdrnd)
+		if (leaf1_ecx.rdrnd)
 			caps |= kHasRDRAND;
-		if (edx.fma)
-			caps |= kHasFMA;
-		if (edx.f16c)
-			caps |= kHasF16C;
-	}
-	{
-		union cpu_flags4 ebx;
-		union cpu_flags5 ecx;
-		uint32_t edx = 0, eax = 7;
+		if (avx)
+		{
+			caps |= kHasAVX1_0;
+			if (leaf1_ecx.fma)
+				caps |= kHasFMA;
+			if (leaf1_ecx.f16c)
+				caps |= kHasF16C;
+			if (leaf7_ebx.avx2)
+				caps |= kHasAVX2_0;
+		}
 
-		__cpuid(7, eax, ebx.reg, ecx.reg, edx);
-
-		if (ebx.erms)
+		if (leaf7_ebx.erms)
 			caps |= kHasENFSTRG;
-		if (ebx.avx2)
-			caps |= kHasAVX2_0;
-		if (ebx.bmi1)
+		if (leaf7_ebx.bmi1)
 			caps |= kHasBMI1;
-		if (ebx.bmi2)
+		if (leaf7_ebx.bmi2)
 			caps |= kHasBMI2;
-		if (ebx.rtm)
-			caps |= kHasRTM;
-		if (ebx.hle)
-			caps |= kHasHLE;
-		if (ebx.rdseed)
+		if (leaf7_ebx.rdseed)
 			caps |= kHasRDSEED;
-		if (ebx.adx)
+		if (leaf7_ebx.adx)
 			caps |= kHasADX;
-		if (ebx.mpx)
-			caps |= kHasMPX;
-		if (ebx.sgx)
-			caps |= kHasSGX;
+		/* XNU does not offer TSX where TSX_FORCE_ABORT (leaf 7 EDX bit 13) is in force, nor MPX or SGX at all */
+		if (!(leaf7_edx & (1u << 13)))
+		{
+			if (leaf7_ebx.rtm)
+				caps |= kHasRTM;
+			if (leaf7_ebx.hle)
+				caps |= kHasHLE;
+		}
+		if (avx512)
+		{
+			if (leaf7_ebx.avx512f)
+				caps |= kHasAVX512F;
+			if (leaf7_ebx.avx512cd)
+				caps |= kHasAVX512CD;
+			if (leaf7_ebx.avx512dq)
+				caps |= kHasAVX512DQ;
+			if (leaf7_ebx.avx512bw)
+				caps |= kHasAVX512BW;
+			if (leaf7_ebx.avx512vl)
+				caps |= kHasAVX512VL;
+			if (leaf7_ebx.avx512ifma)
+				caps |= kHasAVX512IFMA;
+			if (leaf7_ecx.avx512vbmi)
+				caps |= kHasAVX512VBMI;
+			if (leaf7_ecx.vaes)
+				caps |= kHasVAES;
+			if (leaf7_ecx.vpclmulqdq)
+				caps |= kHasVPCLMULQDQ;
+			if (leaf7_ecx.avx512vnni)
+				caps |= kHasAVX512VNNI;
+			if (leaf7_ecx.avx512bitalg)
+				caps |= kHasAVX512BITALG;
+			if (leaf7_ecx.avx512vpopcntdq)
+				caps |= kHasAVX512VPOPCNTDQ;
+		}
+
+		switch (((ebx >> 8) & 0xff) * 8)	/* the CLFLUSH line */
+		{
+			case 128:
+				caps |= kCache128;
+				break;
+			case 64:
+				caps |= kCache64;
+				break;
+			case 32:
+				caps |= kCache32;
+				break;
+		}
+		caps |= kFastThreadLocalStorage;	/* the guest reaches its TSD through %gs */
+
+#if defined(__x86_64__)
+		caps |= k64Bit;
+#else
+		{
+			unsigned int ext_eax, ext_ebx, ext_ecx, ext_edx;
+
+			if (__get_cpuid(0x80000001, &ext_eax, &ext_ebx, &ext_ecx, &ext_edx) && (ext_edx & (1u << 29)))
+				caps |= k64Bit;
+		}
+#endif
 	}
+	/* END_X86_CPU_CAPABILITIES */
 #endif /* __aarch64__ */
 
 	return caps;

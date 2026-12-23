@@ -140,9 +140,16 @@ union cpu_flags4 {
 
 union cpu_flags5 {
   struct {
-	uint8_t prefetchwt1: 1;
-	uint8_t avx512vbmi: 1;
-	uint32_t reserved: 30;
+	uint32_t prefetchwt1: 1;
+	uint32_t avx512vbmi: 1;
+	uint32_t reserved1: 7;
+	uint32_t vaes: 1;
+	uint32_t vpclmulqdq: 1;
+	uint32_t avx512vnni: 1;
+	uint32_t avx512bitalg: 1;
+	uint32_t reserved2: 1;
+	uint32_t avx512vpopcntdq: 1;
+	uint32_t reserved3: 17;
   };
   uint32_t reg;
 };
