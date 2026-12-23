@@ -1,0 +1,135 @@
+--- a/duct-tape/src/kqchan.c
++++ b/duct-tape/src/kqchan.c
+@@ -14,7 +14,6 @@ extern void filt_machportdetach(struct k
+ extern int filt_machportevent(struct knote *kn, long hint);
+ extern int filt_machporttouch(struct knote *kn, struct kevent_qos_s *kev);
+ extern int filt_machportprocess(struct knote *kn, struct kevent_qos_s *kev);
+-extern int filt_machportpeek(struct knote *kn);
+ 
+ dtape_kqchan_mach_port_t* dtape_kqchan_mach_port_create(dtape_task_t* owning_task, uint32_t port, uint64_t receive_buffer, uint64_t receive_buffer_size, uint64_t saved_filter_flags, dtape_kqchan_mach_port_notification_callback_f notification_callback, void* context) {
+ 	dtape_kqchan_mach_port_t* kqchan = malloc(sizeof(dtape_kqchan_mach_port_t));
+@@ -68,6 +67,14 @@ void dtape_kqchan_mach_port_modify(dtape
+ 		.ext = { receive_buffer, receive_buffer_size },
+ 	};
+ 	filt_machporttouch(&kqchan->knote, &kev);
++
++	/* START_KQCHAN_WAITER_REARM */
++	// the modify also acknowledges a pending notification, which the client then drops without reading.
++	// the waiter must not keep waiting for that read.
++	if (kqchan->waiter_read_semaphore) {
++		dtape_semaphore_up(kqchan->waiter_read_semaphore);
++	}
++	/* END_KQCHAN_WAITER_REARM */
+ };
+ 
+ void dtape_kqchan_mach_port_disable_notifications(dtape_kqchan_mach_port_t* kqchan) {
+@@ -121,11 +128,20 @@ bool dtape_kqchan_mach_port_fill(dtape_k
+ };
+ 
+ bool dtape_kqchan_mach_port_has_events(dtape_kqchan_mach_port_t* kqchan) {
+-	if (imq_is_set(kqchan->knote.kn_mqueue)) {
+-		return ipc_mqueue_set_peek(kqchan->knote.kn_mqueue);
+-	} else {
+-		return ipc_mqueue_peek(kqchan->knote.kn_mqueue, NULL, NULL, NULL, NULL, NULL);
++	ipc_mqueue_t mqueue = kqchan->knote.kn_mqueue;
++
++	/* START_KQCHAN_HAS_EVENTS */
++	// the end of a destroyed source is still to be reported
++	if (kqchan->knote.kn_status & KN_VANISHED) {
++		return true;
++	}
++	// a set is told from a port by the type of the object, which lasts as long as our reference: a destroyed
++	// set no longer passes for one by its queue, and reading it as the queue of a port reads another layout
++	if (io_otype(imq_to_object(mqueue)) == IOT_PORT_SET) {
++		return ipc_mqueue_set_peek(mqueue);
+ 	}
++	/* END_KQCHAN_HAS_EVENTS */
++	return ipc_mqueue_peek(mqueue, NULL, NULL, NULL, NULL, NULL);
+ };
+ 
+ kevent_ctx_t kevent_get_context(thread_t xthread) {
+@@ -182,18 +198,45 @@ static void kqchan_waitq_waiter_entry(vo
+ 	dtape_log_debug("kqchan waitq waiter thread entering");
+ 
+ 	while ((wq = kqchan->waitq) != NULL) {
+-		if ((wait_result = waitq_assert_wait64(wq, IPC_MQUEUE_RECEIVE, THREAD_INTERRUPTIBLE, 0)) == THREAD_WAITING) {
++		/* START_KQCHAN_WAITER_WAIT */
++		// what ends the watch is checked and the wait started in one hold of the queue lock. destroying a set
++		// marks the knote vanished and wakes the queue under that lock, then tears the queue down, and a wait
++		// on a torn-down queue is fatal. unlinking takes the queue away from the knote under the same lock.
++		waitq_lock(wq);
++		bool unlinked = kqchan->waitq == NULL;
++		bool vanished = (kqchan->knote.kn_status & KN_VANISHED) != 0;
++		if (!unlinked && !vanished) {
++			wait_result = waitq_assert_wait64_locked(wq, IPC_MQUEUE_RECEIVE, THREAD_INTERRUPTIBLE,
++				TIMEOUT_URGENCY_SYS_NORMAL, 0, TIMEOUT_NO_LEEWAY, current_thread());
++		}
++		waitq_unlock(wq);
++
++		if (unlinked) {
++			break;
++		}
++		if (!vanished && wait_result == THREAD_WAITING) {
+ 			wait_result = thread_block(NULL);
+ 		}
++		/* END_KQCHAN_WAITER_WAIT */
+ 
+ 		dtape_log_debug("kqchan waitq waiter thread unblocked with wait result: %d", wait_result);
+ 
+-		if (wait_result == THREAD_INTERRUPTED) {
++		if (!vanished && wait_result == THREAD_INTERRUPTED) {
+ 			// a wakeup with "THREAD_INTERRUPTED" indicates we should die
+ 			break;
+ 		} else {
+-			if (filt_machportpeek(&kqchan->knote) & FILTER_ACTIVE) {
+-				kqchan->callback(kqchan->context);
++			/* START_KQCHAN_WAITER_NOTIFY */
++			// notify on every wakeup, without looking for a message first: another receiver may have taken it
++			// already, and only a notification is sure to bring the read we wait for below. a read that finds
++			// nothing is dropped by the client; a wait that no read ends leaves the port set unwatched.
++			dtape_kqchan_mach_port_notification_callback_f callback = kqchan->callback;
++			if (callback) {
++				callback(kqchan->context);
++			}
++			/* END_KQCHAN_WAITER_NOTIFY */
++			// that reported the end of the set, and nothing can follow it
++			if (vanished) {
++				break;
+ 			}
+ 			// wait until it's read
+ 			if (!dtape_semaphore_down_simple(kqchan->waiter_read_semaphore)) {
+@@ -239,11 +282,21 @@ int knote_unlink_waitq(struct knote *kn,
+ 	}
+ 
+ 	// the kernel thread will see this and terminate if it's not currently blocked waiting
++	/* START_KQCHAN_WAITER_UNLINK */
++	// under the queue lock: the thread then either sees it before it waits, or already waits when we interrupt it
++	waitq_lock(wq);
+ 	kqchan->waitq = NULL;
++	waitq_unlock(wq);
++	/* END_KQCHAN_WAITER_UNLINK */
+ 
+ 	// if the kernel thread *is* currently blocked waiting, wake it up with THREAD_INTERRUPTED (it will know it needs to terminate)
+ 	clear_wait(kqchan->waiter_thread, THREAD_INTERRUPTED);
+ 
++	/* START_KQCHAN_WAITER_STOP */
++	// if it was still on its way to waiting for a read, there was nothing to interrupt
++	dtape_semaphore_up(kqchan->waiter_read_semaphore);
++	/* END_KQCHAN_WAITER_STOP */
++
+ 	// now release our reference on the kernel thread
+ 	thread_deallocate(kqchan->waiter_thread);
+ 	kqchan->waiter_thread = NULL;
+--- a/duct-tape/xnu/osfmk/ipc/ipc_mqueue.c
++++ b/duct-tape/xnu/osfmk/ipc/ipc_mqueue.c
+@@ -1541,6 +1541,10 @@ ipc_mqueue_set_peek(ipc_mqueue_t mq)
+ 	 * have an end-of-life event to deliver.
+ 	 */
+ 	if (!imq_is_valid(mq)) {
++#ifdef __DARLING__
++		// every other way out of here drops the lock, and whoever takes it next would wait forever
++		imq_unlock(mq);
++#endif // __DARLING__
+ 		return 1;
+ 	}
+ 

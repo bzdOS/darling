@@ -503,3 +503,6 @@ libkqueue libkqueue-proc-modify-fflags.patch
 libkqueue libkqueue-machport-vanished-eof.patch
 # darlingserver-kqchan-modify-ack.patch: a notification the client dropped during a modify was never posted again.
 darlingserver darlingserver-kqchan-modify-ack.patch
+# darlingserver-kqchan-waiter-rearm.patch: the watcher of a port set could end up waiting for a read nobody owed it,
+# wait on the queue of a destroyed set, or leave that queue locked.
+darlingserver darlingserver-kqchan-waiter-rearm.patch
