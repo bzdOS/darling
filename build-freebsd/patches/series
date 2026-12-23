@@ -396,3 +396,5 @@ xnu xnu-emulation-hw-cpufrequency.patch
 cocotron cocotron-coregraphics-rect-geometry.patch
 # cocotron-onyx2d-bitmap-formats.patch: bitmaps with an unused alpha byte could not be drawn into.
 cocotron cocotron-onyx2d-bitmap-formats.patch
+# cocotron-wayland-display-mode.patch: asking for the display mode raised an exception on Wayland.
+cocotron cocotron-wayland-display-mode.patch

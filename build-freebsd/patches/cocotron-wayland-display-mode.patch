@@ -1,0 +1,91 @@
+diff --git a/AppKit/Wayland.backend/WaylandDisplay.h b/AppKit/Wayland.backend/WaylandDisplay.h
+index 4cfd30e2e..4520a77fc 100644
+--- a/AppKit/Wayland.backend/WaylandDisplay.h
++++ b/AppKit/Wayland.backend/WaylandDisplay.h
+@@ -110,6 +110,8 @@
+     int32_t _outputHeightPx;
+     int32_t _outputScale;
+     BOOL _outputModeKnown;
++    /* Refresh of the current mode in mHz; 0 while unknown. */
++    int32_t _outputRefreshMilliHz;
+ 
+     /* Did the compositor's wl_shm advertise WL_SHM_FORMAT_ARGB8888? Verified
+      * (not assumed) at registry-bind time — see -_registryGlobal:... in the
+diff --git a/AppKit/Wayland.backend/WaylandDisplay.m b/AppKit/Wayland.backend/WaylandDisplay.m
+index 32dc848f3..4e3c044fa 100644
+--- a/AppKit/Wayland.backend/WaylandDisplay.m
++++ b/AppKit/Wayland.backend/WaylandDisplay.m
+@@ -164,11 +164,11 @@
+                                   uint32_t flags, int32_t width,
+                                   int32_t height, int32_t refresh) {
+     (void) output;
+-    (void) refresh;
+     WaylandDisplay *self = (WaylandDisplay *) data;
+     if (flags & WL_OUTPUT_MODE_CURRENT) {
+         self->_outputWidthPx = width;
+         self->_outputHeightPx = height;
++        self->_outputRefreshMilliHz = refresh;
+         self->_outputModeKnown = YES;
+     }
+ }
+@@ -590,7 +590,10 @@
+     return [[WaylandWindow alloc] initWithDelegate: delegate];
+ }
+ 
+-- (NSArray *) screens {
++/* START_WAYLAND_OUTPUT_SIZE */
++/* One place decides how big the screen is, so that the screen and its display
++ * mode can never disagree. */
++- (NSSize) _outputSize {
+     /* Cocotron wants at least one NSScreen to compute menu-bar placement,
+      * window cascading, etc. If we haven't received a wl_output.mode event
+      * yet (compositor hasn't sent one, or has no outputs at all — headless
+@@ -604,13 +607,47 @@
+         NSLog(@"WaylandDisplay: no wl_output mode known yet, reporting a "
+               @"placeholder %gx%g screen", width, height);
+     }
++    return NSMakeSize(width, height);
++}
++/* END_WAYLAND_OUTPUT_SIZE */
+ 
+-    NSRect frame = NSMakeRect(0, 0, width, height);
++- (NSArray *) screens {
++    NSSize size = [self _outputSize];
++    NSRect frame = NSMakeRect(0, 0, size.width, size.height);
+     NSScreen *screen = [[[NSScreen alloc] initWithFrame: frame
+                                             visibleFrame: frame] autorelease];
+     return [NSArray arrayWithObject: screen];
+ }
+ 
++/* START_WAYLAND_DISPLAY_MODES */
++/* CoreGraphics reads display modes through these three. There is one screen
++ * with one mode: the compositor announces the mode an output is in and gives
++ * its clients no way to change it. */
++- (NSDictionary *) currentModeForScreen: (int) screenIndex {
++    if (screenIndex != 0) {
++        return nil;
++    }
++    NSSize size = [self _outputSize];
++    return [NSDictionary dictionaryWithObjectsAndKeys:
++            [NSNumber numberWithUnsignedInt: (unsigned) size.width], @"Width",
++            [NSNumber numberWithUnsignedInt: (unsigned) size.height], @"Height",
++            [NSNumber numberWithUnsignedInt: 24], @"Depth",
++            [NSNumber numberWithDouble: _outputRefreshMilliHz / 1000.0],
++            @"RefreshRate", nil];
++}
++
++- (NSArray *) modesForScreen: (int) screenIndex {
++    NSDictionary *mode = [self currentModeForScreen: screenIndex];
++    return mode != nil ? [NSArray arrayWithObject: mode] : [NSArray array];
++}
++
++/* Asking for the mode already in use succeeds, anything else is refused. */
++- (BOOL) setMode: (NSDictionary *) mode forScreen: (int) screenIndex {
++    return mode != nil &&
++           [mode isEqual: [self currentModeForScreen: screenIndex]];
++}
++/* END_WAYLAND_DISPLAY_MODES */
++
+ - (NSPasteboard *) pasteboardWithName: (NSString *) name {
+     /* TODO: wire this to wl_data_device_manager / gtk-primary-selection for
+      * real clipboard interop. Returning a plain in-process NSPasteboard
