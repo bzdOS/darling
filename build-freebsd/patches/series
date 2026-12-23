@@ -442,3 +442,6 @@ darlingserver darlingserver-workers-spawn-for-backlog.patch
 # darlingserver-host-times.patch: CPU times of tasks and threads and the processor load were zeros with success.
 # Applies after darlingserver-host-answers.patch.
 darlingserver darlingserver-host-times.patch
+# darlingserver-unsupported-mach-calls.patch: a Mach subroutine without an implementation ended the server, and with it
+# every process of every guest; the caller gets an error now. Checked by mach-unsupported-calls-probe.
+darlingserver darlingserver-unsupported-mach-calls.patch
