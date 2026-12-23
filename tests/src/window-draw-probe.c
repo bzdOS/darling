@@ -1,5 +1,6 @@
 /* window-draw-probe: an NSWindow with a solid red background on the Wayland backend, no Chrome.
- * Orders the window front and runs the event loop for WINDOW_DRAW_SECS (default 15) seconds so a compositor can map it.
+ * Orders the window front and runs the event loop until the host has taken its snapshot (DRAW_PROBE_TAKEN), without a
+ * host for WINDOW_DRAW_SECS (default 15) seconds.
  * Prints WINDOW-DRAW-PROBE READY once it is ordered front and WINDOW-DRAW-PROBE DONE at the end. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -7,9 +8,18 @@ typedef struct { double x, y, w, h; } R;
 extern void *objc_getClass(const char *);
 extern void *sel_registerName(const char *);
 extern void *objc_msgSend(void *, void *, ...);
+extern int access(const char *, int);
 #define S(x) sel_registerName(x)
 #define M(...) objc_msgSend(__VA_ARGS__)
 #define C(x) objc_getClass(x)
+/* the window is up until the host has taken its snapshot, which it reports by creating the file named in
+ * DRAW_PROBE_TAKEN; without a host to wait for the probe goes on for secs */
+static int keep_running(int turn, int secs)
+{
+    const char *taken = getenv("DRAW_PROBE_TAKEN");
+    return taken ? access(taken, 0) != 0 : turn < secs * 5;
+}
+
 int main(void)
 {
     void *(*mc)(void *, void *, double, double, double, double) = (void *)objc_msgSend;
@@ -36,7 +46,7 @@ int main(void)
     M(win, S("makeKeyAndOrderFront:"), 0);
     printf("WINDOW-DRAW-PROBE READY win=%p\n", win);
     fflush(stdout);
-    for (i = 0; i < secs * 5; i++) {
+    for (i = 0; keep_running(i, secs); i++) {
         void *ev = nxt(app, S("nextEventMatchingMask:untilDate:inMode:dequeue:"), ~0UL, until(C("NSDate"), S("dateWithTimeIntervalSinceNow:"), 0.2), mode, 1);
         if (ev) M(app, S("sendEvent:"), ev);
         M(win, S("display"));

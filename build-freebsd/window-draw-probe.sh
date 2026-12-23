@@ -3,7 +3,7 @@
 # backend, run like the Chrome series runs (own headless sway in a private 0700 XDG_RUNTIME_DIR, launch-dynamic under
 # sudo, DARLING_GUEST_EXPOSE). After SNAP seconds: swaymsg get_tree (own socket) for a mapped view, grim snapshot,
 # pixel colour at the centre of the window buffer (view origin + 200,150). Needs DARLING_SRC_DIR DARLING_OVERLAY DARLING_BUILD_DIR. Env: WAIT (default 40),
-# SNAP (default 12), WD_MODE=plain|alert (default both: red NSWindow, then modal NSAlert panel, white at 20,20), WINDOW_DRAW_SECS (guest event-loop seconds, default 15: raise it above 30 so the delayed visibility series reaches t+30s), WL_DEBUG=1 (WAYLAND_DEBUG=1 in the guest).
+# SNAP (default 12; above 30, with WAIT above it, the delayed visibility series reaches t+30s), WD_MODE=plain|alert (default both: red NSWindow, then modal NSAlert panel, white at 20,20), WL_DEBUG=1 (WAYLAND_DEBUG=1 in the guest).
 # Output: WINDOW-DRAW-VERDICT pass|fail mapped=<y|n> color=<rgb> expected=255,0,0 ; rc 0 on pass.
 V=WINDOW-DRAW-VERDICT; EXP=255,0,0; MODE=${WD_MODE:-plain}
 [ "$MODE" = alert ] && EXP=255,255,255
@@ -46,11 +46,11 @@ WD=$(ls "$XR" | grep -E "^wayland-[0-9]+$" | head -1)
 LOG=$BD/window-draw-probe.log; PNG=${LOG%.log}.png; rm -f "$LOG" "$PNG"
 . "$(dirname "$0")/probe-launch.sh"
 # the guest writes straight to the log: a filter in between holds READY back until its buffer is full, and the
-# snapshot is then taken after the guest has gone
+# snapshot is then taken after the guest has gone. The guest keeps its window until the snapshot is reported taken
 probe_launch "$LOG" 40 "WINDOW-DRAW-PROBE READY" \
 	sudo -n timeout -k 5 "${WAIT:-40}" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	DARLING_KEEP_LOCAL=1 DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks:private/etc \
-	XDG_RUNTIME_DIR="$XR" WAYLAND_DISPLAY="$WD" DARLING_GUEST_EXPOSE="$XR" ${WL_DEBUG:+WAYLAND_DEBUG=1} ${WINDOW_DRAW_ALERT:+WINDOW_DRAW_ALERT=1} ${WINDOW_DRAW_SECS:+WINDOW_DRAW_SECS=$WINDOW_DRAW_SECS} \
+	XDG_RUNTIME_DIR="$XR" WAYLAND_DISPLAY="$WD" DARLING_GUEST_EXPOSE="$XR" ${WL_DEBUG:+WAYLAND_DEBUG=1} ${WINDOW_DRAW_ALERT:+WINDOW_DRAW_ALERT=1} DRAW_PROBE_TAKEN="/Volumes/SystemRoot$XR/snapshot-taken" \
 	"$BD/launch-dynamic"
 sleep "${SNAP:-12}"
 SS=$(ls "$XR"/sway-ipc.* 2>/dev/null | head -1)
@@ -58,6 +58,9 @@ mapped=n; TREE=$(SWAYSOCK=$SS swaymsg -t get_tree 2>/dev/null)
 [ -n "$SS" ] && [ -n "$TREE" ] || mapped=unknown
 echo "$TREE" | grep -q "\"shell\"" && mapped=y
 XDG_RUNTIME_DIR=$XR WAYLAND_DISPLAY=$WD grim "$PNG" 2>/dev/null
+# a snapshot taken after the guest has gone shows an empty desk, which says nothing about drawing
+gone=; case "$(ps -o state= -p "$_pl_pid" 2>/dev/null)" in ""|Z*) gone=" guest-gone-before-the-snapshot";; esac
+: > "$XR/snapshot-taken"
 color=none
 if [ -s "$PNG" ]; then
 	color=$(python3 - "$PNG" "$TREE" "$MODE" <<"PY" 2>/dev/null
@@ -114,4 +117,4 @@ far=${color#*;}; big=${far#*;}; far=${far%%;*}; color=${color%%;*}
 resized=na; if [ "$MODE" = plain ] && [ "$big" = 1 ]; then resized=n; [ "$far" = "$EXP" ] && resized=y; fi
 if [ "$mapped" = y ] && [ "$color" = "$EXP" ] && [ "$resized" != n ]; then echo "$V pass mode=$MODE mapped=$mapped color=$color expected=$EXP far=$far resized=$resized"; exit 0; fi
 why=""; [ "$mapped" = y ] || why="window-not-in-sway-tree"; [ "$color" = "$EXP" ] || why="$why wrong-or-no-pixel"; [ "$resized" != n ] || why="$why buffer-not-resized(far=$far)"
-fail "${why# } log=$LOG png=$PNG" "$mapped" "$color"
+fail "${why# }$gone log=$LOG png=$PNG" "$mapped" "$color"

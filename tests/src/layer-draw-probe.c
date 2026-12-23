@@ -13,7 +13,8 @@
  * the top of the container. One second later only the contents are replaced (#20c040), with no -display call;
  * after that the same IOSurface is refilled with #ff8000 and only -setContentsChanged is sent. The #ff0000 square
  * starts to the right of its place and gets there at the end, moved by -setTransform: alone.
- * Runs the event loop for LAYER_DRAW_SECS (default 15) seconds.
+ * Runs the event loop until the host has taken its snapshot (DRAW_PROBE_TAKEN), without a host for
+ * LAYER_DRAW_SECS (default 15) seconds.
  * Prints LAYER-DRAW-PROBE CHECKS, SURFACE, READY, CHANGED, REFILLED, MOVED and DONE. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,6 +36,7 @@ extern void *CGBitmapContextCreateImage(void *);
 extern void *dlopen(const char *, int);
 extern void *dlsym(void *, const char *);
 extern int usleep(unsigned int);
+extern int access(const char *, int);
 
 extern double CACurrentMediaTime(void);
 extern T3 CATransform3DMakeTranslation(double, double, double);
@@ -355,6 +357,14 @@ static int check_usecount(void)
     return 0;
 }
 
+/* the window is up until the host has taken its snapshot, which it reports by creating the file named in
+ * DRAW_PROBE_TAKEN; without a host to wait for the probe goes on for secs */
+static int keep_running(int turn, int secs)
+{
+    const char *taken = getenv("DRAW_PROBE_TAKEN");
+    return taken ? access(taken, 0) != 0 : turn < secs * 5;
+}
+
 int main(void)
 {
     void *(*msg_window)(void *, void *, R, unsigned long, unsigned long, char) = (void *)objc_msgSend;
@@ -420,7 +430,7 @@ int main(void)
     M(win, S("display"));
     printf("LAYER-DRAW-PROBE READY win=%p\n", win);
     fflush(stdout);
-    for (i = 0; i < secs * 5; i++) {
+    for (i = 0; keep_running(i, secs); i++) {
         void *ev = msg_event(app, S("nextEventMatchingMask:untilDate:inMode:dequeue:"), ~0UL,
                              msg_double(C("NSDate"), S("dateWithTimeIntervalSinceNow:"), 0.2), mode, 1);
         if (ev) M(app, S("sendEvent:"), ev);

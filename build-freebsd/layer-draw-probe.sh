@@ -49,14 +49,17 @@ WD=$(ls "$XR" | grep -E "^wayland-[0-9]+$" | head -1)
 LOG=$BD/layer-draw-probe.log; PNG=${LOG%.log}.png; rm -f "$LOG" "$PNG"
 . "$(dirname "$0")/probe-launch.sh"
 # the guest writes straight to the log: a filter in between holds READY back until its buffer is full, and the
-# snapshot is then taken after the guest has gone
+# snapshot is then taken after the guest has gone. The guest keeps its window until the snapshot is reported taken
 probe_launch "$LOG" 40 "LAYER-DRAW-PROBE READY" \
 	sudo -n timeout -k 5 "${WAIT:-40}" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	DARLING_KEEP_LOCAL=1 DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks:private/etc \
-	XDG_RUNTIME_DIR="$XR" WAYLAND_DISPLAY="$WD" DARLING_GUEST_EXPOSE="$XR" \
+	XDG_RUNTIME_DIR="$XR" WAYLAND_DISPLAY="$WD" DARLING_GUEST_EXPOSE="$XR" DRAW_PROBE_TAKEN="/Volumes/SystemRoot$XR/snapshot-taken" \
 	"$BD/launch-dynamic"
 sleep "${SNAP:-12}"
 XDG_RUNTIME_DIR=$XR WAYLAND_DISPLAY=$WD grim "$PNG" 2>/dev/null
+# a snapshot taken after the guest has gone shows an empty desk, which says nothing about drawing
+gone=; case "$(ps -o state= -p "$_pl_pid" 2>/dev/null)" in ""|Z*) gone=" guest-gone-before-the-snapshot";; esac
+: > "$XR/snapshot-taken"
 result=
 if [ -s "$PNG" ]; then
 	result=$(python3 - "$PNG" <<"PY" 2>/dev/null
@@ -114,11 +117,11 @@ PY
 fi
 probe_owned_kill
 kill $SWAYPID 2>/dev/null; sleep 1; kill -9 $SWAYPID 2>/dev/null; rm -rf "$RUN"
-[ -n "$result" ] || fail "no snapshot log=$LOG"
+[ -n "$result" ] || fail "no snapshot log=$LOG$gone"
 checks=$(grep -a "^LAYER-DRAW-PROBE CHECKS " "$LOG" | tail -1 | sed 's/^LAYER-DRAW-PROBE CHECKS //')
 [ "$checks" = ok ] || case $result in pass*) result="fail${result#pass}";; esac
 result="$result checks=${checks:-none}"
 case $result in
 pass*) echo "$V $result"; exit 0;;
-*) echo "$V $result [log=$LOG png=$PNG]"; exit 1;;
+*) echo "$V $result [log=$LOG png=$PNG$gone]"; exit 1;;
 esac
