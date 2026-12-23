@@ -1,0 +1,43 @@
+diff --git a/src/common/kevent.c b/src/common/kevent.c
+index f5d53a2..216a08c 100644
+--- a/src/common/kevent.c
++++ b/src/common/kevent.c
+@@ -145,6 +145,9 @@ kevent_copyin_one(struct kqueue *kq, const struct kevent64_s *src)
+             // this is necessary for now because if we pass back EV_VANISHED, it indicates
+             // the source has vanished. we want to do that once we start properly handling it and checking for it,
+             // but at the moment it just confuses clients
++            // the request is kept aside: only such a knote is told that its source vanished
++            if (src->flags & EV_VANISHED)
++                kn->kn_flags |= KNFL_VANISH_REQUESTED;
+             kn->kev.flags &= ~EV_VANISHED;
+ 
+             if (filt->kn_create(filt, kn) < 0) {
+diff --git a/src/common/private.h b/src/common/private.h
+index 6ef1673..73f17c1 100644
+--- a/src/common/private.h
++++ b/src/common/private.h
+@@ -214,6 +214,7 @@ struct eventfd {
+ #define KNFL_REGULAR_FILE    (0x02)  /* File descriptor is a regular file */
+ #define KNFL_DEFER_DELETE    (0x04)  /* Defer deletion until re-enabled */
+ #define KNFL_KNOTE_DELETED   (0x10)  /* The knote object is no longer valid */
++#define KNFL_VANISH_REQUESTED (0x20) /* Registered with EV_VANISHED */
+ 
+ #define EVFILT_DROP 0
+ #define EVFILT_DROP_POSTPROCESS (EVFILT_SYSCOUNT + 1)
+diff --git a/src/linux/machport.c b/src/linux/machport.c
+index b763ed8..da281b8 100644
+--- a/src/linux/machport.c
++++ b/src/linux/machport.c
+@@ -122,6 +122,12 @@ evfilt_machport_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
+ 
+ 	if (reply.kev.flags != 0)
+ 		dst->flags = reply.kev.flags;
++	/* START_VANISHED_NOT_REQUESTED */
++	// XNU reports a destroyed source as EV_VANISHED only to a knote registered with
++	// that flag, any other knote gets one last EV_EOF|EV_ONESHOT event (knote_vanish)
++	if ((dst->flags & EV_VANISHED) && !(src->kn_flags & KNFL_VANISH_REQUESTED))
++		dst->flags = src->kev.flags | EV_EOF | EV_ONESHOT;
++	/* END_VANISHED_NOT_REQUESTED */
+ 	dst->data = reply.kev.data;
+ 	dst->ext[0] = reply.kev.ext[0];
+ 	dst->ext[1] = reply.kev.ext[1];

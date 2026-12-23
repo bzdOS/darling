@@ -499,3 +499,5 @@ darlingserver darlingserver-checkout-leaves-thread.patch
 libkqueue libkqueue-kqchan-modify-reply.patch
 # libkqueue-proc-modify-fflags.patch: adding a process knote again replaced its subscription with the epoll mask.
 libkqueue libkqueue-proc-modify-fflags.patch
+# libkqueue-machport-vanished-eof.patch: a destroyed port was reported as EV_VANISHED to knotes that never asked for it, without EV_EOF.
+libkqueue libkqueue-machport-vanished-eof.patch
