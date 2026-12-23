@@ -411,3 +411,6 @@ xnu xnu-emulation-argument-widths.patch
 # cocotron-onyx2d-clip-to-null-rect.patch: a clip to the common part of two rectangles that do not meet clipped nothing.
 # Applies after cocotron-coregraphics-rect-geometry.patch, which makes that common part the null rectangle.
 cocotron cocotron-onyx2d-clip-to-null-rect.patch
+# xnu-emulation-pthread-canceled-local.patch: each cancelable system call of a threaded process asked the server whether
+# the thread had been canceled. A process now asks only after it has marked a thread itself.
+xnu xnu-emulation-pthread-canceled-local.patch

@@ -1,0 +1,59 @@
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/bsdthread/pthread_canceled.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/bsdthread/pthread_canceled.h
+@@ -3,4 +3,7 @@
+ 
+ long sys_pthread_canceled(int action);
+ 
++// from now on the cancellation points of this process ask the server
++void sys_pthread_cancel_marked(void);
++
+ #endif // PTHREAD_CANCELED_H
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/pthread_canceled.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/pthread_canceled.c
+@@ -1,5 +1,6 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/pthread_canceled.h>
+ 
++#include <stdbool.h>
+ #include <stddef.h>
+ #include <sys/errno.h>
+ 
+@@ -10,9 +11,20 @@
+ 
+ #include <darlingserver/rpc.h>
+ 
++/* START_CANCEL_MARKED */
++// Only this process marks its threads, so until it has done so no cancellation point has anything to ask the server.
++// Every cancelable system call passes through here, and a server call for each was a large share of all server calls.
++static bool cancel_marked;
++
++void sys_pthread_cancel_marked(void)
++{
++	__atomic_store_n(&cancel_marked, true, __ATOMIC_RELEASE);
++}
++/* END_CANCEL_MARKED */
++
+ long sys_pthread_canceled(int action)
+ {
+-	if (action == 0 && !uses_threads())
++	if (action == 0 && (!uses_threads() || !__atomic_load_n(&cancel_marked, __ATOMIC_ACQUIRE)))
+ 		return -EINVAL;
+ 
+ 	int ret = dserver_rpc_pthread_canceled(action);
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/pthread_markcancel.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/pthread_markcancel.c
+@@ -1,4 +1,5 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/pthread_markcancel.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/pthread_canceled.h>
+ 
+ #include <stddef.h>
+ 
+@@ -10,6 +11,9 @@
+ 
+ long sys_pthread_markcancel(unsigned int thread_port)
+ {
++	// before the mark exists, so that the thread cannot pass a cancellation point between the two without asking
++	sys_pthread_cancel_marked();
++
+ 	int ret = dserver_rpc_pthread_markcancel(thread_port);
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);
