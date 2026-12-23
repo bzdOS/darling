@@ -17,7 +17,9 @@
 #include <sys/inotify.h>
 #include <sys/specialfd.h>
 #include <sys/time.h>
+#include <sys/ucred.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <sys/user.h>
 
 #include "linux_siginfo.h"
@@ -538,11 +540,45 @@ linux_setsockopt(long fd, long level, long opt, long val, long len)
     return freebsd_raw_syscall(SYS_setsockopt, fd, level, opt, val, len, 0);
 }
 
+/* Linux SO_PEERCRED from the host's LOCAL_PEERCRED. A socket that is not local is refused before the
+ * call: there level 0 is IPPROTO_IP and option 1 is IP_OPTIONS. */
+static long
+linux_peercred(long fd, void *val, socklen_t *len)
+{
+    struct { int32_t pid; uint32_t uid, gid; } cred;
+    union mldr_host_sockaddr name;
+    struct xucred xu;
+    socklen_t namelen = sizeof(name.ss), xulen = sizeof(xu);
+    long r;
+
+    memset(&name, 0, sizeof(name));
+    r = freebsd_raw_syscall(SYS_getsockname, fd, (long)&name, (long)&namelen, 0, 0, 0);
+    if (r < 0)
+        return r;
+    if (name.ss.ss_family != AF_UNIX)
+        return -ENOPROTOOPT;
+    r = freebsd_raw_syscall(SYS_getsockopt, fd, SOL_LOCAL, LOCAL_PEERCRED, (long)&xu, (long)&xulen, 0);
+    if (r < 0)
+        return r;
+    if (val == NULL || len == NULL)
+        return -EFAULT;
+    cred.pid = xu.cr_pid;
+    cred.uid = xu.cr_uid;
+    cred.gid = xu.cr_groups[0];
+    if (*len > sizeof(cred))
+        *len = sizeof(cred);
+    memcpy(val, &cred, *len);
+    return 0;
+}
+
 static long
 linux_getsockopt(long fd, long level, long opt, long val, long len)
 {
-    long r = mldr_sockopt_to_host(&level, &opt);
+    long r;
 
+    if (level == 1 && opt == 17) /* SO_PEERCRED */
+        return linux_peercred(fd, (void *)val, (socklen_t *)len);
+    r = mldr_sockopt_to_host(&level, &opt);
     if (r < 0)
         return r;
     r = freebsd_raw_syscall(SYS_getsockopt, fd, level, opt, val, len, 0);
