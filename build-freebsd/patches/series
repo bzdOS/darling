@@ -451,3 +451,5 @@ libsystem libsystem-atfork-kqueue-first.patch
 # libkqueue-atfork-drop-entries.patch: a kqueue with a kevent() in progress at fork stayed known to the child under
 # a number that was free there.
 libkqueue libkqueue-atfork-drop-entries.patch
+# getattrlist writes within the caller's buffer; entry count and attribute order as XNU
+xnu xnu-emulation-attrlist-bounds.patch

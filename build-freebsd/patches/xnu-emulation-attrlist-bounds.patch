@@ -1,0 +1,127 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/xattr/getattrlist_generic.c b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/xattr/getattrlist_generic.c
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/xattr/getattrlist_generic.c
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/xattr/getattrlist_generic.c
+@@ -84,6 +84,10 @@
+ 	if ((alist->forkattr & FORK_SUPPORTED) != alist->forkattr)
+ 		return -EINVAL;
+ 
++	// XNU needs room for the length word at the least
++	if (bufferSize < sizeof(uint32_t))
++		return -ERANGE;
++
+ 	if (alist->commonattr & ATTR_CMN_FNDRINFO)
+ 		spaceNeeded += 32;
+ 	if (alist->fileattr & ATTR_FILE_RSRCLENGTH)
+@@ -96,6 +100,14 @@
+ 	ourBuffer = (char*) __builtin_alloca(spaceNeeded);
+ 	next = ourBuffer + 4;
+ 
++	/* START_GETATTRLIST_PACK */
++	// XNU packs by group, and within a group by the value of the bit
++	if (alist->commonattr & ATTR_CMN_OBJTAG) {
++		// pretend we're always on HFS
++		*((uint32_t*)next) = VT_HFS;
++		next += 4;
++	}
++
+ 	if (alist->commonattr & ATTR_CMN_FNDRINFO)
+ 	{
+ #if HAS_PATH
+@@ -107,25 +119,6 @@
+ 			memset(next, 0, 32);
+ 		next += 32;
+ 	}
+-	if (alist->fileattr & ATTR_FILE_RSRCLENGTH)
+-	{
+-#if HAS_PATH
+-		rv = LINUX_SYSCALL(__NR_getxattr, vc.path, XATTR_FINDER_INFO, NULL, 0);
+-#else
+-		rv = LINUX_SYSCALL(__NR_fgetxattr, fd, XATTR_FINDER_INFO, NULL, 0);
+-#endif
+-		if (rv < 0)
+-			*((uint32_t*) next) = 0;
+-		else
+-			*((uint32_t*) next) = rv;
+-		next += 4;
+-	}
+-
+-	if (alist->commonattr & ATTR_CMN_OBJTAG) {
+-		// pretend we're always on HFS
+-		*((uint32_t*)next) = VT_HFS;
+-		next += 4;
+-	}
+ 
+ 	if (alist->dirattr & ATTR_DIR_ENTRYCOUNT) {
+ 		char buf[1024]; // maybe this should be smaller?
+@@ -135,20 +128,16 @@
+ 
+ #if HAS_PATH
+ 		tmp_fd = LINUX_SYSCALL(__NR_openat, vc.dfd, vc.path, LINUX_O_RDONLY | LINUX_O_DIRECTORY, 0);
+-		if (tmp_fd < 0) {
+-			rv = -EIO; // translate all errors into EIO (to avoid confusing our caller)
+-			goto attr_dir_entrycount_out_no_fd;
+-		}
+ #else
+-		// dupe it to avoid advancing the internal `getdents` position if our caller is using that
+-		// the host call: the duplicate is the emulation's own and the guest never sees it, so
+-		// a guard with GUARD_DUP on the directory has no say here
+-		tmp_fd = LINUX_SYSCALL1(__NR_dup, fd);
++		// our own open of the directory, at its own position: a duplicate would share
++		// the caller's, so that getdents here moved the caller's and started from it.
++		// The host call: a guard on the caller's descriptor has no say here
++		tmp_fd = LINUX_SYSCALL(__NR_openat, fd, ".", LINUX_O_RDONLY | LINUX_O_DIRECTORY, 0);
++#endif
+ 		if (tmp_fd < 0) {
+-			rv = -EIO; // see above
++			rv = -EIO; // translate all errors into EIO (to avoid confusing our caller)
+ 			goto attr_dir_entrycount_out_no_fd;
+ 		}
+-#endif
+ 
+ 		while (1) {
+ 			// there's basically no other way to do this (at least none that either i or the internet know of)
+@@ -161,6 +150,11 @@
+ 			}
+ 
+ 			for (char* iter = buf; iter < buf + rv; iter += ((struct linux_dirent64*)iter)->d_reclen) {
++				const char* name = ((struct linux_dirent64*)iter)->d_name;
++
++				// XNU does not count "." and ".."
++				if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0')))
++					continue;
+ 				++(*((uint32_t*)next));
+ 			}
+ 		}
+@@ -171,12 +165,28 @@
+ 		next += 4;
+ 	}
+ 
+-	if (!(options & FSOPT_REPORT_FULLSIZE) && bufferSize < spaceNeeded)
+-		bufferSize = spaceNeeded;
++	if (alist->fileattr & ATTR_FILE_RSRCLENGTH)
++	{
++		unsigned long long length; // off_t
+ 
+-	*((uint32_t*) ourBuffer) = bufferSize;
++#if HAS_PATH
++		rv = LINUX_SYSCALL(__NR_getxattr, vc.path, XATTR_RESOURCE_FORK, NULL, 0);
++#else
++		rv = LINUX_SYSCALL(__NR_fgetxattr, fd, XATTR_RESOURCE_FORK, NULL, 0);
++#endif
++		length = rv < 0 ? 0 : rv;
++		memcpy(next, &length, sizeof(length));
++		next += sizeof(length);
++	}
++	/* END_GETATTRLIST_PACK */
++
++	/* START_GETATTRLIST_CALLER_BUFFER */
++	// as XNU: copy what fits and report the length copied, or the whole length
++	// with FSOPT_REPORT_FULLSIZE
++	*((uint32_t*) ourBuffer) = (options & FSOPT_REPORT_FULLSIZE) ? spaceNeeded : min(bufferSize, spaceNeeded);
+ 
+ 	memcpy(attributeBuffer, ourBuffer, min(bufferSize, spaceNeeded));
+-	
++	/* END_GETATTRLIST_CALLER_BUFFER */
++
+ 	return 0;
+ }
