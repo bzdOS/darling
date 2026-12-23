@@ -6,14 +6,16 @@
 # every CA name is bound two level to the wrapper (-no_implicit_dylibs; the linker would otherwise record QuartzCore),
 # and the build fails when it is not. After SNAP seconds: grim snapshot of the headless output, then count the pixels of the colours the
 # guest uses, place the red square inside the green area and the two halves of the picture of the flipped layer
-# against each other and against the square; the guest's own checks come from its CHECKS line.
+# against each other and against the square; the guest's own checks come from its CHECKS line, the redisplay of a
+# view marked during a display pass from its REMARK line.
 # Needs DARLING_SRC_DIR DARLING_OVERLAY DARLING_BUILD_DIR. Env: WAIT (default 60), SNAP (default 12).
 # Output, one line: LAYER-DRAW-VERDICT pass|fail green=<n> red=<n> blue=<n> surface=<n> stale=<n> magenta=<n>
-# cyan=<n> square=<lower-left|elsewhere|none> picture=<upright|misplaced|none> checks=<ok|failed=...|none> ;
-# rc 0 on pass. green is the contents set after the first frame, blue the contents before it, surface the refilled
+# cyan=<n> inner=<n> outer=<n> square=<lower-left|elsewhere|none> picture=<upright|misplaced|none>
+# checks=<ok|failed=...|none> remark=<ok|lost|undrawn|none> ;
+# rc 0 on pass. inner is the colour a layer gets while the layers are being composited, outer the one it had. green is the contents set after the first frame, blue the contents before it, surface the refilled
 # pixels of the IOSurface backed layer and stale the ones it had before (it needs a working IOSurface).
 V=LAYER-DRAW-VERDICT
-fail() { echo "$V fail ${2:-green=0 red=0 blue=0 surface=0 stale=0 magenta=0 cyan=0 square=none picture=none checks=none} [$1]"; exit 1; }
+fail() { echo "$V fail ${2:-green=0 red=0 blue=0 surface=0 stale=0 magenta=0 cyan=0 inner=0 outer=0 square=none picture=none checks=none remark=none} [$1]"; exit 1; }
 SRC=$DARLING_SRC_DIR; BD=$DARLING_BUILD_DIR; OD=$DARLING_OVERLAY
 [ -n "$SRC" ] && [ -n "$BD" ] && [ -n "$OD" ] || fail "env not set"
 export PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
@@ -74,7 +76,7 @@ while pos < len(d):
 bpp = {2: 3, 6: 4}[ct]; raw = zlib.decompress(idat); st = w * bpp + 1
 colours = {"green": (0x20, 0xc0, 0x40), "red": (0xff, 0, 0), "blue": (0x20, 0x40, 0xc0),
            "surface": (0xff, 0x80, 0), "stale": (0xc0, 0xc0, 0x20), "magenta": (0xc0, 0x20, 0x80),
-           "cyan": (0x20, 0xc0, 0xc0)}
+           "cyan": (0x20, 0xc0, 0xc0), "inner": (0x60, 0, 0xa0), "outer": (0x80, 0x40, 0)}
 found = {k: [0, 0, 0] for k in colours}  # pixels, sum of x, sum of y
 prev = bytes(w * bpp)
 for y in range(h):
@@ -109,9 +111,10 @@ if r[0] and m[0] and c[0]:
     picture = "upright" if upright else "misplaced"
 ok = (g[0] > 40000 and 4000 < r[0] < 20000 and 4000 < s[0] < 20000 and found["blue"][0] < 500 and
       found["stale"][0] < 500 and 3500 < m[0] < 4500 and 3500 < c[0] < 4500 and square == "lower-left" and
-      picture == "upright")
-print("%s green=%d red=%d blue=%d surface=%d stale=%d magenta=%d cyan=%d square=%s picture=%s" % (
-      "pass" if ok else "fail", g[0], r[0], found["blue"][0], s[0], found["stale"][0], m[0], c[0], square, picture))
+      picture == "upright" and found["inner"][0] > 1000 and found["outer"][0] < 500)
+print("%s green=%d red=%d blue=%d surface=%d stale=%d magenta=%d cyan=%d inner=%d outer=%d square=%s picture=%s" % (
+      "pass" if ok else "fail", g[0], r[0], found["blue"][0], s[0], found["stale"][0], m[0], c[0],
+      found["inner"][0], found["outer"][0], square, picture))
 PY
 	)
 fi
@@ -120,7 +123,9 @@ kill $SWAYPID 2>/dev/null; sleep 1; kill -9 $SWAYPID 2>/dev/null; rm -rf "$RUN"
 [ -n "$result" ] || fail "no snapshot log=$LOG$gone"
 checks=$(grep -a "^LAYER-DRAW-PROBE CHECKS " "$LOG" | tail -1 | sed 's/^LAYER-DRAW-PROBE CHECKS //')
 [ "$checks" = ok ] || case $result in pass*) result="fail${result#pass}";; esac
-result="$result checks=${checks:-none}"
+remark=$(grep -a "^LAYER-DRAW-PROBE REMARK " "$LOG" | tail -1 | sed 's/^LAYER-DRAW-PROBE REMARK //')
+[ "$remark" = ok ] || case $result in pass*) result="fail${result#pass}";; esac
+result="$result checks=${checks:-none} remark=${remark:-none}"
 case $result in
 pass*) echo "$V $result"; exit 0;;
 *) echo "$V $result [log=$LOG png=$PNG$gone]"; exit 1;;

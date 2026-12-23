@@ -13,9 +13,12 @@
  * the top of the container. One second later only the contents are replaced (#20c040), with no -display call;
  * after that the same IOSurface is refilled with #ff8000 and only -setContentsChanged is sent. The #ff0000 square
  * starts to the right of its place and gets there at the end, moved by -setTransform: alone.
+ * Then two changes that arrive while a display pass runs have to reach the screen with a pass of their own: the
+ * drawRect: of an opaque view marks a sibling that has been drawn already (REMARK ok|lost|undrawn), and the delegate
+ * of the last sublayer recolours a sublayer composited before it, from #804000 to #6000a0.
  * Runs the event loop until the host has taken its snapshot (DRAW_PROBE_TAKEN), without a host for
  * LAYER_DRAW_SECS (default 15) seconds.
- * Prints LAYER-DRAW-PROBE CHECKS, SURFACE, READY, CHANGED, REFILLED, MOVED and DONE. */
+ * Prints LAYER-DRAW-PROBE CHECKS, SURFACE, READY, CHANGED, REFILLED, MOVED, REMARK, INNER and DONE. */
 #include <stdio.h>
 #include <stdlib.h>
 typedef struct { double x, y, w, h; } R;
@@ -26,6 +29,9 @@ extern void *sel_registerName(const char *);
 extern void *objc_msgSend(void *, void *, ...);
 extern void *class_getMethodImplementation(void *, void *);
 extern void *class_replaceMethod(void *, void *, void *, const char *);
+extern void *objc_allocateClassPair(void *, const char *, unsigned long);
+extern signed char class_addMethod(void *, void *, void *, const char *);
+extern void objc_registerClassPair(void *);
 extern void *CGColorSpaceCreateDeviceRGB(void);
 extern void *CGColorCreate(void *, const double *);
 extern void *CGBitmapContextCreate(void *, unsigned long, unsigned long, unsigned long, unsigned long, void *,
@@ -365,6 +371,53 @@ static int keep_running(int turn, int secs)
     return taken ? access(taken, 0) != 0 : turn < secs * 5;
 }
 
+static void *mark_layer, *mark_after;
+static int mark_armed;
+
+/* drawLayer:inContext: of the delegate: the layers below have been composited by now */
+static void draw_and_recolour(void *self, void *cmd, void *layer, void *context)
+{
+    if (!mark_armed) return;
+    mark_armed = 0;
+    M(mark_layer, S("setBackgroundColor:"), mark_after);
+    printf("LAYER-DRAW-PROBE INNER\n");
+    fflush(stdout);
+}
+
+static void *early_view, *late_view;
+static int early_draws, remark_armed;
+
+/* drawRect: of both views: the later one marks the earlier one, which this pass has left behind */
+static void draw_and_remark(void *self, void *cmd, R rect)
+{
+    if (self == early_view) early_draws++;
+    if (self == late_view && remark_armed) {
+        remark_armed = 0;
+        M(early_view, S("setNeedsDisplay:"), 1);
+    }
+}
+
+/* an opaque view is displayed on its own, after the siblings before it */
+static signed char only_the_later_is_opaque(void *self, void *cmd) { return self == late_view; }
+
+static void register_probe_classes(void)
+{
+    void *view = objc_allocateClassPair(C("NSView"), "LayerDrawProbeView", 0);
+    class_addMethod(view, S("drawRect:"), (void *)draw_and_remark, "v48@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16");
+    class_addMethod(view, S("isOpaque"), (void *)only_the_later_is_opaque, "c16@0:8");
+    objc_registerClassPair(view);
+
+    void *delegate = objc_allocateClassPair(C("NSObject"), "LayerDrawProbeDelegate", 0);
+    class_addMethod(delegate, S("drawLayer:inContext:"), (void *)draw_and_recolour, "v32@0:8@16^v24");
+    objc_registerClassPair(delegate);
+}
+
+static void *new_probe_view(R frame)
+{
+    return ((void *(*)(void *, void *, R))objc_msgSend)(M(C("LayerDrawProbeView"), S("alloc")), S("initWithFrame:"),
+                                                        frame);
+}
+
 int main(void)
 {
     void *(*msg_window)(void *, void *, R, unsigned long, unsigned long, char) = (void *)objc_msgSend;
@@ -401,11 +454,24 @@ int main(void)
     void *flipped = M(C("CALayer"), S("layer"));
     void *picture = M(C("CALayer"), S("layer"));
     void *surface = solid_surface(0xc0, 0xc0, 0x20);
+    R mark_box = {180, 20, 40, 40}, drawer_box = {180, 70, 8, 8};
+    R early_box = {230, 20, 8, 8}, late_box = {230, 40, 8, 8};
+    const double brown[4] = {0x80 / 255.0, 0x40 / 255.0, 0.0, 1.0};
+    const double purple[4] = {0x60 / 255.0, 0.0, 0xa0 / 255.0, 1.0};
+    void *drawer = M(C("CALayer"), S("layer"));
+    int before_remark = 0;
 
+    register_probe_classes();
+    early_view = new_probe_view(early_box);
+    late_view = new_probe_view(late_box);
+    mark_layer = M(C("CALayer"), S("layer"));
+    mark_after = CGColorCreate(space, purple);
     M(host, S("setLayer:"), layer);
     M(host, S("setWantsLayer:"), 1);
     M(host, S("setAutoresizingMask:"), 18UL); /* width and height */
     M(root, S("addSubview:"), host);
+    M(root, S("addSubview:"), early_view);
+    M(root, S("addSubview:"), late_view);
     M(root, S("setWantsLayer:"), 1);
     M(win, S("setContentView:"), root);
 
@@ -424,6 +490,12 @@ int main(void)
     M(picture, S("setContents:"), two_colour_image(space));
     M(flipped, S("addSublayer:"), picture);
     M(layer, S("addSublayer:"), flipped);
+    set_rect(mark_layer, "setFrame:", mark_box);
+    M(mark_layer, S("setBackgroundColor:"), CGColorCreate(space, brown));
+    M(layer, S("addSublayer:"), mark_layer);
+    set_rect(drawer, "setFrame:", drawer_box);
+    M(drawer, S("setDelegate:"), M(M(C("LayerDrawProbeDelegate"), S("alloc")), S("init")));
+    M(layer, S("addSublayer:"), drawer);
     printf("LAYER-DRAW-PROBE SURFACE %p\n", surface);
 
     M(win, S("makeKeyAndOrderFront:"), 0);
@@ -456,6 +528,21 @@ int main(void)
             M(C("CATransaction"), S("commit"));
             printf("LAYER-DRAW-PROBE MOVED\n");
             fflush(stdout);
+        }
+        if (i == 20) {
+            before_remark = early_draws;
+            remark_armed = 1;
+            M(late_view, S("setNeedsDisplay:"), 1);
+        }
+        if (i == 25) {
+            printf("LAYER-DRAW-PROBE REMARK %s\n",
+                   remark_armed ? "undrawn" : early_draws > before_remark ? "ok" : "lost");
+            fflush(stdout);
+        }
+        /* last: any later display would composite the new colour whether or not the change was heard */
+        if (i == 30) {
+            mark_armed = 1;
+            M(drawer, S("setNeedsDisplay"));
         }
     }
     printf("LAYER-DRAW-PROBE DONE\n");
