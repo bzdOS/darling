@@ -491,3 +491,7 @@ cctools-port cctools-ld64-fixups-range.patch
 # foundation-nslog-stderr.patch: NSLog printed to buffered standard output, so its lines trailed behind standard error
 # and were lost when the process was killed. It now writes each line to standard error at once, as on macOS.
 foundation foundation-nslog-stderr.patch
+# darlingserver-checkout-leaves-thread.patch: a thread that had answered checkout still counted that call as running. A
+# signal between the answer and execve then returned to a call long over and ended the server with every guest, and a
+# thread that had ended was never released. Checked by spawn-sigign-probe.
+darlingserver darlingserver-checkout-leaves-thread.patch

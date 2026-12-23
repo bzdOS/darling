@@ -1,0 +1,141 @@
+--- a/src/call.cpp
++++ b/src/call.cpp
+@@ -492,9 +492,15 @@
+ 		code = -ESRCH;
+ 	}
+ 
+-	// clear the thread pointer so that the reply will be sent directly through the server
+-	// (otherwise, we would attempt to send it through the thread, which is now dead)
+-	_thread.reset();
++	/* START_CHECKOUT_LEAVES_THREAD */
++	// A dead thread drops its replies, and this client waits for one: send it past the thread. The call is still the active
++	// one of the thread and has to be taken off it here, for only then is the thread released. An exec keeps its thread:
++	// its reply goes the usual way, or the next signal would find a call to come back to that is already over.
++	if (auto thread = _thread.lock(); thread && thread->isDead()) {
++		thread->deactivateCall(shared_from_this());
++		_thread.reset();
++	}
++	/* END_CHECKOUT_LEAVES_THREAD */
+ 
+ 	_sendReply(code);
+ };
+--- a/src/thread.cpp
++++ b/src/thread.cpp
+@@ -91,6 +91,19 @@
+ 
+ static DarlingServer::Log threadLog("thread");
+ 
++// START_SWITCH_CONTEXT
++// setcontext() comes back only when it fails, for one on a context that was never saved. Going on from there ran whatever
++// code came next, on a stack of nobody: name the thread and end at the failure itself.
++[[noreturn]]
++static void switchContext(const ucontext_t& context) {
++	setcontext(&context);
++	int code = errno;
++	fprintf(stderr, "[dserver] cannot switch to a saved context: thread %d: %s\n", currentThreadVar ? (int)currentThreadVar->id() : -1, strerror(code));
++	fflush(stderr);
++	abort();
++};
++// END_SWITCH_CONTEXT
++
+ DarlingServer::StackPool DarlingServer::Thread::stackPool(IDLE_THREAD_STACK_COUNT, THREAD_STACK_SIZE, USE_THREAD_GUARD_PAGES);
+ 
+ DarlingServer::Thread::Thread(std::shared_ptr<Process> process, NSID nsid, void* stackHint):
+@@ -596,16 +609,15 @@
+ #if DSERVER_ASAN
+ 		__sanitizer_start_switch_fiber(NULL, currentThreadVar->_stack.base, currentThreadVar->_stack.size);
+ #endif
+-		setcontext(&record->returnContext);
++		switchContext(record->returnContext);
+ 	} else {
+ #if DSERVER_ASAN
+ 		// we're exiting normally, so we might not re-enter this microthread; tell ASAN to drop the fake stack
+ 		__sanitizer_start_switch_fiber(NULL, asanOldStackBottom, asanOldStackSize);
+ #endif
+ 
+-		setcontext(&backToThreadTopContext);
++		switchContext(backToThreadTopContext);
+ 	}
+-	__builtin_unreachable();
+ };
+ 
+ void DarlingServer::Thread::microthreadContinuation() {
+@@ -638,15 +650,14 @@
+ #if DSERVER_ASAN
+ 		__sanitizer_start_switch_fiber(NULL, currentThreadVar->_stack.base, currentThreadVar->_stack.size);
+ #endif
+-		setcontext(&record->returnContext);
++		switchContext(record->returnContext);
+ 	} else {
+ #if DSERVER_ASAN
+ 		// see microthreadWorker()
+ 		__sanitizer_start_switch_fiber(NULL, asanOldStackBottom, asanOldStackSize);
+ #endif
+-		setcontext(&backToThreadTopContext);
++		switchContext(backToThreadTopContext);
+ 	}
+-	__builtin_unreachable();
+ };
+ 
+ void DarlingServer::Thread::doWork() {
+@@ -793,7 +804,7 @@
+ 			__sanitizer_start_switch_fiber(&asanOldFakeStack, _stack.base, _stack.size);
+ #endif
+ 
+-			setcontext(&_resumeContext);
++			switchContext(_resumeContext);
+ 		} else {
+ 			if (!_pendingCall) {
+ 				// if we don't actually have a pending call, we have nothing to do
+@@ -826,11 +837,8 @@
+ 			__sanitizer_start_switch_fiber(&asanOldFakeStack, _stack.base, _stack.size);
+ #endif
+ 
+-			setcontext(&newContext);
++			switchContext(newContext);
+ 		}
+-
+-		// inform the compiler that it shouldn't do anything that would live past the setcontext calls
+-		__builtin_unreachable();
+ 	}
+ 
+ doneWorking:
+@@ -965,8 +973,7 @@
+ 		__sanitizer_start_switch_fiber((continuationCallback) ? nullptr : &asanOldFakeStack, asanOldStackBottom, asanOldStackSize);
+ #endif
+ 
+-		setcontext(&backToThreadTopContext);
+-		__builtin_unreachable();
++		switchContext(backToThreadTopContext);
+ 	} else {
+ 		// we've been resumed
+ 
+@@ -1170,16 +1177,14 @@
+ 			__sanitizer_start_switch_fiber(nullptr, currentThreadVar->_stack.base, currentThreadVar->_stack.size);
+ 		}
+ #endif
+-		setcontext(&record->returnContext);
+-		__builtin_unreachable();
++		switchContext(record->returnContext);
+ 	}
+ 
+ 	// jump back to the top of the thread
+ #if DSERVER_ASAN
+ 	__sanitizer_start_switch_fiber(nullptr, asanOldStackBottom, asanOldStackSize);
+ #endif
+-	setcontext(&backToThreadTopContext);
+-	__builtin_unreachable();
++	switchContext(backToThreadTopContext);
+ };
+ 
+ static std::queue<std::function<void()>> kernelAsyncRunnerQueue;
+@@ -2160,8 +2165,7 @@
+ #if DSERVER_ASAN
+ 	__sanitizer_start_switch_fiber(&asanOldFakeStack, stack, stackSize);
+ #endif
+-	setcontext(&context);
+-	__builtin_unreachable();
++	switchContext(context);
+ };
+ // END_JUMP_TO_RESUME
+ 
