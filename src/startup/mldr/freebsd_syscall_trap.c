@@ -98,6 +98,7 @@
 #ifdef DARLING_FREEBSD
 
 #include "freebsd_syscall_trap.h"
+#include "freebsd_raw_syscall.h"
 #include "mldr-const-lookup.h"
 
 #include <sys/extattr.h>
@@ -1288,63 +1289,6 @@ mldr_wait_options_to_freebsd(long guest_options, int guest_is_linux)
     }
     return host;
     /* END_WAIT_OPTION_XLATE */
-}
-
-/* ── raw FreeBSD syscall helper ────────────────────────────────────────────── */
-
-/*
- * purpose:  Execute a FreeBSD syscall with up to 6 arguments.
- *           Returns the raw kernel value on success (>= 0) or -errno on error.
- * input:    nr — FreeBSD syscall number; a1..a6 — arguments
- * output:   kernel retval or -errno
- * sideEffects: performs the requested kernel operation
- */
-static long
-freebsd_raw_syscall(long nr, long a1, long a2, long a3,
-                    long a4, long a5, long a6)
-{
-    long ret;
-#if defined(__x86_64__)
-    /* FreeBSD x86-64 ABI: carry flag set on error, rax = errno.
-     * We negate on carry so caller sees -errno consistently. */
-    register long r10 __asm__("r10") = a4;
-    register long r8  __asm__("r8")  = a5;
-    register long r9  __asm__("r9")  = a6;
-    __asm__ volatile (
-        "syscall\n\t"
-        "jnc 1f\n\t"
-        "neg %0\n\t"
-        "1:"
-        : "=a"(ret)
-        : "0"(nr), "D"(a1), "S"(a2), "d"(a3), "r"(r10), "r"(r8), "r"(r9)
-        : "rcx", "r11", "memory"
-    );
-#elif defined(__aarch64__)
-    /* FreeBSD aarch64 syscall ABI:
-     *   x8 = syscall number, svc #0
-     *   x0..x5 = args; carry flag set on error (x0 = errno).
-     * We negate on error so caller always sees -errno consistently. */
-    register long _nr  __asm__("x8")  = nr;
-    register long _a1  __asm__("x0")  = a1;
-    register long _a2  __asm__("x1")  = a2;
-    register long _a3  __asm__("x2")  = a3;
-    register long _a4  __asm__("x3")  = a4;
-    register long _a5  __asm__("x4")  = a5;
-    register long _a6  __asm__("x5")  = a6;
-    __asm__ volatile (
-        "svc #0\n\t"
-        "b.cc 1f\n\t"   /* branch if carry clear = success */
-        "neg %0, %0\n\t" /* carry set = error: negate to -errno */
-        "1:"
-        : "=r"(_a1)
-        : "r"(_nr), "0"(_a1), "r"(_a2), "r"(_a3), "r"(_a4), "r"(_a5), "r"(_a6)
-        : "memory"
-    );
-    ret = _a1;
-#else
-    #error freebsd_syscall_trap.c: unsupported architecture
-#endif
-    return ret;
 }
 
 #include "linux_ifioctl.h" /* Linux SIOCGIF* -> host ifreq ioctls (sysctl NET_RT_IFLIST); needs freebsd_raw_syscall */

@@ -114,6 +114,7 @@
 #ifdef DARLING_FREEBSD
 
 #include "process_spawn.h"
+#include "freebsd_raw_syscall.h"
 #include "loader.h"
 
 #include <darlingserver/rpc.h>
@@ -153,51 +154,6 @@ extern struct load_results mldr_load_results;
  * signal-handler hot path). Guest argv longer than this is rejected with
  * -E2BIG rather than silently truncated. */
 #define PSP_MAX_ARGV 256
-
-/* ── raw FreeBSD syscall helper ──────────────────────────────────────────
- * Byte-for-byte the same as freebsd_raw_syscall() in freebsd_syscall_trap.c
- * (kept as a private copy here since that one is `static` to its own
- * translation unit). Same calling convention: >=0 success, <0 = -errno. */
-static long
-psp_raw_syscall(long nr, long a1, long a2, long a3, long a4, long a5, long a6)
-{
-    long ret;
-#if defined(__x86_64__)
-    register long r10 __asm__("r10") = a4;
-    register long r8  __asm__("r8")  = a5;
-    register long r9  __asm__("r9")  = a6;
-    __asm__ volatile (
-        "syscall\n\t"
-        "jnc 1f\n\t"
-        "neg %0\n\t"
-        "1:"
-        : "=a"(ret)
-        : "0"(nr), "D"(a1), "S"(a2), "d"(a3), "r"(r10), "r"(r8), "r"(r9)
-        : "rcx", "r11", "memory"
-    );
-#elif defined(__aarch64__)
-    register long _nr  __asm__("x8")  = nr;
-    register long _a1  __asm__("x0")  = a1;
-    register long _a2  __asm__("x1")  = a2;
-    register long _a3  __asm__("x2")  = a3;
-    register long _a4  __asm__("x3")  = a4;
-    register long _a5  __asm__("x4")  = a5;
-    register long _a6  __asm__("x5")  = a6;
-    __asm__ volatile (
-        "svc #0\n\t"
-        "b.cc 1f\n\t"
-        "neg %0, %0\n\t"
-        "1:"
-        : "=r"(_a1)
-        : "r"(_nr), "0"(_a1), "r"(_a2), "r"(_a3), "r"(_a4), "r"(_a5), "r"(_a6)
-        : "memory"
-    );
-    ret = _a1;
-#else
-    #error process_spawn.c: unsupported architecture
-#endif
-    return ret;
-}
 
 /*
  * purpose:  Prefix a macOS-space path with mldr's overlay root, the same
@@ -266,13 +222,13 @@ psp_resolve_overlay_path(const char *macos_path, char *out, size_t out_size)
 static bool
 psp_path_is_macho(const char *resolved_path)
 {
-    long fd = psp_raw_syscall(SYS_open, (long)resolved_path, O_RDONLY, 0, 0, 0, 0);
+    long fd = freebsd_raw_syscall(SYS_open, (long)resolved_path, O_RDONLY, 0, 0, 0, 0);
     if (fd < 0)
         return false;
 
     unsigned char hdr[4] = {0, 0, 0, 0};
-    long n = psp_raw_syscall(SYS_read, fd, (long)hdr, sizeof(hdr), 0, 0, 0);
-    psp_raw_syscall(SYS_close, fd, 0, 0, 0, 0, 0);
+    long n = freebsd_raw_syscall(SYS_read, fd, (long)hdr, sizeof(hdr), 0, 0, 0);
+    freebsd_raw_syscall(SYS_close, fd, 0, 0, 0, 0, 0);
 
     if (n < (long)sizeof(hdr))
         return false;
@@ -315,14 +271,14 @@ static long
 psp_do_raw_execve(const char *path, char *const argv[], char *const envp[], bool executing_macho)
 {
     int pipefd[2];
-    long pr = psp_raw_syscall(SYS_pipe2, (long)pipefd, O_CLOEXEC, 0, 0, 0, 0);
+    long pr = freebsd_raw_syscall(SYS_pipe2, (long)pipefd, O_CLOEXEC, 0, 0, 0, 0);
     if (pr < 0)
         return pr;
 
     int server_socket = __dserver_main_thread_socket_fd;
     if (server_socket < 0) {
-        psp_raw_syscall(SYS_close, pipefd[0], 0, 0, 0, 0, 0);
-        psp_raw_syscall(SYS_close, pipefd[1], 0, 0, 0, 0, 0);
+        freebsd_raw_syscall(SYS_close, pipefd[0], 0, 0, 0, 0, 0);
+        freebsd_raw_syscall(SYS_close, pipefd[1], 0, 0, 0, 0, 0);
         return -ECONNRESET;
     }
 
@@ -330,19 +286,19 @@ psp_do_raw_execve(const char *path, char *const argv[], char *const envp[], bool
     /* Our copy of the read end is no longer needed either way — checkout
      * sends darlingserver its own (dup'd via SCM_RIGHTS) copy. Matches
      * execve.c's "close the read end for ourselves" (execve.c:239). */
-    psp_raw_syscall(SYS_close, pipefd[0], 0, 0, 0, 0, 0);
+    freebsd_raw_syscall(SYS_close, pipefd[0], 0, 0, 0, 0, 0);
 
     if (checkout_status < 0) {
-        psp_raw_syscall(SYS_close, pipefd[1], 0, 0, 0, 0, 0);
+        freebsd_raw_syscall(SYS_close, pipefd[1], 0, 0, 0, 0, 0);
         return checkout_status;
     }
 
-    long ret = psp_raw_syscall(SYS_execve, (long)path, (long)argv, (long)envp, 0, 0, 0);
+    long ret = freebsd_raw_syscall(SYS_execve, (long)path, (long)argv, (long)envp, 0, 0, 0);
 
     /* Only reached if execve(2) failed. */
     unsigned char fail_byte = 1;
-    psp_raw_syscall(SYS_write, pipefd[1], (long)&fail_byte, 1, 0, 0, 0);
-    psp_raw_syscall(SYS_close, pipefd[1], 0, 0, 0, 0, 0);
+    freebsd_raw_syscall(SYS_write, pipefd[1], (long)&fail_byte, 1, 0, 0, 0);
+    freebsd_raw_syscall(SYS_close, pipefd[1], 0, 0, 0, 0, 0);
     return ret;
 }
 
@@ -442,7 +398,7 @@ psp_apply_sigmask(uint32_t macos_sigmask)
             freebsd_set.bits[0] |= (1u << (signo - 1));
     }
 
-    return psp_raw_syscall(SYS_sigprocmask, 3 /* SIG_SETMASK */, (long)&freebsd_set, 0, 0, 0, 0);
+    return freebsd_raw_syscall(SYS_sigprocmask, 3 /* SIG_SETMASK */, (long)&freebsd_set, 0, 0, 0, 0);
 }
 
 /*
@@ -469,10 +425,10 @@ psp_apply_file_action(const struct mldr_psfa_action *act)
     switch ((mldr_psfa_t)act->psfaa_type) {
 
     case MLDR_PSFA_CLOSE:
-        return psp_raw_syscall(SYS_close, act->psfaa_filedes, 0, 0, 0, 0, 0);
+        return freebsd_raw_syscall(SYS_close, act->psfaa_filedes, 0, 0, 0, 0, 0);
 
     case MLDR_PSFA_DUP2:
-        return psp_raw_syscall(SYS_dup2, act->psfaa_filedes,
+        return freebsd_raw_syscall(SYS_dup2, act->psfaa_filedes,
                                 act->psfaa_dup2args.psfad_newfiledes, 0, 0, 0, 0);
 
     case MLDR_PSFA_OPEN: {
@@ -486,15 +442,15 @@ psp_apply_file_action(const struct mldr_psfa_action *act)
          * made by MACOS_SYS_open's own case in freebsd_syscall_trap.c
          * (freebsd_syscall_trap.c:583-584), which passes its flags
          * argument straight through to FreeBSD's SYS_open the same way. */
-        long fd = psp_raw_syscall(SYS_open, (long)resolved,
+        long fd = freebsd_raw_syscall(SYS_open, (long)resolved,
                                    act->psfaa_openargs.psfao_oflag,
                                    act->psfaa_openargs.psfao_mode, 0, 0, 0);
         if (fd < 0)
             return fd;
 
         if (fd != act->psfaa_filedes) {
-            long dr = psp_raw_syscall(SYS_dup2, fd, act->psfaa_filedes, 0, 0, 0, 0);
-            psp_raw_syscall(SYS_close, fd, 0, 0, 0, 0, 0);
+            long dr = freebsd_raw_syscall(SYS_dup2, fd, act->psfaa_filedes, 0, 0, 0, 0);
+            freebsd_raw_syscall(SYS_close, fd, 0, 0, 0, 0, 0);
             if (dr < 0)
                 return dr;
         }
@@ -506,17 +462,17 @@ psp_apply_file_action(const struct mldr_psfa_action *act)
         long rl = psp_resolve_overlay_path(act->psfaa_chdirargs.psfac_path, resolved, sizeof(resolved));
         if (rl < 0)
             return rl;
-        return psp_raw_syscall(SYS_chdir, (long)resolved, 0, 0, 0, 0, 0);
+        return freebsd_raw_syscall(SYS_chdir, (long)resolved, 0, 0, 0, 0, 0);
     }
 
     case MLDR_PSFA_FCHDIR:
-        return psp_raw_syscall(SYS_fchdir, act->psfaa_filedes, 0, 0, 0, 0, 0);
+        return freebsd_raw_syscall(SYS_fchdir, act->psfaa_filedes, 0, 0, 0, 0, 0);
 
     case MLDR_PSFA_INHERIT: {
-        long flags = psp_raw_syscall(SYS_fcntl, act->psfaa_filedes, F_GETFD, 0, 0, 0, 0);
+        long flags = freebsd_raw_syscall(SYS_fcntl, act->psfaa_filedes, F_GETFD, 0, 0, 0, 0);
         if (flags < 0)
             return flags;
-        return psp_raw_syscall(SYS_fcntl, act->psfaa_filedes, F_SETFD,
+        return freebsd_raw_syscall(SYS_fcntl, act->psfaa_filedes, F_SETFD,
                                 flags & ~FD_CLOEXEC, 0, 0, 0);
     }
 
@@ -561,21 +517,21 @@ psp_apply_spawn_attrs_and_actions(const struct mldr_posix_spawnattr *attr,
         }
 
         if (attr->psa_flags & MLDR_POSIX_SPAWN_RESETIDS) {
-            long ruid = psp_raw_syscall(SYS_getuid, 0, 0, 0, 0, 0, 0);
-            long rgid = psp_raw_syscall(SYS_getgid, 0, 0, 0, 0, 0, 0);
+            long ruid = freebsd_raw_syscall(SYS_getuid, 0, 0, 0, 0, 0, 0);
+            long rgid = freebsd_raw_syscall(SYS_getgid, 0, 0, 0, 0, 0, 0);
             /* Order matches the reference (posix_spawn.c:79-80): drop gid
              * before uid, so the process never briefly holds a raised uid
              * with its old (possibly more privileged) gid still active. */
-            long r = psp_raw_syscall(SYS_setgid, rgid, 0, 0, 0, 0, 0);
+            long r = freebsd_raw_syscall(SYS_setgid, rgid, 0, 0, 0, 0, 0);
             if (r < 0)
                 return r;
-            r = psp_raw_syscall(SYS_setuid, ruid, 0, 0, 0, 0, 0);
+            r = freebsd_raw_syscall(SYS_setuid, ruid, 0, 0, 0, 0, 0);
             if (r < 0)
                 return r;
         }
 
         if (attr->psa_flags & MLDR_POSIX_SPAWN_SETPGROUP) {
-            long r = psp_raw_syscall(SYS_setpgid, 0, attr->psa_pgroup, 0, 0, 0, 0);
+            long r = freebsd_raw_syscall(SYS_setpgid, 0, attr->psa_pgroup, 0, 0, 0, 0);
             if (r < 0)
                 return r;
         }
@@ -636,7 +592,7 @@ psp_apply_spawn_attrs_and_actions(const struct mldr_posix_spawnattr *attr,
 static long
 psp_fork_and_register(void)
 {
-    long ret = psp_raw_syscall(SYS_fork, 0, 0, 0, 0, 0, 0);
+    long ret = freebsd_raw_syscall(SYS_fork, 0, 0, 0, 0, 0, 0);
     if (ret != 0)
         return ret; /* parent, or fork(2) itself failed */
 
@@ -686,7 +642,7 @@ psp_fork_and_register(void)
          * darlingserver's process tracking. Matches Linux Darling's own
          * sys_fork(), which __simple_abort()s in the equivalent spot
          * (xnu_syscall/bsd/impl/process/fork.c:61-62). */
-        psp_raw_syscall(SYS__exit, 127, 0, 0, 0, 0, 0);
+        freebsd_raw_syscall(SYS__exit, 127, 0, 0, 0, 0, 0);
         __builtin_unreachable();
     }
     __dserver_main_thread_socket_fd = new_kernfd;
@@ -716,12 +672,12 @@ psp_fork_and_register(void)
     int checkin_status = dserver_rpc_explicit_checkin(new_kernfd, true, &dummy_stack_hint, read_end);
 
     if (read_end >= 0)
-        psp_raw_syscall(SYS_close, read_end, 0, 0, 0, 0, 0);
+        freebsd_raw_syscall(SYS_close, read_end, 0, 0, 0, 0, 0);
 
     if (checkin_status < 0) {
         /* Same reasoning as the new_kernfd failure above: an unregistered
          * child is worse than no child. */
-        psp_raw_syscall(SYS__exit, 127, 0, 0, 0, 0, 0);
+        freebsd_raw_syscall(SYS__exit, 127, 0, 0, 0, 0, 0);
         __builtin_unreachable();
     }
 
@@ -805,7 +761,7 @@ mldr_sys_posix_spawn(pid_t *pid_out, const char *macos_path,
      * treats any short/empty read as success too). Not fixed here to keep
      * behavior aligned with upstream; see the SPEC doc. */
     int pipefd[2];
-    long pr = psp_raw_syscall(SYS_pipe2, (long)pipefd, O_CLOEXEC, 0, 0, 0, 0);
+    long pr = freebsd_raw_syscall(SYS_pipe2, (long)pipefd, O_CLOEXEC, 0, 0, 0, 0);
     if (pr < 0)
         return pr;
 
@@ -816,10 +772,10 @@ mldr_sys_posix_spawn(pid_t *pid_out, const char *macos_path,
          * note psp_fork_and_register() only returns negative for a failed
          * fork(2) itself; a failed checkin _exit()s the child instead of
          * returning, per the KNOWN GAP above). */
-        psp_raw_syscall(SYS_close, pipefd[1], 0, 0, 0, 0, 0);
+        freebsd_raw_syscall(SYS_close, pipefd[1], 0, 0, 0, 0, 0);
 
         if (fork_ret < 0) {
-            psp_raw_syscall(SYS_close, pipefd[0], 0, 0, 0, 0, 0);
+            freebsd_raw_syscall(SYS_close, pipefd[0], 0, 0, 0, 0, 0);
             return fork_ret;
         }
 
@@ -827,8 +783,8 @@ mldr_sys_posix_spawn(pid_t *pid_out, const char *macos_path,
             *pid_out = (pid_t)fork_ret;
 
         int spawn_errno = 0;
-        long rr = psp_raw_syscall(SYS_read, pipefd[0], (long)&spawn_errno, sizeof(spawn_errno), 0, 0, 0);
-        psp_raw_syscall(SYS_close, pipefd[0], 0, 0, 0, 0, 0);
+        long rr = freebsd_raw_syscall(SYS_read, pipefd[0], (long)&spawn_errno, sizeof(spawn_errno), 0, 0, 0);
+        freebsd_raw_syscall(SYS_close, pipefd[0], 0, 0, 0, 0, 0);
 
         if (rr == (long)sizeof(spawn_errno) && spawn_errno != 0)
             return -spawn_errno;
@@ -837,13 +793,13 @@ mldr_sys_posix_spawn(pid_t *pid_out, const char *macos_path,
 
     /* ── child (already checked in as a new darlingserver-visible process
      * by psp_fork_and_register()) ── */
-    psp_raw_syscall(SYS_close, pipefd[0], 0, 0, 0, 0, 0);
+    freebsd_raw_syscall(SYS_close, pipefd[0], 0, 0, 0, 0, 0);
 
     long ar = psp_apply_spawn_attrs_and_actions(attr, facts);
     if (ar < 0) {
         int err = (int)-ar;
-        psp_raw_syscall(SYS_write, pipefd[1], (long)&err, sizeof(err), 0, 0, 0);
-        psp_raw_syscall(SYS__exit, 127, 0, 0, 0, 0, 0);
+        freebsd_raw_syscall(SYS_write, pipefd[1], (long)&err, sizeof(err), 0, 0, 0);
+        freebsd_raw_syscall(SYS__exit, 127, 0, 0, 0, 0, 0);
         __builtin_unreachable();
     }
 
@@ -853,8 +809,8 @@ mldr_sys_posix_spawn(pid_t *pid_out, const char *macos_path,
      * second pipe write is a SEPARATE report, to OUR parent, over OUR OWN
      * pipe, not the one execve's checkout dance used). */
     int err = (int)-er;
-    psp_raw_syscall(SYS_write, pipefd[1], (long)&err, sizeof(err), 0, 0, 0);
-    psp_raw_syscall(SYS__exit, 127, 0, 0, 0, 0, 0);
+    freebsd_raw_syscall(SYS_write, pipefd[1], (long)&err, sizeof(err), 0, 0, 0);
+    freebsd_raw_syscall(SYS__exit, 127, 0, 0, 0, 0, 0);
     __builtin_unreachable();
 }
 

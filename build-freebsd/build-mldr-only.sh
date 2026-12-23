@@ -17,6 +17,8 @@ set -e
 . "$(dirname "$0")/install-under-canon-lock.sh"
 # submodule trees = recorded commits + patches/series (a tree already in that state is not touched)
 python3 "$(dirname "$0")/submodule-sync.py" || exit 1
+# the constants mldr translates and the registers its system calls leave behind: wrong ones compile and lie at run time
+sh "$(dirname "$0")/xlate-table-check.sh" || exit 1
 
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 # No default for DARLING_BUILD_DIR (see above): refuse to guess an install directory.

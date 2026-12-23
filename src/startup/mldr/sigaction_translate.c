@@ -14,6 +14,7 @@
 #ifdef DARLING_FREEBSD
 
 #include "sigaction_translate.h"
+#include "freebsd_raw_syscall.h"
 #include "mldr-const-lookup.h"
 #include "freebsd_syscall_trap.h"
 #include "linux_siginfo.h"
@@ -92,52 +93,6 @@ _Static_assert(sizeof(struct linux_sigaction_wire) == 32,
 #define SAT_LINUX_SA_NODEFER   0x40000000
 #define SAT_LINUX_SA_RESETHAND 0x80000000
 #define SAT_LINUX_SA_RESTORER  0x04000000 /* no FreeBSD analog — dropped, SPEC §3.2 */
-
-/* ── raw FreeBSD syscall helper ────────────────────────────────────────────
- * Byte-for-byte the same as freebsd_raw_syscall() in freebsd_syscall_trap.c
- * (kept as a private copy here since that one is `static` to its own
- * translation unit — same pattern already used for psp_raw_syscall() in
- * process_spawn.c). Same calling convention: >=0 success, <0 = -errno. */
-static long
-sat_raw_syscall(long nr, long a1, long a2, long a3, long a4, long a5, long a6)
-{
-    long ret;
-#if defined(__x86_64__)
-    register long r10 __asm__("r10") = a4;
-    register long r8  __asm__("r8")  = a5;
-    register long r9  __asm__("r9")  = a6;
-    __asm__ volatile (
-        "syscall\n\t"
-        "jnc 1f\n\t"
-        "neg %0\n\t"
-        "1:"
-        : "=a"(ret)
-        : "0"(nr), "D"(a1), "S"(a2), "d"(a3), "r"(r10), "r"(r8), "r"(r9)
-        : "rcx", "r11", "memory"
-    );
-#elif defined(__aarch64__)
-    register long _nr  __asm__("x8")  = nr;
-    register long _a1  __asm__("x0")  = a1;
-    register long _a2  __asm__("x1")  = a2;
-    register long _a3  __asm__("x2")  = a3;
-    register long _a4  __asm__("x3")  = a4;
-    register long _a5  __asm__("x4")  = a5;
-    register long _a6  __asm__("x5")  = a6;
-    __asm__ volatile (
-        "svc #0\n\t"
-        "b.cc 1f\n\t"
-        "neg %0, %0\n\t"
-        "1:"
-        : "=r"(_a1)
-        : "r"(_nr), "0"(_a1), "r"(_a2), "r"(_a3), "r"(_a4), "r"(_a5), "r"(_a6)
-        : "memory"
-    );
-    ret = _a1;
-#else
-    #error sigaction_translate.c: unsupported architecture
-#endif
-    return ret;
-}
 
 /*
  * purpose:  Map a Linux signal number to its FreeBSD equivalent.
@@ -885,7 +840,7 @@ sat_sigtrap_note_resetter(void)
     char *p = sat_sigtrap_resetter_buf;
     char *end = sat_sigtrap_resetter_buf + sizeof(sat_sigtrap_resetter_buf);
 
-    (void)sat_raw_syscall(SYS_thr_self, (long)&tid, 0, 0, 0, 0, 0);
+    (void)freebsd_raw_syscall(SYS_thr_self, (long)&tid, 0, 0, 0, 0, 0);
     char *nlow = mldr_fmt_dec(num + sizeof(num), tid);
 
     mldr_describe_addr((uintptr_t)__builtin_return_address(0), site,
@@ -975,7 +930,7 @@ sat_sigtrap_death_watchdog(int signo, siginfo_t *info, void *uctx)
     }
 
     long tid = 0;
-    (void)sat_raw_syscall(SYS_thr_self, (long)&tid, 0, 0, 0, 0, 0);
+    (void)freebsd_raw_syscall(SYS_thr_self, (long)&tid, 0, 0, 0, 0, 0);
     TRAPLOG(
         "[darling-mldr] SIGTRAP-AUDIT-DEATH: disposition=%s slot=5"
         " resetter=%s prev_handler=%p tid=%ld rip=0x%llx si_code=%d si_pid=%lld depth=%d\n",
@@ -1145,7 +1100,7 @@ mldr_sys_rt_sigaction(int linux_signo, const void *act, void *oldact,
         pnew = &native_new;
     }
 
-    long r = sat_raw_syscall(SYS_sigaction, native_signo, (long)pnew,
+    long r = freebsd_raw_syscall(SYS_sigaction, native_signo, (long)pnew,
                               (long)pold, 0, 0, 0);
     if (r < 0)
         return r;
