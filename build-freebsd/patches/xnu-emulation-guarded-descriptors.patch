@@ -1,0 +1,1061 @@
+diff --git a/darling/src/libsystem_kernel/emulation/CMakeLists.txt b/darling/src/libsystem_kernel/emulation/CMakeLists.txt
+--- a/darling/src/libsystem_kernel/emulation/CMakeLists.txt
++++ b/darling/src/libsystem_kernel/emulation/CMakeLists.txt
+@@ -34,6 +34,7 @@
+ 
+ set(common_sources
+ 	src/common/guarded/table.c
++	src/common/guarded/guest.c
+ 	src/common/base.c
+ 	src/common/simple.c
+ )
+@@ -131,6 +132,7 @@
+ 	src/xnu_syscall/bsd/impl/fcntl/fcntl.c
+ 	src/xnu_syscall/bsd/impl/fcntl/open.c
+ 	src/xnu_syscall/bsd/impl/fcntl/openat.c
++	src/xnu_syscall/bsd/impl/guarded/change_fdguard_np.c
+ 	src/xnu_syscall/bsd/impl/guarded/guarded_close_np.c
+ 	src/xnu_syscall/bsd/impl/guarded/guarded_kqueue_np.c
+ 	src/xnu_syscall/bsd/impl/guarded/guarded_open_np.c
+diff --git a/darling/src/libsystem_kernel/emulation/include/common/guarded/guest.h b/darling/src/libsystem_kernel/emulation/include/common/guarded/guest.h
+new file mode 100644
+--- /dev/null
++++ b/darling/src/libsystem_kernel/emulation/include/common/guarded/guest.h
+@@ -0,0 +1,69 @@
++#ifndef _DARLING_EMULATION_COMMON_GUARDED_GUEST_H_
++#define _DARLING_EMULATION_COMMON_GUARDED_GUEST_H_
++
++#include <stddef.h>
++#include <stdint.h>
++
++/*
++ * Guards a guest puts on its own descriptors (XNU bsd/kern/kern_guarded.c).
++ * They are kept apart from table.h: that table protects the descriptors of the
++ * emulation itself and lets a close of one pass silently, while a guest guard
++ * carries a 64-bit identifier and a violation of it is fatal.
++ */
++
++// guard attributes, the values of XNU <sys/guarded.h>
++#define GUEST_GUARD_CLOSE       (1u << 0)
++#define GUEST_GUARD_DUP         (1u << 1)
++#define GUEST_GUARD_SOCKET_IPC  (1u << 2)
++#define GUEST_GUARD_FILEPORT    (1u << 3)
++#define GUEST_GUARD_WRITE       (1u << 4)
++#define GUEST_GUARD_ALL         0x1fu
++
++// what was attempted, the EXC_GUARD flavors of XNU
++#define GUEST_GUARD_EXC_CLOSE       (1u << 0)
++#define GUEST_GUARD_EXC_DUP         (1u << 1)
++#define GUEST_GUARD_EXC_NOCLOEXEC   (1u << 2)
++#define GUEST_GUARD_EXC_SOCKET_IPC  (1u << 3)
++#define GUEST_GUARD_EXC_FILEPORT    (1u << 4)
++#define GUEST_GUARD_EXC_WRITE       (1u << 6)
++
++/*
++ * All functions that return long give 0 (or a descriptor) on success and a
++ * negative BSD errno on failure. The dyld variant keeps no table: every check
++ * passes and the guarded calls fail with ENOSYS.
++ */
++
++// the arguments that guarded_open_np and guarded_kqueue_np check before they create anything
++long guest_guard_validate(const uint64_t* guardid, unsigned int attrs);
++
++// guards a descriptor that was just created; closes it when that is impossible
++long guest_guard_adopt(int fd, uint64_t guard, unsigned int attrs, int is_kqueue);
++
++// change_fdguard_np: put, replace or remove a guard
++long guest_guard_change(int fd, const uint64_t* guard, unsigned int guardflags,
++	const uint64_t* nguard, unsigned int nguardflags, int* fdflagsp);
++
++// takes the guard off for guarded_close_np: the identifier has to match
++long guest_guard_release(int fd, uint64_t guard);
++
++// 1 when the descriptor carries at least one of attrs
++int guest_guard_holds(int fd, unsigned int attrs);
++
++// logs the violation and kills the process, as XNU does for a descriptor guard
++long guest_guard_violation(int fd, unsigned int flavor);
++
++// a violation of this flavor when the descriptor carries one of attrs
++long guest_guard_deny(int fd, unsigned int attrs, unsigned int flavor);
++
++// the same for every descriptor that an SCM_RIGHTS message would send away
++long guest_guard_deny_rights(const void* control, size_t length);
++
++// close(2): a violation under GUARD_CLOSE, otherwise the guard goes with the descriptor
++long guest_guard_close(int fd);
++
++// the descriptor number is being closed or replaced
++void guest_guard_forget(int fd);
++
++void guest_guard_postfork_child(void);
++
++#endif // _DARLING_EMULATION_COMMON_GUARDED_GUEST_H_
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/guarded/change_fdguard_np.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/guarded/change_fdguard_np.h
+new file mode 100644
+--- /dev/null
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/guarded/change_fdguard_np.h
+@@ -0,0 +1,9 @@
++#ifndef LINUX_CHANGE_FDGUARD_H
++#define LINUX_CHANGE_FDGUARD_H
++
++#include <stdint.h>
++
++long sys_change_fdguard_np(int fd, const uint64_t* guard, unsigned int guardflags,
++	const uint64_t* nguard, unsigned int nguardflags, int* fdflagsp);
++
++#endif // LINUX_CHANGE_FDGUARD_H
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/guarded/guarded_close_np.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/guarded/guarded_close_np.h
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/guarded/guarded_close_np.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/guarded/guarded_close_np.h
+@@ -3,6 +3,6 @@
+ 
+ #include <stdint.h>
+ 
+-long sys_guarded_close_np(int fd, uint64_t* guardid);
++long sys_guarded_close_np(int fd, const uint64_t* guardid);
+ 
+ #endif // LINUX_GUARDED_CLOSE_H
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/guarded/guarded_kqueue_np.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/guarded/guarded_kqueue_np.h
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/guarded/guarded_kqueue_np.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/guarded/guarded_kqueue_np.h
+@@ -3,6 +3,6 @@
+ 
+ #include <stdint.h>
+ 
+-long sys_guarded_kqueue_np(uint64_t* guardid, unsigned guardflags);
++long sys_guarded_kqueue_np(const uint64_t* guardid, unsigned int guardflags);
+ 
+ #endif // LINUX_GUARDED_KQUEUE_H
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/guarded/guarded_open_np.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/guarded/guarded_open_np.h
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/guarded/guarded_open_np.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/guarded/guarded_open_np.h
+@@ -3,6 +3,6 @@
+ 
+ #include <stdint.h>
+ 
+-long sys_guarded_open_np(const char* filename, uint64_t* guardid, unsigned int guardflags, int flags, unsigned int mode);
++long sys_guarded_open_np(const char* filename, const uint64_t* guardid, unsigned int guardflags, int flags, unsigned int mode);
+ 
+ #endif // LINUX_GUARDED_OPEN_H
+diff --git a/darling/src/libsystem_kernel/emulation/src/common/guarded/guest.c b/darling/src/libsystem_kernel/emulation/src/common/guarded/guest.c
+new file mode 100644
+--- /dev/null
++++ b/darling/src/libsystem_kernel/emulation/src/common/guarded/guest.c
+@@ -0,0 +1,421 @@
++#include <darling/emulation/common/guarded/guest.h>
++
++#include <sys/errno.h>
++
++#include <darling/emulation/common/base.h>
++#include <darling/emulation/common/simple.h>
++#include <darling/emulation/conversion/errno.h>
++#include <darling/emulation/conversion/fcntl/fcntl.h>
++#include <darling/emulation/conversion/network/getsockopt.h>
++#include <darling/emulation/conversion/network/recvmsg.h>
++#include <darling/emulation/conversion/signal/duct_signals.h>
++#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++
++#include <libsimple/lock.h>
++
++// SCM_RIGHTS has the same number on both sides
++#define GUEST_SCM_RIGHTS 1
++
++#ifndef VARIANT_DYLD
++
++// descriptors that are guarded or close on fork at one time
++#define GUEST_GUARD_MAX_ENTRIES 4096
++// descriptors below this number have a bit that says whether the table knows them
++#define GUEST_GUARD_MAPPED_FDS 65536
++
++// descriptor flags, the values of XNU <sys/fcntl.h>
++#define BSD_FD_CLOEXEC 1
++#define BSD_FD_CLOFORK 2
++#define LINUX_FD_CLOEXEC_BIT 1
++
++struct guest_guard_entry {
++	uint64_t guard;
++	int fd;
++	uint8_t attrs;     // 0: not guarded, only close-on-fork is remembered
++	uint8_t clofork;
++	uint8_t is_kqueue;
++};
++
++/* START_GUEST_GUARD_TABLE */
++static struct guest_guard_entry entries[GUEST_GUARD_MAX_ENTRIES];
++static int entry_count;
++static uint32_t known[GUEST_GUARD_MAPPED_FDS / 32];
++static int unmapped_count; // entries for descriptors above the map
++static libsimple_lock_t guest_guard_lock = LIBSIMPLE_LOCK_INITIALIZER;
++
++// close(2) and write(2) are async-signal-safe: an unguarded descriptor must not take the lock
++static int may_be_known(int fd)
++{
++	if (fd < 0)
++		return 0;
++	if (fd < GUEST_GUARD_MAPPED_FDS)
++		return (__atomic_load_n(&known[fd / 32], __ATOMIC_ACQUIRE) >> (fd % 32)) & 1;
++	return __atomic_load_n(&unmapped_count, __ATOMIC_ACQUIRE) != 0;
++}
++
++static struct guest_guard_entry* find_locked(int fd)
++{
++	for (int i = 0; i < entry_count; ++i)
++	{
++		if (entries[i].fd == fd)
++			return &entries[i];
++	}
++	return NULL;
++}
++
++static struct guest_guard_entry* insert_locked(int fd)
++{
++	struct guest_guard_entry* entry = find_locked(fd);
++
++	if (entry == NULL)
++	{
++		if (entry_count == GUEST_GUARD_MAX_ENTRIES)
++			return NULL;
++		entry = &entries[entry_count++];
++		entry->fd = fd;
++		if (fd < GUEST_GUARD_MAPPED_FDS)
++			__atomic_or_fetch(&known[fd / 32], 1u << (fd % 32), __ATOMIC_RELEASE);
++		else
++			__atomic_add_fetch(&unmapped_count, 1, __ATOMIC_RELEASE);
++	}
++
++	entry->guard = 0;
++	entry->attrs = 0;
++	entry->clofork = 0;
++	entry->is_kqueue = 0;
++	return entry;
++}
++
++static void remove_locked(struct guest_guard_entry* entry)
++{
++	int fd = entry->fd;
++
++	if (fd < GUEST_GUARD_MAPPED_FDS)
++		__atomic_and_fetch(&known[fd / 32], ~(1u << (fd % 32)), __ATOMIC_RELEASE);
++	else
++		__atomic_sub_fetch(&unmapped_count, 1, __ATOMIC_RELEASE);
++
++	*entry = entries[entry_count - 1];
++	--entry_count;
++}
++/* END_GUEST_GUARD_TABLE */
++
++static int host_fcntl(int fd, int cmd, long arg)
++{
++#ifdef __NR_fcntl64
++	int ret = LINUX_SYSCALL(__NR_fcntl64, fd, cmd, arg);
++#else
++	int ret = LINUX_SYSCALL(__NR_fcntl, fd, cmd, arg);
++#endif
++	if (ret < 0)
++		return errno_linux_to_bsd(ret);
++	return ret;
++}
++
++#endif // !VARIANT_DYLD
++
++long guest_guard_validate(const uint64_t* guardid, unsigned int attrs)
++{
++	// GUARD_DUP is mandatory: a duplicate would be the same file without the guard
++	if ((attrs & GUEST_GUARD_DUP) == 0 || (attrs & ~GUEST_GUARD_ALL) != 0)
++		return -EINVAL;
++	if (guardid == NULL)
++		return -EFAULT;
++	if (*guardid == 0)
++		return -EINVAL;
++	return 0;
++}
++
++long guest_guard_adopt(int fd, uint64_t guard, unsigned int attrs, int is_kqueue)
++{
++#ifdef VARIANT_DYLD
++	return -ENOSYS;
++#else
++	libsimple_lock_lock(&guest_guard_lock);
++
++	struct guest_guard_entry* entry = insert_locked(fd);
++	if (entry != NULL)
++	{
++		entry->guard = guard;
++		entry->attrs = attrs;
++		entry->clofork = 1; // XNU opens guarded descriptors close-on-fork
++		entry->is_kqueue = is_kqueue;
++	}
++
++	libsimple_lock_unlock(&guest_guard_lock);
++
++	if (entry == NULL)
++	{
++		LINUX_SYSCALL1(__NR_close, fd);
++		return -ENOMEM;
++	}
++
++	host_fcntl(fd, LINUX_F_SETFD, LINUX_FD_CLOEXEC_BIT);
++	return fd;
++#endif
++}
++
++long guest_guard_change(int fd, const uint64_t* guard, unsigned int guardflags,
++	const uint64_t* nguard, unsigned int nguardflags, int* fdflagsp)
++{
++#ifdef VARIANT_DYLD
++	return -ENOSYS;
++#else
++	// everything is read before *fdflagsp, which is both input and output, is written
++	uint64_t oldg = guard != NULL ? *guard : 0;
++	uint64_t newg = nguard != NULL ? *nguard : 0;
++	int nfdflags = fdflagsp != NULL ? *fdflagsp : 0;
++	long ret = 0;
++
++	/* START_CHANGE_FDGUARD */
++	libsimple_lock_lock(&guest_guard_lock);
++
++	int host_flags = host_fcntl(fd, LINUX_F_GETFD, 0);
++	if (host_flags < 0)
++	{
++		ret = host_flags;
++		goto out;
++	}
++
++	struct guest_guard_entry* entry = find_locked(fd);
++	int guarded = entry != NULL && entry->attrs != 0;
++
++	if (fdflagsp != NULL)
++	{
++		*fdflagsp = ((host_flags & LINUX_FD_CLOEXEC_BIT) ? BSD_FD_CLOEXEC : 0)
++			| ((entry != NULL && entry->clofork) ? BSD_FD_CLOFORK : 0);
++	}
++
++	if (guarded)
++	{
++		if (guard == NULL || guardflags == 0)
++			ret = -EINVAL;
++		else if (oldg == 0)
++			ret = -EPERM;
++	}
++	else if (guard != NULL || guardflags != 0)
++	{
++		ret = -EINVAL;
++	}
++	if (ret != 0)
++		goto out;
++
++	if (nguard != NULL)
++	{
++		if (newg == 0 || (nguardflags & GUEST_GUARD_DUP) == 0 || (nguardflags & ~GUEST_GUARD_ALL) != 0)
++		{
++			ret = -EINVAL;
++		}
++		else if (guarded)
++		{
++			// a mismatch is EPERM without an exception, as in XNU
++			if (oldg != entry->guard || guardflags != entry->attrs)
++			{
++				ret = -EPERM;
++				goto out;
++			}
++			if (entry->attrs & GUEST_GUARD_CLOSE)
++				entry->clofork = 0;
++			entry->guard = newg;
++			entry->attrs = nguardflags;
++			if ((nguardflags & GUEST_GUARD_CLOSE) || (nfdflags & BSD_FD_CLOFORK))
++				entry->clofork = 1;
++		}
++		else
++		{
++			int clofork = entry != NULL && entry->clofork;
++
++			if (entry == NULL)
++				entry = insert_locked(fd);
++			if (entry == NULL)
++			{
++				ret = -ENOMEM;
++				goto out;
++			}
++			entry->guard = newg;
++			entry->attrs = nguardflags;
++			entry->clofork = clofork || (nguardflags & GUEST_GUARD_CLOSE);
++			host_fcntl(fd, LINUX_F_SETFD, LINUX_FD_CLOEXEC_BIT);
++		}
++	}
++	else if (!guarded || nguardflags != 0)
++	{
++		ret = -EINVAL;
++	}
++	else if (oldg != entry->guard || guardflags != entry->attrs)
++	{
++		ret = -EPERM;
++	}
++	else
++	{
++		// removing the guard sets both descriptor flags from *fdflagsp, or clears them
++		host_fcntl(fd, LINUX_F_SETFD, (nfdflags & BSD_FD_CLOEXEC) ? LINUX_FD_CLOEXEC_BIT : 0);
++		if (nfdflags & BSD_FD_CLOFORK)
++		{
++			entry->guard = 0;
++			entry->attrs = 0;
++			entry->clofork = 1;
++		}
++		else
++		{
++			remove_locked(entry);
++		}
++	}
++
++out:
++	libsimple_lock_unlock(&guest_guard_lock);
++	/* END_CHANGE_FDGUARD */
++	return ret;
++#endif
++}
++
++long guest_guard_release(int fd, uint64_t guard)
++{
++#ifdef VARIANT_DYLD
++	return -ENOSYS;
++#else
++	long ret = 0;
++
++	libsimple_lock_lock(&guest_guard_lock);
++
++	struct guest_guard_entry* entry = find_locked(fd);
++	if (entry == NULL || entry->attrs == 0)
++	{
++		int host_flags = host_fcntl(fd, LINUX_F_GETFD, 0);
++		ret = host_flags < 0 ? host_flags : -EINVAL;
++	}
++	else if (entry->guard != guard)
++	{
++		ret = -EPERM;
++	}
++	else
++	{
++		remove_locked(entry);
++	}
++
++	libsimple_lock_unlock(&guest_guard_lock);
++
++	return ret;
++#endif
++}
++
++int guest_guard_holds(int fd, unsigned int attrs)
++{
++#ifdef VARIANT_DYLD
++	return 0;
++#else
++	if (!may_be_known(fd))
++		return 0;
++
++	libsimple_lock_lock(&guest_guard_lock);
++	struct guest_guard_entry* entry = find_locked(fd);
++	int holds = entry != NULL && (entry->attrs & attrs) != 0;
++	libsimple_lock_unlock(&guest_guard_lock);
++
++	return holds;
++#endif
++}
++
++long guest_guard_violation(int fd, unsigned int flavor)
++{
++#ifndef VARIANT_DYLD
++	// XNU raises EXC_GUARD and then sends SIGKILL, whatever the flavor of the violation
++	__simple_kprintf("EXC_GUARD: guarded fd %d violated, flavor %u: killing the process", fd, flavor);
++	__simple_fprintf(2, "EXC_GUARD: guarded fd %d violated, flavor %u: killing the process\n", fd, flavor);
++	LINUX_SYSCALL(__NR_kill, LINUX_SYSCALL0(__NR_getpid), LINUX_SIGKILL);
++#endif
++	return -EPERM;
++}
++
++long guest_guard_deny(int fd, unsigned int attrs, unsigned int flavor)
++{
++	if (!guest_guard_holds(fd, attrs))
++		return 0;
++	return guest_guard_violation(fd, flavor);
++}
++
++long guest_guard_deny_rights(const void* control, size_t length)
++{
++	size_t position = 0;
++
++	while (control != NULL && position + sizeof(struct bsd_cmsghdr) <= length)
++	{
++		const struct bsd_cmsghdr* header = (const struct bsd_cmsghdr*)((const char*)control + position);
++
++		// a malformed header is left to the conversion of the message
++		if (header->cmsg_len < sizeof(struct bsd_cmsghdr) || header->cmsg_len > length - position)
++			break;
++
++		if (header->cmsg_level == BSD_SOL_SOCKET && header->cmsg_type == GUEST_SCM_RIGHTS)
++		{
++			const int* fds = (const int*)header->cmsg_data;
++			size_t count = (header->cmsg_len - sizeof(struct bsd_cmsghdr)) / sizeof(int);
++
++			for (size_t i = 0; i < count; ++i)
++			{
++				long ret = guest_guard_deny(fds[i], GUEST_GUARD_SOCKET_IPC, GUEST_GUARD_EXC_SOCKET_IPC);
++				if (ret < 0)
++					return ret;
++			}
++		}
++
++		position += BSD_CMSG_ALIGN(header->cmsg_len);
++	}
++
++	return 0;
++}
++
++long guest_guard_close(int fd)
++{
++#ifndef VARIANT_DYLD
++	if (!may_be_known(fd))
++		return 0;
++
++	libsimple_lock_lock(&guest_guard_lock);
++	struct guest_guard_entry* entry = find_locked(fd);
++	int violation = entry != NULL && (entry->attrs & GUEST_GUARD_CLOSE) != 0;
++	if (entry != NULL && !violation)
++		remove_locked(entry);
++	libsimple_lock_unlock(&guest_guard_lock);
++
++	if (violation)
++		return guest_guard_violation(fd, GUEST_GUARD_EXC_CLOSE);
++#endif
++	return 0;
++}
++
++void guest_guard_forget(int fd)
++{
++#ifndef VARIANT_DYLD
++	if (!may_be_known(fd))
++		return;
++
++	libsimple_lock_lock(&guest_guard_lock);
++	struct guest_guard_entry* entry = find_locked(fd);
++	if (entry != NULL)
++		remove_locked(entry);
++	libsimple_lock_unlock(&guest_guard_lock);
++#endif
++}
++
++void guest_guard_postfork_child(void)
++{
++#ifndef VARIANT_DYLD
++	// another thread of the parent may have held the lock
++	libsimple_lock_init(&guest_guard_lock);
++
++	for (int i = 0; i < entry_count;)
++	{
++		if (!entries[i].clofork)
++		{
++			++i;
++			continue;
++		}
++		// libkqueue closes its own descriptors in the child (kqueue_atfork): closing
++		// one here would free the number for reuse before that second close
++		if (!entries[i].is_kqueue)
++			LINUX_SYSCALL1(__NR_close, entries[i].fd);
++		remove_locked(&entries[i]);
++	}
++#endif
++}
+diff --git a/darling/src/libsystem_kernel/emulation/src/common/guarded/table.c b/darling/src/libsystem_kernel/emulation/src/common/guarded/table.c
+--- a/darling/src/libsystem_kernel/emulation/src/common/guarded/table.c
++++ b/darling/src/libsystem_kernel/emulation/src/common/guarded/table.c
+@@ -1,4 +1,5 @@
+ #include <darling/emulation/common/guarded/table.h>
++#include <darling/emulation/common/guarded/guest.h>
+ 
+ #include <libsimple/lock.h>
+ #include <stddef.h>
+@@ -200,6 +201,9 @@
+ 	// after forking, the lock is invalid in the child; let's reinitialize it
+ 	libsimple_lock_init(&guard_table_lock);
+ 
++	// the guest's own guards: its lock is stale too, and guarded descriptors may close on fork
++	guest_guard_postfork_child();
++
+ 	// now let's close any descriptors marked as close-on-fork
+ 	for (size_t i = 0; i < MAX_GUARD_COUNT; ++i) {
+ 		guard_entry_t* entry = &guard_table[i];
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
+@@ -22,6 +22,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/fcntl.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/openat.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/guarded/change_fdguard_np.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/guarded/guarded_close_np.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/guarded/guarded_kqueue_np.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/guarded/guarded_open_np.h>
+@@ -463,6 +464,7 @@
+ 	[441] = sys_guarded_open_np,
+ 	[442] = sys_guarded_close_np,
+ 	[443] = sys_guarded_kqueue_np,
++	[444] = sys_change_fdguard_np,
+ 	[461] = sys_getattrlistbulk,
+ 	[462] = sys_clonefileat,
+ 	[463] = sys_openat,
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/pthread_fchdir.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/pthread_fchdir.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/pthread_fchdir.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/pthread_fchdir.c
+@@ -5,11 +5,11 @@
+ 
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
++#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/other/mach/lkm.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/fcntl.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
+-#include <darling/emulation/xnu_syscall/bsd/impl/unistd/dup.h>
+ #include <darling/emulation/common/bsdthread/per_thread_wd.h>
+ 
+ long sys_pthread_fchdir(int newfd)
+@@ -23,9 +23,11 @@
+ 		newfd = LINUX_AT_FDCWD; // return to per-process wd
+ 	else
+ 	{
+-		newfd = sys_dup(newfd);
++		// the host call: XNU takes the directory without duplicating a descriptor,
++		// so a guard with GUARD_DUP has no say here
++		newfd = LINUX_SYSCALL1(__NR_dup, newfd);
+ 		if (newfd < 0)
+-			return newfd;
++			return errno_linux_to_bsd(newfd);
+ 		sys_fcntl(newfd, F_SETFD, FD_CLOEXEC);
+ 	}
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/fcntl/fcntl.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/fcntl/fcntl.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/fcntl/fcntl.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/fcntl/fcntl.c
+@@ -6,6 +6,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/common/simple.h>
++#include <darling/emulation/common/guarded/guest.h>
+ #include <darling/emulation/conversion/fcntl/fcntl.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+@@ -80,9 +81,22 @@
+ 	{
+ 		case F_CHECK_LV:
+ 			return 0;
++		case F_DUPFD:
++		case F_DUPFD_CLOEXEC:
++			ret = guest_guard_deny(fd, GUEST_GUARD_DUP, GUEST_GUARD_EXC_DUP);
++			if (ret < 0)
++				return ret;
++			break;
+ 		case F_SETFD:
+ 			if (arg & ~FD_CLOEXEC)
+ 				return -EINVAL;
++			// a guarded descriptor stays close-on-exec
++			if (!(arg & FD_CLOEXEC))
++			{
++				ret = guest_guard_deny(fd, GUEST_GUARD_ALL, GUEST_GUARD_EXC_NOCLOEXEC);
++				if (ret < 0)
++					return ret;
++			}
+ 			break;
+ 		case F_SETFL:
+ 			arg = oflags_bsd_to_linux(arg);
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/guarded/change_fdguard_np.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/guarded/change_fdguard_np.c
+new file mode 100644
+--- /dev/null
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/guarded/change_fdguard_np.c
+@@ -0,0 +1,9 @@
++#include <darling/emulation/xnu_syscall/bsd/impl/guarded/change_fdguard_np.h>
++
++#include <darling/emulation/common/guarded/guest.h>
++
++long sys_change_fdguard_np(int fd, const uint64_t* guard, unsigned int guardflags,
++	const uint64_t* nguard, unsigned int nguardflags, int* fdflagsp)
++{
++	return guest_guard_change(fd, guard, guardflags, nguard, nguardflags, fdflagsp);
++}
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/guarded/guarded_close_np.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/guarded/guarded_close_np.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/guarded/guarded_close_np.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/guarded/guarded_close_np.c
+@@ -1,12 +1,18 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/guarded/guarded_close_np.h>
+ 
+-#include <darling/emulation/common/base.h>
+-#include <darling/emulation/conversion/errno.h>
+-#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++#include <sys/errno.h>
++
++#include <darling/emulation/common/guarded/guest.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
+ 
+-long sys_guarded_close_np(int fd, uint64_t* guardid)
++long sys_guarded_close_np(int fd, const uint64_t* guardid)
+ {
+-	*guardid = 0;
+-	return sys_close(fd);
++	if (guardid == NULL)
++		return -EFAULT;
++
++	long ret = guest_guard_release(fd, *guardid);
++	if (ret < 0)
++		return ret;
++
++	return sys_close_nocancel(fd);
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/guarded/guarded_kqueue_np.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/guarded/guarded_kqueue_np.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/guarded/guarded_kqueue_np.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/guarded/guarded_kqueue_np.c
+@@ -1,12 +1,23 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/guarded/guarded_kqueue_np.h>
+ 
+-#include <darling/emulation/common/base.h>
+-#include <darling/emulation/conversion/errno.h>
+-#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++#include <sys/errno.h>
++
++#include <darling/emulation/common/guarded/guest.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/kqueue/kqueue.h>
+ 
+-long sys_guarded_kqueue_np(uint64_t* guardid, unsigned guardflags)
++long sys_guarded_kqueue_np(const uint64_t* guardid, unsigned int guardflags)
+ {
+-	*guardid = 0;
+-	return sys_kqueue();
++#ifdef VARIANT_DYLD
++	return -ENOSYS;
++#else
++	long ret = guest_guard_validate(guardid, guardflags);
++	if (ret < 0)
++		return ret;
++
++	ret = sys_kqueue();
++	if (ret < 0)
++		return ret;
++
++	return guest_guard_adopt(ret, *guardid, guardflags, 1);
++#endif
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/guarded/guarded_open_np.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/guarded/guarded_open_np.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/guarded/guarded_open_np.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/guarded/guarded_open_np.c
+@@ -1,12 +1,28 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/guarded/guarded_open_np.h>
+ 
+-#include <darling/emulation/common/base.h>
+-#include <darling/emulation/conversion/errno.h>
+-#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++#include <sys/errno.h>
++
++#include <darling/emulation/common/guarded/guest.h>
++#include <darling/emulation/conversion/fcntl/open.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
+ 
+-long sys_guarded_open_np(const char* filename, uint64_t* guardid, unsigned int guardflags, int flags, unsigned int mode)
++long sys_guarded_open_np(const char* filename, const uint64_t* guardid, unsigned int guardflags, int flags, unsigned int mode)
+ {
+-	*guardid = 0;
+-	return sys_open(filename, flags, mode);
++#ifdef VARIANT_DYLD
++	return -ENOSYS;
++#else
++	// a guarded descriptor must not survive exec
++	if ((flags & BSD_O_CLOEXEC) == 0)
++		return -EINVAL;
++
++	long ret = guest_guard_validate(guardid, guardflags);
++	if (ret < 0)
++		return ret;
++
++	ret = sys_open(filename, flags, mode);
++	if (ret < 0)
++		return ret;
++
++	return guest_guard_adopt(ret, *guardid, guardflags, 0);
++#endif
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/fileport_makeport.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/fileport_makeport.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/fileport_makeport.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/fileport_makeport.c
+@@ -1,6 +1,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/fileport_makeport.h>
+ 
+ #include <darling/emulation/common/base.h>
++#include <darling/emulation/common/guarded/guest.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/other/mach/lkm.h>
+@@ -9,6 +10,10 @@
+ {
+ 	struct fileport_makeport_args args;
+ 
++	long denied = guest_guard_deny(fd, GUEST_GUARD_FILEPORT, GUEST_GUARD_EXC_FILEPORT);
++	if (denied < 0)
++		return denied;
++
+ 	args.fd = fd;
+ 	args.port_out = 0;
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/sendmsg.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/sendmsg.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/sendmsg.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/sendmsg.c
+@@ -3,6 +3,7 @@
+ #include <stddef.h>
+ 
+ #include <darling/emulation/common/base.h>
++#include <darling/emulation/common/guarded/guest.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/conversion/network/duct.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+@@ -75,6 +76,17 @@
+ 
+ 	lmsg.msg_flags = 0; // ignored
+ 
++	/* START_SENDMSG_GUARDED_RIGHTS */
++	// a descriptor under GUARD_SOCKET_IPC may not travel in SCM_RIGHTS
++	ret = guest_guard_deny_rights(msg->msg_control, msg->msg_controllen);
++	if (ret < 0)
++	{
++		if (lchdr != NULL)
++			free(lchdr);
++		return ret;
++	}
++	/* END_SENDMSG_GUARDED_RIGHTS */
++
+ 	linux_flags = msgflags_bsd_to_linux(flags);
+ 
+ #ifdef __NR_socketcall
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
+@@ -29,6 +29,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/signal/sigprocmask.h>
+ #include <darling/emulation/other/mach/lkm.h>
+ #include <darling/emulation/common/simple.h>
++#include <darling/emulation/common/guarded/guest.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/process/fork.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/chdir.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/fchdir.h>
+@@ -262,6 +263,12 @@
+ 				{
+ 					case XNU_PSFA_CLOSE:
+ 						//__simple_kprintf("closing %d\n", act->psfaa_filedes);
++						// XNU closes through close(2): GUARD_CLOSE fails the spawn
++						if (guest_guard_holds(act->psfaa_filedes, GUEST_GUARD_CLOSE))
++						{
++							ret = -EPERM;
++							goto fail;
++						}
+ 						ret = close_internal(act->psfaa_filedes);
+ 						if (ret != 0)
+ 							goto fail;
+@@ -269,6 +276,15 @@
+ 
+ 					case XNU_PSFA_DUP2:
+ 						//__simple_kprintf("duping %d to %d\n", act->psfaa_filedes, act->psfaa_dup2args.psfad_newfiledes);
++						// a violation here would kill the half-built child and the caller would
++						// take the spawn for a success: the spawn fails instead
++						if (guest_guard_holds(act->psfaa_filedes, GUEST_GUARD_DUP)
++								|| (act->psfaa_filedes != act->psfaa_dup2args.psfad_newfiledes
++									&& guest_guard_holds(act->psfaa_dup2args.psfad_newfiledes, GUEST_GUARD_CLOSE)))
++						{
++							ret = -EPERM;
++							goto fail;
++						}
+ 						ret = sys_dup2(act->psfaa_filedes, act->psfaa_dup2args.psfad_newfiledes);
+ 						if (ret < 0)
+ 							goto fail;
+@@ -287,6 +303,12 @@
+ 					case XNU_PSFA_OPEN:
+ 					{
+ 						//__simple_kprintf("opening %s to %d\n", act->psfaa_openargs.psfao_path, act->psfaa_filedes);
++						// for the same reason as with dup2: the target may not be replaced
++						if (guest_guard_holds(act->psfaa_filedes, GUEST_GUARD_CLOSE))
++						{
++							ret = -EPERM;
++							goto fail;
++						}
+ 						ret = sys_open(act->psfaa_openargs.psfao_path,
+ 								act->psfaa_openargs.psfao_oflag, act->psfaa_openargs.psfao_mode);
+ 						if (ret < 0)
+@@ -325,6 +347,12 @@
+ 					// unset CLOEXEC on this fd
+ 					case XNU_PSFA_INHERIT: {
+ 						//__simple_kprintf("inheriting %d\n", act->psfaa_filedes);
++						// XNU refuses to inherit a guarded descriptor
++						if (guest_guard_holds(act->psfaa_filedes, GUEST_GUARD_ALL))
++						{
++							ret = -EPERM;
++							goto fail;
++						}
+ 						ret = sys_fcntl(act->psfaa_filedes, F_GETFD, 0);
+ 						if (ret < 0) {
+ 							goto fail;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/close.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/close.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/close.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/close.c
+@@ -6,6 +6,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+ #include <darling/emulation/other/mach/lkm.h>
+ #include <darling/emulation/common/simple.h>
++#include <darling/emulation/common/guarded/guest.h>
+ #include <darling/emulation/common/guarded/table.h>
+ 
+ __attribute__((weak))
+@@ -33,6 +34,11 @@
+ 		return 0;
+ 	}
+ 
++	// GUARD_CLOSE forbids this; without it the guard goes away with the descriptor
++	ret = guest_guard_close(fd);
++	if (ret < 0)
++		return ret;
++
+ 	if (kqueue_close(fd)) {
+ 		// this FD belongs to libkqueue and it will take care of closing it
+ 		return 0;
+@@ -51,6 +57,9 @@
+ {
+ 	int ret;
+ 
++	// the number becomes free: no guard may stay behind for its next owner
++	guest_guard_forget(fd);
++
+ 	ret = LINUX_SYSCALL1(__NR_close, fd);
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/dup2.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/dup2.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/dup2.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/dup2.c
+@@ -7,6 +7,8 @@
+ #include <darling/emulation/other/mach/lkm.h>
+ #include <darling/emulation/common/simple.h>
+ #include <darling/emulation/common/guarded/table.h>
++#include <darling/emulation/common/guarded/guest.h>
++#include <darling/emulation/conversion/fcntl/fcntl.h>
+ 
+ extern void kqueue_dup(int oldfd, int newfd);
+ 
+@@ -19,6 +21,16 @@
+ 		__simple_abort_note("dup2_guarded_fd", fd_to);
+ 	}
+ 
++	/* START_DUP2_GUEST_GUARD */
++	ret = guest_guard_deny(fd_from, GUEST_GUARD_DUP, GUEST_GUARD_EXC_DUP);
++	if (ret < 0)
++		return ret;
++	// XNU looks at the target after the source is found good, and not when they are one
++	if (fd_to != fd_from && guest_guard_holds(fd_to, GUEST_GUARD_CLOSE)
++			&& LINUX_SYSCALL(__NR_fcntl, fd_from, LINUX_F_GETFD) >= 0)
++		return guest_guard_violation(fd_to, GUEST_GUARD_EXC_CLOSE);
++	/* END_DUP2_GUEST_GUARD */
++
+ 	#if defined(__NR_dup2)
+ 		ret = LINUX_SYSCALL2(__NR_dup2, fd_from, fd_to);
+ 	#else		
+@@ -32,7 +44,12 @@
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);
+ 	else
++	{
++		// what stood at the target is gone, its guard with it
++		if (fd_to != fd_from)
++			guest_guard_forget(fd_to);
+ 		kqueue_dup(fd_from, fd_to);
++	}
+ 
+ 	return ret;
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/dup.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/dup.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/dup.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/dup.c
+@@ -1,6 +1,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/dup.h>
+ 
+ #include <darling/emulation/common/base.h>
++#include <darling/emulation/common/guarded/guest.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ 
+@@ -12,6 +13,10 @@
+ {
+ 	int ret;
+ 
++	ret = guest_guard_deny(fd, GUEST_GUARD_DUP, GUEST_GUARD_EXC_DUP);
++	if (ret < 0)
++		return ret;
++
+ 	ret = LINUX_SYSCALL1(__NR_dup, fd);
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/pwrite.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/pwrite.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/pwrite.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/pwrite.c
+@@ -1,6 +1,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/pwrite.h>
+ 
+ #include <darling/emulation/common/base.h>
++#include <darling/emulation/common/guarded/guest.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+@@ -15,6 +16,10 @@
+ {
+ 	int ret;
+ 
++	ret = guest_guard_deny(fd, GUEST_GUARD_WRITE, GUEST_GUARD_EXC_WRITE);
++	if (ret < 0)
++		return ret;
++
+ 	ret = LINUX_SYSCALL(__NR_pwrite64, fd, mem, len, LL_ARG(ofs));
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/write.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/write.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/write.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/write.c
+@@ -1,6 +1,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/write.h>
+ 
+ #include <darling/emulation/common/base.h>
++#include <darling/emulation/common/guarded/guest.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+@@ -22,6 +23,10 @@
+ {
+ 	int ret;
+ 
++	ret = guest_guard_deny(fd, GUEST_GUARD_WRITE, GUEST_GUARD_EXC_WRITE);
++	if (ret < 0)
++		return ret;
++
+ 	ret = LINUX_SYSCALL3(__NR_write, fd, mem, len);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/writev.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/writev.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/writev.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/writev.c
+@@ -1,6 +1,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/writev.h>
+ 
+ #include <darling/emulation/common/base.h>
++#include <darling/emulation/common/guarded/guest.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+@@ -15,6 +16,10 @@
+ {
+ 	int ret;
+ 
++	ret = guest_guard_deny(fd, GUEST_GUARD_WRITE, GUEST_GUARD_EXC_WRITE);
++	if (ret < 0)
++		return ret;
++
+ 	ret = LINUX_SYSCALL3(__NR_writev, fd, iovp, len);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);

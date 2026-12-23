@@ -342,3 +342,6 @@ cocotron cocotron-window-context-surface-release.patch
 # trap signalled pid 0, so one process that trapped killed or stopped its whole process group. Each now signals the
 # calling thread, and the process where the host has no thread-directed send.
 xnu xnu-emulation-signal-self-only.patch
+# xnu-emulation-guarded-descriptors.patch: change_fdguard_np was missing and the guarded calls kept no guard and wrote into
+# the caller's identifier; Chromium's network process died on its first UDP socket.
+xnu xnu-emulation-guarded-descriptors.patch
