@@ -514,6 +514,12 @@ done
 if [ "$sd" = 0 ]; then echo "STAGED-DRIFT pass files=0"; else echo "STAGED-DRIFT fail files=$sd in:$sdf"; echo "STAGECHK FAIL staged-drift=FAIL"; stage_fail; fi
 # darling.toml vs its generated files (gen-from-schema.py --check): one line SCHEMA-DRIFT pass|FAIL; FAIL fails the gate.
 python3 "$HERE/gen-from-schema.py" --check --out "$DARLING_BUILD_DIR" || { echo "STAGECHK FAIL schema-drift=FAIL"; stage_fail; }
+# START_SYSCALL_ARG_WIDTH
+# A handler must take every argument XNU's prototype gives, at its width: an int where XNU has a 64-bit size
+# cuts it without a word (syscall-arg-width-check.py, sources only): one line ARG-WIDTH pass|FAIL; FAIL fails the gate.
+python3 "$HERE/syscall-arg-width-check.py" --selftest && python3 "$HERE/syscall-arg-width-check.py" --xnu "$SRCD/src/external/xnu" \
+	|| { echo "STAGECHK FAIL syscall-arg-width=FAIL"; stage_fail; }
+# END_SYSCALL_ARG_WIDTH
 # START_LINUX_SYSCALLS
 # Every Linux syscall number the guest library can issue is dispatched by mldr or listed with a reason
 # (linux-syscall-coverage.py --check, sources only): one line LINUX-SYSCALLS pass|FAIL; FAIL fails the gate.
