@@ -465,3 +465,5 @@ xnu xnu-emulation-kevent-qos-stack.patch
 cocotron cocotron-onyx2d-font-data-and-queries.patch
 # cocotron-coregraphics-font-data-and-glyph-positions.patch: font data was refused and positioned glyphs were not drawn.
 cocotron cocotron-coregraphics-font-data-and-glyph-positions.patch
+# getdirentries and getdirentries64 without room for one record are EINVAL, not the end of the directory
+xnu xnu-emulation-getdirentries-no-room.patch

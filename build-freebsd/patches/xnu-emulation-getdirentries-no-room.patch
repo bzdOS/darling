@@ -1,0 +1,32 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/dirent/getdirentries.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/dirent/getdirentries.c
+index c898e0c..9917d05 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/dirent/getdirentries.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/dirent/getdirentries.c
+@@ -81,9 +81,12 @@ long sys_getdirentries(int fd, char* ibuf, unsigned int len, long* basep)
+ 		bpos += l64->d_reclen;
+ 	}
+ 
+-	// zero would read as the end of the directory
+-	if (opos == 0 && ret > 0)
++	/* START_GETDIRENTRIES_NO_ROOM */
++	// zero would read as the end of the directory. With no room even for "." the host
++	// is given an empty buffer and answers with that zero itself
++	if (opos == 0 && (ret > 0 || max_entry_count == 0))
+ 		return -EINVAL;
++	/* END_GETDIRENTRIES_NO_ROOM */
+ 
+ 	return opos;
+ }
+@@ -144,8 +147,11 @@ long sys_getdirentries64(int fd, char* ibuf, unsigned int len, long* basep)
+ 	}
+ 	*/
+ 
+-	if (opos == 0 && ret > 0)
++	/* START_GETDIRENTRIES64_NO_ROOM */
++	// as above
++	if (opos == 0 && (ret > 0 || max_entry_count == 0))
+ 		return -EINVAL;
++	/* END_GETDIRENTRIES64_NO_ROOM */
+ 
+ 	return opos;
+ }
