@@ -1,0 +1,336 @@
+diff --git a/CoreGraphics/CGAffineTransform.m b/CoreGraphics/CGAffineTransform.m
+index 10752379e..bf86ccea3 100644
+--- a/CoreGraphics/CGAffineTransform.m
++++ b/CoreGraphics/CGAffineTransform.m
+@@ -20,7 +20,6 @@
+ #import <CoreGraphics/CGAffineTransform.h>
+ 
+ #include <math.h>
+-#include <stdio.h>
+ 
+ const CGAffineTransform CGAffineTransformIdentity = {1, 0, 0, 1, 0, 0};
+ 
+@@ -100,7 +99,33 @@
+     return CGAffineTransformConcat(translate, xform);
+ }
+ 
++/* START_CG_RECT_APPLY_TRANSFORM */
++/* A rotated or skewed rectangle is not a rectangle any more: the answer is the
++   smallest upright one that holds the four moved corners. */
+ CGRect CGRectApplyAffineTransform(CGRect rect, CGAffineTransform t) {
+-    printf("CGRectApplyAffineTransform STUB\n");
+-    return rect;
++    if (CGRectIsNull(rect))
++        return CGRectNull;
++    if (CGRectIsInfinite(rect))
++        return CGRectInfinite;
++
++    CGPoint corners[4] = {
++            {CGRectGetMinX(rect), CGRectGetMinY(rect)},
++            {CGRectGetMaxX(rect), CGRectGetMinY(rect)},
++            {CGRectGetMinX(rect), CGRectGetMaxY(rect)},
++            {CGRectGetMaxX(rect), CGRectGetMaxY(rect)},
++    };
++    CGPoint low = CGPointApplyAffineTransform(corners[0], t);
++    CGPoint high = low;
++
++    for (int i = 1; i < 4; i++) {
++        CGPoint point = CGPointApplyAffineTransform(corners[i], t);
++
++        low.x = fmin(low.x, point.x);
++        low.y = fmin(low.y, point.y);
++        high.x = fmax(high.x, point.x);
++        high.y = fmax(high.y, point.y);
++    }
++
++    return CGRectMake(low.x, low.y, high.x - low.x, high.y - low.y);
+ }
++/* END_CG_RECT_APPLY_TRANSFORM */
+diff --git a/CoreGraphics/CGGeometry.m b/CoreGraphics/CGGeometry.m
+index acfe29bab..438f2badc 100644
+--- a/CoreGraphics/CGGeometry.m
++++ b/CoreGraphics/CGGeometry.m
+@@ -47,39 +47,47 @@
+ const CGRect CGRectNull = {{INFINITY, INFINITY}, {0, 0}};
+ const CGPoint CGPointZero = {0, 0};
+ const CGSize CGSizeZero = {0, 0};
+-// Is this value the same as Apple CG?
+-const CGRect CGRectInfinite = {{0, 0}, {INFINITY, INFINITY}};
++const CGRect CGRectInfinite = {{-CGFLOAT_MAX / 2, -CGFLOAT_MAX / 2},
++                               {CGFLOAT_MAX, CGFLOAT_MAX}};
++
++/* START_CG_RECT_NULL */
++/* A null rectangle is one with an infinite origin, whatever its size is. It has
++   no points, so no operation may treat it as a rectangle at infinity. */
++CGRect CGRectStandardize(CGRect rect) {
++    if (CGRectIsNull(rect))
++        return CGRectNull;
++
++    return CGRectMake(CGRectGetMinX(rect), CGRectGetMinY(rect),
++                      CGRectGetWidth(rect), CGRectGetHeight(rect));
++}
+ 
+ CGRect CGRectIntersection(CGRect rect0, CGRect rect1) {
+-    CGRect result;
++    if (CGRectIsNull(rect0) || CGRectIsNull(rect1))
++        return CGRectNull;
+ 
+-    if (CGRectGetMaxX(rect0) <= CGRectGetMinX(rect1) ||
+-        CGRectGetMinX(rect0) >= CGRectGetMaxX(rect1) ||
+-        CGRectGetMaxY(rect0) <= CGRectGetMinY(rect1) ||
+-        CGRectGetMinY(rect0) >= CGRectGetMaxY(rect1))
+-        return CGRectZero;
+-
+-    result.origin.x = MAX(CGRectGetMinX(rect0), CGRectGetMinX(rect1));
+-    result.origin.y = MAX(CGRectGetMinY(rect0), CGRectGetMinY(rect1));
+-    result.size.width =
+-            MIN(CGRectGetMaxX(rect0), CGRectGetMaxX(rect1)) - result.origin.x;
+-    result.size.height =
+-            MIN(CGRectGetMaxY(rect0), CGRectGetMaxY(rect1)) - result.origin.y;
++    CGFloat minX = MAX(CGRectGetMinX(rect0), CGRectGetMinX(rect1));
++    CGFloat minY = MAX(CGRectGetMinY(rect0), CGRectGetMinY(rect1));
++    CGFloat maxX = MIN(CGRectGetMaxX(rect0), CGRectGetMaxX(rect1));
++    CGFloat maxY = MIN(CGRectGetMaxY(rect0), CGRectGetMaxY(rect1));
++
++    /* rectangles that only share an edge still meet, in an empty rectangle */
++    if (maxX < minX || maxY < minY)
++        return CGRectNull;
+ 
+-    return result;
++    return CGRectMake(minX, minY, maxX - minX, maxY - minY);
+ }
+ 
+ CGRect CGRectIntegral(CGRect rect) {
+-    if (!CGRectIsEmpty(rect)) {
+-        CGFloat maxX = ceil(CGRectGetMaxX(rect));
+-        CGFloat maxY = ceil(CGRectGetMaxY(rect));
+-        rect.origin.x = floor(rect.origin.x);
+-        rect.origin.y = floor(rect.origin.y);
+-        rect.size.width = maxX - CGRectGetMinX(rect);
+-        rect.size.height = maxY - CGRectGetMinY(rect);
+-    }
+-    return rect;
++    if (CGRectIsNull(rect))
++        return CGRectNull;
++
++    CGFloat minX = floor(CGRectGetMinX(rect));
++    CGFloat minY = floor(CGRectGetMinY(rect));
++
++    return CGRectMake(minX, minY, ceil(CGRectGetMaxX(rect)) - minX,
++                      ceil(CGRectGetMaxY(rect)) - minY);
+ }
++/* END_CG_RECT_NULL */
+ 
+ CGRect CGRectUnion(CGRect a, CGRect b) {
+     // make sure we handle null!
+@@ -116,30 +124,25 @@
+     return dict;
+ }
+ 
++/* START_CG_DICTIONARY_NUMBER */
++/* A missing key reads as NULL, which has no type to ask about. */
++static bool readNumber(CFDictionaryRef dict, CFStringRef key, CGFloat *value) {
++    CFTypeRef number = CFDictionaryGetValue(dict, key);
++
++    return number != NULL && CFGetTypeID(number) == CFNumberGetTypeID() &&
++           CFNumberGetValue((CFNumberRef) number, kCFNumberCGFloatType, value);
++}
++
+ bool CGPointMakeWithDictionaryRepresentation(CFDictionaryRef dict,
+                                              CGPoint *point)
+ {
+     if (!dict || !point)
+         return NO;
+ 
+-    CFNumberRef num;
+-
+-    num = (CFNumberRef) CFDictionaryGetValue(dict, CFSTR("X"));
+-    if (CFGetTypeID(num) != CFNumberGetTypeID())
+-        return NO;
+-
+-    if (!CFNumberGetValue(num, kCFNumberCGFloatType, &point->x))
+-        return NO;
+-
+-    num = (CFNumberRef) CFDictionaryGetValue(dict, CFSTR("Y"));
+-    if (CFGetTypeID(num) != CFNumberGetTypeID())
+-        return NO;
+-
+-    if (!CFNumberGetValue(num, kCFNumberCGFloatType, &point->y))
+-        return NO;
+-
+-    return YES;
++    return readNumber(dict, CFSTR("X"), &point->x) &&
++           readNumber(dict, CFSTR("Y"), &point->y);
+ }
++/* END_CG_DICTIONARY_NUMBER */
+ 
+ CFDictionaryRef CGSizeCreateDictionaryRepresentation(CGSize size) {
+     CFDictionaryRef dict;
+@@ -164,23 +167,8 @@
+     if (!dict || !size)
+         return NO;
+ 
+-    CFNumberRef num;
+-
+-    num = (CFNumberRef) CFDictionaryGetValue(dict, CFSTR("Width"));
+-    if (CFGetTypeID(num) != CFNumberGetTypeID())
+-        return NO;
+-
+-    if (!CFNumberGetValue(num, kCFNumberCGFloatType, &size->width))
+-        return NO;
+-
+-    num = (CFNumberRef) CFDictionaryGetValue(dict, CFSTR("Height"));
+-    if (CFGetTypeID(num) != CFNumberGetTypeID())
+-        return NO;
+-
+-    if (!CFNumberGetValue(num, kCFNumberCGFloatType, &size->height))
+-        return NO;
+-
+-    return YES;
++    return readNumber(dict, CFSTR("Width"), &size->width) &&
++           readNumber(dict, CFSTR("Height"), &size->height);
+ }
+ 
+ CFDictionaryRef CGRectCreateDictionaryRepresentation(CGRect rect) {
+@@ -223,12 +211,15 @@
+     return a.width == b.width && a.height == b.height;
+ }
+ 
++/* START_CG_RECT_EDGES */
++/* The size may be negative: edges and lengths are those of the same area with
++   the origin at its lower corner. */
+ CGFloat CGRectGetMinX(CGRect rect) {
+-    return rect.origin.x;
++    return rect.origin.x + fmin(rect.size.width, 0);
+ }
+ 
+ CGFloat CGRectGetMaxX(CGRect rect) {
+-    return rect.origin.x + rect.size.width;
++    return rect.origin.x + fmax(rect.size.width, 0);
+ }
+ 
+ CGFloat CGRectGetMidX(CGRect rect) {
+@@ -237,11 +228,11 @@
+ }
+ 
+ CGFloat CGRectGetMinY(CGRect rect) {
+-    return rect.origin.y;
++    return rect.origin.y + fmin(rect.size.height, 0);
+ }
+ 
+ CGFloat CGRectGetMaxY(CGRect rect) {
+-    return rect.origin.y + rect.size.height;
++    return rect.origin.y + fmax(rect.size.height, 0);
+ }
+ 
+ CGFloat CGRectGetMidY(CGRect rect) {
+@@ -250,16 +241,18 @@
+ }
+ 
+ CGFloat CGRectGetWidth(CGRect rect) {
+-    return rect.size.width;
++    return fabs(rect.size.width);
+ }
+ 
+ CGFloat CGRectGetHeight(CGRect rect) {
+-    return rect.size.height;
++    return fabs(rect.size.height);
+ }
++/* END_CG_RECT_EDGES */
+ 
++/* The lower edges belong to the rectangle and the upper ones do not. */
+ bool CGRectContainsPoint(CGRect rect, CGPoint point) {
+-    return (point.x >= CGRectGetMinX(rect) && point.x <= CGRectGetMaxX(rect)) &&
+-           (point.y >= CGRectGetMinY(rect) && point.y <= CGRectGetMaxY(rect));
++    return (point.x >= CGRectGetMinX(rect) && point.x < CGRectGetMaxX(rect)) &&
++           (point.y >= CGRectGetMinY(rect) && point.y < CGRectGetMaxY(rect));
+ }
+ 
+ bool CGPointEqualToPoint(CGPoint a, CGPoint b) {
+@@ -267,10 +260,18 @@
+ }
+ 
+ CGRect CGRectInset(CGRect rect, CGFloat dx, CGFloat dy) {
++    if (CGRectIsNull(rect))
++        return CGRectNull;
++
++    rect = CGRectStandardize(rect);
+     rect.origin.x += dx;
+     rect.origin.y += dy;
+     rect.size.width -= dx * 2;
+     rect.size.height -= dy * 2;
++
++    if (rect.size.width < 0 || rect.size.height < 0)
++        return CGRectNull;
++
+     return rect;
+ }
+ 
+@@ -281,36 +282,33 @@
+ }
+ 
+ bool CGRectIsEmpty(CGRect rect) {
+-    return ((rect.size.width == 0) && (rect.size.height == 0)) ? TRUE : FALSE;
++    return CGRectIsNull(rect) || rect.size.width == 0 || rect.size.height == 0;
+ }
+ 
+ bool CGRectIntersectsRect(CGRect a, CGRect b) {
+-    if (b.origin.x > a.origin.x + a.size.width)
+-        return false;
+-    if (b.origin.y > a.origin.y + a.size.height)
+-        return false;
+-    if (a.origin.x > b.origin.x + b.size.width)
+-        return false;
+-    if (a.origin.y > b.origin.y + b.size.height)
+-        return false;
+-    return true;
++    return !CGRectIsNull(CGRectIntersection(a, b));
+ }
+ 
+ bool CGRectEqualToRect(CGRect a, CGRect b) {
++    if (CGRectIsNull(a) && CGRectIsNull(b))
++        return true;
++
+     return CGPointEqualToPoint(a.origin, b.origin) &&
+            CGSizeEqualToSize(a.size, b.size);
+ }
+ 
+ bool CGRectIsInfinite(CGRect rect) {
+-    return (isinf(rect.origin.x) || isinf(rect.origin.y) ||
+-            isinf(rect.size.width) || isinf(rect.size.height));
++    return CGRectEqualToRect(rect, CGRectInfinite);
+ }
+ 
+ bool CGRectIsNull(CGRect rect) {
+-    return CGRectEqualToRect(rect, CGRectNull);
++    return rect.origin.x == INFINITY || rect.origin.y == INFINITY;
+ }
+ 
+ bool CGRectContainsRect(CGRect a, CGRect b) {
++    if (CGRectIsNull(b))
++        return true;
++
+     return (CGRectGetMinX(b) >= CGRectGetMinX(a) &&
+             CGRectGetMaxX(b) <= CGRectGetMaxX(a) &&
+             CGRectGetMinY(b) >= CGRectGetMinY(a) &&
+diff --git a/CoreGraphics/include/CoreGraphics/CGGeometry.h b/CoreGraphics/include/CoreGraphics/CGGeometry.h
+index 456f49946..fa5072989 100644
+--- a/CoreGraphics/include/CoreGraphics/CGGeometry.h
++++ b/CoreGraphics/include/CoreGraphics/CGGeometry.h
+@@ -120,6 +120,7 @@
+ COREGRAPHICS_EXPORT CGRect CGRectUnion(CGRect a, CGRect b);
+ COREGRAPHICS_EXPORT CGRect CGRectIntersection(CGRect a, CGRect b);
+ COREGRAPHICS_EXPORT CGRect CGRectIntegral(CGRect rect);
++COREGRAPHICS_EXPORT CGRect CGRectStandardize(CGRect rect);
+ 
+ COREGRAPHICS_EXPORT bool CGRectContainsRect(CGRect a, CGRect b);
+ 
+@@ -128,7 +129,7 @@
+                                              CGPoint *point);
+ 
+ CFDictionaryRef CGSizeCreateDictionaryRepresentation(CGSize size);
+-bool CGSizetMakeWithDictionaryRepresentation(CFDictionaryRef dict,
++bool CGSizeMakeWithDictionaryRepresentation(CFDictionaryRef dict,
+                                              CGSize *size);
+ 
+ CFDictionaryRef CGRectCreateDictionaryRepresentation(CGRect rect);

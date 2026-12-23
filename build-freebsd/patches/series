@@ -392,3 +392,5 @@ xnu xnu-emulation-host-errno.patch
 xnu xnu-emulation-hw-optional.patch
 # xnu-emulation-hw-cpufrequency.patch: hw.cpufrequency is 64 bits of Hz (it was 32 bits of kHz).
 xnu xnu-emulation-hw-cpufrequency.patch
+# cocotron-coregraphics-rect-geometry.patch: transformed rectangles came back unchanged.
+cocotron cocotron-coregraphics-rect-geometry.patch
