@@ -14,6 +14,10 @@
  *   SIGWINCH, SIGIO, SIGTTIN: the signal takes its default action, which the victim outlives (ignored; SIGTTIN stops
  *   it, to be continued, and its parent may be told SIGSTOP or SIGTTIN), then a handler is installed and the signal is
  *   raised again: the handler is called and the victim exits 0. It exits 23 if the handler was never called.
+ *   A SIGSEGV, SIGBUS or SIGABRT handler which puts SIG_DFL back and returns, the SIGSEGV one also while a SIGUSR1
+ *   handler is running: the victim ends with that signal.
+ *   SIGTERM blocked, raised and then let through by sigsuspend(): its default action ends the victim.
+ *   A SIGCONT handler is called, on raise(SIGCONT) and after the victim was stopped and continued.
  *   The stderr of a group goes to the guest file /tmp/signal-self-only.err: crash dumps of the victims belong there,
  *   not in the log of the run, where the launcher would take them for the death of the probe.
  * INTERFACE: no arguments. One line per case, then one verdict line, exit 0 or 3:
@@ -148,10 +152,17 @@ static void note_handled(int number) {
 	handled = number;
 }
 
-/* the default action first, then a handler for the same signal, which must be called */
-static void v_default_then_handled(int number) {
+static void exit_when_handled(int number) {
 	int i;
 
+	for (i = 0; i < 100 && handled != number; ++i) {
+		nap(10);
+	}
+	_exit(handled == number ? 0 : NOT_HANDLED);
+}
+
+/* the default action first, then a handler for the same signal, which must be called */
+static void v_default_then_handled(int number) {
 	if (signal(number, SIG_DFL) == SIG_ERR || raise(number) != 0) {
 		_exit(NOT_SENT);
 	}
@@ -159,10 +170,7 @@ static void v_default_then_handled(int number) {
 	if (signal(number, note_handled) == SIG_ERR || raise(number) != 0) {
 		_exit(NOT_SENT);
 	}
-	for (i = 0; i < 100 && handled != number; ++i) {
-		nap(10);
-	}
-	_exit(handled == number ? 0 : NOT_HANDLED);
+	exit_when_handled(number);
 }
 
 static void v_winch(void) {
@@ -175,6 +183,82 @@ static void v_sigio(void) {
 
 static void v_ttin(void) {
 	v_default_then_handled(SIGTTIN);
+}
+
+static void handle(int number, void (*handler)(int)) {
+	if (signal(number, handler) == SIG_ERR) {
+		_exit(NOT_SENT);
+	}
+}
+
+/* returning from it repeats a fault, and abort() raises again */
+static void reset_to_default(int number) {
+	signal(number, SIG_DFL);
+}
+
+/* a signal which was only sent is not repeated by the return: the handler raises it itself */
+static void reset_and_raise(int number) {
+	signal(number, SIG_DFL);
+	raise(number);
+}
+
+static void v_segv_reset(void) {
+	handle(SIGSEGV, reset_to_default);
+	v_segv();
+}
+
+static void v_bus_reset(void) {
+	handle(SIGBUS, reset_and_raise);
+	if (raise(SIGBUS) != 0) {
+		_exit(NOT_SENT);
+	}
+}
+
+static void v_abort_reset(void) {
+	handle(SIGABRT, reset_to_default);
+	abort();
+}
+
+static void fault_in_handler(int number) {
+	(void)number;
+	v_segv();
+}
+
+static void v_nested_reset(void) {
+	handle(SIGSEGV, reset_to_default);
+	handle(SIGUSR1, fault_in_handler);
+	if (raise(SIGUSR1) != 0) {
+		_exit(NOT_SENT);
+	}
+}
+
+/* the signal is pending when sigsuspend() lets it through, and blocked again in the mask the call restores */
+static void v_sigsuspend(void) {
+	sigset_t term, none;
+
+	sigemptyset(&term);
+	sigaddset(&term, SIGTERM);
+	sigemptyset(&none);
+	if (sigprocmask(SIG_BLOCK, &term, NULL) != 0 || raise(SIGTERM) != 0) {
+		_exit(NOT_SENT);
+	}
+	sigsuspend(&none);
+}
+
+static void v_cont_handled(void) {
+	handle(SIGCONT, note_handled);
+	if (raise(SIGCONT) != 0) {
+		_exit(NOT_SENT);
+	}
+	exit_when_handled(SIGCONT);
+}
+
+static void v_cont_after_stop(void) {
+	handle(SIGCONT, note_handled);
+	if (raise(SIGSTOP) != 0) {
+		_exit(NOT_SENT);
+	}
+	exit_when_handled(SIGCONT);
 }
 /* END_VICTIM_ACTIONS */
 
@@ -200,6 +284,13 @@ static const struct dcase {
 	{ "winch", v_winch, EXITS, 0 },
 	{ "sigio", v_sigio, EXITS, 0 },
 	{ "ttin", v_ttin, STOPS, SIGTTIN },
+	{ "segv-reset", v_segv_reset, ENDS, SIGSEGV },
+	{ "bus-reset", v_bus_reset, ENDS, SIGBUS },
+	{ "abort-reset", v_abort_reset, ENDS, SIGABRT },
+	{ "nested-reset", v_nested_reset, ENDS, SIGSEGV },
+	{ "sigsuspend", v_sigsuspend, ENDS, SIGTERM },
+	{ "cont-handler", v_cont_handled, EXITS, 0 },
+	{ "cont-after-stop", v_cont_after_stop, STOPS, 0 },
 };
 
 /* START_GROUP_HELPERS */
@@ -211,7 +302,7 @@ static void count_signal(int number) {
 }
 
 static int count_signals(void) {
-	static const int watched[] = { SIGTRAP, SIGTERM, SIGABRT, SIGSEGV };
+	static const int watched[] = { SIGTRAP, SIGTERM, SIGABRT, SIGSEGV, SIGBUS };
 	struct sigaction action;
 	size_t i;
 
