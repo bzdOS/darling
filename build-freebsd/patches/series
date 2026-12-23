@@ -414,3 +414,6 @@ cocotron cocotron-onyx2d-clip-to-null-rect.patch
 # xnu-emulation-pthread-canceled-local.patch: each cancelable system call of a threaded process asked the server whether
 # the thread had been canceled. A process now asks only after it has marked a thread itself.
 xnu xnu-emulation-pthread-canceled-local.patch
+# xnu-emulation-suspend-no-thread-self.patch: every suspension and every delivered signal took a send right on the thread
+# into a variable nothing read, a server call and a leaked reference each time.
+xnu xnu-emulation-suspend-no-thread-self.patch
