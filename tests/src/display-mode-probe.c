@@ -21,6 +21,43 @@ static void res(const char *name, int ok)
 		bad++;
 }
 
+/* START_DISPLAY_RECONFIGURATION */
+typedef void (*Reconfigured)(uint32_t, uint32_t, void *);
+static int calls;
+static uint32_t called_display, called_flags;
+static void *called_info;
+static void reconfigured(uint32_t display, uint32_t flags, void *info)
+{
+	calls++;
+	called_display = display;
+	called_flags = flags;
+	called_info = info;
+}
+
+static int reconfiguration(void *cg, uint32_t display)
+{
+	int32_t (*add)(Reconfigured, void *) = (int32_t (*)(Reconfigured, void *))dlsym(cg, "CGDisplayRegisterReconfigurationCallback");
+	int32_t (*drop)(Reconfigured, void *) = (int32_t (*)(Reconfigured, void *))dlsym(cg, "CGDisplayRemoveReconfigurationCallback");
+	void (*post)(uint32_t) = (void (*)(uint32_t))dlsym(cg, "_CGDisplayPostReconfiguration");
+	if (!add || !drop) {
+		res("reconfiguration-symbols", 0);
+		return 0;
+	}
+	int mark;
+	res("reconfiguration-register", add(reconfigured, &mark) == 0);
+	res("reconfiguration-post", post != 0);
+	if (post)
+		post(1u << 3);
+	res("reconfiguration-called", calls == 1 && called_display == display && called_flags == 1u << 3 && called_info == &mark);
+	res("reconfiguration-remove", drop(reconfigured, &mark) == 0);
+	if (post)
+		post(1u << 3);
+	res("reconfiguration-silent-after-remove", calls <= 1);
+	res("reconfiguration-remove-unknown", drop(reconfigured, &mark) != 0);
+	return 0;
+}
+/* END_DISPLAY_RECONFIGURATION */
+
 int main(void)
 {
 	void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOW);
@@ -67,6 +104,8 @@ int main(void)
 	res("no-mode-for-unknown-display", CGDisplayCopyDisplayMode(99) == 0);
 	Ref all = CGDisplayCopyAllDisplayModes(display, 0);
 	res("all-modes", all != 0 && CFArrayGetCount(all) == 1);
+
+	reconfiguration(cg, display);
 
 	printf("%s display-mode fail=%d\n", bad ? "PROBE-FAIL" : "PROBE-OK", bad);
 	fflush(stdout);
