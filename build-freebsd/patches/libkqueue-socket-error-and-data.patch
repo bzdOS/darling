@@ -1,0 +1,77 @@
+--- a/src/linux/read.c
++++ b/src/linux/read.c
+@@ -114,8 +114,9 @@
+     if (ev->events & EPOLLHUP)
+         dst->flags |= EV_EOF;
+ #endif
++    /* XNU passes the socket error here; 0 when there is none, as for a pipe without a reader */
+     if (ev->events & EPOLLERR)
+-        dst->fflags = 1; /* FIXME: Return the actual socket error */
++        dst->fflags = EPOLL_SOERROR(ev->events);
+           
+     if (src->kn_flags & KNFL_PASSIVE_SOCKET) {
+         /* On return, data contains the length of the 
+@@ -126,14 +127,16 @@
+         /* On return, data contains the number of bytes of protocol
+            data available to read.
+          */
+-        if (ioctl(dst->ident, FIONREAD, &dst->data) < 0) {
++        /* FIONREAD writes an int. No bytes is not end of stream (an error, an empty datagram, data another
++         * thread has read): the end arrives as EPOLLHUP above. */
++        int avail = 0;
++
++        if (ioctl(dst->ident, FIONREAD, &avail) < 0) {
+             /* race condition with socket close, so ignore this error */
+             dbg_puts("ioctl(2) of socket failed");
+-            dst->data = 0;
+-        } else {
+-            if (dst->data == 0)
+-                dst->flags |= EV_EOF;
++            avail = 0;
+         }
++        dst->data = avail;
+     }
+ 
+     return (0);
+--- a/src/linux/write.c
++++ b/src/linux/write.c
+@@ -32,6 +32,20 @@
+ 
+ #include "private.h"
+ 
++/* START_SEND_SPACE */
++/* data of EVFILT_WRITE is the free space of the send buffer; 0 for what is not a socket */
++static int
++send_space(int fd)
++{
++    int size = 0, queued = 0;
++    socklen_t len = sizeof(size);
++
++    if (getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, &len) < 0 || ioctl(fd, TIOCOUTQ, &queued) < 0)
++        return (0);
++    return (size > queued ? size - queued : 0);
++}
++/* END_SEND_SPACE */
++
+ int
+ evfilt_socket_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
+ {
+@@ -46,15 +60,12 @@
+     if (ev->events & EPOLLHUP)
+         dst->flags |= EV_EOF;
+ #endif
++    /* XNU passes the socket error here; 0 when there is none, as for a pipe without a reader */
+     if (ev->events & EPOLLERR)
+-        dst->fflags = 1; /* FIXME: Return the actual socket error */
++        dst->fflags = EPOLL_SOERROR(ev->events);
+           
+     /* On return, data contains the the amount of space remaining in the write buffer */
+-    if (ioctl(dst->ident, TIOCOUTQ, &dst->data) < 0) {
+-            /* race condition with socket close, so ignore this error */
+-            dbg_puts("ioctl(2) of socket failed");
+-            dst->data = 0;
+-    }
++    dst->data = send_space(dst->ident);
+ 
+     return (0);
+ }

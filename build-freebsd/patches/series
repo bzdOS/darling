@@ -429,3 +429,6 @@ syslog syslog-drop-libinfo-shim.patch
 # xnu-emulation-nonblocking-connect.patch: connect cleared O_NONBLOCK around the call, so a non-blocking socket
 # blocked until it was connected and never saw EINPROGRESS. epoll_wait converts the errno the loader sends with EPOLLERR.
 xnu xnu-emulation-nonblocking-connect.patch
+# libkqueue-socket-error-and-data.patch: EVFILT_READ and EVFILT_WRITE put the socket error in fflags (it was 1) and
+# report bytes to read and room to write; a count of 0 is no longer taken for end of file.
+libkqueue libkqueue-socket-error-and-data.patch
