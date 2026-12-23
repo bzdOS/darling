@@ -3466,19 +3466,32 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
                     outlen = total;
                 mldr_cmsg_convert(big_ctl, outlen, 0);
                 if (outlen > orig_ctllen) {
-                    /* the guest's buffer cannot hold what arrived: like Linux, deliver none of it, say
-                     * MSG_CTRUNC, and close the descriptors so they do not leak */
-                    size_t o = 0;
+                    /* like Linux (scm_detach_fds): deliver the descriptors that fit, close the
+                     * others so they do not leak, and say MSG_CTRUNC */
+                    size_t o = 0, kept = 0;
                     while (o + 16 <= outlen) {
                         uint64_t l = *(uint64_t *)(big_ctl + o);
                         if (l < 16 || o + l > outlen)
                             break;
-                        for (size_t k = 0; k + sizeof(int) <= l - 16; k += sizeof(int))
-                            freebsd_raw_syscall(SYS_close, *(int *)(big_ctl + o + 16 + k), 0, 0, 0, 0, 0);
+                        size_t room = orig_ctllen > o ? orig_ctllen - o : 0;
+                        size_t fds = (l - 16) / sizeof(int), fit = fds;
+                        if (l > room) {
+                            fit = room >= 16 ? (room - 16) / sizeof(int) : 0;
+                            ctrunc = 1;
+                        }
+                        for (size_t k = fit; k < fds; k++)
+                            freebsd_raw_syscall(SYS_close, *(int *)(big_ctl + o + 16 + k * sizeof(int)),
+                                0, 0, 0, 0, 0);
+                        if (l <= room || fit > 0) {
+                            size_t len = l <= room ? l : 16 + fit * sizeof(int);
+                            *(uint64_t *)(big_ctl + o) = len;
+                            kept = o + ((len + 7) & ~(size_t)7);
+                            if (kept > orig_ctllen)
+                                kept = orig_ctllen;
+                        }
                         o += (l + 7) & ~(size_t)7;
                     }
-                    outlen = 0;
-                    ctrunc = 1;
+                    outlen = kept;
                 }
                 memcpy(orig_ctl, big_ctl, outlen);
                 mh->msg_controllen = (socklen_t)outlen;
