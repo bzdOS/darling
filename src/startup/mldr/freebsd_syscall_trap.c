@@ -141,6 +141,7 @@
 #include "sigaction_translate.h" /* mldr_sys_rt_sigaction — see LINUX_SYS_rt_sigaction */
 #include "trap_log.h"            /* exit-caller logging slice — write(2) markers */
 #include "elfcalls/dthreads.h"    /* dthread stack list for the FATAL anon-owner line */
+#include "crash_dump.h"           /* guarded reads for the diagnostics of the trap and of the crash handler */
 #include <darlingserver/rpc.h>
 
 /* exit-caller logging slice: gate captured ONCE at trap setup (single
@@ -2838,9 +2839,6 @@ mldr_note_mapping(void *base, size_t size, int fd, bool executable)
 }
 #endif /* __x86_64__ */
 
-
-#include "crash_dump.h"
-
 /*
  * purpose:  MLDR_ABORT_TRACE=1: when the guest kills itself with SIGABRT,
  *           print the guest frame-pointer chain (raw addresses, up to 32) and
@@ -5513,9 +5511,6 @@ sigsys_handler_inner(int signo, siginfo_t *info, void *uctx_void)
 /* Control #65: the honest crash path, defined further down; sigill_handler
  * hands a genuine (non-patched) ud2 to it. */
 static void crash_debug_handler(int signo, siginfo_t *info, void *uctx_void);
-
-/* Control #67: mldr_dump_read_guarded, for the lock-word dump below. */
-#include "crash_dump.h"
 
 /*
  * purpose:  DARLING_TRAP_LOG diagnostic: for a trapped Linux syscall that takes

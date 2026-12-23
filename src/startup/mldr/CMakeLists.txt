@@ -34,7 +34,8 @@ if(FREEBSD_COMPAT)
         -include ${CMAKE_SOURCE_DIR}/src/startup/freebsd_compat.h
     )
 endif()
-target_compile_options(mldr PRIVATE -pthread)
+# an undeclared function gets an int result and unchecked arguments: a pointer or a long is cut in half
+target_compile_options(mldr PRIVATE -pthread -Werror=implicit-function-declaration)
 target_link_options(mldr PRIVATE -pthread)
 
 # const-schema: the translation tables are generated from ONE schema

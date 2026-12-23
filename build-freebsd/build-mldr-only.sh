@@ -104,7 +104,10 @@ add_executable(mldr
 
 # rpc.c needs dserver_rpc_hooks_* macros defined in dserver-rpc-defs.h.
 # Force-include it so it arrives before rpc.c's own #include <darlingserver/rpc-supplement.h>.
+# An undeclared function is an error: it gets an int result and unchecked arguments, and a renamed helper shows up
+# only at link time.
 target_compile_options(mldr PRIVATE
+  -Werror=implicit-function-declaration
   -include \${SRC}/startup/mldr/resources/dserver-rpc-defs.h
 )
 
