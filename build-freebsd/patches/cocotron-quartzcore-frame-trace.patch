@@ -1,0 +1,73 @@
+diff --git a/QuartzCore/CALayer.m b/QuartzCore/CALayer.m
+--- a/QuartzCore/CALayer.m
++++ b/QuartzCore/CALayer.m
+@@ -2,6 +2,7 @@
+ #import <Foundation/NSDictionary.h>
+ #import <IOSurface/IOSurfaceRef.h>
+ #import <Foundation/NSObjCRuntime.h>
++#import <objc/runtime.h>
+ #include <stdlib.h>
+ #import <QuartzCore/CAAnimation.h>
+ #import <QuartzCore/CALayer.h>
+@@ -221,6 +222,29 @@
+ }
+ // END_CALAYER_SURFACE_USE
+ 
++// START_CALAYER_FRAME_TRACE
++// Diagnostic: the classes and the pixel size tell a frame handed over by a client from a drawing of the views.
++static void traceContents(const char *event, id layer, id contents) {
++    IOSurfaceID surface = 0;
++    size_t width = 0, height = 0;
++
++    if (contents != nil &&
++        CFGetTypeID((CFTypeRef) contents) == IOSurfaceGetTypeID()) {
++        surface = IOSurfaceGetID((IOSurfaceRef) contents);
++        width = IOSurfaceGetWidth((IOSurfaceRef) contents);
++        height = IOSurfaceGetHeight((IOSurfaceRef) contents);
++    } else if ([contents isKindOfClass: NSClassFromString(@"O2Image")]) {
++        width = CGImageGetWidth((CGImageRef) contents);
++        height = CGImageGetHeight((CGImageRef) contents);
++    }
++
++    NSLog(@"FRAME-TRACE %s layer %p object %p class %s of %s width %zu height %zu surface %u",
++          event, layer, contents, object_getClassName(layer),
++          contents != nil ? object_getClassName(contents) : "nil", width,
++          height, surface);
++}
++// END_CALAYER_FRAME_TRACE
++
+ // The 2D affine part of a layer transform.
+ static CGAffineTransform affineTransform(CATransform3D t) {
+     return CGAffineTransformMake(t.m11, t.m12, t.m21, t.m22, t.m41, t.m42);
+@@ -511,7 +535,7 @@
+ 
+ - (void) setContents: (id) value {
+     if (getenv("DARLING_FRAME_TRACE") != NULL)
+-        NSLog(@"FRAME-TRACE contents layer %p object %p", self, value);
++        traceContents("contents", self, value);
+     value = [value retain];
+     useSurfaceContents(value, YES);
+     useSurfaceContents(_contents, NO);
+@@ -521,6 +545,8 @@
+ }
+ 
+ - (void) setContentsChanged {
++    if (getenv("DARLING_FRAME_TRACE") != NULL)
++        traceContents("contents-changed", self, _contents);
+     [self _didChange];
+ }
+ 
+@@ -946,6 +972,13 @@
+     else {
+         CGImageRef image = copyContentsImage(_contents);
+ 
++        // START_CALAYER_FRAME_TRACE
++        if (getenv("DARLING_FRAME_TRACE") != NULL &&
++            CFGetTypeID((CFTypeRef) _contents) == IOSurfaceGetTypeID())
++            NSLog(@"FRAME-TRACE composite layer %p surface %u image %d", self,
++                  IOSurfaceGetID((IOSurfaceRef) _contents), image != NULL);
++        // END_CALAYER_FRAME_TRACE
++
+         if (image != NULL) {
+             [self _drawImage: image
+                    inContext: context
