@@ -1,0 +1,56 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/xattr/getattrlist_generic.c b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/xattr/getattrlist_generic.c
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/xattr/getattrlist_generic.c
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/xattr/getattrlist_generic.c
+@@ -8,7 +8,6 @@
+ #include <darling/emulation/conversion/common_at.h>
+ #include <darling/emulation/linux_premigration/vchroot_expand.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/dirent/getdirentries.h>
+-#include <darling/emulation/xnu_syscall/bsd/impl/unistd/dup.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+@@ -142,7 +141,9 @@
+ 		}
+ #else
+ 		// dupe it to avoid advancing the internal `getdents` position if our caller is using that
+-		tmp_fd = sys_dup(fd);
++		// the host call: the duplicate is the emulation's own and the guest never sees it, so
++		// a guard with GUARD_DUP on the directory has no say here
++		tmp_fd = LINUX_SYSCALL1(__NR_dup, fd);
+ 		if (tmp_fd < 0) {
+ 			rv = -EIO; // see above
+ 			goto attr_dir_entrycount_out_no_fd;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/ioctl/termios.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/ioctl/termios.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/ioctl/termios.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/ioctl/termios.c
+@@ -10,13 +10,14 @@
+ #include <sys/ioctl_compat.h>
+ 
+ #include <darling/emulation/common/simple.h>
++#include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/conversion/ioctl/termios.h>
++#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ 
+ // Speeds are stored in cflags
+ // http://osxr.org/glibc/source/sysdeps/unix/sysv/linux/speed.c?v=glibc-2.13
+ 
+ extern void *memset(void *s, int c, size_t n);
+-extern long sys_write(int fd, const void* buf, size_t n);
+ 
+ static void cc_linux_to_bsd(const unsigned char* l, unsigned char* b);
+ static void cc_bsd_to_linux(const unsigned char* b, unsigned char* l);
+@@ -236,7 +237,13 @@
+ 
+ 			c = tos.c_cc[cmd == BSD_TIOCIXON ? LINUX_VSTART : LINUX_VSTOP];
+ 			if (c != LINUX_POSIX_VDISABLE)
+-				*retval = sys_write(fd, &c, 1);
++			{
++				// the host call: XNU puts the character on the output queue from inside the tty
++				// layer, so a guard with GUARD_WRITE on the descriptor has no say here
++				*retval = LINUX_SYSCALL3(__NR_write, fd, &c, 1);
++				if (*retval < 0)
++					*retval = errno_linux_to_bsd(*retval);
++			}
+ 			else
+ 				*retval = 0;
+ 

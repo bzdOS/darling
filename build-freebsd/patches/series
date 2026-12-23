@@ -356,3 +356,5 @@ darlingserver darlingserver-host-facts.patch
 xnu xnu-emulation-thread-selfusage.patch
 # the holder of a guard can write through it, and open with a protection class
 xnu xnu-emulation-guarded-write.patch
+# the emulation's own dup and write on a guarded descriptor do not violate the guard
+xnu xnu-emulation-guarded-internal-dup.patch
