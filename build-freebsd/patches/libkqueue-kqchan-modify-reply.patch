@@ -1,0 +1,219 @@
+diff --git a/src/common/private.h b/src/common/private.h
+index fc325ec..6ef1673 100644
+--- a/src/common/private.h
++++ b/src/common/private.h
+@@ -53,6 +53,8 @@ struct evfilt_data;
+ #endif
+ 
+ #ifdef DARLING
++#include <darlingserver/rpc-supplement.h>
++
+ typedef int timer_t;
+ int __close_for_kqueue(int fd);
+ 
+@@ -67,8 +69,9 @@ kqchan_send(int fd, const void *buf, size_t len)
+ {
+ 	int rv;
+ 
++	/* the channel is internal to libkqueue: kevent() never raises SIGPIPE */
+ 	do {
+-		rv = send(fd, buf, len, 0);
++		rv = send(fd, buf, len, MSG_NOSIGNAL);
+ 	} while (rv < 0 && errno == EINTR);
+ 	return rv;
+ }
+@@ -120,6 +123,74 @@ kqchan_peer_gone(int rv)
+ 		return 1;
+ 	return 0;
+ }
++
++/*
++ * Read the notification that made the channel readable. Does not block: a modify
++ * on another thread may have consumed it since epoll reported the channel, and
++ * the caller holds the kqueue lock.
++ */
++static inline int
++kqchan_recv_notification(int fd, void *buf, size_t len)
++{
++	int rv;
++
++	do {
++		rv = recv(fd, buf, len, MSG_DONTWAIT);
++	} while (rv < 0 && errno == EINTR);
++	return rv;
++}
++
++/* START_KQCHAN_MODIFY_REPLY */
++/*
++ * A modify reply travels on the same channel as the notifications, so a queued
++ * notification can be in front of it. Records are read at their exact size (the
++ * host may hand SEQPACKET data out as a stream) and notifications are dropped:
++ * the server takes the modify as their acknowledgement and posts a new one if
++ * something is still pending. A dead channel is left for copyout to report.
++ */
++static inline int
++kqchan_modify_reply(int fd, dserver_kqchan_msgnum_t expected)
++{
++	union {
++		dserver_kqchan_msgnum_t number;
++		dserver_kqchan_call_notification_t notification;
++		dserver_kqchan_replyhdr_t reply;
++	} msg;
++	int rv;
++
++	for (;;) {
++		do {
++			rv = recv(fd, &msg, sizeof(msg.number), MSG_PEEK);
++		} while (rv < 0 && errno == EINTR);
++		if (kqchan_peer_gone(rv))
++			return 0;
++		if (rv < 0)
++			return -1;
++		if (msg.number != dserver_kqchan_msgnum_notification)
++			break;
++		rv = kqchan_recv(fd, &msg.notification, sizeof(msg.notification));
++		if (kqchan_peer_gone(rv))
++			return 0;
++		if (rv < 0)
++			return -1;
++	}
++
++	rv = kqchan_recv(fd, &msg.reply, sizeof(msg.reply));
++	if (kqchan_peer_gone(rv))
++		return 0;
++	if (rv < 0)
++		return -1;
++	if (rv != (int)sizeof(msg.reply) || msg.reply.number != expected) {
++		errno = EIO;
++		return -1;
++	}
++	if (msg.reply.code != 0) {
++		errno = msg.reply.code < 0 ? -msg.reply.code : EIO;
++		return -1;
++	}
++	return 0;
++}
++/* END_KQCHAN_MODIFY_REPLY */
+ #endif
+ 
+ #include "debug.h"
+diff --git a/src/linux/machport.c b/src/linux/machport.c
+index a764be8..b763ed8 100644
+--- a/src/linux/machport.c
++++ b/src/linux/machport.c
+@@ -47,12 +47,16 @@ evfilt_machport_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
+     kevent_int_to_64(&src->kev, dst);
+ 
+ 	// first, read the notification
+-	rv = kqchan_recv(src->kdata.kn_dupfd, &notification, sizeof(notification));
++	rv = kqchan_recv_notification(src->kdata.kn_dupfd, &notification, sizeof(notification));
+ 	if (kqchan_peer_gone(rv)) {
+ 		dst->flags |= EV_EOF | EV_ONESHOT;
+ 		dst->filter = EVFILT_DROP_POSTPROCESS;
+ 		return 0;
+ 	}
++	if (rv < 0 && errno == EAGAIN) {
++		dst->filter = EVFILT_DROP;
++		return 0;
++	}
+ 	if (rv < 0) {
+ 		dbg_printf("evfilt_machport_copyout() reading notification failed: %d (%s)", errno, strerror(errno));
+ 		return -1;
+@@ -165,7 +169,6 @@ evfilt_machport_knote_modify(struct filter *filt, struct knote *kn,
+         const struct kevent64_s *kev)
+ {
+ 	dserver_kqchan_call_mach_port_modify_t call;
+-	dserver_kqchan_reply_mach_port_modify_t reply = {0};
+ 	int rv;
+ 
+ 	call.header.number = dserver_kqchan_msgnum_mach_port_modify;
+@@ -176,25 +179,15 @@ evfilt_machport_knote_modify(struct filter *filt, struct knote *kn,
+ 	call.saved_filter_flags = kev->fflags;
+ 
+ 	rv = kqchan_send(kn->kdata.kn_dupfd, &call, sizeof(call));
++	if (kqchan_peer_gone(rv))
++		return 0;
+ 	if (rv < 0) {
+ 		dbg_printf("evfilt_machport_knote_modify send failed: %d (%s)", errno, strerror(errno));
+ 		return -1;
+ 	}
+ 
+-	rv = kqchan_recv(kn->kdata.kn_dupfd, &reply, sizeof(reply));
+-	if (rv < 0) {
+-		dbg_printf("evfilt_machport_knote_modify recv failed: %d (%s)", errno, strerror(errno));
+-		return -1;
+-	}
+-
+-	if (reply.header.number != dserver_kqchan_msgnum_mach_port_modify) {
+-		dbg_puts("evfilt_machport_knote_modify invalid reply");
+-		return -1;
+-	}
+-
+-	if (reply.header.code != 0) {
+-		// FIXME: same as in copyout: Linux code but Darwin strerror
+-		dbg_printf("evfilt_machport_knote_modify call failed: %d (%s)", -reply.header.code, strerror(-reply.header.code));
++	if (kqchan_modify_reply(kn->kdata.kn_dupfd, dserver_kqchan_msgnum_mach_port_modify) < 0) {
++		dbg_printf("evfilt_machport_knote_modify failed: %d (%s)", errno, strerror(errno));
+ 		return -1;
+ 	}
+ 
+diff --git a/src/linux/proc.c b/src/linux/proc.c
+index 8bcf692..3233475 100644
+--- a/src/linux/proc.c
++++ b/src/linux/proc.c
+@@ -59,12 +59,16 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
+ 	kevent_int_to_64(&src->kev, dst);
+ 
+ 	// first, read the notification
+-	rv = kqchan_recv(src->kdata.kn_dupfd, &notification, sizeof(notification));
++	rv = kqchan_recv_notification(src->kdata.kn_dupfd, &notification, sizeof(notification));
+ 	if (kqchan_peer_gone(rv)) {
+ 		dst->flags |= EV_EOF | EV_ONESHOT;
+ 		dst->filter = EVFILT_DROP_POSTPROCESS;
+ 		return 0;
+ 	}
++	if (rv < 0 && errno == EAGAIN) {
++		dst->filter = EVFILT_DROP;
++		return 0;
++	}
+ 	if (rv < 0) {
+ 		dbg_printf("evfilt_proc_copyout() reading notification failed: %d (%s)", errno, strerror(errno));
+ 		return -1;
+@@ -240,7 +244,6 @@ evfilt_proc_knote_modify(struct filter *filt, struct knote *kn,
+         const struct kevent64_s *kev)
+ {
+ 	dserver_kqchan_call_proc_modify_t call;
+-	dserver_kqchan_reply_proc_modify_t reply;
+ 	int rv;
+ 
+ 	call.header.number = dserver_kqchan_msgnum_proc_modify;
+@@ -249,25 +252,15 @@ evfilt_proc_knote_modify(struct filter *filt, struct knote *kn,
+ 	call.flags = kn->data.events;
+ 
+ 	rv = kqchan_send(kn->kdata.kn_dupfd, &call, sizeof(call));
++	if (kqchan_peer_gone(rv))
++		return 0;
+ 	if (rv < 0) {
+ 		dbg_printf("evfilt_proc_knote_modify send failed: %d (%s)", errno, strerror(errno));
+ 		return -1;
+ 	}
+ 
+-	rv = kqchan_recv(kn->kdata.kn_dupfd, &reply, sizeof(reply));
+-	if (rv < 0) {
+-		dbg_printf("evfilt_proc_knote_modify recv failed: %d (%s)", errno, strerror(errno));
+-		return -1;
+-	}
+-
+-	if (reply.header.number != dserver_kqchan_msgnum_proc_modify) {
+-		dbg_puts("evfilt_proc_knote_modify invalid reply");
+-		return -1;
+-	}
+-
+-	if (reply.header.code != 0) {
+-		// FIXME: same as in copyout: Linux code but Darwin strerror
+-		dbg_printf("evfilt_proc_knote_modify call failed: %d (%s)", -reply.header.code, strerror(-reply.header.code));
++	if (kqchan_modify_reply(kn->kdata.kn_dupfd, dserver_kqchan_msgnum_proc_modify) < 0) {
++		dbg_printf("evfilt_proc_knote_modify failed: %d (%s)", errno, strerror(errno));
+ 		return -1;
+ 	}
+ 
