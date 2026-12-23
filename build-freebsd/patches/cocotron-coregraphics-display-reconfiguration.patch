@@ -1,0 +1,103 @@
+diff --git a/CoreGraphics/CGDisplayConfiguration.m b/CoreGraphics/CGDisplayConfiguration.m
+--- a/CoreGraphics/CGDisplayConfiguration.m
++++ b/CoreGraphics/CGDisplayConfiguration.m
+@@ -1,11 +1,60 @@
+ #import <CoreGraphics/CGDisplayConfiguration.h>
++#import <CoreGraphics/CGError.h>
++#include <pthread.h>
++#include <stdlib.h>
++#include <string.h>
++
++/* START_CG_RECONFIGURATION_CALLBACKS */
++typedef struct {
++    CGDisplayReconfigurationCallBack callback;
++    void *userInfo;
++} ReconfigurationClient;
++
++static pthread_mutex_t clientsLock = PTHREAD_MUTEX_INITIALIZER;
++static ReconfigurationClient *clients;
++static size_t clientCount;
+ 
+ CGError CGDisplayRegisterReconfigurationCallback(CGDisplayReconfigurationCallBack callback, void *userInfo) {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
+-    return kCGErrorSuccess;
++    if (callback == NULL)
++        return kCGErrorIllegalArgument;
++    pthread_mutex_lock(&clientsLock);
++    ReconfigurationClient *grown = realloc(clients, (clientCount + 1) * sizeof *grown);
++    if (grown != NULL) {
++        clients = grown;
++        clients[clientCount].callback = callback;
++        clients[clientCount].userInfo = userInfo;
++        clientCount++;
++    }
++    pthread_mutex_unlock(&clientsLock);
++    return grown != NULL ? kCGErrorSuccess : kCGErrorCannotComplete;
+ }
+ 
+ CGError CGDisplayRemoveReconfigurationCallback(CGDisplayReconfigurationCallBack callback, void *userInfo) {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
+-    return kCGErrorSuccess;
++    CGError error = kCGErrorIllegalArgument;
++    pthread_mutex_lock(&clientsLock);
++    for (size_t i = 0; i < clientCount; i++) {
++        if (clients[i].callback == callback && clients[i].userInfo == userInfo) {
++            memmove(&clients[i], &clients[i + 1], (clientCount - i - 1) * sizeof *clients);
++            clientCount--;
++            error = kCGErrorSuccess;
++            break;
++        }
++    }
++    pthread_mutex_unlock(&clientsLock);
++    return error;
++}
++
++/* For the window-server backend. The clients are called outside the lock: they may register or remove. */
++void _CGDisplayPostReconfiguration(CGDisplayChangeSummaryFlags flags) {
++    CGDirectDisplayID display = CGMainDisplayID();
++    pthread_mutex_lock(&clientsLock);
++    size_t count = clientCount;
++    ReconfigurationClient *copy = count != 0 ? malloc(count * sizeof *copy) : NULL;
++    if (copy != NULL)
++        memcpy(copy, clients, count * sizeof *copy);
++    pthread_mutex_unlock(&clientsLock);
++    for (size_t i = 0; copy != NULL && i < count; i++)
++        copy[i].callback(display, flags, copy[i].userInfo);
++    free(copy);
+ }
++/* END_CG_RECONFIGURATION_CALLBACKS */
+diff --git a/AppKit/Wayland.backend/WaylandDisplay.m b/AppKit/Wayland.backend/WaylandDisplay.m
+--- a/AppKit/Wayland.backend/WaylandDisplay.m
++++ b/AppKit/Wayland.backend/WaylandDisplay.m
+@@ -173,10 +173,30 @@ static void _wayland_output_mode(void *data, struct wl_output *output,
+     }
+ }
+ 
++/* START_WAYLAND_OUTPUT_RECONFIGURATION */
++/* wl_output.done closes a batch of output events. The first batch is the initial state, a later one that
++ * differs is a reconfiguration, which the display clients are told about. */
+ static void _wayland_output_done(void *data, struct wl_output *output) {
+-    (void) data;
+     (void) output;
++    WaylandDisplay *self = (WaylandDisplay *) data;
++    static int32_t reported[4];
++    static BOOL haveReported = NO;
++    if (!self->_outputModeKnown)
++        return;
++    int32_t state[4] = { self->_outputWidthPx, self->_outputHeightPx,
++                         self->_outputRefreshMilliHz, self->_outputScale };
++    BOOL changed = haveReported && memcmp(state, reported, sizeof state) != 0;
++    memcpy(reported, state, sizeof state);
++    haveReported = YES;
++    if (!changed)
++        return;
++    void (*post)(uint32_t) = (void (*)(uint32_t)) dlsym(RTLD_DEFAULT, "_CGDisplayPostReconfiguration");
++    if (post != NULL) {
++        post(1u << 0);               /* kCGDisplayBeginConfigurationFlag */
++        post(1u << 3 | 1u << 12);    /* SetMode, DesktopShapeChanged */
++    }
+ }
++/* END_WAYLAND_OUTPUT_RECONFIGURATION */
+ 
+ static void _wayland_output_scale(void *data, struct wl_output *output,
+                                    int32_t factor) {

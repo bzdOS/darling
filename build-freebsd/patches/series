@@ -527,3 +527,5 @@ xnu xnu-emulation-semwait-timeout-width.patch
 cocotron cocotron-appkit-lost-changes.patch
 # cocotron-onyx2d-named-color-spaces.patch: a standard colour space name must not answer NULL, no colour can be made in it.
 cocotron cocotron-onyx2d-named-color-spaces.patch
+# cocotron-coregraphics-display-reconfiguration.patch: a display reconfiguration callback was accepted and never kept.
+cocotron cocotron-coregraphics-display-reconfiguration.patch
