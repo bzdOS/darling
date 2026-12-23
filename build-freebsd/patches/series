@@ -390,3 +390,5 @@ darlingserver darlingserver-host-answers.patch
 xnu xnu-emulation-host-errno.patch
 # xnu-emulation-hw-optional.patch: hw.optional.* from the capability word of the commpage, as XNU does it.
 xnu xnu-emulation-hw-optional.patch
+# xnu-emulation-hw-cpufrequency.patch: hw.cpufrequency is 64 bits of Hz (it was 32 bits of kHz).
+xnu xnu-emulation-hw-cpufrequency.patch

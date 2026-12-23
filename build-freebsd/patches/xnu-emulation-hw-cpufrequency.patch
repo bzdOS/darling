@@ -1,0 +1,29 @@
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_hw.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_hw.c
+@@ -123,7 +123,7 @@
+ 	{ .oid = _HW_CPUTHREADTYPE, .type = CTLTYPE_INT, .exttype = "", .name = "cputhreadtype", .handler = handle_cputhreadtype },
+ 	{ .oid = _HW_64BITCAPABLE, .type = CTLTYPE_INT, .exttype = "", .name = "cpu64bit_capable", .handler = handle_cpu64bitcapable },
+ 	{ .oid = HW_MACHINE, .type = CTLTYPE_STRING, .exttype = "S", .name = "machine", .handler = handle_machine },
+-	{ .oid = _HW_CPUFREQUENCY, .type = CTLTYPE_INT, .exttype = "", .name = "cpufrequency", .handler = handle_cpufrequency },
++	{ .oid = _HW_CPUFREQUENCY, .type = CTLTYPE_QUAD, .exttype = "", .name = "cpufrequency", .handler = handle_cpufrequency },
+ 	{ .oid = -1 }
+ };
+ 
+@@ -239,12 +239,14 @@
+ 
+ sysctl_handler(handle_cpufrequency)
+ {
+-	int freq = 2400000;
++	// macOS keeps this in Hz, 64 bits wide; the sysfs file speaks kHz
++	unsigned long long khz = 2400000;
+ 	char buf[16];
+ 
++	sysctl_handle_size(sizeof(unsigned long long));
+ 	if (read_string("/sys/bus/cpu/devices/cpu0/cpufreq/cpuinfo_max_freq", buf, sizeof(buf)))
+-		freq = __simple_atoi(buf, NULL);
+-	*((int*) old) = freq;
++		khz = __simple_atoi(buf, NULL);
++	*((unsigned long long*) old) = khz * 1000;
+ 	
+ 	return 0;
+ }
