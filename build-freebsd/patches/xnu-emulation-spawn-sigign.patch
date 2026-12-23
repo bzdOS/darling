@@ -1,0 +1,173 @@
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/process/execve.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/process/execve.h
+@@ -3,4 +3,8 @@
+ 
+ long sys_execve(const char* fname, const char** argvp, const char** envp);
+ 
++// sys_execve() for posix_spawn: sigdefault names, bit n-1 for Linux signal n, the signals that the new image must not
++// inherit as ignored.
++long sys_execve_sigdefault(const char* fname, const char** argvp, const char** envp, unsigned long long sigdefault);
++
+ #endif // LINUX_EXECVE_H
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -310,7 +310,27 @@ void darling_sigexc_self(void)
+ 	// Make sigexc_handler the handler for all signals in the process
+ 	for (int i = 1; i <= 31; i++)
+ 	{
+-		if (i == LINUX_SIGSTOP || i == LINUX_SIGKILL || i == LINUX_SIGCHLD)
++		if (i == LINUX_SIGSTOP || i == LINUX_SIGKILL)
++			continue;
++
++		/* START_SIGEXC_INHERITED_IGNORE */
++#ifndef VARIANT_DYLD
++		// A signal ignored before exec stays ignored, and the table of this image has to say so. The loader keeps the
++		// host ignoring it until it is asked about here: dyld, which runs first and has a table of its own, does not ask.
++		struct linux_sigaction inherited;
++		inherited.sa_sigaction = NULL;
++		LINUX_SYSCALL(__NR_rt_sigaction, i, NULL, &inherited, sizeof(inherited.sa_mask));
++		if (inherited.sa_sigaction == (linux_sig_handler*) SIG_IGN)
++		{
++			sig_handlers[i] = (bsd_sig_handler*) SIG_IGN;
++			// a background write to the terminal goes through only while the host ignores the signal too
++			if (i == LINUX_SIGTTOU)
++				continue;
++		}
++#endif
++		/* END_SIGEXC_INHERITED_IGNORE */
++
++		if (i == LINUX_SIGCHLD)
+ 			continue;
+ 
+ 		struct linux_sigaction sa;
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/execve.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/execve.c
+@@ -4,6 +4,7 @@
+ #include <stddef.h>
+ #include <stdbool.h>
+ #include <errno.h>
++#include <sys/signal.h>
+ 
+ #include <mach-o/loader.h>
+ #include <mach-o/fat.h>
+@@ -17,6 +18,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/readlink.h>
+ #include <darling/emulation/linux_premigration/signal/sigexc.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/signal/sigaction.h>
+ #include <darling/emulation/other/mach/lkm.h>
+ #include <darling/emulation/linux_premigration/vchroot_expand.h>
+ #include <darling/emulation/common/bsdthread/per_thread_wd.h>
+@@ -38,13 +40,40 @@ static inline bool istext(char c)
+ 	return c >= 0x20 && c < 0x7F;
+ }
+ 
++/* START_EXEC_IGNORED_SIGNALS */
++// Exec keeps an ignored signal ignored. Most dispositions live in the table of this library and never reach the host,
++// so the loader is told which they are: this one for the exec itself (fourth argument of the call, not Linux), the one of
++// the new image through the environment. Bit n-1 stands for Linux signal n.
++static unsigned int exec_ignored_signals(unsigned long long sigdefault)
++{
++	unsigned int ignored = 0;
++
++	for (int i = 1; i <= 31; i++)
++	{
++		if (sig_handlers[i] == (bsd_sig_handler*) SIG_IGN && !(sigdefault & (1ull << (i - 1))))
++			ignored |= 1u << (i - 1);
++	}
++
++	return ignored;
++}
++/* END_EXEC_IGNORED_SIGNALS */
++
+ long sys_execve(const char* fname, const char** argvp, const char** envp)
+ {
++	return sys_execve_sigdefault(fname, argvp, envp, 0);
++}
++
++long sys_execve_sigdefault(const char* fname, const char** argvp, const char** envp, unsigned long long sigdefault)
++{
+ 	int ret;
+ 	struct vchroot_expand_args vc;
+ 	char mldr_path[4096];
+ 	uint64_t mldr_path_length;
+ 	const char* path_to_exec = vc.path;
++	// envp points at these up to the exec itself
++	char mldr_lifetime_pipe_env[32] = { '\0' };
++	char mldr_sigign_env[32] = { '\0' };
++	const unsigned int ignored = exec_ignored_signals(sigdefault);
+ 
+ 	ret = dserver_rpc_mldr_path(mldr_path, sizeof(mldr_path), &mldr_path_length);
+ 	if (ret < 0) {
+@@ -187,15 +216,15 @@ long sys_execve(const char* fname, const
+ 		struct linux_sockaddr_un* server_socket_address = dserver_rpc_hooks_get_server_address();
+ 		const char* server_socket_path = server_socket_address->sun_path;
+ 
+-		char mldr_lifetime_pipe_env[32] = { '\0' };
+ 		__simple_snprintf(mldr_lifetime_pipe_env, sizeof(mldr_lifetime_pipe_env) - 1, "__mldr_lifetime_pipe=%d", __dserver_get_process_lifetime_pipe());
++		__simple_snprintf(mldr_sigign_env, sizeof(mldr_sigign_env) - 1, "__mldr_sigign=%x", ignored);
+ 
+ 		// count original env vars
+ 		while (envp[len++]);
+ 
+-		const int new_env_count = 2;
++		const int new_env_count = 3;
+ 
+-		// allocate a new envp and env0, env1
++		// allocate a new envp and env0, env1, env2
+ 		modenvp = (const char**)__builtin_alloca(sizeof(void*) * (len + new_env_count));
+ 		buf = __builtin_alloca(strlen(server_socket_path) + sizeof("__mldr_sockpath="));
+ 
+@@ -204,6 +233,7 @@ long sys_execve(const char* fname, const
+ 		strcat(buf, server_socket_path);
+ 		modenvp[0] = buf;
+ 		modenvp[1] = mldr_lifetime_pipe_env;
++		modenvp[2] = mldr_sigign_env;
+ 
+ 		// append original env vars
+ 		for (int i = new_env_count; i < len + new_env_count; i++)
+@@ -245,7 +275,7 @@ long sys_execve(const char* fname, const
+ 	// let xtrace inject itself into the execve, if necessary
+ 	_xtrace_execve_inject(&envp);
+ 
+-	ret = LINUX_SYSCALL(__NR_execve, path_to_exec, argvp, envp);
++	ret = LINUX_SYSCALL(__NR_execve, path_to_exec, argvp, envp, ignored);
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
+@@ -10,6 +10,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/process/execve.h>
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
++#include <darling/emulation/conversion/signal/duct_signals.h>
+ #include <darling/emulation/conversion/fcntl/open.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
+@@ -218,7 +219,7 @@ no_fork:
+ 			}
+ 			/* END_SPAWN_CLOEXEC_DEFAULT */
+ 
+-			// POSIX_SPAWN_SETSIGDEF has nothing to do: exec carries no ignored signal into the new image
++			// POSIX_SPAWN_SETSIGDEF is applied by the exec below, to the new image only
+ 			// TODO: scheduling attributes, process type, jetsam and persona are not applied
+ 		}
+ 		if (desc && desc->factp)
+@@ -404,7 +405,15 @@ no_fork:
+ 			envp = new_envp;
+ 		}
+ 
+-		ret = sys_execve((char*) path, argvp, envp);
++		/* START_SPAWN_SETSIGDEF */
++		// As in XNU, the signals named here go back to default in the new image and nowhere else: a caller of
++		// SETEXEC whose exec fails keeps its dispositions.
++		linux_sigset_t sigdefault = 0;
++		if (desc && desc->attrp && (desc->attrp->psa_flags & POSIX_SPAWN_SETSIGDEF))
++			sigset_bsd_to_linux(&desc->attrp->psa_sigdefault, &sigdefault);
++
++		ret = sys_execve_sigdefault((char*) path, argvp, envp, sigdefault);
++		/* END_SPAWN_SETSIGDEF */
+ fail:
+ 		//__simple_kprintf("posix_spawn is failing with %d\n", ret);
+ 		if (desc && desc->attrp && desc->attrp->psa_flags & POSIX_SPAWN_SETEXEC)

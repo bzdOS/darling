@@ -481,3 +481,6 @@ xnu xnu-emulation-proc-info.patch
 # xnu-emulation-local-peerpid.patch: getsockopt(SOL_LOCAL, LOCAL_PEERPID) was taken for IP_HDRINCL. Needs the loader's
 # SO_PEERCRED. Applies after xnu-emulation-getsockopt-bounds.patch.
 xnu xnu-emulation-local-peerpid.patch
+# xnu-emulation-spawn-sigign.patch: execv and posix_spawn put every ignored signal back to default, which also left
+# POSIX_SPAWN_SETSIGDEF with nothing to do. Applies after xnu-emulation-spawn-file-actions.patch.
+xnu xnu-emulation-spawn-sigign.patch
