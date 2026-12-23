@@ -497,3 +497,5 @@ foundation foundation-nslog-stderr.patch
 darlingserver darlingserver-checkout-leaves-thread.patch
 # libkqueue-kqchan-modify-reply.patch: a modify read a queued notification as its reply, which failed kevent and muted the channel.
 libkqueue libkqueue-kqchan-modify-reply.patch
+# libkqueue-proc-modify-fflags.patch: adding a process knote again replaced its subscription with the epoll mask.
+libkqueue libkqueue-proc-modify-fflags.patch

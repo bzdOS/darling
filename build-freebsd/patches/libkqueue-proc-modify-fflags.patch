@@ -1,0 +1,24 @@
+diff --git a/src/linux/proc.c b/src/linux/proc.c
+index 3233475..f683b1c 100644
+--- a/src/linux/proc.c
++++ b/src/linux/proc.c
+@@ -249,7 +249,8 @@ evfilt_proc_knote_modify(struct filter *filt, struct knote *kn,
+ 	call.header.number = dserver_kqchan_msgnum_proc_modify;
+ 	call.header.pid = getpid();
+ 	call.header.tid = THREAD_ID;
+-	call.flags = kn->data.events;
++	// the server filters process events by the subscription, not by the epoll mask
++	call.flags = kev->fflags;
+ 
+ 	rv = kqchan_send(kn->kdata.kn_dupfd, &call, sizeof(call));
+ 	if (kqchan_peer_gone(rv))
+@@ -264,6 +265,9 @@ evfilt_proc_knote_modify(struct filter *filt, struct knote *kn,
+ 		return -1;
+ 	}
+ 
++	// copyout filters events by the subscription recorded in the knote
++	kn->kev.fflags = kev->fflags;
++
+     return 0;
+ }
+ 
