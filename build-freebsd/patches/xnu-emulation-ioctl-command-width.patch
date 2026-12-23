@@ -1,0 +1,60 @@
+--- a/darling/src/libsystem_kernel/emulation/include/linux_premigration/misc/ioctl.h
++++ b/darling/src/libsystem_kernel/emulation/include/linux_premigration/misc/ioctl.h
+@@ -1,6 +1,6 @@
+ #ifndef LINUX_IOCTL_H
+ #define LINUX_IOCTL_H
+ 
+-long __real_ioctl(int fd, int req, void* arg);
++long __real_ioctl(int fd, unsigned long req, void* arg);
+ 
+ #endif // LINUX_IOCTL_H
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/ioctl/ioctl.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/ioctl/ioctl.h
+@@ -3,8 +3,8 @@
+ 
+ #include <stdint.h>
+ 
+-extern long __real_ioctl(int fd, int cmd, void* arg);
+-extern long sys_ioctl(int fd, int cmd, void* arg);
++extern long __real_ioctl(int fd, unsigned long req, void* arg);
++extern long sys_ioctl(int fd, unsigned long cmd, void* arg);
+ 
+ enum {
+ 	IOCTL_PASS,			/** ioctl cmd not known */
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/misc/ioctl.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/misc/ioctl.c
+@@ -4,7 +4,7 @@
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ 
+-long __real_ioctl(int fd, int req, void* arg)
++long __real_ioctl(int fd, unsigned long req, void* arg)
+ {
+ 	int ret;
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/ioctl/ioctl.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/ioctl/ioctl.c
+@@ -1,5 +1,6 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/ioctl/ioctl.h>
+ 
++#include <limits.h>
+ #include <sys/errno.h>
+ #include <stddef.h>
+ #include <stdbool.h>
+@@ -14,8 +15,15 @@
+ 	if (state == IOCTL_HANDLED) return retval; }
+ 
+ // Emulated ioctl implementation
+-long sys_ioctl(int fd, int cmd, void* arg)
++long sys_ioctl(int fd, unsigned long cmd, void* arg)
+ {
++	/* START_IOCTL_COMMAND_WIDTH */
++	// XNU compares all 64 bits of the command, so one with anything above the low 32 (a
++	// sign-extended int too) names no request; the host would drop those bits and run it
++	if (cmd > UINT_MAX)
++		return -ENOTTY;
++	/* END_IOCTL_COMMAND_WIDTH */
++
+ 	IOCTL_STEP(handle_filio(fd, cmd, arg, &retval));
+ 	IOCTL_STEP(handle_socket(fd, cmd, arg, &retval));
+ 	IOCTL_STEP(handle_termios(fd, cmd, arg, &retval));

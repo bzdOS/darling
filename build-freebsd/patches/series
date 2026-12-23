@@ -513,3 +513,6 @@ xnu xnu-emulation-getdirentries-give-back.patch
 # xnu-emulation-guarded-descriptors.patch, xnu-emulation-caller-buffer-bounds.patch and
 # xnu-emulation-getdirentries-no-room.patch.
 xnu xnu-emulation-size-widths.patch
+# xnu-emulation-ioctl-command-width.patch: the ioctl request is an unsigned long all the way down, and one with
+# bits above 32 is ENOTTY instead of being taken for its low half.
+xnu xnu-emulation-ioctl-command-width.patch
