@@ -486,3 +486,5 @@ xnu xnu-emulation-local-peerpid.patch
 xnu xnu-emulation-spawn-sigign.patch
 # ld64 reached exit() with input parser threads still on objects of main(): now and then a link died
 cctools-port cctools-ld64-join-input-threads.patch
+# ld -r of objects with unwind information died with SIGILL: an iterator formed as &v[v.size()]
+cctools-port cctools-ld64-fixups-range.patch
