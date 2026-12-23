@@ -5,7 +5,8 @@
 #     because the unquoted $KEEP_DIRS patterns expanded against the probe sources in that directory).
 #  2. --apply-check deletes nothing and answers ok (rc 0) / refused (rc 4).
 #  3. stage-gate.sh tells the three keepone outcomes apart, with keep-one-check.sh --apply-check stubbed:
-#     pass / fail-apply-ok (total<=max, candidates removable) / FAIL (over=1 or --apply-check refused).
+#     pass / fail-apply-ok (total<=max, candidates removable) / FAIL (over=1 or apply check refused);
+#     the apply check comes from the verdict line (apply_check=) or, without the field, from --apply-check.
 #   Prints one line:  KEEPONE-OUTCOME-TEST pass|fail [failed checks]      exit 0 on pass.
 # Env: DARLING_BUILD_DIR or KEEPONE_ROOT for the CWD check (default: skip it when neither is set).
 HERE=$(cd "$(dirname "$0")" && pwd); SRC=$(cd "$HERE/.." && pwd)
@@ -56,6 +57,11 @@ ko_case FAIL          "KEEP-ONE verdict=fail series=a,b stale_logs=1 total=14.5G
 # guard: a verdict line with fields appended after over= parses by field, not by line suffix
 ko_case fail-apply-ok "KEEP-ONE verdict=fail series=a,b stale_logs=1 total=1.0G max=14G over=0 later_field=2" 1 0
 ko_case FAIL          "KEEP-ONE verdict=fail series=a,b stale_logs=1 total=14.5G max=14G over=1 later_field=2" 1 0
+# the answer of the verdict run is taken from the line, whatever a second run would say (the stub says the opposite)
+ko_case fail-apply-ok "KEEP-ONE verdict=fail series=a,b stale_logs=1 total=1.0G max=14G over=0 apply_check=ok" 1 4
+ko_case FAIL          "KEEP-ONE verdict=fail series=a,b stale_logs=1 total=1.0G max=14G over=0 apply_check=refused" 1 0
+ko_case FAIL          "KEEP-ONE verdict=fail series=a,b stale_logs=1 total=1.0G max=14G over=0 apply_check=maybe" 1 0
+ko_case FAIL          "KEEP-ONE verdict=fail series=a,b stale_logs=1 total=14.5G max=14G over=1 apply_check=ok" 1 0
 # a refused cleanup is red and prints the FAIL line
 AC_RC=4; export AC_RC; ko=skip
 ko_out "KEEP-ONE verdict=fail series=a,b stale_logs=1 total=1.0G max=14G over=0" 1 >"$T/line" 2>&1

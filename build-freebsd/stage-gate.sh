@@ -528,9 +528,9 @@ done
 # keepone is reported as exactly three outcomes (decision 22.11 19:14; the gate never applies, only --clean-sockets):
 #   pass             KEEP-ONE verdict=pass.
 #   fail-apply-ok    the check fails, total <= max, and every candidate is a path --apply is allowed to delete
-#                    (keep-one-check.sh --apply-check rc 0). A previous run's leftovers, not a broken tree: the gate
+#                    (apply_check=ok of keep-one-check.sh --with-apply-check). A previous run's leftovers, not a broken tree: the gate
 #                    goes on and exits 0. NOT a silent pass: the line says keepone=fail-apply-ok.
-#   FAIL             total > max, or a candidate --apply would refuse (--apply-check rc 4). Only this one is red and
+#   FAIL             total > max, or a candidate --apply would refuse (apply_check=refused). Only this one is red and
 #                    fails the gate.
 # STAGE_GATE_KEEPONE=0 opts out of the verdict entirely (keepone=skip); the default in the full gate is 1.
 ko=skip
@@ -538,7 +538,7 @@ if [ -f "$HERE/keep-one-check.sh" ]; then
 	_ko_root="${KEEPONE_ROOT:-$(dirname "$DARLING_BUILD_DIR")}"
 	export KEEPONE_ROOT="$_ko_root"
 	sh "$HERE/keep-one-check.sh" --clean-sockets 2>&1 | tail -1
-	_kv=$(sh "$HERE/keep-one-check.sh" 2>/dev/null); _krc=$?; kol=$_kv
+	_kv=$(sh "$HERE/keep-one-check.sh" --with-apply-check 2>/dev/null); _krc=$?; kol=$_kv
 	# start keepone_verdict
 	# START_KEEPONE_VERDICT
 	# Contract: kol is the one KEEP-ONE verdict line; sets ko=pass|fail-apply-ok|FAIL and prints the STAGECHK FAIL line
@@ -554,7 +554,10 @@ if [ -f "$HERE/keep-one-check.sh" ]; then
 			0) ;;
 			*) ko=FAIL; echo "STAGECHK FAIL keepone=FAIL ($1; no over= field)"; return 0;;
 			esac
-			if sh "$HERE/keep-one-check.sh" --apply-check >/dev/null 2>&1; then
+			# the verdict run answers it for the same candidates; a line without the field is asked again
+			_ac=$(printf '%s\n' "$1" | tr ' ' '\n' | sed -n 's/^apply_check=//p')
+			[ -n "$_ac" ] || { sh "$HERE/keep-one-check.sh" --apply-check >/dev/null 2>&1 && _ac=ok; }
+			if [ "$_ac" = ok ]; then
 				ko=fail-apply-ok
 			else
 				ko=FAIL; echo "STAGECHK FAIL keepone=FAIL ($1; --apply-check refused a candidate, cleanup cannot remove it)"

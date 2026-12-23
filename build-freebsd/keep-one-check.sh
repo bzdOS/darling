@@ -2,6 +2,8 @@
 # keep-one-check.sh - "one tree, one final build, nothing grows" check. Read-only by default; only --clean-sockets (stale mldr sockets) and --apply (exactly the --list paths) delete.
 # usage: keep-one-check.sh           prints exactly one line: KEEP-ONE verdict=pass|fail <details>; exit 1 on fail. Without KEEPONE_ROOT or DARLING_BUILD_DIR: rc 2, "KEEP-ONE usage error: KEEPONE_ROOT or DARLING_BUILD_DIR required" (a usage error, not a verdict).
 #        keep-one-check.sh --clean-sockets  removes only stale /tmp/darling-mldr-<pid>-<fd> sockets (dead pid, >5 min); prints KEEP-ONE sockets removed=N kept_live=M
+#        keep-one-check.sh --with-apply-check  the verdict, and on fail the answer of --apply-check for the candidates of the
+#                                    same scan as a last field apply_check=ok|refused (one walk of the tree instead of two).
 #        keep-one-check.sh --list    prints the candidate paths (one per line); still deletes nothing
 #        keep-one-check.sh --apply   deletes exactly the paths --list prints, then prints the verdict again. Only paths whose
 #                                    realpath is inside <root>/build or <root>/backup; any other path: refuse, delete nothing, rc 4.
@@ -50,10 +52,11 @@ B="$ROOT/build"; BK="$ROOT/backup"; MAXG="${KEEPONE_MAX_GB:-18}"
 FOREIGN="${KEEPONE_FOREIGN:-alt2-r}"; AGE="${KEEPONE_MIN_AGE_MIN:-120}"
 # flags combine in any order: --clean-sockets runs first, then --list / --apply / the check
 # (only $1 used to be read, so "--apply --clean-sockets" silently skipped the socket cleanup)
-MODE=check; CLEAN=0
+MODE=check; CLEAN=0; WITH_AC=0
 for _a in "$@"; do
 	case "$_a" in
 	--list) MODE=list;; --apply) MODE=apply;; --apply-check) MODE=applycheck;; --clean-sockets) CLEAN=1;;
+	--with-apply-check) WITH_AC=1;;
 	*) echo "KEEP-ONE verdict=fail unknown-arg $_a"; exit 2;;
 	esac
 done
@@ -146,11 +149,58 @@ owner() {
 OPEN=" $(timeout 60 fstat -f "$B" 2>/dev/null | awk 'NR>1 && $6 ~ /^[0-9]+$/ {print $6}' | sort -u | tr '\n' ' ')"
 
 # probe runner logs and traces (run-*-probe.sh): <kind>.log (or the old <kind>-MMDD-HHMMSS.log), -ktrace.out and -ring.bin (diag ring); handled in 1d only
-is_probe() { printf '%s\n' "$1" | grep -Eq '^[a-z][a-z0-9-]*(-[0-9]{4}-[0-9]{6})?(\.log|-ktrace\.out|-ring\.bin|-dserver\.txt|-dserver-full\.txt|-dserver-head\.txt|-procstat\.txt|-srvgone\.txt|-server-stderr\.txt)$'; }
+# START_PROBE_CLASSIFY
+# Contract: is_probe NAME and is_probe_old NAME answer like the two expressions below and start no process: they run
+# several times for every file of build/, and a grep each took minutes on a loaded host.
+#   is_probe      ^[a-z][a-z0-9-]*(\.log|-ktrace\.out|-ring\.bin|-dserver\.txt|-dserver-full\.txt|-dserver-head\.txt|-procstat\.txt|-srvgone\.txt|-server-stderr\.txt)$
+#   is_probe_old  ^<prefix>[0-9]*-[0-9]+(\.log|-dserver(-head)?\.txt)$   with a prefix of PROBE_OLD_PREFIXES
+# run_kind STEM sets _kd to the stem without a trailing -MMDD-HHMMSS.
+is_probe() {
+	case "$1" in
+	*.log) _ps=${1%.log};;
+	*-ktrace.out) _ps=${1%-ktrace.out};;
+	*-ring.bin) _ps=${1%-ring.bin};;
+	*-dserver.txt) _ps=${1%-dserver.txt};;
+	*-dserver-full.txt) _ps=${1%-dserver-full.txt};;
+	*-dserver-head.txt) _ps=${1%-dserver-head.txt};;
+	*-procstat.txt) _ps=${1%-procstat.txt};;
+	*-srvgone.txt) _ps=${1%-srvgone.txt};;
+	*-server-stderr.txt) _ps=${1%-server-stderr.txt};;
+	*) return 1;;
+	esac
+	# the letters are spelled out: a range in a shell pattern follows the collation of the locale
+	case "$_ps" in
+	*[!abcdefghijklmnopqrstuvwxyz0123456789-]*) return 1;;
+	[abcdefghijklmnopqrstuvwxyz]*) return 0;;
+	esac
+	return 1
+}
 # Old sig-reentry-probe-run.sh naming (before <kind>-MMDD-HHMMSS): <prefix><run>-<i>.log and
 # <prefix><run>-<i>-dserver[-head].txt, for the runner prefixes used on this tree. All of them are probe candidates.
 PROBE_OLD_PREFIXES="cancelrpc abold abnew cnt sigre"
-is_probe_old() { for _p in $PROBE_OLD_PREFIXES; do printf '%s\n' "$1" | grep -Eq "^${_p}[0-9]*-[0-9]+(\.log|-dserver(-head)?\.txt)\$" && return 0; done; return 1; }
+is_probe_old() {
+	case "$1" in
+	*-dserver-head.txt) _ps=${1%-dserver-head.txt};;
+	*-dserver.txt) _ps=${1%-dserver.txt};;
+	*.log) _ps=${1%.log};;
+	*) return 1;;
+	esac
+	for _pp in $PROBE_OLD_PREFIXES; do
+		case "$_ps" in "$_pp"*-*) ;; *) continue;; esac
+		_pr=${_ps#"$_pp"}
+		case "${_pr%%-*}" in *[!0123456789]*) continue;; esac
+		case "${_pr#*-}" in ''|*[!0123456789]*) continue;; esac
+		return 0
+	done
+	return 1
+}
+run_kind() {
+	case "$1" in
+	*-[0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]) _kd=${1%-????-??????};;
+	*) _kd=$1;;
+	esac
+}
+# END_PROBE_CLASSIFY
 
 # ---- 1. stale top-level logs/png/cores ----
 if [ -d "$B" ]; then
@@ -244,7 +294,7 @@ if [ -d "$B" ]; then
 		*" $_st=keep "*) _k=1;;
 		*" $_st=del "*) _k=0;;
 		*)
-			_kd=$(printf '%s' "$_st" | sed -E 's/-[0-9]{4}-[0-9]{6}$//')
+			run_kind "$_st"
 			case " $_keepstems " in
 			*" $_st "*) _k=1;;
 			*)
@@ -428,5 +478,14 @@ np=$(grep -c "	probe	" "$T"); nsb=$(grep -c "	stray	" "$T"); nsc=$(grep -c -e "s
 cb=$(awk -F'\t' '$2!="probe" {s+=$1} END{print s+0}' "$T")
 gb=$(awk -v k="$kb" 'BEGIN{printf "%.1f", k/1048576}')
 v=pass; { [ "$ns" -gt 0 ] || [ "$nl" -gt 0 ] || [ "$nd" -gt 0 ] || [ "$nb" -gt 0 ] || [ "$nsb" -gt 0 ] || [ "$nsc" -gt 0 ] || [ $over = 1 ]; } && v=fail
-echo "KEEP-ONE verdict=$v series=${KEEP1:-none},${KEEP2:-none} stale_logs=$nl experiment_dirs=$nd backup_dups=$nb stale_sockets=$ns candidate_bytes=$cb total=${gb}G max=${MAXG}G probe_logs=$np stray_builds=$nsb scratch_files=$nsc over=$over"
+# START_VERDICT_APPLY_CHECK
+# Contract: with --with-apply-check a failed verdict ends with apply_check=ok when --apply may delete every candidate of
+# this scan and apply_check=refused when it may not (the rules of --apply-check); no field otherwise.
+ac=""
+if [ "$WITH_AC" = 1 ] && [ $v = fail ]; then
+	validate_apply
+	if [ "$APPLY_BAD" = 0 ]; then ac=" apply_check=ok"; else ac=" apply_check=refused"; fi
+fi
+# END_VERDICT_APPLY_CHECK
+echo "KEEP-ONE verdict=$v series=${KEEP1:-none},${KEEP2:-none} stale_logs=$nl experiment_dirs=$nd backup_dups=$nb stale_sockets=$ns candidate_bytes=$cb total=${gb}G max=${MAXG}G probe_logs=$np stray_builds=$nsb scratch_files=$nsc over=$over$ac"
 [ $v = pass ]
