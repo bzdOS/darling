@@ -1,0 +1,218 @@
+--- a/duct-tape/src/task.c
++++ b/duct-tape/src/task.c
+@@ -551,17 +551,211 @@
+ 	dtape_stub_unsafe();
+ };
+ 
++// <copied from="xnu://7195.141.2/osfmk/kern/task_policy.c" (qos_* helpers)>
++
++kern_return_t qos_latency_policy_validate(task_latency_qos_t ltier) {
++	if ((ltier != LATENCY_QOS_TIER_UNSPECIFIED) && ((ltier > LATENCY_QOS_TIER_5) || (ltier < LATENCY_QOS_TIER_0))) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	return KERN_SUCCESS;
++};
++
++kern_return_t qos_throughput_policy_validate(task_throughput_qos_t ttier) {
++	if ((ttier != THROUGHPUT_QOS_TIER_UNSPECIFIED) && ((ttier > THROUGHPUT_QOS_TIER_5) || (ttier < THROUGHPUT_QOS_TIER_0))) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	return KERN_SUCCESS;
++};
++
++uint32_t qos_extract(uint32_t qv) {
++	return qv & 0xFF;
++};
++
++uint32_t qos_latency_policy_package(uint32_t qv) {
++	return (qv == LATENCY_QOS_TIER_UNSPECIFIED) ? LATENCY_QOS_TIER_UNSPECIFIED : ((0xFF << 16) | qv);
++};
++
++uint32_t qos_throughput_policy_package(uint32_t qv) {
++	return (qv == THROUGHPUT_QOS_TIER_UNSPECIFIED) ? THROUGHPUT_QOS_TIER_UNSPECIFIED : ((0xFE << 16) | qv);
++};
++
++// </copied>
++
++static kern_return_t dtape_task_qos_validate(task_latency_qos_t ltier, task_throughput_qos_t ttier) {
++	kern_return_t kr = qos_latency_policy_validate(ltier);
++	return (kr != KERN_SUCCESS) ? kr : qos_throughput_policy_validate(ttier);
++};
++
++// The host schedules the guest's processes, so a task's policy changes nothing here. It is still the task's state:
++// what one process set, another one reads back (a browser asks for the role it gave to its helper processes).
++// The checks and the fields are the ones of XNU's task_policy_set() and task_policy_get().
+ kern_return_t task_policy_get(task_t task, task_policy_flavor_t flavor, task_policy_t policy_info, mach_msg_type_number_t* count, boolean_t* get_default) {
+-	dtape_stub_unsafe();
++	if (task == TASK_NULL || task == kernel_task) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	struct task_requested_policy requested = {};
++
++	if (!*get_default) {
++		task_lock(task);
++		requested = task->requested_policy;
++		task_unlock(task);
++	}
++
++	switch (flavor) {
++		case TASK_CATEGORY_POLICY: {
++			task_category_policy_t info = (task_category_policy_t)policy_info;
++
++			if (*count < TASK_CATEGORY_POLICY_COUNT) {
++				return KERN_INVALID_ARGUMENT;
++			}
++
++			info->role = requested.trp_role;
++			return KERN_SUCCESS;
++		};
++
++		case TASK_BASE_QOS_POLICY:
++		case TASK_OVERRIDE_QOS_POLICY: {
++			task_qos_policy_t info = (task_qos_policy_t)policy_info;
++			bool base = flavor == TASK_BASE_QOS_POLICY;
++
++			if (*count < TASK_QOS_POLICY_COUNT) {
++				return KERN_INVALID_ARGUMENT;
++			}
++
++			info->task_latency_qos_tier = qos_latency_policy_package(base ? requested.trp_base_latency_qos : requested.trp_over_latency_qos);
++			info->task_throughput_qos_tier = qos_throughput_policy_package(base ? requested.trp_base_through_qos : requested.trp_over_through_qos);
++			return KERN_SUCCESS;
++		};
++
++		case TASK_SUPPRESSION_POLICY: {
++			task_suppression_policy_t info = (task_suppression_policy_t)policy_info;
++
++			if (*count < TASK_SUPPRESSION_POLICY_COUNT) {
++				return KERN_INVALID_ARGUMENT;
++			}
++
++			memset(info, 0, sizeof(*info));
++			info->active = requested.trp_sup_active;
++			info->lowpri_cpu = requested.trp_sup_lowpri_cpu;
++			info->timer_throttle = qos_latency_policy_package(requested.trp_sup_timer);
++			info->disk_throttle = requested.trp_sup_disk;
++			info->throughput_qos = qos_throughput_policy_package(requested.trp_sup_throughput);
++			info->suppressed_cpu = requested.trp_sup_cpu;
++			info->background_sockets = requested.trp_sup_bg_sockets;
++			return KERN_SUCCESS;
++		};
++
++		default:
++			// also TASK_POLICY_STATE: the effective policy it reports is not computed here
++			dtape_log_warning("%s: unimplemented flavor %d", __FUNCTION__, (int)flavor);
++			return KERN_INVALID_ARGUMENT;
++	}
+ };
+ 
+ void task_policy_get_deallocate(task_policy_get_t task_policy_get) {
+-	dtape_stub_unsafe();
++	return task_deallocate((task_t)task_policy_get);
+ };
+ 
+ kern_return_t task_policy_set(task_t task, task_policy_flavor_t flavor, task_policy_t policy_info, mach_msg_type_number_t count) {
+-	dtape_stub_safe();
+-	return KERN_SUCCESS;
++	if (task == TASK_NULL || task == kernel_task) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	switch (flavor) {
++		case TASK_CATEGORY_POLICY: {
++			task_category_policy_t info = (task_category_policy_t)policy_info;
++
++			if (count < TASK_CATEGORY_POLICY_COUNT) {
++				return KERN_INVALID_ARGUMENT;
++			}
++
++			switch (info->role) {
++				case TASK_FOREGROUND_APPLICATION:
++				case TASK_BACKGROUND_APPLICATION:
++				case TASK_DEFAULT_APPLICATION:
++					break;
++
++				case TASK_CONTROL_APPLICATION:
++				case TASK_GRAPHICS_SERVER:
++					// only for itself, and only for root; the effective user is kept in the audit token
++					if (task != current_task() || task->audit_token.val[1] != 0) {
++						return KERN_INVALID_ARGUMENT;
++					}
++					break;
++
++				default:
++					return KERN_INVALID_ARGUMENT;
++			}
++
++			task_lock(task);
++			task->requested_policy.trp_role = info->role;
++			task_unlock(task);
++			return KERN_SUCCESS;
++		};
++
++		case TASK_BASE_QOS_POLICY:
++		case TASK_OVERRIDE_QOS_POLICY:
++		case TASK_BASE_LATENCY_QOS_POLICY:
++		case TASK_BASE_THROUGHPUT_QOS_POLICY: {
++			task_qos_policy_t info = (task_qos_policy_t)policy_info;
++
++			if (count < TASK_QOS_POLICY_COUNT) {
++				return KERN_INVALID_ARGUMENT;
++			}
++
++			kern_return_t kr = dtape_task_qos_validate(info->task_latency_qos_tier, info->task_throughput_qos_tier);
++			if (kr != KERN_SUCCESS) {
++				return kr;
++			}
++
++			uint32_t lqos = qos_extract(info->task_latency_qos_tier);
++			uint32_t tqos = qos_extract(info->task_throughput_qos_tier);
++
++			task_lock(task);
++			if (flavor == TASK_OVERRIDE_QOS_POLICY) {
++				task->requested_policy.trp_over_latency_qos = lqos;
++				task->requested_policy.trp_over_through_qos = tqos;
++			} else {
++				if (flavor != TASK_BASE_THROUGHPUT_QOS_POLICY) {
++					task->requested_policy.trp_base_latency_qos = lqos;
++				}
++				if (flavor != TASK_BASE_LATENCY_QOS_POLICY) {
++					task->requested_policy.trp_base_through_qos = tqos;
++				}
++			}
++			task_unlock(task);
++			return KERN_SUCCESS;
++		};
++
++		case TASK_SUPPRESSION_POLICY: {
++			task_suppression_policy_t info = (task_suppression_policy_t)policy_info;
++
++			if (count < TASK_SUPPRESSION_POLICY_COUNT) {
++				return KERN_INVALID_ARGUMENT;
++			}
++
++			kern_return_t kr = dtape_task_qos_validate(info->timer_throttle, info->throughput_qos);
++			if (kr != KERN_SUCCESS) {
++				return kr;
++			}
++
++			task_lock(task);
++			task->requested_policy.trp_sup_active = info->active ? 1 : 0;
++			task->requested_policy.trp_sup_lowpri_cpu = info->lowpri_cpu ? 1 : 0;
++			task->requested_policy.trp_sup_timer = qos_extract(info->timer_throttle);
++			task->requested_policy.trp_sup_disk = info->disk_throttle ? 1 : 0;
++			task->requested_policy.trp_sup_throughput = qos_extract(info->throughput_qos);
++			task->requested_policy.trp_sup_cpu = info->suppressed_cpu ? 1 : 0;
++			task->requested_policy.trp_sup_bg_sockets = info->background_sockets ? 1 : 0;
++			task_unlock(task);
++			return KERN_SUCCESS;
++		};
++
++		default:
++			dtape_log_warning("%s: unimplemented flavor %d", __FUNCTION__, (int)flavor);
++			return KERN_INVALID_ARGUMENT;
++	}
+ };
+ 
+ void task_policy_set_deallocate(task_policy_set_t task_policy_set) {

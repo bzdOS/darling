@@ -380,3 +380,6 @@ xnu xnu-emulation-signal-default-unblocked.patch
 # xnu-emulation-signal-continue-handler.patch: the signal handler dropped SIGCONT before looking at what the
 # application had set, so its handler was never called.
 xnu xnu-emulation-signal-continue-handler.patch
+# darlingserver-task-policy-store.patch: task_policy_get() was an unsafe stub and ended the server on the first call;
+# task_policy_set() kept nothing. Checked by task-policy-probe.
+darlingserver darlingserver-task-policy-store.patch
