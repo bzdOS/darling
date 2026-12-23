@@ -3186,8 +3186,8 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         return freebsd_raw_syscall(SYS_pwrite, a1, a2, a3, a4, 0, 0);
     case LINUX_SYS_readlink:
         /* readlink(path, buf, bufsiz) — identical signature/semantics on
-         * both OSes. */
-        return freebsd_raw_syscall(SYS_readlink, a1, a2, a3, 0, 0, 0);
+         * both OSes, except for the links of /proc/self. */
+        return linux_readlinkat(AT_FDCWD, a1, a2, a3);
     case LINUX_SYS_clock_gettime: {
         /* clock_gettime(clockid, *tp) — struct timespec is the same layout
          * on both OSes; only the clockid VALUE needs translating, and it does
@@ -3868,7 +3868,7 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
     case LINUX_SYS_readlinkat:
         /* readlinkat(dirfd, path, buf, bufsiz): no flags, AT_FDCWD is -100
          * on both OSes. Chromium's ProcessSingleton and base::realpath need it. */
-        return freebsd_raw_syscall(SYS_readlinkat, a1, a2, a3, a4, 0, 0);
+        return linux_readlinkat(a1, a2, a3, a4);
     case LINUX_SYS_symlinkat:
         /* symlinkat(target, newdirfd, linkpath): same order and meaning. */
         return freebsd_raw_syscall(SYS_symlinkat, a1, a2, a3, 0, 0, 0);

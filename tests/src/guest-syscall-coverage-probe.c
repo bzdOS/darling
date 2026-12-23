@@ -21,6 +21,7 @@
 #include <fcntl.h>
 #include <time.h>
 #include <sys/types.h>
+#include <sys/param.h>
 #include <sys/select.h>
 #include <sys/time.h>
 #include <sys/stat.h>
@@ -417,6 +418,50 @@ static void io_checks(void) {
 	close(server);
 }
 
+static int same_file(const struct stat* one, const char* path) {
+	struct stat other;
+
+	return stat(path, &other) == 0 && other.st_dev == one->st_dev && other.st_ino == one->st_ino;
+}
+
+/* Relative paths. The guest library makes each of them absolute itself, from the working directory or from the
+ * directory behind the descriptor, and tells the program their names the same way (F_GETPATH, getcwd). */
+static void relative_path_checks(const char* dir, int fd) {
+	char text[MAXPATHLEN];
+	const char* leaf = strrchr(dir, '/') + 1;
+	struct stat file, folder;
+	int back, by_dir, d, r, a, b, c;
+
+	back = open(".", O_RDONLY);
+	r = chdir(dir);
+	a = access("file", F_OK);
+	memset(text, 0, sizeof(text));
+	c = stat(".", &folder) == 0 && getcwd(text, sizeof(text)) != NULL && strstr(text, leaf) != NULL
+	    && same_file(&folder, text);
+	check("getcwd", c, "path=%s", text);
+	b = fchdir(back);
+	check("chdir", r == 0 && a == 0 && b == 0 && access("file", F_OK) == -1, "chdir=%d access=%d fchdir=%d", r, a, b);
+	close(back);
+
+	memset(text, 0, sizeof(text));
+	r = fcntl(fd, F_GETPATH, text);
+	check("getpath", r == 0 && fstat(fd, &file) == 0 && strstr(text, leaf) != NULL && same_file(&file, text),
+	    "r=%d path=%s", r, text);
+
+	d = open(dir, O_RDONLY | O_DIRECTORY);
+	by_dir = openat(d, "file", O_RDONLY);
+	r = by_dir >= 0 && fstat(by_dir, &folder) == 0 && folder.st_ino == file.st_ino;
+	a = faccessat(d, "file", F_OK, 0);
+	b = faccessat(d, "absent", F_OK, 0);
+	check("openat", r && a == 0 && b == -1 && errno == ENOENT, "open=%d access=%d absent=%d", by_dir, a, b);
+	if (by_dir >= 0)
+		close(by_dir);
+	close(d);
+	errno = 0;
+	r = openat(d, "file", O_RDONLY);
+	check("openat_closed", r == -1 && errno == EBADF, "r=%d", r);
+}
+
 static void file_checks(void) {
 	char dir[] = "/tmp/syscall-probe.XXXXXX";
 	char path[128], other[128], fifo[128], text[64];
@@ -424,7 +469,7 @@ static void file_checks(void) {
 	struct stat state;
 	ssize_t length;
 	mode_t previous;
-	int fd, back, r, a, b, c;
+	int fd, r, a, b, c;
 
 	if (mkdtemp(dir) == NULL) {
 		check("file_setup", 0, "mkdtemp");
@@ -489,13 +534,8 @@ static void file_checks(void) {
 		    "set=%d length=%d remove=%d", r, (int)length, a);
 	}
 
-	back = open(".", O_RDONLY);
-	r = chdir(dir);
-	a = access("file", F_OK);
-	b = fchdir(back);
-	check("chdir", r == 0 && a == 0 && b == 0, "chdir=%d access=%d fchdir=%d", r, a, b);
+	relative_path_checks(dir, fd);
 
-	close(back);
 	close(fd);
 	unlink(path);
 	unlink(other);

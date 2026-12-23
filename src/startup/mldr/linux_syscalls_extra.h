@@ -11,11 +11,14 @@
 
 #pragma once
 
+#include <limits.h>
+#include <stdbool.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/specialfd.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#include <sys/user.h>
 
 #include "linux_siginfo.h"
 
@@ -484,6 +487,75 @@ linux_mknod(long path, long mode)
         return fd;
     freebsd_raw_syscall(SYS_close, fd, 0, 0, 0, 0, 0);
     return 0;
+}
+
+/*
+ * purpose:  answers readlink(2) of the links Linux keeps in /proc/self for the working directory
+ *           and for every descriptor. The guest library turns each relative path into an absolute
+ *           one through them, so open("x"), openat(dir, "x"), F_GETPATH and getcwd() all end here;
+ *           nothing is mounted on the host's /proc and the host call returned ENOENT for each.
+ * input:    path - what the guest asked for; buf, size - where the target goes, not terminated and
+ *           cut at size, as readlink(2) does.
+ * output:   true and the call's result in *result when the path is one of these links; false for
+ *           any other path, which the caller hands to the host.
+ * A descriptor that is not open, or has no place in the file system, is EBADF: the guest takes the
+ * error for openat() and F_GETPATH, and both owe the program that one. A directory entry the host
+ * no longer knows the name of is ENOENT.
+ */
+static bool
+linux_self_link(const char *path, char *buf, long size, long *result)
+{
+    static const char cwd_link[] = "/proc/self/cwd", fd_links[] = "/proc/self/fd/";
+    struct kinfo_file kf;
+    char cwd[PATH_MAX];
+    const char *target, *digit;
+    size_t length;
+    long fd = 0, r;
+
+    /* START_SELF_LINK */
+    if (strcmp(path, cwd_link) == 0) {
+        r = freebsd_raw_syscall(SYS___getcwd, (long)cwd, sizeof(cwd), 0, 0, 0, 0);
+        target = cwd;
+    } else if (strncmp(path, fd_links, sizeof(fd_links) - 1) == 0) {
+        digit = path + sizeof(fd_links) - 1;
+        if (*digit == '\0')
+            return false;
+        for (; *digit >= '0' && *digit <= '9' && fd <= INT_MAX; digit++)
+            fd = fd * 10 + (*digit - '0');
+        memset(&kf, 0, sizeof(kf));
+        kf.kf_structsize = sizeof(kf);
+        r = *digit != '\0' || fd > INT_MAX
+            ? -EBADF : freebsd_raw_syscall(SYS_fcntl, fd, F_KINFO, (long)&kf, 0, 0, 0);
+        if (r >= 0 && kf.kf_type != KF_TYPE_VNODE && kf.kf_type != KF_TYPE_FIFO)
+            r = -EBADF;
+        target = kf.kf_path;
+    } else {
+        return false;
+    }
+    if (r >= 0 && target[0] != '/')
+        r = -ENOENT;
+    if (r >= 0 && size <= 0)
+        r = -EINVAL;
+    if (r >= 0) {
+        length = strlen(target);
+        if (length > (size_t)size)
+            length = (size_t)size;
+        memcpy(buf, target, length);
+        r = (long)length;
+    }
+    *result = r;
+    return true;
+    /* END_SELF_LINK */
+}
+
+static long
+linux_readlinkat(long dfd, long path, long buf, long size)
+{
+    long r;
+
+    if (path != 0 && linux_self_link((const char *)path, (char *)buf, size, &r))
+        return r;
+    return freebsd_raw_syscall(SYS_readlinkat, dfd, path, buf, size, 0, 0);
 }
 
 static long
