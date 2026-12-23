@@ -398,3 +398,8 @@ cocotron cocotron-coregraphics-rect-geometry.patch
 cocotron cocotron-onyx2d-bitmap-formats.patch
 # cocotron-wayland-display-mode.patch: asking for the display mode raised an exception on Wayland.
 cocotron cocotron-wayland-display-mode.patch
+# xnu-emulation-spawn-cloexec-default.patch: POSIX_SPAWN_CLOEXEC_DEFAULT walked descriptors 0..4095 with a server call
+# each, because the guest has no /proc/self/fd, and left higher ones open. close_range marks every descriptor in one
+# call. Applies after xnu-fork-wait-child-pipe.patch and
+# xnu-emulation-guarded-descriptors.patch.
+xnu xnu-emulation-spawn-cloexec-default.patch

@@ -1,0 +1,284 @@
+--- a/darling/src/libsystem_kernel/emulation/include/linux_premigration/linux-syscalls/linux-generic.h
++++ b/darling/src/libsystem_kernel/emulation/include/linux_premigration/linux-syscalls/linux-generic.h
+@@ -850,9 +850,11 @@
+ #define __NR_clone3 435
+ __SYSCALL(__NR_clone3, sys_clone3)
+ #endif
++#define __NR_close_range 436
++__SYSCALL(__NR_close_range, sys_close_range)
+ 
+ #undef __NR_syscalls
+-#define __NR_syscalls 436
++#define __NR_syscalls 437
+ 
+ /*
+  * 32 bit systems traditionally used different
+--- a/darling/src/libsystem_kernel/emulation/include/linux_premigration/linux-syscalls/linux-x86.h
++++ b/darling/src/libsystem_kernel/emulation/include/linux_premigration/linux-syscalls/linux-x86.h
+@@ -426,6 +426,7 @@
+ #define __NR_fspick 433
+ #define __NR_pidfd_open 434
+ #define __NR_clone3 435
++#define __NR_close_range 436
+ #define __NR_openat2 437
+ #define __NR_pidfd_getfd 438
+ 
+--- a/darling/src/libsystem_kernel/emulation/include/linux_premigration/linux-syscalls/linux-x86_64.h
++++ b/darling/src/libsystem_kernel/emulation/include/linux_premigration/linux-syscalls/linux-x86_64.h
+@@ -348,6 +348,7 @@
+ #define __NR_fspick 433
+ #define __NR_pidfd_open 434
+ #define __NR_clone3 435
++#define __NR_close_range 436
+ #define __NR_openat2 437
+ #define __NR_pidfd_getfd 438
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
+@@ -9,7 +9,6 @@
+ 
+ #include <darling/emulation/xnu_syscall/bsd/impl/process/execve.h>
+ #include <darling/emulation/common/base.h>
+-#include <darling/emulation/conversion/dirent/getdirentries.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/conversion/fcntl/open.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+@@ -34,7 +33,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/chdir.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/fchdir.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/fcntl/fcntl.h>
+-#include <darling/emulation/xnu_syscall/bsd/impl/dirent/getdirentries.h>
++#include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
+ 
+ #include <darlingserver/rpc.h>
+ 
+@@ -44,6 +43,8 @@
+ 
+ #define LINUX_ADDR_NO_RANDOMIZE 0x40000
+ 
++#define LINUX_CLOSE_RANGE_CLOEXEC 4
++
+ extern _libkernel_functions_t _libkernel_functions;
+ 
+ long sys_posix_spawn(int* pid, const char* path, const struct _posix_spawn_args_desc* desc,
+@@ -110,126 +111,27 @@
+ 				}
+ 			}
+ 
++			/* START_SPAWN_CLOEXEC_DEFAULT */
+ 			if (desc->attrp->psa_flags & POSIX_SPAWN_CLOEXEC_DEFAULT) {
+-				// set O_CLOEXEC on everything
+-				int dir = sys_open("/proc/self/fd", BSD_O_RDONLY, 0);
+-				char buf[4096];
+-				int len = 0;
+-
+-				//__simple_kprintf("asked for cloexec default\n");
+-
+-				if (dir < 0) {
+-					// No /proc/self/fd (FreeBSD host): walk the descriptor range instead.
+-					// Same rules as the listing below: skip the commpage fd and the
+-					// descriptors the file actions create; closed descriptors are skipped.
+-					for (int fd = 0; fd < 4096; fd++) {
+-						int skip = (fd == 1023);
+-						if (!skip && desc && desc->factp) {
+-							for (size_t j = 0; j < desc->factp->psfa_act_count; j++) {
+-								const struct xnu__psfa_action* act = &desc->factp->psfa_act_acts[j];
+-								int maybe_fd = act->psfaa_filedes;
+-								if (act->psfaa_type == XNU_PSFA_DUP2 || act->psfaa_type == XNU_PSFA_FILEPORT_DUP2)
+-									maybe_fd = act->psfaa_dup2args.psfad_newfiledes;
+-								else if (act->psfaa_type != XNU_PSFA_OPEN && act->psfaa_type != XNU_PSFA_INHERIT)
+-									continue;
+-								if (fd == maybe_fd) {
+-									skip = 1;
+-									break;
+-								}
+-							}
+-						}
+-						if (skip)
+-							continue;
+-						ret = sys_fcntl(fd, F_GETFD, 0);
+-						if (ret < 0)
+-							continue;
+-						ret = sys_fcntl(fd, F_SETFD, ret | FD_CLOEXEC);
+-						if (ret < 0)
+-							goto fail;
+-					}
+-					ret = 0;
+-					goto cloexec_done;
+-				}
+-
+-				while ((len = LINUX_SYSCALL(__NR_getdents64, dir, buf, sizeof(buf))) > 0) {
+-					struct linux_dirent64* dirent = (struct linux_dirent64*)&buf[0];
+-					for (int i = 0; i < len; i += dirent->d_reclen, dirent = (struct linux_dirent64*)&buf[i]) {
+-						int fd = -1;
+-
+-						//__simple_kprintf("dentry name: %s\n", dirent->d_name);
+-						if (dirent->d_name[0] == '.') {
+-							continue;
+-						}
+-
+-						fd = __simple_atoi(dirent->d_name, NULL);
+-
+-						// FIXME: pretty sure this should not be hardcoded
+-						if (fd == 1023) {
+-							// special commpage fd
+-							continue;
+-						}
+-
+-						if (desc && desc->factp) {
+-							// if this FD is one that we're creating, don't set O_CLOEXEC on it
+-							for (size_t j = 0; j < desc->factp->psfa_act_count; j++) {
+-								const struct xnu__psfa_action* act = &desc->factp->psfa_act_acts[j];
+-								int maybe_fd = act->psfaa_filedes;
+-
+-								switch (act->psfaa_type) {
+-									case XNU_PSFA_DUP2:
+-									case XNU_PSFA_FILEPORT_DUP2:
+-										maybe_fd = act->psfaa_dup2args.psfad_newfiledes;
+-										// fall through
+-
+-									case XNU_PSFA_OPEN:
+-									case XNU_PSFA_INHERIT:
+-										if (fd == maybe_fd) {
+-											maybe_fd = -1;
+-										}
+-										break;
+-
+-									default:
+-										break;
+-								}
+-
+-								// maybe_fd was set to -1, indicating the descriptors matched
+-								if (maybe_fd == -1) {
+-									fd = -1;
+-									break;
+-								}
+-							}
+-						}
+-
+-						// fd was set to -1, indicating we should skip it
+-						if (fd == -1) {
+-							continue;
+-						}
+-
+-						//__simple_kprintf("setting cloexec on %d\n", fd);
+-
+-						ret = sys_fcntl(fd, F_GETFD, 0);
+-						if (ret < 0) {
+-							close_internal(dir);
+-							goto fail;
+-						}
+-
+-						ret = sys_fcntl(fd, F_SETFD, ret | FD_CLOEXEC);
+-						if (ret < 0) {
+-							close_internal(dir);
+-							goto fail;
+-						}
+-					}
++				// Every open descriptor is marked at once, whatever its number. The file actions below take out
++				// what the new image gets: dup2 and open make unmarked descriptors, inherit clears the mark.
++				ret = LINUX_SYSCALL(__NR_close_range, 0, ~0U, LINUX_CLOSE_RANGE_CLOEXEC);
++				if (ret < 0)
++				{
++					ret = errno_linux_to_bsd(ret);
++					goto fail;
+ 				}
+ 
+-				close_internal(dir);
+-
+-				if (len < 0) {
+-					ret = len;
+-					goto fail;
++				// the one descriptor that exec itself carries over, see sys_execve()
++				int lifetime_pipe = __dserver_get_process_lifetime_pipe();
++				if (lifetime_pipe >= 0)
++				{
++					ret = sys_fcntl_nocancel(lifetime_pipe, F_SETFD, 0);
++					if (ret < 0)
++						goto fail;
+ 				}
+-cloexec_done:
+-				;
+ 			}
++			/* END_SPAWN_CLOEXEC_DEFAULT */
+ 
+ 			// TODO: other attributes
+ 		}
+@@ -251,7 +153,8 @@
+ 
+ 				if (act->psfaa_filedes == pipe[1] || (act->psfaa_type == XNU_PSFA_DUP2 && act->psfaa_dup2args.psfad_newfiledes == pipe[1]))
+ 				{
+-					ret = sys_dup(pipe[1]);
++					// the moved end has to stay close-on-exec, or the parent waits for the new image to end
++					ret = sys_fcntl_nocancel(pipe[1], F_DUPFD_CLOEXEC, 0);
+ 					if (ret < 0)
+ 						goto fail;
+ 
+@@ -291,10 +194,10 @@
+ 						// XNU: dup2 onto the same descriptor clears FD_CLOEXEC (that is how
+ 						// crashpad passes --handshake-fd); Linux dup2(fd, fd) is a no-op.
+ 						if (act->psfaa_filedes == act->psfaa_dup2args.psfad_newfiledes) {
+-							ret = sys_fcntl(act->psfaa_filedes, F_GETFD, 0);
++							ret = sys_fcntl_nocancel(act->psfaa_filedes, F_GETFD, 0);
+ 							if (ret < 0)
+ 								goto fail;
+-							ret = sys_fcntl(act->psfaa_filedes, F_SETFD, ret & ~FD_CLOEXEC);
++							ret = sys_fcntl_nocancel(act->psfaa_filedes, F_SETFD, ret & ~FD_CLOEXEC);
+ 							if (ret < 0)
+ 								goto fail;
+ 						}
+@@ -309,7 +212,7 @@
+ 							ret = -EPERM;
+ 							goto fail;
+ 						}
+-						ret = sys_open(act->psfaa_openargs.psfao_path,
++						ret = sys_open_nocancel(act->psfaa_openargs.psfao_path,
+ 								act->psfaa_openargs.psfao_oflag, act->psfaa_openargs.psfao_mode);
+ 						if (ret < 0)
+ 							goto fail;
+@@ -319,11 +222,10 @@
+ 							int fd = ret;
+ 							ret = sys_dup2(ret, act->psfaa_filedes);
+ 
++							// XNU closes the descriptor that open() returned: the action asked for one number only
++							close_internal(fd);
+ 							if (ret < 0)
+-							{
+-								close_internal(fd);
+ 								goto fail;
+-							}
+ 						}
+ 						break;
+ 					}
+@@ -353,11 +255,11 @@
+ 							ret = -EPERM;
+ 							goto fail;
+ 						}
+-						ret = sys_fcntl(act->psfaa_filedes, F_GETFD, 0);
++						ret = sys_fcntl_nocancel(act->psfaa_filedes, F_GETFD, 0);
+ 						if (ret < 0) {
+ 							goto fail;
+ 						}
+-						ret = sys_fcntl(act->psfaa_filedes, F_SETFD, ret & ~FD_CLOEXEC);
++						ret = sys_fcntl_nocancel(act->psfaa_filedes, F_SETFD, ret & ~FD_CLOEXEC);
+ 						if (ret < 0) {
+ 							goto fail;
+ 						}
+@@ -408,7 +310,7 @@
+ 		}
+ 		else
+ 		{
+-			sys_write(pipe[1], &ret, sizeof(ret));
++			sys_write_nocancel(pipe[1], &ret, sizeof(ret));
+ 			sys_exit(127);
+ 			__builtin_unreachable();
+ 		}
+@@ -437,7 +339,7 @@
+ 		long len;
+ 		do
+ 		{
+-			len = sys_read(pipe[0], &ret, sizeof(ret));
++			len = sys_read_nocancel(pipe[0], &ret, sizeof(ret));
+ 		}
+ 		while (len == -EINTR);
+ 		if (len != sizeof(ret))
