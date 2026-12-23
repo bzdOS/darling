@@ -1,0 +1,15 @@
+--- a/AppKit/Wayland.backend/WaylandDisplay.m
++++ b/AppKit/Wayland.backend/WaylandDisplay.m
+@@ -67,7 +67,11 @@
+                                       uint32_t name, const char *interface,
+                                       uint32_t version) {
+     WaylandDisplay *self = (WaylandDisplay *) data;
+-    (void) version;
++
++    /* What the compositor offers, once per connection. Without xdg_wm_base no
++     * window can be shown, and nothing else in the log of a process tells. */
++    fprintf(stderr, "[WaylandDisplay] registry.global name=%u interface='%s' "
++            "version=%u\n", name, interface, version);
+ 
+     if (strcmp(interface, wl_compositor_interface.name) == 0) {
+         self->_compositor = (struct wl_compositor *) wl_registry_bind(
