@@ -1,0 +1,118 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/ptrace.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/ptrace.h
+index 5d4beb5..c6ee9d1 100644
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/ptrace.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/ptrace.h
+@@ -11,5 +11,6 @@
+ #define XNU_PT_THUPDATE 13
+ 
+ long sys_ptrace(int request, int pid, void* addr, int data);
++int darling_ptrace_tracee(void);
+ 
+ #endif // LINUX_PTRACE_H
+diff --git a/darling/src/libsystem_kernel/emulation/src/conversion/signal/duct_signals.c b/darling/src/libsystem_kernel/emulation/src/conversion/signal/duct_signals.c
+index 6d714b1..d693453 100644
+--- a/darling/src/libsystem_kernel/emulation/src/conversion/signal/duct_signals.c
++++ b/darling/src/libsystem_kernel/emulation/src/conversion/signal/duct_signals.c
+@@ -62,8 +62,7 @@ int signum_linux_to_bsd(int signum)
+ 			return SIGUSR1;
+ 		case LINUX_SIGUSR2:
+ 			return SIGUSR2;
+-		// Hack! This is what we send instead of SIGSTOP to allow the target process to receive the signal
+-		// and pass it through the LKM.
++		// The stop of a traced process travels as SIGSTKFLT, which its handler can catch (see sys_kill).
+ 		case LINUX_SIGSTKFLT:
+ 			return SIGSTOP;
+ 		default:
+@@ -106,9 +105,7 @@ int signum_bsd_to_linux(int signum)
+ 		case SIGURG:
+ 			return LINUX_SIGURG;
+ 		case SIGSTOP:
+-			// Hack! See above.
+-			//return LINUX_SIGSTOP;
+-			return LINUX_SIGSTKFLT;
++			return LINUX_SIGSTOP;
+ 		case SIGTSTP:
+ 			return LINUX_SIGTSTP;
+ 		case SIGCONT:
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/ptrace.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/ptrace.c
+index 54b8490..e3340f9 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/ptrace.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/ptrace.c
+@@ -19,6 +19,16 @@
+ // faster than sys_getpid(), because it caches the PID
+ extern int getpid(void);
+ 
++// START_PTRACE_TRACEE
++// The process this one attached to last and has not detached from. kill() asks before it stops one.
++static int ptrace_tracee = 0;
++
++int darling_ptrace_tracee(void)
++{
++	return ptrace_tracee;
++}
++// END_PTRACE_TRACEE
++
+ long sys_ptrace(int request, int pid, void* addr, int data)
+ {
+ 	const char* cmd = NULL;
+@@ -62,6 +72,7 @@ long sys_ptrace(int request, int pid, void* addr, int data)
+ 			}
+ 			ret = errno_linux_to_bsd(-ret);
+ 
++			ptrace_tracee = pid;
+ 			sys_kill(pid, SIGSTOP, 1);
+ 
+ 			ret = dserver_rpc_ptrace_sigexc(pid, true);
+@@ -101,6 +112,9 @@ long sys_ptrace(int request, int pid, void* addr, int data)
+ 
+ 			//ret = 0; //LINUX_SYSCALL(__NR_ptrace, LINUX_PTRACE_DETACH, pid, addr, data);
+ 
++			if (ptrace_tracee == pid)
++				ptrace_tracee = 0;
++
+ 			ret = dserver_rpc_ptrace_sigexc(pid, false);
+ 			if (ret < 0) {
+ 				__simple_abort_note("dserver_rpc_ptrace_sigexc", ret);
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/kill.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/kill.c
+index 91f94bd..1d2f7fa 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/kill.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/kill.c
+@@ -8,6 +8,7 @@
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/other/mach/lkm.h>
+ #include <darling/emulation/linux_premigration/signal/sigexc.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/ptrace.h>
+ 
+ extern int getpid(void);
+ 
+@@ -15,22 +16,18 @@ long sys_kill(int pid, int signum, int posix)
+ {
+ 	int ret, linux_signum;
+ 
+-	// If we're stopping a process we're debugging, do an emulated SIGSTOP
+-	// so that the tracee has a chance to talk to us before stopping.
+-	/*if (signum == SIGSTOP && pid > 0)
+-	{
+-		int tracer = lkm_call(NR_get_tracer, (void*)(long)pid);
+-		if (tracer == getpid())
+-		{
+-			linux_sigqueue(pid, SIGNAL_SIGEXC_THUPDATE, -LINUX_SIGSTOP);
+-			return 0;
+-		}
+-	}*/
+-
+ 	linux_signum = signum_bsd_to_linux(signum);
+ 	if (signum && !linux_signum)
+ 		return -EINVAL;
+ 
++// START_KILL_TRACEE_STOP
++	// A stop sent to a process we debug goes as a signal its handler can catch, so that the tracee
++	// talks to its tracer before it stops: SIGSTOP would stop it on the spot and nothing would be
++	// reported. A host that has no SIGSTKFLT refuses the send.
++	if (signum == SIGSTOP && pid > 0 && pid == darling_ptrace_tracee())
++		linux_signum = LINUX_SIGSTKFLT;
++// END_KILL_TRACEE_STOP
++
+ 	ret = LINUX_SYSCALL(__NR_kill, pid, linux_signum);
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);

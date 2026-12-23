@@ -362,3 +362,7 @@ xnu xnu-emulation-guarded-internal-dup.patch
 xnu xnu-emulation-guarded-kqueue-fork.patch
 # several messages in one call
 xnu xnu-emulation-msg-x.patch
+# xnu-emulation-signal-stop.patch: SIGSTOP was sent as Linux SIGSTKFLT, which the host does not have, so neither
+# raise() nor kill() could stop a process. It is now the host's stop; only a debugger's stop of the process it
+# attached to still travels as SIGSTKFLT, which the tracee's handler can catch.
+xnu xnu-emulation-signal-stop.patch
