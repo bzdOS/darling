@@ -1180,8 +1180,9 @@ fprintf(stderr, "[launch] STAGE-STEP binary t=%lds\n", (long)(time(NULL) - launc
     }
 
     /*
-     * DARLING_GUEST_DEV: colon-separated device names (null, zero, urandom). Only
-     * these appear in the guest /dev, never the whole host /dev. Each is a symlink
+     * DARLING_GUEST_DEV: colon-separated device names; unset means null, zero and
+     * urandom, which every guest root has like /tmp, and an empty value means none.
+     * Only these appear in the guest /dev, never the whole host /dev. Each is a symlink
      * <overlay>/dev/<name> -> /Volumes/SystemRoot/dev/<name>: vchroot resolves the
      * absolute target inside the guest, and /Volumes/SystemRoot switches to the
      * host root, so open() reaches the host device and realpath() ends at
@@ -1189,7 +1190,9 @@ fprintf(stderr, "[launch] STAGE-STEP binary t=%lds\n", (long)(time(NULL) - launc
      */
     {
         const char *dv = getenv("DARLING_GUEST_DEV");
-        if (dv && dv[0]) {
+        if (!dv)
+            dv = "null:zero:urandom";
+        if (dv[0]) {
             char list[512];
             snprintf(list, sizeof(list), "%s", dv);
             char ddir[1100];
@@ -1486,7 +1489,8 @@ fprintf(stderr, "[launch] STAGE-STEP pre-dserver t=%lds\n", (long)(time(NULL) - 
      * DARLING_NO_BOOTSTRAP_SHIM=1 turns the insertion off. */
     if (!getenv("DARLING_NO_BOOTSTRAP_SHIM") &&
         (strcmp(test_bin, "chrome-macho") == 0 || strcmp(test_bin, "bootstrap-probe-macho") == 0 ||
-         strcmp(test_bin, "rendezvous-bootstrap-probe-macho") == 0)) {
+         strcmp(test_bin, "rendezvous-bootstrap-probe-macho") == 0 ||
+         strcmp(test_bin, "fileport-makefd-probe-macho") == 0)) {
         const char *cur = getenv("DYLD_INSERT_LIBRARIES");
         char combined[1024];
         snprintf(combined, sizeof(combined), "/usr/lib/darling-bootstrap.dylib%s%s",
