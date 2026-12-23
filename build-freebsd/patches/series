@@ -508,3 +508,8 @@ darlingserver darlingserver-kqchan-modify-ack.patch
 darlingserver darlingserver-kqchan-waiter-rearm.patch
 # getdirentries goes back to the first record it had no room for, and basep is where the read began
 xnu xnu-emulation-getdirentries-give-back.patch
+# xnu-emulation-size-widths.patch: read, write, pread, pwrite, readlinkat and getdirentries64 take XNU's 64-bit
+# length instead of cutting it to 32 bits; a length above INT_MAX is EINVAL where XNU says so. Applies after
+# xnu-emulation-guarded-descriptors.patch, xnu-emulation-caller-buffer-bounds.patch and
+# xnu-emulation-getdirentries-no-room.patch.
+xnu xnu-emulation-size-widths.patch

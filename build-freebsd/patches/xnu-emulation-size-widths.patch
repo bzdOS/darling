@@ -1,0 +1,316 @@
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/dirent/getdirentries.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/dirent/getdirentries.h
+@@ -2,6 +2,6 @@
+ #define LINUX_GETDIRENTRIES_H
+ 
+ long sys_getdirentries(int fd, char* buf, unsigned int len, long* basep);
+-long sys_getdirentries64(int fd, char* buf, unsigned int len, long* basep);
++long sys_getdirentries64(int fd, char* buf, unsigned long len, long* basep);
+ 
+ #endif // LINUX_GETDIRENTRIES_H
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/unistd/pread.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/unistd/pread.h
+@@ -1,7 +1,7 @@
+ #ifndef LINUX_PREAD_H
+ #define LINUX_PREAD_H
+ 
+-long sys_pread(int fd, void* mem, int len, long long ofs);
+-long sys_pread_nocancel(int fd, void* mem, int len, long long ofs);
++long sys_pread(int fd, void* mem, unsigned long len, long long ofs);
++long sys_pread_nocancel(int fd, void* mem, unsigned long len, long long ofs);
+ 
+ #endif // LINUX_PREAD_H
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/unistd/pwrite.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/unistd/pwrite.h
+@@ -1,7 +1,7 @@
+ #ifndef LINUX_PWRITE_H
+ #define LINUX_PWRITE_H
+ 
+-long sys_pwrite(int fd, const void* mem, int len, long long ofs);
+-long sys_pwrite_nocancel(int fd, const void* mem, int len, long long ofs);
++long sys_pwrite(int fd, const void* mem, unsigned long len, long long ofs);
++long sys_pwrite_nocancel(int fd, const void* mem, unsigned long len, long long ofs);
+ 
+ #endif // LINUX_PWRITE_H
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/unistd/read.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/unistd/read.h
+@@ -1,7 +1,7 @@
+ #ifndef LINUX_READ_H
+ #define LINUX_READ_H
+ 
+-long sys_read(int fd, void* mem, int len);
+-long sys_read_nocancel(int fd, void* mem, int len);
++long sys_read(int fd, void* mem, unsigned long len);
++long sys_read_nocancel(int fd, void* mem, unsigned long len);
+ 
+ #endif // LINUX_READ_H
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/unistd/readlinkat.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/unistd/readlinkat.h
+@@ -1,6 +1,6 @@
+ #ifndef LINUX_READLINKAT_H
+ #define LINUX_READLINKAT_H
+ 
+-long sys_readlinkat(int fd, const char* path, char* buf, int count);
++long sys_readlinkat(int fd, const char* path, char* buf, unsigned long count);
+ 
+ #endif // LINUX_READLINKAT_H
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/unistd/write.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/unistd/write.h
+@@ -1,7 +1,7 @@
+ #ifndef LINUX_WRITE_H
+ #define LINUX_WRITE_H
+ 
+-long sys_write(int fd, const void* mem, int len);
+-long sys_write_nocancel(int fd, const void* mem, int len);
++long sys_write(int fd, const void* mem, unsigned long len);
++long sys_write_nocancel(int fd, const void* mem, unsigned long len);
+ 
+ #endif // LINUX_WRITE_H
+--- a/darling/src/libsystem_kernel/emulation/src/other/mach/lkm.c
++++ b/darling/src/libsystem_kernel/emulation/src/other/mach/lkm.c
+@@ -22,11 +22,9 @@
+ 
+ extern int sys_open(const char*, int, int);
+ extern int close_internal(int);
+-extern int sys_write(int, const void*, int);
+-extern int sys_kill(int, int);
+ extern int sys_getrlimit(int, struct rlimit*);
+ extern int sys_dup2(int, int);
+-extern int sys_fcntl(int, int, int);
++extern long sys_fcntl(int, int, long);
+ extern _libkernel_functions_t _libkernel_functions;
+ 
+ VISIBLE
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/dirent/getdirentries.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/dirent/getdirentries.c
+@@ -93,11 +93,12 @@
+ 
+ struct dirent64 __DARWIN_STRUCT_DIRENTRY;
+ 
+-long sys_getdirentries64(int fd, char* ibuf, unsigned int len, long* basep)
++long sys_getdirentries64(int fd, char* ibuf, unsigned long len, long* basep)
+ {
+ 	int ret, bpos = 0, opos = 0;
+ 
+-	unsigned int max_entry_count = len / BSD_DIRENT64_MIN_SIZE;
++	// the length is 64-bit here, unlike in getdirentries: cut to 32 bits, 4 GiB reads as none
++	unsigned long max_entry_count = len / BSD_DIRENT64_MIN_SIZE;
+ 
+ 	// don't want to blow up the stack
+ 	if (max_entry_count > 20)
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/fcntl/fcntl.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/fcntl/fcntl.c
+@@ -27,7 +27,6 @@
+ int oflags_linux_to_bsd(int flags);
+ 
+ extern int sprintf(char *str, const char *format, ...);
+-long sys_readlink(const char* path, char* buf, unsigned long bsize);
+ 
+ extern void kqueue_dup(int oldfd, int newfd);
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/pread.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/pread.c
+@@ -1,20 +1,35 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/pread.h>
+ 
++#include <fcntl.h>
++#include <limits.h>
++#include <sys/errno.h>
++
+ #include <darling/emulation/common/base.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/fcntl/fcntl.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+ 
+-long sys_pread(int fd, void* mem, int len, long long ofs)
++long sys_pread(int fd, void* mem, unsigned long len, long long ofs)
+ {
+ 	CANCELATION_POINT();
+ 	return sys_pread_nocancel(fd, mem, len, ofs);
+ }
+ 
+-long sys_pread_nocancel(int fd, void* mem, int len, long long ofs)
++long sys_pread_nocancel(int fd, void* mem, unsigned long len, long long ofs)
+ {
+ 	int ret;
+ 
++	/* START_PREAD_SIZE_LIMIT */
++	// XNU takes a 64-bit length and refuses one above INT_MAX; the host would take it.
++	// The descriptor is looked up first there: one not open for reading is EBADF
++	if (len > INT_MAX)
++	{
++		int mode = sys_fcntl_nocancel(fd, F_GETFL, 0);
++		return (mode < 0 || (mode & O_ACCMODE) == O_WRONLY) ? -EBADF : -EINVAL;
++	}
++	/* END_PREAD_SIZE_LIMIT */
++
+ 	ret = LINUX_SYSCALL(__NR_pread64, fd, mem, len, LL_ARG(ofs));
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/pwrite.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/pwrite.c
+@@ -1,18 +1,23 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/pwrite.h>
+ 
++#include <fcntl.h>
++#include <limits.h>
++#include <sys/errno.h>
++
+ #include <darling/emulation/common/base.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/fcntl/fcntl.h>
+ #include <darling/emulation/common/guarded/guest.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+ 
+-long sys_pwrite(int fd, const void* mem, int len, long long ofs)
++long sys_pwrite(int fd, const void* mem, unsigned long len, long long ofs)
+ {
+ 	CANCELATION_POINT();
+ 	return sys_pwrite_nocancel(fd, mem, len, ofs);
+ }
+ 
+-long sys_pwrite_nocancel(int fd, const void* mem, int len, long long ofs)
++long sys_pwrite_nocancel(int fd, const void* mem, unsigned long len, long long ofs)
+ {
+ 	int ret;
+ 
+@@ -20,6 +25,16 @@
+ 	if (ret < 0)
+ 		return ret;
+ 
++	/* START_PWRITE_SIZE_LIMIT */
++	// XNU takes a 64-bit length and refuses one above INT_MAX; the host would take it.
++	// The descriptor is looked up first there: one not open for writing is EBADF
++	if (len > INT_MAX)
++	{
++		int mode = sys_fcntl_nocancel(fd, F_GETFL, 0);
++		return (mode < 0 || (mode & O_ACCMODE) == O_RDONLY) ? -EBADF : -EINVAL;
++	}
++	/* END_PWRITE_SIZE_LIMIT */
++
+ 	ret = LINUX_SYSCALL(__NR_pwrite64, fd, mem, len, LL_ARG(ofs));
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/read.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/read.c
+@@ -1,6 +1,11 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/read.h>
+ 
++#include <fcntl.h>
++#include <limits.h>
++#include <sys/errno.h>
++
+ #include <darling/emulation/common/base.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/fcntl/fcntl.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+@@ -9,16 +14,26 @@
+ 
+ #define LINUX_TCGETA 0x5405
+ 
+-long sys_read(int fd, void* mem, int len)
++long sys_read(int fd, void* mem, unsigned long len)
+ {
+ 	CANCELATION_POINT();
+ 	return sys_read_nocancel(fd, mem, len);
+ }
+ 
+-long sys_read_nocancel(int fd, void* mem, int len)
++long sys_read_nocancel(int fd, void* mem, unsigned long len)
+ {
+ 	int ret;
+ 
++	/* START_READ_SIZE_LIMIT */
++	// XNU takes a 64-bit length and refuses one above INT_MAX; the host would take it.
++	// The descriptor is looked up first there: one not open for reading is EBADF
++	if (len > INT_MAX)
++	{
++		int mode = sys_fcntl_nocancel(fd, F_GETFL, 0);
++		return (mode < 0 || (mode & O_ACCMODE) == O_WRONLY) ? -EBADF : -EINVAL;
++	}
++	/* END_READ_SIZE_LIMIT */
++
+ 	ret = LINUX_SYSCALL3(__NR_read, fd, mem, len);
+ 	if (ret < 0)
+ 	{
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/readlinkat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/readlinkat.c
+@@ -2,6 +2,9 @@
+ 
+ #include <darling/emulation/other/mach/lkm.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/readlink.h>
++#include <limits.h>
++#include <sys/errno.h>
++
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+@@ -11,11 +14,17 @@
+ extern __SIZE_TYPE__ strlen(const char* str);
+ extern char* strcpy(char* dst, const char* src);
+ 
+-long sys_readlinkat(int fd, const char* path, char* buf, int count)
++long sys_readlinkat(int fd, const char* path, char* buf, unsigned long count)
+ {
+ 	int ret;
+ 	struct vchroot_expand_args vc;
+ 
++	/* START_READLINKAT_SIZE_LIMIT */
++	// XNU refuses a size above INT_MAX before it looks the path up
++	if (count > INT_MAX)
++		return -EINVAL;
++	/* END_READLINKAT_SIZE_LIMIT */
++
+ 	vc.flags = 0;
+ 	vc.dfd = atfd(fd);
+ 	
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/write.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/write.c
+@@ -1,12 +1,17 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/write.h>
+ 
++#include <fcntl.h>
++#include <limits.h>
++#include <sys/errno.h>
++
+ #include <darling/emulation/common/base.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/fcntl/fcntl.h>
+ #include <darling/emulation/common/guarded/guest.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+ 
+-long sys_write(int fd, const void* mem, int len)
++long sys_write(int fd, const void* mem, unsigned long len)
+ {
+ 	CANCELATION_POINT();
+ 	return sys_write_nocancel(fd, mem, len);
+@@ -19,7 +24,7 @@
+ }
+ 
+ 
+-long sys_write_nocancel(int fd, const void* mem, int len)
++long sys_write_nocancel(int fd, const void* mem, unsigned long len)
+ {
+ 	int ret;
+ 
+@@ -27,6 +32,16 @@
+ 	if (ret < 0)
+ 		return ret;
+ 
++	/* START_WRITE_SIZE_LIMIT */
++	// XNU takes a 64-bit length and refuses one above INT_MAX; the host would take it.
++	// The descriptor is looked up first there: one not open for writing is EBADF
++	if (len > INT_MAX)
++	{
++		int mode = sys_fcntl_nocancel(fd, F_GETFL, 0);
++		return (mode < 0 || (mode & O_ACCMODE) == O_RDONLY) ? -EBADF : -EINVAL;
++	}
++	/* END_WRITE_SIZE_LIMIT */
++
+ 	ret = LINUX_SYSCALL3(__NR_write, fd, mem, len);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
