@@ -360,3 +360,5 @@ xnu xnu-emulation-guarded-write.patch
 xnu xnu-emulation-guarded-internal-dup.patch
 # a kqueue guarded with change_fdguard_np is left for libkqueue to close in a forked child
 xnu xnu-emulation-guarded-kqueue-fork.patch
+# several messages in one call
+xnu xnu-emulation-msg-x.patch

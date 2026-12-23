@@ -1,0 +1,181 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/conversion/network/recvmsg.h b/darling/src/libsystem_kernel/emulation/include/conversion/network/recvmsg.h
+--- a/darling/src/libsystem_kernel/emulation/include/conversion/network/recvmsg.h
++++ b/darling/src/libsystem_kernel/emulation/include/conversion/network/recvmsg.h
+@@ -18,6 +18,19 @@
+ 	int msg_flags;
+ };
+ 
++/* START_BSD_MSGHDR_X */
++// struct msghdr_x of sendmsg_x and recvmsg_x begins with the fields of msghdr
++struct bsd_msghdr_x
++{
++	struct bsd_msghdr msg;
++	size_t msg_datalen;
++};
++
++// XNU: the most messages one call may name, and the most it then handles
++#define BSD_MSG_X_LIMIT 1024
++#define BSD_MSG_X_BATCH 100
++/* END_BSD_MSGHDR_X */
++
+ struct linux_msghdr
+ {
+ 	void* msg_name;
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/network/recvmsg.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/network/recvmsg.h
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/network/recvmsg.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/network/recvmsg.h
+@@ -5,5 +5,6 @@
+ 
+ long sys_recvmsg(int socket, struct bsd_msghdr* msg, int flags);
+ long sys_recvmsg_nocancel(int socket, struct bsd_msghdr* msg, int flags);
++long sys_recvmsg_x(int socket, struct bsd_msghdr_x* messages, unsigned int count, int flags);
+ 
+ #endif // LINUX_RECVMSG_H
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/network/sendmsg.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/network/sendmsg.h
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/network/sendmsg.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/network/sendmsg.h
+@@ -7,6 +7,7 @@
+ 
+ long sys_sendmsg(int socket, const struct bsd_msghdr* msg, int flags);
+ long sys_sendmsg_nocancel(int socket, const struct bsd_msghdr* msg, int flags);
++long sys_sendmsg_x(int socket, struct bsd_msghdr_x* messages, unsigned int count, int flags);
+ 
+ #define LINUX_SYS_SENDMSG	16
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
+@@ -486,6 +486,8 @@
+ 	[475] = sys_mkdirat,
+ 	[476] = sys_getattrlistat,
+ 	[478] = sys_bsdthread_ctl,
++	[480] = sys_recvmsg_x,
++	[481] = sys_sendmsg_x,
+ 	[482] = sys_thread_selfusage,
+ 	[483] = sys_csrctl,
+ 	[484] = sys_guarded_open_dprotected_np,
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/recvmsg.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/recvmsg.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/recvmsg.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/recvmsg.c
+@@ -10,6 +10,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/helper/network/duct.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/network/getsockopt.h>
+ #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
++#include <sys/errno.h>
+ 
+ extern void *malloc(__SIZE_TYPE__ size);
+ extern void free(void* ptr);
+@@ -130,3 +131,54 @@
+ 	// __simple_printf("Returning %d\n", ret);
+ 	return ret;
+ }
++
++/* START_RECVMSG_X */
++#ifndef BSD_MSG_NEEDSA
++#define BSD_MSG_NEEDSA 0x10000
++#endif
++#define BSD_MSG_NBIO 0x20000
++
++// Only the first message may block. A truncated message ends the batch.
++long sys_recvmsg_x(int socket, struct bsd_msghdr_x* messages, unsigned int count, int flags)
++{
++	unsigned int done, i;
++	long ret = 0;
++
++	if (flags & ~(BSD_MSG_PEEK | BSD_MSG_WAITALL | BSD_MSG_DONTWAIT | BSD_MSG_NEEDSA | BSD_MSG_NBIO))
++		return -EOPNOTSUPP;
++	if (count == 0 || count > BSD_MSG_X_LIMIT)
++		return -EINVAL;
++	if (messages == NULL)
++		return -EFAULT;
++	if (count > BSD_MSG_X_BATCH)
++		count = BSD_MSG_X_BATCH;
++
++	for (i = 0; i < count; i++)
++	{
++		if (messages[i].msg.msg_flags != 0)
++			return -EINVAL;
++	}
++
++	if (flags & BSD_MSG_NBIO)
++		flags |= BSD_MSG_DONTWAIT;
++
++	for (done = 0; done < count; )
++	{
++		ret = sys_recvmsg_nocancel(socket, &messages[done].msg,
++				done == 0 ? flags : flags | BSD_MSG_DONTWAIT);
++		if (ret < 0)
++			break;
++		messages[done].msg_datalen = ret;
++		if (messages[done++].msg.msg_flags & BSD_MSG_TRUNC)
++			break;
++	}
++
++	if (ret < 0 && (done == 0 || (ret != -EAGAIN && ret != -EINTR)))
++		return ret;
++
++	for (i = done; i < count; i++)
++		messages[i].msg_datalen = 0;
++
++	return done;
++}
++/* END_RECVMSG_X */
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/sendmsg.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/sendmsg.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/sendmsg.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/sendmsg.c
+@@ -9,6 +9,7 @@
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/xnu_syscall/bsd/helper/network/duct.h>
+ #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
++#include <sys/errno.h>
+ 
+ extern void *malloc(__SIZE_TYPE__ size);
+ extern void free(void* ptr);
+@@ -104,3 +105,47 @@
+ 
+ 	return ret;
+ }
++
++/* START_SENDMSG_X */
++#define BSD_MSG_SKIPCFIL 0x40000
++
++// Messages go out one by one. After a failure the count of the ones already sent
++// is returned only for the errors XNU forgives; msg_datalen is written on success.
++long sys_sendmsg_x(int socket, struct bsd_msghdr_x* messages, unsigned int count, int flags)
++{
++	size_t sent[BSD_MSG_X_BATCH];
++	unsigned int done, i;
++	long ret = 0;
++
++	if (flags & BSD_MSG_SKIPCFIL)
++		return -EPERM;
++	if (count == 0 || count > BSD_MSG_X_LIMIT)
++		return -EINVAL;
++	if (messages == NULL)
++		return -EFAULT;
++	if (count > BSD_MSG_X_BATCH)
++		count = BSD_MSG_X_BATCH;
++
++	for (i = 0; i < count; i++)
++	{
++		if (messages[i].msg.msg_flags != 0)
++			return -EINVAL;
++	}
++
++	for (done = 0; done < count; done++)
++	{
++		ret = sys_sendmsg_nocancel(socket, &messages[done].msg, flags);
++		if (ret < 0)
++			break;
++		sent[done] = ret;
++	}
++
++	if (ret < 0 && (done == 0 || (ret != -EAGAIN && ret != -EINTR && ret != -ENOBUFS)))
++		return ret;
++
++	for (i = 0; i < count; i++)
++		messages[i].msg_datalen = i < done ? sent[i] : 0;
++
++	return done;
++}
++/* END_SENDMSG_X */
