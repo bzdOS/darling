@@ -3,8 +3,8 @@
  * START_AI_HEADER
  * MODULE: tests/src/msg-x-probe.c
  * PURPOSE: recvmsg_x and sendmsg_x (XNU bsd/kern/uipc_syscalls.c) on loopback UDP: counts, lengths and addresses,
- *   only the first receive blocks, a truncated datagram ends the batch, bad arguments are refused, and a descriptor
- *   under GUARD_SOCKET_IPC does not travel.
+ *   only the first receive blocks, a truncated datagram ends the batch, bad arguments are refused, and sending a
+ *   descriptor under GUARD_SOCKET_IPC kills the sender (XNU bsd/kern/kern_guarded.c, fd_guard_ast) and sends nothing.
  * INTERFACE: no arguments. One line per failed check, then one verdict line, exit 0 or 3:
  *   PROBE-OK msg-x: all checks
  *   PROBE-FAIL msg-x: <n> of <m> checks
@@ -14,12 +14,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define NAME "msg-x"
@@ -191,20 +193,18 @@ static void refusals(int sender, int receiver) {
 /* END_REFUSALS */
 
 /* START_GUARDED_RIGHTS */
-static void guarded_rights(void) {
+/* the sender: exits 1 if the guarded file did not open, 2 if the call returned */
+static void send_guarded(int socket) {
 	static const uint64_t guard = 0x1122334455667788ull;
 	union {
 		struct cmsghdr header;
 		char space[CMSG_SPACE(sizeof(int))];
 	} control;
 	struct batch batch;
-	int pair[2];
-	ssize_t result;
 	int fd = guarded_open_np(DATA_FILE, &guard, GUARD_DUP | GUARD_SOCKET_IPC, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
 
-	check(fd >= 0 && socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) == 0, "a guarded file and a socket pair", fd);
 	if (fd < 0)
-		return;
+		_exit(1);
 
 	memset(&control, 0, sizeof(control));
 	control.header.cmsg_level = SOL_SOCKET;
@@ -214,14 +214,34 @@ static void guarded_rights(void) {
 	prepare(&batch, 1, 0);
 	batch.message[0].control = control.space;
 	batch.message[0].controllen = sizeof(control.space);
+	sendmsg_x(socket, batch.message, 1, 0);
+	_exit(2);
+}
+
+static void guarded_rights(void) {
+	int pair[2];
+	int status = 0;
+	char byte;
+	ssize_t result;
+	pid_t child;
+
+	if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair) != 0) {
+		check(0, "a socket pair", -1);
+		return;
+	}
+
+	child = fork();
+	if (child == 0)
+		send_guarded(pair[0]);
+	check(child > 0 && waitpid(child, &status, 0) == child, "a child that sends", child);
+	check(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL, "sending a guarded descriptor kills the sender", status);
 
 	errno = 0;
-	result = sendmsg_x(pair[0], batch.message, 1, 0);
-	check(result == -1 && errno == EPERM, "a guarded descriptor does not travel", result);
+	result = recv(pair[1], &byte, sizeof(byte), MSG_DONTWAIT);
+	check(result == -1 && errno == EAGAIN, "a guarded descriptor does not travel", result);
 
 	close(pair[0]);
 	close(pair[1]);
-	guarded_close_np(fd, &guard);
 	unlink(DATA_FILE);
 }
 /* END_GUARDED_RIGHTS */
