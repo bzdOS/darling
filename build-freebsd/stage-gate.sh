@@ -510,10 +510,11 @@ python3 "$HERE/linux-syscall-coverage.py" --check --src "$SRCD/src/startup/mldr/
 	|| { echo "STAGECHK FAIL linux-syscalls=FAIL"; stage_fail; }
 # END_LINUX_SYSCALLS
 # START_SERVER_HOST_CHECKS
-# darlingserver code driven on the host, no guest: which call a reply belongs to (rpc-own-reply-check.sh) and how
-# long the memory of a shared region lives (shared-memory-selftest). One line each, <NAME> pass|FAIL; a check that
-# could not be built is a FAIL too.
-for _hc in "RPC-REPLY rpc-own-reply-check.sh" "SHARED-MEMORY shared-memory-selftest/run.sh"; do
+# darlingserver code driven on the host, no guest: which call a reply belongs to (rpc-own-reply-check.sh), how long
+# the memory of a shared region lives (shared-memory-selftest) and what a message with descriptors, a refused one or a
+# full peer does to the send queue (message-selftest). One line each, <NAME> pass|FAIL; a check that could not be built
+# is a FAIL too.
+for _hc in "RPC-REPLY rpc-own-reply-check.sh" "SHARED-MEMORY shared-memory-selftest/run.sh" "SEND-QUEUE message-selftest/run.sh"; do
 	_hcn=${_hc%% *}; _hcl=$(mktemp "${TMPDIR:-/tmp}/host-check.XXXXXX")
 	DARLING_SRC_DIR="$SRCD" sh "$HERE/${_hc#* }" > "$_hcl" 2>&1; _hcr=$?
 	if [ "$_hcr" = 0 ]; then echo "$_hcn pass"; rm -f "$_hcl"

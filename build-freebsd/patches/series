@@ -288,6 +288,13 @@ darlingserver darlingserver-shared-memory-lifetime.patch
 # reported as done, so a protection the client refuses passed for one that was set. It is asked again and the frame of
 # the signal handler gives the result. Applies after darlingserver-shared-memory-lifetime.patch.
 darlingserver darlingserver-s2c-held-result.patch
+# darlingserver-message-control-and-send-errors.patch: a request whose descriptors were moved to a held reply closed them
+# when it was destroyed: the credentials block was copied with the length of the received one, and the walk over the
+# control buffer found the old descriptor block behind it. The reply then failed with EBADF, and any send error but a
+# dead peer ended the server with every process of the guest. One function lays out control buffers now, and a message
+# the kernel refuses costs that message only; a peer with a full receive queue gets its replies when it has read.
+# Checked by message-selftest. Applies after darlingserver-s2c-held-result.patch.
+darlingserver darlingserver-message-control-and-send-errors.patch
 # xnu-socket-address-copyout.patch: accept, recvfrom, recvmsg, getsockname and getpeername converted the address
 # in the caller's buffer after the call, so accept(fd, NULL, NULL) and a NULL or short buffer crashed the process
 # or were written past their end. The address is now taken into a buffer of the wrapper's own and copied out as

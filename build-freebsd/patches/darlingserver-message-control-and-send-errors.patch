@@ -1,0 +1,500 @@
+--- a/src/message.cpp
++++ b/src/message.cpp
+@@ -21,6 +21,7 @@
+ #include <darlingserver/thread.hpp>
+ #include <darlingserver/rpc.h>
+ #include <unistd.h>
++#include <algorithm>
+ #include <cstdlib>
+ #include <stdexcept>
+ #include <new>
+@@ -83,46 +84,9 @@
+ DarlingServer::Message::Message(size_t bufferSpace, size_t descriptorSpace, std::function<void()> sendNotificationCallback):
+ 	_sendNotificationCallback(sendNotificationCallback)
+ {
+-	size_t controlLen = CMSG_SPACE(DARLING_CRED_CMSG_SIZE) + (descriptorSpace > 0 ? CMSG_SPACE(sizeof(int) * descriptorSpace) : 0);
+-	_controlHeader = static_cast<decltype(_controlHeader)>(malloc(controlLen));
+-
+-	if (!_controlHeader) {
+-		throw std::bad_alloc();
+-	}
+-
+-	_controlHeader->cmsg_len = CMSG_LEN(DARLING_CRED_CMSG_SIZE);
+-	_controlHeader->cmsg_level = SOL_SOCKET;
+-	_controlHeader->cmsg_type = SCM_CREDENTIALS;
+-#ifdef DARLING_FREEBSD
+-	/* struct cmsgcred, not struct sockcred2 — this is a self-fabricated,
+-	 * OUTGOING placeholder, and SCM_CREDS2 cannot be attached by userspace
+-	 * sendmsg() at all (kernel rejects it with EINVAL; see sys/socket.h's
+-	 * comment). copyCredentialsOut() decodes by the header's actual
+-	 * cmsg_type, so a receive that later replaces this with the kernel's
+-	 * real SCM_CREDS2 still works. */
+-	struct cmsgcred ourCreds = {0};
+-	ourCreds.cmcred_pid = getpid();
+-	ourCreds.cmcred_uid = getuid();
+-	ourCreds.cmcred_gid = getgid();
+-#else
+-	struct ucred ourCreds;
+-	ourCreds.pid = getpid();
+-	ourCreds.uid = getuid();
+-	ourCreds.gid = getgid();
+-#endif
+-	// the cmsg man page says memcpy should be used with CMSG_DATA instead of direct pointer access
+-	memcpy(CMSG_DATA(_controlHeader), &ourCreds, sizeof(ourCreds));
+-
+-	if (descriptorSpace > 0) {
+-		auto fdHeader = reinterpret_cast<decltype(_controlHeader)>(reinterpret_cast<char*>(_controlHeader) + CMSG_SPACE(DARLING_CRED_CMSG_SIZE));
+-		fdHeader->cmsg_len = CMSG_LEN(sizeof(int) * descriptorSpace);
+-		fdHeader->cmsg_level = SOL_SOCKET;
+-		fdHeader->cmsg_type = SCM_RIGHTS;
+-		for (size_t i = 0; i < descriptorSpace; ++i) {
+-			const int fd = -1;
+-			memcpy(CMSG_DATA(fdHeader) + (sizeof(int) * i), &fd, sizeof(int));
+-		}
+-	}
++	_header.msg_control = nullptr;
++	_header.msg_controllen = 0;
++	_layoutControl(true, descriptorSpace);
+ 
+ 	_buffer.resize(bufferSpace);
+ 
+@@ -130,8 +94,6 @@
+ 	_header.msg_namelen = _socketAddress.rawSize();
+ 	_header.msg_iov = &_dataDescriptor;
+ 	_header.msg_iovlen = 1;
+-	_header.msg_control = _controlHeader;
+-	_header.msg_controllen = controlLen;
+ 	_header.msg_flags = 0;
+ 
+ 	_dataDescriptor.iov_base = _buffer.data();
+@@ -149,6 +111,8 @@
+ 	other._controlHeader = nullptr;
+ 
+ 	_header = std::move(other._header);
++	other._header.msg_control = nullptr;
++	other._header.msg_controllen = 0;
+ 	_header.msg_name = &_socketAddress.raw();
+ 	_header.msg_iov = &_dataDescriptor;
+ 
+@@ -349,6 +313,9 @@
+ 
+ void DarlingServer::Message::replaceDescriptors(const std::vector<int>& newDescriptors) {
+ 	_ensureDescriptorHeader(newDescriptors.size());
++	if (newDescriptors.empty()) {
++		return;
++	}
+ 	memcpy(CMSG_DATA(_descriptorHeader()), newDescriptors.data(), sizeof(int) * newDescriptors.size());
+ };
+ 
+@@ -406,9 +373,12 @@
+ 	 * outgoing placeholder, and SCM_CREDS2 cannot be sent by userspace at
+ 	 * all (see sys/socket.h's comment). Preserve whatever's already in the
+ 	 * other cmsgcred fields (euid, ngroups, groups) rather than zeroing
+-	 * them. */
+-	struct cmsgcred creds;
+-	memcpy(&creds, CMSG_DATA(_credentialsHeader()), sizeof(creds));
++	 * them, unless the block holds the kernel's sockcred2, whose bytes mean
++	 * something else. */
++	struct cmsgcred creds = {0};
++	if (_credentialsHeader()->cmsg_type == SCM_CREDENTIALS) {
++		memcpy(&creds, CMSG_DATA(_credentialsHeader()), sizeof(creds));
++	}
+ 	creds.cmcred_pid = inputCredentials.pid;
+ 	creds.cmcred_uid = inputCredentials.uid;
+ 	creds.cmcred_gid = inputCredentials.gid;
+@@ -419,106 +389,106 @@
+ #endif
+ };
+ 
+-void DarlingServer::Message::_ensureCredentialsHeader() {
+-	if (_credentialsHeader()) {
+-		return;
++// START_CONTROL_LAYOUT
++// The only place that lays out a control buffer: an optional credentials block of DARLING_CRED_CMSG_SIZE bytes,
++// then an optional block with room for `descriptorSpace` descriptors.
++//
++// What the message already holds is carried over: the credentials and as many descriptors as fit; free slots are -1.
++// Descriptors that do not fit are given up, not closed (see replaceDescriptors()).
++//
++// The credentials block of a received message is as long as the kernel made it (a sockcred2 grows with the number of
++// groups), which is usually less than DARLING_CRED_CMSG_SIZE. The headers are found by walking the lengths, so a copy
++// has to state the length of the block it now lives in: with the shorter length kept, the walk stops inside the block,
++// at whatever followed the credentials in the old buffer. That used to be the descriptor block, and a message that had
++// given its descriptors away closed them when it was destroyed.
++void DarlingServer::Message::_layoutControl(bool withCredentials, size_t descriptorSpace) {
++	const struct cmsghdr* oldCredentials = _credentialsHeader();
++	const struct cmsghdr* oldDescriptors = _descriptorHeader();
++	const size_t oldSpace = _descriptorSpace();
++	const size_t credentialsLen = withCredentials ? CMSG_SPACE(DARLING_CRED_CMSG_SIZE) : 0;
++	const size_t controlLen = credentialsLen + (descriptorSpace > 0 ? CMSG_SPACE(sizeof(int) * descriptorSpace) : 0);
++	char* control = nullptr;
++
++	if (controlLen > 0) {
++		control = static_cast<char*>(calloc(1, controlLen));
++		if (!control) {
++			throw std::bad_alloc();
++		}
+ 	}
+ 
+-	auto fdHeader = _descriptorHeader();
+-	auto descSpace = _descriptorSpace();
+-	size_t controlLen = CMSG_SPACE(DARLING_CRED_CMSG_SIZE) + (descSpace > 0 ? CMSG_SPACE(sizeof(int) * descSpace) : 0);
+-	auto tmp = static_cast<decltype(_controlHeader)>(malloc(controlLen));
+-	auto old = _controlHeader;
+-	struct cmsghdr* credHeader = nullptr;
+-
+-	if (!tmp) {
+-		throw std::bad_alloc();
++	if (withCredentials) {
++		auto header = reinterpret_cast<struct cmsghdr*>(control);
++		header->cmsg_len = CMSG_LEN(DARLING_CRED_CMSG_SIZE);
++		header->cmsg_level = SOL_SOCKET;
++
++		if (oldCredentials) {
++			const size_t oldLen = (oldCredentials->cmsg_len > CMSG_LEN(0)) ? (oldCredentials->cmsg_len - CMSG_LEN(0)) : 0;
++			header->cmsg_type = oldCredentials->cmsg_type;
++			memcpy(CMSG_DATA(header), CMSG_DATA(oldCredentials), std::min<size_t>(oldLen, DARLING_CRED_CMSG_SIZE));
++		} else {
++			header->cmsg_type = SCM_CREDENTIALS;
++#ifdef DARLING_FREEBSD
++			/* struct cmsgcred, not struct sockcred2 — this is a self-fabricated,
++			 * OUTGOING placeholder, and SCM_CREDS2 cannot be attached by userspace
++			 * sendmsg() at all (kernel rejects it with EINVAL; see sys/socket.h's
++			 * comment). copyCredentialsOut() decodes by the header's actual
++			 * cmsg_type, so a receive that later replaces this with the kernel's
++			 * real SCM_CREDS2 still works. */
++			struct cmsgcred ourCreds = {0};
++			ourCreds.cmcred_pid = getpid();
++			ourCreds.cmcred_uid = getuid();
++			ourCreds.cmcred_gid = getgid();
++#else
++			struct ucred ourCreds;
++			ourCreds.pid = getpid();
++			ourCreds.uid = getuid();
++			ourCreds.gid = getgid();
++#endif
++			// the cmsg man page says memcpy should be used with CMSG_DATA instead of direct pointer access
++			memcpy(CMSG_DATA(header), &ourCreds, sizeof(ourCreds));
++		}
+ 	}
+ 
+-	_controlHeader = tmp;
+-	_header.msg_control = _controlHeader;
+-
+-	credHeader = _controlHeader;
++	if (descriptorSpace > 0) {
++		auto header = reinterpret_cast<struct cmsghdr*>(control + credentialsLen);
++		header->cmsg_len = CMSG_LEN(sizeof(int) * descriptorSpace);
++		header->cmsg_level = SOL_SOCKET;
++		header->cmsg_type = SCM_RIGHTS;
+ 
+-	if (descSpace > 0) {
+-		auto newFdHeader = reinterpret_cast<decltype(_controlHeader)>(reinterpret_cast<char*>(_controlHeader) + CMSG_SPACE(DARLING_CRED_CMSG_SIZE));
+-		memcpy(newFdHeader, fdHeader, CMSG_SPACE(sizeof(int) * descSpace));
++		for (size_t i = 0; i < descriptorSpace; ++i) {
++			int fd = -1;
++			if (i < oldSpace) {
++				memcpy(&fd, CMSG_DATA(oldDescriptors) + (sizeof(int) * i), sizeof(int));
++			}
++			memcpy(CMSG_DATA(header) + (sizeof(int) * i), &fd, sizeof(int));
++		}
+ 	}
+ 
+-	free(old);
+-
++	free(_controlHeader);
++	_controlHeader = reinterpret_cast<struct cmsghdr*>(control);
++	_header.msg_control = _controlHeader;
+ 	_header.msg_controllen = controlLen;
+-
+-	credHeader->cmsg_len = CMSG_LEN(DARLING_CRED_CMSG_SIZE);
+-	credHeader->cmsg_level = SOL_SOCKET;
+-	credHeader->cmsg_type = SCM_CREDENTIALS;
+-
+-#ifdef DARLING_FREEBSD
+-	/* struct cmsgcred, not sockcred2 — same reasoning as the constructor
+-	 * above: this is an outgoing placeholder, and SCM_CREDS2 can't be sent. */
+-	struct cmsgcred creds = {0};
+-	creds.cmcred_pid = getpid();
+-	creds.cmcred_uid = getuid();
+-	creds.cmcred_gid = getgid();
+-#else
+-	msg_ucred_t creds;
+-	creds.pid = getpid();
+-	creds.uid = getuid();
+-	creds.gid = getgid();
+-#endif
+-	memcpy(CMSG_DATA(credHeader), &creds, sizeof(creds));
+ };
+ 
+-void DarlingServer::Message::_ensureDescriptorHeader(size_t newSpace) {
+-	if (_descriptorSpace() == newSpace) {
+-		return;
+-	}
+-
+-	auto credHeader = _credentialsHeader();
+-	size_t oldSpace = _descriptorSpace();
+-	size_t controlLen = (credHeader ? CMSG_SPACE(DARLING_CRED_CMSG_SIZE) : 0) + (newSpace == 0 ? 0 : CMSG_SPACE(sizeof(int) * newSpace));
++void DarlingServer::Message::_ensureCredentialsHeader() {
++	auto header = _credentialsHeader();
+ 
+-	if (controlLen == 0) {
+-		free(_controlHeader);
+-		_controlHeader = nullptr;
+-		_header.msg_control = nullptr;
+-		_header.msg_controllen = 0;
++	// a block the kernel made may be too short for the credentials copyCredentialsIn() writes
++	if (header && header->cmsg_len >= CMSG_LEN(DARLING_CRED_CMSG_SIZE)) {
+ 		return;
+ 	}
+ 
+-	auto tmp = static_cast<decltype(_controlHeader)>(malloc(controlLen));
+-	auto old = _controlHeader;
+-	struct cmsghdr* fdHeader = nullptr;
+-
+-	if (!tmp) {
+-		throw std::bad_alloc();
+-	}
+-
+-	_controlHeader = tmp;
+-	_header.msg_control = _controlHeader;
++	_layoutControl(true, _descriptorSpace());
++};
+ 
+-	if (credHeader) {
+-		memcpy(_controlHeader, credHeader, CMSG_SPACE(DARLING_CRED_CMSG_SIZE));
+-		fdHeader = reinterpret_cast<decltype(_controlHeader)>(reinterpret_cast<char*>(_controlHeader) + CMSG_SPACE(DARLING_CRED_CMSG_SIZE));
+-	} else {
+-		fdHeader = _controlHeader;
++void DarlingServer::Message::_ensureDescriptorHeader(size_t newSpace) {
++	if (_descriptorSpace() == newSpace) {
++		return;
+ 	}
+ 
+-	free(old);
+-
+-	_header.msg_controllen = controlLen;
+-
+-	if (newSpace > 0) {
+-		fdHeader->cmsg_len = CMSG_LEN(sizeof(int) * newSpace);
+-		fdHeader->cmsg_level = SOL_SOCKET;
+-		fdHeader->cmsg_type = SCM_RIGHTS;
+-
+-		for (size_t i = oldSpace; i < newSpace; ++i) {
+-			int fd = -1;
+-			memcpy(CMSG_DATA(fdHeader) + (sizeof(int) * i), &fd, sizeof(int));
+-		}
+-	}
++	_layoutControl(_credentialsHeader() != nullptr, newSpace);
+ };
++// END_CONTROL_LAYOUT
+ 
+ pid_t DarlingServer::Message::pid() const {
+ 	msg_ucred_t creds;
+@@ -610,17 +580,35 @@
+ 	}
+ };
+ 
++static bool isAddressIn(const std::vector<DarlingServer::Address>& addresses, const DarlingServer::Address& address) {
++	for (const auto& other: addresses) {
++		if (other.rawSize() == address.rawSize() && memcmp(&other.raw(), &address.raw(), std::min(address.rawSize(), sizeof(address.raw()))) == 0) {
++			return true;
++		}
++	}
++	return false;
++};
++
+ bool DarlingServer::MessageQueue::sendMany(int socket) {
+ 	bool canSendMore = true;
+ 	std::scoped_lock lock(_lock);
+ 	struct mmsghdr mmsgs[16];
++	size_t batch[sizeof(mmsgs) / sizeof(*mmsgs)]; // batch[i]: position in the queue of the message in mmsgs[i]
++	std::vector<Address> fullPeers; // destinations with no room left, found during this pass
+ 	size_t len = 0;
+ 	int ret = 0;
+ 
+ 	while (ret >= 0) {
+ 		len = 0;
+-		for (size_t i = 0; i < _messages.size() && i < sizeof(mmsgs) / sizeof(*mmsgs); ++i) {
+-			mmsgs[i].msg_hdr = _messages[i].rawHeader();
++		for (size_t next = 0; next < _messages.size() && len < sizeof(mmsgs) / sizeof(*mmsgs); ++next) {
++			// what waits for a full peer stays queued, and so does everything sent to it later: the order per peer is kept
++			if (!fullPeers.empty() && isAddressIn(fullPeers, _messages[next].address())) {
++				continue;
++			}
++
++			const size_t i = len;
++			batch[i] = next;
++			mmsgs[i].msg_hdr = _messages[next].rawHeader();
+ 			mmsgs[i].msg_len = 0;
+ 
+ 			// some systems report EINVAL when sending to an address filled with null bytes.
+@@ -656,7 +644,7 @@
+ 				if (ret < 0 && i > 0) {
+ 					break;
+ 				}
+-				const auto& d = _messages[i].data();
++				const auto& d = _messages[batch[i]].data();
+ 				if (d.size() >= sizeof(dserver_rpc_replyhdr_t) && reinterpret_cast<const dserver_rpc_replyhdr_t*>(d.data())->number == dserver_callnum_checkin) {
+ 					dsdiagRingEventRet(15, -1, -1, dsdiagAddrHash(reinterpret_cast<const sockaddr_un*>(mmsgs[i].msg_hdr.msg_name)), (2ull << 56) | (uint64_t)sendErrno);
+ 				}
+@@ -684,36 +672,81 @@
+ 				break;
+ 			} else if (errno == EINTR) {
+ 				// restart raw sendmsg on EINTR (SA_RESTART semantics)
++				ret = 0;
+ 				continue;
+ // START_MESSAGE_SEND_DROP
+-			} else if (errno == EPIPE || errno == ECONNREFUSED || errno == ENOENT || errno == ECONNRESET || errno == ENOTCONN || errno == ECONNABORTED) {
+-				// this means that peer of the first message we tried to send has died
+-				// (ENOENT: its socket path is already gone, e.g. a thread that exited before the reply).
+-				// we'll just drop that message and try the others.
+-				{
+-					auto addr = reinterpret_cast<sockaddr_un*>(mmsgs[0].msg_hdr.msg_name);
+-					uint32_t callno = 0;
+-					const auto& d = _messages.front().data();
+-					if (d.size() >= sizeof(dserver_rpc_replyhdr_t))
+-						callno = reinterpret_cast<const dserver_rpc_replyhdr_t*>(d.data())->number;
+-					fprintf(stderr, "[dserver-rpc] send-drop errno=%d call=%u addr=%s (peer gone/stale; reply dropped)\n", errno, (unsigned)callno, addr ? dserverRpcAddr(*addr) : "(none)");
++			}
++
++			// Any other error is about the first message of the batch, not about the queue: it decides what happens to that
++			// message, and the others are still sent. Nothing here may end the server, which every guest process depends on.
++			const int sendErrno = errno;
++			auto& refused = _messages[batch[0]];
++			auto addr = reinterpret_cast<sockaddr_un*>(mmsgs[0].msg_hdr.msg_name);
++			uint32_t callno = 0;
++			if (refused.data().size() >= sizeof(dserver_rpc_replyhdr_t)) {
++				callno = reinterpret_cast<const dserver_rpc_replyhdr_t*>(refused.data().data())->number;
++			}
++
++			if (sendErrno == ENOBUFS) {
++				// FreeBSD: the receive queue of the peer is full
++				if (!addr) {
++					// a connected socket has one peer and becomes writable when that peer reads
++					canSendMore = false;
++					break;
++				}
++				// a socket without a fixed peer always counts as writable, so nothing announces that this peer has read:
++				// the message stays queued and the caller has to try again (see Server::start())
++				if (!_waitingForPeer) {
++					_waitingForPeer = true;
++					fprintf(stderr, "[dserver-rpc] send-wait errno=%d call=%u addr=%s (receive queue of the peer is full; reply kept)\n", sendErrno, (unsigned)callno, dserverRpcAddr(*addr));
+ 					fflush(stderr);
+ 				}
+-				_messages.pop_front();
++				fullPeers.push_back(refused.address());
+ 				ret = 0;
+-// END_MESSAGE_SEND_DROP
+-			} else {
+-				throw std::system_error(errno, std::generic_category(), "Failed to send messages through socket");
++				continue;
++			}
++
++			const bool peerGone = sendErrno == EPIPE || sendErrno == ECONNREFUSED || sendErrno == ENOENT || sendErrno == ECONNRESET || sendErrno == ENOTCONN || sendErrno == ECONNABORTED;
++			const auto descriptors = refused.descriptors();
++
++			if (!peerGone && !descriptors.empty()) {
++				// The kernel refused what the message carries. Without its descriptors the caller gets an answer it can report
++				// ("descriptors missing"); without the message its thread would wait forever.
++				fprintf(stderr, "[dserver-rpc] send-refused errno=%d call=%u addr=%s descriptors=%zu first=%d (sent without descriptors)\n", sendErrno, (unsigned)callno, addr ? dserverRpcAddr(*addr) : "(none)", descriptors.size(), descriptors.front());
++				fflush(stderr);
++				for (int fd: descriptors) {
++					close(refused.extractDescriptor(fd));
++				}
++				refused.replaceDescriptors({});
++				ret = 0;
++				continue;
+ 			}
++
++			// peerGone: the peer has died (ENOENT: its socket path is already gone, e.g. a thread that exited before the reply).
++			fprintf(stderr, "[dserver-rpc] send-drop errno=%d call=%u addr=%s (%s; reply dropped)\n", sendErrno, (unsigned)callno, addr ? dserverRpcAddr(*addr) : "(none)", peerGone ? "peer gone/stale" : "message refused by the kernel");
++			fflush(stderr);
++			_messages.erase(_messages.begin() + batch[0]);
++			ret = 0;
++			continue;
++// END_MESSAGE_SEND_DROP
+ 		}
+ 
+-		for (size_t i = 0; i < ret; ++i) {
+-			auto cb = _messages.front().sendNotificationCallback();
+-			_messages.pop_front();
+-			if (cb) {
+-				cb();
++		std::vector<std::function<void()>> callbacks;
++		for (size_t i = 0; i < (size_t)ret; ++i) {
++			if (auto cb = _messages[batch[i]].sendNotificationCallback()) {
++				callbacks.push_back(std::move(cb));
+ 			}
+ 		}
++		for (size_t i = (size_t)ret; i > 0; --i) {
++			_messages.erase(_messages.begin() + batch[i - 1]);
++		}
++		for (auto& cb: callbacks) {
++			cb();
++		}
++	}
++
++	if (fullPeers.empty()) {
++		_waitingForPeer = false;
+ 	}
+ 
+ 	return canSendMore;
+@@ -741,6 +774,7 @@
+ 				break;
+ 			} else if (errno == EINTR) {
+ 				// restart raw recvmsg on EINTR (SA_RESTART semantics)
++				ret = 0;
+ 				continue;
+ 			} else {
+ 				throw std::system_error(errno, std::generic_category(), "Failed to receive messages through socket");
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -799,8 +799,14 @@
+ 			throw std::system_error(errno, std::generic_category(), "Failed to modify eventfd in epoll context");
+ 		}
+ 
++		// START_OUTBOX_RETRY
++		// A reply left in a queue that can be written waits for a peer whose receive queue is full, and no event reports
++		// that the peer has read: try again shortly. In every other case the loop sleeps until something happens.
++		const int epollTimeout = (_canWrite && !_outbox.empty()) ? 5 : -1;
++		// END_OUTBOX_RETRY
++
+ 		struct epoll_event events[16];
+-		int ret = epoll_wait(_epollFD, events, 16, -1);
++		int ret = epoll_wait(_epollFD, events, 16, epollTimeout);
+ 
+ 		if (ret < 0) {
+ 			if (errno == EINTR) {
+--- a/internal-include/darlingserver/message.hpp
++++ b/internal-include/darlingserver/message.hpp
+@@ -67,6 +67,7 @@
+ 		const struct cmsghdr* _descriptorHeader() const;
+ 		size_t _descriptorSpace() const;
+ 
++		void _layoutControl(bool withCredentials, size_t descriptorSpace);
+ 		void _ensureCredentialsHeader();
+ 		void _ensureDescriptorHeader(size_t descriptorSpace);
+ 
+@@ -168,6 +169,7 @@
+ 		std::deque<Message> _messages;
+ 		mutable std::mutex _lock;
+ 		std::function<void()> _messageArrivalNotificationCallback = nullptr;
++		bool _waitingForPeer = false;
+ 
+ 	public:
+ 		void setMessageArrivalNotificationCallback(std::function<void()> messageArrivalNotificationCallback);
+@@ -175,6 +177,13 @@
+ 		void push(Message&& message);
+ 		std::optional<Message> pop();
+ 
++		/**
++		 * Sends as many messages as the socket takes. A message the kernel refuses never affects the others.
++		 *
++		 * @returns `false` if the socket itself has no room: wait until it is writable again.
++		 *          With `true`, messages left in the queue wait for peers whose receive queue is full.
++		 *          No event reports that such a peer has read, so the caller has to call this again after a while.
++		 */
+ 		bool sendMany(int socket);
+ 		bool receiveMany(int socket);
+ 
