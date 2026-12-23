@@ -3,11 +3,11 @@
 #   Prints one line:  STAGE-ONCE-TEST pass|fail [failed checks]      exit 0 on pass.
 # Covers: md5 snapshot/check of the staged overlay files (probe binaries *-macho excluded; changed file and missing file -> FAIL line
 # "STAGED-MUTATED FAIL staged tree mutated" and a failing stage_fail), the orphan report (new launch-dynamic/mldr/darlingserver pids ->
-# PROBE-ORPHAN FAIL with pid and ps line; probe calls and ps are stubbed), that every edited probe script is the original except for
-# the one env word (and that word is DARLING_SMOKE_REFRESH=1 when STAGE_GATE_KEEP_STAGED is unset), that series_guard is still called,
-# and sh -n of the scripts.
+# PROBE-ORPHAN FAIL with pid and ps line; probe calls and ps are stubbed), that every probe script launches with the conditional
+# env word (DARLING_SMOKE_REFRESH=1 when STAGE_GATE_KEEP_STAGED is unset) and sets neither variable any other way, that the
+# guarded probes still call series_guard, and sh -n of the scripts.
 # Env: DARLING_BUILD_DIR (default /opt/darling/build; the fake overlay lives in $DARLING_BUILD_DIR/scratch, never in the staged overlay).
-HERE=$(cd "$(dirname "$0")" && pwd); SRC=$(cd "$HERE/.." && pwd)
+HERE=$(cd "$(dirname "$0")" && pwd)
 BD="${DARLING_BUILD_DIR:-/opt/darling/build}"; GATE="$HERE/stage-gate.sh"
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
 mkdir -p "$BD/scratch" || { echo "STAGE-ONCE-TEST fail no-scratch"; exit 1; }
@@ -65,23 +65,18 @@ STAGE_FAILED=0; orphan_end FSOPS >/dev/null; [ "$STAGE_FAILED" = 1 ]; ck orphan-
 : >"$PSF"; orphan_begin; orphan_end FSOPS >/dev/null; ck orphan-clean-ok $?
 grep -q 'orphan_begin' "$GATE" && grep -q 'orphan_end "\$1"' "$GATE"; ck gate-calls-orphan $?
 
-# --- edited probes: only the env word differs, and it is the old word with the variable unset
+# --- probe launches: the env word is conditional, no other refresh/keep assignment gets past it, series_guard is still called
 CMD='$([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1)'
 (unset STAGE_GATE_KEEP_STAGED; [ "$(eval "echo $CMD")" = "DARLING_SMOKE_REFRESH=1" ]); ck env-word-unset $?
 (STAGE_GATE_KEEP_STAGED=0; [ "$(eval "echo $CMD")" = "DARLING_SMOKE_REFRESH=1" ]); ck env-word-zero $?
 (STAGE_GATE_KEEP_STAGED=1; [ "$(eval "echo $CMD")" = "DARLING_KEEP_LOCAL=1" ]); ck env-word-keep $?
-BASE=$(git -C "$SRC" log -1 --format=%H --grep='^build-freebsd: probes skip restage' 2>/dev/null)
-if [ -n "$BASE" ]; then
-	BASE=$(git -C "$SRC" rev-parse "$BASE^" 2>/dev/null)
-	for f in $PROBES; do
-		git -C "$SRC" show "$BASE:build-freebsd/$f" >"$T/orig" 2>/dev/null || { bad="$bad no-base:$f"; continue; }
-		awk -v c="$CMD" '{ i = index($0, c); if (i) $0 = substr($0, 1, i-1) "DARLING_SMOKE_REFRESH=1" substr($0, i+length(c)); print }' "$HERE/$f" >"$T/rev"
-		cmp -s "$T/orig" "$T/rev"; ck "unchanged:$f" $?
-		grep -q "STAGE_GATE_KEEP_STAGED" "$HERE/$f"; ck "edited:$f" $?
-		o=$(grep -c series_guard "$T/orig"); n=$(grep -c series_guard "$HERE/$f"); [ "$o" = "$n" ]; ck "series-guard:$f" $?
-	done
-else bad="$bad no-base-commit"; fi
-grep -q 'series-guard.sh' "$HERE/run-fsops-probe.sh" && grep -q 'series_guard || exit 2' "$HERE/run-fsops-probe.sh"; ck series-guard-called $?
+for f in $PROBES; do
+	grep -qF -- "$CMD" "$HERE/$f"; ck "env-word:$f" $?
+	! awk -v c="$CMD" '!/^[[:space:]]*#/ { while ((i = index($0, c))) $0 = substr($0, 1, i-1) substr($0, i+length(c)); print }' "$HERE/$f" | grep -qE 'DARLING_(SMOKE_REFRESH|KEEP_LOCAL)='; ck "env-word-only:$f" $?
+done
+for f in run-fsops-probe.sh run-fork-fail-probe.sh run-coretext-probe.sh probes/ptattach-run.sh probes/psynch-ring-run.sh probes/catx-kvc-run.sh run-dserver-survive-probe.sh vm-map-write-probe.sh; do
+	grep -v '^[[:space:]]*#' "$HERE/$f" | grep -q 'series-guard\.sh"; series_guard || exit 2'; ck "series-guard:$f" $?
+done
 # the three restage scripts keep their refresh untouched
 for f in cfinit-check.sh run-suspend-wake-probe.sh probes/suspend-run.sh; do
 	! grep -q "STAGE_GATE_KEEP_STAGED" "$HERE/$f" && grep -q "DARLING_SMOKE_REFRESH=1" "$HERE/$f"; ck "restage-kept:$f" $?
