@@ -282,9 +282,8 @@ int main(int argc, char** argv, char** envp)
 		}
 	}
 
-	// Nothing is forced here any more. The checks of a run count the guest's processes by this line, one for each image
-	// that starts, so its text stays until they know another one.
-	fprintf(stderr, "mldr: forced OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES pid=%ld\n", (long)getpid());
+	// one line for each image that starts: the checks of a run count the processes of the guest by it
+	fprintf(stderr, "mldr: guest image pid=%ld\n", (long)getpid());
 
 	if (mldr_load_results._32on64)
 		setup_stack32(filename, &mldr_load_results);
