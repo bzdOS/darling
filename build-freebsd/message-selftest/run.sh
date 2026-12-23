@@ -1,7 +1,8 @@
 #!/bin/sh
 # Host test of darlingserver's message class and its send queue: the server's own message.cpp, real unix sockets,
-# no guest. A reply whose descriptors were handed on, a message the kernel refuses and a peer that does not read
-# must cost at most that one message, never the server.
+# no guest. A reply whose descriptors were handed on, a message the kernel refuses, a peer that does not read and a
+# peer that has gone must cost at most their own messages, never the server. No signal is ignored: the server ignores
+# none either.
 # usage: sh run.sh [darlingserver source dir] [work dir]
 # prints "message: OK"; exit 1 a case failed, 2 the test could not be built
 H=$(cd "$(dirname "$0")" && pwd)

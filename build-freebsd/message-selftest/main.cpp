@@ -1,6 +1,8 @@
 // Host test of darlingserver's Message and MessageQueue, linked with the server's own message.cpp and driven through
 // real unix sockets. Built and run by run.sh.
 #include <darlingserver/message.hpp>
+#include <darlingserver/rpc.h>
+#include <darlingserver/rpc-supplement.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -10,7 +12,9 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <exception>
@@ -311,10 +315,159 @@ static void connectedPeer() {
 	}
 	expect(arrived == total, "every message to the connected peer arrived", arrived, total);
 	close(pair[1]);
+	close(pair[0]);
+}
+
+// a case that may end its process (a signal, a loop that never returns) runs in a child, so the others still run
+static void inChild(void (*body)()) {
+	fflush(stdout);
+	pid_t child = fork();
+	if (child == 0) {
+		struct itimerval limit = {};
+		limit.it_value.tv_sec = 1;
+		setitimer(ITIMER_REAL, &limit, nullptr);
+		failures = 0;
+		body();
+		fflush(stdout);
+		_exit(failures ? 1 : 0);
+	}
+	int status = 0;
+	if (child < 0 || waitpid(child, &status, 0) != child) {
+		perror("child");
+		exit(2);
+	}
+	expect(!WIFSIGNALED(status), "the case was ended by a signal", WIFSIGNALED(status) ? WTERMSIG(status) : 0, 0);
+	expect(!WIFEXITED(status) || WEXITSTATUS(status) == 0, "the case failed");
+}
+
+static void recordPair(int (&pair)[2]) {
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) != 0) {
+		perror("socketpair");
+		exit(2);
+	}
+}
+
+// the server ignores no signal: a send to a closed peer has to come back as an error, not as SIGPIPE
+static void sendToAClosedPeer() {
+	int pair[2];
+	recordPair(pair);
+	close(pair[1]);
+	MessageQueue queue;
+	queue.push(Message(16, 0));
 	queue.push(Message(16, 0));
 	sendAll(queue, pair[0]);
-	expect(queue.empty(), "a message to a closed peer is dropped");
+	expect(queue.empty(), "messages to a closed peer are dropped");
 	close(pair[0]);
+}
+
+static void receiveFromAClosedPeer() {
+	int pair[2];
+	recordPair(pair);
+	if (send(pair[1], "last", 4, 0) != 4) {
+		perror("send");
+		exit(2);
+	}
+	close(pair[1]);
+	MessageQueue queue;
+	expect(!queue.receiveMany(pair[0]), "nothing more can be read from a closed peer");
+	auto message = queue.pop();
+	expect(message && message->data().size() == 4, "what was sent before the close arrived");
+	expect(queue.empty(), "the end of the stream is not a message");
+	expect(!queue.receiveMany(pair[0]) && queue.empty(), "reading again changes nothing");
+	close(pair[0]);
+}
+
+// the peer stops writing but stays: the server gets no hang-up event, only the end of the stream
+static void receiveAfterAPeerStopsWriting() {
+	int pair[2];
+	recordPair(pair);
+	shutdown(pair[1], SHUT_WR);
+	MessageQueue queue;
+	expect(!queue.receiveMany(pair[0]), "nothing more can be read");
+	expect(queue.empty(), "the end of the stream is not a message");
+	close(pair[0]);
+	close(pair[1]);
+}
+
+// a record without data but with a descriptor is not queued, and the descriptor does not stay in the server
+static void emptyRecordWithADescriptor() {
+	int pair[2], ends[2];
+	recordPair(pair);
+	if (pipe(ends) != 0) {
+		perror("pipe");
+		exit(2);
+	}
+	char control[CMSG_SPACE(sizeof(int))] = {};
+	struct iovec data = { control, 0 };
+	struct msghdr message = {};
+	message.msg_iov = &data;
+	message.msg_iovlen = 1;
+	message.msg_control = control;
+	message.msg_controllen = sizeof(control);
+	auto header = CMSG_FIRSTHDR(&message);
+	header->cmsg_len = CMSG_LEN(sizeof(int));
+	header->cmsg_level = SOL_SOCKET;
+	header->cmsg_type = SCM_RIGHTS;
+	memcpy(CMSG_DATA(header), &ends[1], sizeof(int));
+	if (sendmsg(pair[1], &message, 0) != 0) {
+		perror("send an empty record");
+		exit(2);
+	}
+	close(ends[1]);
+	{
+		MessageQueue queue;
+		queue.receiveMany(pair[0]);
+		expect(queue.empty(), "an empty record is not a message");
+	}
+	char byte;
+	fcntl(ends[0], F_SETFL, O_NONBLOCK);
+	expect(read(ends[0], &byte, 1) == 0, "the descriptor of the skipped record is closed");
+	close(ends[0]);
+	close(pair[0]);
+	close(pair[1]);
+}
+
+// on a datagram socket a length of zero ends nothing: it is one message from one of many senders
+static void emptyDatagramIsAMessage(int server, int client) {
+	auto address = pathOf("server");
+	if (sendto(client, "", 0, 0, (struct sockaddr*)&address, sizeof(address)) != 0 ||
+		sendto(client, "x", 1, 0, (struct sockaddr*)&address, sizeof(address)) != 1) {
+		perror("send datagrams");
+		exit(2);
+	}
+	MessageQueue queue;
+	expect(!queue.receiveMany(server), "the socket is drained");
+	auto first = queue.pop();
+	auto second = queue.pop();
+	expect(first && first->data().size() == 0, "the empty datagram is a message");
+	expect(second && second->data().size() == 1, "the datagram after it arrived");
+	expect(queue.empty(), "nothing else");
+}
+
+// an S2C mmap the kernel refuses because of its descriptor still reaches the client, as a call it can answer
+static void refusedMappingKeepsTheClientAlive(int server, int client) {
+	int stale = dup(server);
+	close(stale);
+	Message message(sizeof(dserver_s2c_call_mmap_t), 0);
+	dserver_s2c_call_mmap_t call = {};
+	call.header.call_number = dserver_callnum_s2c;
+	call.header.s2c_number = dserver_s2c_msgnum_mmap;
+	call.length = 4096;
+	call.fd = 0; // "the descriptor comes with this message"
+	memcpy(message.data().data(), &call, sizeof(call));
+	message.setAddress(Address(pathOf("client")));
+	message.pushDescriptor(stale);
+	MessageQueue queue;
+	queue.push(std::move(message));
+	sendAll(queue, server);
+	int fd = -1;
+	std::string got = next(client, &fd);
+	expect(got.size() == sizeof(call) && fd == -1, "the call arrives without a descriptor", got.size(), sizeof(call));
+	if (got.size() == sizeof(call)) {
+		memcpy(&call, got.data(), sizeof(call));
+		expect(call.fd == -1, "it no longer announces one", call.fd, -1);
+		expect(call.length == 4096, "the rest of the call is unchanged", call.length, 4096);
+	}
 }
 
 int main(int argc, char** argv) {
@@ -322,18 +475,25 @@ int main(int argc, char** argv) {
 		return 2;
 	}
 	directory = argv[1];
-	signal(SIGPIPE, SIG_IGN);
+	signal(SIGPIPE, SIG_DFL);
 	alarm(30);
 	int server = boundSocket("server", true);
 	int client = boundSocket("client", false);
 
 #define RUN(test, ...) do { int before = failures; test(__VA_ARGS__); printf("message: %s %s\n", #test, failures == before ? "ok" : "FAIL"); fflush(stdout); } while (0)
+#define RUN_IN_CHILD(body) do { int before = failures; inChild(body); printf("message: %s %s\n", #body, failures == before ? "ok" : "FAIL"); fflush(stdout); } while (0)
 	RUN(movedDescriptorsStayOpen, server, client);
 	RUN(replacedAndGrownDescriptors, server, client);
 	RUN(credentialsOfAReceivedMessage, server, client);
 	RUN(refusedMessageLeavesTheOthers, server, client);
 	RUN(fullPeerKeepsItsReplies, server, client);
 	RUN(connectedPeer);
+	RUN_IN_CHILD(sendToAClosedPeer);
+	RUN_IN_CHILD(receiveFromAClosedPeer);
+	RUN_IN_CHILD(receiveAfterAPeerStopsWriting);
+	RUN_IN_CHILD(emptyRecordWithADescriptor);
+	RUN(emptyDatagramIsAMessage, server, client);
+	RUN(refusedMappingKeepsTheClientAlive, server, client);
 	if (failures) {
 		printf("message: FAILED %d\n", failures);
 		return 1;
