@@ -250,8 +250,12 @@ static void group_dirent(void) {
 
 		lseek(dir, 0, SEEK_SET);
 		fresh();
+		errno = 0;
 		rc = legacy_getdirentries(dir, (char*)area, (int)size, &base);
 		check(rc <= size && intact(size), "getdirentries stays within the buffer", size);
+		/* "." is 12 bytes in the older record */
+		if (size < 12)
+			check(rc == -1 && errno == EINVAL, "getdirentries without room for a record is EINVAL", size);
 		if (size == 4096)
 			check(rc > 0, "getdirentries reads entries", size);
 	}
