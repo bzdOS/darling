@@ -1,0 +1,28 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+index d183398..17e2ab5 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -481,11 +481,21 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
+ 		}
+ 		else
+ 		{
+-			if (bsd_signum == SIGTSTP || bsd_signum == SIGSTOP)
++// START_SIGEXC_DEFAULT_KEEPS_HANDLER
++			// A default action the process outlives leaves sigexc_handler in place: for most signals a later
++			// sigaction() only records the application's handler, so one installed after SIG_DFL was set
++			// on the host would never be called, and the host would drop what it ignores by default.
++			if (bsd_signum == SIGTSTP || bsd_signum == SIGSTOP || bsd_signum == SIGTTIN)
+ 			{
+-				kern_printf("sigexc: emulating SIGTSTP/SIGSTOP\n");
++				kern_printf("sigexc: emulating a default stop\n");
+ 				linux_signal_own_thread(LINUX_SIGSTOP);
+ 			}
++			else if (bsd_signum == SIGURG || bsd_signum == SIGWINCH || bsd_signum == SIGIO
++					|| bsd_signum == SIGINFO || bsd_signum == SIGCHLD || bsd_signum == SIGCONT)
++			{
++				kern_printf("sigexc: ignored by default\n");
++			}
++// END_SIGEXC_DEFAULT_KEEPS_HANDLER
+ 			else
+ 			{
+ 				kern_printf("sigexc: emulating default signal effects\n");

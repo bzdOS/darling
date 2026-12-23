@@ -366,3 +366,7 @@ xnu xnu-emulation-msg-x.patch
 # raise() nor kill() could stop a process. It is now the host's stop; only a debugger's stop of the process it
 # attached to still travels as SIGSTKFLT, which the tracee's handler can catch.
 xnu xnu-emulation-signal-stop.patch
+# xnu-emulation-signal-default-keeps-handler.patch: a signal that took a default action which the process outlives
+# (ignore, or a stop by SIGTTIN) left the host disposition at SIG_DFL, so a handler installed afterwards was never
+# called.
+xnu xnu-emulation-signal-default-keeps-handler.patch
