@@ -28,6 +28,8 @@ static void (*drawImage)(Ref, R, Ref);
 static void (*setRGB)(Ref, double, double, double, double);
 static void (*setGray)(Ref, double, double);
 static void (*fill)(Ref, R);
+static void (*clipToRect)(Ref, R);
+static R (*intersection)(R, R);
 
 static int bad;
 static void res(const char *name, int ok)
@@ -103,6 +105,24 @@ static void filled(const char *name, Ref space, unsigned info, double r, double 
 	res(name, ok);
 }
 
+/* fills the whole bitmap through a clip that is the intersection of the bitmap and `other` */
+static void clipped(const char *name, Ref rgb, R other, int drawn)
+{
+	unsigned char out[W * H * 4];
+	int ok = 0;
+	start(name);
+	memset(out, 0, sizeof(out));
+	Ref c = create(out, W, H, 8, W * 4, rgb, PREMUL_LAST | BIG);
+	if (c) {
+		clipToRect(c, intersection((R){0, 0, W, H}, other));
+		setRGB(c, 1.0, 1.0, 1.0, 1.0);
+		fill(c, (R){0, 0, W, H});
+		ok = (out[(W + 1) * 4 + 3] != 0) == drawn;
+		release(c);
+	}
+	res(name, ok);
+}
+
 int main(void)
 {
 	void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOW), *cg = dlopen(CG_PATH, RTLD_NOW);
@@ -131,6 +151,8 @@ int main(void)
 	LOAD(setRGB, CGContextSetRGBFillColor)
 	LOAD(setGray, CGContextSetGrayFillColor)
 	LOAD(fill, CGContextFillRect)
+	LOAD(clipToRect, CGContextClipToRect)
+	LOAD(intersection, CGRectIntersection)
 
 	Ref rgb = deviceRGB(), gray = deviceGray(), cmyk = deviceCMYK();
 	unsigned char scratch[W * H * 4];
@@ -164,6 +186,10 @@ int main(void)
 	       (const unsigned char[4]){255, 51, 102, 153});
 	filled("fill-skip-last-little", rgb, SKIP_LAST | LITTLE, 0.2, 0.4, 0.6,
 	       (const unsigned char[4]){255, 153, 102, 51});
+
+	/* two rectangles that do not meet have the null rectangle in common: nothing is drawn through it */
+	clipped("clip-common-part", rgb, (R){0, 0, 3, 3}, 1);
+	clipped("clip-nothing-in-common", rgb, (R){20, 20, 5, 5}, 0);
 
 	start("fill-gray");
 	{

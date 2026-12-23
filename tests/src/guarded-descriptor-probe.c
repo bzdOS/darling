@@ -627,6 +627,9 @@ static void c_entry_count(void) {
 	pid = fork();
 	CHECK(pid >= 0);
 	if (pid == 0) {
+		/* a guarded descriptor is closed on fork, so the child opens its own */
+		guarded = guarded_open_np(DIR_NAME, &kGuard, GUARD_DUP, O_RDONLY | O_CLOEXEC);
+		CHECK(guarded >= 0);
 		(void)dup(guarded);
 		_exit(SURVIVED);
 	}
