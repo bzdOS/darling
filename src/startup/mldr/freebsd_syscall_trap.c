@@ -318,6 +318,8 @@ int mldr_trap_log_handlers = 1;
 #define LINUX_SYS_sysinfo       99
 #define LINUX_SYS_prctl        157
 #define LINUX_SYS_getrandom    318
+#define LINUX_SYS_close_range  436
+#define LINUX_CLOSE_RANGE_CLOEXEC 4
 
 /* Linux sigaltstack(2) ss_flags bit values (asm-generic/signal.h) — differ
  * from FreeBSD's SS_ONSTACK=0x1/SS_DISABLE=0x4, and Linux's struct
@@ -3128,6 +3130,13 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
                 freebsd_raw_syscall(SYS_close, peer, 0, 0, 0, 0, 0);
         }
         return freebsd_raw_syscall(SYS_close, a1, 0, 0, 0, 0, 0);
+    /* START_LINUX_CLOSE_RANGE */
+    case LINUX_SYS_close_range:
+        /* Only marking is offered: closing a whole range would take the loader's own sockets with it. */
+        if ((unsigned int)a3 != LINUX_CLOSE_RANGE_CLOEXEC)
+            return -EINVAL;
+        return freebsd_raw_syscall(SYS_close_range, (unsigned int)a1, (unsigned int)a2, CLOSE_RANGE_CLOEXEC, 0, 0, 0);
+    /* END_LINUX_CLOSE_RANGE */
     case LINUX_SYS_stat: {
         /* FreeBSD 15 dropped SYS_stat entirely (11-compat only, old ABI
          * struct); fstatat(AT_FDCWD, path, buf, 0) is the modern ino64

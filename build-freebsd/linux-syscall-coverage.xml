@@ -347,7 +347,7 @@
   <syscall nr="433" name="fspick" status="unhandled" seen-count="0" chrome="unknown" reason="not dispatched, never seen in logs"/>
   <syscall nr="434" name="pidfd_open" status="unhandled" seen-count="0" chrome="unknown" reason="not dispatched, never seen in logs"/>
   <syscall nr="435" name="clone3" status="unhandled" seen-count="0" chrome="unknown" reason="not dispatched, never seen in logs"/>
-  <syscall nr="436" name="close_range" status="unhandled" seen-count="0" chrome="unknown" reason="not dispatched, never seen in logs"/>
+  <syscall nr="436" name="close_range" status="handled" seen-count="0" chrome="no" reason=""/>
   <syscall nr="437" name="openat2" status="unhandled" seen-count="0" chrome="unknown" reason="not dispatched, never seen in logs"/>
   <syscall nr="438" name="pidfd_getfd" status="unhandled" seen-count="0" chrome="unknown" reason="not dispatched, never seen in logs"/>
   <syscall nr="439" name="faccessat2" status="unhandled" seen-count="0" chrome="unknown" reason="not dispatched, never seen in logs"/>
