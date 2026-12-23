@@ -1,0 +1,22 @@
+--- a/Onyx2D/O2Context_builtin.m
++++ b/Onyx2D/O2Context_builtin.m
+@@ -36,6 +36,7 @@
+ #import <Onyx2D/O2Shading.h>
+ #import <Onyx2D/O2Surface.h>
+ #import <Onyx2D/VGPath.h>
++#include <math.h>
+ 
+ #define MAX_SAMPLES COVERAGE_MULTIPLIER
+ 
+@@ -211,6 +212,11 @@
+             O2RectMake(self->_vpx, self->_vpy, self->_vpwidth, self->_vpheight);
+     O2Rect rect = O2PathGetBoundingBox(path);
+ 
++    /* The null rectangle starts at infinity, so its transformed corners are NaN. Every comparison with NaN is false and
++     * the intersection below would keep the old viewport: clipping to nothing would clip nothing. */
++    if (isnan(rect.origin.x) || isnan(rect.origin.y))
++        rect = O2RectZero;
++
+     rect = O2RectIntegral(rect);
+ 
+     viewport = O2RectIntersection(viewport, rect);
