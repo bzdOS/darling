@@ -20,6 +20,8 @@ TARGET = "src/external/xnu/darling/src/libsystem_kernel/libsystem_kernel.dylib"
 PLATFORM = "usr/lib/system/libsystem_platform.dylib"
 DYLD = "usr/lib/dyld"
 INFO = "usr/lib/system/libsystem_info.dylib"
+LIBC = "usr/lib/system/libsystem_c.dylib"
+UMBRELLA = "usr/lib/libSystem.B.dylib"
 PREBUILT = b"prebuilt dyld\n"
 MLDR = "dserver/mldr-real/mldr"
 KERNEL_ROW = (KERNEL + " " + PLATFORM + " | src/libsimple/ build-freebsd/narrow-build-kernel.sh"
@@ -396,7 +398,8 @@ class GuestImages(unittest.TestCase):
         self.put(self.src + "/src/startup/mldr/elfcalls/threads.c", "two\n")
         self.assertEqual(stale(), ["mldr"])
         self.run_guest("--rebuild")
-        guest = ["libsystem_info.dylib", "libsystem_kernel.dylib", "libsystem_platform.dylib"]
+        guest = ["libSystem.B.dylib", "libsystem_c.dylib", "libsystem_info.dylib", "libsystem_kernel.dylib",
+                 "libsystem_platform.dylib"]
         both = guest + ["mldr"]
         self.put(self.src + "/src/startup/mldr/elfcalls/elfcalls.h", "two\n")
         self.assertEqual(stale(), both)
@@ -405,7 +408,12 @@ class GuestImages(unittest.TestCase):
         self.assertEqual(stale(), both)
         self.run_guest("--rebuild")
         self.put(self.src + "/src/external/Libinfo/lookup.subproj/two.c", "two\n")
-        self.assertEqual(stale(), ["libsystem_info.dylib"])
+        self.assertEqual(stale(), ["libSystem.B.dylib", "libsystem_c.dylib", "libsystem_info.dylib"])
+        self.run_guest("--rebuild")
+        # the event queue is linked into the C library and the umbrella, the other images compile its headers:
+        # rows name whole submodules, so all of them follow it, and the loader does not
+        self.put(self.src + "/src/external/libkqueue/src/linux/kqchan.c", "two\n")
+        self.assertEqual(stale(), guest)
         self.run_guest("--rebuild")
         self.put(self.src + "/src/startup/rtsig.c", "two\n")
         self.assertEqual(stale(), guest)
@@ -449,7 +457,7 @@ class GuestImages(unittest.TestCase):
         text = self.get(HERE + "/guest-image-list.txt").decode()
         rows = [line.lstrip("#").split("|") for line in text.splitlines() if line.count("|") == 2]
         self.assertEqual(sorted({i for r in rows for i in r[0].split() if i.startswith(("usr/", "build:"))}),
-                         ["build:" + MLDR, DYLD, INFO, KERNEL, PLATFORM])
+                         ["build:" + MLDR, DYLD, UMBRELLA, LIBC, INFO, KERNEL, PLATFORM])
         links = subprocess.run(["git", "-C", src, "ls-files", "-s", "src/external"],
                                capture_output=True, text=True, check=True).stdout
         for row in (r for r in rows if r[0].strip().startswith(("usr/", "build:"))):
