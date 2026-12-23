@@ -14,6 +14,7 @@ guarded-descriptor-probe 180
 signal-self-only-probe 180
 thread-selfusage-probe 60
 fork-wait-probe 150 full
+cancel-point-cost-probe 60 full
 # Not listed while they are red:
 #   caller-buffer-probe (27 of 442 checks)         joins when the guest takes its mount table and process information
 #                                                  from the host
