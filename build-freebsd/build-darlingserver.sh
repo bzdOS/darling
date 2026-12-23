@@ -19,6 +19,9 @@ sh "$(dirname "$0")/build-dtape.sh" || exit 1
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="${DARLING_BUILD_DIR:?set DARLING_BUILD_DIR (darling.toml [env])}/dserver"
 DS="${DARLING_SRC_DIR:-${SCRIPT_DIR}}/src/external/darlingserver"
+# no Mach subroutine a guest can call may end the server
+python3 "$(dirname "$0")/mig-unsafe-stubs-check.py" --selftest || exit 1
+python3 "$(dirname "$0")/mig-unsafe-stubs-check.py" "${DS}/duct-tape/src" "${DARLING_BUILD_DIR}/dtape/dtape-build/objs" || exit 1
 # darlingserver RPC wrappers: generated into the build directory, never into the source tree
 DRPC="${DARLING_BUILD_DIR:?set DARLING_BUILD_DIR (darling.toml [env])}/dserver/generated-rpc"
 python3 "${DS}/scripts/generate-rpc-wrappers.py" "${DRPC}/include/darlingserver/rpc.h" \
