@@ -41,6 +41,7 @@ extern int shutdown(int, int);
 #define MACH_SEND_MSG 1
 #define MACH_RCV_MSG 2
 #define FD_SCAN 4096
+#define VANISH_ROUNDS 500
 
 struct message { unsigned bits, size; mp_t remote, local, voucher; int id; };
 
@@ -129,6 +130,26 @@ static int case_vanish(void)
 	ok &= report("vanish-once", n == 0, n, &after);
 	close(kq);
 	return ok;
+}
+
+// The guest closes the channel as soon as it has read that the port is gone, while the server may be sending on it.
+static int case_vanish_many(void)
+{
+	struct kev64 out;
+	int seen = 0;
+
+	memset(&out, 0, sizeof out);
+	for (int round = 0; round < VANISH_ROUNDS; round++) {
+		mp_t port = new_port();
+		int kq = kqueue();
+		if (change(kq, port, EVFILT_MACHPORT, 0, 1) != 0)
+			return report("vanish-many-add", 0, round, &out);
+		mach_port_mod_refs(mach_task_self_, port, 1 /* receive */, -1);
+		if (wait_event(kq, &out, 3000) == 1 && (out.flags & EV_EOF))
+			seen++;
+		close(kq);
+	}
+	return report("vanish-many", seen == VANISH_ROUNDS, seen, &out);
 }
 
 static int case_add_pending(void)
@@ -270,6 +291,8 @@ int main(void)
 	int passed = 0;
 	current = "vanish";
 	passed += case_vanish();
+	current = "vanish-many";
+	passed += case_vanish_many();
 	current = "pending";
 	passed += case_add_pending();
 	current = "process";
@@ -277,7 +300,7 @@ int main(void)
 	current = "channel";
 	passed += case_channel_closed();
 
-	printf("%s kqchan %d/4 cases\n", passed == 4 ? "PROBE-OK" : "PROBE-FAIL", passed);
+	printf("%s kqchan %d/5 cases\n", passed == 5 ? "PROBE-OK" : "PROBE-FAIL", passed);
 	fflush(stdout);
-	return passed == 4 ? 0 : 1;
+	return passed == 5 ? 0 : 1;
 }
