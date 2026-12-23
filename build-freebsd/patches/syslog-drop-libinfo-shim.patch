@@ -1,0 +1,146 @@
+diff --git a/libsystem_asl.tproj/CMakeLists.txt b/libsystem_asl.tproj/CMakeLists.txt
+index 27e8f6c..5922b86 100644
+--- a/libsystem_asl.tproj/CMakeLists.txt
++++ b/libsystem_asl.tproj/CMakeLists.txt
+@@ -24,7 +24,6 @@ add_circular(system_asl FAT
+ 		src/asl_store.c
+ 		src/asl_string.c
+ 		src/asl_util.c
+-		src/libinfo_shim.c
+ 		src/syslog.c
+ 	OBJECTS
+ 		$<TARGET_OBJECTS:aslcommon>
+diff --git a/libsystem_asl.tproj/include/configuration_profile.h b/libsystem_asl.tproj/include/configuration_profile.h
+deleted file mode 100644
+index ee8934a..0000000
+--- a/libsystem_asl.tproj/include/configuration_profile.h
++++ /dev/null
+@@ -1,23 +0,0 @@
+-/*
+- * Darling/FreeBSD port shim.
+- *
+- * The upstream header lives in Libinfo's gen.subproj, which is not deployed
+- * in this workspace (the Libinfo submodule carries a stub and the SDK
+- * symlink to it dangles).  This is the declaration the ASL sources compile
+- * against; the definition lives in libinfo_shim.c.
+- */
+-
+-#ifndef DARLING_CONFIGURATION_PROFILE_H
+-#define DARLING_CONFIGURATION_PROFILE_H
+-
+-#include <xpc/xpc.h>
+-
+-__BEGIN_DECLS
+-
+-/* START_CONFIGURATION_PROFILE_API */
+-xpc_object_t configuration_profile_copy_property_list(const char *ident);
+-/* END_CONFIGURATION_PROFILE_API */
+-
+-__END_DECLS
+-
+-#endif /* DARLING_CONFIGURATION_PROFILE_H */
+diff --git a/libsystem_asl.tproj/include/membership.h b/libsystem_asl.tproj/include/membership.h
+deleted file mode 100644
+index b2fdd68..0000000
+--- a/libsystem_asl.tproj/include/membership.h
++++ /dev/null
+@@ -1,27 +0,0 @@
+-/*
+- * Darling/FreeBSD port shim.
+- *
+- * The upstream membership.h lives in Libinfo's membership.subproj, which is
+- * not deployed in this workspace (the Libinfo submodule carries a stub and
+- * the SDK symlink to it dangles).  These are the declarations the ASL
+- * sources compile against; the definitions live in membership_shim.c.
+- */
+-
+-#ifndef DARLING_MEMBERSHIP_H
+-#define DARLING_MEMBERSHIP_H
+-
+-#include <sys/cdefs.h>
+-#include <sys/types.h>
+-#include <uuid/uuid.h>
+-
+-__BEGIN_DECLS
+-
+-/* START_MEMBERSHIP_API */
+-int mbr_uid_to_uuid(uid_t id, uuid_t uu);
+-int mbr_gid_to_uuid(gid_t id, uuid_t uu);
+-int mbr_check_membership(const uuid_t user, uuid_t group, int *ismember);
+-/* END_MEMBERSHIP_API */
+-
+-__END_DECLS
+-
+-#endif /* DARLING_MEMBERSHIP_H */
+diff --git a/libsystem_asl.tproj/src/libinfo_shim.c b/libsystem_asl.tproj/src/libinfo_shim.c
+deleted file mode 100644
+index 78ad70b..0000000
+--- a/libsystem_asl.tproj/src/libinfo_shim.c
++++ /dev/null
+@@ -1,66 +0,0 @@
+-/*
+- * Darling/FreeBSD port shim for pieces of Libinfo whose submodule is not
+- * deployed in this workspace (membership.subproj, gen.subproj).
+- *
+- * The ASL sources use these entry points only to translate a uid/gid into
+- * an ACL uuid qualifier, to answer whether two such identifiers denote the
+- * same identity, and to read a configuration profile payload.  A local,
+- * self-consistent encoding and a "no profiles" answer are sufficient:
+- * byte 0 carries the marker, byte 1 the id kind, bytes 8-15 the id in
+- * big-endian order; the ASL consumer treats NULL as "profile not found".
+- */
+-
+-#include <configuration_profile.h>
+-#include <membership.h>
+-
+-#include <string.h>
+-
+-/* START_MEMBERSHIP_LOCAL_UUID */
+-#define MB_SHIM_MARKER 0xF7
+-#define MB_SHIM_KIND_UID 1
+-#define MB_SHIM_KIND_GID 2
+-
+-static void
+-mb_shim_id_to_uuid(unsigned long long id, unsigned char kind, uuid_t out)
+-{
+-	memset(out, 0, sizeof(uuid_t));
+-	out[0] = MB_SHIM_MARKER;
+-	out[1] = kind;
+-	for (int i = 0; i < 8; i++)
+-		out[15 - i] = (unsigned char)((id >> (8 * i)) & 0xFF);
+-}
+-/* END_MEMBERSHIP_LOCAL_UUID */
+-
+-int
+-mbr_uid_to_uuid(uid_t id, uuid_t uu)
+-{
+-	mb_shim_id_to_uuid((unsigned long long)id, MB_SHIM_KIND_UID, uu);
+-	return 0;
+-}
+-
+-int
+-mbr_gid_to_uuid(gid_t id, uuid_t uu)
+-{
+-	mb_shim_id_to_uuid((unsigned long long)id, MB_SHIM_KIND_GID, uu);
+-	return 0;
+-}
+-
+-/* START_MEMBERSHIP_CHECK */
+-int
+-mbr_check_membership(const uuid_t user, uuid_t group, int *ismember)
+-{
+-	if (ismember != NULL)
+-		*ismember = (memcmp(user, group, sizeof(uuid_t)) == 0);
+-	return 0;
+-}
+-/* END_MEMBERSHIP_CHECK */
+-
+-/* START_CONFIGURATION_PROFILE_SHIM */
+-xpc_object_t
+-configuration_profile_copy_property_list(const char *ident)
+-{
+-	(void)ident;
+-	/* No configuration profiles exist in this workspace. */
+-	return NULL;
+-}
+-/* END_CONFIGURATION_PROFILE_SHIM */

@@ -1,13 +1,14 @@
 #!/bin/sh
 # START_AI_HEADER
 # MODULE: build-freebsd/guest-images.sh
-# PURPOSE: the guest libsystem_kernel.dylib, libsystem_platform.dylib, usr/lib/dyld and the host loader mldr
-#          follow their sources, or build and run say so.
+# PURPOSE: the guest images of guest-image-list.txt and the host loader mldr follow their sources, or build
+#          and run say so.
 # INTENT: one build path per image (guest-image-list.txt), built as a whole cmake target, never relinked
 #         from hand-picked objects. Staleness is content only (framework-rebuild-guard.sh); the record sits
 #         in the overlay next to the images, so a copied overlay carries it. mldr is run from the build
 #         directory: its image is build:<path>, its record sits there, and build-mldr-only.sh writes it.
-# DEPENDENCIES: framework-rebuild-guard.sh, submodule-sync.py, guest-image-list.txt, cmake, ninja, python3, md5.
+# DEPENDENCIES: framework-rebuild-guard.sh, submodule-sync.py, guest-image-list.txt, guest-exports/, cmake, ninja,
+#         python3, md5.
 # PUBLIC_API: guest-images.sh --rebuild | --check | --provenance
 #             guest-images.sh --build <target> <image> <filetype> | --covered <target> <image>
 #             guest-images.sh --inputs <image> | --covered-deps <image> <dir> | --record <image> <inputs>
@@ -19,6 +20,7 @@
 #   --inputs      fingerprint of the sources of <image>, which a build script takes before it compiles
 #   --covered-deps  --covered for a make tree in <dir>, from the compiler depfiles (*.o.d)
 #   --record      record <image> as built from the sources with the fingerprint <inputs>
+#   A built image that lacks a name of guest-exports/<image>.txt is not installed.
 #   Env: DARLING_SRC_DIR, DARLING_BUILD_DIR, DARLING_OVERLAY (not needed by the last three).
 # END_AI_HEADER
 set -e
@@ -183,6 +185,52 @@ PY
 }
 # END_LOCK_IMPORTS
 
+# START_EXPORTS_COVERED
+# Contract: an image with a name list (guest-exports/<image>.txt) exports every name of it in the x86_64
+# slice. A stand-in or a partial build must not reach the overlay: a missing name shows only in a running guest.
+exports_covered() {
+	_list="$SRC/build-freebsd/guest-exports/${2##*/}.txt"
+	[ -f "$_list" ] || return 0
+	python3 - "$1" "$_list" "$2" <<'PY'
+import struct
+import sys
+
+path, listfile, image = sys.argv[1:]
+with open(path, "rb") as f:
+    data = f.read()
+offsets = [0]
+if data[:4] == b"\xca\xfe\xba\xbe":
+    offsets = [struct.unpack_from(">I", data, 16 + 20 * i)[0] for i in range(struct.unpack_from(">I", data, 4)[0])]
+got = set()
+for off in offsets:
+    magic, cputype, _, _, ncmds = struct.unpack_from("<IIIII", data, off)
+    if magic != 0xfeedfacf or cputype != 0x01000007:
+        continue
+    pos = off + 32
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from("<II", data, pos)
+        if cmd == 2:  # LC_SYMTAB
+            symoff, nsyms, stroff = struct.unpack_from("<III", data, pos + 8)
+            for n in range(nsyms):
+                strx, kind = struct.unpack_from("<IB", data, off + symoff + 16 * n)
+                # defined and external; no debug entry, not private
+                if not kind & 0xe0 and kind & 0x11 == 0x01 and kind & 0x0e:
+                    start = off + stroff + strx
+                    got.add(data[start:data.index(b"\0", start)].decode("ascii", "replace"))
+        pos += size
+with open(listfile) as f:
+    want = {line.strip() for line in f if line.strip() and not line.startswith("#")}
+missing = sorted(want - got)
+extra = sorted(got - want)
+print("GUEST-IMAGE exports %s listed=%d missing=%d unlisted=%d %s"
+      % (image, len(want), len(missing), len(extra), " ".join(extra)))
+if missing:
+    sys.exit("BUILD-FAIL guest-images: %s lacks %d names of %s: %s"
+             % (image, len(missing), listfile.rsplit("/build-freebsd/", 1)[-1], " ".join(missing)))
+PY
+}
+# END_EXPORTS_COVERED
+
 # START_INSTALL_IMAGE
 # Contract: the overlay gets the image by rename, so nobody reads half a file; the replaced one stays as .prev.
 install_image() {
@@ -247,6 +295,7 @@ case "$mode" in
 	covered ninja "$2" "$3"
 	macho_type "$BUILD/$2" "$4"
 	lock_imports "$BUILD/$2" "$3"
+	exports_covered "$BUILD/$2" "$3"
 	install_image "$BUILD/$2" "$OVERLAY/$3" ;;
 *) echo "usage: guest-images.sh --rebuild|--check|--provenance|--build <target> <image> <filetype>|--covered <target> <image>"
 	echo "       guest-images.sh --inputs <image>|--covered-deps <image> <dir>|--record <image> <inputs>"; exit 2 ;;

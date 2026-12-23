@@ -19,6 +19,7 @@ KERNEL = "usr/lib/system/libsystem_kernel.dylib"
 TARGET = "src/external/xnu/darling/src/libsystem_kernel/libsystem_kernel.dylib"
 PLATFORM = "usr/lib/system/libsystem_platform.dylib"
 DYLD = "usr/lib/dyld"
+INFO = "usr/lib/system/libsystem_info.dylib"
 PREBUILT = b"prebuilt dyld\n"
 MLDR = "dserver/mldr-real/mldr"
 KERNEL_ROW = (KERNEL + " " + PLATFORM + " | src/libsimple/ build-freebsd/narrow-build-kernel.sh"
@@ -112,7 +113,7 @@ class GuestImages(unittest.TestCase):
         self.put(self.src + "/build-freebsd/guest-image-list.txt", "".join(rows))
 
     def filetype(self, n):
-        self.put(self.top + "/header", struct.pack("<IIII", 0xfeedfacf, 0x01000007, 3, n))
+        self.put(self.top + "/header", struct.pack("<IIIIIIII", 0xfeedfacf, 0x01000007, 3, n, 0, 0, 0, 0))
 
     def environ(self, locale="C"):
         return dict(os.environ, DARLING_SRC_DIR=self.src, DARLING_BUILD_DIR=self.bd, DARLING_OVERLAY=self.od,
@@ -148,7 +149,8 @@ class GuestImages(unittest.TestCase):
                 if name.endswith("/"):
                     self.put(path + "stand-in", "one\n")
                 elif not os.path.exists(path):
-                    self.put(path, "one\n")
+                    # a name list stays empty: the fake images define no symbol
+                    self.put(path, "" if "/guest-exports/" in path else "one\n")
 
     def mldr_tree(self):
         """The mldr row of this tree and the script it names, compiled by a stand-in make."""
@@ -278,6 +280,26 @@ class GuestImages(unittest.TestCase):
         self.assertNotEqual(self.get(self.od + "/" + DYLD), PREBUILT)
         self.assertEqual(self.get(self.od + "/" + DYLD + ".prev"), PREBUILT)
 
+    def image(self, *names):
+        """What the fake ninja builds from now on: an x86_64 dylib whose symbol table defines the names."""
+        strings, table = b"\0", b""
+        for name in names:
+            table += struct.pack("<IBBHQ", len(strings), 0x0f, 1, 0, 0)
+            strings += name.encode() + b"\0"
+        head = struct.pack("<IIIIIIII", 0xfeedfacf, 0x01000007, 3, 6, 1, 24, 0, 0)
+        symtab = struct.pack("<IIIIII", 2, 24, 56, len(names), 56 + len(table), len(strings))
+        self.put(self.top + "/header", head + symtab + table + strings)
+        self.put(self.src + "/src/libsimple/a.c", "%s\n" % " ".join(names))
+
+    def test_image_that_lacks_a_listed_name_stays_out_of_the_overlay(self):
+        self.put(self.src + "/build-freebsd/guest-exports/libsystem_kernel.dylib.txt", "_one\n_two\n")
+        self.image("_one")
+        self.assertIn("lacks 1 names of guest-exports/libsystem_kernel.dylib.txt: _two", self.run_guest("--rebuild", rc=1))
+        self.assertEqual(self.get(self.od + "/" + KERNEL), b"old kernel\n")
+        self.image("_one", "_two", "_three")
+        self.assertIn("listed=2 missing=0 unlisted=1", self.run_guest("--rebuild"))
+        self.assertNotEqual(self.get(self.od + "/" + KERNEL), b"old kernel\n")
+
     def test_build_dir_of_another_tree_is_refused(self):
         self.put(self.bd + "/build.ninja", "")
         self.put(self.bd + "/CMakeCache.txt", "CMAKE_HOME_DIRECTORY:INTERNAL=%s\n" % self.top)
@@ -374,15 +396,19 @@ class GuestImages(unittest.TestCase):
         self.put(self.src + "/src/startup/mldr/elfcalls/threads.c", "two\n")
         self.assertEqual(stale(), ["mldr"])
         self.run_guest("--rebuild")
-        both = ["libsystem_kernel.dylib", "libsystem_platform.dylib", "mldr"]
+        guest = ["libsystem_info.dylib", "libsystem_kernel.dylib", "libsystem_platform.dylib"]
+        both = guest + ["mldr"]
         self.put(self.src + "/src/startup/mldr/elfcalls/elfcalls.h", "two\n")
         self.assertEqual(stale(), both)
         self.run_guest("--rebuild")
         self.put(self.src + "/src/external/darlingserver/include/darlingserver/shared.h", "two\n")
         self.assertEqual(stale(), both)
         self.run_guest("--rebuild")
+        self.put(self.src + "/src/external/Libinfo/lookup.subproj/two.c", "two\n")
+        self.assertEqual(stale(), ["libsystem_info.dylib"])
+        self.run_guest("--rebuild")
         self.put(self.src + "/src/startup/rtsig.c", "two\n")
-        self.assertEqual(stale(), ["libsystem_kernel.dylib", "libsystem_platform.dylib"])
+        self.assertEqual(stale(), guest)
         # a guest build that starts to read the directory of the loader is refused, not left unseen
         header = self.src + "/src/startup/mldr/include/new.h"
         self.put(header, "new\n")
@@ -423,7 +449,7 @@ class GuestImages(unittest.TestCase):
         text = self.get(HERE + "/guest-image-list.txt").decode()
         rows = [line.lstrip("#").split("|") for line in text.splitlines() if line.count("|") == 2]
         self.assertEqual(sorted({i for r in rows for i in r[0].split() if i.startswith(("usr/", "build:"))}),
-                         ["build:" + MLDR, DYLD, KERNEL, PLATFORM])
+                         ["build:" + MLDR, DYLD, INFO, KERNEL, PLATFORM])
         links = subprocess.run(["git", "-C", src, "ls-files", "-s", "src/external"],
                                capture_output=True, text=True, check=True).stdout
         for row in (r for r in rows if r[0].strip().startswith(("usr/", "build:"))):

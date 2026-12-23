@@ -61,7 +61,6 @@ xnu xnu-dserver-rpc-send-retry-enobufs.patch
 dyld dyld-freebsd-rebase.patch
 xnu xnu-bsd-machine-i386-types.patch
 IOKitUser IOKitUser-stub-files.patch
-Libinfo Libinfo-stub-files.patch
 libc libc-stub-files.patch
 libdispatch libdispatch-stub-files.patch
 libsystem libsystem-stub-files.patch
@@ -424,3 +423,6 @@ xnu xnu-emulation-getsockopt-bounds.patch
 # to its length (SUN_LEN leaves no NUL), a path that does not fit is refused instead of cut, and an empty or
 # abstract one is an error as in XNU. Applies after xnu-pselect-timeout-recvfrom-flags.patch and xnu-emulation-getsockopt-bounds.patch.
 xnu xnu-socket-guest-messages-over-bounds.patch
+# syslog-drop-libinfo-shim.patch: libsystem_asl carried stand-ins for the membership and profile calls of Libinfo,
+# written while the tree had no Libinfo. One of them clashes with the header of Libinfo, so the build stopped.
+syslog syslog-drop-libinfo-shim.patch

@@ -399,7 +399,7 @@
 	url = ../darling-Csu.git
 [submodule "src/external/Libinfo"]
 	path = src/external/Libinfo
-	url = ../darling-Libinfo.git
+	url = https://github.com/darlinghq/darling-Libinfo.git
 [submodule "src/external/librpcsvc"]
 	path = src/external/librpcsvc
 	url = ../darling-librpcsvc.git
