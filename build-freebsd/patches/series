@@ -350,3 +350,5 @@ xnu xnu-emulation-guarded-descriptors.patch
 # start. The call is the last of the RPC list, the numbers and structures of the others do not change. Together only.
 darlingserver darlingserver-fileport-makefd.patch
 xnu xnu-emulation-fileport-makefd.patch
+# not back: the guest saw hw.memsize 0 and 200112 processors, and a division by the memory size killed the browser
+darlingserver darlingserver-host-facts.patch

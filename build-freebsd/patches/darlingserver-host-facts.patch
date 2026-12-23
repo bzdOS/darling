@@ -1,0 +1,143 @@
+--- a/duct-tape/src/freebsd_compat.c
++++ b/duct-tape/src/freebsd_compat.c
+@@ -18,6 +18,24 @@
+     return (n > 0) ? (int)n : 1;
+ }
+ 
++/* START_HOST_MEMORY */
++/* Physical memory in bytes, 0 if the kernel does not say. The guest divides by it (hw.memsize), so the caller must not
++ * pass a 0 on. */
++#include <stdint.h>
++#include <sys/types.h>
++#include <sys/sysctl.h>
++
++uint64_t dtape_host_physical_memory(void)
++{
++    unsigned long bytes = 0;
++    size_t len = sizeof(bytes);
++
++    if (sysctlbyname("hw.physmem", &bytes, &len, NULL, 0) != 0 || len != sizeof(bytes))
++        return 0;
++    return bytes;
++}
++/* END_HOST_MEMORY */
++
+ /* memfd_create: Linux syscall for anonymous file; FreeBSD uses shm_open(SHM_ANON).
+  * Used by dtape memory.c for mach_vm_remap shared descriptor backing. */
+ #include <sys/mman.h>
+--- a/duct-tape/src/host.c
++++ b/duct-tape/src/host.c
+@@ -5,40 +5,24 @@
+ 
+ #include <libsimple/lock.h>
+ 
+-// Linux sysinfo (from the sysinfo man page)
+-struct sysinfo {
+-	long uptime;
+-	unsigned long loads[3];
+-	unsigned long totalram;
+-	unsigned long freeram;
+-	unsigned long sharedram;
+-	unsigned long bufferram;
+-	unsigned long totalswap;
+-	unsigned long freeswap;
+-	unsigned short procs;
+-	unsigned long totalhigh;
+-	unsigned long freehigh;
+-	unsigned int mem_unit;
+-	char _f[20 - 2 * sizeof(long) - sizeof(int)];
+-};
+-int sysinfo(struct sysinfo *info);
++/* START_HOST_FACTS: what the host really has, from freebsd_compat.c (this file sees the XNU headers only) */
++uint64_t dtape_host_physical_memory(void);
++int get_nprocs(void);
++int get_nprocs_conf(void);
+ 
+-// Linux sysconf
+-long sysconf(int name);
+-#define _SC_NPROCESSORS_CONF 83
+-#define _SC_NPROCESSORS_ONLN 84
++static void cache_physical_memory(void* context) {
++	uint64_t* bytes = context;
+ 
+-static void cache_sysinfo(void* context) {
+-	struct sysinfo* cached_sysinfo = context;
+-
+-	if (sysinfo(cached_sysinfo) < 0) {
+-		panic("Failed to retrieve sysinfo");
++	*bytes = dtape_host_physical_memory();
++	if (*bytes == 0) {
++		panic("Failed to read the size of the physical memory");
+ 	}
+ };
++/* END_HOST_FACTS */
+ 
+ kern_return_t host_info(host_t host, host_flavor_t flavor, host_info_t info, mach_msg_type_number_t* count) {
+ 	static libsimple_once_t once_token = LIBSIMPLE_ONCE_INITIALIZER;
+-	static struct sysinfo cached_sysinfo;
++	static uint64_t memsize;
+ 
+ 	if (host == HOST_NULL) {
+ 		return KERN_INVALID_ARGUMENT;
+@@ -53,11 +37,10 @@
+ 				return KERN_FAILURE;
+ 			}
+ 
+-			libsimple_once(&once_token, cache_sysinfo, &cached_sysinfo);
++			libsimple_once(&once_token, cache_physical_memory, &memsize);
+ 
+-			uint64_t memsize = cached_sysinfo.totalram * cached_sysinfo.mem_unit;
+-
+-			basic_info->memory_size = memsize;
++			// a 32-bit field: XNU caps it at 2 GB, the full size is in max_mem
++			basic_info->memory_size = memsize > 0x80000000ULL ? 0x80000000U : (natural_t)memsize;
+ #if __x86_64__ || __i386__
+ 			basic_info->cpu_type = CPU_TYPE_X86;
+ #if __x86_64__
+@@ -68,8 +51,8 @@
+ #else
+ 			#error Unknown CPU type
+ #endif
+-			basic_info->max_cpus = sysconf(_SC_NPROCESSORS_CONF);
+-			basic_info->avail_cpus = sysconf(_SC_NPROCESSORS_ONLN);
++			basic_info->max_cpus = get_nprocs_conf();
++			basic_info->avail_cpus = get_nprocs();
+ 
+ 			// if there's room for the modern structure, fill in some additional info
+ 			if (*count >= HOST_BASIC_INFO_COUNT) {
+--- a/duct-tape/src/kernelrpc_stubs.c
++++ b/duct-tape/src/kernelrpc_stubs.c
+@@ -290,33 +290,6 @@
+     return 0; /* THREAD_UNINT = 0 */
+ }
+ 
+-/* ── sysinfo (Linux syscall — stub with zeros for FreeBSD) ─────────────── */
+-
+-/* struct sysinfo matches Linux ABI; declared in dtape/src/host.c */
+-struct sysinfo {
+-    long           uptime;
+-    unsigned long  loads[3];
+-    unsigned long  totalram;
+-    unsigned long  freeram;
+-    unsigned long  sharedram;
+-    unsigned long  bufferram;
+-    unsigned long  totalswap;
+-    unsigned long  freeswap;
+-    unsigned short procs;
+-    unsigned long  totalhigh;
+-    unsigned long  freehigh;
+-    unsigned int   mem_unit;
+-    char _f[20 - 2 * sizeof(long) - sizeof(int)];
+-};
+-
+-int sysinfo(struct sysinfo *info)
+-{
+-    if (!info) return -1;
+-    __builtin_memset(info, 0, sizeof(*info));
+-    info->mem_unit = 1;
+-    return 0;
+-}
+-
+ /* ── x86 PAL / rtclock stubs ─────────────────────────────────────────────── */
+ 
+ #include <i386/rtclock_protos.h>

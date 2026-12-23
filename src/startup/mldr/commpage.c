@@ -35,6 +35,16 @@ static uint64_t get_cpu_caps(void);
 
 #define CGET(p) (commpage + ((p)-_COMM_PAGE_START_ADDRESS))
 
+/* START_CPU_COUNT */
+/* The commpage keeps processor counts in one byte: at least 1, and 255 stands for 255 or more. */
+static uint8_t commpage_cpu_count(int name)
+{
+	long count = sysconf(name);
+
+	return count < 1 ? 1 : count > UINT8_MAX ? UINT8_MAX : (uint8_t)count;
+}
+/* END_CPU_COUNT */
+
 void commpage_setup(bool _64bit)
 {
 	uint8_t* commpage;
@@ -92,10 +102,10 @@ void commpage_setup(bool _64bit)
 	*version = _COMM_PAGE_THIS_VERSION;
 
 	ncpus = (uint8_t*)CGET(_COMM_PAGE_NCPUS);
-	*ncpus = sysconf(_SC_NPROCESSORS_CONF);
+	*ncpus = commpage_cpu_count(_SC_NPROCESSORS_CONF);
 
 	nactivecpus = (uint8_t*)CGET(_COMM_PAGE_ACTIVE_CPUS);
-	*nactivecpus = sysconf(_SC_NPROCESSORS_ONLN);
+	*nactivecpus = commpage_cpu_count(_SC_NPROCESSORS_ONLN);
 
 	// Better imprecise information than no information
 	physcpus = (uint8_t*)CGET(_COMM_PAGE_PHYSICAL_CPUS);
@@ -110,7 +120,9 @@ void commpage_setup(bool _64bit)
 	kernel_page_shift = (uint8_t*)CGET(_COMM_PAGE_KERNEL_PAGE_SHIFT);
 	*kernel_page_shift = *user_page_shift = (uint8_t)__builtin_ctzl(sysconf(_SC_PAGESIZE));
 
-	my_caps = get_cpu_caps();
+	/* _COMM_PAGE_NCPUS is the third byte of _COMM_PAGE_CPU_CAPABILITIES: the count is part of the word (kNumCPUs), and
+	 * a word without it sets the byte back to 0. */
+	my_caps = get_cpu_caps() | ((uint64_t)*ncpus << kNumCPUsShift);
 	if (*ncpus == 1)
 		my_caps |= kUP;
 
