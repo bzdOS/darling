@@ -1,0 +1,17 @@
+diff --git a/src/common/kqueue.c b/src/common/kqueue.c
+--- a/src/common/kqueue.c
++++ b/src/common/kqueue.c
+@@ -301,6 +301,13 @@
+     // Mutexes are not valid after a fork, reset it to unlocked state
+     tracing_mutex_init(&kq->kq_mtx, NULL);
+ 
++    /* START_FORK_KQUEUE */
++    // The child has no descriptor for a kqueue of its parent. A kevent() of another thread holds a
++    // reference here and that thread is gone, so the entry is dropped even if it is not the last:
++    // otherwise the next file with this number would be taken for a kqueue.
++    map_delete(kqmap, kqfd);
++    /* END_FORK_KQUEUE */
++
+     kqueue_delref(kq);
+ }
+ 

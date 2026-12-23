@@ -448,3 +448,6 @@ darlingserver darlingserver-unsupported-mach-calls.patch
 # libsystem-atfork-kqueue-first.patch: in a forked child libkqueue closed, after the atfork handlers, the number of a
 # kqueue the host had not copied, and with it whatever a handler had opened there.
 libsystem libsystem-atfork-kqueue-first.patch
+# libkqueue-atfork-drop-entries.patch: a kqueue with a kevent() in progress at fork stayed known to the child under
+# a number that was free there.
+libkqueue libkqueue-atfork-drop-entries.patch
