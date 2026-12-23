@@ -1,0 +1,259 @@
+--- a/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/sigexc.h
++++ b/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/sigexc.h
+@@ -15,6 +15,17 @@
+ 
+ // for PT_SIGEXC to handle this operation synchronously
+ void darling_sigexc_self(void);
++
++// To be called after a change of sig_handlers[]: the host drops a signal which the process ignores, any other one goes to
++// sigexc_handler.
++void sigexc_host_follow(int linux_signum);
++// Around an exec, which keeps what the host ignores: `ignored` (bit n-1 for Linux signal n) is what the new image is to
++// ignore. The second one is for an exec that failed.
++void sigexc_host_before_exec(unsigned int ignored);
++void sigexc_host_follow_all(void);
++// To be called once a tracer watches this process.
++void sigexc_ptrace_begin(void);
++
+ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_ucontext* ctxt);
+ 
+ void sigexc_thread_setup(void);
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -210,8 +210,126 @@
+ 	//external/lkm_call(0x1028, buf);
+ }
+ 
++// START_SIGEXC_HOST_FOLLOW
++// XNU drops a signal which the process ignores, by its choice or by default, as it is sent (psignal). Here that is up to
++// the host: a signal that gets delivered ends the wait of the thread it hits and costs it four calls to the server before
++// sigexc_handler looks at sig_handlers[] and drops it, and a process under a stream of them gets nothing else done.
++
++// A tracer is told of the ignored signals too, so for a traced process the host drops none. Never cleared: once the
++// tracer is gone sigexc_handler still drops them.
++static bool sigexc_traced = false;
++
++static void sigexc_host_install(int linux_signum, linux_sig_handler* action)
++{
++	struct linux_sigaction sa;
++	sa.sa_sigaction = action;
++	sa.sa_mask = 0x7fffffff; // all other standard Unix signals should be blocked while the handler is run
++	if (SIGNAL_SIGEXC_SUSPEND >= 1 && SIGNAL_SIGEXC_SUSPEND <= 64)
++		sa.sa_mask |= (1ull << (SIGNAL_SIGEXC_SUSPEND-1));
++	sa.sa_flags = LINUX_SA_RESTORER | LINUX_SA_SIGINFO | LINUX_SA_RESTART | LINUX_SA_ONSTACK;
++	sa.sa_restorer = sig_restorer;
++
++	LINUX_SYSCALL(__NR_rt_sigaction, linux_signum,
++			&sa, NULL,
++			sizeof(sa.sa_mask));
++}
++
++// Whether the action the host takes on this signal follows sig_handlers[].
++static bool sigexc_host_follows(int linux_signum)
++{
++	switch (linux_signum)
++	{
++		// no action can be set for these
++		case LINUX_SIGKILL:
++		case LINUX_SIGSTOP:
++		// the processor raises these whether they are ignored or not, and the loader lives on some of them
++		case LINUX_SIGILL:
++		case LINUX_SIGTRAP:
++		case LINUX_SIGABRT:
++		case LINUX_SIGBUS:
++		case LINUX_SIGFPE:
++		case LINUX_SIGSEGV:
++		case LINUX_SIGSYS:
++		// sigaction() hands these to the host itself
++		case LINUX_SIGCHLD:
++		case LINUX_SIGTTOU:
++			return false;
++	}
++	return true;
++}
++
++static linux_sig_handler* sigexc_host_action(int linux_signum)
++{
++	bsd_sig_handler* wanted = __atomic_load_n(&sig_handlers[linux_signum], __ATOMIC_SEQ_CST);
++
++	if (!sigexc_host_follows(linux_signum) || __atomic_load_n(&sigexc_traced, __ATOMIC_SEQ_CST))
++		return (linux_sig_handler*) sigexc_handler;
++	if (wanted == (bsd_sig_handler*) SIG_IGN)
++		return (linux_sig_handler*) SIG_IGN;
++	if (wanted == (bsd_sig_handler*) SIG_DFL)
++	{
++		switch (linux_signum)
++		{
++			case LINUX_SIGURG:
++			case LINUX_SIGWINCH:
++			case LINUX_SIGCONT:
++				return (linux_sig_handler*) SIG_DFL;
++			// XNU ignores these two by default, Linux ends the process
++			case LINUX_SIGIO:
++			case LINUX_SIGPWR: // SIGINFO
++				return (linux_sig_handler*) SIG_IGN;
++		}
++	}
++	return (linux_sig_handler*) sigexc_handler;
++}
++
++void sigexc_host_follow(int linux_signum)
++{
++	linux_sig_handler* action;
++
++	if (!sigexc_host_follows(linux_signum))
++		return;
++
++	// The action of one signal can be set by two threads at once, and by a handler that interrupts this very call, which
++	// rules a lock out. Whoever installs last looks at the table again, so the host ends up with what the table says.
++	do
++	{
++		action = sigexc_host_action(linux_signum);
++		sigexc_host_install(linux_signum, action);
++	} while (action != sigexc_host_action(linux_signum));
++}
++
++void sigexc_host_follow_all(void)
++{
++	for (int i = 1; i <= 31; i++)
++		sigexc_host_follow(i);
++}
++
++// A signal that comes between here and the new image is for the new image, which may not ignore it: a caught signal
++// has the default action after the exec, an ignored one stays ignored.
++void sigexc_host_before_exec(unsigned int ignored)
++{
++	for (int i = 1; i <= 31; i++)
++	{
++		if (!(ignored & (1u << (i - 1))) && sigexc_host_action(i) == (linux_sig_handler*) SIG_IGN)
++			sigexc_host_install(i, (linux_sig_handler*) sigexc_handler);
++	}
++}
++
++void sigexc_ptrace_begin(void)
++{
++	__atomic_store_n(&sigexc_traced, true, __ATOMIC_SEQ_CST);
++	sigexc_host_follow_all();
++}
++// END_SIGEXC_HOST_FOLLOW
++
+ void sigexc_setup(void)
+ {
++#ifndef VARIANT_DYLD
++	int32_t watched_by = 0;
++	if (dserver_rpc_get_tracer(&watched_by) == 0 && watched_by != 0)
++		sigexc_traced = true;
++#endif
+ 	darling_sigexc_self();
+ 	sigexc_setup1();
+ 	sigexc_setup2();
+@@ -333,17 +451,16 @@
+ 		if (i == LINUX_SIGCHLD)
+ 			continue;
+ 
+-		struct linux_sigaction sa;
+-		sa.sa_sigaction = (linux_sig_handler*) sigexc_handler;
+-		sa.sa_mask = 0x7fffffff; // all other standard Unix signals should be blocked while the handler is run
+-		if (SIGNAL_SIGEXC_SUSPEND >= 1 && SIGNAL_SIGEXC_SUSPEND <= 64)
+-			sa.sa_mask |= (1ull << (SIGNAL_SIGEXC_SUSPEND-1));
+-		sa.sa_flags = LINUX_SA_RESTORER | LINUX_SA_SIGINFO | LINUX_SA_RESTART | LINUX_SA_ONSTACK;
+-		sa.sa_restorer = sig_restorer;
+-
+-		LINUX_SYSCALL(__NR_rt_sigaction, i,
+-				&sa, NULL,
+-				sizeof(sa.sa_mask));
++#ifndef VARIANT_DYLD
++		// not by way of sigexc_handler, or the host would for a moment deliver what it has been dropping
++		if (sigexc_host_action(i) != (linux_sig_handler*) sigexc_handler)
++		{
++			sigexc_host_follow(i);
++			continue;
++		}
++#endif
++		// dyld always comes here: a signal it had the host ignore would look inherited to the library above
++		sigexc_host_install(i, (linux_sig_handler*) sigexc_handler);
+ 	}
+ 
+ #if SIGALTSTACK_GUARD
+@@ -442,6 +559,10 @@
+ 	}
+ // END_SIGEXC_DEGRADE_INTERRUPT_ENTER_HANDLER
+ 
++	// the stop a tracer sends as it attaches (see sys_kill) is the first this process hears of it
++	if (linux_signum == LINUX_SIGSTKFLT)
++		sigexc_ptrace_begin();
++
+ 	sigexc_fault_note(linux_signum, info, ctxt);
+ 	kern_printf("sigexc_handler(%d, %p, %p)\n", linux_signum, info, ctxt);
+ 
+@@ -542,9 +663,8 @@
+ 		else
+ 		{
+ // START_SIGEXC_DEFAULT_KEEPS_HANDLER
+-			// A default action the process outlives leaves sigexc_handler in place: for most signals a later
+-			// sigaction() only records the application's handler, so one installed after SIG_DFL was set
+-			// on the host would never be called, and the host would drop what it ignores by default.
++			// A default action the process outlives leaves the action of the host as it is: that one follows
++			// sig_handlers[] (sigexc_host_follow), and a tracer is told of the ignored signals too.
+ 			if (bsd_signum == SIGTSTP || bsd_signum == SIGSTOP || bsd_signum == SIGTTIN)
+ 			{
+ 				kern_printf("sigexc: emulating a default stop\n");
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigaction.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigaction.c
+@@ -22,10 +22,7 @@
+ 
+ // Libc uses only one trampoline
+ void (*sa_tramp)(void*, int, int, struct bsd_siginfo*, void*) = 0;
+-bsd_sig_handler* sig_handlers[32] = {
+-	[LINUX_SIGWINCH] = (bsd_sig_handler*) SIG_IGN,
+-	[LINUX_SIGURG] = (bsd_sig_handler*) SIG_IGN,
+-};
++bsd_sig_handler* sig_handlers[32];
+ int sig_flags[32];
+ unsigned int sig_masks[32];
+ 
+@@ -99,6 +96,7 @@
+ 		sig_handlers[linux_signum] = nsa->sa_sigaction;
+ 		sig_flags[linux_signum] = nsa->sa_flags;
+ 		sig_masks[linux_signum] = nsa->sa_mask;
++		sigexc_host_follow(linux_signum);
+ 	}
+ 
+ 	return 0;
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/execve.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/execve.c
+@@ -41,7 +41,7 @@
+ }
+ 
+ /* START_EXEC_IGNORED_SIGNALS */
+-// Exec keeps an ignored signal ignored. Most dispositions live in the table of this library and never reach the host,
++// Exec keeps an ignored signal ignored. The host does not have all the dispositions that the table of this library has,
+ // so the loader is told which they are: this one for the exec itself (fourth argument of the call, not Linux), the one of
+ // the new image through the environment. Bit n-1 stands for Linux signal n.
+ static unsigned int exec_ignored_signals(unsigned long long sigdefault)
+@@ -275,10 +275,14 @@
+ 	// let xtrace inject itself into the execve, if necessary
+ 	_xtrace_execve_inject(&envp);
+ 
++	sigexc_host_before_exec(ignored);
++
+ 	ret = LINUX_SYSCALL(__NR_execve, path_to_exec, argvp, envp, ignored);
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);
+ 
++	sigexc_host_follow_all();
++
+ 	// the execve failed; write to the write end of the pipe.
+ 	// ignore errors.
+ 	sys_write_nocancel(dserver_execve_pipe[1], "\x01", 1);
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/ptrace.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/ptrace.c
+@@ -48,6 +48,8 @@
+ 			if (ret < 0) {
+ 				__simple_abort_note("dserver_rpc_set_tracer", ret);
+ 			}
++			if (ret == 0)
++				sigexc_ptrace_begin();
+ 			ret = errno_linux_to_bsd(-ret);
+ 			
+ 			//return ret;

@@ -529,3 +529,6 @@ cocotron cocotron-appkit-lost-changes.patch
 cocotron cocotron-onyx2d-named-color-spaces.patch
 # cocotron-coregraphics-display-reconfiguration.patch: a display reconfiguration callback was accepted and never kept.
 cocotron cocotron-coregraphics-display-reconfiguration.patch
+# xnu-emulation-ignored-signals.patch: the host drops a signal the process ignores instead of delivering it to a
+# handler that made four server calls to do so. Applies after xnu-emulation-semwait-timeout-width.patch.
+xnu xnu-emulation-ignored-signals.patch

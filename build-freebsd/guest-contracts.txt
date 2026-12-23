@@ -23,6 +23,7 @@ exec-environment-probe 60
 nslog-stderr-probe 60
 kqueue-portset-probe 90
 kqueue-listen-probe 90
+sigign-drop-probe 120
 kqchan-probe 120
 syscall-size-width-probe 120
 fork-wait-probe 150 full
