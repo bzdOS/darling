@@ -1,7 +1,7 @@
 /* cg-bitmap-format-probe: CGBitmapContextCreate either returns a context that can be drawn into and read
  * back, or returns NULL. Covers the 8-bit formats with an unused alpha byte in both byte orders, gray,
- * CMYK, and combinations that must be refused.
- * The only link dependency is libSystem; libobjc and CoreGraphics are loaded at run time.
+ * CMYK, combinations that must be refused, and colour spaces asked for by name.
+ * The only link dependency is libSystem; libobjc, CoreFoundation and CoreGraphics are loaded at run time.
  * Prints "BITMAP <case> ok|FAIL" and then "PROBE-OK ..." or "PROBE-FAIL ..."; exit code 0 / 1.
  * The cases that can fault on a broken library come last, each announced before it runs. */
 #include <stdio.h>
@@ -10,6 +10,7 @@
 #include <dlfcn.h>
 
 #define CG_PATH "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"
+#define CF_PATH "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
 
 typedef struct { double x, y, w, h; } R;
 typedef void *Ref;
@@ -123,10 +124,77 @@ static void clipped(const char *name, Ref rgb, R other, int drawn)
 	res(name, ok);
 }
 
+/* START_NAMED_SPACES */
+/* A standard name gives a space of the model the name says, and a colour can be made and painted in it.
+ * A colour in a missing space ends the process, so it is made only in a space that came back. */
+static void namedSpaces(void *cf, void *cg, Ref rgb)
+{
+	static const struct {
+		const char *label, *name;
+		size_t components;
+	} spaces[] = {
+		{"named-extended-srgb", "kCGColorSpaceExtendedSRGB", 3},
+		{"named-extended-linear-2020", "kCGColorSpaceExtendedLinearITUR_2020", 3},
+		{"named-generic-gray", "kCGColorSpaceGenericGrayGamma2_2", 1},
+		{"named-unknown", "kCGColorSpaceNoSuchSpace", 0},
+	};
+	const double blue[4] = {0x20 / 255.0, 0x40 / 255.0, 0xc0 / 255.0, 1.0};
+	Ref (*string)(Ref, const char *, unsigned);
+	Ref (*withName)(Ref);
+	size_t (*components)(Ref);
+	void (*spaceRelease)(Ref);
+	Ref (*colorCreate)(Ref, const double *);
+	void (*colorRelease)(Ref);
+	void (*setColor)(Ref, Ref);
+	unsigned char out[W * H * 4];
+	unsigned i;
+	int ok = 0;
+
+	*(void **)&string = dlsym(cf, "CFStringCreateWithCString");
+	*(void **)&withName = dlsym(cg, "CGColorSpaceCreateWithName");
+	*(void **)&components = dlsym(cg, "CGColorSpaceGetNumberOfComponents");
+	*(void **)&spaceRelease = dlsym(cg, "CGColorSpaceRelease");
+	*(void **)&colorCreate = dlsym(cg, "CGColorCreate");
+	*(void **)&colorRelease = dlsym(cg, "CGColorRelease");
+	*(void **)&setColor = dlsym(cg, "CGContextSetFillColorWithColor");
+	if (!string || !withName || !components || !spaceRelease || !colorCreate || !colorRelease || !setColor) {
+		res("named-symbols", 0);
+		return;
+	}
+	for (i = 0; i < sizeof spaces / sizeof spaces[0]; i++) {
+		Ref space = withName(string(0, spaces[i].name, 0x08000100));
+		size_t got = space ? components(space) : 0;
+
+		res(spaces[i].label, got == spaces[i].components);
+		if (space)
+			spaceRelease(space);
+	}
+
+	start("named-space-fill");
+	Ref space = withName(string(0, "kCGColorSpaceExtendedSRGB", 0x08000100));
+	Ref colour = space ? colorCreate(space, blue) : 0;
+	memset(out, 0, sizeof(out));
+	Ref c = create(out, W, H, 8, W * 4, rgb, PREMUL_LAST | BIG);
+	if (c && colour) {
+		setColor(c, colour);
+		fill(c, (R){0, 0, W, H});
+		ok = pixel(out, (const unsigned char[4]){32, 64, 192, 255}, 4);
+	}
+	res("named-space-fill", ok);
+	if (c)
+		release(c);
+	if (colour)
+		colorRelease(colour);
+	if (space)
+		spaceRelease(space);
+}
+/* END_NAMED_SPACES */
+
 int main(void)
 {
 	void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOW), *cg = dlopen(CG_PATH, RTLD_NOW);
-	if (!objc || !cg) {
+	void *cf = dlopen(CF_PATH, RTLD_NOW);
+	if (!objc || !cg || !cf) {
 		printf("PROBE-FAIL cg-bitmap-format cannot load: %s\n", dlerror());
 		return 1;
 	}
@@ -209,6 +277,8 @@ int main(void)
 	}
 	/* red into a CMYK bitmap: no cyan, full magenta and yellow */
 	filled("fill-cmyk-big", cmyk, BIG, 1.0, 0.0, 0.0, (const unsigned char[4]){0, 255, 255, 0});
+
+	namedSpaces(cf, cg, rgb);
 
 	printf("%s cg-bitmap-format fail=%d\n", bad ? "PROBE-FAIL" : "PROBE-OK", bad);
 	fflush(stdout);
