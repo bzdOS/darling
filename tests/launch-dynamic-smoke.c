@@ -57,10 +57,14 @@ static char g_sock_path[300];
 #define LOCAL_OVERLAY "/tmp/darling-local-overlay"
 
 /* For the harnesses that do not derive a staging list (run-smoke, the
- * real-macho tests, guest-probe.sh): every tree a system image can load from.
- * PrivateFrameworks belongs here because AppKit, CoreGraphics and CoreVideo
- * all load Onyx2D out of it. */
-#define DEFAULT_STAGING_TREES "usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks"
+ * real-macho tests, guest-probe.sh, chrome-wl-run.sh): every tree a system
+ * image can load from. PrivateFrameworks belongs here because AppKit,
+ * CoreGraphics and CoreVideo all load Onyx2D out of it, usr/bin because the
+ * probes of process creation spawn a program from there, the font directories
+ * because text is measured and drawn from their files. */
+#define DEFAULT_STAGING_TREES \
+    "usr/lib:usr/bin:System/Library/Frameworks:System/Library/PrivateFrameworks:" \
+    "System/Library/Fonts:usr/local/share/fonts:usr/local/etc/fonts"
 
 /* Stage one overlay-relative tree into the local cache.
  *
