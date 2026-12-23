@@ -1,0 +1,82 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/kqueue/kqueue.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/kqueue/kqueue.h
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/kqueue/kqueue.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/kqueue/kqueue.h
+@@ -3,4 +3,7 @@
+ 
+ long sys_kqueue(void);
+ 
++// set once libkqueue has made a kqueue, and with it the map of its descriptors
++extern int sys_kqueue_in_use;
++
+ #endif // LINUX_KQUEUE_H
+diff --git a/darling/src/libsystem_kernel/emulation/src/common/guarded/guest.c b/darling/src/libsystem_kernel/emulation/src/common/guarded/guest.c
+--- a/darling/src/libsystem_kernel/emulation/src/common/guarded/guest.c
++++ b/darling/src/libsystem_kernel/emulation/src/common/guarded/guest.c
+@@ -10,6 +10,7 @@
+ #include <darling/emulation/conversion/network/recvmsg.h>
+ #include <darling/emulation/conversion/signal/duct_signals.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/kqueue/kqueue.h>
+ 
+ #include <libsimple/lock.h>
+ 
+@@ -100,6 +101,23 @@
+ }
+ /* END_GUEST_GUARD_TABLE */
+ 
++extern int kevent64_impl(int kq, const void* changelist, int nchanges, void* eventlist, int nevents,
++	unsigned int flags, const void* timeout);
++
++// libkqueue closes its own descriptors in a forked child, so the table has to know them.
++// With no changes and no room for events the call does nothing but look the descriptor up.
++static int is_kqueue_descriptor(int fd)
++{
++	// libkqueue has no map to look in before the first kqueue
++	if (!__atomic_load_n(&sys_kqueue_in_use, __ATOMIC_ACQUIRE))
++		return 0;
++
++	int saved_errno = errno;
++	int found = kevent64_impl(fd, NULL, 0, NULL, 0, 0, NULL) == 0;
++	errno = saved_errno;
++	return found;
++}
++
+ static int host_fcntl(int fd, int cmd, long arg)
+ {
+ #ifdef __NR_fcntl64
+@@ -185,6 +203,9 @@
+ 	long ret = 0;
+ 
+ 	/* START_CHANGE_FDGUARD */
++	// asked before the lock: libkqueue holds its own while it closes descriptors through the table
++	int is_kqueue = guard == NULL && nguard != NULL && is_kqueue_descriptor(fd);
++
+ 	libsimple_lock_lock(&guest_guard_lock);
+ 
+ 	int host_flags = host_fcntl(fd, LINUX_F_GETFD, 0);
+@@ -252,6 +273,7 @@
+ 			entry->guard = newg;
+ 			entry->attrs = nguardflags;
+ 			entry->clofork = clofork || (nguardflags & GUEST_GUARD_CLOSE);
++			entry->is_kqueue = is_kqueue;
+ 			host_fcntl(fd, LINUX_F_SETFD, LINUX_FD_CLOEXEC_BIT);
+ 		}
+ 	}
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/kqueue/kqueue.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/kqueue/kqueue.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/kqueue/kqueue.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/kqueue/kqueue.c
+@@ -14,10 +14,14 @@
+ 	return -ENOSYS;
+ }
+ 
++int sys_kqueue_in_use;
++
+ long sys_kqueue(void)
+ {
+ 	int ret = kqueue_impl();
+ 	if (ret < 0)
+ 		ret = -errno;
++	else
++		__atomic_store_n(&sys_kqueue_in_use, 1, __ATOMIC_RELEASE);
+ 	return ret;
+ }

@@ -358,3 +358,5 @@ xnu xnu-emulation-thread-selfusage.patch
 xnu xnu-emulation-guarded-write.patch
 # the emulation's own dup and write on a guarded descriptor do not violate the guard
 xnu xnu-emulation-guarded-internal-dup.patch
+# a kqueue guarded with change_fdguard_np is left for libkqueue to close in a forked child
+xnu xnu-emulation-guarded-kqueue-fork.patch
