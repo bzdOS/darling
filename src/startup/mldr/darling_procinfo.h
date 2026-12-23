@@ -13,6 +13,7 @@
 #ifndef MLDR_DARLING_PROCINFO_H
 #define MLDR_DARLING_PROCINFO_H
 
+#include "loader.h"
 #include <sys/param.h>
 #include <sys/proc.h> /* S* process states, P_* flags */
 #include <stdbool.h>
@@ -253,18 +254,39 @@ mldr_proc_kinfo(int pid, struct kinfo_proc *kp)
     return len < sizeof(*kp) ? -ESRCH : 0;
 }
 
-/* mldr is started as "<path of mldr>!<host path of the executable>", followed by the guest's argv */
+/*
+ * An exec of the guest starts mldr as "<path of mldr>!<host path of the executable>", followed by the guest's argv. The
+ * launcher and a script's first line start it as "<path of mldr>", followed by the host path, which is argv[0] too.
+ * Returns the host path and points argv at the guest's arguments; NULL and the first argument when mldr is not in front.
+ */
 static const char *
-mldr_proc_host_path(const char *arg0)
+mldr_proc_host_path(const char *args, size_t len, const char **argv)
 {
-    const char *bang = strchr(arg0, '!');
-    if (bang != NULL && bang - arg0 >= 4 && memcmp(bang - 4, "mldr", 4) == 0)
-        return bang + 1;
-    return NULL;
+    const char *next = args + strlen(args) + 1;
+    const char *bang = strchr(args, '!');
+    const char *mldr_end = bang != NULL ? bang : next - 1;
+
+    *argv = args;
+    if (mldr_end - args < 5 || memcmp(mldr_end - 5, "/mldr", 5) != 0)
+        return NULL;
+    if (bang == NULL && (next >= args + len || *next != '/'))
+        return NULL;
+    *argv = next;
+    return bang != NULL ? bang + 1 : next;
+}
+
+extern struct load_results mldr_load_results;
+
+/* how much of the argv[0] that is a host path mldr takes away before the guest sees it (vchroot_unexpand_interpreter) */
+static size_t
+mldr_proc_root_prefix(const char *path)
+{
+    const size_t root_len = mldr_load_results.root_path != NULL ? mldr_load_results.root_path_length : 0;
+    return root_len > 0 && strncmp(path, mldr_load_results.root_path, root_len) == 0 && path[root_len] == '/' ? root_len : 0;
 }
 
 /*
- * ki_comm is "mldr" for every guest process, so the name comes from the arguments: "mldr!<path>" where the kernel kept
+ * ki_comm is "mldr" for every guest process, so the name comes from the arguments: the host path where the kernel kept
  * them from exec, the guest's argv where they are long and it reads them from the process.
  */
 static void
@@ -278,7 +300,8 @@ mldr_proc_name(const struct kinfo_proc *kp, char *out, size_t outsize)
         size_t len = size - 1; /* the mapping is zeroed, so the string always ends */
         long r = mldr_proc_sysctl(KERN_PROC_ARGS, kp->ki_pid, (void *)p, &len);
         if ((r >= 0 || r == -ENOMEM) && len > 0 && *(const char *)p != '\0') {
-            const char *path = mldr_proc_host_path((const char *)p);
+            const char *argv;
+            const char *path = mldr_proc_host_path((const char *)p, len, &argv);
             if (path == NULL)
                 path = (const char *)p;
             const char *slash = strrchr(path, '/');
@@ -648,14 +671,14 @@ mldr_proc_args(int pid, void *buffer, long size)
             if (raw[len - 1] != '\0')
                 raw[len++] = '\0';
 
-            const char *path = mldr_proc_host_path(raw);
-            const char *argv = raw;
+            const char *argv;
+            const char *path = mldr_proc_host_path(raw, len, &argv);
             struct mldr_proc_args head = { 0, path != NULL };
 
-            if (path != NULL)
-                argv += strlen(raw) + 1;
-            else
+            if (path == NULL)
                 path = raw;
+            else if (path == argv)
+                argv += mldr_proc_root_prefix(argv);
             for (const char *s = argv; s < raw + len; s += strlen(s) + 1)
                 head.argc++;
 
