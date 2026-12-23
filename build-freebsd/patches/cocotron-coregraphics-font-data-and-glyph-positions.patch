@@ -1,0 +1,42 @@
+diff --git a/CoreGraphics/CGFont.m b/CoreGraphics/CGFont.m
+index 062e95a..0dfa6bb 100644
+--- a/CoreGraphics/CGFont.m
++++ b/CoreGraphics/CGFont.m
+@@ -96,8 +96,9 @@ CFDataRef CGFontCopyTableForTag(CGFontRef self, uint32_t tag) {
+ 
+ CGFontRef _Nullable CGFontCreateWithDataProvider(CGDataProviderRef _Nullable provider)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
+-    return nil;
++    /* START_FONT_FROM_DATA */
++    return O2FontCreateWithDataProvider((O2DataProviderRef) provider);
++    /* END_FONT_FROM_DATA */
+ }
+ 
+ CFStringRef const kCGFontVariationAxisName = CFSTR("kCGFontVariationAxisName");
+diff --git a/CoreGraphics/CGContext.m b/CoreGraphics/CGContext.m
+index 4b8de61..d073c9f 100644
+--- a/CoreGraphics/CGContext.m
++++ b/CoreGraphics/CGContext.m
+@@ -617,5 +617,20 @@ void CGContextShowGlyphsAtPositions(CGContextRef c,
+                                     const CGGlyph * glyphs, const CGPoint * Lpositions,
+                                     size_t count)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    /* START_GLYPHS_AT_POSITIONS */
++    if (c == NULL || glyphs == NULL || Lpositions == NULL) {
++        return;
++    }
++
++    O2AffineTransform text = O2ContextGetTextMatrix(c), at = text;
++
++    /* positions are in text space; one glyph a call, because the rasterizer advances by its own widths */
++    for (size_t i = 0; i < count; i++) {
++        at.tx = text.a * Lpositions[i].x + text.c * Lpositions[i].y + text.tx;
++        at.ty = text.b * Lpositions[i].x + text.d * Lpositions[i].y + text.ty;
++        O2ContextSetTextMatrix(c, at);
++        O2ContextShowGlyphs(c, &glyphs[i], 1);
++    }
++    O2ContextSetTextMatrix(c, text);
++    /* END_GLYPHS_AT_POSITIONS */
+ }

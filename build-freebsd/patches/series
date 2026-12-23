@@ -463,3 +463,5 @@ xnu xnu-emulation-tiocixon-return.patch
 xnu xnu-emulation-kevent-qos-stack.patch
 # cocotron-onyx2d-font-data-and-queries.patch: a font made from data had no face, and glyphs, boxes and outlines could not be asked for.
 cocotron cocotron-onyx2d-font-data-and-queries.patch
+# cocotron-coregraphics-font-data-and-glyph-positions.patch: font data was refused and positioned glyphs were not drawn.
+cocotron cocotron-coregraphics-font-data-and-glyph-positions.patch
