@@ -1,0 +1,53 @@
+diff --git a/init.c b/init.c
+--- a/init.c
++++ b/init.c
+@@ -409,6 +409,13 @@
+ 	_pthread_atfork_child();
+ 	_malloc_fork_child();
+ 	cc_atfork_child();
++	/* START_FORK_KQUEUE */
++#ifdef DARLING
++	// The host does not copy kqueue descriptors into a child, so their numbers are free at once.
++	// libkqueue has to forget them before any handler opens a file that gets one of them.
++	kqueue_atfork();
++#endif
++	/* END_FORK_KQUEUE */
+ 	_libc_fork_child(); // _arc4_fork_child calls malloc
+ 	_dyld_fork_child();
+ 	dispatch_atfork_child();
+@@ -427,10 +434,6 @@
+ 
+ 	// second call client parent handlers registered with pthread_atfork()
+ 	_pthread_atfork_child_handlers();
+-
+-#ifdef DARLING
+-	kqueue_atfork();
+-#endif
+ }
+ 
+ #ifdef DARLING
+@@ -479,6 +482,13 @@
+ 	_pthread_atfork_child();
+ 	_malloc_fork_child();
+ 	cc_atfork_child();
++	/* START_FORK_KQUEUE */
++#ifdef DARLING
++	// The host does not copy kqueue descriptors into a child, so their numbers are free at once.
++	// libkqueue has to forget them before any handler opens a file that gets one of them.
++	kqueue_atfork();
++#endif
++	/* END_FORK_KQUEUE */
+ 	_libc_fork_child(); // _arc4_fork_child calls malloc
+ 	_dyld_fork_child();
+ 	dispatch_atfork_child();
+@@ -494,10 +504,6 @@
+ #if !TARGET_OS_DRIVERKIT
+ 	_libSC_info_fork_child();
+ #endif // !TARGET_OS_DRIVERKIT
+-
+-#ifdef DARLING
+-	kqueue_atfork();
+-#endif
+ };
+ #endif
+ 

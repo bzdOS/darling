@@ -445,3 +445,6 @@ darlingserver darlingserver-host-times.patch
 # darlingserver-unsupported-mach-calls.patch: a Mach subroutine without an implementation ended the server, and with it
 # every process of every guest; the caller gets an error now. Checked by mach-unsupported-calls-probe.
 darlingserver darlingserver-unsupported-mach-calls.patch
+# libsystem-atfork-kqueue-first.patch: in a forked child libkqueue closed, after the atfork handlers, the number of a
+# kqueue the host had not copied, and with it whatever a handler had opened there.
+libsystem libsystem-atfork-kqueue-first.patch
