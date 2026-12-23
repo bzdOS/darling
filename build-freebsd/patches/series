@@ -352,3 +352,5 @@ darlingserver darlingserver-fileport-makefd.patch
 xnu xnu-emulation-fileport-makefd.patch
 # not back: the guest saw hw.memsize 0 and 200112 processors, and a division by the memory size killed the browser
 darlingserver darlingserver-host-facts.patch
+# thread CPU time is real, and a MAC policy that is not there says so
+xnu xnu-emulation-thread-selfusage.patch

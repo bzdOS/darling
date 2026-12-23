@@ -1,0 +1,142 @@
+diff --git a/darling/src/libsystem_kernel/emulation/CMakeLists.txt b/darling/src/libsystem_kernel/emulation/CMakeLists.txt
+--- a/darling/src/libsystem_kernel/emulation/CMakeLists.txt
++++ b/darling/src/libsystem_kernel/emulation/CMakeLists.txt
+@@ -156,6 +156,7 @@
+ 	src/xnu_syscall/bsd/impl/misc/getrlimit.c
+ 	src/xnu_syscall/bsd/impl/misc/getrusage.c
+ 	src/xnu_syscall/bsd/impl/misc/iopolicysys.c
++	src/xnu_syscall/bsd/impl/misc/mac_syscall.c
+ 	src/xnu_syscall/bsd/impl/misc/proc_info.c
+ 	src/xnu_syscall/bsd/impl/misc/ptrace.c
+ 	src/xnu_syscall/bsd/impl/misc/reboot.c
+@@ -165,6 +166,7 @@
+ 	src/xnu_syscall/bsd/impl/misc/syscall.c
+ 	src/xnu_syscall/bsd/impl/misc/sysctl.c
+ 	src/xnu_syscall/bsd/impl/misc/thread_selfid.c
++	src/xnu_syscall/bsd/impl/misc/thread_selfusage.c
+ 	src/xnu_syscall/bsd/impl/mman/madvise.c
+ 	src/xnu_syscall/bsd/impl/mman/mman.c
+ 	src/xnu_syscall/bsd/impl/mman/msync.c
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/mac_syscall.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/mac_syscall.h
+new file mode 100644
+--- /dev/null
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/mac_syscall.h
+@@ -0,0 +1,6 @@
++#ifndef DARWIN_MAC_SYSCALL_H
++#define DARWIN_MAC_SYSCALL_H
++
++long sys___mac_syscall(const char* policy, int call, void* arg);
++
++#endif // DARWIN_MAC_SYSCALL_H
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/thread_selfusage.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/thread_selfusage.h
+new file mode 100644
+--- /dev/null
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/thread_selfusage.h
+@@ -0,0 +1,8 @@
++#ifndef DARWIN_THREAD_SELFUSAGE_H
++#define DARWIN_THREAD_SELFUSAGE_H
++
++#include <stdint.h>
++
++uint64_t sys_thread_selfusage(void);
++
++#endif // DARWIN_THREAD_SELFUSAGE_H
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
+@@ -46,6 +46,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/getrlimit.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/getrusage.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/iopolicysys.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/mac_syscall.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/proc_info.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/ptrace.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/reboot.h>
+@@ -55,6 +56,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/syscall.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/sysctl.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/thread_selfid.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/thread_selfusage.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/mman/madvise.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/mman/mman.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/mman/msync.h>
+@@ -429,6 +431,7 @@
+ 	[369] = sys_kevent64,
+ 	[372] = sys_thread_selfid,
+ 	[374] = sys_kevent_qos,
++	[381] = sys___mac_syscall,
+ 	[394] = sys_pselect,
+ 	[395] = sys_pselect_nocancel,
+ 	[396] = sys_read_nocancel,
+@@ -482,6 +485,7 @@
+ 	[475] = sys_mkdirat,
+ 	[476] = sys_getattrlistat,
+ 	[478] = sys_bsdthread_ctl,
++	[482] = sys_thread_selfusage,
+ 	[483] = sys_csrctl,
+ 	[500] = sys_getentropy,
+ 	[515] = sys_ulock_wait,
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/mac_syscall.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/mac_syscall.c
+new file mode 100644
+--- /dev/null
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/mac_syscall.c
+@@ -0,0 +1,28 @@
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/mac_syscall.h>
++
++#include <sys/errno.h>
++
++#include <darling/emulation/common/base.h>
++
++#define MAC_MAX_POLICY_NAME 32
++
++/* START_MAC_SYSCALL */
++// No MAC policy (Sandbox, AMFI, ...) is registered here, so every request gets
++// the answer XNU gives for a policy it does not have.
++VISIBLE // made visible for xtrace
++long sys___mac_syscall(const char* policy, int call, void* arg)
++{
++	int len = 0;
++
++	if (policy == 0)
++		return -EFAULT;
++
++	while (len < MAC_MAX_POLICY_NAME && policy[len] != '\0')
++		len++;
++
++	if (len == MAC_MAX_POLICY_NAME)
++		return -ENAMETOOLONG;
++
++	return -ENOPOLICY;
++}
++/* END_MAC_SYSCALL */
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/thread_selfusage.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/thread_selfusage.c
+new file mode 100644
+--- /dev/null
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/thread_selfusage.c
+@@ -0,0 +1,26 @@
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/thread_selfusage.h>
++
++#include <darling/emulation/common/base.h>
++#include <darling/emulation/conversion/errno.h>
++#include <darling/emulation/linux_premigration/ext/sys/linux_time.h>
++#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++
++#define LINUX_CLOCK_THREAD_CPUTIME_ID 3
++
++/* START_THREAD_SELFUSAGE */
++VISIBLE // made visible for xtrace
++uint64_t sys_thread_selfusage(void)
++{
++	struct timespec ts;
++	int ret;
++
++	ret = LINUX_SYSCALL(__NR_clock_gettime, LINUX_CLOCK_THREAD_CPUTIME_ID, &ts);
++	if (ret < 0)
++		return (long)errno_linux_to_bsd(ret);
++
++	// XNU returns the CPU time of the calling thread, user and system, in
++	// mach_absolute_time() units, which are nanoseconds here. The whole
++	// 64-bit value goes back in the return registers.
++	return (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
++}
++/* END_THREAD_SELFUSAGE */
