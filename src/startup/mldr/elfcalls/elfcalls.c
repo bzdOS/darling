@@ -133,6 +133,9 @@ extern void __mldr_close_rpc_socket(int socket);
 extern int __mldr_create_process_lifetime_pipe(int* fds);
 extern void __mldr_close_process_lifetime_pipe(int fd);
 extern int __dserver_process_lifetime_pipe_fd;
+#ifdef DARLING_FREEBSD
+extern void __mldr_watch_server(int lifetime_fd);
+#endif
 
 static int __dserver_get_process_lifetime_pipe() {
 	return __dserver_process_lifetime_pipe_fd;
@@ -147,6 +150,10 @@ MLDR_GUEST_ENTRY static int __dserver_process_lifetime_pipe_refresh() {
 	}
 
 	__dserver_process_lifetime_pipe_fd = pipe[1];
+#ifdef DARLING_FREEBSD
+	// a forked child has no watcher of its own yet
+	__mldr_watch_server(pipe[1]);
+#endif
 	return pipe[0];
 }
 

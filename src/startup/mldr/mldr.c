@@ -1082,6 +1082,77 @@ MLDR_GUEST_ENTRY void __mldr_close_process_lifetime_pipe(int fd) {
 	}
 }
 
+#ifdef DARLING_FREEBSD
+/*
+ * Once darlingserver is gone nothing wakes a thread that waits for its reply, and
+ * libkqueue can only drop the knotes the server backed. A process cannot go on
+ * without the server, so a host thread watches the lifetime pipe, whose read end
+ * the server holds, and ends the process.
+ */
+/* START_SERVER_WATCH */
+#include <poll.h>
+
+static bool __mldr_server_is_listening(void) {
+	bool listening = true;
+
+	// a dying server closes its descriptors in no particular order, give its socket a second
+	for (int attempt = 0; attempt < 10 && listening; ++attempt) {
+		usleep(100000);
+		int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+		if (fd < 0)
+			continue;
+		if (connect(fd, (struct sockaddr*)&__dserver_socket_address_data, sizeof(__dserver_socket_address_data)) < 0 &&
+		    (errno == ECONNREFUSED || errno == ENOENT))
+			listening = false;
+		close(fd);
+	}
+	return listening;
+}
+
+static void* __mldr_server_watch(void* argument) {
+	struct pollfd lifetime = { .fd = (int)(intptr_t)argument, .events = 0 };
+	int rv;
+
+	do {
+		rv = poll(&lifetime, 1, -1);
+	} while (rv < 0 && errno == EINTR);
+
+	// the pipe also closes when a live server merely forgets this process
+	if (rv < 0 || !(lifetime.revents & (POLLHUP | POLLERR)) || __mldr_server_is_listening())
+		return NULL;
+
+	char message[96];
+	int length = snprintf(message, sizeof(message), "darling: darlingserver is gone, terminating process %d\n", (int)getpid());
+	(void)write(STDERR_FILENO, message, length);
+	_exit(111);
+}
+
+void __mldr_watch_server(int lifetime_fd) {
+	pthread_attr_t attributes;
+	pthread_t watcher;
+	sigset_t every_signal, previous_signals;
+
+	if (lifetime_fd < 0)
+		return;
+
+	// the watcher inherits the mask: it must never take a signal meant for the guest
+	sigfillset(&every_signal);
+	pthread_sigmask(SIG_SETMASK, &every_signal, &previous_signals);
+
+	pthread_attr_init(&attributes);
+	pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+	pthread_attr_setstacksize(&attributes, 64 * 1024);
+	int error = pthread_create(&watcher, &attributes, __mldr_server_watch, (void*)(intptr_t)lifetime_fd);
+	pthread_attr_destroy(&attributes);
+
+	pthread_sigmask(SIG_SETMASK, &previous_signals, NULL);
+
+	if (error != 0)
+		fprintf(stderr, "Failed to watch darlingserver: %s\n", strerror(error));
+}
+/* END_SERVER_WATCH */
+#endif // DARLING_FREEBSD
+
 static void setup_space(struct load_results* lr, bool is_64_bit) {
 	commpage_setup(is_64_bit);
 
@@ -1279,6 +1350,10 @@ static void setup_space(struct load_results* lr, bool is_64_bit) {
 
 	// keep our write end while closing the unused read end.
 	__mldr_close_process_lifetime_pipe(lifetime_pipe[0]);
+
+#ifdef DARLING_FREEBSD
+	__mldr_watch_server(lifetime_pipe[1]);
+#endif
 
 	if (!lr->root_path) {
 		static char vchroot_buffer[4096];
