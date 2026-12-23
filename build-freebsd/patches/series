@@ -525,3 +525,5 @@ xnu xnu-emulation-gettimeofday-mach-time.patch
 xnu xnu-emulation-semwait-timeout-width.patch
 # cocotron-appkit-lost-changes.patch: a change made during a display pass, or while nothing could be drawn, was forgotten.
 cocotron cocotron-appkit-lost-changes.patch
+# cocotron-onyx2d-named-color-spaces.patch: a standard colour space name must not answer NULL, no colour can be made in it.
+cocotron cocotron-onyx2d-named-color-spaces.patch

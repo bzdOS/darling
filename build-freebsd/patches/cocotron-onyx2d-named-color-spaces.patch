@@ -1,0 +1,92 @@
+diff --git a/Onyx2D/O2ColorSpace.m b/Onyx2D/O2ColorSpace.m
+--- a/Onyx2D/O2ColorSpace.m
++++ b/Onyx2D/O2ColorSpace.m
+@@ -20,6 +20,7 @@
+ #import <CoreFoundation/CFBase.h>
+ #import <Foundation/NSString.h>
+ #import <Onyx2D/O2ColorSpace.h>
++#include <string.h>
+ 
+ const CFStringRef kO2ColorSpaceDisplayP3 = CFSTR("kCGColorSpaceDisplayP3");
+ const CFStringRef kO2ColorSpaceGenericGray = CFSTR("kCGColorSpaceGenericGray");
+@@ -132,8 +133,66 @@
+                                                   tintTransform: tintTransform];
+ }
+ 
++/* START_O2_NAMED_COLOR_SPACES */
++/* No colour management here: a named space is the device space of its model. NULL for a standard name is
++ * worse than that approximation, since no colour can be made in a missing space. */
++static int namedColorSpaceModel(CFStringRef name) {
++    static const struct {
++        const char *name;
++        O2ColorSpaceModel model;
++    } spaces[] = {
++        {"GenericRGB", kO2ColorSpaceModelRGB},
++        {"GenericRGBLinear", kO2ColorSpaceModelRGB},
++        {"AdobeRGB1998", kO2ColorSpaceModelRGB},
++        {"ACESCGLinear", kO2ColorSpaceModelRGB},
++        {"ROMMRGB", kO2ColorSpaceModelRGB},
++        {"DCIP3", kO2ColorSpaceModelRGB},
++        {"LinearSRGB", kO2ColorSpaceModelRGB},
++        {"ExtendedSRGB", kO2ColorSpaceModelRGB},
++        {"ExtendedLinearSRGB", kO2ColorSpaceModelRGB},
++        {"LinearDisplayP3", kO2ColorSpaceModelRGB},
++        {"ExtendedDisplayP3", kO2ColorSpaceModelRGB},
++        {"ExtendedLinearDisplayP3", kO2ColorSpaceModelRGB},
++        {"DisplayP3_HLG", kO2ColorSpaceModelRGB},
++        {"DisplayP3_PQ", kO2ColorSpaceModelRGB},
++        {"ITUR_709", kO2ColorSpaceModelRGB},
++        {"ITUR_709_HLG", kO2ColorSpaceModelRGB},
++        {"ITUR_709_PQ", kO2ColorSpaceModelRGB},
++        {"ITUR_2020", kO2ColorSpaceModelRGB},
++        {"LinearITUR_2020", kO2ColorSpaceModelRGB},
++        {"ExtendedITUR_2020", kO2ColorSpaceModelRGB},
++        {"ExtendedLinearITUR_2020", kO2ColorSpaceModelRGB},
++        {"ITUR_2100_HLG", kO2ColorSpaceModelRGB},
++        {"ITUR_2100_PQ", kO2ColorSpaceModelRGB},
++        {"GenericGray", kO2ColorSpaceModelMonochrome},
++        {"GenericGrayGamma2_2", kO2ColorSpaceModelMonochrome},
++        {"LinearGray", kO2ColorSpaceModelMonochrome},
++        {"ExtendedGray", kO2ColorSpaceModelMonochrome},
++        {"ExtendedLinearGray", kO2ColorSpaceModelMonochrome},
++        {"GenericCMYK", kO2ColorSpaceModelCMYK},
++    };
++    char text[64];
++    size_t i;
++
++    if (!CFStringGetCString(name, text, sizeof text, kCFStringEncodingUTF8) ||
++        strncmp(text, "kCGColorSpace", 13) != 0) {
++        return -1;
++    }
++    for (i = 0; i < sizeof spaces / sizeof spaces[0]; i++) {
++        if (strcmp(text + 13, spaces[i].name) == 0) {
++            return spaces[i].model;
++        }
++    }
++    return -1;
++}
++/* END_O2_NAMED_COLOR_SPACES */
++
+ O2ColorSpaceRef O2ColorSpaceCreateWithName(CFStringRef name) {
+     printf("CALLED: O2ColorSpaceCreateWithName\n");
++    if (name == NULL) {
++        printf("RETURN: O2ColorSpaceCreateWithName NULL\n");
++        return NULL;
++    }
+     if (CFStringCompare(name, kO2ColorSpaceSRGB, 0) == kCFCompareEqualTo) {
+         O2ColorSpaceRef cs = [[O2ColorSpace alloc] initWithDeviceRGB];
+         cs->_name = kO2ColorSpaceSRGB;
+@@ -146,6 +205,13 @@
+         printf("RETURN: O2ColorSpaceCreateWithName P3 %p\n", (void *)cs);
+         return cs;
+     }
++    int model = namedColorSpaceModel(name);
++    if (model >= 0) {
++        O2ColorSpaceRef cs = [[O2ColorSpace alloc] init];
++        cs->_type = model;
++        printf("RETURN: O2ColorSpaceCreateWithName named %p\n", (void *)cs);
++        return cs;
++    }
+     printf("unknown color space name\n");
+     CFShow(name);
+     printf("RETURN: O2ColorSpaceCreateWithName NULL\n");
