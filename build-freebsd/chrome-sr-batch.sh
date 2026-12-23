@@ -21,8 +21,17 @@ mkdir -p "$RUN" && chmod 700 "$RUN"
 : > "$RUN/sway.rc"
 # START_SNAP_PAGE
 # written every time: a page left by an older series, or none after a reboot, would make the frame check judge another page
+# The page says in the log (with --enable-logging=stderr) that it was parsed and how many frames it was given, so a white
+# window tells a page that never loaded from frames that never reach the window.
 cat > "$RUN/page.html" <<'PAGE'
-<html><body style="background:#2040c0;color:#fff"><h1>DARLING CHROMIUM OK</h1><div style="width:200px;height:100px;background:#f00"></div></body></html>
+<html><head><title>PAGE-PARSED</title></head><body style="background:#2040c0;color:#fff"><h1>DARLING CHROMIUM OK</h1><div style="width:200px;height:100px;background:#f00"></div>
+<script>
+let frames = 0;
+const tick = () => { if (++frames === 1) console.log("PAGE-FRAME-FIRST"); requestAnimationFrame(tick); };
+console.log("PAGE-SCRIPT-RAN");
+requestAnimationFrame(tick);
+setInterval(() => console.log("PAGE-FRAMES n=" + frames + " " + document.visibilityState), 5000);
+</script></body></html>
 PAGE
 # END_SNAP_PAGE
 # own private runtime dir per series (a shared fixed dir collected sockets of every old/other sway and "ls | head -1" then
