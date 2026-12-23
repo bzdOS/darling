@@ -436,3 +436,6 @@ libkqueue libkqueue-socket-error-and-data.patch
 # POSIX_SPAWN_SETSID without an error, and a refused launch left a zombie and, when fork failed, a descriptor. Applies
 # after xnu-emulation-spawn-cloexec-default.patch.
 xnu xnu-emulation-spawn-file-actions.patch
+# darlingserver-workers-spawn-for-backlog.patch: WorkQueue::push compares the queue length with the number of idle
+# workers, so that a burst does not wait for a single one. Applies after darlingserver-workers-available-leak.patch.
+darlingserver darlingserver-workers-spawn-for-backlog.patch

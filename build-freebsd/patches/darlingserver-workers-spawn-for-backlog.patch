@@ -1,0 +1,20 @@
+--- a/internal-include/darlingserver/workers.hpp
++++ b/internal-include/darlingserver/workers.hpp
+@@ -171,9 +171,14 @@
+ 			std::unique_lock lock(_queueMutex);
+ 			_workItems.push(std::move(workItem));
+ 
+-			// if there are no threads available to perform the work AND we have less than the
+-			// maximum number of worker threads currently active, spawn a temporary worker thread.
+-			if (_threadsAvailable == 0 && _workerThreads.size() < maximumThreads()) {
++			// if there are more items waiting than threads available to take them AND we have less than
++			// the maximum number of worker threads currently active, spawn a temporary worker thread.
++			/* START_BACKLOG_SPAWN */
++			// A notified worker stays counted as available until it has taken its item, so a burst of pushes
++			// sees the same idle worker again and again: comparing with zero leaves all of them to it, and a
++			// handler that blocks holds the rest back while no other thread is started.
++			if (_workItems.size() > _threadsAvailable && _workerThreads.size() < maximumThreads()) {
++			/* END_BACKLOG_SPAWN */
+ 				std::thread worker = std::thread(&WorkQueue::worker, this, false);
+ 				_workerThreads[worker.get_id()] = std::move(worker);
+ 
