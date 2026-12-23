@@ -3382,7 +3382,7 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             }
         }
         mldr_cmsg_convert(mh->msg_control, (size_t)mh->msg_controllen, 1);
-        long r = freebsd_raw_syscall(SYS_sendmsg, a1, a2, a3, 0, 0, 0);
+        long r = freebsd_raw_syscall(SYS_sendmsg, a1, a2, (long)mldr_linux_msg_flags_to_bsd((int)a3), 0, 0, 0);
         /* sendmsg leaves the control buffer as it was; put the guest's layout back */
         mldr_cmsg_convert(mh->msg_control, (size_t)mh->msg_controllen, 0);
 
@@ -3430,7 +3430,8 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             mldr_tlb_s(&t, "[traplog] recvmsg-enter fd="); mldr_tlb_d(&t, (long)a1);
             mldr_tlb_emit(&t);
         }
-        long r = freebsd_raw_syscall(SYS_recvmsg, a1, a2, a3, 0, 0, 0);
+        /* Linux DONTWAIT 0x40 is the host's WAITALL: passed on as it came, a receive that must not block waited for data */
+        long r = freebsd_raw_syscall(SYS_recvmsg, a1, a2, (long)mldr_linux_msg_flags_to_bsd((int)a3), 0, 0, 0);
         if (mldr_trap_log_enabled) {
             if (r >= 8 && mh->msg_iov != NULL && mh->msg_iovlen >= 1) {
                 const int *hd = (const int *)mh->msg_iov[0].iov_base;
