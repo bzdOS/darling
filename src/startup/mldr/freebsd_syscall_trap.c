@@ -3326,8 +3326,8 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         return linux_getxattr(a1, a2, a3, a4);
     case LINUX_SYS_setxattr:
         return linux_setxattr(a1, a2, a3, a4, a5);
-    case LINUX_SYS_execve: /* path (already a host path: vchroot-expanded by the guest, or mldr itself), argv, envp: same layout and errno values on both sides */
-        return freebsd_raw_syscall(SYS_execve, a1, a2, a3, 0, 0, 0);
+    case LINUX_SYS_execve: /* path (already a host path: vchroot-expanded by the guest, or mldr itself), argv, envp: same layout and errno values on both sides; a4 is the guest's own, not Linux: the signals it ignores */
+        return mldr_sigaction_execve((const char *)a1, (char *const *)a2, (char *const *)a3, (uint32_t)a4);
     case LINUX_SYS_sendmsg: {
         struct msghdr host_msg, *mh = &host_msg;
         struct sockaddr_storage host_name;

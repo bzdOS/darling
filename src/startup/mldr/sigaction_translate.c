@@ -258,6 +258,10 @@ struct sat_registry_entry {
 #define SAT_RT_SLOT0 32
 static struct sat_registry_entry sat_registry[SAT_RT_SLOT0 + (SAT_RT_LAST - SAT_RT_FIRST) + 1];
 
+/* signals this image was born ignoring and has not asked about yet, bit n-1
+ * for Linux signal n; see mldr_sigaction_inherit_ignored() */
+static uint32_t sat_held_ignored;
+
 /* registry slot for a guest signal number; -1 when unsupported */
 static int
 sat_slot(int linux_signo)
@@ -977,22 +981,28 @@ mldr_sys_rt_sigaction(int linux_signo, const void *act, void *oldact,
     struct linux_sigaction_wire *wire_old =
         (struct linux_sigaction_wire *)oldact;
 
+    /* START_INHERITED_HOLD */
+    /* The first to put a handler over a signal the image was born ignoring is
+     * dyld, whose table of dispositions starts empty. Until somebody has asked
+     * what the signal was, such a handler is accepted and not installed. */
+    if (linux_signo < 32 && (sat_held_ignored & (1u << (linux_signo - 1)))) {
+        if (wire_old == NULL && wire_act != NULL &&
+            wire_act->lsa_handler != SAT_LINUX_SIG_DFL &&
+            wire_act->lsa_handler != SAT_LINUX_SIG_IGN)
+            return 0;
+        sat_held_ignored &= ~(1u << (linux_signo - 1));
+    }
+    /* END_INHERITED_HOLD */
+
     int native_signo = (linux_signo >= SAT_RT_FIRST)
         ? linux_signo : sat_linux_signo_to_freebsd(linux_signo);
 
-    if (native_signo == 0) {
-        /* SIGSTKFLT/SIGPWR: no FreeBSD counterpart at all. Quiet success,
-         * zeroed oldact — SPEC §7 step 2, matching the guest-side
-         * precedent in sigaction.c:38-50 (signum_bsd_to_linux()==0 case)
-         * so code that probes every signal number in sequence does not
-         * die on the first gap in the 1:1 mapping. */
-        if (wire_old != NULL)
-            memset(wire_old, 0, sizeof(*wire_old));
-        return 0;
-    }
-
-    if (sat_is_reserved_freebsd_signo(native_signo)) {
-        /* SIGILL/SIGBUS/SIGSEGV/SIGSYS carry mldr's own syscall-trap
+    if (native_signo == 0 || sat_is_reserved_freebsd_signo(native_signo)) {
+        /* SIGSTKFLT/SIGPWR have no FreeBSD counterpart at all: a quiet
+         * success, and the registry is the only place their disposition can
+         * be read back from.
+         *
+         * SIGILL/SIGBUS/SIGSEGV/SIGSYS carry mldr's own syscall-trap
          * machinery (sigill_handler/sigsys_handler/crash_debug_handler).
          * A real sigaction(2) here would tear that mechanism down from
          * inside a call reached THROUGH it. Track the guest's request in
@@ -1018,6 +1028,7 @@ mldr_sys_rt_sigaction(int linux_signo, const void *act, void *oldact,
 
     struct sigaction native_new, native_old;
     struct sigaction *pnew = NULL, *pold = (wire_old != NULL) ? &native_old : NULL;
+    void *recorded = sat_registry[slot].valid ? sat_registry[slot].wire.lsa_handler : NULL;
 
     if (wire_act != NULL) {
             /* Control #148 step 27: name the SIGTRAP (5) disposition's last
@@ -1107,6 +1118,11 @@ mldr_sys_rt_sigaction(int linux_signo, const void *act, void *oldact,
 
     if (wire_old != NULL) {
         wire_old->lsa_handler = (void *)native_old.sa_handler;
+        /* START_WATCHDOG_ANSWER */
+        /* the watchdog stands for SIG_DFL or SIG_IGN: answer with that one */
+        if (native_old.sa_sigaction == sat_sigtrap_death_watchdog)
+            wire_old->lsa_handler = recorded;
+        /* END_WATCHDOG_ANSWER */
         wire_old->sa_flags = sat_flags_native_to_linux(native_old.sa_flags);
 
         wire_old->sa_mask = sat_sigset_to_linux(&native_old.sa_mask);
@@ -1126,5 +1142,66 @@ mldr_sys_rt_sigaction(int linux_signo, const void *act, void *oldact,
 
     return 0;
 }
+
+/* START_INHERITED_IGNORE */
+void
+mldr_sigaction_inherit_ignored(uint32_t ignored)
+{
+    for (int ls = 1; ls <= 31; ls++) {
+        struct linux_sigaction_wire act, old;
+
+        if (ls == 9 || ls == 19) /* Linux SIGKILL, SIGSTOP */
+            continue;
+        memset(&act, 0, sizeof(act));
+        if (ignored & (1u << (ls - 1)))
+            act.lsa_handler = SAT_LINUX_SIG_IGN;
+        else if (mldr_sys_rt_sigaction(ls, NULL, &old, sizeof(uint64_t)) != 0 ||
+                 old.lsa_handler != SAT_LINUX_SIG_IGN)
+            continue;
+        (void)mldr_sys_rt_sigaction(ls, &act, NULL, sizeof(uint64_t));
+    }
+    /* SIGKILL and SIGSTOP are never asked about */
+    sat_held_ignored = ignored & ~((1u << (9 - 1)) | (1u << (19 - 1)));
+}
+/* END_INHERITED_IGNORE */
+
+/* START_EXECVE_KEEPING_IGNORED */
+long
+mldr_sigaction_execve(const char *path, char *const argv[], char *const envp[],
+                      uint32_t ignored)
+{
+    struct sigaction ignore, saved[31];
+    uint32_t changed = 0;
+    long ret;
+
+    memset(&ignore, 0, sizeof(ignore));
+    ignore.sa_handler = SIG_IGN;
+    for (int ls = 1; ls <= 31; ls++) {
+        int ns;
+
+        if ((ignored & (1u << (ls - 1))) == 0)
+            continue;
+        ns = sat_linux_signo_to_freebsd(ls);
+        /* the syscall trap needs these in every thread up to the exec */
+        if (ns == 0 || ns == SIGILL || ns == SIGTRAP || ns == SIGBUS ||
+            ns == SIGSEGV || ns == SIGSYS)
+            continue;
+        if (freebsd_raw_syscall(SYS_sigaction, ns, (long)&ignore,
+                                (long)&saved[ls - 1], 0, 0, 0) == 0)
+            changed |= 1u << (ls - 1);
+    }
+
+    ret = freebsd_raw_syscall(SYS_execve, (long)path, (long)argv, (long)envp,
+                              0, 0, 0);
+
+    for (int ls = 1; ls <= 31; ls++) {
+        if (changed & (1u << (ls - 1)))
+            (void)freebsd_raw_syscall(SYS_sigaction,
+                                      sat_linux_signo_to_freebsd(ls),
+                                      (long)&saved[ls - 1], 0, 0, 0, 0);
+    }
+    return ret;
+}
+/* END_EXECVE_KEEPING_IGNORED */
 
 #endif /* DARLING_FREEBSD */

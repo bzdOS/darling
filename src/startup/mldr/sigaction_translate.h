@@ -165,6 +165,21 @@ long mldr_sys_rt_sigaction(int linux_signo, const void *act, void *oldact,
 void *mldr_sat_sigtrap_disposition(void);
 int mldr_sat_chain_fatal(int native_signo, siginfo_t *info, void *uctx);
 
+/* Brings the dispositions of a starting image in line with what the image
+ * before it ignored (bit n-1 for Linux signal n): those are ignored, any
+ * other one the process arrived ignoring goes back to the default. An ignored
+ * one stays so on the host until the guest has queried it: a handler sent
+ * before that query is accepted and dropped. */
+void mldr_sigaction_inherit_ignored(uint32_t ignored);
+
+/* execve(2) for the guest. The host keeps an ignored signal ignored across it
+ * and puts a caught one back to default, and most of what the guest ignores is
+ * caught here: a signal arriving before the new image had asked for its
+ * dispositions would end the process. The signals named by `ignored` are
+ * ignored for the exec itself and put back when it fails. */
+long mldr_sigaction_execve(const char *path, char *const argv[],
+                           char *const envp[], uint32_t ignored);
+
 /* Control #148 step 27: who last wrote the Linux SIGTRAP (5) disposition,
  * formatted "tid=<n> from <site>"; "" before the first write. Quoted by
  * SIGTRAP-AUDIT-DEATH in both death paths. */

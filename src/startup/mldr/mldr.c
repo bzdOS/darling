@@ -60,6 +60,8 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
 #include <sys/utsname.h>
 #ifdef DARLING_FREEBSD
 #include "freebsd_syscall_trap.h"
+#include <signal.h>
+#include "sigaction_translate.h"
 #endif
 
 #ifndef PAGE_SIZE
@@ -121,6 +123,9 @@ static const char* const skip_env_vars[] = {
 	"__mldr_sockpath=",
 	"__mldr_lifetime_pipe",
 };
+
+// the signals the image before this one ignored, bit n-1 for Linux signal n
+static uint32_t inherited_sigign = 0;
 
 void* __mldr_main_stack_top = NULL;
 
@@ -244,7 +249,8 @@ int main(int argc, char** argv, char** envp)
 		// Don't pass these special env vars down to userland
 		if (
 			ENV_VAR_MATCHES("__mldr_bprefs=")   ||
-			ENV_VAR_MATCHES("__mldr_sockpath=")
+			ENV_VAR_MATCHES("__mldr_sockpath=") ||
+			ENV_VAR_MATCHES("__mldr_sigign=")
 		) {
 			size_t len_after = 0;
 			const char* orig_envp_i_plus_one = mldr_load_results.envp[i + 1];
@@ -336,6 +342,7 @@ int main(int argc, char** argv, char** envp)
 	 * instruction (eax = 0x2000000 | nr) causes an unhandled SIGSYS
 	 * because FreeBSD does not know those syscall numbers. */
 	setup_macos_syscall_trap();
+	mldr_sigaction_inherit_ignored(inherited_sigign);
 #if defined(__x86_64__)
 	/* dyld is mapped by loader.c, not by a guest mmap syscall, so the mmap
 	 * trap's mldr_note_mapping() never sees it. Register it explicitly so
@@ -648,6 +655,14 @@ static void process_special_env(struct load_results* lr) {
 		sscanf(str, "%i", &lr->lifetime_pipe);
 	}
 
+	/* START_INHERITED_SIGIGN */
+	str = getenv("__mldr_sigign");
+
+	if (str != NULL) {
+		inherited_sigign = (uint32_t)strtoul(str, NULL, 16);
+	}
+	/* END_INHERITED_SIGIGN */
+
 	str = getenv("__mldr_DYLD_ROOT_PATH");
 
 	if (str != NULL && lr->root_path == NULL) {
@@ -662,6 +677,7 @@ static void unset_special_env() {
 	unsetenv("__mldr_bprefs");
 	unsetenv("__mldr_sockpath");
 	unsetenv("__mldr_lifetime_pipe");
+	unsetenv("__mldr_sigign");
 };
 
 typedef struct socket_bitmap {
