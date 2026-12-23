@@ -1,0 +1,54 @@
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/psynch/psynch_cvsignal.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/psynch/psynch_cvsignal.h
+@@ -3,7 +3,7 @@
+ 
+ #include <stdint.h>
+ 
+-long sys_psynch_cvsignal(void* cv, uint32_t cvlsgen, uint32_t cvugen, int thread_port, void* mutex, uint32_t mugen,
++long sys_psynch_cvsignal(void* cv, uint64_t cvlsgen, uint32_t cvugen, int thread_port, void* mutex, uint64_t mugen,
+ 		uint64_t tid, uint32_t flags);
+ 
+ #endif // LINUX_PSYNCH_CVSIGNAL_H
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/wrapped/sem_close.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/wrapped/sem_close.h
+@@ -1,6 +1,6 @@
+ #ifndef LINUX_SEM_CLOSE_H
+ #define LINUX_SEM_CLOSE_H
+ 
+-long sys_sem_close(int sem);
++long sys_sem_close(int* sem);
+ 
+ #endif // LINUX_SEM_CLOSE_H
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvbroad.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvbroad.c
+@@ -10,7 +10,7 @@
+ 		uint64_t tid)
+ {
+ 	uint32_t retval;
+-	int ret = dserver_rpc_psynch_cvbroad(cv, cvlsgen, cvudgen, flags, mugen, mugen, tid, &retval);
++	int ret = dserver_rpc_psynch_cvbroad(cv, cvlsgen, cvudgen, flags, mutex, mugen, tid, &retval);
+ 
+ 	if (ret < 0) {
+ 		__simple_abort_note("psynch_cvbroad", ret);
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvsignal.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvsignal.c
+@@ -6,7 +6,7 @@
+ 
+ #include <darlingserver/rpc.h>
+ 
+-long sys_psynch_cvsignal(void* cv, uint32_t cvlsgen, uint32_t cvugen, int thread_port, void* mutex, uint32_t mugen,
++long sys_psynch_cvsignal(void* cv, uint64_t cvlsgen, uint32_t cvugen, int thread_port, void* mutex, uint64_t mugen,
+ 		uint64_t tid, uint32_t flags)
+ {
+ 	uint32_t retval;
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/wrapped/sem_close.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/wrapped/sem_close.c
+@@ -9,7 +9,7 @@
+ 
+ extern struct elf_calls* elfcalls(void);
+ 
+-long sys_sem_close(int sem)
++long sys_sem_close(int* sem)
+ {
+ #ifndef VARIANT_DYLD
+ 	int ret;
