@@ -390,38 +390,168 @@ mldr_sockaddr_freebsd_to_linux(unsigned char *sa, socklen_t len)
     return len;
 }
 
+/* START_SOCKET_CALLS */
+union mldr_host_sockaddr {
+    struct sockaddr_storage ss;
+    unsigned char b[sizeof(struct sockaddr_storage) + 1];
+};
+
+/* A host address into a guest buffer as Linux does it: converted in a buffer of our own, no more than the caller
+ * asked for is written, the full length is reported. */
+static void
+mldr_sockaddr_to_guest(union mldr_host_sockaddr *k, socklen_t klen, void *uaddr, int *ulen)
+{
+    socklen_t cap = (socklen_t)*ulen;
+
+    if (klen > sizeof(k->ss))
+        klen = sizeof(k->ss);
+    klen = mldr_sockaddr_freebsd_to_linux(k->b, klen);
+    if (cap > klen)
+        cap = klen;
+    if (cap != 0 && uaddr != NULL)
+        memcpy(uaddr, k->b, cap);
+    *ulen = (int)klen;
+}
+
+/* what Linux asks of an address buffer, checked before the host call takes a connection or a datagram */
+static long
+mldr_sockaddr_check(const void *uaddr, const int *ulen)
+{
+    if (ulen == NULL)
+        return -EFAULT;
+    if (*ulen < 0)
+        return -EINVAL;
+    if (*ulen != 0 && uaddr == NULL)
+        return -EFAULT;
+    return 0;
+}
+
 /* getsockname(2) / getpeername(2), host number in nr. */
 static long
 linux_getname(long nr, long fd, void *uaddr, int *ulen)
 {
-    union {
-        struct sockaddr_storage ss;
-        unsigned char b[sizeof(struct sockaddr_storage) + 1];
-    } k;
+    union mldr_host_sockaddr k;
     socklen_t klen = sizeof(k.ss);
-    long r;
-    int cap;
+    long r = mldr_sockaddr_check(uaddr, ulen);
 
-    if (ulen == NULL)
-        return -EFAULT;
-    cap = *ulen;
-    if (cap < 0)
-        return -EINVAL;
+    if (r < 0)
+        return r;
     memset(&k, 0, sizeof(k));
     r = freebsd_raw_syscall(nr, fd, (long)&k, (long)&klen, 0, 0, 0);
     if (r < 0)
         return r;
-    if (klen > sizeof(k.ss))
-        klen = sizeof(k.ss);
-    klen = mldr_sockaddr_freebsd_to_linux(k.b, klen);
-    if (cap != 0) {
-        if (uaddr == NULL)
-            return -EFAULT;
-        memcpy(uaddr, k.b, (socklen_t)cap < klen ? (socklen_t)cap : klen);
-    }
-    *ulen = (int)klen;
+    mldr_sockaddr_to_guest(&k, klen, uaddr, ulen);
     return 0;
 }
+
+static long
+linux_accept(long fd, void *uaddr, int *ulen)
+{
+    union mldr_host_sockaddr k;
+    socklen_t klen = sizeof(k.ss);
+    long r;
+
+    /* without an address Linux does not look at the length */
+    if (uaddr == NULL)
+        return freebsd_raw_syscall(SYS_accept, fd, 0, 0, 0, 0, 0);
+    r = mldr_sockaddr_check(uaddr, ulen);
+    if (r < 0)
+        return r;
+    memset(&k, 0, sizeof(k));
+    r = freebsd_raw_syscall(SYS_accept, fd, (long)&k, (long)&klen, 0, 0, 0);
+    if (r >= 0)
+        mldr_sockaddr_to_guest(&k, klen, uaddr, ulen);
+    return r;
+}
+
+static long
+linux_recvfrom(long fd, long buf, long len, long flags, void *uaddr, int *ulen)
+{
+    union mldr_host_sockaddr k;
+    socklen_t klen = sizeof(k.ss);
+    long r;
+
+    flags = mldr_linux_msg_flags_to_bsd((int)flags);
+    if (uaddr == NULL)
+        return freebsd_raw_syscall(SYS_recvfrom, fd, buf, len, flags, 0, 0);
+    r = mldr_sockaddr_check(uaddr, ulen);
+    if (r < 0)
+        return r;
+    memset(&k, 0, sizeof(k));
+    r = freebsd_raw_syscall(SYS_recvfrom, fd, buf, len, flags, (long)&k, (long)&klen);
+    if (r >= 0)
+        mldr_sockaddr_to_guest(&k, klen, uaddr, ulen);
+    return r;
+}
+
+/* Linux socket option numbers into the host's. The levels of the guest wrappers that are not listed (a BSD level
+ * 0xffff from macOS side callers) pass as they are; an unlisted option of a listed level is refused, because the
+ * same number names another option on the host (Linux TCP_KEEPIDLE is FreeBSD TCP_NOPUSH). */
+static long
+mldr_sockopt_to_host(long *level, long *opt)
+{
+    static const struct { int level, linux_opt, host_opt; } table[] = {
+        { 1, 1, SO_DEBUG }, { 1, 2, SO_REUSEADDR }, { 1, 3, SO_TYPE }, { 1, 4, SO_ERROR },
+        { 1, 5, SO_DONTROUTE }, { 1, 6, SO_BROADCAST }, { 1, 7, SO_SNDBUF }, { 1, 8, SO_RCVBUF },
+        { 1, 9, SO_KEEPALIVE }, { 1, 10, SO_OOBINLINE }, { 1, 13, SO_LINGER }, { 1, 15, SO_REUSEPORT },
+        { 1, 18, SO_RCVLOWAT }, { 1, 19, SO_SNDLOWAT }, { 1, 20, SO_RCVTIMEO }, { 1, 21, SO_SNDTIMEO },
+        { 1, 29, SO_TIMESTAMP }, { 1, 30, SO_ACCEPTCONN },
+        { IPPROTO_IP, 1, IP_TOS }, { IPPROTO_IP, 2, IP_TTL }, { IPPROTO_IP, 3, IP_HDRINCL },
+        { IPPROTO_IP, 4, IP_OPTIONS }, { IPPROTO_IP, 6, IP_RECVOPTS }, { IPPROTO_IP, 7, IP_RETOPTS },
+        { IPPROTO_IP, 12, IP_RECVTTL }, { IPPROTO_IP, 32, IP_MULTICAST_IF }, { IPPROTO_IP, 33, IP_MULTICAST_TTL },
+        { IPPROTO_IP, 34, IP_MULTICAST_LOOP }, { IPPROTO_IP, 35, IP_ADD_MEMBERSHIP },
+        { IPPROTO_IP, 36, IP_DROP_MEMBERSHIP },
+        { IPPROTO_TCP, 1, TCP_NODELAY }, { IPPROTO_TCP, 2, TCP_MAXSEG }, { IPPROTO_TCP, 3, TCP_NOPUSH },
+        { IPPROTO_TCP, 4, TCP_KEEPIDLE }, { IPPROTO_TCP, 5, TCP_KEEPINTVL }, { IPPROTO_TCP, 6, TCP_KEEPCNT },
+        { IPPROTO_IPV6, 16, IPV6_UNICAST_HOPS }, { IPPROTO_IPV6, 17, IPV6_MULTICAST_IF },
+        { IPPROTO_IPV6, 18, IPV6_MULTICAST_HOPS }, { IPPROTO_IPV6, 19, IPV6_MULTICAST_LOOP },
+        { IPPROTO_IPV6, 20, IPV6_JOIN_GROUP }, { IPPROTO_IPV6, 21, IPV6_LEAVE_GROUP },
+        { IPPROTO_IPV6, 26, IPV6_V6ONLY },
+        /* the RFC 2292 options; the host headers name them for the kernel only */
+        { IPPROTO_IPV6, 2, 19 /* IPV6_2292PKTINFO */ }, { IPPROTO_IPV6, 3, 22 /* IPV6_2292HOPOPTS */ },
+        { IPPROTO_IPV6, 4, 23 /* IPV6_2292DSTOPTS */ }, { IPPROTO_IPV6, 5, 24 /* IPV6_2292RTHDR */ },
+        { IPPROTO_IPV6, 8, 20 /* IPV6_2292HOPLIMIT */ }, { IPPROTO_IPV6, 9, 21 /* IPV6_2292NEXTHOP */ },
+    };
+    size_t i;
+
+    if (*level != 1 && *level != IPPROTO_IP && *level != IPPROTO_TCP && *level != IPPROTO_IPV6)
+        return 0;
+    for (i = 0; i < sizeof(table) / sizeof(table[0]); ++i) {
+        if (table[i].level == *level && table[i].linux_opt == *opt) {
+            if (*level == 1)
+                *level = SOL_SOCKET;
+            *opt = table[i].host_opt;
+            return 0;
+        }
+    }
+    return -ENOPROTOOPT;
+}
+
+/* the option values themselves have the same layout on both sides, except the errno in SO_ERROR */
+static long
+linux_setsockopt(long fd, long level, long opt, long val, long len)
+{
+    long r = mldr_sockopt_to_host(&level, &opt);
+
+    if (r < 0)
+        return r;
+    return freebsd_raw_syscall(SYS_setsockopt, fd, level, opt, val, len, 0);
+}
+
+static long
+linux_getsockopt(long fd, long level, long opt, long val, long len)
+{
+    long r = mldr_sockopt_to_host(&level, &opt);
+
+    if (r < 0)
+        return r;
+    r = freebsd_raw_syscall(SYS_getsockopt, fd, level, opt, val, len, 0);
+    if (r >= 0 && level == SOL_SOCKET && opt == SO_ERROR && val != 0 && len != 0
+        && *(const socklen_t *)len >= sizeof(int) && *(const int *)val > 0)
+        *(int *)val = bsdos_errno_host_to_guest(*(const int *)val);
+    return r;
+}
+/* END_SOCKET_CALLS */
 /* END_FD_CALLS */
 
 /* START_MEMORY_PROCESS_CALLS */

@@ -115,6 +115,8 @@
 #include <sys/syscall.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <netinet/in.h> /* IPPROTO_*, IP_* and IPV6_* option numbers, see mldr_sockopt_to_host */
+#include <netinet/tcp.h> /* TCP_* option numbers */
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -992,39 +994,73 @@ static long mldr_socket_type_linux_to_freebsd(long linux_type)
 }
 /* END_SOCK_DOMAIN_TYPE_TRANSLATE */
 
-/* sockaddr bridge for bind(2) and connect(2). The guest hands over a Linux
- * layout address (2-byte family, then the payload); FreeBSD wants a 1-byte
- * length, a 1-byte family and the same payload. Passed through unchanged,
- * byte 1 (0) is read as the family and the call fails with EAFNOSUPPORT.
- * Repack AF_UNIX/AF_INET/AF_INET6 (the payload offsets match from byte 2 on)
- * into `out`; return the length to pass, or 0 if the family is not handled
- * (the caller then passes the address through as before). */
-static socklen_t mldr_sockaddr_linux_to_freebsd(const void *in, socklen_t len,
-                                                void *out, size_t outsz)
+/* START_SOCKADDR_LINUX_TO_HOST */
+/* The one way an address of the guest reaches the host: bind(2), connect(2), sendto(2), sendmsg(2). The guest hands
+ * over the Linux layout (2-byte family, then the payload); FreeBSD wants a 1-byte length, a 1-byte family and the
+ * same payload. One address arrives laid out for the host already: the loader's own darlingserver address, which the
+ * guest takes by pointer and sends back with the Linux length (sa_len 0, AF_UNIX in byte 1).
+ * Returns the length to pass, 0 if the family is not one of these (the address is then passed as it is and the host
+ * refuses it), or a negative host errno. */
+static long mldr_sockaddr_linux_to_freebsd(const void *in, socklen_t len, struct sockaddr_storage *out)
 {
     const unsigned char *src = (const unsigned char *)in;
-    unsigned char *dst = (unsigned char *)out;
+    struct sockaddr_un *un = (struct sockaddr_un *)out;
+    size_t path_len;
     unsigned fam;
-    if (in == NULL || len <= 2 || len > outsz - 1)
+
+    if (in == NULL || len < 2)
         return 0;
+    if (len > sizeof(*out))
+        return -EINVAL;
     fam = src[0] | ((unsigned)src[1] << 8);
-    if (fam != 1 /* AF_UNIX */ && fam != 2 /* AF_INET */ && fam != 10 /* AF_INET6 */)
-        return 0;
-    memset(dst, 0, outsz);
-    memcpy(dst + 2, src + 2, len - 2);
-    if (fam == 1) {
-        /* FreeBSD sun_path is 104 bytes; clamp like the sendmsg path does. */
-        socklen_t plen = len - 2;
-        if (plen > 103) plen = 103;
-        dst[0] = (unsigned char)(2 + plen);
-        dst[1] = AF_UNIX;
-        return 2 + plen;
+    if (fam == 1 /* AF_UNIX */ || (src[0] == 0 && src[1] == AF_UNIX)) {
+        /* the host sun_path is shorter than the Linux one; a path that does not fit must not become another path */
+        path_len = len - 2;
+        if (strnlen((const char *)src + 2, path_len) > sizeof(un->sun_path))
+            return -ENAMETOOLONG;
+        if (path_len > sizeof(un->sun_path))
+            path_len = sizeof(un->sun_path);
+        memset(out, 0, sizeof(*out));
+        memcpy(un->sun_path, src + 2, path_len);
+        un->sun_family = AF_UNIX;
+        un->sun_len = (unsigned char)(offsetof(struct sockaddr_un, sun_path) + path_len);
+        return un->sun_len;
     }
-    dst[0] = (unsigned char)len;
-    dst[1] = (fam == 2) ? AF_INET : AF_INET6;
+    if (fam != 2 /* AF_INET */ && fam != 10 /* AF_INET6 */)
+        return 0;
+    memset(out, 0, sizeof(*out));
+    memcpy((unsigned char *)out + 2, src + 2, len - 2);
+    out->ss_len = (unsigned char)len;
+    out->ss_family = (fam == 2) ? AF_INET : AF_INET6;
     return len;
 }
+/* END_SOCKADDR_LINUX_TO_HOST */
 
+/* START_LINUX_MSGHDR */
+/* The two struct msghdr agree only up to msg_control: the lengths are size_t on Linux, and msg_flags sits at
+ * offset 48 there but at 44 on FreeBSD, inside the Linux msg_controllen. The host gets a header of its own and
+ * the results are written back field by field. */
+struct mldr_linux_msghdr {
+    void *msg_name;
+    uint32_t msg_namelen;
+    struct iovec *msg_iov;
+    size_t msg_iovlen;
+    void *msg_control;
+    size_t msg_controllen;
+    int msg_flags;
+};
+
+static void mldr_msghdr_to_host(const struct mldr_linux_msghdr *gh, struct msghdr *mh)
+{
+    memset(mh, 0, sizeof(*mh));
+    mh->msg_name = gh->msg_name;
+    mh->msg_namelen = gh->msg_namelen;
+    mh->msg_iov = gh->msg_iov;
+    mh->msg_iovlen = (int)gh->msg_iovlen;
+    mh->msg_control = gh->msg_control;
+    mh->msg_controllen = (socklen_t)gh->msg_controllen;
+}
+/* END_LINUX_MSGHDR */
 
 /* Ancillary data bridge (SCM_RIGHTS). Linux: struct cmsghdr { size_t len; int
  * level; int type; } and SOL_SOCKET == 1. FreeBSD: { socklen_t len; int level;
@@ -3312,44 +3348,22 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
     case LINUX_SYS_execve: /* path (already a host path: vchroot-expanded by the guest, or mldr itself), argv, envp: same layout and errno values on both sides */
         return freebsd_raw_syscall(SYS_execve, a1, a2, a3, 0, 0, 0);
     case LINUX_SYS_sendmsg: {
-        /* struct msghdr's msg_name/msg_namelen sit at the same byte offsets
-         * in both OSes' layouts (verified: msg_iov/msg_control do too, by
-         * coincidence of padding — only msg_flags' offset differs, and
-         * sendmsg never reads that field), so patching them in place via a
-         * native struct msghdr * is safe. What's NOT safe to pass through
-         * is the sockaddr_un *contents* dyld built (see below); leave
-         * iov/control untouched. cmsg (SCM_RIGHTS fd-passing) framing also
-         * differs between the two OSes — revisit if an fd-passing sendmsg
-         * ever misbehaves. */
-        struct msghdr *mh = (struct msghdr *)a2;
-        void *orig_name = mh->msg_name;
-        socklen_t orig_namelen = mh->msg_namelen;
-        struct sockaddr_un fixed_addr;
+        struct msghdr host_msg, *mh = &host_msg;
+        struct sockaddr_storage host_name;
 
-        /* Every msg_name this codebase ever sends to is the darlingserver
-         * AF_UNIX RPC socket, so the family byte(s) are never actually
-         * ambiguous in practice — no need to gate on their exact value
-         * (which, empirically, isn't Linux's plain little-endian encoding
-         * either; not worth chasing exactly what it is). The one thing
-         * that DOES matter is msg_namelen: Linux's struct sockaddr_un is
-         * 110 bytes (2 + 108), FreeBSD's is 106 (1 + 1 + 104), and
-         * FreeBSD's getsockaddr() rejects an AF_UNIX address whose length
-         * exceeds its own sizeof(struct sockaddr_un) with EINVAL — this is
-         * the actual, confirmed cause (namelen=106 succeeds, 110 fails,
-         * same destination path, same socket). Re-pack unconditionally
-         * into a correctly-sized native struct. */
-        if (mh->msg_name != NULL && mh->msg_namelen > 2) {
-            size_t path_len = mh->msg_namelen - 2;
-            if (path_len > sizeof(fixed_addr.sun_path) - 1) {
-                path_len = sizeof(fixed_addr.sun_path) - 1;
+        mldr_msghdr_to_host((const struct mldr_linux_msghdr *)a2, mh);
+        if (mh->msg_name != NULL && mh->msg_namelen != 0) {
+            long nl = mldr_sockaddr_linux_to_freebsd(mh->msg_name, mh->msg_namelen, &host_name);
+            if (nl < 0)
+                return nl;
+            if (nl != 0) {
+                mh->msg_name = &host_name;
+                mh->msg_namelen = (socklen_t)nl;
             }
-            memset(&fixed_addr, 0, sizeof(fixed_addr));
-            memcpy(fixed_addr.sun_path, (char *)mh->msg_name + 2, path_len);
-            fixed_addr.sun_family = AF_UNIX;
-            fixed_addr.sun_len = (unsigned char)
-                (offsetof(struct sockaddr_un, sun_path) + path_len);
-            mh->msg_name = &fixed_addr;
-            mh->msg_namelen = fixed_addr.sun_len;
+        } else {
+            /* Linux takes an address of no length for no address */
+            mh->msg_name = NULL;
+            mh->msg_namelen = 0;
         }
 
         if (mldr_trap_log_enabled && mh->msg_iov != NULL && mh->msg_iovlen >= 1 &&
@@ -3382,35 +3396,27 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             }
         }
         mldr_cmsg_convert(mh->msg_control, (size_t)mh->msg_controllen, 1);
-        long r = freebsd_raw_syscall(SYS_sendmsg, a1, a2, (long)mldr_linux_msg_flags_to_bsd((int)a3), 0, 0, 0);
+        long r = freebsd_raw_syscall(SYS_sendmsg, a1, (long)mh,
+            mldr_linux_msg_flags_to_bsd((int)a3), 0, 0, 0);
         /* sendmsg leaves the control buffer as it was; put the guest's layout back */
         mldr_cmsg_convert(mh->msg_control, (size_t)mh->msg_controllen, 0);
-
-        mh->msg_name = orig_name;
-        mh->msg_namelen = orig_namelen;
         return r;
     }
     case LINUX_SYS_recvmsg: {
-        /* Mirrors LINUX_SYS_sendmsg's msg_name handling: msg_iov/msg_control
-         * share byte offsets between the two OSes so they're left alone,
-         * but struct sockaddr_un's CONTENT layout differs (Linux: 2-byte
-         * sun_family then sun_path; FreeBSD: 1-byte sun_len, 1-byte
-         * sun_family, then sun_path), so a peer address FreeBSD writes
-         * natively would be misread by the Linux caller. Substitute a
-         * native-sized scratch buffer for the call, then translate whatever
-         * FreeBSD actually wrote back into Linux's layout (truncated to
-         * the caller's original buffer size) before returning. NULL
-         * msg_name (the common case for an already-connected socket, which
-         * is all this RPC transport ever uses) is untouched passthrough. */
-        struct msghdr *mh = (struct msghdr *)a2;
-        void *orig_name = mh->msg_name;
-        socklen_t orig_namelen = mh->msg_namelen;
-        struct sockaddr_un native_addr;
+        struct mldr_linux_msghdr *gh = (struct mldr_linux_msghdr *)a2;
+        struct msghdr host_msg, *mh = &host_msg;
+        union mldr_host_sockaddr host_name;
 
-        if (orig_name != NULL && orig_namelen > 0) {
-            memset(&native_addr, 0, sizeof(native_addr));
-            mh->msg_name = &native_addr;
-            mh->msg_namelen = sizeof(native_addr);
+        /* the address is received into our own buffer and converted: the host layout differs */
+        if (gh->msg_name != NULL && (int)gh->msg_namelen < 0)
+            return -EINVAL;
+        mldr_msghdr_to_host(gh, mh);
+        mh->msg_name = NULL;
+        mh->msg_namelen = 0;
+        if (gh->msg_name != NULL) {
+            memset(&host_name, 0, sizeof(host_name));
+            mh->msg_name = &host_name;
+            mh->msg_namelen = sizeof(host_name.ss);
         }
 
         /* The kernel truncates ancillary data to the buffer it is given, and the
@@ -3424,6 +3430,9 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         if (orig_ctl != NULL && orig_ctllen > 0) {
             mh->msg_control = big_ctl;
             mh->msg_controllen = sizeof(big_ctl);
+        } else {
+            mh->msg_control = NULL;
+            mh->msg_controllen = 0;
         }
         if (mldr_trap_log_enabled) {
             struct mldr_tlb t; t.n = 0;
@@ -3431,7 +3440,8 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             mldr_tlb_emit(&t);
         }
         /* Linux DONTWAIT 0x40 is the host's WAITALL: passed on as it came, a receive that must not block waited for data */
-        long r = freebsd_raw_syscall(SYS_recvmsg, a1, a2, (long)mldr_linux_msg_flags_to_bsd((int)a3), 0, 0, 0);
+        long r = freebsd_raw_syscall(SYS_recvmsg, a1, (long)mh,
+            mldr_linux_msg_flags_to_bsd((int)a3), 0, 0, 0);
         if (mldr_trap_log_enabled) {
             if (r >= 8 && mh->msg_iov != NULL && mh->msg_iovlen >= 1) {
                 const int *hd = (const int *)mh->msg_iov[0].iov_base;
@@ -3490,6 +3500,7 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
                     ctrunc = 1;
                 }
                 memcpy(orig_ctl, big_ctl, outlen);
+                mh->msg_controllen = (socklen_t)outlen;
                 if (mldr_trap_log_enabled && outlen >= 20) {
                     TRAPLOG("[traplog] recvmsg-cmsg controllen=%zu len=%llu level=%d type=%d fd0=%d\n",
                             outlen, (unsigned long long)*(const uint64_t *)big_ctl,
@@ -3497,12 +3508,10 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
                             *(const int *)(big_ctl + 16));
                 }
             }
-            mh->msg_control = orig_ctl;
-            /* A failed receive (EINTR above all) leaves the msghdr as the caller built it, as on Linux.
-             * Writing 0 here made the caller's retry pass a zero-length control buffer, and the kernel
-             * then dropped the SCM_RIGHTS descriptor of the next message. */
-            mh->msg_controllen = (r >= 0) ? (socklen_t)outlen : orig_ctllen;
         }
+        /* A failed receive (EINTR above all) leaves the msghdr as the caller built it, as on Linux.
+         * Writing 0 here made the caller's retry pass a zero-length control buffer, and the kernel
+         * then dropped the SCM_RIGHTS descriptor of the next message. */
         if (r >= 0) {
             /* msg_flags: FreeBSD MSG_* values differ from Linux's (EOR 0x8/0x80, TRUNC 0x10/0x20,
              * CTRUNC 0x20/0x08), and the guest tests the Linux ones */
@@ -3511,30 +3520,13 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             if (nf & 0x10) lf |= 0x20;
             if (nf & 0x20) lf |= 0x08;
             if (ctrunc)    lf |= 0x08;
-            mh->msg_flags = lf;
-        }
-
-        if (orig_name != NULL && orig_namelen > 0) {
-            if (r < 0) {
-                mh->msg_namelen = orig_namelen;
-            } else if (mh->msg_namelen >= offsetof(struct sockaddr_un, sun_path)) {
-                size_t path_len = mh->msg_namelen - offsetof(struct sockaddr_un, sun_path);
-                size_t avail = (orig_namelen > 2) ? (size_t)orig_namelen - 2 : 0;
-                if (path_len > avail) path_len = avail;
-
-                uint8_t *out = (uint8_t *)orig_name;
-                if (orig_namelen >= 2) {
-                    out[0] = AF_UNIX;
-                    out[1] = 0;
-                }
-                if (path_len > 0) {
-                    memmove(out + 2, native_addr.sun_path, path_len);
-                }
-                mh->msg_namelen = (socklen_t)(2 + path_len);
-            } else {
-                mh->msg_namelen = 0;
+            gh->msg_flags = lf;
+            gh->msg_controllen = (orig_ctl != NULL && orig_ctllen > 0) ? mh->msg_controllen : 0;
+            if (gh->msg_name != NULL) {
+                int name_len = (int)gh->msg_namelen;
+                mldr_sockaddr_to_guest(&host_name, mh->msg_namelen, gh->msg_name, &name_len);
+                gh->msg_namelen = (uint32_t)name_len;
             }
-            mh->msg_name = orig_name;
         }
 
         return r;
@@ -3564,53 +3556,12 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          * handshake shuts down the read side of its socketpair end and
          * CHECKs the result. */
         return freebsd_raw_syscall(SYS_shutdown, a1, a2, 0, 0, 0, 0);
-    case LINUX_SYS_setsockopt: {
-        /* Linux SOL_SOCKET/option numbers differ from FreeBSD (e.g. Linux
-         * SOL_SOCKET=1 is FreeBSD IPPROTO_ICMP; SO_KEEPALIVE 9!=8,
-         * SO_REUSEADDR 2!=4). Mirror the getsockopt translation: map Linux
-         * SOL_SOCKET=1 and the common options to FreeBSD values; a BSD level
-         * (0xffff, from macOS-side callers) and non-SOL_SOCKET levels pass
-         * through as before. */
-        /* START_SETSOCKOPT_TRANSLATE */
-        long level = a2, opt = a3;
-        if (level == 1) {
-            level = SOL_SOCKET;
-            switch (a3) {
-            case 30: opt = SO_ACCEPTCONN; break;
-            case 3:  opt = SO_TYPE; break;
-            case 4:  opt = SO_ERROR; break;
-            case 7:  opt = SO_SNDBUF; break;
-            case 8:  opt = SO_RCVBUF; break;
-            case 2:  opt = SO_REUSEADDR; break;
-            case 9:  opt = SO_KEEPALIVE; break;
-            default: return -ENOPROTOOPT;
-            }
-        }
-        return freebsd_raw_syscall(SYS_setsockopt, a1, level, opt, a4, a5, 0);
-        /* END_SETSOCKOPT_TRANSLATE */
-    }
-    case LINUX_SYS_getsockopt: {
-        /* libkqueue (built with the Linux socket constants) asks every socket it
-         * registers getsockopt(fd, SOL_SOCKET=1, SO_ACCEPTCONN=30); left as ENOSYS,
-         * kevent() failed on the socket and crashpad's child-port handshake died
-         * on "kevent: Bad file descriptor". Linux SOL_SOCKET options are mapped to
-         * the FreeBSD ones; a BSD level (0xffff, from macOS-side callers) passes. */
-        long level = a2, opt = a3;
-        if (level == 1) {
-            level = SOL_SOCKET;
-            switch (a3) {
-            case 30: opt = SO_ACCEPTCONN; break;
-            case 3:  opt = SO_TYPE; break;
-            case 4:  opt = SO_ERROR; break;
-            case 7:  opt = SO_SNDBUF; break;
-            case 8:  opt = SO_RCVBUF; break;
-            case 2:  opt = SO_REUSEADDR; break;
-            case 9:  opt = SO_KEEPALIVE; break;
-            default: return -ENOPROTOOPT;
-            }
-        }
-        return freebsd_raw_syscall(SYS_getsockopt, a1, level, opt, a4, a5, 0);
-    }
+    case LINUX_SYS_setsockopt:
+        return linux_setsockopt(a1, a2, a3, a4, a5);
+    case LINUX_SYS_getsockopt:
+        /* libkqueue (built with the Linux socket constants) asks every socket it registers for
+         * SO_ACCEPTCONN; without it kevent() fails on the socket */
+        return linux_getsockopt(a1, a2, a3, a4, a5);
     case LINUX_SYS_epoll_create:
     case LINUX_SYS_epoll_create1:
         /* FreeBSD has no epoll — kqueue is the native readiness-notification
@@ -4175,27 +4126,17 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          * different bits — see mldr_linux_msg_flags_to_bsd), so they are
          * translated; untranslated passthrough turned Linux MSG_DONTWAIT
          * 0x40 into a meaningless host bit. */
-        if (linux_nr == LINUX_SYS_sendto && a5 != 0 && (socklen_t)a6 > 2) {
-            /* The destination is a Linux sockaddr_un (110 bytes, 2-byte family) of
-             * the darlingserver RPC socket, which is the only thing the guest sends
-             * to by address; re-pack it exactly as the sendmsg case does (the host
-             * rejects 110 bytes and the unconverted layout with EINVAL, which failed
-             * the whole RPC that had asked the guest to map memory). */
-            struct sockaddr_un fixed_addr;
-            size_t path_len = (socklen_t)a6 - 2;
-            if (path_len > sizeof(fixed_addr.sun_path) - 1)
-                path_len = sizeof(fixed_addr.sun_path) - 1;
-            memset(&fixed_addr, 0, sizeof(fixed_addr));
-            memcpy(fixed_addr.sun_path, (const char *)(long)a5 + 2, path_len);
-            fixed_addr.sun_family = AF_UNIX;
-            fixed_addr.sun_len = (unsigned char)(offsetof(struct sockaddr_un, sun_path) + path_len);
+        if (linux_nr == LINUX_SYS_sendto) {
+            struct sockaddr_storage host_name;
+            long nl = mldr_sockaddr_linux_to_freebsd((const void *)(long)a5, (socklen_t)a6, &host_name);
+
+            if (nl < 0)
+                return nl;
             return freebsd_raw_syscall(SYS_sendto, a1, a2, a3,
                 (long)mldr_linux_msg_flags_to_bsd((int)a4),
-                (long)&fixed_addr, fixed_addr.sun_len);
+                nl != 0 ? (long)&host_name : a5, nl != 0 ? nl : a6);
         }
-        return freebsd_raw_syscall(
-            (linux_nr == LINUX_SYS_sendto) ? SYS_sendto : SYS_recvfrom,
-            a1, a2, a3, (long)mldr_linux_msg_flags_to_bsd((int)a4), a5, a6);
+        return linux_recvfrom(a1, a2, a3, a4, (void *)(long)a5, (int *)(long)a6);
     case LINUX_SYS_connect: {
         /* gsw-bisect: the guest's connect() draws EAFNOSUPPORT at the
          * host-facing call while the overlay's sockaddr_fixup_from_bsd
@@ -4214,11 +4155,12 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
                 ((long)a3 >= 3 && sb != NULL) ? sb[2] : 0,
                 ((long)a3 >= 4 && sb != NULL) ? sb[3] : 0);
         {
-            unsigned char native[128];
-            socklen_t nl = mldr_sockaddr_linux_to_freebsd((const void *)(long)a2,
-                                                          (socklen_t)a3, native, sizeof(native));
+            struct sockaddr_storage native;
+            long nl = mldr_sockaddr_linux_to_freebsd((const void *)(long)a2, (socklen_t)a3, &native);
+            if (nl < 0)
+                return nl;
             if (nl != 0)
-                return freebsd_raw_syscall(SYS_connect, a1, (long)native, nl, 0, 0, 0);
+                return freebsd_raw_syscall(SYS_connect, a1, (long)&native, nl, 0, 0, 0);
         }
         return freebsd_raw_syscall(SYS_connect, a1, a2, a3, 0, 0, 0);
     }
@@ -4239,11 +4181,12 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
                 ((long)a3 >= 3 && sb != NULL) ? sb[2] : 0,
                 ((long)a3 >= 4 && sb != NULL) ? sb[3] : 0);
         {
-            unsigned char native[128];
-            socklen_t nl = mldr_sockaddr_linux_to_freebsd((const void *)(long)a2,
-                                                          (socklen_t)a3, native, sizeof(native));
+            struct sockaddr_storage native;
+            long nl = mldr_sockaddr_linux_to_freebsd((const void *)(long)a2, (socklen_t)a3, &native);
+            if (nl < 0)
+                return nl;
             if (nl != 0)
-                return freebsd_raw_syscall(SYS_bind, a1, (long)native, nl, 0, 0, 0);
+                return freebsd_raw_syscall(SYS_bind, a1, (long)&native, nl, 0, 0, 0);
         }
         return freebsd_raw_syscall(SYS_bind, a1, a2, a3, 0, 0, 0);
     }
@@ -4252,7 +4195,7 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          * accept(2) are shape-identical BSD-lineage calls. */
         return freebsd_raw_syscall(SYS_listen, a1, a2, 0, 0, 0, 0);
     case LINUX_SYS_accept:
-        return freebsd_raw_syscall(SYS_accept, a1, a2, a3, 0, 0, 0);
+        return linux_accept(a1, (void *)(long)a2, (int *)(long)a3);
     case LINUX_SYS_socketpair: {
         /* Same family/flag mismatch as socket(): translate domain (AF_INET6
          * 10->28) and SOCK_CLOEXEC/SOCK_NONBLOCK type bits. */
