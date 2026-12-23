@@ -3,7 +3,8 @@
  *
  * START_AI_HEADER
  * MODULE: tests/src/guarded-descriptor-probe.c
- * PURPOSE: change_fdguard_np and guarded_open_np, guarded_kqueue_np, guarded_close_np (XNU bsd/kern/kern_guarded.c).
+ * PURPOSE: change_fdguard_np and guarded_open_np, guarded_open_dprotected_np, guarded_kqueue_np, guarded_close_np and
+ *   the guarded write calls (XNU bsd/kern/kern_guarded.c).
  *   Chromium guards the descriptor of every UDP socket and checks the result. A guard is an identifier and a set of
  *   forbidden operations kept per descriptor; the caller's identifier is only read, here it is in read-only memory.
  *   Every case runs in a child of its own, so one that faults or is killed does not hide the others. A forbidden
@@ -31,6 +32,7 @@
 #include <sys/event.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -54,6 +56,11 @@ typedef uint64_t guardid_t;
 
 extern int guarded_open_np(const char* path, const guardid_t* guard, unsigned int guardflags, int flags, ...);
 extern int guarded_close_np(int fd, const guardid_t* guard);
+extern int guarded_open_dprotected_np(const char* path, const guardid_t* guard, unsigned int guardflags, int flags,
+	int dpclass, int dpflags, ...);
+extern ssize_t guarded_write_np(int fd, const guardid_t* guard, const void* buffer, size_t length);
+extern ssize_t guarded_pwrite_np(int fd, const guardid_t* guard, const void* buffer, size_t length, off_t offset);
+extern ssize_t guarded_writev_np(int fd, const guardid_t* guard, const struct iovec* vector, int count);
 extern int guarded_kqueue_np(const guardid_t* guard, unsigned int guardflags);
 extern int change_fdguard_np(int fd, const guardid_t* guard, unsigned int guardflags, const guardid_t* nguard,
 	unsigned int nguardflags, int* fdflagsp);
@@ -535,6 +542,41 @@ static void c_fchdir(void) {
 	CHECK(pthread_fchdir_np(-1) == 0);
 	CHECK(guarded_close_np(d, &kGuard) == 0);
 }
+
+static void c_guarded_write(void) {
+	struct iovec two[2] = { { "cd", 2 }, { "ef", 2 } };
+	struct stat status;
+	char data[8];
+	int fd, plain;
+
+	/* the identifier allows the writes that GUARD_WRITE forbids to everyone else */
+	fd = guarded_file(GUARD_DUP | GUARD_WRITE);
+	CHECK(guarded_write_np(fd, &kGuard, "ab", 2) == 2);
+	CHECK(guarded_writev_np(fd, &kGuard, two, 2) == 4);
+	CHECK(guarded_pwrite_np(fd, &kGuard, "XY", 2, 1) == 2);
+	CHECK(pread(fd, data, sizeof(data), 0) == 6 && memcmp(data, "aXYdef", 6) == 0);
+	CHECK_ERRNO(guarded_write_np(fd, &kOther, "no", 2), EPERM);
+	CHECK_ERRNO(guarded_pwrite_np(fd, &kOther, "no", 2, 0), EPERM);
+	CHECK_ERRNO(guarded_writev_np(fd, &kOther, two, 2), EPERM);
+	CHECK_ERRNO(guarded_writev_np(fd, &kGuard, two, 0), EINVAL);
+	CHECK(guarded_close_np(fd, &kGuard) == 0);
+	CHECK_ERRNO(guarded_write_np(fd, &kGuard, "no", 2), EBADF);
+
+	plain = open(DATA_FILE, O_RDWR);
+	CHECK(plain >= 0);
+	CHECK_ERRNO(guarded_write_np(plain, &kGuard, "no", 2), EINVAL);
+	CHECK(close(plain) == 0);
+	CHECK(unlink(DATA_FILE) == 0);
+
+	/* the mode is the seventh argument of the call */
+	umask(0);
+	fd = guarded_open_dprotected_np(DATA_FILE, &kGuard, GUARD_DUP, O_CREAT | O_RDWR | O_CLOEXEC, 0, 0, 0640);
+	CHECK(fd >= 0);
+	CHECK(fstat(fd, &status) == 0 && (status.st_mode & 0777) == 0640);
+	CHECK_ERRNO(guarded_open_dprotected_np(DATA_FILE, &kGuard, GUARD_DUP, O_RDWR | O_CLOEXEC, 0, 1), EINVAL);
+	CHECK(guarded_close_np(fd, &kGuard) == 0);
+	CHECK(unlink(DATA_FILE) == 0);
+}
 /* END_ALLOWED_CASES */
 
 /* START_FORBIDDEN_CASES */
@@ -613,6 +655,7 @@ static const struct probe_case {
 	{ "many", c_many, 0 },
 	{ "spawn", c_spawn, 0 },
 	{ "fchdir", c_fchdir, 0 },
+	{ "guarded-write", c_guarded_write, 0 },
 	{ "close", v_close, 1 },
 	{ "dup", v_dup, 1 },
 	{ "dupfd", v_dupfd, 1 },
