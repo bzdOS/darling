@@ -48,7 +48,8 @@ static const char *self;
 
 static int in_sigdefault(enum path path, int number)
 {
-	return (path == BY_SPAWN_SIGDEF || path == BY_SETEXEC_SIGDEF) && (number == SIGUSR1 || number == SIGTTOU);
+	return (path == BY_SPAWN_SIGDEF || path == BY_SETEXEC_SIGDEF) &&
+	    (number == SIGUSR1 || number == SIGTTOU || number == SIGCHLD);
 }
 
 static void caught(int number)
@@ -155,6 +156,7 @@ static void launch(enum path path, int fd, int ready)
 	sigemptyset(&back);
 	sigaddset(&back, SIGUSR1);
 	sigaddset(&back, SIGTTOU);
+	sigaddset(&back, SIGCHLD);
 	posix_spawnattr_init(&attr);
 	posix_spawnattr_setsigdefault(&attr, &back);
 
