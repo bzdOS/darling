@@ -10,6 +10,8 @@
 #   Env: DARLING_SRC_DIR, DARLING_BUILD_DIR, DARLING_OVERLAY; PROBE_ENV - extra VAR=value words for the guest;
 #   DARLING_NODE_LOCK - lock of the guest root when several build directories share it; DARLING_SMOKE_REFRESH=1 - stage
 #   the guest root anew (over a minute); by default it is reused, each tree checked against the overlay by md5.
+#   PROBE_SERVER_KILL=<secs> - the probe asks for its server to be killed with a "<verdict> kill-server" line; every
+#   process of the run must then end within <secs>, at least two of them saying that the server is gone.
 #   Prints the verdict line. Exit 0 pass, 1 fail or no verdict, 2 not run (setup, stale guest images, lock busy).
 # END_AI_HEADER
 NAME="${1:?usage: guest-probe.sh <probe> [wait-secs] [verdict]}"; WAIT="${2:-180}"; VERDICT="${3:-PROBE}"
@@ -170,6 +172,49 @@ if [ -n "$LIST" ]; then
 fi
 # END_RUN_LIST
 
+# START_SERVER_DEPARTURE
+# Contract: the run loses its darlingserver the hard way and every guest process ends by itself. The tree is taken
+# before the kill, orphans leave it. What is still running after the wait is killed by pid.
+server_departure() {
+	_server= _guests=
+	for _p in $(_pl_descendants "$_pl_pid"); do
+		case "$(ps -o comm= -p "$_p" 2>/dev/null)" in
+			darlingserver) _server="$_server $_p" ;;
+			sudo|timeout|launch-dynamic|"") ;;
+			*) _guests="$_guests $_p" ;;
+		esac
+	done
+	if [ -z "$_server" ] || [ -z "$_guests" ]; then
+		echo "${VERDICT}-FAIL ${NAME} not run: no server or no guest process in the run"
+		return 2
+	fi
+	for _p in $_server; do /usr/local/bin/sudo -n kill -KILL "$_p"; done
+	_until=$(($(date +%s) + PROBE_SERVER_KILL))
+	while :; do
+		_left=
+		for _p in $_guests; do
+			case "$(ps -o state= -p "$_p" 2>/dev/null)" in ""|Z*) ;; *) _left="$_left $_p" ;; esac
+		done
+		[ -n "$_left" ] && [ "$(date +%s)" -lt "$_until" ] || break
+		sleep 1
+	done
+	_said=$(grep -ac "darlingserver is gone" "$LOG")
+	if [ -n "$_left" ]; then
+		for _p in $_left; do
+			echo "still running: $(ps -o pid=,state=,command= -p "$_p" 2>/dev/null)" >&2
+			/usr/local/bin/sudo -n kill -KILL "$_p" 2>/dev/null
+		done
+		echo "${VERDICT}-FAIL ${NAME} still running ${PROBE_SERVER_KILL}s after the server was killed:$_left"
+		return 1
+	fi
+	if [ "$_said" -lt 2 ]; then
+		echo "${VERDICT}-FAIL ${NAME} processes ended without saying that the server is gone ($_said lines)"
+		return 1
+	fi
+	echo "${VERDICT}-OK ${NAME} server killed: $(echo $_guests | wc -w | tr -d ' ') processes ended, $_said said why"
+}
+# END_SERVER_DEPARTURE
+
 # START_RUN_PROBE
 # this shell holds the locks on its descriptors, so they are freed however the probe ends
 exec 8>>"${DARLING_NODE_LOCK:-/dev/null}" 9>>"${BD}/.darling-run.lock"
@@ -177,10 +222,29 @@ for _fd in ${DARLING_NODE_LOCK:+8} 9; do
 	lockf -t "${PROBE_LOCK_WAIT:-300}" $_fd || { echo "${VERDICT}-FAIL ${NAME} not run: another run holds the lock"; exit 2; }
 done
 LOG="${BD}/${NAME}.log"
-probe_launch "$LOG" "$WAIT" "^${VERDICT}-OK\|^${VERDICT}-FAIL\|^${VERDICT} pass\|^${VERDICT} fail\|FATAL signal\|Terminating due to uncaught" \
+_wait_for="^${VERDICT}-OK\|^${VERDICT}-FAIL\|^${VERDICT} pass\|^${VERDICT} fail\|FATAL signal\|Terminating due to uncaught"
+[ -z "${PROBE_SERVER_KILL:-}" ] || _wait_for="${_wait_for}\|^${VERDICT} kill-server"
+probe_launch "$LOG" "$WAIT" "$_wait_for" \
 	sudo timeout -k 5 "$((WAIT + 30))" env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
 	"DARLING_TEST_BINARY=${NAME}-macho" ${DARLING_SMOKE_REFRESH:+DARLING_SMOKE_REFRESH=1} ${PROBE_ENV} \
+	${PROBE_SERVER_KILL:+PROBE_SERVER_KILL=$PROBE_SERVER_KILL} \
 	"${BD}/launch-dynamic" 8>&- 9>&-
+if [ -n "${PROBE_SERVER_KILL:-}" ]; then
+	# the departure is what such a run is for: a probe that never asked for the kill showed nothing about it
+	if ! grep -qa "^${VERDICT} kill-server" "$LOG"; then
+		probe_owned_kill
+		echo "log=$LOG" >&2
+		# a server that crashed before the request is the finding, not a run that did not happen
+		_crash=$(grep -aF '[launch] DSERVER-CRASH ' "$LOG" | head -1)
+		[ -z "$_crash" ] || { echo "${VERDICT}-FAIL ${NAME} the server crashed: ${_crash#\[launch\] }"; exit 1; }
+		echo "${VERDICT}-FAIL ${NAME} not run: the probe never asked for the kill"
+		exit 2
+	fi
+	server_departure; _status=$?
+	probe_owned_kill
+	echo "log=$LOG" >&2
+	exit $_status
+fi
 probe_owned_kill
 echo "log=$LOG" >&2
 # the fixed-string filter goes first: an alternation over a log of this size takes minutes

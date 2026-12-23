@@ -1,0 +1,283 @@
+/* kqchan-probe: what a knote backed by darlingserver reports when its source or its channel goes away.
+ * Cases: a destroyed port gives one EV_EOF event (XNU knote_vanish); re-adding a knote with an event pending keeps the
+ * event and the kqueue usable; re-adding a process knote keeps its subscription; a channel closed under a live server
+ * neither fails kevent64 nor spins, and the port can be registered again.
+ * With PROBE_SERVER_KILL set (guest-probe.sh passes it on): instead of the cases, a child waits for a reply that will
+ * never come and the parent waits on a knote, then the probe asks for its server to be killed; both have to end by
+ * themselves.
+ * Prints "PROBE case ..." lines and a final "PROBE-OK ..." or "PROBE-FAIL ..." line. No Mach headers: the few
+ * prototypes are declared here (all exported by libSystem). */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <errno.h>
+#include <pthread.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <time.h>
+#include <poll.h>
+#include <sys/time.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+
+typedef unsigned int mp_t;
+extern mp_t mach_task_self_;
+extern int mach_port_allocate(mp_t, int, mp_t *);
+extern int mach_port_insert_right(mp_t, mp_t, mp_t, int);
+extern int mach_port_mod_refs(mp_t, mp_t, int, int);
+extern int mach_msg(void *, int, unsigned, unsigned, mp_t, unsigned, mp_t);
+struct kev64 { uint64_t ident; int16_t filter; uint16_t flags; uint32_t fflags; int64_t data; uint64_t udata; uint64_t ext[2]; };
+extern int kevent64(int, const struct kev64 *, int, struct kev64 *, int, unsigned, const struct timespec *);
+extern int kqueue(void);
+extern int shutdown(int, int);
+#define EVFILT_PROC (-5)
+#define EVFILT_MACHPORT (-8)
+#define EV_ADD 0x1
+#define EV_VANISHED 0x200
+#define EV_ERROR 0x4000
+#define EV_EOF 0x8000
+#define NOTE_EXIT 0x80000000u
+#define MACH_SEND_MSG 1
+#define MACH_RCV_MSG 2
+#define FD_SCAN 4096
+
+struct message { unsigned bits, size; mp_t remote, local, voucher; int id; };
+
+static const char *current = "start";
+
+static void msleep(int ms) { poll(0, 0, ms); }
+
+static void *watchdog(void *arg)
+{
+	msleep((int)(long)arg * 1000);
+	printf("PROBE-FAIL kqchan hung in case %s\n", current);
+	fflush(stdout);
+	_exit(1);
+}
+
+static mp_t new_port(void)
+{
+	mp_t port = 0;
+	if (mach_port_allocate(mach_task_self_, 1 /* receive */, &port) != 0 ||
+	    mach_port_insert_right(mach_task_self_, port, port, 20 /* make send */) != 0) {
+		printf("PROBE-FAIL kqchan no port in case %s\n", current);
+		exit(1);
+	}
+	return port;
+}
+
+static int send_to(mp_t port)
+{
+	struct message m;
+	memset(&m, 0, sizeof m);
+	m.bits = 19 /* copy send */;
+	m.size = sizeof m;
+	m.remote = port;
+	return mach_msg(&m, MACH_SEND_MSG, sizeof m, 0, 0, 0, 0);
+}
+
+static int receive_from(mp_t port)
+{
+	char buffer[512];
+	memset(buffer, 0, sizeof buffer);
+	return mach_msg(buffer, MACH_RCV_MSG, 0, sizeof buffer, port, 0, 0);
+}
+
+static int change(int kq, uint64_t ident, int filter, unsigned fflags, uint64_t udata)
+{
+	struct kev64 kev;
+	struct timespec now = { 0, 0 };
+	memset(&kev, 0, sizeof kev);
+	kev.ident = ident;
+	kev.filter = filter;
+	kev.flags = EV_ADD;
+	kev.fflags = fflags;
+	kev.udata = udata;
+	return kevent64(kq, &kev, 1, NULL, 0, 0, &now);
+}
+
+static int wait_event(int kq, struct kev64 *out, int ms)
+{
+	struct timespec timeout = { ms / 1000, (ms % 1000) * 1000000L };
+	memset(out, 0, sizeof *out);
+	errno = 0;
+	return kevent64(kq, NULL, 0, out, 1, 0, &timeout);
+}
+
+static int report(const char *name, int ok, int n, const struct kev64 *out)
+{
+	printf("PROBE case %s %s n=%d errno=%d flags=0x%x fflags=0x%x udata=%llu\n", name, ok ? "ok" : "FAIL", n,
+	    errno, out->flags, out->fflags, (unsigned long long)out->udata);
+	fflush(stdout);
+	return ok;
+}
+
+static int case_vanish(void)
+{
+	struct kev64 out, after;
+	mp_t port = new_port();
+	int kq = kqueue();
+
+	memset(&out, 0, sizeof out);
+	if (change(kq, port, EVFILT_MACHPORT, 0, 1) != 0)
+		return report("vanish-add", 0, -1, &out);
+	mach_port_mod_refs(mach_task_self_, port, 1 /* receive */, -1);
+	int n = wait_event(kq, &out, 3000);
+	int ok = report("vanish", n == 1 && (out.flags & EV_EOF) && !(out.flags & (EV_VANISHED | EV_ERROR)), n, &out);
+	n = wait_event(kq, &after, 200);
+	ok &= report("vanish-once", n == 0, n, &after);
+	close(kq);
+	return ok;
+}
+
+static int case_add_pending(void)
+{
+	struct kev64 out;
+	mp_t port = new_port();
+	int kq = kqueue();
+
+	memset(&out, 0, sizeof out);
+	if (change(kq, port, EVFILT_MACHPORT, 0, 1) != 0 || send_to(port) != 0)
+		return report("pending-setup", 0, -1, &out);
+	msleep(300); // the notification is now queued on the channel
+	errno = 0;
+	int n = change(kq, port, EVFILT_MACHPORT, 0, 2);
+	int ok = report("pending-add-again", n == 0, n, &out);
+	n = wait_event(kq, &out, 3000);
+	ok &= report("pending-event", n == 1 && out.udata == 2 && !(out.flags & EV_ERROR), n, &out);
+	receive_from(port);
+	n = wait_event(kq, &out, 200);
+	ok &= report("pending-drained", n == 0, n, &out);
+	// the server must still announce what arrives later
+	send_to(port);
+	n = wait_event(kq, &out, 3000);
+	ok &= report("pending-next", n == 1 && out.udata == 2 && !(out.flags & EV_ERROR), n, &out);
+	close(kq);
+	return ok;
+}
+
+static int case_add_process(void)
+{
+	struct kev64 out;
+	int go[2], status = 0;
+	int kq = kqueue();
+
+	memset(&out, 0, sizeof out);
+	if (pipe(go) != 0)
+		return report("process-pipe", 0, -1, &out);
+	pid_t child = fork();
+	if (child == 0) {
+		char byte;
+		close(go[1]);
+		read(go[0], &byte, 1);
+		_exit(0);
+	}
+	close(go[0]);
+	int first = change(kq, child, EVFILT_PROC, NOTE_EXIT, 1);
+	int second = change(kq, child, EVFILT_PROC, NOTE_EXIT, 2);
+	write(go[1], "x", 1);
+	close(go[1]);
+	int n = wait_event(kq, &out, 5000);
+	int ok = report("process-add-again", first == 0 && second == 0 && n == 1 && (out.fflags & NOTE_EXIT) && out.udata == 2,
+	    n, &out);
+	waitpid(child, &status, 0);
+	close(kq);
+	return ok;
+}
+
+static long cpu_ms(void)
+{
+	struct rusage usage;
+	getrusage(RUSAGE_SELF, &usage);
+	return (usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) * 1000L +
+	    (usage.ru_utime.tv_usec + usage.ru_stime.tv_usec) / 1000;
+}
+
+static int case_channel_closed(void)
+{
+	static char open_before[FD_SCAN];
+	struct kev64 out;
+	mp_t port = new_port();
+	int kq = kqueue();
+	int closed = 0;
+
+	memset(&out, 0, sizeof out);
+	for (int fd = 0; fd < FD_SCAN; fd++)
+		open_before[fd] = fcntl(fd, F_GETFD) >= 0;
+	if (change(kq, port, EVFILT_MACHPORT, 0, 1) != 0)
+		return report("channel-add", 0, -1, &out);
+	// the descriptor that appeared is the channel
+	for (int fd = 0; fd < FD_SCAN; fd++)
+		if (!open_before[fd] && fcntl(fd, F_GETFD) >= 0 && shutdown(fd, 2) == 0)
+			closed++;
+	long before = cpu_ms();
+	int n = wait_event(kq, &out, 1000);
+	long spent = cpu_ms() - before;
+	printf("PROBE case channel-closed channels=%d cpu_ms=%ld\n", closed, spent);
+	int ok = report("channel-closed", closed == 1 && n == 0 && spent < 500, n, &out);
+	errno = 0;
+	int again = change(kq, port, EVFILT_MACHPORT, 0, 2);
+	send_to(port);
+	n = wait_event(kq, &out, 3000);
+	ok &= report("channel-reopened", again == 0 && n == 1 && !(out.flags & EV_ERROR), n, &out);
+	close(kq);
+	return ok;
+}
+
+static int departure(void)
+{
+	struct kev64 out;
+
+	current = "departure";
+	pid_t child = fork();
+	if (child == 0) {
+		receive_from(new_port()); // never answered: the thread sits in an RPC to the server
+		printf("PROBE departure child returned from the receive\n");
+		fflush(stdout);
+		pause();
+		_exit(1);
+	}
+	msleep(500);
+	int kq = kqueue();
+	if (change(kq, new_port(), EVFILT_MACHPORT, 0, 1) != 0) {
+		printf("PROBE-FAIL kqchan departure: no knote\n");
+		return 1;
+	}
+	printf("PROBE kill-server\n");
+	fflush(stdout);
+	for (int reports = 0;;) {
+		memset(&out, 0, sizeof out);
+		errno = 0;
+		int n = kevent64(kq, NULL, 0, &out, 1, 0, NULL);
+		if (reports++ < 5) {
+			report("departure-kevent", 0, n, &out);
+		} else {
+			msleep(100);
+		}
+	}
+}
+
+int main(void)
+{
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	if (getenv("PROBE_SERVER_KILL") != NULL)
+		return departure();
+
+	pthread_t guard;
+	pthread_create(&guard, NULL, watchdog, (void *)60L);
+
+	int passed = 0;
+	current = "vanish";
+	passed += case_vanish();
+	current = "pending";
+	passed += case_add_pending();
+	current = "process";
+	passed += case_add_process();
+	current = "channel";
+	passed += case_channel_closed();
+
+	printf("%s kqchan %d/4 cases\n", passed == 4 ? "PROBE-OK" : "PROBE-FAIL", passed);
+	fflush(stdout);
+	return passed == 4 ? 0 : 1;
+}
