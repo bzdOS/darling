@@ -118,12 +118,6 @@ struct load_results mldr_load_results = {0};
 
 static uint32_t stack_size = 0;
 
-static const char* const skip_env_vars[] = {
-	"__mldr_bprefs=",
-	"__mldr_sockpath=",
-	"__mldr_lifetime_pipe",
-};
-
 // the signals the image before this one ignored, bit n-1 for Linux signal n
 static uint32_t inherited_sigign = 0;
 
@@ -138,6 +132,7 @@ int main(int argc, char** argv, char** envp)
 	int pushCount = 0;
 	char *filename, *p = NULL;
 	size_t arg_strings_total_size_after = 0;
+	char* orig_argv0 = NULL;
 	size_t orig_argv0_len = 0;
 	const char* orig_argv1 = NULL;
 
@@ -217,17 +212,20 @@ int main(int argc, char** argv, char** envp)
 
 	--mldr_load_results.argc;
 
-	orig_argv0_len = strlen(mldr_load_results.argv[0]) + 1;
+	orig_argv0 = mldr_load_results.argv[0];
+	orig_argv0_len = strlen(orig_argv0) + 1;
 	orig_argv1 = mldr_load_results.argv[1];
 
 	for (size_t i = 0; i < mldr_load_results.argc; ++i) {
-		mldr_load_results.argv[i] = mldr_load_results.argv[0] + arg_strings_total_size_after;
+		mldr_load_results.argv[i] = orig_argv0 + arg_strings_total_size_after;
 		arg_strings_total_size_after += strlen(mldr_load_results.argv[i + 1]) + 1;
 	}
 	mldr_load_results.argv[mldr_load_results.argc] = NULL;
 
-	memmove(mldr_load_results.argv[0], orig_argv1, arg_strings_total_size_after);
-	memset(mldr_load_results.argv[0] + arg_strings_total_size_after, 0, orig_argv0_len);
+	// argv[0] is NULL by now if there was nothing after mldr's own
+	if (arg_strings_total_size_after > 0)
+		memmove(orig_argv0, orig_argv1, arg_strings_total_size_after);
+	memset(orig_argv0 + arg_strings_total_size_after, 0, orig_argv0_len);
 
 	if (p == NULL) {
 		vchroot_unexpand_interpreter(&mldr_load_results);
@@ -250,21 +248,25 @@ int main(int argc, char** argv, char** envp)
 		if (
 			ENV_VAR_MATCHES("__mldr_bprefs=")   ||
 			ENV_VAR_MATCHES("__mldr_sockpath=") ||
+			ENV_VAR_MATCHES("__mldr_lifetime_pipe=") ||
 			ENV_VAR_MATCHES("__mldr_sigign=")
 		) {
 			size_t len_after = 0;
+			char* removed = mldr_load_results.envp[i];
 			const char* orig_envp_i_plus_one = mldr_load_results.envp[i + 1];
 
 			--mldr_load_results.envc;
 
 			for (size_t j = i; j < mldr_load_results.envc; ++j) {
-				mldr_load_results.envp[j] = mldr_load_results.envp[i] + len_after;
+				mldr_load_results.envp[j] = removed + len_after;
 				len_after += strlen(mldr_load_results.envp[j + 1]) + 1;
 			}
 			mldr_load_results.envp[mldr_load_results.envc] = NULL;
 
-			memmove(mldr_load_results.envp[i], orig_envp_i_plus_one, len_after);
-			memset(mldr_load_results.envp[i] + len_after, 0, len);
+			// envp[i] is NULL by now if this was the last variable
+			if (len_after > 0)
+				memmove(removed, orig_envp_i_plus_one, len_after);
+			memset(removed + len_after, 0, len);
 
 			// we have to check this index again because it now points to a different string
 			--i;
@@ -280,31 +282,8 @@ int main(int argc, char** argv, char** envp)
 		}
 	}
 
-	{
-		static const char objc_fork_safety[] = "OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES";
-		const size_t objc_name_len = sizeof("OBJC_DISABLE_INITIALIZE_FORK_SAFETY=") - 1;
-		size_t objc_idx = (size_t)-1;
-		for (size_t i = 0; i < mldr_load_results.envc; ++i) {
-			if (mldr_load_results.envp[i] &&
-			    strncmp(mldr_load_results.envp[i], "OBJC_DISABLE_INITIALIZE_FORK_SAFETY=", objc_name_len) == 0) {
-				objc_idx = i;
-				break;
-			}
-		}
-		if (objc_idx != (size_t)-1) {
-			mldr_load_results.envp[objc_idx] = (char*)objc_fork_safety;
-		} else {
-			char **new_envp = (char**)__builtin_alloca((mldr_load_results.envc + 2) * sizeof(char*));
-			size_t j = 0;
-			for (size_t i = 0; i < mldr_load_results.envc; ++i)
-				new_envp[j++] = mldr_load_results.envp[i];
-			new_envp[j++] = (char*)objc_fork_safety;
-			new_envp[j] = NULL;
-			mldr_load_results.envp = new_envp;
-			mldr_load_results.envc = j - 1;
-		}
-	}
-
+	// Nothing is forced here any more. The checks of a run count the guest's processes by this line, one for each image
+	// that starts, so its text stays until they know another one.
 	fprintf(stderr, "mldr: forced OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES pid=%ld\n", (long)getpid());
 
 	if (mldr_load_results._32on64)
