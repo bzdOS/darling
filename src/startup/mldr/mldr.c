@@ -819,6 +819,22 @@ out:
 	pthread_mutex_unlock(&bitmap->mutex);
 };
 
+/* START_MLDR_FD_IS_PRIVATE */
+/* descriptors mldr holds for itself sit at the top of the table; the guest's descriptor list leaves them out */
+bool __mldr_fd_is_private(int fd) {
+	bool is_private = false;
+
+	pthread_mutex_lock(&socket_bitmap.mutex);
+	if (socket_bitmap.highest >= 0 && fd <= socket_bitmap.highest) {
+		size_t index = socket_bitmap.highest - fd;
+		is_private = index < socket_bitmap.bit_length && (socket_bitmap.bits[index / 8] & (1 << (index % 8))) != 0;
+	}
+	pthread_mutex_unlock(&socket_bitmap.mutex);
+
+	return is_private;
+}
+/* END_MLDR_FD_IS_PRIVATE */
+
 #ifdef DARLING_FREEBSD
 /*
  * Which pid bound each RPC socket.

@@ -3100,6 +3100,10 @@ mldr_darling_mounts(long op, long target, struct mldr_darwin_statfs64 *out, long
 }
 /* END_MLDR_DARLING_MOUNTS */
 
+/* START_MLDR_DARLING_PROC_INCLUDE */
+#include "darling_procinfo.h" /* needs freebsd_raw_syscall */
+/* END_MLDR_DARLING_PROC_INCLUDE */
+
 static long
 dispatch_linux_syscall_host_errno(unsigned int linux_nr,
                        long a1, long a2, long a3,
@@ -4335,12 +4339,15 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         switch (a1) {
         case 1:  /* PR_SET_PDEATHSIG */
         case 4:  /* PR_SET_DUMPABLE */
-        case 15: /* PR_SET_NAME */
         case 29: /* PR_SET_TIMERSLACK */
         case 38: /* PR_SET_NO_NEW_PRIVS */
             return 0;
+        case 15: /* PR_SET_NAME */
+            return mldr_proc_set_thread_name((const char *)a2);
         case DARLING_PR_MOUNTS:
             return mldr_darling_mounts(a2, a3, (struct mldr_darwin_statfs64 *)a4, a5);
+        case DARLING_PR_PROC:
+            return mldr_darling_proc(a2, (int)a3, (uint64_t)a4, (void *)a5, a6);
         case 2:  /* PR_GET_PDEATHSIG: int *arg2 */
             if (a2 != 0) *(int *)a2 = 0;
             return 0;
