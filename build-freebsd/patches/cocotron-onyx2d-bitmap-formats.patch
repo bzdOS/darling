@@ -1,0 +1,486 @@
+diff --git a/Onyx2D/O2BitmapContext.m b/Onyx2D/O2BitmapContext.m
+index 4e80d692a..48177e7aa 100644
+--- a/Onyx2D/O2BitmapContext.m
++++ b/Onyx2D/O2BitmapContext.m
+@@ -63,6 +63,14 @@
+                                             colorSpace: colorSpace
+                                             bitmapInfo: bitmapInfo];
+ 
++    /* START_BITMAP_CONTEXT_NO_SURFACE */
++    /* a refused format gives no context at all, not one without pixels */
++    if (surface == nil) {
++        [self release];
++        return nil;
++    }
++    /* END_BITMAP_CONTEXT_NO_SURFACE */
++
+     [self initWithSurface: surface flipped: NO];
+     [surface release];
+     return self;
+@@ -106,93 +114,93 @@
+ void *O2BitmapContextGetData(O2ContextRef selfX) {
+     O2BitmapContextRef self = (O2BitmapContextRef) selfX;
+ 
++    if (self == NULL)
++        return NULL;
++
+     return [self->_surface pixelBytes];
+ }
+ 
+ size_t O2BitmapContextGetWidth(O2ContextRef selfX) {
+     O2BitmapContextRef self = (O2BitmapContextRef) selfX;
+ 
++    if (self == NULL)
++        return 0;
++
+     return O2ImageGetWidth(self->_surface);
+ }
+ 
+ size_t O2BitmapContextGetHeight(O2ContextRef selfX) {
+     O2BitmapContextRef self = (O2BitmapContextRef) selfX;
+ 
++    if (self == NULL)
++        return 0;
++
+     return O2ImageGetHeight(self->_surface);
+ }
+ 
+ size_t O2BitmapContextGetBitsPerComponent(O2ContextRef selfX) {
+     O2BitmapContextRef self = (O2BitmapContextRef) selfX;
+ 
++    if (self == NULL)
++        return 0;
++
+     return O2ImageGetBitsPerComponent(self->_surface);
+ }
+ 
+-size_t O2BitmapContextGetBitsPerPixel(O2ContextRef self) {
+-    size_t result = O2BitmapContextGetBitsPerComponent(self) *
+-                    O2ColorSpaceGetNumberOfComponents(
+-                            O2BitmapContextGetColorSpace(self));
+-
+-    switch (O2BitmapContextGetAlphaInfo(self)) {
+-
+-    case kO2ImageAlphaNone:
+-        break;
+-
+-    case kO2ImageAlphaPremultipliedLast:
+-        result += O2BitmapContextGetBitsPerComponent(self);
+-        break;
+-
+-    case kO2ImageAlphaPremultipliedFirst:
+-        result += O2BitmapContextGetBitsPerComponent(self);
+-        break;
+-
+-    case kO2ImageAlphaLast:
+-        result += O2BitmapContextGetBitsPerComponent(self);
+-        break;
+-
+-    case kO2ImageAlphaFirst:
+-        result += O2BitmapContextGetBitsPerComponent(self);
+-        break;
+-
+-    case kO2ImageAlphaNoneSkipLast:
+-        break;
+-
+-    case kO2ImageAlphaNoneSkipFirst:
+-        break;
++/* START_BITMAP_CONTEXT_PIXEL_SIZE */
++/* The surface knows it; counting components misses the unused byte. */
++size_t O2BitmapContextGetBitsPerPixel(O2ContextRef selfX) {
++    O2BitmapContextRef self = (O2BitmapContextRef) selfX;
+ 
+-    case kO2ImageAlphaOnly:
+-        break;
+-    }
++    if (self == NULL)
++        return 0;
+ 
+-    return result;
++    return O2ImageGetBitsPerPixel(self->_surface);
+ }
++/* END_BITMAP_CONTEXT_PIXEL_SIZE */
+ 
+ size_t O2BitmapContextGetBytesPerRow(O2ContextRef selfX) {
+     O2BitmapContextRef self = (O2BitmapContextRef) selfX;
+ 
++    if (self == NULL)
++        return 0;
++
+     return O2ImageGetBytesPerRow(self->_surface);
+ }
+ 
+ O2ColorSpaceRef O2BitmapContextGetColorSpace(O2ContextRef selfX) {
+     O2BitmapContextRef self = (O2BitmapContextRef) selfX;
+ 
++    if (self == NULL)
++        return NULL;
++
+     return O2ImageGetColorSpace(self->_surface);
+ }
+ 
+ O2ImageAlphaInfo O2BitmapContextGetAlphaInfo(O2ContextRef selfX) {
+     O2BitmapContextRef self = (O2BitmapContextRef) selfX;
+ 
++    if (self == NULL)
++        return kO2ImageAlphaNone;
++
+     return O2ImageGetAlphaInfo(self->_surface);
+ }
+ 
+ O2BitmapInfo O2BitmapContextGetBitmapInfo(O2ContextRef selfX) {
+     O2BitmapContextRef self = (O2BitmapContextRef) selfX;
+ 
++    if (self == NULL)
++        return 0;
++
+     return O2ImageGetBitmapInfo(self->_surface);
+ }
+ 
+ O2ImageRef O2BitmapContextCreateImage(O2ContextRef selfX) {
+     O2BitmapContextRef self = (O2BitmapContextRef) selfX;
+ 
++    if (self == NULL)
++        return NULL;
++
+     return O2SurfaceCreateImage(self->_surface);
+ }
+ 
+diff --git a/Onyx2D/O2Image.m b/Onyx2D/O2Image.m
+index 5db2cadb5..9e4a99f1b 100644
+--- a/Onyx2D/O2Image.m
++++ b/Onyx2D/O2Image.m
+@@ -147,12 +147,12 @@
+                 switch (bitmapInfo & kO2BitmapByteOrderMask) {
+                 case kO2BitmapByteOrder16Little:
+                 case kO2BitmapByteOrder32Little:
+-                    self->_read_argb8u = O2ImageRead_ABGR8888_to_argb8u;
++                    self->_read_argb8u = O2ImageRead_XBGR8888_to_argb8u;
+                     return YES;
+ 
+                 case kO2BitmapByteOrder16Big:
+                 case kO2BitmapByteOrder32Big:
+-                    self->_read_argb8u = O2ImageRead_RGBA8888_to_argb8u;
++                    self->_read_argb8u = O2ImageRead_RGBX8888_to_argb8u;
+                     return YES;
+                 }
+                 break;
+@@ -1064,7 +1064,11 @@
+     for (i = 0; i < length; i++) {
+         O2argb8u result;
+ 
+-        result.a = *scanline++;
++        /* START_IMAGE_SKIP_ALPHA */
++        /* the first byte is unused: it is not an alpha */
++        result.a = 255;
++        scanline++;
++        /* END_IMAGE_SKIP_ALPHA */
+         result.r = *scanline++;
+         result.g = *scanline++;
+         result.b = *scanline++;
+@@ -1073,6 +1077,58 @@
+     return NULL;
+ }
+ 
++/* START_IMAGE_SKIP_LAST_READERS */
++/* The unused byte of these formats is not an alpha: the pixels are opaque
++   whatever it holds. */
++O2argb8u *O2ImageRead_XBGR8888_to_argb8u(O2Image *self, int x, int y,
++                                         O2argb8u *span, int length)
++{
++    const uint8_t *scanline = scanlineAtY(self, y);
++    int i;
++
++    if (scanline == NULL)
++        return NULL;
++
++    scanline += x * 4;
++
++    for (i = 0; i < length; i++) {
++        O2argb8u result;
++
++        result.a = 255;
++        scanline++;
++        result.b = *scanline++;
++        result.g = *scanline++;
++        result.r = *scanline++;
++        *span++ = result;
++    }
++    return NULL;
++}
++
++O2argb8u *O2ImageRead_RGBX8888_to_argb8u(O2Image *self, int x, int y,
++                                         O2argb8u *span, int length)
++{
++    const uint8_t *scanline = scanlineAtY(self, y);
++    int i;
++
++    if (scanline == NULL)
++        return NULL;
++
++    scanline += x * 4;
++
++    for (i = 0; i < length; i++) {
++        O2argb8u result;
++
++        result.r = *scanline++;
++        result.g = *scanline++;
++        result.b = *scanline++;
++        result.a = 255;
++        scanline++;
++        *span++ = result;
++    }
++    return NULL;
++}
++/* END_IMAGE_SKIP_LAST_READERS */
++
+ // kO2BitmapByteOrder16Little|kO2ImageAlphaNoneSkipFirst
+ O2argb8u *O2ImageRead_G3B5X1R5G2_to_argb8u(O2Image *self, int x, int y,
+                                            O2argb8u *span, int length)
+diff --git a/Onyx2D/O2Surface.m b/Onyx2D/O2Surface.m
+index e96a03a3e..9fb8cfddf 100644
+--- a/Onyx2D/O2Surface.m
++++ b/Onyx2D/O2Surface.m
+@@ -294,6 +294,78 @@
+     }
+ }
+ 
++/* START_SURFACE_SKIP_ALPHA_WRITERS */
++/* The unused byte is written full, so that whoever takes it for alpha sees an
++   opaque pixel. */
++static void O2SurfaceWrite_argb8u_to_BGRX8888(O2Surface *self, int x, int y,
++                                              O2argb8u *span, int length)
++{
++    uint8_t *scanline = self->_pixelBytes + y * self->_bytesPerRow;
++    int i;
++
++    scanline += x * 4;
++    for (i = 0; i < length; i++) {
++        O2argb8u rgba = *span++;
++
++        *scanline++ = rgba.b;
++        *scanline++ = rgba.g;
++        *scanline++ = rgba.r;
++        *scanline++ = 0xFF;
++    }
++}
++
++static void O2SurfaceWrite_argb8u_to_XRGB8888(O2Surface *self, int x, int y,
++                                              O2argb8u *span, int length)
++{
++    uint8_t *scanline = self->_pixelBytes + y * self->_bytesPerRow;
++    int i;
++
++    scanline += x * 4;
++    for (i = 0; i < length; i++) {
++        O2argb8u rgba = *span++;
++
++        *scanline++ = 0xFF;
++        *scanline++ = rgba.r;
++        *scanline++ = rgba.g;
++        *scanline++ = rgba.b;
++    }
++}
++
++static void O2SurfaceWrite_argb8u_to_XBGR8888(O2Surface *self, int x, int y,
++                                              O2argb8u *span, int length)
++{
++    uint8_t *scanline = self->_pixelBytes + y * self->_bytesPerRow;
++    int i;
++
++    scanline += x * 4;
++    for (i = 0; i < length; i++) {
++        O2argb8u rgba = *span++;
++
++        *scanline++ = 0xFF;
++        *scanline++ = rgba.b;
++        *scanline++ = rgba.g;
++        *scanline++ = rgba.r;
++    }
++}
++
++static void O2SurfaceWrite_argb8u_to_RGBX8888(O2Surface *self, int x, int y,
++                                              O2argb8u *span, int length)
++{
++    uint8_t *scanline = self->_pixelBytes + y * self->_bytesPerRow;
++    int i;
++
++    scanline += x * 4;
++    for (i = 0; i < length; i++) {
++        O2argb8u rgba = *span++;
++
++        *scanline++ = rgba.r;
++        *scanline++ = rgba.g;
++        *scanline++ = rgba.b;
++        *scanline++ = 0xFF;
++    }
++}
++/* END_SURFACE_SKIP_ALPHA_WRITERS */
++
+ static void O2SurfaceWrite_argb32f_to_RGBA4444(O2Surface *self, int x, int y,
+                                                O2argb32f *span, int length)
+ {
+@@ -374,6 +446,53 @@
+     self->_writeargb8u(self, x, y, span8888, length);
+ }
+ 
++/* START_SURFACE_BYTE_ADAPTER */
++/* Blending in the common modes writes bytes; a format with only a float writer
++   converts for it. */
++static void O2SurfaceWrite_argb8u_to_argb32f_to_ANY(O2Surface *self, int x,
++                                                    int y, O2argb8u *span,
++                                                    int length)
++{
++    O2argb32f spanf[length];
++    int i;
++
++    for (i = 0; i < length; i++) {
++        O2argb8u rgba = *span++;
++
++        spanf[i] = O2argb32fInit(
++                O2Float32FromByte(rgba.r), O2Float32FromByte(rgba.g),
++                O2Float32FromByte(rgba.b), O2Float32FromByte(rgba.a));
++    }
++    self->_writeargb32f(self, x, y, spanf, length);
++}
++/* END_SURFACE_BYTE_ADAPTER */
++
++/* START_SURFACE_PIXEL_SIZE */
++/* The pixel size follows from the format. Zero means that no reader or writer
++   here handles it. */
++static size_t bitsPerPixelForParameters(size_t bitsPerComponent,
++                                        O2ColorSpaceRef colorSpace,
++                                        O2BitmapInfo bitmapInfo)
++{
++    if (bitsPerComponent != 8 || colorSpace == nil)
++        return 0;
++
++    switch ([colorSpace type]) {
++    case kO2ColorSpaceModelRGB:
++    case kO2ColorSpaceModelCMYK:
++        return 32;
++
++    case kO2ColorSpaceModelMonochrome:
++        if ((bitmapInfo & kO2BitmapAlphaInfoMask) != kO2ImageAlphaNone)
++            return 0;
++        return 8;
++
++    default:
++        return 0;
++    }
++}
++/* END_SURFACE_PIXEL_SIZE */
++
+ static BOOL initFunctionsForParameters(O2Surface *self, size_t bitsPerComponent,
+                                        size_t bitsPerPixel,
+                                        O2ColorSpaceRef colorSpace,
+@@ -457,11 +576,37 @@
+                 case kO2ImageAlphaFirst:
+                     break;
+ 
++                /* START_SURFACE_SKIP_ALPHA */
+                 case kO2ImageAlphaNoneSkipLast:
++                    switch (bitmapInfo & kO2BitmapByteOrderMask) {
++                    case kO2BitmapByteOrderDefault:
++                    case kO2BitmapByteOrder16Little:
++                    case kO2BitmapByteOrder32Little:
++                        self->_writeargb8u = O2SurfaceWrite_argb8u_to_XBGR8888;
++                        return YES;
++
++                    case kO2BitmapByteOrder16Big:
++                    case kO2BitmapByteOrder32Big:
++                        self->_writeargb8u = O2SurfaceWrite_argb8u_to_RGBX8888;
++                        return YES;
++                    }
+                     break;
+ 
+                 case kO2ImageAlphaNoneSkipFirst:
++                    switch (bitmapInfo & kO2BitmapByteOrderMask) {
++                    case kO2BitmapByteOrderDefault:
++                    case kO2BitmapByteOrder16Little:
++                    case kO2BitmapByteOrder32Little:
++                        self->_writeargb8u = O2SurfaceWrite_argb8u_to_BGRX8888;
++                        return YES;
++
++                    case kO2BitmapByteOrder16Big:
++                    case kO2BitmapByteOrder32Big:
++                        self->_writeargb8u = O2SurfaceWrite_argb8u_to_XRGB8888;
++                        return YES;
++                    }
+                     break;
++                /* END_SURFACE_SKIP_ALPHA */
+                 }
+             } else if ([colorSpace type] == kO2ColorSpaceModelCMYK) {
+                 switch (bitmapInfo & kO2BitmapByteOrderMask) {
+@@ -537,7 +682,30 @@
+               bitmapInfo: (O2BitmapInfo) bitmapInfo
+ {
+     O2DataProvider *provider;
+-    int bitsPerPixel = 32;
++
++    /* first, because every way out of here goes through dealloc */
++    pthread_mutex_init(&_lock, NULL);
++
++    /* START_SURFACE_REFUSE_FORMAT */
++    size_t bitsPerPixel = bitsPerPixelForParameters(bitsPerComponent,
++                                                    colorSpace, bitmapInfo);
++
++    if (bitsPerPixel == 0) {
++        NSLog(@"O2Surface: unsupported bitmap format: bpc=%zu, "
++              @"bitmapInfo=0x%X, color model=%d",
++              bitsPerComponent, (unsigned) bitmapInfo,
++              colorSpace == nil ? -1 : (int) [colorSpace type]);
++        [self release];
++        return nil;
++    }
++    /* a caller's buffer with rows too short for its pixels would be overrun */
++    if (bytes != NULL && bytesPerRow < (width * bitsPerPixel) / 8) {
++        NSLog(@"O2Surface: %zu bytes per row is too few for width=%zu, bpp=%zu",
++              bytesPerRow, width, bitsPerPixel);
++        [self release];
++        return nil;
++    }
++    /* END_SURFACE_REFUSE_FORMAT */
+ 
+     if (bytes != NULL) {
+         provider = [[[O2DataProvider alloc] initWithBytes: bytes
+@@ -579,12 +747,21 @@
+     if ([provider isDirectAccess])
+         _pixelBytes = (void *) [provider bytes];
+ 
++    /* START_SURFACE_REFUSE_WRITER */
+     if (!initFunctionsForParameters(self, bitsPerComponent, _bitsPerPixel,
+-                                    colorSpace, bitmapInfo))
+-        NSLog(@"O2Surface -init error, return");
++                                    colorSpace, bitmapInfo)) {
++        NSLog(@"O2Surface: no pixel writer for bpc=%zu, bpp=%zu, "
++              @"bitmapInfo=0x%X, color model=%d",
++              bitsPerComponent, _bitsPerPixel, (unsigned) bitmapInfo,
++              (int) [colorSpace type]);
++        [self release];
++        return nil;
++    }
++    if (_writeargb8u == NULL)
++        _writeargb8u = O2SurfaceWrite_argb8u_to_argb32f_to_ANY;
++    /* END_SURFACE_REFUSE_WRITER */
+ 
+     _clampExternalPixels = NO; // only set to yes if premultiplied
+-    pthread_mutex_init(&_lock, NULL);
+     return self;
+ }
+ 
+diff --git a/Onyx2D/include/Onyx2D/O2Image.h b/Onyx2D/include/Onyx2D/O2Image.h
+index d3f15755c..dcb44cca2 100644
+--- a/Onyx2D/include/Onyx2D/O2Image.h
++++ b/Onyx2D/include/Onyx2D/O2Image.h
+@@ -255,6 +255,10 @@
+                                          O2argb8u *span, int length);
+ O2argb8u *O2ImageRead_XRGB8888_to_argb8u(O2Image *self, int x, int y,
+                                          O2argb8u *span, int length);
++O2argb8u *O2ImageRead_XBGR8888_to_argb8u(O2Image *self, int x, int y,
++                                         O2argb8u *span, int length);
++O2argb8u *O2ImageRead_RGBX8888_to_argb8u(O2Image *self, int x, int y,
++                                         O2argb8u *span, int length);
+ O2argb8u *O2ImageRead_G3B5X1R5G2_to_argb8u(O2Image *self, int x, int y,
+                                            O2argb8u *span, int length);
+ O2argb8u *O2ImageRead_RGBA4444_to_argb8u(O2Image *self, int x, int y,

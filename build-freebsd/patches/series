@@ -394,3 +394,5 @@ xnu xnu-emulation-hw-optional.patch
 xnu xnu-emulation-hw-cpufrequency.patch
 # cocotron-coregraphics-rect-geometry.patch: transformed rectangles came back unchanged.
 cocotron cocotron-coregraphics-rect-geometry.patch
+# cocotron-onyx2d-bitmap-formats.patch: bitmaps with an unused alpha byte could not be drawn into.
+cocotron cocotron-onyx2d-bitmap-formats.patch
