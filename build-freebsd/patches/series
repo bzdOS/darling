@@ -377,3 +377,6 @@ xnu xnu-emulation-signal-fatal-default-taken-back.patch
 # xnu-emulation-signal-default-unblocked.patch: a signal with default action delivered under sigsuspend() was resent
 # and then left pending by the mask from before the call, so it never ended the process.
 xnu xnu-emulation-signal-default-unblocked.patch
+# xnu-emulation-signal-continue-handler.patch: the signal handler dropped SIGCONT before looking at what the
+# application had set, so its handler was never called.
+xnu xnu-emulation-signal-continue-handler.patch

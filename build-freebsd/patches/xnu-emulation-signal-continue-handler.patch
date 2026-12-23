@@ -1,0 +1,42 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+index 0fa262c..215d59d 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -427,9 +427,6 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
+ 	kern_printf("sigexc_handler(%d, %p, %p)\n", linux_signum, info, ctxt);
+ 
+ 
+-	if (linux_signum == LINUX_SIGCONT)
+-		goto out;
+-
+ 	int bsd_signum = signum_linux_to_bsd(linux_signum);
+ 	if (bsd_signum <= 0)
+ 	{
+@@ -437,6 +434,19 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
+ 		goto out;
+ 	}
+ 
++// START_SIGEXC_CONT_NOT_REPORTED
++	// The server, and through it a tracer, is not told of SIGCONT: it is what resumes a process, and a report would
++	// stop it again. The action the application set applies all the same, except to the resume by the tracer itself:
++	// PT_CONTINUE sends SIGCONT here, which on macOS is no signal for the application.
++	if (linux_signum == LINUX_SIGCONT)
++	{
++		int32_t tracer = 0;
++		if (dserver_rpc_get_tracer(&tracer) == 0 && tracer != 0 && info->si_pid == tracer)
++			goto out;
++		goto forward;
++	}
++// END_SIGEXC_CONT_NOT_REPORTED
++
+ #ifdef __x86_64__
+ 	kern_printf("sigexc: have RIP 0x%llx\n", ctxt->uc_mcontext.gregs.rip);
+ #endif
+@@ -485,6 +495,7 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
+ 
+ 	linux_signum = signum_bsd_to_linux(bsd_signum);
+ 
++forward:
+ 	if (sig_handlers[linux_signum] != SIG_IGN)
+ 	{
+ 		if (sig_handlers[linux_signum])
