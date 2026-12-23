@@ -541,3 +541,5 @@ cocotron cocotron-quartzcore-frame-trace.patch
 # mmap call sent without its refused descriptor announced one, on which the client aborts. Checked by message-selftest.
 # Applies after darlingserver-message-control-and-send-errors.patch.
 darlingserver darlingserver-peer-closed-sockets.patch
+# darlingserver-dead-thread-unwind.patch: a thread that dies while it is parked never ran again, so it kept its task and the dead process kept every port right (no dead name, no no-senders, sends still succeeded); its death now ends the wait as XNU's thread_terminate() does, and the thread is released when it reaches its return point; on the way it finishes an exchange with a client already under way, starts no other and reaches no guest memory, which after exec() is another image
+darlingserver darlingserver-dead-thread-unwind.patch

@@ -1,0 +1,597 @@
+diff --git a/duct-tape/include/darlingserver/duct-tape.h b/duct-tape/include/darlingserver/duct-tape.h
+--- a/duct-tape/include/darlingserver/duct-tape.h
++++ b/duct-tape/include/darlingserver/duct-tape.h
+@@ -91,6 +91,8 @@
+ void dtape_thread_sigexc_exit(dtape_thread_t* thread);
+ void dtape_thread_sigexc_enter2(dtape_thread_t* thread);
+ void dtape_thread_dying(dtape_thread_t* thread);
++// wakes whoever waits for this thread to park (thread_suspend): a dead thread never will. Needs a microthread
++void dtape_thread_end_suspend_waits(dtape_thread_t* thread);
+ // true while a suspend is requested and the thread has not parked yet (its suspend signal may have been lost)
+ bool dtape_thread_suspend_unacked(dtape_thread_t* thread);
+ 
+@@ -116,6 +118,7 @@
+ 
+ void dtape_semaphore_up(dtape_semaphore_t* semaphore);
+ dtape_semaphore_wait_result_t dtape_semaphore_down(dtape_semaphore_t* semaphore);
++dtape_semaphore_wait_result_t dtape_semaphore_down_handshake(dtape_semaphore_t* semaphore);
+ bool dtape_semaphore_down_simple(dtape_semaphore_t* semaphore);
+ 
+ uint64_t dtape_debug_task_port_count(dtape_task_t* task);
+diff --git a/duct-tape/internal-include/darlingserver/duct-tape/thread.h b/duct-tape/internal-include/darlingserver/duct-tape/thread.h
+--- a/duct-tape/internal-include/darlingserver/duct-tape/thread.h
++++ b/duct-tape/internal-include/darlingserver/duct-tape/thread.h
+@@ -55,6 +55,12 @@
+ 	int (*uu_continuation)(int);
+ 	const char* uu_wmesg;
+ 
++	/* START_THREAD_HANDSHAKE_WAITS */
++	// set by dtape_semaphore_down_handshake for the one wait it starts, which is not refused for the thread's being
++	// dead. thread_mark_wait_locked takes it, so nothing started later, a signal handler's frame included, has it
++	bool handshake_wait;
++	/* END_THREAD_HANDSHAKE_WAITS */
++
+ 	struct thread xnu_thread;
+ };
+ 
+diff --git a/duct-tape/src/semaphore.c b/duct-tape/src/semaphore.c
+--- a/duct-tape/src/semaphore.c
++++ b/duct-tape/src/semaphore.c
+@@ -1,5 +1,6 @@
+ #include <darlingserver/duct-tape/semaphore.h>
+ #include <darlingserver/duct-tape/task.h>
++#include <darlingserver/duct-tape/thread.h>
+ #include <darlingserver/duct-tape/log.h>
+ 
+ #include <mach/semaphore.h>
+@@ -52,6 +53,25 @@
+ 	}
+ };
+ 
++/* START_SEMAPHORE_DOWN_HANDSHAKE */
++/* contract:
++ *   in:  semaphore - its token is a step of an exchange with a client that is under way; a microthread
++ *   out: as dtape_semaphore_down. The death of the waiting thread interrupts the wait it is parked in, so that the
++ *        caller looks again at what it waits for, but does not refuse the next one
++ *   why: a dead thread starts no interruptible wait (thread_mark_wait_locked). A caller that repeats the wait until
++ *        the other side answers would spin, and one that gave up would leave the client half way through the exchange,
++ *        for the next exchange to trip over
++ */
++dtape_semaphore_wait_result_t dtape_semaphore_down_handshake(dtape_semaphore_t* semaphore) {
++	dtape_thread_t* thread = dtape_thread_for_xnu_thread(current_thread());
++	thread->handshake_wait = true;
++	dtape_semaphore_wait_result_t result = dtape_semaphore_down(semaphore);
++	// a down that found a token started no wait
++	thread->handshake_wait = false;
++	return result;
++};
++/* END_SEMAPHORE_DOWN_HANDSHAKE */
++
+ bool dtape_semaphore_down_simple(dtape_semaphore_t* semaphore) {
+ 	switch (dtape_semaphore_down(semaphore)) {
+ 		case dtape_semaphore_wait_result_ok:
+diff --git a/duct-tape/src/thread.c b/duct-tape/src/thread.c
+--- a/duct-tape/src/thread.c
++++ b/duct-tape/src/thread.c
+@@ -70,6 +70,7 @@
+ 	/* START_THREAD_CREATE_LINK_INIT */
+ 	thread->mutex_link.queued = false;
+ 	/* END_THREAD_CREATE_LINK_INIT */
++	thread->handshake_wait = false;
+ 	thread->processing_signal = false;
+ 	thread->name = NULL;
+ 	thread->waiting_suspended = false;
+@@ -452,7 +453,10 @@
+ 		if (use_lock) {
+ 			libsimple_lock_lock(&dtape_suspend_lock);
+ 		}
+-		if (thread->xnu_thread.suspend_count <= 0) {
++		/* START_SUSPEND_WAIT_TERMINATED */
++		// a terminated thread does not stay stopped (see dtape_thread_dying)
++		if (thread->xnu_thread.suspend_count <= 0 || !thread->xnu_thread.active) {
++		/* END_SUSPEND_WAIT_TERMINATED */
+ 			if (use_lock) {
+ 				libsimple_lock_unlock(&dtape_suspend_lock);
+ 			}
+@@ -547,7 +551,7 @@
+ 		if (use_lock) {
+ 			libsimple_lock_lock(&dtape_suspend_lock);
+ 		}
+-		if (thread->xnu_thread.suspend_count <= 0) {
++		if (thread->xnu_thread.suspend_count <= 0 || !thread->xnu_thread.active) {
+ 			thread->suspend_signal_inflight = false;
+ 			if (use_lock) {
+ 				libsimple_lock_unlock(&dtape_suspend_lock);
+@@ -579,19 +583,47 @@
+ 	return parked;
+ };
+ 
++/* START_THREAD_DYING */
++/* contract:
++ *   in:  thread - its guest thread is gone; any context, a microthread or not
++ *   out: the thread is no longer active; the interruptible wait it is in ends with THREAD_INTERRUPTED and it starts no
++ *        other (thread_mark_wait_locked), those of dtape_semaphore_down_handshake apart; it does not stay stopped by
++ *        thread_suspend. A wait already ended by a waker
++ *        keeps its result (a message or a semaphore token handed over), an uninterruptible one and a duct-tape mutex or
++ *        condvar are left to their own wakeup
++ *   why: as XNU's thread_terminate(). TH_TERMINATE is not set here: clear_wait_internal() leaves a thread with it
++ *        parked, and a thread that never returns holds its task, so the port rights of a dead process stay alive
++ */
+ void dtape_thread_dying(dtape_thread_t* thread) {
+ 	thread_lock(&thread->xnu_thread);
+-	thread->xnu_thread.state &= ~(TH_UNINT | TH_WAIT);
+-	thread->xnu_thread.state |= TH_TERMINATE;
+-	thread->xnu_thread.wait_result = THREAD_INTERRUPTED;
+-	/* START_THREAD_DYING_WAIT_TIMER */
+-	// a terminating thread is never passed to thread_unblock() by clear_wait_internal()
+-	dtape_thread_cancel_wait_timer_locked(thread);
+-	/* END_THREAD_DYING_WAIT_TIMER */
+-	clear_wait_internal(&thread->xnu_thread, THREAD_INTERRUPTED);
++	thread->xnu_thread.active = false;
++	if (thread->xnu_thread.wait_result == THREAD_WAITING) {
++		// wakes it through thread_unblock(), which also cancels the wait timer
++		clear_wait_internal(&thread->xnu_thread, THREAD_INTERRUPTED);
++	}
+ 	thread_unlock(&thread->xnu_thread);
++
++	// a stopped thread is not on a waitq but in a loop of ours. The lock covers its check of `active` and its park
++	bool use_lock = dtape_suspend_lock_enabled();
++	if (use_lock) {
++		libsimple_lock_lock(&dtape_suspend_lock);
++	}
++	if (thread->waiting_suspended) {
++		dtape_hooks->thread_resume(thread->context);
++	}
++	if (use_lock) {
++		libsimple_lock_unlock(&dtape_suspend_lock);
++	}
+ };
+ 
++void dtape_thread_end_suspend_waits(dtape_thread_t* thread) {
++	// thread_wait() reads `active` under this mutex: taking it puts the signal behind that check
++	dtape_mutex_lock(&thread->suspension_mutex);
++	dtape_mutex_unlock(&thread->suspension_mutex);
++	dtape_condvar_signal(&thread->suspension_condvar, SIZE_MAX);
++};
++/* END_THREAD_DYING */
++
+ bool dtape_thread_suspend_unacked(dtape_thread_t* thread) {
+ 	return thread->xnu_thread.suspend_count > 0 && !thread->waiting_suspended;
+ };
+@@ -737,10 +769,23 @@
+ 
+ wait_result_t thread_mark_wait_locked(thread_t thread, wait_interrupt_t interruptible_orig) {
+ 	dtape_stub_safe();
+-	thread->state = TH_WAIT;
+-	thread->wait_result = THREAD_WAITING;
+ 	thread->block_hint = thread->pending_block_hint;
+ 	thread->pending_block_hint = kThreadWaitNone;
++	/* START_MARK_WAIT_TERMINATED */
++	// a terminated thread starts no interruptible wait (see dtape_thread_dying), a handshake apart. TH_WAIT must not be
++	// left set from an earlier wait, or thread_block() parks a thread nobody is going to wake
++	bool uninterruptible = (interruptible_orig & TH_OPT_INTMASK) == THREAD_UNINT;
++	bool handshake = dtape_thread_for_xnu_thread(thread)->handshake_wait;
++	dtape_thread_for_xnu_thread(thread)->handshake_wait = false;
++	if (!thread->active && !uninterruptible && !handshake) {
++		thread->state = TH_RUN;
++		thread->wait_result = THREAD_INTERRUPTED;
++		return THREAD_INTERRUPTED;
++	}
++	// clear_wait_internal() refuses to interrupt a wait marked TH_UNINT
++	thread->state = uninterruptible ? (TH_WAIT | TH_UNINT) : TH_WAIT;
++	/* END_MARK_WAIT_TERMINATED */
++	thread->wait_result = THREAD_WAITING;
+ 	return THREAD_WAITING;
+ };
+ 
+@@ -1698,9 +1743,12 @@
+ void thread_wait(thread_t xthread, boolean_t until_not_runnable) {
+ 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
+ 	dtape_mutex_lock(&thread->suspension_mutex);
+-	while (!thread->waiting_suspended) {
++	/* START_THREAD_WAIT_TERMINATED */
++	// a thread that died never parks (see dtape_thread_end_suspend_waits)
++	while (!thread->waiting_suspended && thread->xnu_thread.active) {
+ 		dtape_condvar_wait(&thread->suspension_condvar, &thread->suspension_mutex);
+ 	}
++	/* END_THREAD_WAIT_TERMINATED */
+ 	dtape_mutex_unlock(&thread->suspension_mutex);
+ };
+ 
+diff --git a/internal-include/darlingserver/thread.hpp b/internal-include/darlingserver/thread.hpp
+--- a/internal-include/darlingserver/thread.hpp
++++ b/internal-include/darlingserver/thread.hpp
+@@ -175,6 +175,12 @@
+ 		void _sendSavedReplyLocked(Message&& reply);
+ 		/* END_UNANSWERED_EXITS */
+ 		bool _dead = false;
++		/* START_THREAD_DEATH_STATE */
++		// notifyDead() is done with the duct-taped context: from then on whoever finds the thread at rest releases it
++		bool _deathHandled = false;
++		// a kernel thread parked by its own terminate(): it is on no queue and never runs again
++		bool _selfTerminated = false;
++		/* END_THREAD_DEATH_STATE */
+ 		std::shared_ptr<Thread> _selfReference = nullptr;
+ 		// suspend-signal watchdog and latency records (darlingserver-sigwatchdog.patch)
+ 		// thread_suspended calls received (a suspend signal's handler reached the server); the watchdog compares it
+@@ -355,6 +361,13 @@
+ 		void notifyDead();
+ 		bool isDead() const;
+ 
++		/* START_DEAD_TOUCHES_NO_MEMORY */
++		/**
++		 * Whether the running microthread, or the thread it impersonates, is dead.
++		 */
++		static bool currentIsDead();
++		/* END_DEAD_TOUCHES_NO_MEMORY */
++
+ 		/**
+ 		 * @note Only to be used by direct XNU traps! (e.g. Mach IPC, psynch, etc.)
+ 		 */
+diff --git a/src/server.cpp b/src/server.cpp
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -394,13 +394,24 @@
+ 		DarlingServer::Thread::currentThread()->_bsdReturnValue = retval;
+ 	};
+ 
++	/* START_DEAD_TOUCHES_NO_MEMORY */
++	// duct-tape reaches guest memory through the hooks that ask this and no other way. see Thread::currentIsDead
+ 	static bool dtape_hook_task_read_memory(void* task_context, uintptr_t remote_address, void* local_buffer, size_t length) {
++		if (DarlingServer::Thread::currentIsDead()) {
++			return false;
++		}
++
+ 		return static_cast<DarlingServer::Process*>(task_context)->readMemory(remote_address, local_buffer, length);
+ 	};
+ 
+ 	static bool dtape_hook_task_write_memory(void* task_context, uintptr_t remote_address, const void* local_buffer, size_t length) {
++		if (DarlingServer::Thread::currentIsDead()) {
++			return false;
++		}
++
+ 		return static_cast<DarlingServer::Process*>(task_context)->writeMemory(remote_address, local_buffer, length);
+ 	};
++	/* END_DEAD_TOUCHES_NO_MEMORY */
+ 
+ 	static dtape_task_t* dtape_hook_task_lookup(int id, bool id_is_nsid, bool retain) {
+ 		auto& registry = DarlingServer::processRegistry();
+@@ -528,6 +539,10 @@
+ 	/* END_CPU_USAGE_HOOKS */
+ 
+ 	static uintptr_t dtape_hook_task_allocate_pages(void* task_context, size_t page_count, int protection, uintptr_t address_hint, dtape_memory_flags_t flags) {
++		if (DarlingServer::Thread::currentIsDead()) {
++			return 0;
++		}
++
+ 		try {
+ 			return static_cast<DarlingServer::Process*>(task_context)->allocatePages(page_count, protection, address_hint, flags & dtape_memory_flag_fixed, flags & dtape_memory_flag_overwrite);
+ 		} catch (const std::system_error& e) {
+@@ -537,6 +552,10 @@
+ 	};
+ 
+ 	static int dtape_hook_task_free_pages(void* task_context, uintptr_t address, size_t page_count) {
++		if (DarlingServer::Thread::currentIsDead()) {
++			return -1;
++		}
++
+ 		try {
+ 			static_cast<DarlingServer::Process*>(task_context)->freePages(address, page_count);
+ 			return 0;
+@@ -547,6 +566,10 @@
+ 	};
+ 
+ 	static uintptr_t dtape_hook_task_map_file(void* task_context, int fd, size_t page_count, int protection, uintptr_t address_hint, size_t page_offset, dtape_memory_flags_t flags) {
++		if (DarlingServer::Thread::currentIsDead()) {
++			return 0;
++		}
++
+ 		try {
+ 			return static_cast<DarlingServer::Process*>(task_context)->mapFile(fd, page_count, protection, address_hint, page_offset, flags & dtape_memory_flag_fixed, flags & dtape_memory_flag_overwrite);
+ 		} catch (const std::system_error& e) {
+@@ -564,6 +587,10 @@
+ 	};
+ 
+ 	static bool dtape_hook_task_change_protection(void* task_context, uintptr_t address, size_t page_count, int protection) {
++		if (DarlingServer::Thread::currentIsDead()) {
++			return false;
++		}
++
+ 		try {
+ 			static_cast<DarlingServer::Process*>(task_context)->changeProtection(address, page_count, protection);
+ 			return true;
+@@ -574,6 +601,10 @@
+ 	};
+ 
+ 	static bool dtape_hook_task_sync_memory(void* task_context, uintptr_t address, size_t size, int sync_flags) {
++		if (DarlingServer::Thread::currentIsDead()) {
++			return false;
++		}
++
+ 		try {
+ 			static_cast<DarlingServer::Process*>(task_context)->syncMemory(address, size, sync_flags);
+ 			return true;
+diff --git a/src/thread.cpp b/src/thread.cpp
+--- a/src/thread.cpp
++++ b/src/thread.cpp
+@@ -266,6 +266,15 @@
+ 		stackPool.free(_stack);
+ 	}
+ 
++	/* START_DEAD_INTERRUPT_STACKS */
++	// records of a thread that died inside a signal handler: the calls they hold are never come back to
++	for (auto& record : _interrupts) {
++		if (record.savedStack.isValid()) {
++			stackPool.free(record.savedStack);
++		}
++	}
++	/* END_DEAD_INTERRUPT_STACKS */
++
+ 	if (!_process) {
+ 		return;
+ 	}
+@@ -689,7 +698,7 @@
+ 		// _suspended, drops the lock and only then switches back to the top. A worker that picks the schedule up in that
+ 		// window used to return here and the wakeup was lost for good. Remember it instead; doneWorking (below) reschedules
+ 		// a suspended thread that has a pending wakeup.
+-		if (_suspended && !_dead && !_terminating) {
++		if (_suspended && !_terminating) {
+ 			_pendingWakeup = true;
+ 		}
+ 		// this is probably an error
+@@ -704,9 +713,8 @@
+ 		goto doneWorking;
+ 	}
+ 
+-	if (_dead && !_activeCall) {
+-		// should be impossible, since this should be handled in `notifyDead`, but just in case
+-		_terminating = true;
++	if (_dead && !_activeCall && !_suspended) {
++		// nothing left to run, and a call still pending has no client; doneWorking releases the thread
+ 		++dsdiag_dowork_dead;
+ 		microthreadLog.debug() << "DIAG doWork tid=" << _tid << " exit=dead-no-call" << microthreadLog.endLog;
+ 		goto doneWorking;
+@@ -749,6 +757,13 @@
+ 
+ 		_rwlock.lock();
+ 
++		/* START_DEAD_NO_NEW_CALL */
++		// the client is gone: a call that has not started never will, only the parked one is unwound
++		if (_dead) {
++			_pendingCall = nullptr;
++		}
++		/* END_DEAD_NO_NEW_CALL */
++
+ 		if (!_pendingCallOverride && _pendingCall && _pendingCall->number() == Call::Number::InterruptEnter) {
+ 			_interrupts.emplace_back();
+ 			/* START_INTERRUPT_SAVE_CONTEXT */
+@@ -852,12 +867,14 @@
+ 	if (_dead) {
+ 		threadLog.debug() << *this << ": dead thread returning. active call? " << (!!_activeCall ? "true" : "false") << " terminating? " << (_terminating ? "true" : "false") << threadLog.endLog;
+ 	}
+-	if (_dead && !_activeCall && !_terminating) {
+-		// this is the case when `notifyDead` notified us we were dead
+-		// but we had an active call and had to finish it first
++	/* START_DEAD_AT_REST_RELEASE */
++	// `notifyDead` found us running or parked and left the release to us: the thread has now reached its return point.
++	// Until `notifyDead` is done with the duct-taped context, the release stays with it
++	if (_dead && _deathHandled && !_activeCall && !_suspended && !_terminating) {
+ 		_terminating = true;
+ 		canRelease = true;
+ 	}
++	/* END_DEAD_AT_REST_RELEASE */
+ 	if (_terminating && !_dead) {
+ 		// this will not destroy our thread immediately;
+ 		// the worker thread invoker still holds a reference on us
+@@ -866,7 +883,7 @@
+ 	} else {
+ 		if (_pendingWakeup) {
+ 			_pendingWakeup = false;
+-			if (_suspended && !_dead && !_terminating) {
++			if (_suspended && !_terminating) {
+ 				// suspended with a continuation after a resume() that arrived before the suspend: wake it up again
+ 				++dsdiag_resume_flag_rescheduled;
+ 				Server::sharedInstance().scheduleThread(shared_from_this());
+@@ -1005,12 +1022,15 @@
+ 		std::unique_lock lock(_rwlock);
+ 		/* START_RESUME_REFUSE_DEAD */
+ 		/* contract:
+-		 *   in:  _dead - the thread was notified dead (notifyDead), so its wait queues are being torn down
+-		 *   out: no scheduling for a dead thread; the caller only removes the link it owns
++		 *   in:  _terminating - the thread never runs again: it is released or about to be (_scheduleRelease),
++		 *        or it is a kernel thread that terminated itself
++		 *   out: no scheduling for such a thread; the caller only removes the link it owns
+ 		 *   why: the link owner can die while a kernel microthread is parked on its link; resuming it
+-		 *        would schedule doWork on a thread whose duct-taped context may already be released
++		 *        would schedule doWork on a thread whose duct-taped context may already be released.
++		 *        A thread that is dead but still parked is not refused: it has to run to its return point, or
++		 *        it keeps its task, and with it every port right of a dead process, for good
+ 		 */
+-		if (_dead) {
++		if (_terminating) {
+ 			++dsdiag_resume_flag_dropped;
+ 			return;
+ 		}
+@@ -1018,8 +1038,8 @@
+ 		if (!_suspended) {
+ 			// The thread is running and has not suspended yet. Remember the wakeup (under the same lock that
+ 			// suspend() takes to set _suspended) so the upcoming suspend() does not park forever.
+-			// Only a thread that is running can be about to suspend; idle, dead or terminating threads get no flag.
+-			if (_running && !_dead && !_terminating) {
++			// Only a thread that is running can be about to suspend; idle or terminating threads get no flag.
++			if (_running && !_terminating) {
+ 				_pendingWakeup = true;
+ 				++dsdiag_resume_flag_set;
+ 			} else {
+@@ -1069,6 +1089,7 @@
+ 		// if it's the current thread, just suspend it;
+ 		// when we return to the "top" of the microthread,
+ 		// doWork() will see that it's terminating and clean up
++		_selfTerminated = true;
+ 		_rwlock.unlock();
+ 		suspend();
+ 		throw std::runtime_error("terminate() on current kernel thread returned");
+@@ -1123,12 +1144,20 @@
+ 	}
+ 
+ 	if (oldThread) {
++		bool died = false;
+ 		{
+ 			std::unique_lock lock(oldThread->_rwlock);
+ 			oldThread->_running = false;
+ 			oldThread->_undeferLocked(lock);
++			died = oldThread->_dead && !oldThread->_suspended;
+ 		}
+ 		oldThread->_runningCondvar.notify_all();
++		/* START_IMPERSONATE_DIED */
++		// notifyDead() does not release a thread that is taken: doWork() does it now
++		if (died) {
++			Server::sharedInstance().scheduleThread(oldThread);
++		}
++		/* END_IMPERSONATE_DIED */
+ 	}
+ };
+ 
+@@ -1445,8 +1474,8 @@
+ /* contract:
+  *   in:  semaphore - one of this thread's S2C semaphores; generation - _dtapeThread as it was when the caller started
+  *        on the S2C state; the caller is any microthread and holds no lock
+- *   out: ok - got the token; interrupted - a signal of the waiting microthread broke the wait, or this thread is dead;
+- *        error - exec has replaced the S2C state, or the wait keeps failing
++ *   out: ok - got the token; interrupted - a signal or the death of the waiting microthread broke the wait, or this
++ *        thread is dead; error - exec has replaced the S2C state, or the wait keeps failing
+  *   why: a wait that fails for any other reason took no token. Giving up then leaves the token that still comes to the
+  *        next call, which would not wait for the client, so wait again. exec gives the thread a new duct-taped thread
+  *        before it destroys the semaphores, which tells the two cases apart
+@@ -1464,7 +1493,8 @@
+ 			}
+ 			current = this->*semaphore;
+ 		}
+-		auto result = dtape_semaphore_down(current);
++		// the waiter may be dead: it still sees the exchange through, or the client is left half way
++		auto result = dtape_semaphore_down_handshake(current);
+ 		if (result != dtape_semaphore_wait_result_error) {
+ 			return result;
+ 		}
+@@ -1479,8 +1509,8 @@
+  *   in:  semaphore, generation - as for _s2cWait: the generation is the caller's, so after an exec nothing is taken
+  *        from the new semaphores, whose tokens nobody would give back
+  *   out: ok - got the token; interrupted - this thread is dead, no token; error - as for _s2cWait
+- *   why: a signal of the waiting microthread interrupts the wait, but the client's half of the handshake goes on;
+- *        leaving early would strand it, so only the death of the client thread ends the wait
++ *   why: a signal or the death of the waiting microthread interrupts the wait, but the client's half of the handshake
++ *        goes on; leaving early would strand it, so only the death of the client thread ends the wait
+  */
+ dtape_semaphore_wait_result_t DarlingServer::Thread::_s2cDown(dtape_semaphore_t* Thread::* semaphore, const dtape_thread_t* generation) {
+ 	while (true) {
+@@ -1700,6 +1730,14 @@
+ 	} slot{*this, generation};
+ 	// END_S2C_SLOT
+ 
++	// START_DEAD_STARTS_NO_EXCHANGE
++	// a thread that died waiting for the slot gives it back unused (see currentIsDead). an exchange already under way
++	// is not cut short: the client's half of it goes on
++	if (currentIsDead()) {
++		return std::nullopt;
++	}
++	// END_DEAD_STARTS_NO_EXCHANGE
++
+ 	s2cLog.debug() << *this << ": Going to perform S2C call" << s2cLog.endLog;
+ 
+ 	bool lateReplies = false;
+@@ -2170,8 +2208,6 @@
+ // END_JUMP_TO_RESUME
+ 
+ void DarlingServer::Thread::notifyDead() {
+-	bool canRelease = false;
+-
+ 	{
+ 		std::unique_lock lock(_rwlock);
+ 		if (_dead) {
+@@ -2180,34 +2216,41 @@
+ 
+ 		threadLog.info() << *this << ": thread dying" << threadLog.endLog;
+ 		_dead = true;
++	}
++
++	// keep ourselves alive until the duct-taped context is done
++	_selfReference = shared_from_this();
++
++	// ends the wait the thread is in, as XNU's thread_terminate() does: it runs on to its return point and doWork()
++	// releases it there. Releasing it in place would free what its stack and its queue links still use
++	dtape_thread_dying(_dtapeThread);
++
++	bool canRelease = false;
+ 
++	{
++		std::unique_lock lock(_rwlock);
+ 		/* START_NOTIFY_DEAD_KEEP_PARKED */
+ 		/* contract:
+-		 *   in:  _activeCall - the call the thread is running; _suspended - it is parked on a wait queue
+-		 *   out: released here only when the thread can never run again: no active call AND not parked;
+-		 *        a parked thread keeps its dtape context (and its queued link) until it returns on its own
++		 *   in:  _activeCall - the call the thread is running; _suspended - it is parked on a wait queue;
++		 *        _running - it is on a worker, or taken by an impersonator
++		 *   out: released here only when the thread can never run again: no active call, not parked and not
++		 *        running, or parked by its own terminate(). Any other thread keeps its dtape context (and its
++		 *        queued link) until it returns on its own
+ 		 *   why: interrupt-replay can leave a parked thread with _activeCall == nullptr; releasing it frees
+ 		 *        the dtape thread together with the link the queue still holds, and the unlock/signal that
+ 		 *        removes that link then works on freed memory (UAF)
+ 		 */
+-		if (!_activeCall && !_suspended) {
+-			// if we have no active call and we are not parked, we won't ever need to run again,
+-			// so set `_terminating` to make sure that doesn't happen
++		_deathHandled = true;
++		if (_selfTerminated || (!_activeCall && !_suspended && !_running)) {
++			// we won't ever need to run again, so set `_terminating` to make sure that doesn't happen
+ 			_terminating = true;
+ 			canRelease = true;
+ 		}
+ 		/* END_NOTIFY_DEAD_KEEP_PARKED */
+ 	}
+ 
+-	// keep ourselves alive until the duct-taped context is done
+-	_selfReference = shared_from_this();
+-
+-	dtape_thread_dying(_dtapeThread);
+-
+ 	if (canRelease) {
+ 		_scheduleRelease();
+-	} else {
+-		resume();
+ 	}
+ 
+ 	threadRegistry().unregisterEntry(shared_from_this());
+@@ -2218,6 +2261,23 @@
+ 	return _dead;
+ };
+ 
++/* START_DEAD_TOUCHES_NO_MEMORY */
++/* contract:
++ *   out: true - the running microthread, or the thread it impersonates, is dead
++ *   why: a dead thread runs on to end what it was doing, but after an exec the pid known for it names a new image,
++ *        which takes nothing from it. Asked by the hooks that reach guest memory (server.cpp) and by _s2cPerform
++ */
++bool DarlingServer::Thread::currentIsDead() {
++	auto thread = currentThread();
++	if (thread) {
++		if (auto impersonated = thread->impersonatingThread()) {
++			thread = impersonated;
++		}
++	}
++	return thread && thread->isDead();
++};
++/* END_DEAD_TOUCHES_NO_MEMORY */
++
+ void dsAckPushReply(int fd) {
+ 	// SIGPIPE blocked on this thread only (an SIG_IGN would be inherited by the guest processes the server spawns); a SIGPIPE raised by
+ 	// the write stays pending for this thread and is consumed with sigtimedwait before the mask is restored.
+@@ -2289,6 +2349,7 @@
+ 			dtape_semaphore_destroy(self->_s2cInterruptExitSemaphore);
+ 			self->_s2cInterruptExitSemaphore = nullptr;
+ 		}
++		dtape_thread_end_suspend_waits(self->_dtapeThread);
+ 		dtape_thread_release(self->_dtapeThread);
+ 		self->_dtapeThread = nullptr;
+ 	});
