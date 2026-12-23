@@ -1,0 +1,130 @@
+diff --git a/AppKit/NSView.m b/AppKit/NSView.m
+index 04693b7..f26e73a 100644
+--- a/AppKit/NSView.m
++++ b/AppKit/NSView.m
+@@ -19,6 +19,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ 
++#include <stdlib.h>
+ #import <AppKit/NSApplication.h>
+ #import <AppKit/NSClipView.h>
+ #import <AppKit/NSColor.h>
+@@ -2102,6 +2103,10 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+ - (void) _presentLayerTree {
+     _layerPresentScheduled = NO;
+ 
++    if (getenv("DARLING_FRAME_TRACE") != NULL)
++        NSLog(@"FRAME-TRACE present view %p visible %d software %d", self,
++              (int) [_window isVisible], (int) windowNeedsSoftwareLayers(_window));
++
+     if (![_window isVisible] || !windowNeedsSoftwareLayers(_window))
+         return;
+ 
+@@ -2114,6 +2119,9 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+ // The application changed a layer outside a display pass (new contents, new geometry): mark the
+ // region and let the normal display cycle repaint, composite and flush it.
+ - (void) _layerTreeDidChange {
++    if (getenv("DARLING_FRAME_TRACE") != NULL)
++        NSLog(@"FRAME-TRACE changed view %p latched %d ignored %d", self,
++              (int) _layerPresentScheduled, (int) ignoreLayerChanges);
+     if (ignoreLayerChanges || _layerPresentScheduled)
+         return;
+ 
+diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
+index d545120..d8bd853 100644
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -18,6 +18,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ 
++#include <stdlib.h>
+ #import <AppKit/NSApplication.h>
+ #import <AppKit/NSColor.h>
+ #import <AppKit/NSCursor.h>
+@@ -1926,6 +1927,8 @@ static BOOL _allowsAutomaticWindowTabbing;
+ 
+ - (void) flushWindow {
+     if (_flushDisabled > 0) {
++        if (getenv("DARLING_FRAME_TRACE") != NULL)
++            NSLog(@"FRAME-TRACE flush-deferred window %p depth %d", self, (int) _flushDisabled);
+         _flushNeeded = YES;
+         return;
+     }
+@@ -1949,6 +1952,10 @@ static BOOL _allowsAutomaticWindowTabbing;
+ }
+ 
+ - (void) displayIfNeeded {
++    if (getenv("DARLING_FRAME_TRACE") != NULL && [self isVisible] && [self viewsNeedDisplay])
++        NSLog(@"FRAME-TRACE display window %p miniaturized %d depth %d", self,
++              (int) [self isMiniaturized], (int) _flushDisabled);
++
+     if (![self isVisible] || [self isMiniaturized] ||
+         ![self viewsNeedDisplay]) {
+         return;
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index 0624823..b55f176 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -18,6 +18,7 @@
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE. */
+ 
++#include <stdlib.h>
+ #import "WaylandDisplay.h"
+ #import "WaylandWindow.h"
+ 
+@@ -625,8 +626,11 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+      *              -_acquireBackBufferForWidth:height:); issues
+      *              wl_surface_attach/damage_buffer/commit + a flush
+      */
+-    if (_context == nil)
++    if (_context == nil) {
++        if (getenv("DARLING_FRAME_TRACE") != NULL)
++            NSLog(@"FRAME-TRACE no-context window %p", self);
+         return;
++    }
+ 
+     O2ContextFlush(_context);
+ 
+@@ -662,6 +666,8 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+ 
+     memcpy(buf->shmData, srcBytes, srcLen);
+     buf->busy = YES;
++    if (getenv("DARLING_FRAME_TRACE") != NULL)
++        NSLog(@"FRAME-TRACE commit window %p %dx%d", self, width, height);
+ 
+     wl_surface_attach(_surface, buf->wlBuffer, 0, 0);
+     /* TODO: Cocotron's CGWindow base class only offers -dirtyRect: as an
+diff --git a/QuartzCore/CALayer.m b/QuartzCore/CALayer.m
+index d74953e..f32858d 100644
+--- a/QuartzCore/CALayer.m
++++ b/QuartzCore/CALayer.m
+@@ -1,6 +1,8 @@
+ #import <CoreGraphics/CoreGraphics.h>
+ #import <Foundation/NSDictionary.h>
+ #import <IOSurface/IOSurfaceRef.h>
++#import <Foundation/NSObjCRuntime.h>
++#include <stdlib.h>
+ #import <QuartzCore/CAAnimation.h>
+ #import <QuartzCore/CALayer.h>
+ #import <QuartzCore/CALayerContext.h>
+@@ -236,6 +238,8 @@ static CGAffineTransform affineTransform(CATransform3D t) {
+             return;
+         }
+     }
++    if (getenv("DARLING_FRAME_TRACE") != NULL)
++        NSLog(@"FRAME-TRACE unobserved layer %p contents %p", self, _contents);
+ }
+ 
+ // not retained: the observer clears it before it goes away
+@@ -483,6 +487,8 @@ static void autoresizeSpan(CGFloat *origin, CGFloat *size, CGFloat delta,
+ }
+ 
+ - (void) setContents: (id) value {
++    if (getenv("DARLING_FRAME_TRACE") != NULL)
++        NSLog(@"FRAME-TRACE contents layer %p object %p", self, value);
+     value = [value retain];
+     useSurfaceContents(value, YES);
+     useSurfaceContents(_contents, NO);

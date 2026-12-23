@@ -467,3 +467,5 @@ cocotron cocotron-onyx2d-font-data-and-queries.patch
 cocotron cocotron-coregraphics-font-data-and-glyph-positions.patch
 # getdirentries and getdirentries64 without room for one record are EINVAL, not the end of the directory
 xnu xnu-emulation-getdirentries-no-room.patch
+# cocotron-appkit-frame-trace.patch: diagnostic only, names the step where a layer change stops short of a commit.
+cocotron cocotron-appkit-frame-trace.patch
