@@ -30,7 +30,13 @@ int main(void)
         return 1;
     }
 
+    /* a class taken from the symbol table is not realized until its first message, and the runtime refuses to subclass it before that */
+    ((Class (*)(Class, SEL))send)(base, selector("class"));
     Class sub = make_pair(base, "ProbeBorderlessFrame", 0);
+    if (!sub) {
+        printf("PROBE-FAIL nextstep-frame no subclass of %s\n", name_of(base));
+        return 1;
+    }
     register_pair(sub);
 
     int is_view = 0;
