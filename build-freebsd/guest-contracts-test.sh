@@ -102,6 +102,10 @@ EOT
 probe quiet-probe <<'EOT'
 sleep 2
 EOT
+probe crashed-server-probe <<'EOT'
+echo "PROBE-OK crashed-server: all cases"
+echo "[launch] DSERVER-CRASH pid=1 signal=11 core"
+EOT
 probe broken-probe <<'EOT'
 FAKE-BROKEN
 EOT
@@ -140,6 +144,11 @@ ok-probe 10'
 ck mixed-verdict $?
 has "$T/out" "PROBE-DETAIL GUEST-CONTRACTS: fail-probe: PROBE-FAIL fail: 1 of 2 cases"; ck detail-of-a-failure $?
 has "$T/out" "PROBE-DETAIL GUEST-CONTRACTS: crash-probe: about to crash"; ck detail-of-no-verdict $?
+
+run_list 'ok-probe 10
+crashed-server-probe 10'
+[ "$rc" = 1 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT FAIL ok=2 fail=0 server:crash" ]; ck server-crash $?
+has "$T/out" "PROBE-DETAIL GUEST-CONTRACTS: server: [launch] DSERVER-CRASH pid=1 signal=11 core"; ck server-crash-detail $?
 
 run_list 'spawner-probe 10
 quiet-probe 10'

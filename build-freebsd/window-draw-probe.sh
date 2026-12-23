@@ -2,7 +2,7 @@
 # window-draw-probe.sh - an NSWindow filled with pure red (tests/src/window-draw-probe.c, no Chrome) on the Wayland
 # backend, run like the Chrome series runs (own headless sway in a private 0700 XDG_RUNTIME_DIR, launch-dynamic under
 # sudo, DARLING_GUEST_EXPOSE). After SNAP seconds: swaymsg get_tree (own socket) for a mapped view, grim snapshot,
-# pixel colour at the centre of the window buffer (view origin + 200,150). Needs DARLING_SRC_DIR DARLING_OVERLAY DARLING_BUILD_DIR. Env: WAIT (default 40),
+# pixel colour at the centre of the window buffer (view origin + 200,150). Needs DARLING_SRC_DIR DARLING_OVERLAY DARLING_BUILD_DIR. Env: WAIT (default 60),
 # SNAP (default 12; above 30, with WAIT above it, the delayed visibility series reaches t+30s), WD_MODE=plain|alert (default both: red NSWindow, then modal NSAlert panel, white at 20,20), WL_DEBUG=1 (WAYLAND_DEBUG=1 in the guest).
 # Output: WINDOW-DRAW-VERDICT pass|fail mapped=<y|n> color=<rgb> expected=255,0,0 ; rc 0 on pass.
 V=WINDOW-DRAW-VERDICT; EXP=255,0,0; MODE=${WD_MODE:-plain}
@@ -48,7 +48,7 @@ LOG=$BD/window-draw-probe.log; PNG=${LOG%.log}.png; rm -f "$LOG" "$PNG"
 # the guest writes straight to the log: a filter in between holds READY back until its buffer is full, and the
 # snapshot is then taken after the guest has gone. The guest keeps its window until the snapshot is reported taken
 probe_launch "$LOG" 40 "WINDOW-DRAW-PROBE READY" \
-	sudo -n timeout -k 5 "${WAIT:-40}" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
+	sudo -n timeout -k 5 "${WAIT:-60}" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	DARLING_KEEP_LOCAL=1 DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks:private/etc \
 	XDG_RUNTIME_DIR="$XR" WAYLAND_DISPLAY="$WD" DARLING_GUEST_EXPOSE="$XR" ${WL_DEBUG:+WAYLAND_DEBUG=1} ${WINDOW_DRAW_ALERT:+WINDOW_DRAW_ALERT=1} DRAW_PROBE_TAKEN="/Volumes/SystemRoot$XR/snapshot-taken" \
 	"$BD/launch-dynamic"

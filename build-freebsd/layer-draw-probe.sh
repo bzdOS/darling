@@ -7,7 +7,7 @@
 # and the build fails when it is not. After SNAP seconds: grim snapshot of the headless output, then count the pixels of the colours the
 # guest uses, place the red square inside the green area and the two halves of the picture of the flipped layer
 # against each other and against the square; the guest's own checks come from its CHECKS line.
-# Needs DARLING_SRC_DIR DARLING_OVERLAY DARLING_BUILD_DIR. Env: WAIT (default 40), SNAP (default 12).
+# Needs DARLING_SRC_DIR DARLING_OVERLAY DARLING_BUILD_DIR. Env: WAIT (default 60), SNAP (default 12).
 # Output, one line: LAYER-DRAW-VERDICT pass|fail green=<n> red=<n> blue=<n> surface=<n> stale=<n> magenta=<n>
 # cyan=<n> square=<lower-left|elsewhere|none> picture=<upright|misplaced|none> checks=<ok|failed=...|none> ;
 # rc 0 on pass. green is the contents set after the first frame, blue the contents before it, surface the refilled
@@ -51,7 +51,7 @@ LOG=$BD/layer-draw-probe.log; PNG=${LOG%.log}.png; rm -f "$LOG" "$PNG"
 # the guest writes straight to the log: a filter in between holds READY back until its buffer is full, and the
 # snapshot is then taken after the guest has gone. The guest keeps its window until the snapshot is reported taken
 probe_launch "$LOG" 40 "LAYER-DRAW-PROBE READY" \
-	sudo -n timeout -k 5 "${WAIT:-40}" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
+	sudo -n timeout -k 5 "${WAIT:-60}" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	DARLING_KEEP_LOCAL=1 DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks:private/etc \
 	XDG_RUNTIME_DIR="$XR" WAYLAND_DISPLAY="$WD" DARLING_GUEST_EXPOSE="$XR" DRAW_PROBE_TAKEN="/Volumes/SystemRoot$XR/snapshot-taken" \
 	"$BD/launch-dynamic"

@@ -92,10 +92,12 @@ fi
 
 # START_CONTRACT_VERDICT
 # Contract: a probe passes only when the log between its BEGIN and its END has its own PROBE-OK line and no PROBE-FAIL
-# line, and it ended with status 0. Every listed probe is reported, whatever happened to the others.
+# line, and it ended with status 0. Every listed probe is reported, whatever happened to the others. A server that
+# crashed fails the list even when every probe had its say before that.
 contracts_verdict() {
 	LC_ALL=C awk -v names="$NAMES" -v broken="$BROKEN" -v full_only="$FULL_ONLY" '
 	{ tail1 = tail2; tail2 = tail3; if (NF) tail3 = $0 }
+	$1 == "[launch]" && $2 == "DSERVER-CRASH" { crash = $0; next }
 	$1 == "CONTRACT-BEGIN" { cur = $2; began[cur] = 1; next }
 	$1 == "CONTRACT-END" { ended[$2] = $3; cur = ""; next }
 	cur != "" && NF {
@@ -129,6 +131,7 @@ contracts_verdict() {
 			if (tail2 != "") print say tail2
 			if (tail3 != "") print say tail3
 		}
+		if (crash != "") { bad = bad " server:crash"; print "PROBE-DETAIL GUEST-CONTRACTS: server: " crash }
 		left = full_only > 0 ? " full-only=" full_only : ""
 		if (n > 0 && bad == "") { print "GUEST-CONTRACTS-VERDICT pass ok=" good left; exit 0 }
 		print "GUEST-CONTRACTS-VERDICT FAIL ok=" (good + 0) " fail=" (n - good) bad left
@@ -182,6 +185,8 @@ probe_owned_kill
 echo "log=$LOG" >&2
 # the fixed-string filter goes first: an alternation over a log of this size takes minutes
 _line=$(grep -aF "${VERDICT}" "$LOG" | grep -a "^${VERDICT}-OK\|^${VERDICT}-FAIL\|^${VERDICT} pass\|^${VERDICT} fail" | head -1)
+_crash=$(grep -aF '[launch] DSERVER-CRASH ' "$LOG" | head -1)
+[ -z "$_crash" ] || { echo "${VERDICT}-FAIL ${NAME} the server crashed: ${_crash#\[launch\] } (verdict: ${_line:-none})"; exit 1; }
 echo "${_line:-${VERDICT}-FAIL ${NAME} no verdict: the probe died or hung}"
 case "$_line" in "${VERDICT}-OK"*|"${VERDICT} pass"*) exit 0;; esac
 exit 1

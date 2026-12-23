@@ -563,6 +563,27 @@ static void forward_signal(int sig) {
         kill(-g_guest_pid, sig);
 }
 
+/* START_REPORT_DSERVER_END */
+/*
+ * purpose:  Say how the server ended. A crash gets a line of its own: every verdict of a run whose server crashed
+ *           is a verdict about a broken server, whatever the guest printed.
+ * input:    st — status from waitpid(); known — 0 when somebody else reaped the server and st says nothing
+ */
+static void report_dserver_end(pid_t dserver_pid, int st, int known) {
+    if (!known)
+        fprintf(stderr, "[launch] DSERVER-EXIT pid=%d status unknown\n", (int)dserver_pid);
+    else if (WIFSIGNALED(st) && WTERMSIG(st) != SIGTERM && WTERMSIG(st) != SIGKILL)
+        fprintf(stderr, "[launch] DSERVER-CRASH pid=%d signal=%d%s\n", (int)dserver_pid, WTERMSIG(st),
+                WCOREDUMP(st) ? " core" : "");
+    else if (WIFSIGNALED(st))
+        fprintf(stderr, "[launch] DSERVER-EXIT pid=%d signal=%d\n", (int)dserver_pid, WTERMSIG(st));
+    else if (WEXITSTATUS(st) != 0)
+        fprintf(stderr, "[launch] DSERVER-EXIT pid=%d status=%d\n", (int)dserver_pid, WEXITSTATUS(st));
+    else
+        fprintf(stderr, "[launch] DSERVER-EXIT pid=%d graceful\n", (int)dserver_pid);
+}
+/* END_REPORT_DSERVER_END */
+
 /*
  * purpose:  Stop this launcher's own darlingserver after the guest is gone.
  * input:    dserver_pid — the server child forked by this launcher;
@@ -577,7 +598,7 @@ static void stop_dserver(pid_t dserver_pid, int lifetime_fd) {
     for (i = 0; i < 100; i++) {
         pid_t r = waitpid(dserver_pid, &st, WNOHANG);
         if (r == dserver_pid || (r < 0 && errno == ECHILD)) {
-            fprintf(stderr, "[launch] DSERVER-EXIT pid=%d graceful\n", (int)dserver_pid);
+            report_dserver_end(dserver_pid, st, r == dserver_pid);
             return;
         }
         usleep(100000);
@@ -585,7 +606,11 @@ static void stop_dserver(pid_t dserver_pid, int lifetime_fd) {
     fprintf(stderr, "[launch] DSERVER-EXIT pid=%d no exit on pipe close, SIGTERM\n", (int)dserver_pid);
     kill(dserver_pid, SIGTERM);
     for (i = 0; i < 50; i++) {
-        if (waitpid(dserver_pid, &st, WNOHANG) != 0) return;
+        pid_t r = waitpid(dserver_pid, &st, WNOHANG);
+        if (r != 0) {
+            report_dserver_end(dserver_pid, st, r == dserver_pid);
+            return;
+        }
         usleep(100000);
     }
     fprintf(stderr, "[launch] DSERVER-EXIT pid=%d SIGKILL\n", (int)dserver_pid);
