@@ -1,6 +1,6 @@
 --- a/src/call.cpp
 +++ b/src/call.cpp
-@@ -492,9 +492,15 @@
+@@ -492,9 +492,17 @@
  		code = -ESRCH;
  	}
  
@@ -11,8 +11,10 @@
 +	// A dead thread drops its replies, and this client waits for one: send it past the thread. The call is still the active
 +	// one of the thread and has to be taken off it here, for only then is the thread released. An exec keeps its thread:
 +	// its reply goes the usual way, or the next signal would find a call to come back to that is already over.
++	// The slot of the thread is what owns this call: hold it, or the reply below is sent from freed memory.
++	const auto self = shared_from_this();
 +	if (auto thread = _thread.lock(); thread && thread->isDead()) {
-+		thread->deactivateCall(shared_from_this());
++		thread->deactivateCall(self);
 +		_thread.reset();
 +	}
 +	/* END_CHECKOUT_LEAVES_THREAD */
