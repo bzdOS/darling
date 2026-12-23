@@ -42,7 +42,7 @@ static const char *face_alias(const char *name)
     static const char *const missing[] = {
         "Helvetica", "HelveticaNeue", "Arial", "ArialMT", "Times", "TimesNewRoman",
         "Times New Roman", "Courier", "Courier New", "Menlo", "Monaco",
-        "LucidaGrande", ".LucidaGrandeUI", "San Francisco", "SF Pro Text",
+        "LucidaGrande", "Lucida Grande", ".LucidaGrandeUI", "San Francisco", "SF Pro Text",
         "SF Pro Display", ".SF NS Text", ".AppleSystemUIFont", ".Helvetica Neue DeskInterface",
     };
     unsigned long i, n;
