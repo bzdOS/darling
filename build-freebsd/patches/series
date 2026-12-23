@@ -519,3 +519,7 @@ xnu xnu-emulation-ioctl-command-width.patch
 # xnu-emulation-gettimeofday-mach-time.patch: gettimeofday takes its third argument, the mach time, and leaves out
 # any output that is null.
 xnu xnu-emulation-gettimeofday-mach-time.patch
+# xnu-emulation-semwait-timeout-width.patch: the 64-bit seconds of __semwait_signal no longer wrap in the 32-bit Mach
+# traps: a passed deadline is an immediate ETIMEDOUT and too long a wait stays long. Applies after
+# xnu-emulation-gettimeofday-mach-time.patch.
+xnu xnu-emulation-semwait-timeout-width.patch

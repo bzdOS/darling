@@ -1,0 +1,59 @@
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/synch/semwait_signal.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/synch/semwait_signal.c
+@@ -27,24 +27,42 @@
+ long sys_semwait_signal_nocancel(int cond_sem, int mutex_sem, int timeout, int relative, int64_t tv_sec, int32_t tv_nsec)
+ {
+ 	kern_return_t kr;
++	int clamped = 0;
+ 
+ 	if (timeout)
+ 	{
++		/* START_SEMWAIT_TIMEOUT_WIDTH */
++		// The Mach traps take 32-bit seconds. As XNU does, a wait that does not fit becomes the longest one,
++		// and a deadline that has passed becomes an immediate poll: neither may wrap around.
++		if ((uint64_t)tv_sec >> 32)
++		{
++			tv_sec = 0xFFFFFFFFll;
++			tv_nsec = 0;
++			clamped = 1;
++		}
++
+ 		if (!relative)
+ 		{
+ 			struct bsd_timeval tv;
+ 			sys_gettimeofday(&tv, NULL, NULL);
+ 
+-			if (tv.tv_usec*1000 < tv_nsec)
+-				tv_nsec -= tv.tv_usec * 1000;
++			if (tv.tv_sec > tv_sec || (tv.tv_sec == tv_sec && tv.tv_usec * 1000 > tv_nsec))
++			{
++				tv_sec = 0;
++				tv_nsec = 0;
++			}
+ 			else
+ 			{
+-				tv_nsec = 1000000000ull + tv_nsec - (tv.tv_usec * 1000);
+-				tv_sec--;
++				tv_sec -= tv.tv_sec;
++				tv_nsec -= tv.tv_usec * 1000;
++				if (tv_nsec < 0)
++				{
++					tv_nsec += 1000000000;
++					tv_sec--;
++				}
+ 			}
+-			tv_sec -= tv.tv_sec;
+-
+ 		}
++		/* END_SEMWAIT_TIMEOUT_WIDTH */
+ 
+ 		if (mutex_sem != 0)
+ 			kr = semaphore_timedwait_signal_trap(cond_sem, mutex_sem, tv_sec, tv_nsec);
+@@ -66,5 +84,6 @@
+ 	else if (kr != KERN_SUCCESS)
+ 		return -EINVAL;
+ 
+-	return 0;
++	// a shortened wait that ran out of reasons to block has not waited for what was asked
++	return clamped ? -EINTR : 0;
+ }
