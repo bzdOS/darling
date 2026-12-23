@@ -1,0 +1,15 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/ioctl/termios.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/ioctl/termios.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/ioctl/termios.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/ioctl/termios.c
+@@ -240,9 +240,9 @@
+ 			{
+ 				// the host call: XNU puts the character on the output queue from inside the tty
+ 				// layer, so a guard with GUARD_WRITE on the descriptor has no say here
++				// XNU returns 0, not the number of characters sent
+ 				*retval = LINUX_SYSCALL3(__NR_write, fd, &c, 1);
+-				if (*retval < 0)
+-					*retval = errno_linux_to_bsd(*retval);
++				*retval = *retval < 0 ? errno_linux_to_bsd(*retval) : 0;
+ 			}
+ 			else
+ 				*retval = 0;
