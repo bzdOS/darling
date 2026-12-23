@@ -1,0 +1,114 @@
+--- a/src/message.cpp
++++ b/src/message.cpp
+@@ -20,6 +20,7 @@
+ #include <darlingserver/message.hpp>
+ #include <darlingserver/thread.hpp>
+ #include <darlingserver/rpc.h>
++#include <darlingserver/rpc-supplement.h>
+ #include <unistd.h>
+ #include <algorithm>
+ #include <cstdlib>
+@@ -589,6 +590,24 @@
+ 	return false;
+ };
+ 
++// START_MESSAGE_S2C_MMAP_WITHOUT_FD
++/* contract:
++ *   in:  a message whose descriptors have just been taken off it
++ *   out: an S2C mmap call asks for fd -1; any other message is left as it is
++ *   why: the client aborts on an mmap call that announces a descriptor (fd 0) and carries none. With -1 its mmap
++ *        fails with EBADF and that is the answer the server gets
++ */
++static void forgetMappedDescriptor(DarlingServer::Message& message) {
++	if (message.data().size() != sizeof(dserver_s2c_call_mmap_t)) {
++		return;
++	}
++	auto call = reinterpret_cast<dserver_s2c_call_mmap_t*>(message.data().data());
++	if (call->header.call_number == dserver_callnum_s2c && call->header.s2c_number == dserver_s2c_msgnum_mmap) {
++		call->fd = -1;
++	}
++};
++// END_MESSAGE_S2C_MMAP_WITHOUT_FD
++
+ bool DarlingServer::MessageQueue::sendMany(int socket) {
+ 	bool canSendMore = true;
+ 	std::scoped_lock lock(_lock);
+@@ -632,7 +651,9 @@
+ 			break;
+ 		}
+ 
+-		ret = sendmmsg(socket, mmsgs, len, MSG_DONTWAIT);
++		// without MSG_NOSIGNAL a client that closed its kqueue channel ends the server with SIGPIPE; ignoring the signal
++		// instead would be inherited by every process the server starts
++		ret = sendmmsg(socket, mmsgs, len, MSG_DONTWAIT | MSG_NOSIGNAL);
+ // START_MESSAGE_SENDMANY_TRACE
+ 		{
+ 			// checkin trace, sub 2: delivery attempt of a checkin reply and its errno (0 = sent)
+@@ -690,7 +711,8 @@
+ 			if (sendErrno == ENOBUFS) {
+ 				// FreeBSD: the receive queue of the peer is full
+ 				if (!addr) {
+-					// a connected socket has one peer and becomes writable when that peer reads
++					// not reached by the server's sockets: the connected ones are SOCK_SEQPACKET, and a full one answers EAGAIN.
++					// false, because a caller's send loop would spin on a retry
+ 					canSendMore = false;
+ 					break;
+ 				}
+@@ -710,14 +732,15 @@
+ 			const auto descriptors = refused.descriptors();
+ 
+ 			if (!peerGone && !descriptors.empty()) {
+-				// The kernel refused what the message carries. Without its descriptors the caller gets an answer it can report
+-				// ("descriptors missing"); without the message its thread would wait forever.
++				// The kernel refused what the message carries. Without the message its thread would wait forever; without the
++				// descriptors the client can still answer or report: an RPC reply says they are missing, an mmap call fails
+ 				fprintf(stderr, "[dserver-rpc] send-refused errno=%d call=%u addr=%s descriptors=%zu first=%d (sent without descriptors)\n", sendErrno, (unsigned)callno, addr ? dserverRpcAddr(*addr) : "(none)", descriptors.size(), descriptors.front());
+ 				fflush(stderr);
+ 				for (int fd: descriptors) {
+ 					close(refused.extractDescriptor(fd));
+ 				}
+ 				refused.replaceDescriptors({});
++				forgetMappedDescriptor(refused);
+ 				ret = 0;
+ 				continue;
+ 			}
+@@ -752,6 +775,13 @@
+ 	return canSendMore;
+ };
+ 
++// an empty datagram is a message like any other, so the type of the socket decides what a length of zero means
++static bool isSequencedSocket(int socket) {
++	int type = 0;
++	socklen_t length = sizeof(type);
++	return getsockopt(socket, SOL_SOCKET, SO_TYPE, &type, &length) == 0 && type == SOCK_SEQPACKET;
++};
++
+ bool DarlingServer::MessageQueue::receiveMany(int socket) {
+ 	bool canReadMore = true;
+ 	std::unique_lock lock(_lock);
+@@ -781,12 +811,25 @@
+ 			}
+ 		}
+ 
++// START_MESSAGE_END_OF_STREAM
++		bool ended = false;
+ 		for (size_t i = 0; i < ret; ++i) {
++			// taken first, so that descriptors that came with a skipped record are closed with it
+ 			messages[i].rawHeader() = mmsgs[i].msg_hdr;
++			// on a SOCK_SEQPACKET socket a length of zero is the end of the stream, and every further read gives it again
++			ended = mmsgs[i].msg_len == 0 && isSequencedSocket(socket);
++			if (ended) {
++				continue;
++			}
+ 			messages[i].data().resize(mmsgs[i].msg_len);
+ 			messages[i].setAddress(Address(*(const struct sockaddr_un*)mmsgs[i].msg_hdr.msg_name, mmsgs[i].msg_hdr.msg_namelen));
+ 			_messages.push_back(std::move(messages[i]));
+ 		}
++		if (ended) {
++			canReadMore = false;
++			break;
++		}
++// END_MESSAGE_END_OF_STREAM
+ 	}
+ 
+ 	if (_messages.size() > 0) {

@@ -536,3 +536,8 @@ xnu xnu-emulation-ignored-signals.patch
 cocotron cocotron-quartzcore-repeated-draw.patch
 # cocotron-quartzcore-frame-trace.patch: diagnostic only, names the classes and sizes of layer contents and the composite of a surface.
 cocotron cocotron-quartzcore-frame-trace.patch
+# darlingserver-peer-closed-sockets.patch: a send to a kqueue channel the guest had closed raised SIGPIPE and ended the
+# server, and the end of that channel was queued as an empty message over and over, without the loop ever returning. An
+# mmap call sent without its refused descriptor announced one, on which the client aborts. Checked by message-selftest.
+# Applies after darlingserver-message-control-and-send-errors.patch.
+darlingserver darlingserver-peer-closed-sockets.patch
