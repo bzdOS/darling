@@ -532,3 +532,5 @@ cocotron cocotron-coregraphics-display-reconfiguration.patch
 # xnu-emulation-ignored-signals.patch: the host drops a signal the process ignores instead of delivering it to a
 # handler that made four server calls to do so. Applies after xnu-emulation-semwait-timeout-width.patch.
 xnu xnu-emulation-ignored-signals.patch
+# cocotron-quartzcore-repeated-draw.patch: a delegate that changed a layer while a composite drew its layer again asked for another composite, without end.
+cocotron cocotron-quartzcore-repeated-draw.patch

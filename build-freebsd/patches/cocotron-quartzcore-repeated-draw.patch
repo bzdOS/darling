@@ -1,0 +1,96 @@
+diff --git a/QuartzCore/CALayer.m b/QuartzCore/CALayer.m
+index 33a7443..906f5f8 100644
+--- a/QuartzCore/CALayer.m
++++ b/QuartzCore/CALayer.m
+@@ -306,12 +306,35 @@ static CGAffineTransform affineTransform(CATransform3D t) {
+     return CGAffineTransformMake(t.m11, t.m12, t.m21, t.m22, t.m41, t.m42);
+ }
+ 
++// START_CALAYER_REPEATED_DRAW
++// No backing store keeps what a delegate has drawn for a layer without contents, so every composite draws such a
++// layer again, where CoreAnimation draws it only after -display. What changes during such a repeated draw is a
++// repetition as well: presenting it would repeat the draw, which would repeat the change, without end.
++#include <pthread.h>
++
++static pthread_key_t repeatedDrawKey;
++static pthread_once_t repeatedDrawOnce = PTHREAD_ONCE_INIT;
++
++static void createRepeatedDrawKey(void) {
++    pthread_key_create(&repeatedDrawKey, NULL);
++}
++
++// non-NULL while this thread repeats a draw
++static void *repeatedDraw(void) {
++    pthread_once(&repeatedDrawOnce, createRepeatedDrawKey);
++    return pthread_getspecific(repeatedDrawKey);
++}
++// END_CALAYER_REPEATED_DRAW
++
+ @implementation CALayer
+ 
+ // START_CALAYER_CHANGE_NOTIFICATION
+ // Whoever presents the tree has to hear of every change that alters pixels, at any depth. The nearest
+ // observer upwards covers the changed region most tightly.
+ - (void) _didChange {
++    if (repeatedDraw() != NULL)
++        return;
++
+     for (CALayer *layer = self; layer != nil; layer = layer->_superlayer) {
+         if (layer->_displayObserver != nil) {
+             [layer->_displayObserver _layerTreeDidChange];
+@@ -861,6 +884,9 @@ static void autoresizeSpan(CGFloat *origin, CGFloat *size, CGFloat delta,
+ // END_CALAYER_SUBLAYER_EDITS
+ 
+ - (void) display {
++    // START_CALAYER_REPEATED_DRAW
++    _drawPending = YES;
++    // END_CALAYER_REPEATED_DRAW
+     if ([_delegate respondsToSelector: @selector(displayLayer:)])
+         [_delegate displayLayer: self];
+     else {
+@@ -963,6 +989,21 @@ static void autoresizeSpan(CGFloat *origin, CGFloat *size, CGFloat delta,
+     CGImageRelease(cropped);
+ }
+ 
++// START_CALAYER_REPEATED_DRAW
++- (void) _drawIntoFrame: (CGContextRef) context {
++    void *outer = repeatedDraw();
++
++    pthread_setspecific(repeatedDrawKey, _drawPending ? NULL : self);
++    _drawPending = NO;
++    // a delegate that raises must not leave the thread deaf to changes
++    @try {
++        [self drawInContext: context];
++    } @finally {
++        pthread_setspecific(repeatedDrawKey, outer);
++    }
++}
++// END_CALAYER_REPEATED_DRAW
++
+ - (void) _renderInContext: (CGContextRef) context
+                   flipped: (BOOL) flipped
+                     alpha: (CGFloat) alpha
+@@ -991,7 +1032,7 @@ static void autoresizeSpan(CGFloat *origin, CGFloat *size, CGFloat delta,
+ 
+     CGContextSaveGState(context);
+     if (_contents == nil)
+-        [self drawInContext: context];
++        [self _drawIntoFrame: context];
+     else {
+         CGImageRef image = copyContentsImage(_contents);
+ 
+diff --git a/QuartzCore/include/QuartzCore/CALayer.h b/QuartzCore/include/QuartzCore/CALayer.h
+index b7bec93..61846c2 100644
+--- a/QuartzCore/include/QuartzCore/CALayer.h
++++ b/QuartzCore/include/QuartzCore/CALayer.h
+@@ -76,6 +76,10 @@ CA_EXPORT NSString *const kCAContentsFormatGray8Uint;
+     NSString *_minificationFilter;
+     NSString *_magnificationFilter;
+     BOOL _needsDisplay;
++    // START_CALAYER_REPEATED_DRAW
++    // -display ran since the last draw into a frame
++    BOOL _drawPending;
++    // END_CALAYER_REPEATED_DRAW
+     NSMutableDictionary *_animations;
+     NSNumber *_textureId;
+     // START_CALAYER_DRAWING_STATE
