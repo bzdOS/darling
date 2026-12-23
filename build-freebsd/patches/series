@@ -484,3 +484,5 @@ xnu xnu-emulation-local-peerpid.patch
 # xnu-emulation-spawn-sigign.patch: execv and posix_spawn put every ignored signal back to default, which also left
 # POSIX_SPAWN_SETSIGDEF with nothing to do. Applies after xnu-emulation-spawn-file-actions.patch.
 xnu xnu-emulation-spawn-sigign.patch
+# ld64 reached exit() with input parser threads still on objects of main(): now and then a link died
+cctools-port cctools-ld64-join-input-threads.patch

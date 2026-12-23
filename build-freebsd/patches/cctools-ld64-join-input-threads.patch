@@ -1,0 +1,216 @@
+diff --git a/cctools/ld64/src/ld/InputFiles.cpp b/cctools/ld64/src/ld/InputFiles.cpp
+index f74000e..85281b7 100644
+--- a/cctools/ld64/src/ld/InputFiles.cpp
++++ b/cctools/ld64/src/ld/InputFiles.cpp
+@@ -1008,11 +1008,11 @@ InputFiles::InputFiles(Options& opts)
+ 	
+ 	if (_options.pipelineEnabled()) {
+ 		// start up a thread to listen for available input files
+-		startThread(InputFiles::waitForInputFiles);
++		startThread(InputFiles::waitForInputFiles, _pipelineThreads);
+ 	}
+ 
+ 	// Start up one parser thread. More start on demand as parsed input files get consumed.
+-	startThread(InputFiles::parseWorkerThread);
++	startThread(InputFiles::parseWorkerThread, _parseThreads);
+ 	_availableWorkers--;
+ #else
+ 	if (_options.pipelineEnabled()) {
+@@ -1022,15 +1022,39 @@ InputFiles::InputFiles(Options& opts)
+ }
+ 
+ 
++/* START_INPUT_THREADS_JOIN */
++InputFiles::~InputFiles()
++{
++#if HAVE_PTHREADS
++	// The threads run on this object and on _options. They have to be gone before either
++	// is destroyed: a thread that was only late to wake or to start would otherwise use
++	// stack memory that exit() has since reused.
++	for (pthread_t thread : _pipelineThreads) {
++		pthread_cancel(thread);		// no effect once it has read every name
++		pthread_join(thread, NULL);
++	}
++	pthread_mutex_lock(&_parseLock);
++	_remainingInputFiles = 0;		// stops the parser threads
++	pthread_cond_broadcast(&_parseWorkReady);
++	pthread_mutex_unlock(&_parseLock);
++	for (pthread_t thread : _parseThreads)
++		pthread_join(thread, NULL);
++#endif
++}
++/* END_INPUT_THREADS_JOIN */
++
++
+ #if HAVE_PTHREADS
+-void InputFiles::startThread(void (*threadFunc)(InputFiles *)) const {
++void InputFiles::startThread(void (*threadFunc)(InputFiles *), std::vector<pthread_t>& threads) const {
+ 	pthread_t thread;
+ 	pthread_attr_t attr;
+ 	pthread_attr_init(&attr);
+ 	// set a nice big stack (same as main thread) because some code uses potentially large stack buffers
+ 	pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
+-	pthread_create(&thread, &attr, (void *(*)(void*))threadFunc, (void *)this);
+-	pthread_detach(thread);
++	/* START_INPUT_THREAD_KEEP */
++	if (pthread_create(&thread, &attr, (void *(*)(void*))threadFunc, (void *)this) == 0)
++		threads.push_back(thread);
++	/* END_INPUT_THREAD_KEEP */
+ 	pthread_attr_destroy(&attr);
+ }
+ 
+@@ -1041,7 +1065,10 @@ void InputFiles::parseWorkerThread() {
+ 	pthread_mutex_lock(&_parseLock);
+ 	const std::vector<Options::FileInfo>& files = _options.getInputFiles();
+ 	if (_s_logPThreads) printf("worker starting\n");
+-	do {
++	/* START_PARSE_LOOP */
++	// tested before the first pass: a thread that starts after the last file was parsed
++	// must return instead of sleeping, or nothing would ever wake it for the join
++	while (_remainingInputFiles) {
+ 		if (_availableInputFiles == 0) {
+ 			_idleWorkers++;
+ 			pthread_cond_wait(&_parseWorkReady, &_parseLock);
+@@ -1092,7 +1119,8 @@ void InputFiles::parseWorkerThread() {
+ 					pthread_cond_signal(&_newFileAvailable);
+ 			}
+ 		}
+-	} while (_remainingInputFiles);
++	}
++	/* END_PARSE_LOOP */
+ 	if (_s_logPThreads) printf("worker exiting\n");
+ 	pthread_cond_broadcast(&_parseWorkReady);
+ 	pthread_cond_signal(&_newFileAvailable);
+@@ -1173,10 +1201,40 @@ ld::File* InputFiles::addDylib(ld::dylib::File* reader, const Options::FileInfo&
+ 
+ 
+ #if HAVE_PTHREADS
++/* START_PIPELINE_READ_LINE */
++// One line of the fifo without its newline. read() is a cancellation point, stdio is
++// not one on every libc.
++static bool readFifoLine(int fd, char* buf, size_t size)
++{
++	size_t len = 0;
++	while (len < size-1) {
++		char c;
++		ssize_t n = ::read(fd, &c, 1);
++		if (n == -1 && errno == EINTR)
++			continue;
++		if (n <= 0) {
++			if (len == 0)
++				return false;
++			break;
++		}
++		if (c == '\n')
++			break;
++		buf[len++] = c;
++	}
++	buf[len] = '\0';
++	return true;
++}
++/* END_PIPELINE_READ_LINE */
++
+ // Called during pipelined linking to listen for available input files.
+ // Available files are enqueued for parsing.
+ void InputFiles::waitForInputFiles()
+ {
++	/* START_PIPELINE_CANCEL */
++	// cancelable only while blocked on the fifo, where no lock is held: ~InputFiles()
++	// cancels this thread if the link fails before every input file has been announced
++	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
++	/* END_PIPELINE_CANCEL */
+ 	if (_s_logPThreads) printf("starting pipeline listener\n");
+ 	try {
+ 		const char *fifo = _options.pipelineFifo();
+@@ -1189,16 +1247,22 @@ void InputFiles::waitForInputFiles()
+ 				fileMap[entry.path] = &entry;
+ 			}
+ 		}
+-		FILE *fileStream = fopen(fifo, "r");
+-		if (!fileStream)
+-			throwf("pipelined linking error - failed to open stream. fopen() returns %s for \"%s\"\n", strerror(errno), fifo);
++		/* START_PIPELINE_OPEN */
++		pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
++		int fifoFd = ::open(fifo, O_RDONLY);
++		pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
++		if (fifoFd == -1)
++			throwf("pipelined linking error - failed to open stream. open() returns %s for \"%s\"\n", strerror(errno), fifo);
++		/* END_PIPELINE_OPEN */
+ 		while (fileMap.size() > 0) {
+ 			char path_buf[PATH_MAX+1];
+-			if (fgets(path_buf, PATH_MAX, fileStream) == NULL)
++			/* START_PIPELINE_NEXT_NAME */
++			pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
++			bool gotName = readFifoLine(fifoFd, path_buf, PATH_MAX);
++			pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
++			if (!gotName)
+ 				throwf("pipelined linking error - %lu missing input files", fileMap.size());
+-			int len = strlen(path_buf);
+-			if (path_buf[len-1] == '\n')
+-				path_buf[len-1] = 0;
++			/* END_PIPELINE_NEXT_NAME */
+ 			std::map<const char *, const Options::FileInfo*, strcompclass>::iterator it = fileMap.find(path_buf);
+ 			if (it == fileMap.end())
+ 				throwf("pipelined linking error - not in file list: %s\n", path_buf);
+@@ -1247,7 +1311,7 @@ void InputFiles::forEachInitialAtom(ld::File::AtomHandler& handler, ld::Internal
+ 			// not maxed out the worker thread count start a new worker thread.
+ 			if (_availableInputFiles > 0 && _availableWorkers > 0) {
+ 				if (_s_logPThreads) printf("starting worker\n");
+-				startThread(InputFiles::parseWorkerThread);
++				startThread(InputFiles::parseWorkerThread, _parseThreads);
+ 				_availableWorkers--;
+ 			}
+ 			_neededFileSlot = fileIndex;
+@@ -1256,9 +1320,13 @@ void InputFiles::forEachInitialAtom(ld::File::AtomHandler& handler, ld::Internal
+ 		}
+ 
+ 		if (_exception) {
+-			// <rdar://problem/16525216> the tool is erroring out.  wait for other threads to finish so we don't destruct global objects out from under them
+-			sleep(1);
+-			throw _exception;
++			/* START_PARSE_ERROR_EXIT */
++			// <rdar://problem/16525216> the tool is erroring out. ~InputFiles() waits for the
++			// other threads while this unwinds, and takes the lock to stop them
++			const char* message = _exception;
++			pthread_mutex_unlock(&_parseLock);
++			throw message;
++			/* END_PARSE_ERROR_EXIT */
+ 		}
+ 
+ 		// The input file is parsed. Assimilate it and call its atom iterator.
+diff --git a/cctools/ld64/src/ld/InputFiles.h b/cctools/ld64/src/ld/InputFiles.h
+index ef9c756..3c5a433 100644
+--- a/cctools/ld64/src/ld/InputFiles.h
++++ b/cctools/ld64/src/ld/InputFiles.h
+@@ -57,6 +57,9 @@ class InputFiles : public ld::dylib::File::DylibHandler
+ {
+ public:
+ 								InputFiles(Options& opts);
++	/* START_INPUT_THREADS_DTOR */
++								~InputFiles();
++	/* END_INPUT_THREADS_DTOR */
+ 
+ 	// implementation from ld::dylib::File::DylibHandler
+ 	virtual ld::dylib::File*	findDylib(const char* installPath, const ld::dylib::File* fromDylib, bool speculative);
+@@ -105,7 +108,9 @@ private:
+ 	// for threaded input file processing
+ 	void						parseWorkerThread();
+ 	static void					parseWorkerThread(InputFiles *inputFiles);
+-	void						startThread(void (*threadFunc)(InputFiles *)) const;
++#if HAVE_PTHREADS
++	void						startThread(void (*threadFunc)(InputFiles *), std::vector<pthread_t>& threads) const;
++#endif
+ 
+ 	typedef std::map<std::string, ld::dylib::File*>	InstallNameToDylib;
+ 
+@@ -130,6 +135,10 @@ private:
+ 	int							_neededFileSlot;		// input file the resolver is currently blocked waiting for
+ 	int							_parseCursor;			// slot to begin searching for a file to parse
+ 	int							_availableInputFiles;	// number of input fileinfos with readyToParse==true
++	/* START_INPUT_THREAD_HANDLES */
++	std::vector<pthread_t>		_parseThreads;			// every thread running parseWorkerThread()
++	std::vector<pthread_t>		_pipelineThreads;		// the thread running waitForInputFiles(), if any
++	/* END_INPUT_THREAD_HANDLES */
+ #endif
+ 	const char *				_exception;				// passes an exception message from parse thread to main thread
+ 	int							_remainingInputFiles;	// number of input files still to parse
