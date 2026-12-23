@@ -17,8 +17,8 @@ LS_C=usr/lib/system/libsystem_c.dylib
 tree() { # dir: overlay, staged and build output all agree
 	mk "$1/overlay/$LS_B" ov-b; mk "$1/overlay/$LS_C" ov-c
 	mk "$1/local/$LS_B" ov-b;  mk "$1/local/$LS_C" ov-c
-	mk "$1/build/cmake/src/external/libsystem/libSystem.B.dylib" ov-b
-	mk "$1/build/cmake/src/external/libc/libsystem_c.dylib" ov-c
+	mk "$1/build/src/external/libsystem/libSystem.B.dylib" ov-b
+	mk "$1/build/src/external/libc/libsystem_c.dylib" ov-c
 }
 run() { # tree full_stage
 	DARLING_OVERLAY="$1/overlay" _LOCAL="$1/local" DARLING_BUILD_DIR="$1/build" _FULL_STAGE="$2" \
@@ -37,15 +37,15 @@ out=$(run "$T/eq" 1)
 printf '%s\n' "$out" | grep -q '^GUARD-FAIL'; [ $? != 0 ]; ck restage-not-red $?
 printf '%s\n' "$out" | grep -q 'staged_delta=pre-restage'; ck restage-reported $?
 # 4. overlay differs from the build output: red
-printf 'other\n' >"$T/eq/build/cmake/src/external/libsystem/libSystem.B.dylib"; out=$(run "$T/eq" 0)
+printf 'other\n' >"$T/eq/build/src/external/libsystem/libSystem.B.dylib"; out=$(run "$T/eq" 0)
 printf '%s\n' "$out" | grep -q '^GUARD-FAIL libsystem libSystem.B overlay .* != build '; ck build-delta-red $?
 # 5. a file that cannot be named: red, unverified
-rm -f "$T/eq/build/cmake/src/external/libc/libsystem_c.dylib"; out=$(run "$T/eq" 0)
+rm -f "$T/eq/build/src/external/libc/libsystem_c.dylib"; out=$(run "$T/eq" 0)
 printf '%s\n' "$out" | grep -q '^GUARD-FAIL libsystem libsystem_c unverified'; ck missing-red $?
 # 6. real Mach-O: LC_UUID lands in the identity (only when a build tree is given)
-if [ -n "${DARLING_BUILD_DIR:-}" ] && [ -f "$DARLING_BUILD_DIR/cmake/src/external/libsystem/libSystem.B.dylib" ]; then
+if [ -n "${DARLING_BUILD_DIR:-}" ] && [ -f "$DARLING_BUILD_DIR/src/external/libsystem/libSystem.B.dylib" ]; then
 	id=$(DARLING_OVERLAY=/none _LOCAL=/none DARLING_BUILD_DIR=/none \
-		sh -c '. "$1/block.sh"; prov_ident "$2"' sh "$T" "$DARLING_BUILD_DIR/cmake/src/external/libsystem/libSystem.B.dylib")
+		sh -c '. "$1/block.sh"; prov_ident "$2"' sh "$T" "$DARLING_BUILD_DIR/src/external/libsystem/libSystem.B.dylib")
 	printf '%s\n' "$id" | grep -Eq '^[0-9a-f]+/[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$'; ck real-uuid $?
 else
 	echo "note: no DARLING_BUILD_DIR Mach-O, UUID check skipped"

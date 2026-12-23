@@ -269,8 +269,8 @@ PROV_LIBEXEC=${DARLING_INSTALLED_LIBEXEC:-/usr/local/libexec/darling/usr/libexec
 			fi
 		fi
 	}
-	prov_libsystem libSystem.B usr/lib/libSystem.B.dylib "$DARLING_BUILD_DIR/cmake/src/external/libsystem/libSystem.B.dylib"
-	prov_libsystem libsystem_c usr/lib/system/libsystem_c.dylib "$DARLING_BUILD_DIR/cmake/src/external/libc/libsystem_c.dylib"
+	prov_libsystem libSystem.B usr/lib/libSystem.B.dylib "$DARLING_BUILD_DIR/src/external/libsystem/libSystem.B.dylib"
+	prov_libsystem libsystem_c usr/lib/system/libsystem_c.dylib "$DARLING_BUILD_DIR/src/external/libc/libsystem_c.dylib"
 	# END_PROV_LIBSYSTEM
 	# Build-time gate result: every stability-dylib in overlay must have compat/current ≥ Chrome's gate.
 	# First patch any found at 0.0.0; then verify none remain. This records both outcomes in the log.
