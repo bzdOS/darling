@@ -386,3 +386,5 @@ darlingserver darlingserver-task-policy-store.patch
 # darlingserver-host-answers.patch: the guest got uninitialised or made-up answers with success, and several questions
 # ended the server. Checked by host-facts-probe.
 darlingserver darlingserver-host-answers.patch
+# xnu-emulation-host-errno.patch: the errno of the host libc (semaphores, shm) is a BSD number already.
+xnu xnu-emulation-host-errno.patch
