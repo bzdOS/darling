@@ -1,0 +1,85 @@
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_hw.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_hw.c
+@@ -11,6 +11,12 @@
+ #include <darling/emulation/common/simple.h>
+ #include <darling/emulation/common/string.h>
+ 
++#if defined(__x86_64__) || defined(__i386__)
++#define PRIVATE
++#include <i386/cpu_capabilities.h>
++#undef PRIVATE
++#endif
++
+ extern kern_return_t mach_port_deallocate(ipc_space_t task, mach_port_name_t name);
+ extern kern_return_t host_info(mach_port_name_t host, int itype, void* hinfo, mach_msg_type_number_t* count);
+ 
+@@ -41,7 +47,69 @@
+ static sysctl_handler(handle_machine);
+ static sysctl_handler(handle_cpufrequency);
+ 
++#if defined(__x86_64__) || defined(__i386__)
++/* START_HW_OPTIONAL */
++/* XNU answers hw.optional.* from the capability word of the commpage (bsd/kern/kern_mib.c): the two cannot differ. */
++#define HW_HAS(bit) ((*(volatile uint64_t*) _COMM_PAGE_CPU_CAPABILITIES64 & (bit)) != 0)
++
++#define HW_OPTIONAL_LIST(X) \
++	X(floatingpoint, 1) \
++	X(mmx, HW_HAS(kHasMMX)) \
++	X(sse, HW_HAS(kHasSSE)) \
++	X(sse2, HW_HAS(kHasSSE2)) \
++	X(sse3, HW_HAS(kHasSSE3)) \
++	X(supplementalsse3, HW_HAS(kHasSupplementalSSE3)) \
++	X(sse4_1, HW_HAS(kHasSSE4_1)) \
++	X(sse4_2, HW_HAS(kHasSSE4_2)) \
++	X(x86_64, HW_HAS(k64Bit)) \
++	X(aes, HW_HAS(kHasAES)) \
++	X(avx1_0, HW_HAS(kHasAVX1_0)) \
++	X(rdrand, HW_HAS(kHasRDRAND)) \
++	X(f16c, HW_HAS(kHasF16C)) \
++	X(enfstrg, HW_HAS(kHasENFSTRG)) \
++	X(fma, HW_HAS(kHasFMA)) \
++	X(avx2_0, HW_HAS(kHasAVX2_0)) \
++	X(bmi1, HW_HAS(kHasBMI1)) \
++	X(bmi2, HW_HAS(kHasBMI2)) \
++	X(rtm, HW_HAS(kHasRTM)) \
++	X(hle, HW_HAS(kHasHLE)) \
++	X(adx, HW_HAS(kHasADX)) \
++	X(mpx, HW_HAS(kHasMPX)) \
++	X(sgx, HW_HAS(kHasSGX)) \
++	X(avx512f, HW_HAS(kHasAVX512F)) \
++	X(avx512cd, HW_HAS(kHasAVX512CD)) \
++	X(avx512dq, HW_HAS(kHasAVX512DQ)) \
++	X(avx512bw, HW_HAS(kHasAVX512BW)) \
++	X(avx512vl, HW_HAS(kHasAVX512VL)) \
++	X(avx512ifma, HW_HAS(kHasAVX512IFMA)) \
++	X(avx512vbmi, HW_HAS(kHasAVX512VBMI))
++
++/* sysctlbyname() tells a handler nothing about the name that was asked for: one handler per name */
++#define HW_OPTIONAL_HANDLER(leaf, value) \
++	static sysctl_handler(handle_optional_##leaf) \
++	{ \
++		sysctl_handle_size(sizeof(int)); \
++		*((int*) old) = (value); \
++		return 0; \
++	}
++HW_OPTIONAL_LIST(HW_OPTIONAL_HANDLER)
++
++#define HW_OPTIONAL_OID(leaf, value) _HW_OPTIONAL_##leaf,
++enum { _HW_OPTIONAL = 2000, HW_OPTIONAL_LIST(HW_OPTIONAL_OID) };
++
++#define HW_OPTIONAL_ENTRY(leaf, value) \
++	{ .oid = _HW_OPTIONAL_##leaf, .type = CTLTYPE_INT, .exttype = "I", .name = #leaf, .handler = handle_optional_##leaf },
++static const struct known_sysctl sysctls_hw_optional[] = {
++	HW_OPTIONAL_LIST(HW_OPTIONAL_ENTRY)
++	{ .oid = -1 }
++};
++/* END_HW_OPTIONAL */
++#endif
++
+ const struct known_sysctl sysctls_hw[] = {
++#if defined(__x86_64__) || defined(__i386__)
++	{ .oid = _HW_OPTIONAL, .type = CTLTYPE_NODE, .exttype = "", .name = "optional", .subctls = sysctls_hw_optional },
++#endif
+ 	{ .oid = HW_AVAILCPU, .type = CTLTYPE_INT, .exttype = "", .name = "availcpu", .handler = handle_availcpu },
+ 	{ .oid = HW_NCPU, .type = CTLTYPE_INT, .exttype = "", .name = "ncpu", .handler = handle_availcpu },
+ 	{ .oid = _HW_PHYSICAL_CPU, .type = CTLTYPE_INT, .exttype = "", .name = "physicalcpu", .handler = handle_physicalcpu },

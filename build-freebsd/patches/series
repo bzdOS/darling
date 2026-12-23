@@ -388,3 +388,5 @@ darlingserver darlingserver-task-policy-store.patch
 darlingserver darlingserver-host-answers.patch
 # xnu-emulation-host-errno.patch: the errno of the host libc (semaphores, shm) is a BSD number already.
 xnu xnu-emulation-host-errno.patch
+# xnu-emulation-hw-optional.patch: hw.optional.* from the capability word of the commpage, as XNU does it.
+xnu xnu-emulation-hw-optional.patch
