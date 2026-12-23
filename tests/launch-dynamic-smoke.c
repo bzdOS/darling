@@ -56,11 +56,11 @@ static char g_sock_path[300];
 #define SOCK_PATH     g_sock_path
 #define LOCAL_OVERLAY "/tmp/darling-local-overlay"
 
-/* Fallback for the harnesses that do not derive a staging list (run-smoke, the
- * real-macho tests). It is the pre-closure list and it is knowingly short --
- * see the comment at the staging site. The probe never uses it: its preflight
- * passes DARLING_STAGING_TREES computed from the dylib closure. */
-#define DEFAULT_STAGING_TREES "usr/lib:System/Library/Frameworks"
+/* For the harnesses that do not derive a staging list (run-smoke, the
+ * real-macho tests, guest-probe.sh): every tree a system image can load from.
+ * PrivateFrameworks belongs here because AppKit, CoreGraphics and CoreVideo
+ * all load Onyx2D out of it. */
+#define DEFAULT_STAGING_TREES "usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks"
 
 /* Stage one overlay-relative tree into the local cache.
  *
@@ -1125,6 +1125,18 @@ fprintf(stderr, "[launch] STAGE-STEP binary t=%lds\n", (long)(time(NULL) - launc
         /* update od to point to the local copy */
         od = LOCAL_OVERLAY;
     }
+
+    /* START_GUEST_TMPDIR
+     * Contract: the guest has a /tmp before it starts, whoever launches it. A
+     * full stage builds the guest root from nothing and none of the staged
+     * trees holds one; without it mkdtemp() fails with ENOENT and Chromium
+     * exits with "Failed to create socket directory." */
+    if ((mkdir(LOCAL_OVERLAY "/tmp", 01777) < 0 && errno != EEXIST) ||
+        chmod(LOCAL_OVERLAY "/tmp", 01777) < 0) {
+        fprintf(stderr, "guest /tmp: %s\n", strerror(errno));
+        return 1;
+    }
+    /* END_GUEST_TMPDIR */
 
     /*
      * DARLING_GUEST_EXPOSE: colon-separated absolute HOST directories that the
