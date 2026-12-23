@@ -77,13 +77,13 @@ static void host_calls(mach_port_t host)
 	EXPECT(KERN_SUCCESS, host_info(host, HOST_SCHED_INFO, info, &count));
 	check("HOST_SCHED_INFO gave no quantum", count == 2 && info[0] > 0 && info[1] > 0);
 	count = 68;
-	EXPECT(KERN_INVALID_ARGUMENT, host_info(host, 2 /* HOST_RESOURCE_SIZES */, info, &count));
+	EXPECT(KERN_INVALID_ARGUMENT, host_info(host, HOST_RESOURCE_SIZES, info, &count));
 	count = 68;
 	memset(info, 0xff, sizeof(info));
-	EXPECT(KERN_SUCCESS, host_info(host, 7 /* HOST_CAN_HAS_DEBUGGER */, info, &count));
+	EXPECT(KERN_SUCCESS, host_info(host, HOST_CAN_HAS_DEBUGGER, info, &count));
 	check("HOST_CAN_HAS_DEBUGGER says there is one", count == 1 && info[0] == 0);
 	count = 68;
-	EXPECT(KERN_SUCCESS, host_info(host, 6 /* HOST_VM_PURGABLE */, info, &count));
+	EXPECT(KERN_SUCCESS, host_info(host, HOST_VM_PURGABLE, info, &count));
 
 	/* the host port is not the privileged one: an argument of the wrong kind, not a dead server */
 	mach_port_t port = MACH_PORT_NULL;
@@ -246,7 +246,14 @@ static void thread_calls(mach_port_t host)
 	EXPECT(KERN_SUCCESS, thread_set_mach_voucher(mach_thread_self(), MACH_VOUCHER_NULL));
 	n = 16;
 	EXPECT(KERN_INVALID_ARGUMENT, thread_info(host, THREAD_BASIC_INFO, (thread_info_t)out, &n));
-	EXPECT(KERN_INVALID_ARGUMENT, thread_terminate(host));
+	/* thread_terminate() moves the caller's send right to its argument, whatever it answers: target_act is a
+	 * thread_act_consume_ref_t, a mach_port_move_send_t (thread_act.defs, mach_types.defs). It gets a right of its
+	 * own, and the probe's count of the host port stays what it was. */
+	mach_port_urefs_t held = 0, left = 0;
+	mach_port_get_refs(self, host, MACH_PORT_RIGHT_SEND, &held);
+	EXPECT(KERN_INVALID_ARGUMENT, thread_terminate(mach_host_self()));
+	mach_port_get_refs(self, host, MACH_PORT_RIGHT_SEND, &left);
+	check("thread_terminate() did not take exactly the right it was given", held != 0 && left == held);
 }
 
 static void memory_calls(mach_port_t host)
