@@ -1,0 +1,32 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/getsockopt.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/getsockopt.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/getsockopt.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/getsockopt.c
+@@ -51,6 +51,28 @@
+ 		return sockopt_give(&cred, sizeof(cred), optval, optlen);
+ 	}
+ 
++	// SOL_LOCAL and IPPROTO_IP are both level 0, so LOCAL_PEERPID has the number
++	// of IP_HDRINCL: the host says whether there is a local peer to name
++	if (level == XNU_IPPROTO_IP && optname == LOCAL_PEERPID)
++	{
++		struct { int pid; unsigned int uid, gid; } peer;
++		int peer_len = sizeof(peer);
++
++#ifdef __NR_socketcall
++		ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_GETSOCKOPT,
++				((long[6]) { fd, LINUX_SOL_SOCKET, LINUX_SO_PEERCRED, &peer, &peer_len, 0 }));
++#else
++		ret = LINUX_SYSCALL(__NR_getsockopt, fd, LINUX_SOL_SOCKET, LINUX_SO_PEERCRED,
++				&peer, &peer_len);
++#endif
++		if (ret >= 0)
++			return sockopt_give(&peer.pid, sizeof(peer.pid), optval, optlen);
++		ret = errno_linux_to_bsd(ret);
++		if (ret != -ENOPROTOOPT)
++			return ret;
++		// not a local socket: go on as IP_HDRINCL
++	}
++
+ 	ret = sockopt_bsd_to_linux(&linux_level, &linux_optname, NULL, optval);
+ 	
+ 	if (ret != 0 || !linux_optname)

@@ -478,3 +478,6 @@ xnu xnu-emulation-host-mounts.patch
 # does not have, so process queries failed or returned one byte of nothing. They take the host's process tables from
 # the loader, in Darwin's layouts, and answer only for processes darlingserver knows.
 xnu xnu-emulation-proc-info.patch
+# xnu-emulation-local-peerpid.patch: getsockopt(SOL_LOCAL, LOCAL_PEERPID) was taken for IP_HDRINCL. Needs the loader's
+# SO_PEERCRED. Applies after xnu-emulation-getsockopt-bounds.patch.
+xnu xnu-emulation-local-peerpid.patch
