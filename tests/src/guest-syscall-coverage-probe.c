@@ -28,6 +28,7 @@
 #include <sys/wait.h>
 #include <sys/uio.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/xattr.h>
@@ -564,6 +565,240 @@ static void memory_checks(void) {
 }
 /* END_PROBE_CALLS */
 
+/* START_PROBE_SOCKETS */
+/* Addresses as they cross the boundary: every call that takes or returns one, without connect where possible. */
+
+/* 1 when something arrives within a second: a datagram that was never sent must not hang the probe */
+static int readable(int fd) {
+	struct timeval limit = { 1, 0 };
+	fd_set set;
+
+	FD_ZERO(&set);
+	FD_SET(fd, &set);
+	return select(fd + 1, &set, NULL, NULL, &limit) == 1;
+}
+
+/* a socket bound to the loopback address of `family`, its address with the port it got in *name */
+static int loopback_socket(int family, int type, struct sockaddr_storage* name, socklen_t* length) {
+	int fd = socket(family, type, 0);
+
+	memset(name, 0, sizeof(*name));
+	if (family == AF_INET) {
+		struct sockaddr_in* in = (struct sockaddr_in*)name;
+
+		in->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		*length = sizeof(*in);
+	} else {
+		struct sockaddr_in6* in6 = (struct sockaddr_in6*)name;
+
+		in6->sin6_addr = in6addr_loopback;
+		*length = sizeof(*in6);
+	}
+	name->ss_len = *length;
+	name->ss_family = family;
+	if (fd >= 0) {
+		bind(fd, (struct sockaddr*)name, *length);
+		getsockname(fd, (struct sockaddr*)name, length);
+	}
+	return fd;
+}
+
+static int unix_socket(int type, const char* path, struct sockaddr_un* name) {
+	int fd = socket(AF_UNIX, type, 0);
+
+	memset(name, 0, sizeof(*name));
+	name->sun_family = AF_UNIX;
+	strlcpy(name->sun_path, path, sizeof(name->sun_path));
+	name->sun_len = SUN_LEN(name);
+	if (fd >= 0) {
+		bind(fd, (struct sockaddr*)name, SUN_LEN(name));
+	}
+	return fd;
+}
+
+/* the address the system wrote is the one `want` names, in Darwin's layout */
+static int same_address(const struct sockaddr_storage* found, socklen_t length, const struct sockaddr_storage* want) {
+	if (found->ss_family != want->ss_family) {
+		return 0;
+	}
+	if (want->ss_family == AF_INET) {
+		const struct sockaddr_in* a = (const struct sockaddr_in*)found;
+		const struct sockaddr_in* b = (const struct sockaddr_in*)want;
+
+		return length == sizeof(*a) && a->sin_len == sizeof(*a) && a->sin_port == b->sin_port && a->sin_port != 0
+		    && a->sin_addr.s_addr == b->sin_addr.s_addr;
+	}
+	if (want->ss_family == AF_INET6) {
+		const struct sockaddr_in6* a = (const struct sockaddr_in6*)found;
+		const struct sockaddr_in6* b = (const struct sockaddr_in6*)want;
+
+		return length == sizeof(*a) && a->sin6_len == sizeof(*a) && a->sin6_port == b->sin6_port && a->sin6_port != 0
+		    && memcmp(&a->sin6_addr, &b->sin6_addr, sizeof(a->sin6_addr)) == 0;
+	}
+	return strncmp(((const struct sockaddr_un*)found)->sun_path, ((const struct sockaddr_un*)want)->sun_path,
+	    sizeof(((const struct sockaddr_un*)want)->sun_path)) == 0;
+}
+
+static void accept_check(const char* name, int family) {
+	struct sockaddr_storage at, from, peer;
+	socklen_t at_length, from_length, peer_length = sizeof(peer);
+	int server = loopback_socket(family, SOCK_STREAM, &at, &at_length);
+	int client = socket(family, SOCK_STREAM, 0);
+	int accepted = -1;
+
+	memset(&peer, 0, sizeof(peer));
+	memset(&from, 0, sizeof(from));
+	from_length = sizeof(from);
+	if (listen(server, 1) == 0 && connect(client, (struct sockaddr*)&at, at_length) == 0 && readable(server)
+	    && getsockname(client, (struct sockaddr*)&from, &from_length) == 0) {
+		accepted = accept(server, (struct sockaddr*)&peer, &peer_length);
+	}
+	check(name, accepted >= 0 && same_address(&peer, peer_length, &from), "accepted=%d family=%d length=%d", accepted,
+	    peer.ss_family, (int)peer_length);
+	close(accepted);
+	close(client);
+	close(server);
+}
+
+/* one datagram each way of sending, and the sender's address each way of receiving; no socket is connected */
+static void datagram_check(const char* kind, int receiver, int sender, const struct sockaddr_storage* to,
+    socklen_t to_length, const struct sockaddr_storage* sender_name) {
+	struct sockaddr_storage from;
+	socklen_t from_length;
+	struct msghdr message;
+	struct iovec part;
+	char name[64], text[8];
+	ssize_t sent, taken;
+	int use_message;
+
+	for (use_message = 0; use_message < 2; use_message++) {
+		memset(&message, 0, sizeof(message));
+		part.iov_base = "ping";
+		part.iov_len = 4;
+		message.msg_name = (void*)to;
+		message.msg_namelen = to_length;
+		message.msg_iov = &part;
+		message.msg_iovlen = 1;
+		errno = 0;
+		sent = use_message ? sendmsg(sender, &message, 0)
+		                   : sendto(sender, "ping", 4, 0, (const struct sockaddr*)to, to_length);
+		snprintf(name, sizeof(name), "%s_%s", kind, use_message ? "sendmsg" : "sendto");
+		check(name, sent == 4, "sent=%d", (int)sent);
+
+		memset(&from, 0, sizeof(from));
+		memset(text, 0, sizeof(text));
+		from_length = sizeof(from);
+		taken = -1;
+		if (sent == 4 && readable(receiver)) {
+			if (use_message) {
+				part.iov_base = text;
+				part.iov_len = sizeof(text);
+				message.msg_name = &from;
+				message.msg_namelen = sizeof(from);
+				taken = recvmsg(receiver, &message, 0);
+				from_length = message.msg_namelen;
+			} else {
+				taken = recvfrom(receiver, text, sizeof(text), 0, (struct sockaddr*)&from, &from_length);
+			}
+		}
+		snprintf(name, sizeof(name), "%s_%s_sender", kind, use_message ? "recvmsg" : "recvfrom");
+		check(name, taken == 4 && memcmp(text, "ping", 4) == 0 && same_address(&from, from_length, sender_name),
+		    "taken=%d family=%d length=%d", (int)taken, from.ss_family, (int)from_length);
+	}
+}
+
+static void internet_datagrams(const char* kind, int family) {
+	struct sockaddr_storage to, from;
+	socklen_t to_length, from_length;
+	int receiver = loopback_socket(family, SOCK_DGRAM, &to, &to_length);
+	int sender = loopback_socket(family, SOCK_DGRAM, &from, &from_length);
+
+	datagram_check(kind, receiver, sender, &to, to_length, &from);
+	close(receiver);
+	close(sender);
+}
+
+/* an address longer than the buffer: cut to it, the length says how long it is */
+static void short_buffer_check(void) {
+	struct sockaddr_storage to;
+	socklen_t to_length, length = 4;
+	int receiver = loopback_socket(AF_INET, SOCK_DGRAM, &to, &to_length);
+	int sender = socket(AF_INET, SOCK_DGRAM, 0);
+	unsigned char room[32];
+	ssize_t taken = -1;
+	char text[8];
+	int i, untouched = 1;
+
+	memset(room, 0xaa, sizeof(room));
+	if (sendto(sender, "x", 1, 0, (struct sockaddr*)&to, to_length) == 1 && readable(receiver)) {
+		taken = recvfrom(receiver, text, sizeof(text), 0, (struct sockaddr*)room, &length);
+	}
+	for (i = 4; i < (int)sizeof(room); i++) {
+		untouched &= room[i] == 0xaa;
+	}
+	check("short_address_buffer", taken == 1 && length == sizeof(struct sockaddr_in)
+	        && room[0] == sizeof(struct sockaddr_in) && room[1] == AF_INET && untouched,
+	    "taken=%d length=%d bytes=%02x %02x untouched=%d", (int)taken, (int)length, room[0], room[1], untouched);
+	close(receiver);
+	close(sender);
+}
+
+static void unix_addresses(void) {
+	char dir[] = "/tmp/socket-probe.XXXXXX";
+	char first[64], second[64], third[64];
+	struct sockaddr_un receiver_name, sender_name, listener_name, peer;
+	struct sockaddr_storage to, from;
+	socklen_t length = sizeof(peer);
+	int receiver, sender, server, client, accepted = -1;
+
+	if (mkdtemp(dir) == NULL) {
+		check("unix_setup", 0, "mkdtemp");
+		return;
+	}
+	snprintf(first, sizeof(first), "%s/r", dir);
+	snprintf(second, sizeof(second), "%s/s", dir);
+	snprintf(third, sizeof(third), "%s/l", dir);
+
+	receiver = unix_socket(SOCK_DGRAM, first, &receiver_name);
+	sender = unix_socket(SOCK_DGRAM, second, &sender_name);
+	memset(&to, 0, sizeof(to));
+	memcpy(&to, &receiver_name, sizeof(receiver_name));
+	memset(&from, 0, sizeof(from));
+	memcpy(&from, &sender_name, sizeof(sender_name));
+	datagram_check("unixdg", receiver, sender, &to, SUN_LEN(&receiver_name), &from);
+
+	server = unix_socket(SOCK_STREAM, third, &listener_name);
+	client = socket(AF_UNIX, SOCK_STREAM, 0);
+	memset(&peer, 0, sizeof(peer));
+	if (listen(server, 1) == 0 && connect(client, (struct sockaddr*)&listener_name, SUN_LEN(&listener_name)) == 0
+	    && readable(server)) {
+		accepted = accept(server, (struct sockaddr*)&peer, &length);
+	}
+	/* a socket without a name: XNU answers with sixteen bytes, the family and no path */
+	check("accept_address_unnamed", accepted >= 0 && length == 16 && peer.sun_family == AF_UNIX
+	        && peer.sun_path[0] == '\0', "accepted=%d family=%d length=%d", accepted, peer.sun_family, (int)length);
+
+	close(accepted);
+	close(client);
+	close(server);
+	close(sender);
+	close(receiver);
+	unlink(first);
+	unlink(second);
+	unlink(third);
+	rmdir(dir);
+}
+
+static void socket_checks(void) {
+	accept_check("accept_address_inet", AF_INET);
+	accept_check("accept_address_inet6", AF_INET6);
+	internet_datagrams("udp4", AF_INET);
+	internet_datagrams("udp6", AF_INET6);
+	short_buffer_check();
+	unix_addresses();
+}
+/* END_PROBE_SOCKETS */
+
 int main(void) {
 	setvbuf(stdout, NULL, _IONBF, 0);
 
@@ -575,6 +810,7 @@ int main(void) {
 	io_checks();
 	file_checks();
 	memory_checks();
+	socket_checks();
 
 	if (failed) {
 		printf("PROBE-FAIL " NAME " failed=%d/%d skipped=%d:%s\n", failed, total, skipped, failed_names);
