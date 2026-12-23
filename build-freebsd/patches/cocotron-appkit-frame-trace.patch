@@ -16,7 +16,7 @@ index 04693b7..f26e73a 100644
  
 +    if (getenv("DARLING_FRAME_TRACE") != NULL)
 +        NSLog(@"FRAME-TRACE present view %p visible %d software %d", self,
-+              (int) [_window isVisible], (int) windowNeedsSoftwareLayers(_window));
++              (int) [_window isVisible], (int) ([_window isVisible] && windowNeedsSoftwareLayers(_window)));
 +
      if (![_window isVisible] || !windowNeedsSoftwareLayers(_window))
          return;
