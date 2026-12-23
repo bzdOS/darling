@@ -455,3 +455,5 @@ libkqueue libkqueue-atfork-drop-entries.patch
 xnu xnu-emulation-attrlist-bounds.patch
 # sysctl, proc_pidinfo, getdirentries, getlogin and csrctl keep to the caller's size
 xnu xnu-emulation-caller-buffer-bounds.patch
+# statfs, fstatfs and getfsstat without 64-bit inodes write 336 bytes an entry, not 2168
+xnu xnu-emulation-legacy-statfs.patch

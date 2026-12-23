@@ -1,0 +1,254 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/conversion/stat/common.h b/darling/src/libsystem_kernel/emulation/include/conversion/stat/common.h
+--- a/darling/src/libsystem_kernel/emulation/include/conversion/stat/common.h
++++ b/darling/src/libsystem_kernel/emulation/include/conversion/stat/common.h
+@@ -137,13 +137,18 @@
+ 	short f_type;
+ 	long f_flags;
+ 	long f_reserved2[2];
+-	char f_fstypename[16];
+-	char f_mntonname[1024];
+-	char f_mntfromname[1024];
++	// MFSNAMELEN and MNAMELEN of the structure without 64-bit inodes
++	char f_fstypename[15];
++	char f_mntonname[90];
++	char f_mntfromname[90];
+ 	char f_reserved3;
+ 	long f_reserved4[4];
+ };
+ 
++#ifdef __x86_64__
++_Static_assert(sizeof(struct bsd_statfs) == 336, "the caller allocates XNU's struct statfs");
++#endif
++
+ struct bsd_statfs64
+ {
+ 	//short f_otype;
+@@ -195,5 +200,6 @@
+ #endif
+ void statfs_linux_to_bsd(const struct linux_statfs64* lstat, struct bsd_statfs* stat);
+ void statfs_linux_to_bsd64(const struct linux_statfs64* lstat, struct bsd_statfs64* stat);
++void statfs_bsd64_to_bsd(const struct bsd_statfs64* from, struct bsd_statfs* to);
+ 
+ #endif // LINUX_STAT_COMMON_H
+diff --git a/darling/src/libsystem_kernel/emulation/src/conversion/stat/common.c b/darling/src/libsystem_kernel/emulation/src/conversion/stat/common.c
+--- a/darling/src/libsystem_kernel/emulation/src/conversion/stat/common.c
++++ b/darling/src/libsystem_kernel/emulation/src/conversion/stat/common.c
+@@ -11,6 +11,11 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getuid.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getgid.h>
+ 
++#undef strlcpy
++
++extern void* memset(void* dest, int value, __SIZE_TYPE__ len);
++extern __SIZE_TYPE__ strlcpy(char* dst, const char* src, __SIZE_TYPE__ size);
++
+ void stat_linux_to_bsd(const struct linux_stat* lstat, struct stat* stat)
+ {
+ 	stat->st_dev = lstat->st_dev;
+@@ -83,3 +88,26 @@
+ 	stat->f_fsid = lstat->f_fsid;
+ 	stat->f_flags = lstat->f_flags; /* FIXME: convert flags */
+ }
++
++/* START_STATFS_BSD64_TO_BSD */
++// the older structure, filled as XNU's munge_statfs fills it
++void statfs_bsd64_to_bsd(const struct bsd_statfs64* from, struct bsd_statfs* to)
++{
++	memset(to, 0, sizeof(*to));
++	to->f_bsize = from->f_bsize;
++	to->f_iosize = from->f_iosize;
++	to->f_blocks = from->f_blocks;
++	to->f_bfree = from->f_bfree;
++	to->f_bavail = from->f_bavail;
++	to->f_files = from->f_files;
++	to->f_ffree = from->f_ffree;
++	to->f_fsid = from->f_fsid;
++	to->f_owner = from->f_owner;
++	to->f_reserved1 = from->f_fssubtype;
++	to->f_type = from->f_type;
++	to->f_flags = from->f_flags;
++	strlcpy(to->f_fstypename, from->f_fstypename, sizeof(to->f_fstypename));
++	strlcpy(to->f_mntonname, from->f_mntonname, sizeof(to->f_mntonname));
++	strlcpy(to->f_mntfromname, from->f_mntfromname, sizeof(to->f_mntfromname));
++}
++/* END_STATFS_BSD64_TO_BSD */
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstatfs.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstatfs.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstatfs.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstatfs.c
+@@ -18,11 +18,22 @@
+ extern __SIZE_TYPE__ strlen(const char* str);
+ extern int strncmp(const char* s1, const char* s2, __SIZE_TYPE__ len);
+ extern int sprintf(char *str, const char *format, ...);
++extern void* memset(void* dest, int value, __SIZE_TYPE__ len);
+ 
+ long sys_fstatfs(int fd, struct bsd_statfs* buf)
+ {
+ #ifdef __x86_64__
+-	return sys_fstatfs64(fd, (struct bsd_statfs64*) buf);
++	/* START_FSTATFS_LEGACY_BUFFER */
++	// the caller's structure is 336 bytes, fstatfs64 writes 2168
++	struct bsd_statfs64 full;
++	long ret;
++
++	memset(&full, 0, sizeof(full));
++	ret = sys_fstatfs64(fd, &full);
++	if (ret == 0)
++		statfs_bsd64_to_bsd(&full, buf);
++	return ret;
++	/* END_FSTATFS_LEGACY_BUFFER */
+ #else
+ #	warning Not implemented
+ 	return 0;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/getfsstat.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/getfsstat.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/getfsstat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/getfsstat.c
+@@ -13,28 +13,23 @@
+ 
+ extern char *strtok_r(char *str, const char *delim, char **saveptr);
+ extern unsigned long strlcpy(char* dst, const char* src, unsigned long size);
++extern void* memset(void* dest, int value, __SIZE_TYPE__ len);
+ 
+-long sys_getfsstat(struct bsd_statfs* buf, int bufsize, int flags)
+-{
+-#ifdef __x86_64__
+-	return sys_getfsstat64((struct bsd_statfs64*) buf, bufsize, flags);
+-#else
+-#	warning Not implemented
+-	return 0;
+-#endif
+-}
+-
+-long sys_getfsstat64(struct bsd_statfs64* buf, int bufsize, int flags)
++/* START_GETFSSTAT_TABLE */
++// one walk of the mount table for both structures: the room is counted in the
++// caller's own entry size, and the older entry is filled through the 64-bit inode one
++static long getfsstat_table(struct bsd_statfs64* buf, struct bsd_statfs* legacy, int bufsize)
+ {
+ 	int fd;
+ 	struct simple_readline_buf rbuf;
+ 	char line[512];
+ 	int count = 0;
++	__SIZE_TYPE__ entry_size = legacy != NULL ? sizeof(*legacy) : sizeof(*buf);
+ 
+ 	fd = sys_open("/proc/self/mounts", O_RDONLY, 0);
+ 	if (fd < 0)
+ 		return errno_linux_to_bsd(fd);
+-	
++
+ 	__simple_readline_init(&rbuf);
+ 
+ 	while (__simple_readline(fd, &rbuf, line, sizeof(line)))
+@@ -43,37 +38,52 @@
+ 		char* saveptr;
+ 		struct linux_statfs64 lbuf;
+ 
+-		if (buf != NULL)
++		if (buf != NULL || legacy != NULL)
+ 		{
+-			if (bufsize < sizeof(struct bsd_statfs64) * (count+1))
++			struct bsd_statfs64 full;
++			struct bsd_statfs64* entry;
++
++			if (bufsize < entry_size * (count+1))
+ 				break;
+ 
++			if (buf != NULL)
++			{
++				entry = &buf[count];
++			}
++			else
++			{
++				memset(&full, 0, sizeof(full));
++				entry = &full;
++			}
++
+ 			p = strtok_r(line, " ", &saveptr);
+ 			if (p == NULL)
+ 				continue;
+ 
+-			strlcpy(buf[count].f_mntfromname, p, sizeof(buf[count].f_mntfromname));
++			strlcpy(entry->f_mntfromname, p, sizeof(entry->f_mntfromname));
+ 
+ 			p = strtok_r(NULL, " ", &saveptr);
+ 			if (p == NULL)
+ 				continue;
+ 
+-			strlcpy(buf[count].f_mntonname, p, sizeof(buf[count].f_mntonname));
++			strlcpy(entry->f_mntonname, p, sizeof(entry->f_mntonname));
+ 
+ 			p = strtok_r(NULL, " ", &saveptr);
+ 			if (p == NULL)
+ 				continue;
+ 
+-			strlcpy(buf[count].f_fstypename, p, sizeof(buf[count].f_fstypename));
++			strlcpy(entry->f_fstypename, p, sizeof(entry->f_fstypename));
+ 
+ #ifdef __NR_statfs64
+-			if (LINUX_SYSCALL2(__NR_statfs64, (char*)buf[count].f_mntonname, &lbuf) < 0)
++			if (LINUX_SYSCALL2(__NR_statfs64, (char*)entry->f_mntonname, &lbuf) < 0)
+ #else
+-			if (LINUX_SYSCALL2(__NR_statfs, (char*)buf[count].f_mntonname, &lbuf) < 0)
++			if (LINUX_SYSCALL2(__NR_statfs, (char*)entry->f_mntonname, &lbuf) < 0)
+ #endif
+ 				continue;
+ 
+-			statfs_linux_to_bsd64(&lbuf, &buf[count]);
++			statfs_linux_to_bsd64(&lbuf, entry);
++			if (legacy != NULL)
++				statfs_bsd64_to_bsd(entry, &legacy[count]);
+ 		}
+ 
+ 		count++;
+@@ -82,3 +92,19 @@
+ 	close_internal(fd);
+ 	return count;
+ }
++/* END_GETFSSTAT_TABLE */
++
++long sys_getfsstat(struct bsd_statfs* buf, int bufsize, int flags)
++{
++#ifdef __x86_64__
++	return getfsstat_table(NULL, buf, bufsize);
++#else
++#	warning Not implemented
++	return 0;
++#endif
++}
++
++long sys_getfsstat64(struct bsd_statfs64* buf, int bufsize, int flags)
++{
++	return getfsstat_table(buf, NULL, bufsize);
++}
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/statfs.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/statfs.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/statfs.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/statfs.c
+@@ -14,16 +14,28 @@
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ 
+ #undef strlcpy
++#undef memset
+ 
+ extern char *strtok_r(char *str, const char *delim, char **saveptr);
+ extern __SIZE_TYPE__ strlcpy(char* dst, const char* src, __SIZE_TYPE__ size);
+ extern __SIZE_TYPE__ strlen(const char* str);
+ extern int strncmp(const char* s1, const char* s2, __SIZE_TYPE__ len);
++extern void* memset(void* dest, int value, __SIZE_TYPE__ len);
+ 
+ long sys_statfs(const char* path, struct bsd_statfs* buf)
+ {
+ #ifdef __x86_64__
+-	return sys_statfs64(path, (struct bsd_statfs64*) buf);
++	/* START_STATFS_LEGACY_BUFFER */
++	// the caller's structure is 336 bytes, statfs64 writes 2168
++	struct bsd_statfs64 full;
++	long ret;
++
++	memset(&full, 0, sizeof(full));
++	ret = sys_statfs64(path, &full);
++	if (ret == 0)
++		statfs_bsd64_to_bsd(&full, buf);
++	return ret;
++	/* END_STATFS_LEGACY_BUFFER */
+ #else
+ #	warning Not implemented
+ 	return 0;
