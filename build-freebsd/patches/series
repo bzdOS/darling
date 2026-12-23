@@ -474,3 +474,7 @@ cocotron cocotron-appkit-frame-trace.patch
 # table from the loader, with mount points translated back into guest paths. Applies after
 # xnu-emulation-legacy-statfs.patch.
 xnu xnu-emulation-host-mounts.patch
+# xnu-emulation-proc-info.patch: proc_pidinfo and sysctl KERN_PROC and KERN_PROCARGS2 read /proc, which the guest
+# does not have, so process queries failed or returned one byte of nothing. They take the host's process tables from
+# the loader, in Darwin's layouts, and answer only for processes darlingserver knows.
+xnu xnu-emulation-proc-info.patch

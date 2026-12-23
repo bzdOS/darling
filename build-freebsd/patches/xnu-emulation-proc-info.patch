@@ -1,0 +1,432 @@
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h
+@@ -2,6 +2,33 @@
+ #define _SYSCTL_PROC_H
+ 
+ #include <stdbool.h>
++#include <stdint.h>
++
++// START_DARLING_PROC_LOADER
++// The guest has no /proc where the host is not Linux. Its loader then answers from the host's process tables, in Darwin's
++// layouts, to a private prctl option. A loader without the option answers EINVAL and /proc is read as before.
++#define DARLING_PR_PROC    0x44505243 // "DPRC"
++#define DARLING_PROC_PROBE 0      // other values of `what` are proc_pidinfo flavors
++#define DARLING_PROC_KINFO 0x100  // struct kinfo_proc
++#define DARLING_PROC_PIDS  0x101  // struct darling_proc_id of every host process of this user
++#define DARLING_PROC_ARGS  0x102  // struct darling_proc_args and the strings behind it
++
++struct darling_proc_id {
++	int32_t pid, ppid, pgid, sid, zombie;
++};
++
++struct darling_proc_args {
++	int32_t argc;
++	int32_t host_path; // the executable path which follows is the host's
++	// executable path, NUL, one more NUL, then argc strings
++};
++
++bool darling_proc_loader(void);
++// bytes written, or a negative Linux errno
++long darling_proc_call(long what, int pid, uint64_t arg, void* buffer, long size);
++// is pid a process of this prefix? The loader sees the host's processes as well, the guest must not
++bool darling_proc_guest(int pid, bool* is_64_bit);
++// END_DARLING_PROC_LOADER
+ 
+ // Utility functions for parsing Linux procfs /proc/XX/stat
+ bool read_string(const char* path, char* dst, int maxlen);
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
+@@ -112,9 +112,10 @@
+ 
+ sysctl_handler(handle_proc)
+ {
+-	if (nlen < 4)
++	// KERN_PROC_ALL comes without the fourth element
++	if (nlen < 3 || (nlen < 4 && name[2] != KERN_PROC_ALL))
+ 		return -ENOENT;
+-	return _sysctl_proc(name[2], name[3], (struct kinfo_proc*) old, oldlen);
++	return _sysctl_proc(name[2], nlen < 4 ? 0 : name[3], (struct kinfo_proc*) old, oldlen);
+ }
+ 
+ sysctl_handler(handle_procargs32)
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
+@@ -13,9 +13,16 @@
+ #include <darling/emulation/common/simple.h>
+ #include <darling/emulation/conversion/dirent/getdirentries.h>
+ #include <darling/emulation/conversion/fcntl/open.h>
++#include <darling/emulation/common/base.h>
++#include <darling/emulation/conversion/errno.h>
++#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++#include <darling/emulation/linux_premigration/vchroot_expand.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/unistd/getpid.h>
+ 
+ #include <darlingserver/rpc.h>
+ 
++#include <stddef.h>
++
+ #ifndef isdigit
+ #	define isdigit(c) (c >= '0' && c <= '9')
+ #endif
+@@ -39,6 +46,227 @@
+ extern void* memset(void*, int, __SIZE_TYPE__);
+ extern void* memcpy(void* dest, const void*, __SIZE_TYPE__);
+ extern char *strncpy(char *dest, const char *src, __SIZE_TYPE__ n);
++extern __SIZE_TYPE__ strlcpy(char* dst, const char* src, __SIZE_TYPE__ n);
++
++// START_DARLING_PROC_LOADER
++// the loader fills the 64-bit layouts, a 32-bit process reads /proc as before
++#ifdef __LP64__
++_Static_assert(sizeof(struct kinfo_proc) == 648, "kinfo_proc size");
++_Static_assert(offsetof(struct kinfo_proc, kp_proc.p_flag) == 32, "p_flag");
++_Static_assert(offsetof(struct kinfo_proc, kp_proc.p_pid) == 40, "p_pid");
++_Static_assert(offsetof(struct kinfo_proc, kp_proc.p_comm) == 243, "p_comm");
++_Static_assert(offsetof(struct kinfo_proc, kp_eproc.e_pcred.p_ruid) == 392, "p_ruid");
++_Static_assert(offsetof(struct kinfo_proc, kp_eproc.e_ucred.cr_uid) == 420, "cr_uid");
++_Static_assert(offsetof(struct kinfo_proc, kp_eproc.e_ppid) == 560, "e_ppid");
++_Static_assert(offsetof(struct kinfo_proc, kp_eproc.e_tdev) == 572, "e_tdev");
++_Static_assert(offsetof(struct kinfo_proc, kp_eproc.e_flag) == 612, "e_flag");
++#endif
++
++long darling_proc_call(long what, int pid, uint64_t arg, void* buffer, long size)
++{
++	return LINUX_SYSCALL(__NR_prctl, DARLING_PR_PROC, what, pid, arg, buffer, size);
++}
++
++bool darling_proc_loader(void)
++{
++#ifdef __LP64__
++	static int has_it = 0; // 1 yes, -1 no
++
++	if (has_it == 0)
++		has_it = darling_proc_call(DARLING_PROC_PROBE, 0, 0, NULL, 0) == 0 ? 1 : -1;
++	return has_it > 0;
++#else
++	return false;
++#endif
++}
++
++bool darling_proc_guest(int pid, bool* is_64_bit)
++{
++	bool bits = sizeof(void*) == 8;
++
++	if (pid <= 0)
++		return false;
++	// oneself needs no question; anybody else has to be known to darlingserver
++	if (pid != sys_getpid() && dserver_rpc_task_is_64_bit(pid, &bits) < 0)
++		return false;
++	if (is_64_bit)
++		*is_64_bit = bits;
++	return true;
++}
++
++// one process as the guest may see it; false for a process which is not the guest's
++static bool loader_kinfo(int pid, struct kinfo_proc* kp)
++{
++	bool is_64_bit = sizeof(void*) == 8;
++	bool guest = darling_proc_guest(pid, &is_64_bit);
++
++	if (darling_proc_call(DARLING_PROC_KINFO, pid, 0, kp, sizeof(*kp)) < 0)
++		return false;
++	// darlingserver forgets a process when it exits, its parent still has to find the zombie
++	if (!guest && !(kp->kp_proc.p_stat == SZOMB && darling_proc_guest(kp->kp_eproc.e_ppid, NULL)))
++		return false;
++
++	if (is_64_bit)
++		kp->kp_proc.p_flag |= P_LP64;
++
++	// the user and group are the guest's, the same for all its processes
++	uid_t uid = sys_getuid();
++	gid_t gid = sys_getgid();
++	kp->kp_eproc.e_pcred.p_ruid = kp->kp_eproc.e_pcred.p_svuid = uid;
++	kp->kp_eproc.e_pcred.p_rgid = kp->kp_eproc.e_pcred.p_svgid = gid;
++	kp->kp_eproc.e_ucred.cr_uid = uid;
++	kp->kp_eproc.e_ucred.cr_ngroups = 1;
++	kp->kp_eproc.e_ucred.cr_groups[0] = gid;
++	return true;
++}
++
++static bool loader_kinfo_matches(const struct kinfo_proc* kp, int what, int flag, int sid)
++{
++	switch (what)
++	{
++		case KERN_PROC_ALL:
++		case KERN_PROC_LCID:
++			return true;
++		case KERN_PROC_PID:
++			return kp->kp_proc.p_pid == flag;
++		case KERN_PROC_PGRP:
++			return kp->kp_eproc.e_pgid == flag;
++		case KERN_PROC_SESSION:
++			return sid == flag;
++		case KERN_PROC_TTY:
++			return kp->kp_eproc.e_tdev == (dev_t)flag;
++		case KERN_PROC_UID:
++			return kp->kp_eproc.e_ucred.cr_uid == (uid_t)flag;
++		case KERN_PROC_RUID:
++			return kp->kp_eproc.e_pcred.p_ruid == (uid_t)flag;
++		default:
++			return false;
++	}
++}
++
++static int loader_sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* buflen)
++{
++	struct darling_proc_id single = { 0 };
++	struct darling_proc_id* ids = &single;
++	struct kinfo_proc kinfo;
++	unsigned long needed = 0, written = 0;
++	long count = 1;
++
++	if (what == KERN_PROC_PID)
++		single.pid = flag;
++	else
++	{
++		for (;;)
++		{
++			long room = darling_proc_call(DARLING_PROC_PIDS, 0, 0, NULL, 0);
++			if (room < 0)
++				return errno_linux_to_bsd(room);
++			room += 64; // processes started since
++			ids = (struct darling_proc_id*) malloc(room * sizeof(*ids));
++			if (ids == NULL)
++				return -ENOMEM;
++			count = darling_proc_call(DARLING_PROC_PIDS, 0, 0, ids, room * sizeof(*ids));
++			if (count >= 0)
++				break;
++			free(ids);
++			if (errno_linux_to_bsd(count) != -ENOMEM)
++				return errno_linux_to_bsd(count);
++		}
++	}
++
++	for (long i = 0; i < count; i++)
++	{
++		if (!loader_kinfo(ids[i].pid, &kinfo) || !loader_kinfo_matches(&kinfo, what, flag, ids[i].sid))
++			continue;
++
++		needed += sizeof(kinfo);
++		if (out != NULL && written + sizeof(kinfo) <= *buflen)
++		{
++			memcpy((char*) out + written, &kinfo, sizeof(kinfo));
++			written += sizeof(kinfo);
++		}
++	}
++
++	if (ids != &single)
++		free(ids);
++
++	if (out == NULL)
++	{
++		// as XNU does: room for processes which appear before the next call
++		*buflen = needed + 5 * sizeof(kinfo);
++		return 0;
++	}
++
++	*buflen = written;
++	return written < needed ? -ENOMEM : 0;
++}
++
++static int loader_sysctl_procargs(int pid, char* buf, unsigned long* buflen)
++{
++	struct vchroot_unexpand_args* exec = NULL;
++	struct darling_proc_args* args;
++	int ret = 0;
++
++	if (!darling_proc_guest(pid, NULL))
++		return -EINVAL;
++
++	long size = darling_proc_call(DARLING_PROC_ARGS, pid, 0, NULL, 0);
++	if (size < 0)
++		return errno_linux_to_bsd(size) == -ESRCH ? -EINVAL : errno_linux_to_bsd(size);
++
++	size += 256; // the process may rewrite its arguments meanwhile
++	args = (struct darling_proc_args*) malloc(size);
++	if (args == NULL)
++		return -ENOMEM;
++
++	size = darling_proc_call(DARLING_PROC_ARGS, pid, 0, args, size);
++	if (size < 0)
++	{
++		ret = errno_linux_to_bsd(size) == -ESRCH ? -EINVAL : errno_linux_to_bsd(size);
++		goto out;
++	}
++
++	const char* path = (const char*) (args + 1);
++	const char* argv = path + strlen(path) + 2;
++	unsigned long argv_len = (const char*) args + size - argv;
++
++	if (args->host_path)
++	{
++		exec = (struct vchroot_unexpand_args*) malloc(sizeof(*exec));
++		if (exec == NULL)
++		{
++			ret = -ENOMEM;
++			goto out;
++		}
++		strlcpy(exec->path, path, sizeof(exec->path));
++		if (vchroot_unexpand(exec) == 0)
++			path = exec->path;
++	}
++
++	unsigned long path_len = strlen(path) + 1;
++	unsigned long needed = sizeof(int) + path_len + 1 + argv_len;
++
++	if (buf != NULL)
++	{
++		if (*buflen < needed)
++			ret = -ENOMEM;
++		else
++		{
++			memcpy(buf, &args->argc, sizeof(int));
++			memcpy(buf + sizeof(int), path, path_len);
++			buf[sizeof(int) + path_len] = '\0';
++			memcpy(buf + sizeof(int) + path_len + 1, argv, argv_len);
++		}
++	}
++	*buflen = needed;
++
++out:
++	if (exec != NULL)
++		free(exec);
++	free(args);
++	return ret;
++}
++// END_DARLING_PROC_LOADER
+ 
+ int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* buflen)
+ {
+@@ -50,6 +278,8 @@
+ 
+ 	if (buflen == NULL)
+ 		return -EFAULT;
++	if (darling_proc_loader())
++		return loader_sysctl_proc(what, flag, out, buflen);
+ 	if (*buflen > 0 && out == NULL)
+ 		return -EFAULT;
+ 
+@@ -342,6 +572,9 @@
+ 	int argc = 0, i, arg0len = 0, argslen = 0;
+ 	int totallen, ret = 0;
+ 
++	if (darling_proc_loader())
++		return loader_sysctl_procargs(pid, buf, buflen);
++
+ 	__simple_sprintf(path, "/proc/%d/cmdline", pid);
+ 
+ 	if (!read_string(path, cmdline, sizeof(cmdline)))
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
+@@ -113,10 +113,112 @@
+ static long _proc_pidinfo_taskallinfo(int32_t pid, void* buffer, int32_t bufsize);
+ static long _proc_pidinfo_listthreads(int32_t pid, void* buffer, int32_t bufsize);
+ 
++// START_PROC_PIDINFO_LOADER
++// the loader fills these layouts
++_Static_assert(sizeof(struct proc_bsdinfo) == 136, "proc_bsdinfo");
++_Static_assert(sizeof(struct proc_bsdshortinfo) == 64, "proc_bsdshortinfo");
++_Static_assert(sizeof(struct proc_taskinfo) == 96, "proc_taskinfo");
++_Static_assert(sizeof(struct proc_taskallinfo) == 232, "proc_taskallinfo");
++_Static_assert(sizeof(struct proc_threadinfo) == 112, "proc_threadinfo");
++_Static_assert(sizeof(struct proc_uniqidentifierinfo) == 56, "proc_uniqidentifierinfo");
++_Static_assert(sizeof(struct proc_regioninfo) == 96, "proc_regioninfo");
++_Static_assert(sizeof(struct proc_regionwithpathinfo) == 1272, "proc_regionwithpathinfo");
++_Static_assert(sizeof(struct proc_regionpath) == 1040, "proc_regionpath");
++
++// a path of the host's, as the guest names it
++static void loader_unexpand(char* path, unsigned long size)
++{
++	struct vchroot_unexpand_args args;
++
++	if (!path[0])
++		return;
++	strncpy(args.path, path, sizeof(args.path) - 1);
++	args.path[sizeof(args.path) - 1] = '\0';
++	if (vchroot_unexpand(&args) == 0)
++	{
++		strncpy(path, args.path, size - 1);
++		path[size - 1] = '\0';
++	}
++}
++
++// PROC_PIDPATHINFO is not here: darlingserver answers it
++static long _proc_pidinfo_loader(int32_t pid, uint32_t flavor, uint64_t arg, void* buffer, int32_t bufsize)
++{
++	bool is_64_bit;
++	long ret;
++
++	if (!darling_proc_guest(pid, &is_64_bit))
++		return -ESRCH;
++
++	// XNU takes the size as uint32_t: a negative int is a very large buffer, not an empty one
++	ret = darling_proc_call(flavor, pid, arg, buffer, (uint32_t)bufsize);
++	if (ret < 0)
++		return errno_linux_to_bsd(ret);
++
++	uint32_t uid = sys_getuid();
++	uint32_t gid = sys_getgid();
++
++	switch (flavor)
++	{
++		case PROC_PIDTBSDINFO:
++		case PROC_PIDTASKALLINFO: // begins with the same structure
++		{
++			struct proc_bsdinfo* info = (struct proc_bsdinfo*) buffer;
++			info->pbi_uid = info->pbi_ruid = info->pbi_svuid = uid;
++			info->pbi_gid = info->pbi_rgid = info->pbi_svgid = gid;
++			if (is_64_bit)
++				info->pbi_flags |= PROC_FLAG_LP64;
++			break;
++		}
++		case PROC_PIDT_SHORTBSDINFO:
++		{
++			struct proc_bsdshortinfo* info = (struct proc_bsdshortinfo*) buffer;
++			info->pbsi_uid = info->pbsi_ruid = info->pbsi_svuid = uid;
++			info->pbsi_gid = info->pbsi_rgid = info->pbsi_svgid = gid;
++			if (is_64_bit)
++				info->pbsi_flags |= PROC_FLAG_LP64;
++			break;
++		}
++		case PROC_PIDREGIONPATHINFO:
++		{
++			struct proc_regionwithpathinfo* info = (struct proc_regionwithpathinfo*) buffer;
++			loader_unexpand(info->prp_vip.vip_path, sizeof(info->prp_vip.vip_path));
++			break;
++		}
++		case PROC_PIDREGIONPATH:
++		{
++			struct proc_regionpath* info = (struct proc_regionpath*) buffer;
++			loader_unexpand(info->prpo_path, sizeof(info->prpo_path));
++			break;
++		}
++	}
++
++	return ret;
++}
++// END_PROC_PIDINFO_LOADER
++
+ long _proc_pidinfo(int32_t pid, uint32_t flavor, uint64_t arg, void* buffer, int32_t bufsize)
+ {
+ 	switch (flavor)
+ 	{
++		case PROC_PIDLISTFDS:
++		case PROC_PIDTASKALLINFO:
++		case PROC_PIDTBSDINFO:
++		case PROC_PIDTASKINFO:
++		case PROC_PIDTHREADINFO:
++		case PROC_PIDLISTTHREADS:
++		case PROC_PIDREGIONINFO:
++		case PROC_PIDREGIONPATHINFO:
++		case PROC_PIDT_SHORTBSDINFO:
++		case PROC_PIDUNIQIDENTIFIERINFO:
++		case PROC_PIDREGIONPATH:
++			if (darling_proc_loader())
++				return _proc_pidinfo_loader(pid, flavor, arg, buffer, bufsize);
++			break;
++	}
++
++	switch (flavor)
++	{
+ 		// arg is a memory location we want to know about
+ 		// We return information on the mapping where the address belongs or any following mapping
+ 		// Then we return -ESRCH.
