@@ -1,0 +1,73 @@
+--- a/darling/src/libsystem_kernel/emulation/include/linux_premigration/ext/sys/epoll.h
++++ b/darling/src/libsystem_kernel/emulation/include/linux_premigration/ext/sys/epoll.h
+@@ -31,6 +31,14 @@
+ 	EPOLLET = 1u << 31
+ };
+ 
++/*
++ * Not part of Linux: with EPOLLERR the loader passes the errno of the socket in bits of epoll_event.events that no
++ * flag uses, because reading SO_ERROR instead would take the error away from its owner.
++ */
++#define EPOLL_SOERROR_SHIFT 16
++#define EPOLL_SOERROR_MASK (0xffu << EPOLL_SOERROR_SHIFT)
++#define EPOLL_SOERROR(events) (((events) & EPOLL_SOERROR_MASK) >> EPOLL_SOERROR_SHIFT)
++
+ #define EPOLL_CTL_ADD 1
+ #define EPOLL_CTL_DEL 2
+ #define EPOLL_CTL_MOD 3
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/epoll_wait.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/epoll_wait.c
+@@ -26,5 +26,17 @@
+ 		return -1;
+ 	}
+ 
++	/* START_EPOLL_SOERROR */
++	// the errno of an EPOLLERR event arrives as a Linux number
++	for (int i = 0; i < rv; i++)
++	{
++		uint32_t events = __events[i].events;
++
++		if (EPOLL_SOERROR(events) != 0)
++			__events[i].events = (events & ~EPOLL_SOERROR_MASK)
++				| ((uint32_t) errno_linux_to_bsd(EPOLL_SOERROR(events)) << EPOLL_SOERROR_SHIFT);
++	}
++	/* END_EPOLL_SOERROR */
++
+ 	return rv;
+ }
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/connect.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/connect.c
+@@ -42,29 +42,15 @@
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	// DARLING workaround: Darwin clients on Darling-arm64 often set
+-	// O_NONBLOCK on the socket and then wait for connect completion via
+-	// Mach kqueue paths that Darling's kqueue plumbing doesn't yet wire
+-	// through to Linux socket-fd readiness events. Temporarily clear
+-	// O_NONBLOCK so the underlying Linux connect() blocks until the TCP
+-	// handshake completes, then restore the original flags. The caller
+-	// sees ret=0 instead of EINPROGRESS — close enough for the typical
+-	// "connect then send" sequence to work without polling.
+-	long flags = LINUX_SYSCALL(__NR_fcntl, fd, 3 /*F_GETFL*/, 0);
+-	int was_nonblock = (flags >= 0) && (flags & 0x800 /*O_NONBLOCK*/);
+-	if (was_nonblock) {
+-		LINUX_SYSCALL(__NR_fcntl, fd, 4 /*F_SETFL*/, flags & ~0x800L);
+-	}
+-
++	/* START_CONNECT_CALL */
++	// O_NONBLOCK stays as the caller set it: a non-blocking socket gets EINPROGRESS here,
++	// and completion or failure is reported by kqueue, poll and select.
+ #ifdef __NR_socketcall
+ 	ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_CONNECT, ((long[6]) { fd, fixed, socklen }));
+ #else
+ 	ret = LINUX_SYSCALL(__NR_connect, fd, fixed, socklen);
+ #endif
+-
+-	if (was_nonblock) {
+-		LINUX_SYSCALL(__NR_fcntl, fd, 4 /*F_SETFL*/, flags);  // restore O_NONBLOCK
+-	}
++	/* END_CONNECT_CALL */
+ 
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);

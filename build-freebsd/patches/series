@@ -426,3 +426,6 @@ xnu xnu-socket-guest-messages-over-bounds.patch
 # syslog-drop-libinfo-shim.patch: libsystem_asl carried stand-ins for the membership and profile calls of Libinfo,
 # written while the tree had no Libinfo. One of them clashes with the header of Libinfo, so the build stopped.
 syslog syslog-drop-libinfo-shim.patch
+# xnu-emulation-nonblocking-connect.patch: connect cleared O_NONBLOCK around the call, so a non-blocking socket
+# blocked until it was connected and never saw EINPROGRESS. epoll_wait converts the errno the loader sends with EPOLLERR.
+xnu xnu-emulation-nonblocking-connect.patch
