@@ -4,7 +4,8 @@
  * PURPOSE: hw.memsize was 0 and hw.ncpu was 200112. A browser divides by the first and sizes its thread pools by the
  *   second. Libraries choose their code by the processor capability word, so it must say what cpuid says, and
  *   hw.optional.* must say what the word says. The other questions about the machine and the task are held to the same
- *   rule: a true answer or an error, never a made-up success, and never the end of the server.
+ *   rule: a true answer or an error, never a made-up success, and never the end of the server. The CPU times of the
+ *   task and of its threads and the load of the processors were all zero.
  * INTERFACE: sh build-freebsd/guest-probe.sh host-facts-probe 60
  *   PROBE-OK host-facts: <N> cases
  *   PROBE-FAIL host-facts: <case> ... (every case has its own HOSTF line above)
@@ -13,13 +14,16 @@
  * END_AI_HEADER */
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <semaphore.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/time.h>
 #include <sys/sysctl.h>
 #include <mach/mach.h>
@@ -403,6 +407,235 @@ static void host_errno(void)
 }
 /* END_HOST_ERRNO */
 
+/* START_CPU_TIMES: the times of the task and of a thread are the host's, and grow with the work done. All in us. */
+#define BUSY_US    200000ULL
+#define GIVE_UP_US 20000000ULL
+/* the two sides read their clocks at different moments, and a running thread is accounted for by time slices */
+#define LAG_US     100000ULL
+
+static uint64_t clock_us(clockid_t clock)
+{
+	return clock_gettime_nsec_np(clock) / 1000;
+}
+
+static uint64_t micros(time_value_t user, time_value_t system)
+{
+	return ((uint64_t)user.seconds + system.seconds) * 1000000 + user.microseconds + system.microseconds;
+}
+
+/* compute for BUSY_US of this thread's time; the wall clock bounds a thread clock that does not move */
+static void burn(void)
+{
+	uint64_t start = clock_us(CLOCK_THREAD_CPUTIME_ID), wall = clock_us(CLOCK_UPTIME_RAW);
+	volatile unsigned int sink = 0;
+
+	while (clock_us(CLOCK_THREAD_CPUTIME_ID) - start < BUSY_US && clock_us(CLOCK_UPTIME_RAW) - wall < GIVE_UP_US) {
+		for (unsigned int i = 0; i < 100000; i++)
+			sink += i;
+	}
+}
+
+static kern_return_t thread_times(pthread_t thread, thread_basic_info_data_t *info)
+{
+	mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+
+	memset(info, 0, sizeof *info);
+	return thread_info(pthread_mach_thread_np(thread), THREAD_BASIC_INFO, (thread_info_t)info, &count);
+}
+
+/* what TASK_THREAD_TIMES_INFO says of the live threads, and MACH_TASK_BASIC_INFO of those that have exited */
+static int task_times(uint64_t *live, uint64_t *exited)
+{
+	struct task_thread_times_info threads;
+	struct mach_task_basic_info basic;
+	mach_msg_type_number_t count = TASK_THREAD_TIMES_INFO_COUNT;
+
+	memset(&threads, 0, sizeof threads);
+	if (task_info(mach_task_self(), TASK_THREAD_TIMES_INFO, (task_info_t)&threads, &count) != KERN_SUCCESS ||
+		task_sizes(&basic) != KERN_SUCCESS)
+		return 0;
+	*live = micros(threads.user_time, threads.system_time);
+	*exited = micros(basic.user_time, basic.system_time);
+	return 1;
+}
+
+static uint64_t process_us(void)
+{
+	struct rusage usage;
+
+	memset(&usage, 0, sizeof usage);
+	getrusage(RUSAGE_SELF, &usage);
+	return ((uint64_t)usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) * 1000000 + usage.ru_utime.tv_usec +
+		usage.ru_stime.tv_usec;
+}
+
+static int worked[2], leave[2];
+
+static void *worker(void *unused)
+{
+	char byte = 0;
+
+	burn();
+	write(worked[1], &byte, 1);
+	read(leave[0], &byte, 1);
+	return unused;
+}
+
+static void cpu_times(void)
+{
+	thread_basic_info_data_t before, after, other;
+	struct task_absolutetime_info absolute;
+	mach_msg_type_number_t count;
+	uint64_t mine, used, live = 0, exited = 0, live_after = 0, exited_after = 0, total, started, ended, wall;
+	pthread_t thread;
+	char byte = 0;
+	kern_return_t kr;
+
+	kr = thread_times(pthread_self(), &before);
+	burn();
+	mine = clock_us(CLOCK_THREAD_CPUTIME_ID);
+	if (kr == KERN_SUCCESS)
+		kr = thread_times(pthread_self(), &after);
+	used = micros(after.user_time, after.system_time);
+	check("thread-info-basic", kr == KERN_SUCCESS, kr, 0);
+	check("thread-time-grows", used >= micros(before.user_time, before.system_time) + BUSY_US / 2, used,
+		micros(before.user_time, before.system_time) + BUSY_US);
+	check("thread-time-agrees", used + LAG_US >= mine && used <= clock_us(CLOCK_THREAD_CPUTIME_ID) + LAG_US / 5, used,
+		mine);
+	check("thread-state-self", after.run_state == TH_STATE_RUNNING, after.run_state, TH_STATE_RUNNING);
+	check("thread-cpu-usage", after.cpu_usage >= 0 && after.cpu_usage <= TH_USAGE_SCALE, after.cpu_usage,
+		TH_USAGE_SCALE);
+
+	if (pipe(worked) != 0 || pipe(leave) != 0 || pthread_create(&thread, NULL, worker, NULL) != 0) {
+		check("thread-create", 0, errno, 0);
+		return;
+	}
+	read(worked[0], &byte, 1);
+	usleep(100000);
+	kr = thread_times(thread, &other);
+	used = micros(other.user_time, other.system_time);
+	check("other-thread-time", kr == KERN_SUCCESS && used >= BUSY_US / 2, used, BUSY_US);
+	check("other-thread-waits", other.run_state == TH_STATE_WAITING, other.run_state, TH_STATE_WAITING);
+
+	check("task-thread-times", task_times(&live, &exited) && live >= BUSY_US, live, 2 * BUSY_US);
+	write(leave[1], &byte, 1);
+	pthread_join(thread, NULL);
+	/* the join returns a moment before the host thread is gone */
+	wall = clock_us(CLOCK_UPTIME_RAW);
+	do {
+		usleep(10000);
+		if (!task_times(&live_after, &exited_after))
+			break;
+	} while (exited_after < exited + BUSY_US / 2 && clock_us(CLOCK_UPTIME_RAW) - wall < GIVE_UP_US / 10);
+	check("exited-thread-time", exited_after >= exited + BUSY_US / 2, exited_after, exited + BUSY_US);
+	/* the kernel divides each sum into user and system time on its own, hence the millisecond */
+	check("task-time-kept", live_after + exited_after + 1000 >= live + exited, live_after + exited_after, live + exited);
+
+	memset(&absolute, 0, sizeof absolute);
+	count = TASK_ABSOLUTETIME_INFO_COUNT;
+	started = process_us();
+	kr = task_info(mach_task_self(), TASK_ABSOLUTETIME_INFO, (task_info_t)&absolute, &count);
+	ended = process_us();
+	total = (absolute.total_user + absolute.total_system) / 1000;
+	check("task-absolute-time", kr == KERN_SUCCESS && total + LAG_US >= started && total <= ended + LAG_US / 5, total,
+		started);
+	check("task-absolute-threads", kr == KERN_SUCCESS && absolute.threads_user + absolute.threads_system > 0 &&
+		(absolute.threads_user + absolute.threads_system) / 1000 + BUSY_US / 2 <= total,
+		(absolute.threads_user + absolute.threads_system) / 1000, total - BUSY_US);
+}
+/* END_CPU_TIMES */
+
+/* START_TASK_SIZES_KNOWN: what is not known is not claimed */
+static void sizes_known(void)
+{
+	struct mach_task_basic_info basic;
+	task_vm_info_data_t vm;
+	mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+	kern_return_t kr;
+
+	kr = task_sizes(&basic);
+	check("resident-max", kr == KERN_SUCCESS && basic.resident_size_max >= basic.resident_size &&
+		basic.resident_size_max < COMMPAGE_MEMORY, basic.resident_size_max, basic.resident_size);
+	kr = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &count);
+	check("vm-info-revision", kr == KERN_SUCCESS && count == TASK_VM_INFO_REV0_COUNT, count, TASK_VM_INFO_REV0_COUNT);
+}
+/* END_TASK_SIZES_KNOWN */
+
+/* START_PROCESSOR_LOAD */
+static int processor_ticks(natural_t cpus, uint64_t ticks[CPU_STATE_MAX], uint64_t *each, unsigned int room)
+{
+	processor_cpu_load_info_t load;
+	processor_info_array_t array;
+	mach_msg_type_number_t words;
+	natural_t seen;
+
+	if (host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &seen, &array, &words) != KERN_SUCCESS)
+		return 0;
+	load = (processor_cpu_load_info_t)array;
+	memset(ticks, 0, CPU_STATE_MAX * sizeof *ticks);
+	for (natural_t cpu = 0; cpu < seen && cpu < room; cpu++) {
+		each[cpu] = 0;
+		for (int state = 0; state < CPU_STATE_MAX; state++) {
+			ticks[state] += load[cpu].cpu_ticks[state];
+			each[cpu] += load[cpu].cpu_ticks[state];
+		}
+	}
+	vm_deallocate(mach_task_self(), (vm_address_t)array, words * sizeof(integer_t));
+	return seen == cpus && words == seen * CPU_STATE_MAX;
+}
+
+static int host_ticks(uint64_t ticks[CPU_STATE_MAX])
+{
+	host_cpu_load_info_data_t load;
+	mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
+
+	if (host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&load, &count) != KERN_SUCCESS)
+		return 0;
+	for (int state = 0; state < CPU_STATE_MAX; state++)
+		ticks[state] = load.cpu_ticks[state];
+	return 1;
+}
+
+static void processor_load(const host_basic_info_data_t *info)
+{
+	static uint64_t each[MOST_CPUS], later[MOST_CPUS];
+	uint64_t first[CPU_STATE_MAX] = { 0 }, second[CPU_STATE_MAX] = { 0 }, whole[CPU_STATE_MAX] = { 0 },
+		whole_later[CPU_STATE_MAX] = { 0 };
+	processor_set_name_t set = MACH_PORT_NULL;
+	processor_set_load_info_data_t pset;
+	mach_msg_type_number_t count = PROCESSOR_SET_LOAD_INFO_COUNT;
+	natural_t cpus = (natural_t)info->logical_cpu;
+	uint64_t grown = 0, host_grown = 0;
+	int ok, silent = 0, back = 0, host_back = 0;
+	kern_return_t kr;
+
+	ok = processor_ticks(cpus, first, each, MOST_CPUS) && host_ticks(whole);
+	check("processor-ticks", ok, ok, 1);
+	for (natural_t cpu = 0; cpu < cpus && cpu < MOST_CPUS; cpu++)
+		silent += each[cpu] == 0;
+	check("processor-ticks-nonzero", ok && silent == 0, silent, 0);
+	burn();
+	ok = processor_ticks(cpus, second, later, MOST_CPUS) && host_ticks(whole_later);
+	for (int state = 0; state < CPU_STATE_MAX; state++) {
+		grown += second[state] - first[state];
+		host_grown += whole_later[state] - whole[state];
+		back += second[state] < first[state];
+		host_back += whole_later[state] < whole[state];
+	}
+	/* 100 ticks a second on each processor; the burning one alone has had 20 */
+	check("processor-ticks-grow", ok && back == 0 && grown >= 10 && grown < (1ULL << 31), grown, 20 * cpus);
+	check("host-ticks-grow", ok && host_back == 0 && host_grown >= 10 && host_grown < (1ULL << 31), host_grown,
+		20 * cpus);
+
+	kr = processor_set_default(mach_host_self(), &set);
+	memset(&pset, 0, sizeof pset);
+	if (kr == KERN_SUCCESS)
+		kr = processor_set_statistics(set, PROCESSOR_SET_LOAD_INFO, (processor_set_info_t)&pset, &count);
+	check("processor-set-load", kr == KERN_SUCCESS && pset.mach_factor > 0 && pset.task_count > 0 &&
+		pset.thread_count >= pset.task_count, pset.mach_factor, 1);
+}
+/* END_PROCESSOR_LOAD */
+
 int main(void)
 {
 	host_basic_info_data_t info;
@@ -420,6 +653,9 @@ int main(void)
 	refused();
 	vm_counters();
 	host_errno();
+	cpu_times();
+	sizes_known();
+	processor_load(&info);
 	if (failed[0] != '\0') {
 		printf("PROBE-FAIL host-facts:%s\n", failed);
 		return 1;
