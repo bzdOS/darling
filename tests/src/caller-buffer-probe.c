@@ -6,7 +6,8 @@
  *   getfsstat with and without 64-bit inodes, proc_pidinfo, sysctl, getlogin, csrctl, readlink, getsockname,
  *   getsockopt, recvmsg control data), each with sizes of 0, 4, 8, the exact one and more, in front of bytes that have
  *   to stay as they were. Also: ATTR_DIR_ENTRYCOUNT does not count "." and "..", does not move the caller's directory
- *   position, and TIOCIXON returns 0. More descriptors than the control buffer holds leave none open behind it, and
+ *   position, and TIOCIXON returns 0. Directory reads with little room lose no entry and report where they started.
+ *   More descriptors than the control buffer holds leave none open behind it, and
  *   LOCAL_PEERPID names the peer of a socketpair and of a connection (a listening socket has none).
  * INTERFACE: no arguments (the argument "getlogin" is the probe's own, for its child without USER). One line per failed
  *   check, then one verdict line, exit 0 or 3:
@@ -47,6 +48,9 @@
 #define LINK_PATH "/tmp/caller-buffer-probe.link"
 #define LINK_TARGET "0123456789abcdef"
 #define SOCKET_PATH "/tmp/caller-buffer-probe.sock"
+/* files with four-letter names: their records differ in size between the two kernels */
+#define NAMES_PATH "/tmp/caller-buffer-probe.names"
+#define NAMES 12
 
 #define AREA 65536
 #define FILL 0xA5
@@ -230,6 +234,76 @@ static void group_attrlist(void) {
 /* END_ATTRLIST */
 
 /* START_DIRENTRIES */
+/* reads on from the descriptor's position until a read gives nothing and returns the number of
+ * records; the "nmNN" ones are marked in *seen. Each read has to report the position it began at */
+static int drain(int dir, long size, int legacy, unsigned int* seen) {
+	const int reclen_at = legacy ? 4 : 16;
+	const int name_at = legacy ? 8 : 21;
+	int records = 0;
+
+	while (records <= 2 * NAMES) {
+		long before = lseek(dir, 0, SEEK_CUR);
+		long base = -1;
+		uint16_t reclen;
+		long rc;
+
+		fresh();
+		rc = legacy ? legacy_getdirentries(dir, (char*)area, (int)size, &base)
+			    : raw_getdirentries64(dir, area, size, &base);
+		if (rc <= 0)
+			break;
+		check(base == before, "a directory read reports where it began", size);
+		for (long at = 0; at < rc; at += reclen) {
+			const char* name = (const char*)area + at + name_at;
+
+			memcpy(&reclen, area + at + reclen_at, sizeof(reclen));
+			if (reclen == 0)
+				break;
+			records++;
+			if (name[0] == 'n' && name[1] == 'm')
+				*seen |= 1u << atoi(name + 2);
+		}
+	}
+	return records;
+}
+
+static void short_reads(void) {
+	const unsigned int all = (1u << NAMES) - 1;
+	char path[sizeof(NAMES_PATH) + 8];
+	int dir;
+
+	mkdir(NAMES_PATH, 0700);
+	for (int i = 0; i < NAMES; i++) {
+		snprintf(path, sizeof(path), "%s/nm%02d", NAMES_PATH, i);
+		close(open(path, O_CREAT | O_WRONLY, 0600));
+	}
+	dir = open(NAMES_PATH, O_RDONLY);
+
+	for (int legacy = 0; legacy <= 1; legacy++) {
+		/* room for "." and "..", not for a name */
+		const long dots_only = legacy ? 12 : 28;
+		unsigned int seen = 0;
+		int records;
+
+		lseek(dir, 0, SEEK_SET);
+		records = drain(dir, 112, legacy, &seen);
+		check(records == NAMES + 2 && seen == all, "reads of 112 bytes give every entry once", records);
+
+		seen = 0;
+		lseek(dir, 0, SEEK_SET);
+		records = drain(dir, dots_only, legacy, &seen);
+		records += drain(dir, 4096, legacy, &seen);
+		check(records == NAMES + 2 && seen == all, "a record that did not fit is still there for the next read", records);
+	}
+
+	close(dir);
+	for (int i = 0; i < NAMES; i++) {
+		snprintf(path, sizeof(path), "%s/nm%02d", NAMES_PATH, i);
+		unlink(path);
+	}
+	rmdir(NAMES_PATH);
+}
+
 static void group_dirent(void) {
 	static const long sizes[] = { 0, 4, 8, 11, 12, 26, 27, 28, 29, 55, 56, 4096 };
 	int dir = open(DIR_PATH, O_RDONLY);
@@ -262,6 +336,7 @@ static void group_dirent(void) {
 			check(rc > 0, "getdirentries reads entries", size);
 	}
 	close(dir);
+	short_reads();
 }
 /* END_DIRENTRIES */
 
