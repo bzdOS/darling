@@ -1,0 +1,256 @@
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/execve.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/execve.c
+@@ -150,7 +150,7 @@ long sys_execve(const char* fname, const
+ 
+ 			ret = vchroot_expand(&vc);
+ 			if (ret < 0)
+-				return ret;
++				return errno_linux_to_bsd(ret);
+ 
+ 			path_to_exec = mldr_path;
+ 	} else if (is_macho) {
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
+@@ -25,6 +25,8 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/setuid.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/setgid.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/setpgid.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/unistd/setsid.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/fileport_makefd.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/signal/sigprocmask.h>
+ #include <darling/emulation/other/mach/lkm.h>
+ #include <darling/emulation/common/simple.h>
+@@ -47,18 +49,94 @@
+ 
+ extern _libkernel_functions_t _libkernel_functions;
+ 
++/* START_SPAWN_FILEPORTS */
++// A fileport is a name in the port space of the caller and means nothing in the forked child, so the caller turns
++// it into a descriptor. fds[] gets one entry per fileport action, in their order: the descriptor, or the negative
++// error, which is reported when its action comes up.
++static int spawn_fileport_count(const xnu_posix_spawn_file_actions_t acts)
++{
++	int count = 0;
++
++	for (int i = 0; i < acts->psfa_act_count; i++)
++		if (acts->psfa_act_acts[i].psfaa_type == XNU_PSFA_FILEPORT_DUP2)
++			count++;
++	return count;
++}
++
++static void spawn_fileports_open(const xnu_posix_spawn_file_actions_t acts, int* fds)
++{
++	for (int i = 0; i < acts->psfa_act_count; i++)
++		if (acts->psfa_act_acts[i].psfaa_type == XNU_PSFA_FILEPORT_DUP2)
++			*fds++ = sys_fileport_makefd(acts->psfa_act_acts[i].psfaa_fileport);
++}
++
++static void spawn_fileports_close(const int* fds, int count)
++{
++	for (int i = 0; i < count; i++)
++		if (fds[i] >= 0)
++			close_internal(fds[i]);
++}
++/* END_SPAWN_FILEPORTS */
++
++/* START_SPAWN_MAKE_WAY */
++static int spawn_action_names(const struct xnu__psfa_action* act, int fd)
++{
++	switch (act->psfaa_type)
++	{
++		case XNU_PSFA_DUP2:
++			return fd == act->psfaa_filedes || fd == act->psfaa_dup2args.psfad_newfiledes;
++		case XNU_PSFA_FILEPORT_DUP2:
++			// psfaa_filedes shares its place with the port name
++			return fd == act->psfaa_dup2args.psfad_newfiledes;
++		case XNU_PSFA_CHDIR:
++			return 0;
++		default:
++			return fd == act->psfaa_filedes;
++	}
++}
++
++// An action may name the number at which a descriptor of the launch itself stands: ours moves to a number that the
++// action does not name and stays close-on-exec, or the parent would wait for the new image to end.
++static long spawn_make_way(const struct xnu__psfa_action* act, int* ours)
++{
++	while (*ours >= 0 && spawn_action_names(act, *ours))
++	{
++		// only upwards: a lower number may be free and still be named, like the closed source of a dup2
++		long moved = sys_fcntl_nocancel(*ours, F_DUPFD_CLOEXEC, *ours + 1);
++		if (moved < 0)
++			return moved;
++
++		close_internal(*ours);
++		*ours = moved;
++	}
++	return 0;
++}
++/* END_SPAWN_MAKE_WAY */
++
+ long sys_posix_spawn(int* pid, const char* path, const struct _posix_spawn_args_desc* desc,
+ 		char** argvp, char** envp)
+ {
+ 	int ret, my_pid;
+ 	int pipe[2] = { -1, -1 };
++	int fileport_count = (desc && desc->factp) ? spawn_fileport_count(desc->factp) : 0;
++	int fileport_index = 0; // the first one whose action has not come up yet
++	int* fileports = NULL;
++
++	if (fileport_count > 0)
++	{
++		fileports = (int*) __builtin_alloca(fileport_count * sizeof(int));
++		spawn_fileports_open(desc->factp, fileports);
++	}
+ 
+ 	if (desc && desc->attrp && desc->attrp->psa_flags & POSIX_SPAWN_SETEXEC)
+ 		goto no_fork;
+ 
+ 	ret = LINUX_SYSCALL(__NR_pipe2, pipe, LINUX_O_CLOEXEC);
+ 	if (ret < 0)
+-		return ret;
++	{
++		spawn_fileports_close(fileports, fileport_count);
++		return errno_linux_to_bsd(ret);
++	}
+ 
+ 	// we don't want to call user atfork callbacks, but we *do* want to call most
+ 	// libsystem atfork callbacks to set up the environment for some of the calls we need
+@@ -88,6 +166,13 @@ no_fork:
+ 				if (ret != 0)
+ 					goto fail;
+ 			}
++			// after the group, as in XNU: the group of a session leader cannot be changed
++			if (desc->attrp->psa_flags & POSIX_SPAWN_SETSID)
++			{
++				ret = sys_setsid();
++				if (ret < 0)
++					goto fail;
++			}
+ 			if (desc->attrp->psa_flags & POSIX_SPAWN_SETSIGMASK)
+ 			{
+ 				ret = sys_sigprocmask(3 /* SIG_SETMASK */, &desc->attrp->psa_sigmask, NULL);
+@@ -133,7 +218,8 @@ no_fork:
+ 			}
+ 			/* END_SPAWN_CLOEXEC_DEFAULT */
+ 
+-			// TODO: other attributes
++			// POSIX_SPAWN_SETSIGDEF has nothing to do: exec carries no ignored signal into the new image
++			// TODO: scheduling attributes, process type, jetsam and persona are not applied
+ 		}
+ 		if (desc && desc->factp)
+ 		{
+@@ -151,15 +237,14 @@ no_fork:
+ 
+ 				//__simple_kprintf("act count (on iter %d): %d\n", i, desc->factp->psfa_act_count);
+ 
+-				if (act->psfaa_filedes == pipe[1] || (act->psfaa_type == XNU_PSFA_DUP2 && act->psfaa_dup2args.psfad_newfiledes == pipe[1]))
++				ret = spawn_make_way(act, &pipe[1]);
++				if (ret < 0)
++					goto fail;
++				for (int held = fileport_index; held < fileport_count; held++)
+ 				{
+-					// the moved end has to stay close-on-exec, or the parent waits for the new image to end
+-					ret = sys_fcntl_nocancel(pipe[1], F_DUPFD_CLOEXEC, 0);
++					ret = spawn_make_way(act, &fileports[held]);
+ 					if (ret < 0)
+ 						goto fail;
+-
+-					close_internal(pipe[1]);
+-					pipe[1] = ret;
+ 				}
+ 
+ 				switch (act->psfaa_type)
+@@ -203,6 +288,25 @@ no_fork:
+ 						}
+ 						break;
+ 
++					case XNU_PSFA_FILEPORT_DUP2:
++					{
++						int fd = fileports[fileport_index++];
++						if (fd < 0)
++						{
++							ret = fd;
++							goto fail;
++						}
++						// for the same reason as with dup2: the target may not be replaced
++						if (guest_guard_holds(act->psfaa_dup2args.psfad_newfiledes, GUEST_GUARD_CLOSE))
++							ret = -EPERM;
++						else
++							ret = sys_dup2(fd, act->psfaa_dup2args.psfad_newfiledes);
++						close_internal(fd);
++						if (ret < 0)
++							goto fail;
++						break;
++					}
++
+ 					case XNU_PSFA_OPEN:
+ 					{
+ 						//__simple_kprintf("opening %s to %d\n", act->psfaa_openargs.psfao_path, act->psfaa_filedes);
+@@ -266,8 +370,9 @@ no_fork:
+ 					} break;
+ 
+ 					default:
+-						//__simple_kprintf("unknown PSFA type %d\n", act->psfaa_type);
+-						;
++						// a launch that leaves out what it was asked for must not look like a success
++						ret = -EINVAL;
++						goto fail;
+ 				}
+ 			}
+ 
+@@ -304,8 +409,8 @@ fail:
+ 		//__simple_kprintf("posix_spawn is failing with %d\n", ret);
+ 		if (desc && desc->attrp && desc->attrp->psa_flags & POSIX_SPAWN_SETEXEC)
+ 		{
+-			// no_fork case
+-			ret = errno_linux_to_bsd(ret);
++			// no_fork case: the caller lives on. every call above answers with a BSD error already
++			spawn_fileports_close(fileports + fileport_index, fileport_count - fileport_index);
+ 			return ret;
+ 		}
+ 		else
+@@ -318,22 +423,18 @@ fail:
+ 	else
+ 	{
+ 		// parent
+-		int err;
+-
+ 		// close the writing side
+ 		close_internal(pipe[1]);
++		spawn_fileports_close(fileports, fileport_count);
+ 
+ 		_libkernel_functions->posix_spawn_parent();
+ 
+ 		if (my_pid < 0)
+ 		{
+-			ret = my_pid;
+-			goto out;
++			close_internal(pipe[0]);
++			return my_pid;
+ 		}
+ 
+-		if (pid != NULL)
+-			*pid = my_pid;
+-
+ 		/* START_SPAWN_EXEC_WAIT */
+ 		// end of file on exec, or the child's error. an interrupted read is neither
+ 		long len;
+@@ -346,8 +447,16 @@ fail:
+ 			ret = 0;
+ 		/* END_SPAWN_EXEC_WAIT */
+ 		close_internal(pipe[0]);
++
++		if (ret != 0)
++		{
++			// a failed launch leaves no child: the caller got no pid to wait for
++			while (LINUX_SYSCALL(__NR_wait4, my_pid, NULL, 0, NULL) == -EINTR)
++				;
++		}
++		else if (pid != NULL)
++			*pid = my_pid;
+ 	}
+ 
+-out:
+ 	return ret;
+ }

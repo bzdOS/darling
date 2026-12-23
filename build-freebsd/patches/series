@@ -432,3 +432,7 @@ xnu xnu-emulation-nonblocking-connect.patch
 # libkqueue-socket-error-and-data.patch: EVFILT_READ and EVFILT_WRITE put the socket error in fflags (it was 1) and
 # report bytes to read and room to write; a count of 0 is no longer taken for end of file.
 libkqueue libkqueue-socket-error-and-data.patch
+# xnu-emulation-spawn-file-actions.patch: posix_spawn left out fileport and unknown file actions and
+# POSIX_SPAWN_SETSID without an error, and a refused launch left a zombie and, when fork failed, a descriptor. Applies
+# after xnu-emulation-spawn-cloexec-default.patch.
+xnu xnu-emulation-spawn-file-actions.patch
