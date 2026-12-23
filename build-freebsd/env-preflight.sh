@@ -31,6 +31,10 @@ fi
 NCPU=$(sysctl -n hw.ncpu); MAX=${PREFLIGHT_MAX_LOAD:-$NCPU}
 LOAD=$(sysctl -n vm.loadavg | awk '{print $2}')
 awk -v l="$LOAD" -v m="$MAX" 'BEGIN{exit !(l<m)}' || pf_fail "load $LOAD >= max $MAX"
+# 3a. processor speed: a host that has given the processors of this virtual machine to somebody else does not show in
+# the load average here, and a run on it starts several times slower. The number is printed, it does not refuse the run.
+CPUSPEED=$(python3 -I "$(dirname "$0")/cpu-speed.py" 2>&1 | tail -1)
+echo "PREFLIGHT $CPUSPEED"
 # 3b. disk: two iostat -x samples of the VM disk. Fail ("stop") when both exceed MSW_STOP ms per write;
 # fail ("not start") when the last one has ms/w >= MSW_START or qlen > QLEN_MAX.
 # Settle: after a build the device can stay busy for a while; retry until it cools or the ceiling is hit.
@@ -79,5 +83,5 @@ if [ "${PREFLIGHT_PROBE:-1}" != 0 ]; then
 	R=$(DARLING_TEST_BINARY=sig-reentry-probe-macho sh "$DARLING_SRC_DIR/build-freebsd/sig-reentry-probe-run.sh" "$PX" 1 "${PROBE_TIMEOUT:-240}" 1500 100 0 2>&1)
 	echo "$R" | grep -q 'SUMMARY.* ok=1 ' || pf_fail "probe not ok: $(echo "$R" | head -1)"
 fi
-echo "PREFLIGHT ok (load $LOAD<$MAX)${DISKMSG}"
+echo "PREFLIGHT ok (load $LOAD<$MAX)${DISKMSG} $(echo "$CPUSPEED" | grep -oE 'slow=[0-9.]+')"
 exit 0
