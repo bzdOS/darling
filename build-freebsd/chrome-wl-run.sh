@@ -42,6 +42,8 @@
 # frameworks), DARLING_RPC_LOG=1 (darlingserver call/reply log).
 # The log is never overwritten. WRAPPER_RC and WRAPPER_DURATION are the last
 # lines; a timeout kill is reported as rc 124 and proves nothing by itself.
+# At TIMEOUT the log gets a RUN-END line per output channel before the first
+# signal, then the guest is stopped and the server last (START_RUN_END).
 S=$1; T=$2; shift 2
 # Export caller-passed NAME=val positional arguments as env vars so they are
 # available both for the PROVENANCE header (line ~126) and for the sudo/env
@@ -170,6 +172,8 @@ _chrome_cleanup() {
 		for _cp in $_call; do ps -p "$_cp" >/dev/null 2>&1 && /usr/local/bin/sudo -n kill -KILL "$_cp" 2>/dev/null; done
 		wait "$_cb" 2>/dev/null
 	fi
+	[ -n "${WDP:-}" ] && kill "$WDP" 2>/dev/null
+	[ -n "${ENDF:-}" ] && rm -f "$ENDF" "$ENDF.out" "$ENDF.err"
 	# stop log readers (writer side closed by BGP exit); FIFOs removed below
 	[ -n "${RDP:-}" ] && kill "$RDP" 2>/dev/null
 	[ -n "${RDP2:-}" ] && kill "$RDP2" 2>/dev/null
@@ -325,10 +329,12 @@ if [ -n "$DARLING_KTRACE" ]; then
 fi
 BASE=$DARLING_BUILD_DIR/${CHROME_LOG_PREFIX:-chrome-wl}-$S
 RCF=$BASE.rc.$$
-rm -f "$RCF"
+ENDF=$BASE.end.$$
+rm -f "$RCF" "$ENDF" "$ENDF.out" "$ENDF.err"
 # Run in the background (own subshell, so kill -0 works on it) so that a hang can be dumped BEFORE timeout kills it.
 # timeout without --foreground is the reaper (procctl) of the whole tree: on expiry every descendant gets TERM/KILL,
-# so guest helpers whose parent died do not survive the run with ppid 1.
+# so guest helpers whose parent died do not survive the run with ppid 1. Its expiry signals the server and the guest
+# at the same moment, so TIMEOUT itself is kept by _run_end_watch and timeout's own limit is only the backstop.
 # CHROME_SR_SERVER_LOG=<level> starts the server with DSERVER_LOG_LEVEL=<level>.
 # Log cap: each channel of the run writes into its own FIFO, read by one awk (RDP for stdout, RDP2 for
 # stderr) that drops the traplog/prctl lines (and the lone quote lines their multi-line records leave
@@ -343,12 +349,100 @@ rm -f "$RCF"
 FIFO=$BASE.fifo.$$
 FIFO2=$BASE.fifo2.$$
 rm -f "$FIFO" "$FIFO2"; mkfifo "$FIFO" "$FIFO2" || exit 1
-LC_ALL=C awk -v cap="${CHROME_SR_LOG_CAP:-209715200}" -v out="$LOG" \
-  '!/prctl/ && $0 != "\"" { if (n < cap) { n += length($0) + 1; print >> out; fflush(out) } else if (!w) { w = 1; print "LOG-CAPPED at " cap " bytes" >> out; fflush(out) } }' < "$FIFO" &
+# The cap does not drop what a run is judged by: deaths after it would read as survival.
+LC_ALL=C awk -v cap="${CHROME_SR_LOG_CAP:-209715200}" -v out="$LOG" -v seen="$ENDF.out" \
+  '/^RUN-END / { print >> out; fflush(out); print > seen; close(seen); next }
+   /^\[darling-mldr\] FATAL signal/ || /^\[launch\] GUEST-EXIT / { print >> out; fflush(out); next }
+   !/prctl/ && $0 != "\"" { if (n < cap) { n += length($0) + 1; print >> out; fflush(out) } else if (!w) { w = 1; print "LOG-CAPPED at " cap " bytes" >> out; fflush(out) } }' < "$FIFO" &
 RDP=$!
-LC_ALL=C awk -v cap="${CHROME_SR_LOG_CAP:-209715200}" -v out="$LOG" \
-  '!/prctl/ && $0 != "\"" { if (n < cap) { n += length($0) + 1; print >> out; fflush(out) } else if (!w) { w = 1; print "LOG-CAPPED at " cap " bytes" >> out; fflush(out) } }' < "$FIFO2" &
+LC_ALL=C awk -v cap="${CHROME_SR_LOG_CAP:-209715200}" -v out="$LOG" -v seen="$ENDF.err" \
+  '/^RUN-END / { print >> out; fflush(out); print > seen; close(seen); next }
+   /^\[darling-mldr\] FATAL signal/ || /^\[launch\] GUEST-EXIT / { print >> out; fflush(out); next }
+   !/prctl/ && $0 != "\"" { if (n < cap) { n += length($0) + 1; print >> out; fflush(out) } else if (!w) { w = 1; print "LOG-CAPPED at " cap " bytes" >> out; fflush(out) } }' < "$FIFO2" &
 RDP2=$!
+# START_RUN_END
+# Contract: at TIMEOUT the run ends in an order its log can be judged by.
+#   1. "RUN-END ... channel=out|err" goes into each of the two log pipes and nothing is signalled until both readers
+#      have written it into the log: what a process wrote before the deadline stands above its channel's mark.
+#   2. The guest goes first: every process under the reaper except the launcher and the server, SIGSTOP for all and
+#      then SIGKILL, so that none of them runs code on seeing a peer die.
+#   3. The launcher sees its guest gone and stops the server by closing the lifetime pipe.
+#   4. What is left after CHROME_SR_END_WAIT seconds (default 20) goes to the reaper: SIGALRM makes timeout sweep the
+#      tree as at its own limit. That limit is CHROME_SR_END_GRACE seconds (default 30) after TIMEOUT and covers a
+#      watcher that died.
+#   $ENDF exists when the run was ended here; the wrapper then reports rc 124, as for timeout's expiry.
+#   fd 3 and fd 4 are write ends of the two pipes, opened before the run so that no open can block later.
+_ps_all() { ps -axo pid,ppid,state,comm 2>/dev/null; }
+# the outermost timeout process of the run subshell
+_reaper() {
+	_ps_all | awk -v r="$BGP" '
+		$1 ~ /^[0-9]+$/ { par[$1] = $2; com[$1] = $4 }
+		END {
+			d[r] = 1
+			do { ch = 0; for (p in par) if (!(p in d) && (par[p] in d)) { d[p] = 1; ch = 1 } } while (ch)
+			for (p in d) if (com[p] == "timeout") {
+				outer = 1
+				for (u = p; u != r && (u in par); ) { u = par[u]; if (com[u] == "timeout") outer = 0 }
+				if (outer) { print p; exit }
+			}
+		}'
+}
+# live descendants of $1, without the processes $2 and $3 themselves; what they started is listed (the server's
+# launchd is guest code)
+_tree_of() {
+	_ps_all | awk -v top="$1" -v one="$2" -v two="$3" '
+		$1 ~ /^[0-9]+$/ { par[$1] = $2; st[$1] = $3 }
+		END {
+			d[top] = 1
+			do { ch = 0; for (p in par) if (!(p in d) && (par[p] in d)) { d[p] = 1; ch = 1 } } while (ch)
+			for (p in d) if (p != top && p != one && p != two && st[p] !~ /^Z/) printf "%s ", p
+		}'
+}
+_run_end_watch() {
+	trap - EXIT INT TERM HUP # the teardown belongs to the wrapper, not to this subshell
+	trap '' PIPE
+	_due=$(($(date +%s) + T + 1)) # +1: whole seconds must not end the run early
+	while [ "$(date +%s)" -lt "$_due" ]; do
+		kill -0 "$BGP" 2>/dev/null || return 0
+		sleep 1
+	done
+	_rp=$(_reaper)
+	if [ -z "$_rp" ] || [ -z "$(_tree_of "$_rp")" ]; then
+		# no mark: the log is judged as a run ended from outside
+		[ -z "$(_tree_of "$BGP")" ] || echo "RUN-STOP marks=none reaper=not-found" >> "$LOG"
+		return 0
+	fi
+	: > "$ENDF"
+	_now=$(date +%s)
+	_m="RUN-END t=$((_now - START))s epoch=$_now"
+	printf '\n%s channel=out\n' "$_m" >&3
+	printf '\n%s channel=err\n' "$_m" >&4
+	exec 3>&- 4>&-
+	_i=0
+	while [ "$_i" -lt 50 ] && ! { [ -s "$ENDF.out" ] && [ -s "$ENDF.err" ]; }; do sleep 0.2; _i=$((_i + 1)); done
+	_marks=missing
+	[ -s "$ENDF.out" ] && [ -s "$ENDF.err" ] && _marks=logged
+	_lp=$(grep -a -m1 'GUEST-EXEC pid=' "$LOG" | sed 's/.*GUEST-EXEC pid=\([0-9]*\).*/\1/')
+	_sp=$(grep -a -m1 '^\[launch\] DSERVER pid=' "$LOG" | sed 's/.*pid=\([0-9]*\).*/\1/')
+	_held=""
+	for _pass in 1 2 3 4 5; do
+		_new=""
+		for _p in $(_tree_of "$_rp" "$_lp" "$_sp"); do
+			case " $_held " in *" $_p "*) ;; *) _new="$_new $_p";; esac
+		done
+		[ -n "$_new" ] || break
+		$SUDO kill -STOP $_new 2>/dev/null
+		_held="$_held $_new"
+	done
+	[ -n "$_held" ] && $SUDO kill -KILL $_held 2>/dev/null
+	_w=0
+	while [ "$_w" -lt "${CHROME_SR_END_WAIT:-20}" ] && [ -n "$(_tree_of "$_rp")" ]; do sleep 1; _w=$((_w + 1)); done
+	_left=$(_tree_of "$_rp")
+	[ -n "$_left" ] && $SUDO kill -ALRM "$_rp" 2>/dev/null
+	echo "RUN-STOP marks=$_marks guest=$(echo $_held | wc -w | tr -d ' ') waited=${_w}s swept=$(echo ${_left:-none} | tr ' ' ',')" >> "$LOG"
+}
+exec 3> "$FIFO" 4> "$FIFO2"
+# END_RUN_END
 # DARLING_TRAP_LOG from the environment, default 0; an empty value leaves the variable out of the guest
 # environment altogether. The default was 1: the flood's per-syscall marker lines share guest stderr
 # (one write(2) per marker) with dyld's own stderr output, and interleaving with dyld's larger stdio
@@ -421,8 +515,11 @@ TL=""; _tl="${DARLING_TRAP_LOG-0}"
   ${OBJC_DISABLE_INITIALIZE_FORK_SAFETY:+OBJC_DISABLE_INITIALIZE_FORK_SAFETY=$OBJC_DISABLE_INITIALIZE_FORK_SAFETY} \
   "$@" CHROME_APP="$CHROME_APP" \
   sh -c 'if [ -n "$CORE_DIR" ]; then exec sh "$DARLING_SRC_DIR/build-freebsd/core-wrap.sh" run "$@"; fi; exec "$@"' sh \
-  $KT timeout -k 5 "$T" "$LAUNCH"; echo $? > "$RCF" ) > "$FIFO" 2> "$FIFO2" &
+  $KT timeout -k 5 "$((T + ${CHROME_SR_END_GRACE:-30}))" "$LAUNCH"; echo $? > "$RCF" ) 3>&- 4>&- > "$FIFO" 2> "$FIFO2" &
 BGP=$!
+_run_end_watch &
+WDP=$!
+exec 3>&- 4>&-
 # Hang dump: CHROME_SR_DUMP_LEAD seconds (default 40) before the timeout, if the run is still alive, snapshot
 # the process that carries Chrome's work and then run ds-microthreads-dump.sh on the server pid as a diagnostic.
 # The server pid comes from the launcher's own log line ("[launch] DSERVER pid="); the carrier pid comes from the
@@ -628,9 +725,12 @@ while kill -0 $BGP 2>/dev/null; do
 	sleep 1
 done
 wait $BGP
+wait "$WDP" 2>/dev/null
+WDP=""
 [ -n "$SEGVP" ] && wait $SEGVP
 RC=$(cat "$RCF" 2>/dev/null); RC=${RC:-1}
-rm -f "$RCF"
+[ -e "$ENDF" ] && RC=124
+rm -f "$RCF" "$ENDF" "$ENDF.out" "$ENDF.err"
 # let the readers drain what is already in the FIFOs, then stop them by pid
 i=0; while [ $i -lt 3 ] && { kill -0 $RDP 2>/dev/null || kill -0 $RDP2 2>/dev/null; }; do sleep 1; i=$((i+1)); done
 kill $RDP $RDP2 2>/dev/null; wait $RDP $RDP2 2>/dev/null; rm -f "$FIFO" "$FIFO2"
