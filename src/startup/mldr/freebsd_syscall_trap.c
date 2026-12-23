@@ -132,6 +132,7 @@
 #include <sys/resource.h> /* struct rlimit, getrlimit/setrlimit — #198 prlimit64 translation */
 #include <sys/wait.h> /* WNOHANG/WUNTRACED/WCONTINUED, WCOREFLAG — wait4 translation */
 #include <sys/event.h> /* kqueue — epoll_create1 stand-in, see LINUX_SYS_epoll_create1 */
+#include <sys/ioctl.h> /* FIONREAD, TIOCOUTQ and friends, see linux_fd_ioctl */
 #include <sys/umtx.h> /* _umtx_op — futex translation, see LINUX_SYS_futex */
 #include <sys/mount.h> /* native struct statfs — statfs/fstatfs translation */
 #include <sys/sysctl.h> /* CTL_HW/CTL_VM mibs, struct loadavg — sysinfo(2) */
@@ -1381,6 +1382,37 @@ mldr_epoll_add(int epfd, int fd, short filter, int extra, uint64_t data, uint32_
     return freebsd_raw_syscall(SYS_kevent, epfd, (long)&kev, 1, 0, 0, 0);
 }
 /* END_EPOLL_KNOTES */
+
+/* START_FD_IOCTL_XLATE
+ * The guest issues the descriptor ioctls with Linux numbers. The arguments have the same layout on both sides.
+ */
+static long
+linux_fd_ioctl(long fd, unsigned long cmd, long arg)
+{
+    unsigned long host;
+    long r;
+
+    switch (cmd) {
+    case 0x541B: host = FIONREAD; break;
+    case 0x5421: host = FIONBIO; break;
+    case 0x5450: host = FIONCLEX; break;
+    case 0x5451: host = FIOCLEX; break;
+    case 0x5452: host = FIOASYNC; break;
+    case 0x8901: host = FIOSETOWN; break;
+    case 0x8903: host = FIOGETOWN; break;
+    case 0x5411: /* TIOCOUTQ, SIOCOUTQ: unsent bytes of a tty or a socket */
+        r = freebsd_raw_syscall(SYS_ioctl, fd, (long)FIONWRITE, arg, 0, 0, 0);
+        if (r != -ENOTTY)
+            return r;
+        host = TIOCOUTQ;
+        break;
+    default:
+        host = cmd;
+        break;
+    }
+    return freebsd_raw_syscall(SYS_ioctl, fd, (long)host, arg, 0, 0, 0);
+}
+/* END_FD_IOCTL_XLATE */
 
 /* ── xattr: Linux getxattr/setxattr -> FreeBSD extattr (user namespace) ───── */
 
@@ -3238,10 +3270,10 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
     case LINUX_SYS_ioctl:
         /* The guest's NET_RT_IFLIST emulation asks with Linux SIOCGIF* ioctls;
          * the interface ones have to be translated to the host's ifreq ioctls
-         * (see linux_ifioctl.h), everything else passes through. */
+         * (see linux_ifioctl.h), linux_fd_ioctl has the rest. */
         if (lif_is_linux_if_ioctl((unsigned long)a2))
             return linux_if_ioctl(a1, (unsigned long)a2, a3);
-        return freebsd_raw_syscall(SYS_ioctl, a1, a2, a3, 0, 0, 0);
+        return linux_fd_ioctl(a1, (unsigned long)a2, a3);
     case LINUX_SYS_access:
         return freebsd_raw_syscall(SYS_access, a1, a2, 0, 0, 0, 0);
     case LINUX_SYS_dup:
