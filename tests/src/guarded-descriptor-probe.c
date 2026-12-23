@@ -5,6 +5,7 @@
  * MODULE: tests/src/guarded-descriptor-probe.c
  * PURPOSE: change_fdguard_np and guarded_open_np, guarded_open_dprotected_np, guarded_kqueue_np, guarded_close_np and
  *   the guarded write calls (XNU bsd/kern/kern_guarded.c). fgetattrlist counts the entries of a guarded directory.
+ *   A kqueue guarded after it was made is closed once in a child of fork.
  *   Chromium guards the descriptor of every UDP socket and checks the result. A guard is an identifier and a set of
  *   forbidden operations kept per descriptor; the caller's identifier is only read, here it is in read-only memory.
  *   Every case runs in a child of its own, so one that faults or is killed does not hide the others. A forbidden
@@ -640,6 +641,43 @@ static void c_entry_count(void) {
 	}
 	CHECK(rmdir(DIR_NAME) == 0);
 }
+
+static int opened_in_child[4];
+
+static void open_in_child(void) {
+	for (int i = 0; i < 4; ++i) {
+		opened_in_child[i] = open("/dev/null", O_RDONLY);
+	}
+}
+
+/* libkqueue closes its descriptors after the atfork handlers of the program: a kqueue the guard table had closed
+ * before them is closed again, when its number already belongs to a file of a handler */
+static void c_kqueue_fork(void) {
+	int kq = kqueue();
+	int status;
+	pid_t pid;
+
+	CHECK(kq >= 0);
+	CHECK(change_fdguard_np(kq, NULL, 0, &kGuard, GUARD_CLOSE | GUARD_DUP, NULL) == 0);
+	CHECK(pthread_atfork(NULL, NULL, open_in_child) == 0);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		for (int i = 0; i < 4; ++i) {
+			CHECK(opened_in_child[i] >= 0);
+			CHECK(fcntl(opened_in_child[i], F_GETFD) != -1);
+		}
+		_exit(0);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid);
+	if (WIFEXITED(status) && WEXITSTATUS(status) == 1) {
+		_exit(1); /* the child said why */
+	}
+	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+		fail("the child %s", describe(status));
+	}
+	CHECK(guarded_close_np(kq, &kGuard) == 0);
+}
 /* END_ALLOWED_CASES */
 
 /* START_FORBIDDEN_CASES */
@@ -720,6 +758,7 @@ static const struct probe_case {
 	{ "fchdir", c_fchdir, 0 },
 	{ "guarded-write", c_guarded_write, 0 },
 	{ "entry-count", c_entry_count, 0 },
+	{ "kqueue-fork", c_kqueue_fork, 0 },
 	{ "close", v_close, 1 },
 	{ "dup", v_dup, 1 },
 	{ "dupfd", v_dupfd, 1 },
