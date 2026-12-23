@@ -1,0 +1,20 @@
+# Contracts of the guest kernel that the gate checks in one guest start:
+#   sh build-freebsd/guest-probe.sh --list=guest-contracts.txt
+# <probe> <limit seconds> [full] [VAR=value ...]
+# <probe> is tests/src/<probe>.c. The limit is for that probe alone; the words after it are its environment in the guest.
+# "full": only with STAGE_GATE_FULL=1 (GUEST_CONTRACTS_FULL=1), for the probes that alone take tens of seconds.
+msg-x-probe 60
+guest-syscall-coverage-probe 60
+nonblocking-connect-probe 90
+coretext-fallback-probe 90
+spawn-cloexec-default-probe 60
+host-facts-probe 60
+fileport-makefd-probe 60 DYLD_INSERT_LIBRARIES=/usr/lib/darling-bootstrap.dylib
+guarded-descriptor-probe 180
+signal-self-only-probe 180
+thread-selfusage-probe 60
+fork-wait-probe 150 full
+# Not listed while they are red:
+#   caller-buffer-probe (27 of 442 checks)         joins when the guest takes its mount table and process information
+#                                                  from the host
+#   mach-unsupported-calls-probe (14 of 102 calls) joins with the fix of the port and the host_info flavors it passes

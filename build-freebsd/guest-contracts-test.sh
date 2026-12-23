@@ -1,0 +1,254 @@
+#!/bin/sh
+# guest-contracts-test.sh - the list mode of guest-probe.sh, its runner, the gate line and the launcher's copy of the
+# extra programs, without a guest: the probes are shell scripts and one C file, the "compiler" copies or builds them
+# for the host, the "launcher" copies what it is asked for into a directory and runs the runner built for the host.
+# Prints one line: GUEST-CONTRACTS-TEST pass|fail [checks]; exit 0 on pass.
+HERE=$(cd "$(dirname "$0")" && pwd)
+PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
+T=$(mktemp -d "${TMPDIR:-/tmp}/guest-contracts-test.XXXXXX") || { echo "GUEST-CONTRACTS-TEST fail mktemp"; exit 1; }
+trap 'rm -rf "$T"' EXIT
+ulimit -c 0
+unset DARLING_LOCK_HELD DARLING_NODE_LOCK PROBE_ENV DARLING_SMOKE_REFRESH GUEST_CONTRACTS_FULL STAGE_GATE_FULL \
+	STAGE_GATE_CONTRACTS_RUN STAGE_GATE_RUN_ALL
+tfail=""
+ck() { # name rc-of-the-condition(0 = ok)
+	[ "$2" = 0 ] || tfail="$tfail $1"
+}
+has() { grep -qF -- "$2" "$1"; } # file text
+
+SRC="$T/src"; mkdir -p "$SRC/build-freebsd" "$SRC/tests/src" "$T/bd" "$T/sdk/usr/include" "$T/overlay"
+cp "$HERE/guest-probe.sh" "$SRC/build-freebsd/"
+"${CC:-cc}" -Wall -o "$T/runner" "$HERE/../tests/src/guest-contracts-runner.c" 2>"$T/cc.log" ||
+	{ cat "$T/cc.log" >&2; echo "GUEST-CONTRACTS-TEST fail runner-does-not-build"; exit 1; }
+: >"$SRC/tests/src/guest-contracts-runner.c"
+echo 'exit ${FAKE_IMAGES_RC:-0}' >"$SRC/build-freebsd/guest-images.sh"
+cat >"$SRC/build-freebsd/probe-launch.sh" <<'EOT'
+probe_launch() {
+	_pl_log=$1; printf '%s\n' "$2" >"$FAKE_DIR/wait.seen"; printf '%s\n' "$3" >"$FAKE_DIR/pattern.seen"; shift 3
+	"$@" >"$_pl_log" 2>&1
+	return 0
+}
+probe_owned_kill() { :; }
+EOT
+cat >"$T/cc" <<'EOT'
+#!/bin/sh
+out=; in=
+while [ $# -gt 0 ]; do
+	case "$1" in -o) out=$2; shift ;; *.c|*.o) in=$1 ;; *libSystem*) ;; esac
+	shift
+done
+[ -f "$in" ] || exit 1
+grep -q FAKE-BROKEN "$in" && exit 1
+if grep -qF '/* NATIVE */' "$in" 2>/dev/null && [ "${in%.c}" != "$in" ]; then
+	exec "${CC:-cc}" -x c "$in" -o "$out"
+fi
+cp "$in" "$out"
+EOT
+cat >"$T/bd/launch-dynamic" <<'EOT'
+#!/bin/sh
+: >"$FAKE_DIR/launched"
+printf '%s\n' "$DARLING_TEST_BINARY" >"$FAKE_DIR/binary.seen"
+printf '%s\n' "$DARLING_TEST_EXTRA_BINARIES" >"$FAKE_DIR/extra.seen"
+printf '%s\n' "$GUEST_CONTRACTS_PLAN" >"$FAKE_DIR/plan.seen"
+[ -z "$FAKE_NO_GUEST" ] || { echo "the guest did not start"; exit 1; }
+rm -rf "$FAKE_DIR/guest"; mkdir -p "$FAKE_DIR/guest"
+for _b in $(printf '%s' "$DARLING_TEST_EXTRA_BINARIES" | tr ':' ' '); do
+	cp "$DARLING_SRC_DIR/tests/$_b" "$FAKE_DIR/guest/$_b"
+done
+GUEST_CONTRACTS_DIR="$FAKE_DIR/guest" exec "$FAKE_DIR/runner"
+EOT
+chmod 755 "$T/cc" "$T/bd/launch-dynamic"
+
+probe() { # name, the body from stdin
+	{ echo '#!/bin/sh'; cat; } >"$SRC/tests/src/$1.c"
+}
+# C: getenv() takes the first of two variables of one name, a shell takes the last
+cat >"$SRC/tests/src/ok-probe.c" <<'EOT'
+/* NATIVE */
+#include <stdio.h>
+#include <stdlib.h>
+int main(void) { printf("PROBE-OK ok: env=%s\n", getenv("WHAT")); return 0; }
+EOT
+probe two-probe <<'EOT'
+echo "PROBE-OK two: all cases"
+EOT
+probe fail-probe <<'EOT'
+echo "PROBE-FAIL fail: 1 of 2 cases"
+exit 3
+EOT
+probe crash-probe <<'EOT'
+echo "about to crash"
+kill -SEGV $$
+EOT
+probe silent-probe <<'EOT'
+echo "nothing to say"
+EOT
+probe liar-probe <<'EOT'
+echo "PROBE-OK liar: all cases"
+exit 3
+EOT
+probe hang-probe <<'EOT'
+sleep 20
+EOT
+probe group-probe <<'EOT'
+echo "PROBE-OK group: signalled its group"
+kill -TERM 0
+sleep 5
+EOT
+probe spawner-probe <<'EOT'
+( sleep 1; echo "PROBE-OK late: written after the end" ) &
+echo "PROBE-OK spawner: done"
+EOT
+probe quiet-probe <<'EOT'
+sleep 2
+EOT
+probe broken-probe <<'EOT'
+FAKE-BROKEN
+EOT
+run_list() { # list text [VAR=value ...]; sets rc, the output is in $T/out
+	printf '%s\n' "$1" >"$T/list"; shift
+	rm -f "$T/launched"
+	env "DARLING_SRC_DIR=$SRC" "DARLING_BUILD_DIR=$T/bd" "DARLING_OVERLAY=$T/overlay" "BSD_SDK_FLAT=$T/sdk" \
+		"FAKE_DIR=$T" "PROBE_SUDO=" "PROBE_CC=$T/cc" "PROBE_LD=$T/cc" WHAT=outer DARLING_LOCK_HELD=1 "$@" \
+		sh "$SRC/build-freebsd/guest-probe.sh" "--list=$T/list" >"$T/out" 2>"$T/err"
+	rc=$?
+}
+verdict() { grep '^GUEST-CONTRACTS-VERDICT' "$T/out"; }
+
+run_list '# comment
+ok-probe 10 WHAT=list
+
+two-probe 20'
+[ "$rc" = 0 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT pass ok=2" ]; ck all-pass $?
+has "$T/out" "PROBE-OK ok: env=list"; ck env-of-the-line $?
+[ "$(cat "$T/binary.seen")" = guest-contracts-runner-macho ]; ck runner-is-launched $?
+[ "$(cat "$T/extra.seen")" = ok-probe-macho:two-probe-macho ]; ck extras $?
+[ "$(cat "$T/wait.seen")" = 90 ]; ck wait-is-sum-of-limits $?
+pat=$(cat "$T/pattern.seen")
+echo "CONTRACT-DONE 2" | grep -q "$pat"; ck pattern-sees-the-end $?
+! echo "mldr: FATAL signal 11" | grep -q "$pat"; ck pattern-ignores-a-crash $?
+
+run_list 'fail-probe 10
+crash-probe 10
+silent-probe 10
+liar-probe 10
+hang-probe 1
+group-probe 10
+ok-probe 10'
+[ "$rc" = 1 ]; ck mixed-rc $?
+[ "$(verdict)" = "GUEST-CONTRACTS-VERDICT FAIL ok=1 fail=6 fail-probe:fail crash-probe:no-verdict(signal=11) silent-probe:no-verdict(exit=0) liar-probe:exit=3 hang-probe:no-verdict(timeout=1) group-probe:signal=15" ]
+ck mixed-verdict $?
+has "$T/out" "PROBE-DETAIL GUEST-CONTRACTS: fail-probe: PROBE-FAIL fail: 1 of 2 cases"; ck detail-of-a-failure $?
+has "$T/out" "PROBE-DETAIL GUEST-CONTRACTS: crash-probe: about to crash"; ck detail-of-no-verdict $?
+
+run_list 'spawner-probe 10
+quiet-probe 10'
+[ "$rc" = 1 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT FAIL ok=1 fail=1 quiet-probe:no-verdict(exit=0)" ]; ck leftover-is-killed $?
+
+echo stale >"$SRC/tests/broken-probe-macho"
+run_list 'broken-probe 10
+nosuch-probe 10
+ok-probe 10'
+[ "$rc" = 1 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT FAIL ok=1 fail=2 broken-probe:build nosuch-probe:build" ]; ck not-built $?
+[ ! -f "$SRC/tests/broken-probe-macho" ]; ck old-build-removed $?
+[ "$(cat "$T/extra.seen")" = ok-probe-macho ]; ck plan-has-only-built $?
+
+run_list 'ok-probe 10
+two-probe 10' FAKE_NO_GUEST=1
+[ "$rc" = 1 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT FAIL ok=0 fail=2 ok-probe:not-started two-probe:not-started" ]; ck no-guest $?
+has "$T/out" "PROBE-DETAIL GUEST-CONTRACTS: end of the log: the guest did not start"; ck no-guest-detail $?
+
+# a "full" line runs only when asked for, and is counted when it does not
+run_list 'ok-probe 10 full WHAT=marked
+two-probe 20'
+[ "$rc" = 0 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT pass ok=1 full-only=1" ]; ck full-line-left-out $?
+[ "$(cat "$T/extra.seen")" = two-probe-macho ] && [ "$(cat "$T/wait.seen")" = 80 ]; ck full-line-not-run $?
+run_list 'ok-probe 10 full WHAT=marked
+two-probe 20' GUEST_CONTRACTS_FULL=1
+[ "$rc" = 0 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT pass ok=2" ]; ck full-line-runs $?
+has "$T/out" "PROBE-OK ok: env=marked"; ck env-after-full $?
+
+for bad in '# only a comment' '' 'ok-probe' 'ok-probe ten' 'ok-probe 0' 'ok-probe 10 nonsense' '../ok 10' 'ok-probe 10
+ok-probe 10' 'ok-probe 10 full nonsense' 'ok-probe 10 full' 'ok-probe 10 WHAT=1 full'; do
+	run_list "$bad"
+	{ [ "$rc" != 0 ] && [ ! -f "$T/launched" ] && verdict | grep -q "^GUEST-CONTRACTS-VERDICT FAIL "; } || ck "bad-list[$bad]" 1
+done
+run_list 'ok-probe 10' FAKE_IMAGES_RC=1
+[ "$rc" = 2 ] && [ ! -f "$T/launched" ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT FAIL not run: guest images are stale" ]; ck stale-images $?
+
+# the run lock is taken unless the caller says it holds it (lockf is the host command of FreeBSD)
+if command -v lockf >/dev/null 2>&1; then
+	lockf -k "$T/bd/.darling-run.lock" sleep 6 &
+	sleep 1
+	run_list 'ok-probe 10' DARLING_LOCK_HELD= PROBE_LOCK_WAIT=1
+	[ "$rc" = 2 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT FAIL not run: another run holds the lock" ]; ck lock-busy $?
+	run_list 'ok-probe 10'
+	[ "$rc" = 0 ]; ck lock-held-by-the-caller $?
+	wait
+fi
+
+# the gate step, with the gate's own gate_probe
+sed -n '/^# START_GATE_PROBE/,/^# END_GATE_PROBE/p' "$HERE/stage-gate.sh" >"$T/gate.sh"
+sed -n '/^# START_GATE_CONTRACTS/,/^# END_GATE_CONTRACTS/p' "$HERE/stage-gate.sh" >"$T/step.sh"
+[ -s "$T/gate.sh" ] && grep -q gate_probe "$T/step.sh"; ck gate-step $?
+gate() { # list text, DARLING_LOCK_HELD: the gate has two ways to call a probe; [STAGE_GATE_FULL]
+	printf '%s\n' "$1" >"$SRC/build-freebsd/guest-contracts.txt"
+	(
+		orphan_begin() { :; }; orphan_end() { :; }; stage_fail() { echo STAGE-FAILED; }
+		lockf() { shift 3; "$@"; }
+		. "$T/gate.sh"
+		HERE="$SRC/build-freebsd"; SRCD="$SRC"; DARLING_LOCK_HELD=$2; export DARLING_LOCK_HELD
+		STAGE_GATE_FULL=$3; export STAGE_GATE_FULL
+		DARLING_BUILD_DIR="$T/bd"; DARLING_OVERLAY="$T/overlay"; BSD_SDK_FLAT="$T/sdk"
+		FAKE_DIR="$T"; PROBE_SUDO=; PROBE_CC="$T/cc"; PROBE_LD="$T/cc"
+		export DARLING_BUILD_DIR DARLING_OVERLAY BSD_SDK_FLAT FAKE_DIR PROBE_SUDO PROBE_CC PROBE_LD
+		. "$T/step.sh"
+	) >"$T/out" 2>&1
+}
+for held in 1 ''; do
+	gate 'ok-probe 10' "$held"
+	[ "$(cat "$T/out")" = "GUEST-CONTRACTS-VERDICT pass ok=1" ]; ck "gate-green[held=$held]" $?
+	gate 'fail-probe 10
+ok-probe 10' "$held"
+	has "$T/out" "GUEST-CONTRACTS-VERDICT FAIL ok=1 fail=1 fail-probe:fail" && has "$T/out" STAGE-FAILED &&
+		has "$T/out" "PROBE-DETAIL GUEST-CONTRACTS: fail-probe: PROBE-FAIL fail: 1 of 2 cases"; ck "gate-red[held=$held]" $?
+done
+gate 'ok-probe 10
+fail-probe 10 full' 1
+[ "$(cat "$T/out")" = "GUEST-CONTRACTS-VERDICT pass ok=1 full-only=1" ]; ck gate-quick $?
+gate 'ok-probe 10
+two-probe 10 full' 1 1
+[ "$(cat "$T/out")" = "GUEST-CONTRACTS-VERDICT pass ok=2" ]; ck gate-full $?
+
+# every probe of the tree's list has its source
+n=0
+for p in $(awk '!/^[[:space:]]*(#|$)/ { print $1 }' "$HERE/guest-contracts.txt"); do
+	n=$((n + 1))
+	[ -f "$HERE/../tests/src/$p.c" ]; ck "no-source:$p" $?
+done
+[ "$n" -gt 0 ]; ck list-of-the-tree $?
+
+# the launcher's copy of the extra programs, cut out of the launcher and built for the host
+SMOKE="$HERE/../tests/launch-dynamic-smoke.c"
+{
+	printf '#include <fcntl.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/stat.h>\n#include <unistd.h>\n'
+	printf '#define LOCAL_OVERLAY getenv("FAKE_OVERLAY")\n'
+	sed -n '/^static int copy_file(/,/^}/p' "$SMOKE"
+	printf 'int main(void) {\nconst char *sd = getenv("DARLING_SRC_DIR");\n'
+	sed -n '/\/\* START_EXTRA_BINARIES/,/\/\* END_EXTRA_BINARIES/p' "$SMOKE"
+	printf 'return 0;\n}\n'
+} >"$T/extra.c"
+mkdir -p "$T/copied"; echo outside >"$SRC/x"; echo new-a >"$SRC/tests/a-macho"; echo new-b >"$SRC/tests/b-macho"; echo old >"$T/copied/gone-macho"
+if "${CC:-cc}" -o "$T/extra" "$T/extra.c" 2>"$T/cc.log"; then
+	FAKE_OVERLAY="$T/copied" DARLING_SRC_DIR="$SRC" DARLING_TEST_EXTRA_BINARIES="a-macho::gone-macho:../x:b-macho" \
+		"$T/extra" >"$T/out" 2>&1
+	[ "$(cat "$T/copied/a-macho" 2>/dev/null)" = new-a ] && [ "$(cat "$T/copied/b-macho" 2>/dev/null)" = new-b ]; ck extra-copied $?
+	[ ! -f "$T/copied/gone-macho" ]; ck extra-old-copy-removed $?
+	[ ! -f "$T/x" ]; ck extra-stays-inside $?
+else
+	cat "$T/cc.log" >&2; ck extra-block-builds 1
+fi
+
+if [ -z "$tfail" ]; then echo "GUEST-CONTRACTS-TEST pass"; exit 0; fi
+echo "GUEST-CONTRACTS-TEST fail$tfail"
+exit 1

@@ -962,6 +962,26 @@ fprintf(stderr, "[launch] STAGE-STEP binary t=%lds\n", (long)(time(NULL) - launc
         snprintf(binary, sizeof(binary), "%s", local_binary);
         printf("binary cached locally: %s\n", binary);
 
+        /* START_EXTRA_BINARIES
+         * DARLING_TEST_EXTRA_BINARIES: colon-separated names under tests/, copied next to the test binary for a program
+         * that starts other programs inside the guest. The old copy goes first: a copy that fails must leave nothing to
+         * run rather than the build of an earlier tree. */
+        for (const char *extra = getenv("DARLING_TEST_EXTRA_BINARIES"); extra != NULL && *extra != '\0';) {
+            size_t len = strcspn(extra, ":");
+            if (len > 0 && len < 128 && memchr(extra, '/', len) == NULL) {
+                char extra_src[640], extra_dst[640];
+                snprintf(extra_src, sizeof(extra_src), "%s/tests/%.*s", sd, (int)len, extra);
+                snprintf(extra_dst, sizeof(extra_dst), "%s/%.*s", LOCAL_OVERLAY, (int)len, extra);
+                (void)unlink(extra_dst);
+                if (copy_file(extra_src, extra_dst) != 0)
+                    fprintf(stderr, "Failed to copy %.*s\n", (int)len, extra);
+            }
+            extra += len;
+            if (*extra == ':')
+                extra++;
+        }
+        /* END_EXTRA_BINARIES */
+
         /*
          * Chrome staging: when running chrome-macho, stage the embedded
          * Chrome framework into $LOCAL/Frameworks (so the guest sees it at

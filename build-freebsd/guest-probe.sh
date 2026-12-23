@@ -16,11 +16,51 @@ NAME="${1:?usage: guest-probe.sh <probe> [wait-secs] [verdict]}"; WAIT="${2:-180
 SRC="${DARLING_SRC_DIR:?}"; BD="${DARLING_BUILD_DIR:?}"; OD="${DARLING_OVERLAY:?}"
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
 . "${SRC}/build-freebsd/probe-launch.sh"
+SUDO="${PROBE_SUDO-sudo}"
+
+# START_CONTRACT_LIST
+# sh build-freebsd/guest-probe.sh --list=<file> [wait-secs]
+# <file> (a path, or a name in build-freebsd) has a line "<probe> <limit seconds> [full] [VAR=value ...]" per probe.
+# tests/src/guest-contracts-runner.c runs them one after another in one guest, each in its own process group with the
+# words of its line in its environment. A "full" line runs only with GUEST_CONTRACTS_FULL=1. The verdict of a probe is
+# its own "PROBE-OK"/"PROBE-FAIL" line. The last line is "GUEST-CONTRACTS-VERDICT pass|FAIL ok=N [fail=M probe:why ...]
+# [full-only=K]", with "PROBE-DETAIL GUEST-CONTRACTS: ..." lines for every failed probe before it.
+# Env also: DARLING_LOCK_HELD - the caller holds the run lock of the build directory already; PROBE_SUDO, PROBE_CC,
+# PROBE_LD - the commands to use (the self-test has no guest and no compiler).
+# Contract: a list that is empty or has a line nobody can read is a failure, never a pass of nothing.
+LIST=; NAMES=; PLAN=; FULL_ONLY=0
+case "$NAME" in
+--list=*)
+	LIST="${NAME#--list=}"; NAME=guest-contracts
+	case "$LIST" in /*) ;; *) LIST="${SRC}/build-freebsd/${LIST}" ;; esac
+	PLAN=$(LC_ALL=C awk -v full="${GUEST_CONTRACTS_FULL:-0}" '
+		/^[[:space:]]*(#|$)/ { next }
+		{
+			marked = $3 == "full"
+			bad = NF < 2 || $1 !~ /^[a-z0-9][a-z0-9_-]*$/ || $2 !~ /^[1-9][0-9]*$/ || seen[$1]++
+			for (i = marked ? 4 : 3; i <= NF; i++) if ($i !~ /^[A-Za-z_][A-Za-z0-9_]*=/) bad = 1
+			if (bad) { print "bad line " NR ": " $0 > "/dev/stderr"; failed = 1; next }
+			if (marked && full != 1) { left++; next }
+			if (marked) $3 = ""
+			$1 = $1; print
+		}
+		END { if (left) print "full-only " left; exit failed }' "$LIST") &&
+		FULL_ONLY=$(printf '%s\n' "$PLAN" | awk '$1 == "full-only" { n = $2 } END { print n + 0 }') &&
+		PLAN=$(printf '%s\n' "$PLAN" | awk '$1 != "full-only"') && [ -n "$PLAN" ] ||
+		{ echo "GUEST-CONTRACTS-VERDICT FAIL not run: the list is empty or unreadable: $LIST"; exit 2; }
+	NAMES=$(printf '%s\n' "$PLAN" | awk '{ printf "%s ", $1 }') ;;
+esac
+# END_CONTRACT_LIST
+
+not_run() { # reason
+	[ -z "$LIST" ] || { echo "GUEST-CONTRACTS-VERDICT FAIL not run: $1"; exit 2; }
+	echo "${VERDICT}-FAIL ${NAME} not run: $1"
+	exit 2
+}
 
 # START_CHECK_GUEST_IMAGES
 # Contract: a verdict is about the tree, so no probe runs on a kernel library or dyld that is not its recorded build.
-sh "${SRC}/build-freebsd/guest-images.sh" --check >&2 ||
-	{ echo "${VERDICT}-FAIL ${NAME} not run: guest images are stale"; exit 2; }
+sh "${SRC}/build-freebsd/guest-images.sh" --check >&2 || not_run "guest images are stale"
 # END_CHECK_GUEST_IMAGES
 
 # START_BUILD_PROBE
@@ -29,13 +69,103 @@ SDK_FLAT="${BSD_SDK_FLAT:-${BD}/bundle-principal-class-test/sdk-flat}"
 WORK=$(mktemp -d "${BD}/${NAME}-test.XXXXXX") || exit 2
 trap 'probe_owned_kill; rm -rf "$WORK"' EXIT
 trap 'exit 2' INT TERM HUP
-clang -target x86_64-apple-macos10.12 -nostdinc -D__DARWIN_ONLY_UNIX_CONFORMANCE=1 -O1 -w \
-	-I"${SRC}/tests/vendor/fakesdk" -I"${SDK_FLAT}/usr/include" \
-	-c "${SRC}/tests/src/${NAME}.c" -o "${WORK}/probe.o" || exit 2
-ld64.lld -w -arch x86_64 -platform_version macos 10.12 10.12 -syslibroot "${OD}" -Z \
-	-o "${WORK}/probe" "${WORK}/probe.o" "${OD}/usr/lib/libSystem.B.dylib" || exit 2
-install -m 755 "${WORK}/probe" "${SRC}/tests/${NAME}-macho" || exit 2
+build_probe() { # name: tests/src/<name>.c -> tests/<name>-macho
+	"${PROBE_CC:-clang}" -target x86_64-apple-macos10.12 -nostdinc -D__DARWIN_ONLY_UNIX_CONFORMANCE=1 -O1 -w \
+		-I"${SRC}/tests/vendor/fakesdk" -I"${SDK_FLAT}/usr/include" \
+		-c "${SRC}/tests/src/$1.c" -o "${WORK}/$1.o" &&
+	"${PROBE_LD:-ld64.lld}" -w -arch x86_64 -platform_version macos 10.12 10.12 -syslibroot "${OD}" -Z \
+		-o "${WORK}/$1" "${WORK}/$1.o" "${OD}/usr/lib/libSystem.B.dylib" &&
+	install -m 755 "${WORK}/$1" "${SRC}/tests/$1-macho"
+}
+BROKEN=
+if [ -z "$LIST" ]; then
+	build_probe "$NAME" || exit 2
+else
+	build_probe guest-contracts-runner >&2 || not_run "the runner did not build"
+	for _n in $NAMES; do
+		# a probe that does not build fails alone, and the build of an earlier tree must not run in its place
+		rm -f "${SRC}/tests/${_n}-macho"
+		build_probe "$_n" >&2 || BROKEN="$BROKEN ${_n}:build"
+	done
+fi
 # END_BUILD_PROBE
+
+# START_CONTRACT_VERDICT
+# Contract: a probe passes only when the log between its BEGIN and its END has its own PROBE-OK line and no PROBE-FAIL
+# line, and it ended with status 0. Every listed probe is reported, whatever happened to the others.
+contracts_verdict() {
+	LC_ALL=C awk -v names="$NAMES" -v broken="$BROKEN" -v full_only="$FULL_ONLY" '
+	{ tail1 = tail2; tail2 = tail3; if (NF) tail3 = $0 }
+	$1 == "CONTRACT-BEGIN" { cur = $2; began[cur] = 1; next }
+	$1 == "CONTRACT-END" { ended[$2] = $3; cur = ""; next }
+	cur != "" && NF {
+		if (/^PROBE-FAIL/) { if (failed[cur] == "") failed[cur] = $0 }
+		else if (/^PROBE-OK/) passed[cur] = $0
+		last[cur, 1] = last[cur, 2]; last[cur, 2] = last[cur, 3]; last[cur, 3] = $0
+	}
+	END {
+		n = split(names, name, " ")
+		m = split(broken, item, " ")
+		for (i = 1; i <= m; i++) { split(item[i], part, ":"); not_built[part[1]] = part[2] }
+		for (i = 1; i <= n; i++) {
+			x = name[i]; why = ""
+			if (x in not_built) why = not_built[x]
+			else if (failed[x] != "") why = "fail"
+			else if (!(x in began)) why = "not-started"
+			else if (!(x in ended)) why = "did-not-end"
+			else if (passed[x] == "") why = "no-verdict(" ended[x] ")"
+			else if (ended[x] != "exit=0") why = ended[x]
+			if (why == "") { good++; print passed[x]; continue }
+			bad = bad " " x ":" why
+			say = "PROBE-DETAIL GUEST-CONTRACTS: " x ": "
+			if (failed[x] != "") { print say failed[x]; continue }
+			print say why
+			for (k = 1; k <= 3; k++) if (last[x, k] != "") print say last[x, k]
+			if (why == "not-started") lost = 1
+		}
+		if (lost) {
+			say = "PROBE-DETAIL GUEST-CONTRACTS: end of the log: "
+			if (tail1 != "") print say tail1
+			if (tail2 != "") print say tail2
+			if (tail3 != "") print say tail3
+		}
+		left = full_only > 0 ? " full-only=" full_only : ""
+		if (n > 0 && bad == "") { print "GUEST-CONTRACTS-VERDICT pass ok=" good left; exit 0 }
+		print "GUEST-CONTRACTS-VERDICT FAIL ok=" (good + 0) " fail=" (n - good) bad left
+		exit 1
+	}' "$LOG"
+}
+# END_CONTRACT_VERDICT
+
+# START_RUN_LIST
+if [ -n "$LIST" ]; then
+	# this shell holds the locks on its descriptors, so they are freed however the run ends
+	exec 8>>"${DARLING_NODE_LOCK:-/dev/null}" 9>>"${BD}/.darling-run.lock"
+	_fds="${DARLING_NODE_LOCK:+8}"
+	[ -n "$DARLING_LOCK_HELD" ] || _fds="$_fds 9"
+	for _fd in $_fds; do
+		lockf -t "${PROBE_LOCK_WAIT:-300}" $_fd || not_run "another run holds the lock"
+	done
+	LOG="${BD}/${NAME}.log"
+	: >"$LOG"
+	# the probes that were built; the limit of the whole run is what their own limits add up to, plus the guest start
+	RUN_PLAN=$(printf '%s\n' "$PLAN" | awk -v broken="$BROKEN " '!index(" " broken, " " $1 ":")')
+	WAIT="${2:-$(printf '%s\n' "$PLAN" | awk '{ sum += $2 } END { print sum + 60 }')}"
+	if [ -n "$RUN_PLAN" ]; then
+		EXTRA=$(printf '%s\n' "$RUN_PLAN" | awk '{ printf "%s%s-macho", (NR > 1 ? ":" : ""), $1 }')
+		# only the end of the whole plan ends the wait: a crash that one probe logs must not stop the next ones
+		probe_launch "$LOG" "$WAIT" '^CONTRACT-DONE ' \
+			$SUDO timeout -k 5 "$((WAIT + 30))" env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" \
+			"DARLING_BUILD_DIR=${BD}" "DARLING_TEST_BINARY=guest-contracts-runner-macho" \
+			${DARLING_SMOKE_REFRESH:+DARLING_SMOKE_REFRESH=1} "DARLING_TEST_EXTRA_BINARIES=${EXTRA}" \
+			"GUEST_CONTRACTS_PLAN=${RUN_PLAN}" ${PROBE_ENV} "${BD}/launch-dynamic" 8>&- 9>&-
+		probe_owned_kill
+		echo "log=$LOG" >&2
+	fi
+	contracts_verdict
+	exit $?
+fi
+# END_RUN_LIST
 
 # START_RUN_PROBE
 # this shell holds the locks on its descriptors, so they are freed however the probe ends

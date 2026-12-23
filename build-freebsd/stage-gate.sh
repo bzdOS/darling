@@ -292,19 +292,22 @@ fi
 #   FORK:  fork/posix_spawn must return when the host cannot create the child (a stale _mach_fork_parent blocked in
 #          fork_wait_for_child); needs tests/fork-fail-probe-macho (build-fork-fail-probe.sh).
 # START_GATE_PROBE
-# Contract: gate_probe <name> <script> prints the probe's own "<name>-VERDICT ..." line
-# (last one wins) and fails the gate unless it says pass or skipped. A probe that gave
+# Contract: gate_probe <name> <script> [argument] prints the probe's own "<name>-VERDICT ..." line
+# (last one wins) and its own "PROBE-DETAIL <name>: ..." lines, and fails the gate unless the verdict says pass or skipped. A probe that gave
 # no verdict line at all is reported as "<name>-VERDICT FAIL no-verdict" AND its last 3
 # output lines are kept as "PROBE-DETAIL <name>: ..." (a no-verdict used to lose them).
-gate_probe() { # name script
+gate_probe() { # name script [argument]
 	orphan_begin
-	_raw=$(if [ -n "$DARLING_LOCK_HELD" ]; then DARLING_SRC_DIR="$SRCD" sh "$HERE/$2" 2>&1
-	else lockf -t 0 "$DARLING_BUILD_DIR/.darling-run.lock" env DARLING_LOCK_HELD=1 DARLING_SRC_DIR="$SRCD" sh "$HERE/$2" 2>&1; [ $? -eq 75 ] && echo "$1-VERDICT skipped lock-busy"; fi)
+	_raw=$(if [ -n "$DARLING_LOCK_HELD" ]; then DARLING_SRC_DIR="$SRCD" sh "$HERE/$2" ${3:-} 2>&1
+	else lockf -t 0 "$DARLING_BUILD_DIR/.darling-run.lock" env DARLING_LOCK_HELD=1 DARLING_SRC_DIR="$SRCD" sh "$HERE/$2" ${3:-} 2>&1; [ $? -eq 75 ] && echo "$1-VERDICT skipped lock-busy"; fi)
 	_o=$(printf '%s\n' "$_raw" | grep -a "^$1-VERDICT" | tail -1)
 	[ -n "$_o" ] || _o="$1-VERDICT FAIL no-verdict"
 	echo "$_o"
 	if [ "$_o" = "$1-VERDICT FAIL no-verdict" ] && [ -n "$_raw" ]; then
 		printf '%s\n' "$_raw" | tail -3 | sed "s/^/PROBE-DETAIL $1: /"
+	else
+		# a probe of several cases says in lines of its own which of them failed
+		printf '%s\n' "$_raw" | grep -a "^PROBE-DETAIL $1: "
 	fi
 	case "$_o" in "$1-VERDICT pass"*|"$1-VERDICT skipped"*) ;; *) echo "STAGECHK FAIL $(echo "$1" | tr A-Z a-z)=FAIL"; stage_fail;; esac
 	orphan_end "$1"
@@ -366,6 +369,15 @@ if [ "$STAGED_ONCE" = 1 ] && { [ "${DARLING_KEEP_LOCAL:-0}" = 1 ] || [ "${STAGE_
 fi
 # END_GATE_STAGED_REEVAL
 [ "${STAGE_GATE_FORK_RUN:-1}" = 1 ] && gate_probe FORK run-fork-fail-probe.sh
+# START_GATE_CONTRACTS
+# GUEST-CONTRACTS: what the guest kernel promises, checked by the probes of guest-contracts.txt in one guest start
+# (GUEST-CONTRACTS-VERDICT pass|FAIL). A new probe is a line in that file; a line marked "full" runs with
+# STAGE_GATE_FULL=1 only.
+if [ "${STAGE_GATE_CONTRACTS_RUN:-1}" = 1 ]; then
+	GUEST_CONTRACTS_FULL="${STAGE_GATE_FULL:-0}"; export GUEST_CONTRACTS_FULL
+	gate_probe GUEST-CONTRACTS guest-probe.sh --list=guest-contracts.txt
+elif [ "${STAGE_GATE_RUN_ALL:-0}" = 1 ]; then echo "GUEST-CONTRACTS-VERDICT skipped (RUN=0)"; fi
+# END_GATE_CONTRACTS
 # VMMAP-WRITE: write-after-map/protect/remap probe (needs tests/vm-map-write-probe-macho, build-vm-map-write-probe.sh); off (=0) until the darlingserver adjacent-entry fix is deployed.
 # remap copy=FALSE still KERN_FAILURE in dtape_vm_map_remap (VMMAP-WRITE off by default)
 [ "${STAGE_GATE_VMMAP_RUN:-0}" = 1 ] && gate_probe VMMAP-WRITE vm-map-write-probe.sh
