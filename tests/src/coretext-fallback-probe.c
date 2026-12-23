@@ -75,6 +75,8 @@ static double distance(double a, double b)
 	F(Ref, CTFontDescriptorCopyAttributes, (Ref)) \
 	F(Ref, CTFontCopyVariationAxes, (Ref)) \
 	F(double, CTFontGetAscent, (Ref)) \
+	F(double, CTFontGetUnderlinePosition, (Ref)) \
+	F(double, CTFontGetUnderlineThickness, (Ref)) \
 	F(void, CTFontDrawGlyphs, (Ref, const uint16_t *, const Point *, size_t, Ref)) \
 	F(Ref, CGDataProviderCreateWithCFData, (Ref)) \
 	F(Ref, CGFontCreateWithDataProvider, (Ref)) \
@@ -315,6 +317,41 @@ static void glyphs(Ref font)
 }
 /* END_GLYPHS */
 
+/* START_UNDERLINE */
+/* A guessed share of the size may equal what this file says, so the font is made from a copy whose post
+ * table says something else. */
+static void underline(double upem)
+{
+	long length;
+	const unsigned char *post = in_file("post", &length);
+	unsigned char *copy = post && length >= 12 ? malloc(file_size) : 0;
+	double position = -317 * POINTS / upem, thickness = 143 * POINTS / upem;
+	Ref data, graphics, font;
+	long at;
+
+	check("underline-post-table", copy != 0, length, 12);
+	if (!copy)
+		return;
+	at = post - file;
+	memcpy(copy, file, file_size);
+	copy[at + 8] = (unsigned char)((-317 >> 8) & 0xff);
+	copy[at + 9] = (unsigned char)(-317 & 0xff);
+	copy[at + 10] = 143 >> 8;
+	copy[at + 11] = 143 & 0xff;
+	data = CFDataCreate(0, copy, file_size);
+	free(copy);
+	graphics = CGFontCreateWithDataProvider(CGDataProviderCreateWithCFData(data));
+	font = graphics ? CTFontCreateWithGraphicsFont(graphics, POINTS, 0, 0) : 0;
+	check("underline-font", font != 0, font != 0, 1);
+	if (!font)
+		return;
+	check("underline-position", distance(CTFontGetUnderlinePosition(font), position) < 0.01,
+		CTFontGetUnderlinePosition(font), position);
+	check("underline-thickness", distance(CTFontGetUnderlineThickness(font), thickness) < 0.01,
+		CTFontGetUnderlineThickness(font), thickness);
+}
+/* END_UNDERLINE */
+
 /* START_TRAITS */
 static void traits(Ref font)
 {
@@ -351,6 +388,7 @@ static void traits(Ref font)
 	if (os2 && (u16(os2 + 62) & 0x80) && distance(ascent, want) > 0.01)
 		want = s16(os2 + 68) * POINTS / upem;
 	check("ascent", distance(ascent, want) < 0.01, ascent, want);
+	underline(upem);
 }
 /* END_TRAITS */
 

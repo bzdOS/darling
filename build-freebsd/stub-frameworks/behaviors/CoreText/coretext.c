@@ -42,6 +42,8 @@ extern CFStringRef CFStringCreateWithCString(CFAllocatorRef, const char *, CFStr
 extern Boolean CFStringGetCString(CFStringRef, char *, CFIndex, CFStringEncoding);
 extern CFArrayRef CFArrayCreate(CFAllocatorRef, const void **, CFIndex, const void *);
 extern const void *CFCharacterSetCreateWithCharactersInRange(CFAllocatorRef, CFRange);
+extern CFIndex CFDataGetLength(CFTypeRef);
+extern const unsigned char *CFDataGetBytePtr(CFTypeRef);
 extern void *dlsym(void *, const char *);
 #define UTF8 0x08000100
 #define RTLD_DEFAULT ((void *)-2)
@@ -491,8 +493,22 @@ CGFloat CTFontGetLeading(CFTypeRef font) { return metric(font, "CGFontGetLeading
 CGFloat CTFontGetCapHeight(CFTypeRef font) { return metric(font, "CGFontGetCapHeight", 0.72); }
 CGFloat CTFontGetXHeight(CFTypeRef font) { return metric(font, "CGFontGetXHeight", 0.52); }
 CGFloat CTFontGetSlantAngle(CFTypeRef font) { return slant_of(face_of(font)); }
-CGFloat CTFontGetUnderlinePosition(CFTypeRef font) { return font_size(font) * -0.1; }
-CGFloat CTFontGetUnderlineThickness(CFTypeRef font) { return font_size(font) * 0.05; }
+/* START_CT_UNDERLINE */
+/* a field of the post table in points; the given share of the size when the font has no such table */
+static double post_metric(CFTypeRef font, int offset, double share)
+{
+    CFTypeRef table = CTFontCopyTable(font, 0x706f7374 /* 'post' */, 0);
+    double size = font_size(font), s = face_scale(face_of(font), size), value = size * share;
+    if (table && s > 0 && CFDataGetLength(table) >= 12) {
+        const unsigned char *p = CFDataGetBytePtr(table) + offset;
+        value = (short)(p[0] << 8 | p[1]) * s;
+    }
+    if (table) CFRelease(table);
+    return value;
+}
+CGFloat CTFontGetUnderlinePosition(CFTypeRef font) { return post_metric(font, 8, -0.1); }
+CGFloat CTFontGetUnderlineThickness(CFTypeRef font) { return post_metric(font, 10, 0.05); }
+/* END_CT_UNDERLINE */
 unsigned CTFontGetUnitsPerEm(CFTypeRef font)
 {
     CGFontRef face = face_of(font);
