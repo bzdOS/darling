@@ -22,6 +22,10 @@
 #import <Foundation/Foundation.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include <unistd.h>
+#include <crt_externs.h>
 #import "IOSurfaceInternal.h"
 
 extern id objc_initWeak(id *location, id value);
@@ -92,6 +96,35 @@ static id ios_registry_copy(uint32_t surface_id)
 }
 /* END_IOSURFACE_REGISTRY */
 
+/* START_IOSURFACE_TRACE */
+/* Diagnostic, with DARLING_FRAME_TRACE set: which process made, sent out or received a surface. */
+static void ios_trace(const char *event, const ios_geometry *geometry, BOOL ok)
+{
+	NSLog(@"FRAME-TRACE surface %s pid %d id %u width %zu height %zu bytes %zu result %s", event, (int)getpid(),
+	      geometry != NULL ? (unsigned)geometry->surface_id : 0,
+	      geometry != NULL ? (size_t)geometry->surface.width : 0,
+	      geometry != NULL ? (size_t)geometry->surface.height : 0,
+	      geometry != NULL ? (size_t)geometry->alloc_size : 0, ok ? "ok" : "failed");
+}
+
+/* One line per process: whose output arrives in the log, and what each pid was started as. */
+__attribute__((constructor)) static void ios_trace_process(void)
+{
+	const char *type = "-";
+	char **argv;
+	int i;
+
+	if (getenv("DARLING_FRAME_TRACE") == NULL)
+		return;
+	argv = *_NSGetArgv();
+	for (i = 1; i < *_NSGetArgc(); i++) {
+		if (strncmp(argv[i], "--type=", 7) == 0)
+			type = argv[i] + 7;
+	}
+	fprintf(stderr, "FRAME-TRACE surface process pid %d type %s\n", (int)getpid(), type);
+}
+/* END_IOSURFACE_TRACE */
+
 typedef struct {
 	mach_port_t entry;		/* one send right is held on it */
 	ios_header *shared;
@@ -137,12 +170,14 @@ static void *ios_pixels(const ImplData *impl, const ios_plane *plane)
 
 - (nullable instancetype)initWithProperties:(NSDictionary <IOSurfacePropertyKey, id> *)properties
 {
-	ios_geometry geometry;
+	ios_geometry geometry = {0};
 	mach_port_t entry = MACH_PORT_NULL;
 	ios_header *shared = NULL;
 
 	if (ios_geometry_from_properties((CFDictionaryRef)properties, &geometry))
 		shared = ios_memory_create(&geometry, &entry);
+	if (getenv("DARLING_FRAME_TRACE") != NULL)
+		ios_trace("create", &geometry, shared != NULL);
 	if (shared == NULL) {
 		[self release];
 		return nil;
@@ -152,9 +187,11 @@ static void *ios_pixels(const ImplData *impl, const ios_plane *plane)
 
 - (nullable instancetype)initWithMachPort:(mach_port_t)port
 {
-	ios_geometry geometry;
+	ios_geometry geometry = {0};
 	ios_header *shared = ios_memory_import(port, &geometry);
 
+	if (getenv("DARLING_FRAME_TRACE") != NULL)
+		ios_trace("lookup-from-mach-port", &geometry, shared != NULL);
 	if (shared == NULL) {
 		[self release];
 		return nil;
@@ -166,6 +203,12 @@ static void *ios_pixels(const ImplData *impl, const ios_plane *plane)
 {
 	id found = ios_registry_copy(surfaceID);
 
+	if (getenv("DARLING_FRAME_TRACE") != NULL) {
+		ios_geometry missing = { .surface_id = surfaceID };
+
+		ios_trace("lookup-by-id", found != nil ? &((ImplData *)((IOSurface *)found)->_impl)->geometry : &missing,
+			  found != nil);
+	}
 	[self release];
 	return found;
 }
@@ -213,9 +256,11 @@ static void *ios_pixels(const ImplData *impl, const ios_plane *plane)
 {
 	ImplData* impl = (ImplData*) _impl;
 
-	if (mach_port_mod_refs(mach_task_self(), impl->entry, MACH_PORT_RIGHT_SEND, 1) != KERN_SUCCESS)
-		return MACH_PORT_NULL;
-	return impl->entry;
+	BOOL held = mach_port_mod_refs(mach_task_self(), impl->entry, MACH_PORT_RIGHT_SEND, 1) == KERN_SUCCESS;
+
+	if (getenv("DARLING_FRAME_TRACE") != NULL)
+		ios_trace("create-mach-port", &impl->geometry, held);
+	return held ? impl->entry : MACH_PORT_NULL;
 }
 
 /* START_IOSURFACE_GEOMETRY_ACCESSORS */
