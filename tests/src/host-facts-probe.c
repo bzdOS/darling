@@ -3,7 +3,8 @@
  * MODULE: tests/src/host-facts-probe.c
  * PURPOSE: hw.memsize was 0 and hw.ncpu was 200112. A browser divides by the first and sizes its thread pools by the
  *   second. Libraries choose their code by the processor capability word, so it must say what cpuid says, and
- *   hw.optional.* must say what the word says.
+ *   hw.optional.* must say what the word says. The other questions about the machine and the task are held to the same
+ *   rule: a true answer or an error, never a made-up success, and never the end of the server.
  * INTERFACE: sh build-freebsd/guest-probe.sh host-facts-probe 60
  *   PROBE-OK host-facts: <N> cases
  *   PROBE-FAIL host-facts: <case> ... (every case has its own HOSTF line above)
@@ -11,14 +12,18 @@
  *   two agree only if both are right. The commpage counts are one byte, and 255 stands for 255 or more.
  * END_AI_HEADER */
 #include <errno.h>
+#include <fcntl.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <sys/time.h>
 #include <sys/sysctl.h>
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
 
 #define COMMPAGE            0x00007fffffe00000ULL
 #define COMMPAGE_CAPS64     (*(volatile uint64_t *)(COMMPAGE + 0x010))
@@ -28,6 +33,7 @@
 #define COMMPAGE_MEMORY     (*(volatile uint64_t *)(COMMPAGE + 0x038))
 #define MEMORY_SIZE_CAP     0x80000000ULL
 #define MOST_CPUS           4096
+#define TOUCHED             (32ULL << 20)
 
 static int in_commpage(int count)
 {
@@ -253,6 +259,150 @@ static void capability_word(void)
 }
 /* END_CPU_CAPABILITIES */
 
+/* START_TASK_MEMORY */
+static kern_return_t task_sizes(struct mach_task_basic_info *info)
+{
+	mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+
+	memset(info, 0, sizeof *info);
+	return task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)info, &count);
+}
+
+static void task_memory(void)
+{
+	struct mach_task_basic_info before, after;
+	kern_return_t kr;
+	char *block;
+
+	kr = task_sizes(&before);
+	check("task-info", kr == KERN_SUCCESS, kr, 0);
+	block = mmap(NULL, TOUCHED, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+	if (block == MAP_FAILED) {
+		check("task-memory-map", 0, errno, 0);
+		return;
+	}
+	memset(block, 1, TOUCHED);
+	kr = task_sizes(&after);
+	check("resident-plausible", kr == KERN_SUCCESS && after.resident_size > 0 && after.resident_size < COMMPAGE_MEMORY &&
+		after.virtual_size >= after.resident_size, after.resident_size, COMMPAGE_MEMORY);
+	check("resident-follows-use", after.resident_size >= before.resident_size + TOUCHED / 2, after.resident_size,
+		before.resident_size + TOUCHED);
+	munmap(block, TOUCHED);
+}
+/* END_TASK_MEMORY */
+
+/* START_REGIONS */
+static char written_page[1] = { 1 };
+
+static void regions(void)
+{
+	vm_region_submap_info_data_64_t full;
+	vm_region_submap_short_info_data_64_t brief;
+	vm_region_extended_info_data_t extended;
+	mach_msg_type_number_t count;
+	mach_vm_address_t address;
+	mach_vm_size_t size = 0;
+	mach_port_t object = MACH_PORT_NULL;
+	natural_t depth = 0;
+	int state = 0;
+	kern_return_t kr;
+
+	address = (mach_vm_address_t)(uintptr_t)written_page;
+	count = VM_REGION_SUBMAP_INFO_COUNT_64;
+	memset(&full, 0xaa, sizeof full);
+	kr = mach_vm_region_recurse(mach_task_self(), &address, &size, &depth, (vm_region_recurse_info_t)&full, &count);
+	check("region-recurse-full", kr == KERN_SUCCESS && (full.protection & VM_PROT_WRITE) &&
+		!(full.protection & ~VM_PROT_ALL) && full.is_submap == 0, full.protection, VM_PROT_READ | VM_PROT_WRITE);
+
+	address = (mach_vm_address_t)(uintptr_t)written_page;
+	count = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
+	memset(&brief, 0xaa, sizeof brief);
+	depth = 0;
+	kr = mach_vm_region_recurse(mach_task_self(), &address, &size, &depth, (vm_region_recurse_info_t)&brief, &count);
+	check("region-recurse-short", kr == KERN_SUCCESS && (brief.protection & VM_PROT_WRITE) &&
+		(brief.share_mode == SM_PRIVATE || brief.share_mode == SM_SHARED), brief.share_mode, SM_PRIVATE);
+
+	address = (mach_vm_address_t)(uintptr_t)written_page;
+	count = VM_REGION_EXTENDED_INFO_COUNT;
+	kr = mach_vm_region(mach_task_self(), &address, &size, VM_REGION_EXTENDED_INFO, (vm_region_info_t)&extended, &count,
+		&object);
+	check("region-other-flavor", kr != KERN_SUCCESS, kr, KERN_INVALID_ARGUMENT);
+	kr = mach_vm_purgable_control(mach_task_self(), (mach_vm_address_t)(uintptr_t)written_page, VM_PURGABLE_GET_STATE,
+		&state);
+	check("purgable-not-supported", kr != KERN_SUCCESS, kr, KERN_INVALID_ARGUMENT);
+}
+/* END_REGIONS */
+
+/* START_UNSUPPORTED: each of these used to end the server */
+static void refused(void)
+{
+	thread_identifier_info_data_t identity;
+	thread_t self = mach_thread_self();
+	mach_msg_type_number_t count;
+	boolean_t get_default = FALSE;
+	integer_t data[64];
+	kern_return_t kr;
+
+	count = 32;
+	kr = thread_info(self, 1000, data, &count);
+	check("thread-info-unknown", kr != KERN_SUCCESS, kr, KERN_INVALID_ARGUMENT);
+	count = THREAD_PRECEDENCE_POLICY_COUNT;
+	kr = thread_policy_get(self, THREAD_PRECEDENCE_POLICY, data, &count, &get_default);
+	check("thread-policy-get", kr != KERN_SUCCESS, kr, KERN_NOT_SUPPORTED);
+	count = HOST_LOAD_INFO_COUNT;
+	kr = host_statistics(mach_host_self(), HOST_LOAD_INFO, data, &count);
+	check("host-load-info", kr != KERN_SUCCESS, kr, KERN_INVALID_ARGUMENT);
+	count = THREAD_IDENTIFIER_INFO_COUNT;
+	kr = thread_info(self, THREAD_IDENTIFIER_INFO, (thread_info_t)&identity, &count);
+	check("server-still-answers", kr == KERN_SUCCESS && identity.thread_id != 0, kr, 0);
+}
+/* END_UNSUPPORTED */
+
+/* START_VM_COUNTERS */
+static void vm_counters(void)
+{
+	vm_statistics64_data_t stat;
+	mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+	uint64_t bytes;
+	kern_return_t kr;
+
+	memset(&stat, 0, sizeof stat);
+	kr = host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&stat, &count);
+	bytes = ((uint64_t)stat.free_count + stat.active_count + stat.inactive_count + stat.wire_count) * getpagesize();
+	check("vm-statistics", kr == KERN_SUCCESS, kr, 0);
+	check("vm-free-pages", stat.free_count > 0, stat.free_count, 1);
+	check("vm-active-pages", stat.active_count > 0, stat.active_count, 1);
+	check("vm-pages-fit-memory", bytes <= COMMPAGE_MEMORY, bytes, COMMPAGE_MEMORY);
+}
+/* END_VM_COUNTERS */
+
+/* START_HOST_ERRNO: these calls go to the host, whose errno numbers are the guest's already */
+static void host_errno(void)
+{
+	unsigned long long hertz = 0;
+	size_t len = 0;
+	char name[32];
+	sem_t *sem;
+	int r;
+
+	snprintf(name, sizeof name, "/hostf-%d", getpid());
+	sem = sem_open(name, O_CREAT | O_EXCL, 0600, 0);
+	check("sem-open", sem != SEM_FAILED, errno, 0);
+	if (sem != SEM_FAILED) {
+		errno = 0;
+		r = sem_trywait(sem);
+		check("sem-trywait-eagain", r == -1 && errno == EAGAIN, errno, EAGAIN);
+		sem_close(sem);
+		sem_unlink(name);
+	}
+	r = sysctlbyname("hw.cpufrequency", NULL, &len, NULL, 0);
+	check("cpufrequency-size", r == 0 && len == sizeof hertz, len, sizeof hertz);
+	len = sizeof hertz;
+	r = sysctlbyname("hw.cpufrequency", &hertz, &len, NULL, 0);
+	check("cpufrequency-hz", r == 0 && hertz >= 100000000ULL && hertz <= 10000000000ULL, hertz, 100000000ULL);
+}
+/* END_HOST_ERRNO */
+
 int main(void)
 {
 	host_basic_info_data_t info;
@@ -265,6 +415,11 @@ int main(void)
 	memory(&info);
 	processors(&info);
 	capability_word();
+	task_memory();
+	regions();
+	refused();
+	vm_counters();
+	host_errno();
 	if (failed[0] != '\0') {
 		printf("PROBE-FAIL host-facts:%s\n", failed);
 		return 1;
