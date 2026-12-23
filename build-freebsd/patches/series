@@ -461,3 +461,5 @@ xnu xnu-emulation-legacy-statfs.patch
 xnu xnu-emulation-tiocixon-return.patch
 # the work queue kevent call allocated no room for its event list
 xnu xnu-emulation-kevent-qos-stack.patch
+# cocotron-onyx2d-font-data-and-queries.patch: a font made from data had no face, and glyphs, boxes and outlines could not be asked for.
+cocotron cocotron-onyx2d-font-data-and-queries.patch

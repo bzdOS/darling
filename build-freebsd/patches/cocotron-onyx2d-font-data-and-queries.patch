@@ -1,0 +1,626 @@
+diff --git a/Onyx2D/include/Onyx2D/O2Font.h b/Onyx2D/include/Onyx2D/O2Font.h
+index c2e0695..909f1d3 100644
+--- a/Onyx2D/include/Onyx2D/O2Font.h
++++ b/Onyx2D/include/Onyx2D/O2Font.h
+@@ -17,9 +17,10 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <Foundation/NSObject.h>
++#import <Onyx2D/O2AffineTransform.h>
+ #import <Onyx2D/O2Geometry.h>
+ 
+-@class O2Font, O2Encoding;
++@class O2Font, O2Encoding, O2Path;
+ 
+ typedef O2Font *O2FontRef;
+ 
+@@ -46,6 +47,21 @@ typedef enum {
+     O2FontPlatformTypeFreeType,
+ } O2FontPlatformType;
+ 
++/* START_FONT_QUERIES */
++typedef struct {
++    int weight;     /* OS/2 usWeightClass, 100..900 */
++    int width;      /* OS/2 usWidthClass, 1..9 */
++    int italic;
++    int monospaced;
++} O2FontTraits;
++
++typedef struct {
++    uint32_t tag;
++    double minimum, defaultValue, maximum;
++    char name[64];
++} O2FontVariationAxis;
++/* END_FONT_QUERIES */
++
+ @interface O2Font : NSObject {
+     O2FontPlatformType _platformType;
+     NSString *_name;
+@@ -122,6 +138,24 @@ NSString *O2FontCopyGlyphNameForGlyph(O2FontRef self, O2Glyph glyph);
+ 
+ NSData *O2FontCopyTableForTag(O2FontRef self, uint32_t tag);
+ 
++/* START_FONT_QUERIES */
++/* What a text engine asks of a font and the functions above do not tell. Lengths are in font units; Create and
++ * Copy return an owned object. */
++BOOL O2FontGetGlyphsForUnichars(O2FontRef self, const uint16_t *characters,
++                                O2Glyph *glyphs, size_t count);
++BOOL O2FontGetGlyphBBoxes(O2FontRef self, const O2Glyph *glyphs, size_t count,
++                          O2Rect *boxes);
++O2Path *O2FontCreateGlyphPath(O2FontRef self, O2Glyph glyph,
++                              const O2AffineTransform *matrix);
++size_t O2FontGetTableTags(O2FontRef self, uint32_t *tags, size_t capacity);
++NSString *O2FontCopyPostScriptName(O2FontRef self);
++NSString *O2FontCopyFamilyName(O2FontRef self);
++NSString *O2FontCopyStyleName(O2FontRef self);
++BOOL O2FontGetTraits(O2FontRef self, O2FontTraits *traits);
++size_t O2FontGetVariationAxes(O2FontRef self, O2FontVariationAxis *axes,
++                              size_t capacity);
++/* END_FONT_QUERIES */
++
+ uint16_t O2FontUnicodeForGlyphName(CFStringRef name);
+ 
+ @end
+diff --git a/Onyx2D/include/Onyx2D/O2Font_freetype.h b/Onyx2D/include/Onyx2D/O2Font_freetype.h
+index 039d8c9..e9a4704 100644
+--- a/Onyx2D/include/Onyx2D/O2Font_freetype.h
++++ b/Onyx2D/include/Onyx2D/O2Font_freetype.h
+@@ -33,6 +33,9 @@
+ FT_Face O2FontFreeTypeFace(O2Font_freetype *self);
+ 
+ FT_Library O2FontSharedFreeTypeLibrary();
++/* hold this across any use of a face or of the shared library */
++void O2FontFreeTypeLock(void);
++void O2FontFreeTypeUnlock(void);
+ FcConfig *O2FontSharedFontConfig();
+ 
+ @end
+diff --git a/Onyx2D/O2Font_freetype.m b/Onyx2D/O2Font_freetype.m
+index 344a813..98ec03e 100644
+--- a/Onyx2D/O2Font_freetype.m
++++ b/Onyx2D/O2Font_freetype.m
+@@ -1,19 +1,71 @@
+ #import <Onyx2D/O2Font_freetype.h>
+ #ifdef FREETYPE_PRESENT
+ #import <Onyx2D/O2Encoding.h>
++#import <Onyx2D/O2MutablePath.h>
+ #import FT_TRUETYPE_TABLES_H
++#import FT_OUTLINE_H
++#import FT_MULTIPLE_MASTERS_H
++#include <pthread.h>
+ 
+ @implementation O2Font_freetype
+ 
++/* START_FONT_LOCK */
++/* One face has one glyph slot and one size, and the library is shared: threads that use the same font must take
++ * turns. Recursive, because the calls below nest. */
++static pthread_mutex_t fontMutex;
++static pthread_once_t fontMutexOnce = PTHREAD_ONCE_INIT;
++
++static void fontMutexInit(void) {
++    pthread_mutexattr_t attr;
++    pthread_mutexattr_init(&attr);
++    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
++    pthread_mutex_init(&fontMutex, &attr);
++    pthread_mutexattr_destroy(&attr);
++}
++
++void O2FontFreeTypeLock(void) {
++    pthread_once(&fontMutexOnce, fontMutexInit);
++    pthread_mutex_lock(&fontMutex);
++}
++
++void O2FontFreeTypeUnlock(void) {
++    pthread_mutex_unlock(&fontMutex);
++}
++/* END_FONT_LOCK */
++
+ #ifdef DARLING
+ 
++/* START_FONT_CREATE */
++/* Text code asks for the same few names again and again; each new face costs a font match and a file parse. */
+ O2FontRef O2FontCreateWithFontName_platform(NSString *name) {
+-    return [[O2Font_freetype alloc] initWithFontName: name];
++    static NSMutableDictionary *cache = nil;
++    NSString *key = (name != nil) ? name : @"";
++
++    O2FontFreeTypeLock();
++    if (cache == nil) {
++        cache = [[NSMutableDictionary alloc] init];
++    }
++    O2Font *font = [[cache objectForKey: key] retain];
++    if (font == nil) {
++        font = [[O2Font_freetype alloc] initWithFontName: name];
++        if (font != nil) {
++            [cache setObject: font forKey: key];
++        }
++    }
++    O2FontFreeTypeUnlock();
++    return font;
+ }
+ 
+ O2FontRef O2FontCreateWithDataProvider_platform(O2DataProviderRef provider) {
+-    return [[O2Font_freetype alloc] initWithDataProvider: provider];
++    if (provider == nil) {
++        return nil;
++    }
++    O2FontFreeTypeLock();
++    O2Font *font = [[O2Font_freetype alloc] initWithDataProvider: provider];
++    O2FontFreeTypeUnlock();
++    return font;
+ }
++/* END_FONT_CREATE */
+ 
+ #endif
+ 
+@@ -99,7 +151,7 @@ static NSString *O2FontFaceName(NSString *name) {
+     if (aliases == nil) {
+         aliases = [[NSArray alloc] initWithObjects: @"Helvetica", @"HelveticaNeue",
+                            @"Arial", @"Times", @"Menlo", @"Courier", @"Monaco",
+-                           @"LucidaGrande", @".LucidaGrandeUI", @"San Francisco",
++                           @"LucidaGrande", @"Lucida Grande", @".LucidaGrandeUI", @"San Francisco",
+                            @"SF Pro", @".SF NS", @".AppleSystemUIFont", nil];
+     }
+     if (name == nil || [name length] == 0) {
+@@ -129,21 +181,41 @@ static NSString *O2FontFaceName(NSString *name) {
+     _macRomanEncoding = nil;
+     _macExpertEncoding = nil;
+     _winAnsiEncoding = nil;
++    /* START_DATA_FONT */
++    /* dealloc reads these too, and no -initWithFontName: has set them on this path */
++    _name = nil;
++    _coveredCharSet = nil;
++    _advances = NULL;
++    _MacRomanEncoding = NULL;
+ 
+     const void *bytes = [provider bytes];
+-    size_t length = [provider length];
+-
++    NSString *path = [provider path];
+     FT_Face face;
+-    int error = FT_New_Memory_Face(O2FontSharedFreeTypeLibrary(), bytes, length,
+-                                   0, &face);
++    int error = -1;
++
++    /* a provider made from a file name has a path and no bytes */
++    if (bytes != NULL) {
++        error = FT_New_Memory_Face(O2FontSharedFreeTypeLibrary(), bytes,
++                                   [provider length], 0, &face);
++    } else if (path != nil) {
++        error = FT_New_Face(O2FontSharedFreeTypeLibrary(),
++                            [path fileSystemRepresentation], 0, &face);
++    }
+ 
+     if (error != 0) {
+-        NSLog(@"FT_New_Memory_Face() = %d", error);
++        NSLog(@"O2Font: cannot open the font data, error %d", error);
+         [self release];
+         return nil;
+     }
+ 
+-    return [self initWithFace: face];
++    self = [self initWithFace: face];
++    const char *postscript = FT_Get_Postscript_Name(face);
++    if (postscript == NULL) {
++        postscript = (face->family_name != NULL) ? face->family_name : "Unknown";
++    }
++    _name = [[NSString alloc] initWithUTF8String: postscript];
++    return self;
++    /* END_DATA_FONT */
+ }
+ 
+ - (instancetype) initWithFontName: (NSString *) name {
+@@ -198,6 +270,17 @@ static NSString *O2FontFaceName(NSString *name) {
+     return [self initWithFace: face];
+ }
+ 
++/* START_FONT_METRICS */
++/* the top of a reference glyph, for a font whose OS/2 table predates the cap and x heights */
++static NSInteger glyphTop(FT_Face face, FT_ULong code, NSInteger missing) {
++    FT_UInt glyph = FT_Get_Char_Index(face, code);
++    if (glyph == 0 || FT_Load_Glyph(face, glyph, FT_LOAD_NO_SCALE) != 0) {
++        return missing;
++    }
++    return face->glyph->metrics.horiBearingY;
++}
++/* END_FONT_METRICS */
++
+ - (instancetype) initWithFace: (FT_Face) face {
+     _face = face;
+     _platformType = O2FontPlatformTypeFreeType;
+@@ -237,10 +320,19 @@ static NSString *O2FontFaceName(NSString *name) {
+     _unitsPerEm = (O2Float) face->units_per_EM;
+     _ascent = face->ascender;
+     _descent = face->descender;
+-    _leading = 0;
+-    _capHeight = face->height;
+-    _xHeight = face->height;
+-    _italicAngle = 0;
++    /* START_FONT_METRICS */
++    _leading = MAX(0, face->height - (face->ascender - face->descender));
++    TT_OS2 *os2 = (TT_OS2 *) FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
++    BOOL hasHeights = os2 != NULL && os2->version != 0xFFFF && os2->version >= 2;
++    _capHeight = (hasHeights && os2->sCapHeight > 0)
++                         ? os2->sCapHeight
++                         : glyphTop(face, 'H', face->ascender);
++    _xHeight = (hasHeights && os2->sxHeight > 0)
++                       ? os2->sxHeight
++                       : glyphTop(face, 'x', face->ascender / 2);
++    TT_Postscript *post = (TT_Postscript *) FT_Get_Sfnt_Table(face, FT_SFNT_POST);
++    _italicAngle = (post != NULL) ? post->italicAngle / 65536.0 : 0;
++    /* END_FONT_METRICS */
+     _stemV = 0;
+     _bbox.origin.x = face->bbox.xMin;
+     _bbox.origin.y = face->bbox.yMin;
+@@ -252,7 +344,11 @@ static NSString *O2FontFaceName(NSString *name) {
+ }
+ 
+ - (void) dealloc {
+-    FT_Done_Face(_face);
++    if (_face != NULL) {
++        O2FontFreeTypeLock();
++        FT_Done_Face(_face);
++        O2FontFreeTypeUnlock();
++    }
+     [_macRomanEncoding release];
+     [_macExpertEncoding release];
+     [_winAnsiEncoding release];
+@@ -268,50 +364,58 @@ FT_Face O2FontFreeTypeFace(O2Font_freetype *self) {
+ }
+ 
+ - (void) fetchAdvances {
+-    FT_Set_Char_Size(_face, 0, _unitsPerEm * 64, 72, 72);
+-
+-    _advances = NSZoneMalloc(NULL, sizeof(NSInteger) * _numberOfGlyphs);
+-
+-    for (O2Glyph glyph = 0; glyph < _numberOfGlyphs; glyph++) {
+-        FT_Load_Glyph(_face, glyph, FT_LOAD_DEFAULT);
+-
+-        _advances[glyph] = _face->glyph->advance.x / (O2Float)(2 << 5);
++    /* START_FONT_ADVANCES */
++    O2FontFreeTypeLock();
++    if (_advances == NULL) {
++        NSInteger *advances = NSZoneMalloc(NULL, sizeof(NSInteger) * _numberOfGlyphs);
++
++        /* font units; the index is wider than O2Glyph, which cannot count past a full font */
++        for (NSInteger glyph = 0; glyph < _numberOfGlyphs; glyph++) {
++            advances[glyph] = 0;
++            if (FT_Load_Glyph(_face, glyph, FT_LOAD_NO_SCALE) == 0) {
++                advances[glyph] = _face->glyph->advance.x;
++            }
++        }
++        _advances = advances;
+     }
++    O2FontFreeTypeUnlock();
++    /* END_FONT_ADVANCES */
+ }
+ 
+ - (O2Glyph) glyphWithGlyphName: (NSString *) name {
+-    return FT_Get_Name_Index(_face, (char *) [name cString]);
++    O2FontFreeTypeLock();
++    O2Glyph glyph = FT_Get_Name_Index(_face, (char *) [name cString]);
++    O2FontFreeTypeUnlock();
++    return glyph;
+ }
+ 
+ - (NSString *) copyGlyphNameForGlyph: (O2Glyph) glyph {
+     unsigned char buffer[100];
+-    if (FT_Get_Glyph_Name(_face, glyph, buffer, sizeof(buffer)) != 0) {
++    O2FontFreeTypeLock();
++    FT_Error error = FT_Get_Glyph_Name(_face, glyph, buffer, sizeof(buffer));
++    O2FontFreeTypeUnlock();
++    if (error != 0) {
+         return nil;
+     }
+     return [[NSString alloc] initWithUTF8String: (const char *) buffer];
+ }
+ 
+ - (NSData *) copyTableForTag: (uint32_t) tag {
+-    NSLog(@"BRIDGE-MARK: CGFontCopyTableForTag entry");
+-
++    NSMutableData *data = nil;
+     FT_ULong length = 0;
+-    FT_Error error = FT_Load_Sfnt_Table(_face, (FT_ULong) tag, 0, NULL, &length);
+ 
+-    NSLog(@"copyTableForTag %c%c%c%c length=%lu error=%d", (char) (tag >> 24),
+-          (char) (tag >> 16), (char) (tag >> 8), (char) tag, (unsigned long) length,
+-          (int) error);
+-
+-    if (error != 0 || length == 0) {
+-        return nil;
+-    }
+-
+-    NSMutableData *data = [[NSMutableData alloc] initWithLength: (NSUInteger) length];
+-    error = FT_Load_Sfnt_Table(_face, (FT_ULong) tag, 0, (FT_Byte *) [data mutableBytes],
+-                              &length);
+-    if (error != 0) {
+-        [data release];
+-        return nil;
++    O2FontFreeTypeLock();
++    FT_Error error = FT_Load_Sfnt_Table(_face, (FT_ULong) tag, 0, NULL, &length);
++    if (error == 0 && length != 0) {
++        data = [[NSMutableData alloc] initWithLength: (NSUInteger) length];
++        error = FT_Load_Sfnt_Table(_face, (FT_ULong) tag, 0,
++                                   (FT_Byte *) [data mutableBytes], &length);
++        if (error != 0) {
++            [data release];
++            data = nil;
++        }
+     }
++    O2FontFreeTypeUnlock();
+     return data;
+ }
+ 
+@@ -397,12 +501,228 @@ FT_Face O2FontFreeTypeFace(O2Font_freetype *self) {
+ }
+ 
+ - (O2Encoding *) createEncodingForTextEncoding: (O2TextEncoding) encoding {
+-    if (_ftEncoding == FT_ENCODING_APPLE_ROMAN) {
+-        return [self MacRoman_createEncodingForTextEncoding: encoding];
++    O2FontFreeTypeLock();
++    O2Encoding *result =
++            (_ftEncoding == FT_ENCODING_APPLE_ROMAN)
++                    ? [self MacRoman_createEncodingForTextEncoding: encoding]
++                    : [self unicode_createEncodingForTextEncoding: encoding];
++    O2FontFreeTypeUnlock();
++    return result;
++}
++
++/* START_FONT_QUERIES */
++static FT_Face freeTypeFace(O2FontRef font) {
++    if (font == nil || O2FontGetPlatformType(font) != O2FontPlatformTypeFreeType) {
++        return NULL;
+     }
++    return ((O2Font_freetype *) font)->_face;
++}
+ 
+-    return [self unicode_createEncodingForTextEncoding: encoding];
++BOOL O2FontGetGlyphsForUnichars(O2FontRef font, const uint16_t *characters,
++                                O2Glyph *glyphs, size_t count)
++{
++    FT_Face face = freeTypeFace(font);
++    BOOL all = (face != NULL);
++
++    O2FontFreeTypeLock();
++    for (size_t i = 0; i < count; i++) {
++        uint32_t code = characters[i];
++        BOOL pair = code >= 0xD800 && code <= 0xDBFF && i + 1 < count &&
++                    characters[i + 1] >= 0xDC00 && characters[i + 1] <= 0xDFFF;
++        if (pair) {
++            code = 0x10000 + ((code - 0xD800) << 10) + (characters[i + 1] - 0xDC00);
++        }
++        glyphs[i] = (face != NULL) ? FT_Get_Char_Index(face, code) : 0;
++        if (glyphs[i] == 0) {
++            all = NO;
++        }
++        /* a surrogate pair is one glyph, in the slot of its first half */
++        if (pair) {
++            glyphs[++i] = 0;
++        }
++    }
++    O2FontFreeTypeUnlock();
++    return all;
++}
++
++BOOL O2FontGetGlyphBBoxes(O2FontRef font, const O2Glyph *glyphs, size_t count,
++                          O2Rect *boxes)
++{
++    FT_Face face = freeTypeFace(font);
++    if (face == NULL) {
++        return NO;
++    }
++
++    O2FontFreeTypeLock();
++    for (size_t i = 0; i < count; i++) {
++        boxes[i] = O2RectZero;
++        if (FT_Load_Glyph(face, glyphs[i], FT_LOAD_NO_SCALE) == 0) {
++            FT_Glyph_Metrics *m = &face->glyph->metrics;
++            boxes[i] = O2RectMake(m->horiBearingX, m->horiBearingY - m->height,
++                                  m->width, m->height);
++        }
++    }
++    O2FontFreeTypeUnlock();
++    return YES;
++}
++
++typedef struct {
++    O2MutablePath *path;
++    const O2AffineTransform *matrix;
++    BOOL open;
++} OutlineSink;
++
++static int outlineMove(const FT_Vector *to, void *user) {
++    OutlineSink *sink = user;
++    if (sink->open) {
++        O2PathCloseSubpath(sink->path);
++    }
++    O2PathMoveToPoint(sink->path, sink->matrix, to->x, to->y);
++    sink->open = YES;
++    return 0;
++}
++
++static int outlineLine(const FT_Vector *to, void *user) {
++    OutlineSink *sink = user;
++    O2PathAddLineToPoint(sink->path, sink->matrix, to->x, to->y);
++    return 0;
++}
++
++static int outlineConic(const FT_Vector *control, const FT_Vector *to, void *user) {
++    OutlineSink *sink = user;
++    O2PathAddQuadCurveToPoint(sink->path, sink->matrix, control->x, control->y,
++                              to->x, to->y);
++    return 0;
++}
++
++static int outlineCubic(const FT_Vector *first, const FT_Vector *second,
++                        const FT_Vector *to, void *user)
++{
++    OutlineSink *sink = user;
++    O2PathAddCurveToPoint(sink->path, sink->matrix, first->x, first->y,
++                          second->x, second->y, to->x, to->y);
++    return 0;
++}
++
++O2Path *O2FontCreateGlyphPath(O2FontRef font, O2Glyph glyph,
++                              const O2AffineTransform *matrix)
++{
++    static const FT_Outline_Funcs funcs = {outlineMove, outlineLine,
++                                           outlineConic, outlineCubic, 0, 0};
++    FT_Face face = freeTypeFace(font);
++    OutlineSink sink = {nil, matrix, NO};
++
++    if (face == NULL) {
++        return nil;
++    }
++
++    O2FontFreeTypeLock();
++    if (glyph < face->num_glyphs &&
++        FT_Load_Glyph(face, glyph, FT_LOAD_NO_SCALE | FT_LOAD_NO_BITMAP) == 0 &&
++        face->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
++        /* a glyph without contours, such as a space, is an empty path */
++        sink.path = O2PathCreateMutable();
++        FT_Outline_Decompose(&face->glyph->outline, &funcs, &sink);
++        if (sink.open) {
++            O2PathCloseSubpath(sink.path);
++        }
++    }
++    O2FontFreeTypeUnlock();
++    return sink.path;
++}
++
++size_t O2FontGetTableTags(O2FontRef font, uint32_t *tags, size_t capacity) {
++    FT_Face face = freeTypeFace(font);
++    FT_ULong total = 0;
++
++    if (face == NULL) {
++        return 0;
++    }
++
++    O2FontFreeTypeLock();
++    if (FT_Sfnt_Table_Info(face, 0, NULL, &total) != 0) {
++        total = 0;
++    }
++    for (FT_ULong i = 0; tags != NULL && i < total && i < capacity; i++) {
++        FT_ULong tag = 0, length = 0;
++        FT_Sfnt_Table_Info(face, i, &tag, &length);
++        tags[i] = (uint32_t) tag;
++    }
++    O2FontFreeTypeUnlock();
++    return total;
++}
++
++static NSString *faceString(const char *text) {
++    return (text != NULL) ? [[NSString alloc] initWithUTF8String: text] : nil;
++}
++
++NSString *O2FontCopyPostScriptName(O2FontRef font) {
++    FT_Face face = freeTypeFace(font);
++    if (face == NULL) {
++        return nil;
++    }
++    O2FontFreeTypeLock();
++    NSString *name = faceString(FT_Get_Postscript_Name(face));
++    O2FontFreeTypeUnlock();
++    return name;
++}
++
++NSString *O2FontCopyFamilyName(O2FontRef font) {
++    FT_Face face = freeTypeFace(font);
++    return (face != NULL) ? faceString(face->family_name) : nil;
++}
++
++NSString *O2FontCopyStyleName(O2FontRef font) {
++    FT_Face face = freeTypeFace(font);
++    return (face != NULL) ? faceString(face->style_name) : nil;
++}
++
++BOOL O2FontGetTraits(O2FontRef font, O2FontTraits *traits) {
++    FT_Face face = freeTypeFace(font);
++    if (face == NULL) {
++        return NO;
++    }
++
++    O2FontFreeTypeLock();
++    TT_OS2 *os2 = (TT_OS2 *) FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
++    traits->weight = (os2 != NULL && os2->usWeightClass != 0)
++                             ? os2->usWeightClass
++                             : ((face->style_flags & FT_STYLE_FLAG_BOLD) ? 700 : 400);
++    traits->width = (os2 != NULL && os2->usWidthClass != 0) ? os2->usWidthClass : 5;
++    traits->italic = (face->style_flags & FT_STYLE_FLAG_ITALIC) != 0;
++    traits->monospaced = FT_IS_FIXED_WIDTH(face) != 0;
++    O2FontFreeTypeUnlock();
++    return YES;
++}
++
++size_t O2FontGetVariationAxes(O2FontRef font, O2FontVariationAxis *axes,
++                              size_t capacity)
++{
++    FT_Face face = freeTypeFace(font);
++    FT_MM_Var *mm = NULL;
++    size_t total = 0;
++
++    if (face == NULL || !FT_HAS_MULTIPLE_MASTERS(face)) {
++        return 0;
++    }
++
++    O2FontFreeTypeLock();
++    if (FT_Get_MM_Var(face, &mm) == 0) {
++        total = mm->num_axis;
++        for (size_t i = 0; axes != NULL && i < total && i < capacity; i++) {
++            axes[i].tag = (uint32_t) mm->axis[i].tag;
++            axes[i].minimum = mm->axis[i].minimum / 65536.0;
++            axes[i].defaultValue = mm->axis[i].def / 65536.0;
++            axes[i].maximum = mm->axis[i].maximum / 65536.0;
++            strlcpy(axes[i].name, (mm->axis[i].name != NULL) ? mm->axis[i].name : "",
++                    sizeof(axes[i].name));
++        }
++        FT_Done_MM_Var(O2FontSharedFreeTypeLibrary(), mm);
++    }
++    O2FontFreeTypeUnlock();
++    return total;
+ }
++/* END_FONT_QUERIES */
+ 
+ @end
+ #endif
+diff --git a/Onyx2D/O2Context_builtin_FT.m b/Onyx2D/O2Context_builtin_FT.m
+index a8bf3fa..6d11d5c 100644
+--- a/Onyx2D/O2Context_builtin_FT.m
++++ b/Onyx2D/O2Context_builtin_FT.m
+@@ -189,6 +189,15 @@ static void renderFreeTypeBitmap(O2Context_builtin_FT *self, O2Surface *surface,
+ 
+     [self establishFontStateInDeviceIfDirty];
+ 
++    /* START_TEXT_BLEND */
++    /* text sets up its own paint: the function left by the previous drawing call was chosen for another one, and
++     * is NULL after a blend mode that has no 8-bit form */
++    O2ContextSetupPaintAndBlendMode(self, paint, gState->_blendMode);
++    if (self->_blend_argb8u_PRE == NULL) {
++        self->_blend_argb8u_PRE = O2BlendSpanNormal_8888;
++    }
++    /* END_TEXT_BLEND */
++
+     O2Font_freetype *font = (O2Font_freetype *) gState->_font;
+     FT_Face face = [font face];
+ 
+@@ -203,9 +212,12 @@ static void renderFreeTypeBitmap(O2Context_builtin_FT *self, O2Surface *surface,
+ 
+     FT_GlyphSlot slot = face->glyph;
+ 
++    /* the size and the glyph slot belong to the face, which other contexts may be drawing with */
++    O2FontFreeTypeLock();
+     if ((ftError =
+                  FT_Set_Char_Size(face, 0, fontSize.height * 64, 72.0, 72.0))) {
+         NSLog(@"FT_Set_Char_Size returned %d", ftError);
++        O2FontFreeTypeUnlock();
+         O2SurfaceUnlock(_surface);
+         return;
+     }
+@@ -226,6 +238,7 @@ static void renderFreeTypeBitmap(O2Context_builtin_FT *self, O2Surface *surface,
+ 
+         point.x += slot->advance.x >> 6;
+     }
++    O2FontFreeTypeUnlock();
+ 
+     O2PaintRelease(paint);
+ 
