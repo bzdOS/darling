@@ -309,6 +309,9 @@ cocotron cocotron-appkit-software-layers.patch
 # cocotron-quartzcore-layer-lifetimes.patch: a layer kept a pointer to a released context, transaction groups
 # leaked, a shown surface was not marked in use. Applies after cocotron-appkit-software-layers.patch.
 cocotron cocotron-quartzcore-layer-lifetimes.patch
+# cocotron-quartzcore-transform-change.patch: a layer moved by its transform alone was not repainted.
+# Applies after cocotron-quartzcore-layer-lifetimes.patch.
+cocotron cocotron-quartzcore-transform-change.patch
 # cocotron-wayland-buffer-fd.patch: a window buffer without a file closed descriptor 0.
 cocotron cocotron-wayland-buffer-fd.patch
 # cocotron-wayland-window-abstract-methods.patch: CGWindow methods the Wayland window left to raise.

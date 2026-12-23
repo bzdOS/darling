@@ -1,0 +1,16 @@
+CALayer: a new transform alters pixels
+
+The software presenter repaints a window when a layer reports a change. -setSublayerTransform: did,
+-setTransform: did not, so a layer moved by its transform alone stayed on screen where it was until
+something else in the window changed.
+
+--- a/QuartzCore/CALayer.m
++++ b/QuartzCore/CALayer.m
+@@ -618,6 +618,7 @@
+ 
+ - (void) setTransform: (CATransform3D) value {
+     _transform = value;
++    [self _didChange];
+ }
+ 
+ - (CATransform3D) sublayerTransform {

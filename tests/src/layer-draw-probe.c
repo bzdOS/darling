@@ -11,9 +11,10 @@
  * background, a sublayer showing an IOSurface filled with #c0c020, and a geometry flipped container whose
  * picture (upper half #c02080, lower half #20c0c0, contentsScale 2, gravity top left) has to appear upright near
  * the top of the container. One second later only the contents are replaced (#20c040), with no -display call;
- * after that the same IOSurface is refilled with #ff8000 and only -setContentsChanged is sent.
+ * after that the same IOSurface is refilled with #ff8000 and only -setContentsChanged is sent. The #ff0000 square
+ * starts to the right of its place and gets there at the end, moved by -setTransform: alone.
  * Runs the event loop for LAYER_DRAW_SECS (default 15) seconds.
- * Prints LAYER-DRAW-PROBE CHECKS, SURFACE, READY, CHANGED, REFILLED and DONE. */
+ * Prints LAYER-DRAW-PROBE CHECKS, SURFACE, READY, CHANGED, REFILLED, MOVED and DONE. */
 #include <stdio.h>
 #include <stdlib.h>
 typedef struct { double x, y, w, h; } R;
@@ -364,7 +365,7 @@ int main(void)
     void *pool = new_pool();
     void *app = M(C("NSApplication"), S("sharedApplication"));
     void *mode = M(C("NSString"), S("stringWithUTF8String:"), "kCFRunLoopDefaultMode");
-    R frame = {100, 100, 400, 300}, bounds = {0, 0, 400, 300}, box = {50, 50, 100, 80};
+    R frame = {100, 100, 400, 300}, bounds = {0, 0, 400, 300}, box = {250, 50, 100, 80};
     R surface_box = {250, 150, 100, 80}, picture_box = {40, 40, 120, 100};
     void *space = CGColorSpaceCreateDeviceRGB();
     const double red[4] = {1.0, 0.0, 0.0, 1.0};
@@ -436,6 +437,14 @@ int main(void)
             M(framed, S("setContentsChanged"));
             M(C("CATransaction"), S("commit"));
             printf("LAYER-DRAW-PROBE REFILLED\n");
+            fflush(stdout);
+        }
+        if (i == 15) {
+            begin_without_actions();
+            ((void (*)(void *, void *, T3))objc_msgSend)(square, S("setTransform:"),
+                                                         CATransform3DMakeTranslation(-200, 0, 0));
+            M(C("CATransaction"), S("commit"));
+            printf("LAYER-DRAW-PROBE MOVED\n");
             fflush(stdout);
         }
     }
