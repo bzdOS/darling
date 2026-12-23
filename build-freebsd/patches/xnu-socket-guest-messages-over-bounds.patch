@@ -1,0 +1,349 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/conversion/network/duct.h b/darling/src/libsystem_kernel/emulation/include/conversion/network/duct.h
+--- a/darling/src/libsystem_kernel/emulation/include/conversion/network/duct.h
++++ b/darling/src/libsystem_kernel/emulation/include/conversion/network/duct.h
+@@ -42,6 +42,7 @@
+ #define BSD_MSG_HAVEMORE    0x2000
+ #define BSD_MSG_RCVMORE     0x4000
+ #define BSD_MSG_NEEDSA      0x10000
++#define BSD_MSG_NOSIGNAL    0x80000
+ 
+ int sfamily_linux_to_bsd(int family);
+ int sfamily_bsd_to_linux(int family);
+diff --git a/darling/src/libsystem_kernel/emulation/include/conversion/network/getsockopt.h b/darling/src/libsystem_kernel/emulation/include/conversion/network/getsockopt.h
+--- a/darling/src/libsystem_kernel/emulation/include/conversion/network/getsockopt.h
++++ b/darling/src/libsystem_kernel/emulation/include/conversion/network/getsockopt.h
+@@ -36,7 +36,7 @@
+ 	LINUX_SO_SNDLOWAT,
+ 	LINUX_SO_RCVTIMEO,
+ 	LINUX_SO_SNDTIMEO,
+-	LINUX_SO_TIMESTAMP,
++	LINUX_SO_TIMESTAMP = 29,
+ 	LINUX_SO_ACCEPTCONN = 30,
+ 	LINUX_SO_SNDBUFFORCE = 32,
+ 	LINUX_SO_RCVBUFFORCE,
+diff --git a/darling/src/libsystem_kernel/emulation/include/conversion/network/recvmsg.h b/darling/src/libsystem_kernel/emulation/include/conversion/network/recvmsg.h
+--- a/darling/src/libsystem_kernel/emulation/include/conversion/network/recvmsg.h
++++ b/darling/src/libsystem_kernel/emulation/include/conversion/network/recvmsg.h
+@@ -50,6 +50,8 @@
+ 
+ #define LINUX_SYS_RECVMSG	17
+ 
++#define LINUX_SCM_RIGHTS	1
++
+ #define BSD_CMSG_ALIGN(len) (((len) + sizeof(uint32_t) - 1) & (size_t)~(sizeof(uint32_t) - 1))
+ #define BSD_CMSG_SPACE(len) (BSD_CMSG_ALIGN(sizeof(struct bsd_cmsghdr)) + BSD_CMSG_ALIGN(len))
+ #define BSD_CMSG_LEN(len) (BSD_CMSG_ALIGN(sizeof(struct bsd_cmsghdr)) + (len))
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/network/duct.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/network/duct.h
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/network/duct.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/network/duct.h
+@@ -14,7 +14,7 @@
+ 	};
+ 	union
+ 	{
+-		char sun_path[104];
++		char sun_path[108]; // as in Linux: the host limit is the loader's to report
+ 	};
+ };
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/conversion/network/duct.c b/darling/src/libsystem_kernel/emulation/src/conversion/network/duct.c
+--- a/darling/src/libsystem_kernel/emulation/src/conversion/network/duct.c
++++ b/darling/src/libsystem_kernel/emulation/src/conversion/network/duct.c
+@@ -56,6 +56,8 @@
+ 		oflags |= LINUX_MSG_WAITALL;
+ 	if (flags & BSD_MSG_DONTWAIT)
+ 		oflags |= LINUX_MSG_DONTWAIT;
++	if (flags & BSD_MSG_NOSIGNAL)
++		oflags |= LINUX_MSG_NOSIGNAL;
+ 
+ 	return oflags;
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/network/duct.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/network/duct.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/network/duct.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/network/duct.c
+@@ -9,35 +9,56 @@
+ #include <darling/emulation/linux_premigration/vchroot_expand.h>
+ #include <darling/emulation/common/bsdthread/per_thread_wd.h>
+ 
++/* START_SOCKADDR_FROM_BSD */
+ unsigned long sockaddr_fixup_size_from_bsd(const void* bsd_sockaddr, int bsd_sockaddr_len) {
++	// a length the conversion refuses still gets a whole structure
++	if (bsd_sockaddr_len < 2 || bsd_sockaddr_len > SOCK_MAXADDRLEN)
++		return sizeof(struct sockaddr_fixup);
+ 	return (((struct sockaddr_fixup*)bsd_sockaddr)->bsd_family == PF_LOCAL) ? sizeof(struct sockaddr_fixup) : bsd_sockaddr_len;
+ }
+ 
+ int sockaddr_fixup_from_bsd(struct sockaddr_fixup* out, const void* bsd_sockaddr, int bsd_sockaddr_len) {
+-	int ret = bsd_sockaddr_len;
+-
+-	memcpy(out, bsd_sockaddr, bsd_sockaddr_len);
+-
+-	out->linux_family = sfamily_bsd_to_linux(out->bsd_family);
+-
+-	if (out->linux_family == LINUX_PF_LOCAL) {
+-		struct vchroot_expand_args vc;
+-		vc.flags = VCHROOT_FOLLOW;
+-		vc.dfd = get_perthread_wd();
+-
+-		strcpy(vc.path, out->sun_path);
+-
+-		ret = vchroot_expand(&vc);
+-		if (ret < 0)
+-			return errno_linux_to_bsd(ret);
+-
+-		strncpy(out->sun_path, vc.path, sizeof(out->sun_path) - 1);
+-		out->sun_path[sizeof(out->sun_path) - 1] = '\0';
+-		ret = sizeof(*out) - sizeof(out->sun_path) + strlen(out->sun_path);
++	const struct sockaddr_fixup* in = bsd_sockaddr;
++	struct vchroot_expand_args vc;
++	int ret, path_len;
++
++	// XNU getsockaddr: an address is at least its two header bytes and at most SOCK_MAXADDRLEN
++	if (bsd_sockaddr_len > SOCK_MAXADDRLEN)
++		return -ENAMETOOLONG;
++	if (bsd_sockaddr_len < 2)
++		return -EINVAL;
++
++	if (in->bsd_family != PF_LOCAL) {
++		memcpy(out, bsd_sockaddr, bsd_sockaddr_len);
++		out->linux_family = sfamily_bsd_to_linux(out->bsd_family);
++		return bsd_sockaddr_len;
+ 	}
+ 
+-	return ret;
++	// sun_path carries no NUL when the length is SUN_LEN(): only the length bounds it
++	path_len = bsd_sockaddr_len - 2;
++	if (path_len == 0)
++		return -EINVAL;
++	// XNU looks the name up as a C string: a leading NUL names no file (Darwin has no abstract namespace)
++	if (((const char*)bsd_sockaddr)[2] == '\0')
++		return -ENOENT;
++
++	out->linux_family = LINUX_PF_LOCAL;
++	vc.flags = VCHROOT_FOLLOW;
++	vc.dfd = get_perthread_wd();
++	memcpy(vc.path, (const char*)bsd_sockaddr + 2, path_len);
++	vc.path[path_len] = '\0';
++
++	ret = vchroot_expand(&vc);
++	if (ret < 0)
++		return errno_linux_to_bsd(ret);
++
++	// a path cut short would quietly name another file; what the host cannot hold the loader refuses
++	if (strlen(vc.path) >= sizeof(out->sun_path))
++		return -ENAMETOOLONG;
++	strcpy(out->sun_path, vc.path);
++	return sizeof(*out) - sizeof(out->sun_path) + strlen(out->sun_path);
+ }
++/* END_SOCKADDR_FROM_BSD */
+ 
+ int sockaddr_fixup_from_linux(struct sockaddr_fixup* out, const void* linux_sockaddr, int linux_sockaddr_len) {
+ 	int ret = linux_sockaddr_len;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/recvmsg.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/recvmsg.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/recvmsg.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/recvmsg.c
+@@ -15,8 +15,6 @@
+ extern void free(void* ptr);
+ extern void* memcpy(void* dest, const void* src, __SIZE_TYPE__ len);
+ 
+-#define ALIGN(what, how) ( ((what) + (how) - 1) & ~((how) - 1) )
+-
+ long sys_recvmsg(int socket, struct bsd_msghdr* msg, int flags)
+ {
+ 	CANCELATION_POINT();
+@@ -45,7 +43,7 @@
+ 	else if (msg->msg_control != NULL && msg->msg_controllen > 0)
+ 	{
+ 		// __simple_printf("controllen=%d\n", msg->msg_controllen);
+-		lmsg.msg_controllen = LINUX_CMSG_ALIGN(msg->msg_controllen + LINUX_BSD_CMSGHDR_SIZE_DIFFERENCE); // FIXME: there could be multiple control messages in a message
++		lmsg.msg_controllen = LINUX_CMSG_ALIGN(msg->msg_controllen + LINUX_BSD_CMSGHDR_SIZE_DIFFERENCE);
+ 		lchdr = (struct linux_cmsghdr*) malloc(lmsg.msg_controllen);
+ 		lmsg.msg_control = lchdr;
+ 	}
+@@ -79,33 +77,52 @@
+ 		{
+ 			if (sizeof(unsigned long) != 4)
+ 			{
+-				int lpos = 0, bpos = 0;
+-				struct linux_cmsghdr* lnext;
+-				struct bsd_cmsghdr* bnext;
+-
+-				msg->msg_controllen = lmsg.msg_controllen;
++				/* START_RECVMSG_CONTROL
++				 * The Linux buffer is larger than the caller's (longer headers, coarser alignment), so what
++				 * arrived in it may not fit: cut it to the caller's size, close the descriptors that are cut
++				 * off so they do not leak, and say MSG_CTRUNC. */
++				size_t room = msg->msg_controllen, lpos = 0, bpos = 0;
+ 
+-				// __simple_printf("Processing %d bytes of control data\n", msg->msg_controllen);
+-				while (lpos < lmsg.msg_controllen)
++				while (lpos + sizeof(struct linux_cmsghdr) <= lmsg.msg_controllen)
+ 				{
+-					lnext = (struct linux_cmsghdr*) (((char*) lmsg.msg_control) + lpos);
+-					bnext = (struct bsd_cmsghdr*) (((char*) msg->msg_control) + bpos);
+-
+-					// __simple_printf("Linux msg at %d -> BSD at %d\n", lpos, bpos);
+-
+-					bnext->cmsg_len = lnext->cmsg_len - LINUX_BSD_CMSGHDR_SIZE_DIFFERENCE;
+-					bnext->cmsg_level = socket_level_linux_to_bsd(lnext->cmsg_level);
+-					bnext->cmsg_type = lnext->cmsg_type;
++					struct linux_cmsghdr* lnext = (struct linux_cmsghdr*) (((char*) lmsg.msg_control) + lpos);
++					struct bsd_cmsghdr* bnext = (struct bsd_cmsghdr*) (((char*) msg->msg_control) + bpos);
++					size_t data, fit = 0;
++
++					if (lnext->cmsg_len < sizeof(struct linux_cmsghdr) || lnext->cmsg_len > lmsg.msg_controllen - lpos)
++						break;
++					data = lnext->cmsg_len - sizeof(struct linux_cmsghdr);
++					if (room >= bpos + sizeof(struct bsd_cmsghdr))
++						fit = room - bpos - sizeof(struct bsd_cmsghdr);
++
++					if (data > fit)
++					{
++						msg->msg_flags |= BSD_MSG_CTRUNC;
++						if (lnext->cmsg_level == LINUX_SOL_SOCKET && lnext->cmsg_type == LINUX_SCM_RIGHTS)
++						{
++							size_t off;
++
++							fit &= ~(sizeof(int) - 1);
++							for (off = fit; off + sizeof(int) <= data; off += sizeof(int))
++								LINUX_SYSCALL(__NR_close, *(int*)(lnext->cmsg_data + off));
++						}
++						data = fit;
++					}
++
++					if (room >= bpos + sizeof(struct bsd_cmsghdr) && (data != 0 || lnext->cmsg_len == sizeof(struct linux_cmsghdr)))
++					{
++						bnext->cmsg_len = sizeof(struct bsd_cmsghdr) + data;
++						bnext->cmsg_level = socket_level_linux_to_bsd(lnext->cmsg_level);
++						bnext->cmsg_type = lnext->cmsg_type;
++						memcpy(bnext->cmsg_data, lnext->cmsg_data, data);
++						bpos += BSD_CMSG_ALIGN(bnext->cmsg_len);
++					}
+ 
+-					// __simple_printf("About to copy %d bytes\n", lnext->cmsg_len - sizeof(struct linux_cmsghdr));
+-
+-					size_t actual_data_size = lnext->cmsg_len - sizeof(struct linux_cmsghdr);
+-					memcpy(bnext->cmsg_data, lnext->cmsg_data, actual_data_size);
+-					msg->msg_controllen -= LINUX_CMSG_SPACE(actual_data_size) - BSD_CMSG_SPACE(actual_data_size);
+-
+-					lpos += ALIGN(lnext->cmsg_len, sizeof(unsigned long));
+-					bpos += ALIGN(bnext->cmsg_len, 4);
++					lpos += LINUX_CMSG_ALIGN(lnext->cmsg_len);
+ 				}
++
++				msg->msg_controllen = bpos < room ? bpos : room;
++				/* END_RECVMSG_CONTROL */
+ 			}
+ 			else
+ 			{
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/sendmsg.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/sendmsg.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/sendmsg.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/sendmsg.c
+@@ -1,6 +1,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/network/sendmsg.h>
+ 
+ #include <stddef.h>
++#include <sys/errno.h>
+ 
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/common/guarded/guest.h>
+@@ -25,22 +26,21 @@
+ 	int ret, linux_flags;
+ 	struct linux_msghdr lmsg;
+ 	struct linux_cmsghdr* lchdr = NULL;
+-	struct bsd_sockaddr* xname;
+ 
++	// XNU ignores the length of an address that is not there
++	lmsg.msg_name = NULL;
++	lmsg.msg_namelen = 0;
+ 	if (msg->msg_name != NULL && msg->msg_namelen > 0)
+ 	{
+-		struct sockaddr_fixup* saddr = __builtin_alloca(msg->msg_namelen);
+-		memcpy(saddr, msg->msg_name, msg->msg_namelen);
+-		saddr->linux_family = sfamily_bsd_to_linux(saddr->bsd_family);
++		struct sockaddr_fixup* saddr = __builtin_alloca(sockaddr_fixup_size_from_bsd(msg->msg_name, msg->msg_namelen));
++
++		ret = sockaddr_fixup_from_bsd(saddr, msg->msg_name, msg->msg_namelen);
++		if (ret < 0)
++			return ret;
+ 		lmsg.msg_name = saddr;
+-	}
+-	else
+-	{
+-		lmsg.msg_name = NULL;
++		lmsg.msg_namelen = ret;
+ 	}
+ 
+-	// XNU ignores the length of an address that is not there
+-	lmsg.msg_namelen = lmsg.msg_name != NULL ? msg->msg_namelen : 0;
+ 	lmsg.msg_iov = msg->msg_iov;
+ 	lmsg.msg_iovlen = msg->msg_iovlen;
+ 
+@@ -51,22 +51,40 @@
+ 	}
+ 	else if (msg->msg_control != NULL && msg->msg_controllen > 0)
+ 	{
+-		struct bsd_cmsghdr* bchdr;
+-
+-		bchdr = (struct bsd_cmsghdr*) msg->msg_control;
++		/* START_SENDMSG_CONTROL */
++		size_t room = msg->msg_controllen, bpos = 0, lpos = 0;
+ 
+-		lmsg.msg_controllen = LINUX_CMSG_ALIGN(msg->msg_controllen + LINUX_BSD_CMSGHDR_SIZE_DIFFERENCE);
++		if (room < sizeof(struct bsd_cmsghdr))
++			return -EINVAL;
+ 
+-		lchdr = (struct linux_cmsghdr*)malloc(lmsg.msg_controllen);
++		// a Linux block is at most 11 bytes longer than a BSD one of 12 or more: twice the size always fits
++		lchdr = (struct linux_cmsghdr*)malloc(room * 2);
++		if (lchdr == NULL)
++			return -ENOMEM;
++
++		while (bpos + sizeof(struct bsd_cmsghdr) <= room)
++		{
++			const struct bsd_cmsghdr* bchdr = (const struct bsd_cmsghdr*)((const char*)msg->msg_control + bpos);
++			struct linux_cmsghdr* lnext = (struct linux_cmsghdr*)((char*)lchdr + lpos);
++
++			if (bchdr->cmsg_len < sizeof(struct bsd_cmsghdr) || bchdr->cmsg_len > room - bpos)
++			{
++				free(lchdr);
++				return -EINVAL;
++			}
++
++			lnext->cmsg_len = bchdr->cmsg_len + LINUX_BSD_CMSGHDR_SIZE_DIFFERENCE;
++			lnext->cmsg_level = socket_level_bsd_to_linux(bchdr->cmsg_level);
++			lnext->cmsg_type = bchdr->cmsg_type;
++			memcpy(lnext->cmsg_data, bchdr->cmsg_data, bchdr->cmsg_len - sizeof(struct bsd_cmsghdr));
++
++			lpos += LINUX_CMSG_ALIGN(lnext->cmsg_len);
++			bpos += BSD_CMSG_ALIGN(bchdr->cmsg_len);
++		}
+ 
+ 		lmsg.msg_control = lchdr;
+-
+-		lchdr->cmsg_len = bchdr->cmsg_len + LINUX_BSD_CMSGHDR_SIZE_DIFFERENCE;
+-		lchdr->cmsg_level = socket_level_bsd_to_linux(bchdr->cmsg_level);
+-		lchdr->cmsg_type = bchdr->cmsg_type;
+-
+-		memcpy(lchdr->cmsg_data, bchdr->cmsg_data,
+-				bchdr->cmsg_len - sizeof(struct bsd_cmsghdr));
++		lmsg.msg_controllen = lpos;
++		/* END_SENDMSG_CONTROL */
+ 	}
+ 	else
+ 	{
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/setsockopt.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/setsockopt.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/setsockopt.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/setsockopt.c
+@@ -29,8 +29,11 @@
+ 
+ 	if (level == BSD_SOL_SOCKET)
+ 	{
+-		if (optname == BSD_SO_RCVTIMEO)
++		if (optname == BSD_SO_RCVTIMEO || optname == BSD_SO_SNDTIMEO)
+ 		{
++			if (optval == NULL || optlen < (int)sizeof(struct bsd_timeval))
++				return -EINVAL;
++
+ 			const struct bsd_timeval* tv = (const struct bsd_timeval*) optval;
+ 			struct linux_timeval* ltv = (struct linux_timeval*) __builtin_alloca(sizeof(struct linux_timeval));
+ 

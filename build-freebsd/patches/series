@@ -419,3 +419,8 @@ xnu xnu-emulation-pthread-canceled-local.patch
 xnu xnu-emulation-suspend-no-thread-self.patch
 # getsockopt results stay within the caller's length (the value is converted in the emulation's own storage)
 xnu xnu-emulation-getsockopt-bounds.patch
+# xnu-socket-guest-messages-over-bounds.patch: what the socket wrappers still handed to the kernel in Darwin form: control
+# messages of sendmsg and recvmsg, the send and receive timeouts, MSG_NOSIGNAL. A unix address is now read only up
+# to its length (SUN_LEN leaves no NUL), a path that does not fit is refused instead of cut, and an empty or
+# abstract one is an error as in XNU. Applies after xnu-pselect-timeout-recvfrom-flags.patch and xnu-emulation-getsockopt-bounds.patch.
+xnu xnu-socket-guest-messages-over-bounds.patch
