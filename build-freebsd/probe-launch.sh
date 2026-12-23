@@ -34,6 +34,7 @@ probe_launch() {
 # The last 4 KB are read again: a line may be half written when the search passes over it.
 _pl_seen() {
 	_ps_size=$(stat -f %z "$2" 2>/dev/null) || return 1
+	[ "$_ps_size" -gt "$_pl_from" ] || return 1
 	tail -c "+$((_pl_from + 1))" "$2" | head -c "$((_ps_size - _pl_from))" | grep -qa "$1" && return 0
 	_pl_from=$((_ps_size > 4096 ? _ps_size - 4096 : 0))
 	return 1

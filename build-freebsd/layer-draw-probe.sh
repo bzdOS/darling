@@ -48,14 +48,13 @@ WD=$(ls "$XR" | grep -E "^wayland-[0-9]+$" | head -1)
 [ -n "$WD" ] || { kill $SWAYPID; rm -rf "$RUN"; fail "sway did not start"; }
 LOG=$BD/layer-draw-probe.log; PNG=${LOG%.log}.png; rm -f "$LOG" "$PNG"
 . "$(dirname "$0")/probe-launch.sh"
-probe_sweep_run_dirs
-: > "$LOG"
-( sudo -n timeout -k 5 "${WAIT:-40}" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
+# the guest writes straight to the log: a filter in between holds READY back until its buffer is full, and the
+# snapshot is then taken after the guest has gone
+probe_launch "$LOG" 40 "LAYER-DRAW-PROBE READY" \
+	sudo -n timeout -k 5 "${WAIT:-40}" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	DARLING_KEEP_LOCAL=1 DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks:private/etc \
 	XDG_RUNTIME_DIR="$XR" WAYLAND_DISPLAY="$WD" DARLING_GUEST_EXPOSE="$XR" \
-	"$BD/launch-dynamic" 2>&1 | head -c 52428800 >> "$LOG" ) &
-_pl_pid=$!
-i=0; while [ $i -lt 40 ]; do grep -qa "LAYER-DRAW-PROBE READY" "$LOG" 2>/dev/null && break; sleep 1; i=$((i+1)); done
+	"$BD/launch-dynamic"
 sleep "${SNAP:-12}"
 XDG_RUNTIME_DIR=$XR WAYLAND_DISPLAY=$WD grim "$PNG" 2>/dev/null
 result=
