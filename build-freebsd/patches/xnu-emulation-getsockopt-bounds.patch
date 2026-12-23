@@ -1,0 +1,141 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/getsockopt.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/getsockopt.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/getsockopt.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/getsockopt.c
+@@ -1,6 +1,9 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/network/getsockopt.h>
+ 
+ #include <stddef.h>
++#include <sys/errno.h>
++#include <sys/ucred.h>
++#include <sys/un.h>
+ 
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
+@@ -9,6 +12,28 @@
+ #include <darling/emulation/xnu_syscall/bsd/helper/network/duct.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/time/gettimeofday.h>
+ 
++extern void* memset(void*, int, __SIZE_TYPE__);
++extern void* memcpy(void*, const void*, __SIZE_TYPE__);
++
++/* START_SOCKOPT_GIVE */
++// XNU's sooptcopyout: what fits into the caller's length, and that length reported
++static long sockopt_give(const void* value, int len, void* optval, int* optlen)
++{
++	int room;
++
++	if (optlen == NULL)
++		return -EFAULT;
++	room = optval != NULL ? *optlen : 0;
++	if (room < 0)
++		return -EINVAL;
++	if (len > room)
++		len = room;
++	memcpy(optval, value, len);
++	*optlen = len;
++	return 0;
++}
++/* END_SOCKOPT_GIVE */
++
+ long sys_getsockopt(int fd, int level, int optname, void* optval, int* optlen)
+ {
+ 	int ret, linux_level, linux_optname;
+@@ -16,46 +41,75 @@
+ 	linux_level = level;
+ 	linux_optname = optname;
+ 	
++	// answered here, without a host call (IP_OPTIONS has the same level and number)
++	if (level == XNU_IPPROTO_IP && optname == LOCAL_PEERCRED)
++	{
++		struct xucred cred;
++
++		// Simulate euid 0
++		memset(&cred, 0, sizeof(cred));
++		return sockopt_give(&cred, sizeof(cred), optval, optlen);
++	}
++
+ 	ret = sockopt_bsd_to_linux(&linux_level, &linux_optname, NULL, optval);
+ 	
+ 	if (ret != 0 || !linux_optname)
+ 		return ret;
+ 
++	/* START_GETSOCKOPT_WHOLE_VALUES */
++	// these are converted here, and the caller's buffer may be shorter than the
++	// value (the host truncates to the length it is given): take the whole value
++	// into our own storage, convert it there and give out what fits
++	union
++	{
++		struct xnu_linger linger;
++		int error;
++		struct linux_timeval ltv;
++		struct bsd_timeval btv;
++	} own;
++	int own_len = sizeof(own);
++	int whole = level == BSD_SOL_SOCKET &&
++		(optname == BSD_SO_LINGER_TICKS || optname == BSD_SO_LINGER_SEC || optname == BSD_SO_ERROR
++		 || optname == BSD_SO_RCVTIMEO || optname == BSD_SO_SNDTIMEO);
++	void* value = whole ? (void*) &own : optval;
++	int* value_len = whole ? &own_len : optlen;
++
++	// bad arguments are refused before the call: reading SO_ERROR consumes it
++	if (whole && (optlen == NULL || (optval != NULL && *optlen < 0)))
++		return optlen == NULL ? -EFAULT : -EINVAL;
++
+ #ifdef __NR_socketcall
+ 	ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_GETSOCKOPT,
+-			((long[6]) { fd, linux_level, linux_optname, optval, optlen, 0 }));
++			((long[6]) { fd, linux_level, linux_optname, value, value_len, 0 }));
+ #else
+ 	ret = LINUX_SYSCALL(__NR_getsockopt, fd, linux_level, linux_optname,
+-			optval, optlen);
++			value, value_len);
+ #endif
+ 
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);
+-	else
++	else if (whole)
+ 	{
+-		if (level == BSD_SOL_SOCKET)
++		if (optname == BSD_SO_LINGER_TICKS)
++		{
++			own.linger.l_linger *= LINGER_TICKS_PER_SEC;
++		}
++		else if (optname == BSD_SO_ERROR)
++		{
++			if (own.error)
++				own.error = errno_linux_to_bsd(own.error);
++		}
++		else if (optname == BSD_SO_RCVTIMEO || optname == BSD_SO_SNDTIMEO)
+ 		{
+-			if (optname == BSD_SO_LINGER_TICKS)
+-			{
+-				struct xnu_linger* l = (struct xnu_linger*) optval;
+-				l->l_linger *= LINGER_TICKS_PER_SEC;
+-			}
+-			else if (optname == BSD_SO_ERROR)
+-			{
+-				int* err = (int*) optval;
+-				if (err && *err)
+-					*err = errno_linux_to_bsd(*err);
+-			}
+-			else if (optname == BSD_SO_RCVTIMEO)
+-			{
+-				// This only makes a difference on big-endian (PPC)
+-				struct linux_timeval ltv = *((struct linux_timeval*) optval);
+-				struct bsd_timeval* btv = (struct bsd_timeval*) optval;
+-				btv->tv_sec = ltv.tv_sec;
+-				btv->tv_usec = ltv.tv_usec;
+-			}
++			// This only makes a difference on big-endian (PPC)
++			struct linux_timeval ltv = own.ltv;
++			own.btv.tv_sec = ltv.tv_sec;
++			own.btv.tv_usec = ltv.tv_usec;
+ 		}
++
++		return sockopt_give(&own, own_len, optval, optlen);
+ 	}
++	/* END_GETSOCKOPT_WHOLE_VALUES */
+ 
+ 	return ret;
+ }

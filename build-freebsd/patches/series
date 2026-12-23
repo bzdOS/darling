@@ -417,3 +417,5 @@ xnu xnu-emulation-pthread-canceled-local.patch
 # xnu-emulation-suspend-no-thread-self.patch: every suspension and every delivered signal took a send right on the thread
 # into a variable nothing read, a server call and a leaked reference each time.
 xnu xnu-emulation-suspend-no-thread-self.patch
+# getsockopt results stay within the caller's length (the value is converted in the emulation's own storage)
+xnu xnu-emulation-getsockopt-bounds.patch
