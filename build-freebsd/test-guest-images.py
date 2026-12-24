@@ -206,6 +206,21 @@ class GuestImages(unittest.TestCase):
         self.assertIn("keep fw=libsystem_kernel.dylib", self.run_guest("--rebuild"))
         self.assertEqual(self.builds(), 2)   # one target for each image of the kernel row
 
+    def test_the_stage_list_is_rebuilt_and_checked_with_the_guest_images(self):
+        source, staged = self.src + "/build-freebsd/staged.c", self.od + "/usr/lib/staged.dylib"
+        self.put(source, "one\n")
+        self.put(self.src + "/build-freebsd/framework-stage-list.txt", "usr/lib/staged.dylib | build-freebsd/staged.c"
+                 ' | cat build-freebsd/staged.c >"$OVERLAY/usr/lib/staged.dylib"\n')
+        self.run_guest("--rebuild-guest")
+        self.assertFalse(os.path.exists(staged))
+        self.assertIn("STAGECHK FAIL staged images", self.run_guest("--check", rc=1))
+        self.run_guest("--rebuild")
+        self.run_guest("--check")
+        self.put(source, "two\n")
+        self.assertIn("reason=source-changed", self.run_guest("--check", rc=1))
+        self.run_guest("--rebuild")
+        self.assertEqual(self.get(staged), b"two\n")
+
     def test_output_older_than_the_linker_is_linked_again(self):
         self.run_guest("--rebuild")
         # a ninja that links only what is missing, as it does when nothing it knows of changed

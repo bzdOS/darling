@@ -100,7 +100,8 @@ fi
 # Contract: the guest libsystem_kernel.dylib and dyld follow their sources (guest-image-list.txt); a tree that
 # cannot build them is red. Unchanged sources cost a few seconds of hashing.
 log "guest images"
-DARLING_SRC_DIR="${SRC}" DARLING_OVERLAY="${OD}" DARLING_BUILD_DIR="${BD}" sh "${SRC}/build-freebsd/guest-images.sh" --rebuild
+DARLING_SRC_DIR="${SRC}" DARLING_OVERLAY="${OD}" DARLING_BUILD_DIR="${BD}" sh "${SRC}/build-freebsd/guest-images.sh" \
+	--rebuild-guest
 # END_BUILD_GUEST_IMAGES
 
 # ── 3. stand-in data ───────────────────────────────────────────────────────
