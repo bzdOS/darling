@@ -47,3 +47,39 @@ exec-path-probe 90
 fork-wait-probe 150 full
 cancel-point-cost-probe 60 full
 thread-stop-cost-probe 120 full
+sig-swallow-probe 60
+cg-rect-geometry-probe 60
+corevideo-probe 60
+iosurface-probe 60
+gettimeofday-cost-probe 60
+mach-memory-entry-probe 60
+macos-version-parse-probe 60
+malloc-size-probe 60
+pthread-static-init-probe 60
+s2c-reply-match-probe 60
+s2c-signal-probe 60
+shared-unmap-probe 60
+sig-reentry-probe 60
+signal-delivery-cost-probe 60
+task-policy-probe 60
+task-threads-probe 60
+ulock-spin-probe 60
+wait-timer-probe 60
+nextstep-frame-probe 60
+vmregion-probe 60
+getifaddrs-probe 60
+kqueue-close-probe 60
+notify-probe 60 DYLD_INSERT_LIBRARIES=/usr/lib/darling-bootstrap.dylib
+bootstrap-probe 60 DYLD_INSERT_LIBRARIES=/usr/lib/darling-bootstrap.dylib
+rendezvous-bootstrap-probe 60 DYLD_INSERT_LIBRARIES=/usr/lib/darling-bootstrap.dylib
+sc-stubs-probe 60
+sc-chrome-bind-probe 60
+sandbox-chrome-bind-probe 60
+fwdmiss-probe 60
+ulock-noerrno-probe 60
+ulock-trap-probe 60
+xlate-probe 60
+ulock-race-trace-probe 60 ULOCK_RT_MODE=real
+kqueue-udata-probe 60
+stub-return-probe 60
+shm-residency-probe 60
