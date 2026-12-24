@@ -87,6 +87,10 @@ configure() {
 		_home=$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$_cache")
 		[ "$(cd "$_home" 2>/dev/null && pwd -P)" = "$(cd "$SRC" && pwd -P)" ] ||
 			fail "$BUILD is configured for '$_home', not for $SRC"
+		_i386=$(sed -n 's/^TARGET_i386:BOOL=//p' "$_cache")
+		if [ "$_i386" = ON ]; then
+			fail "$BUILD cache builds the unused i386 slice (TARGET_i386=ON); reconfigure in place with: cmake -G Ninja -S '$SRC' -B '$BUILD' -DCOMPONENTS=system -DCMAKE_BUILD_TYPE= -DDARLING_OVERLAY='$OVERLAY' -DTARGET_i386=OFF  (or wipe $BUILD), then rebuild; refusing to build two slices silently"
+		fi
 	fi
 	if [ ! -f "$BUILD/build.ninja" ] || ! grep -q '^CMAKE_BUILD_TYPE:[^=]*=$' "$_cache" ||
 		! grep -q '^COMPONENTS:[^=]*=system$' "$_cache"; then
@@ -207,6 +211,26 @@ if got != [want]:
 PY
 }
 # END_MACHO_TYPE
+
+# START_SINGLE_SLICE
+# Contract: the FreeBSD guest runs the x86_64 slice only; an image still carrying
+# i386 (the old TARGET_i386=ON build) must not reach the overlay, nothing executes it.
+single_slice() {
+	python3 - "$1" "$2" <<'PY'
+import struct
+import sys
+
+path, image = sys.argv[1], sys.argv[2]
+with open(path, "rb") as f:
+    data = f.read()
+slices = 1
+if data[:4] == b"\xca\xfe\xba\xbe":
+    slices = struct.unpack_from(">I", data, 4)[0]
+if slices != 1:
+    sys.exit("BUILD-FAIL guest-images: %s has %d Mach-O slices; the FreeBSD guest builds the x86_64 slice only, reconfigure the tree with -DTARGET_i386=OFF and rebuild" % (image, slices))
+PY
+}
+# END_SINGLE_SLICE
 
 # START_LOCK_IMPORTS
 # Contract: the library of the locks does not ask the dynamic loader for a symbol, change page protection or
@@ -363,6 +387,7 @@ case "$mode" in
 	[ -s "$BUILD/$2" ] || fail "ninja made no $2"
 	covered ninja "$2" "$3"
 	macho_type "$BUILD/$2" "$4"
+	single_slice "$BUILD/$2" "$3"
 	lock_imports "$BUILD/$2" "$3"
 	lazy_bind_empty "$BUILD/$2" "$3"
 	exports_covered "$BUILD/$2" "$3"

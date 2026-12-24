@@ -205,6 +205,12 @@ if (_HOST_ARCH MATCHES "aarch64|arm64")
 	option(TARGET_i386 "Enable i386 slices" OFF)
 	option(TARGET_x86_64 "Enable x86_64 slices" OFF)
 	option(TARGET_ARM64 "Enable arm64 slices" ON)
+elseif(FREEBSD_COMPAT)
+	# FreeBSD guest runs the x86_64 slice only: no 32-bit loader or runtime is
+	# shipped, and the i386 slice doubles every guest compile for nothing
+	option(TARGET_i386 "Enable i386 slices" OFF)
+	option(TARGET_x86_64 "Enable x86_64 slices" ON)
+	option(TARGET_ARM64 "Enable arm64 slices" OFF)
 else()
 	option(TARGET_i386 "Enable i386 slices" ON)
 	option(TARGET_x86_64 "Enable x86_64 slices" ON)
