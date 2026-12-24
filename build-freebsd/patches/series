@@ -562,3 +562,5 @@ darlingserver darlingserver-monitor-callback-errors.patch
 darlingserver darlingserver-kqchan-modify-refused-ack.patch
 # darlingserver-debug-list-answer.patch: the debug list calls wrote the whole answer into a pipe that is read only after the reply, so more than 64 KiB stopped the single-threaded server for good; three of the four also never closed the write end (leaked descriptor, no end of file). The answer now comes as an anonymous file; the one-byte acknowledgement of push_reply, written into a descriptor the client sent, no longer waits either
 darlingserver darlingserver-debug-list-answer.patch
+# darlingserver-debug-list-names.patch: debug_list_ports read the message count through a dead name, which has no object (NULL dereference), and debug_list_messages took a port set for a port and read its id as a message pointer
+darlingserver darlingserver-debug-list-names.patch

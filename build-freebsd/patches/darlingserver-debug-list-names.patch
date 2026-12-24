@@ -1,0 +1,31 @@
+diff --git a/duct-tape/src/debug.c b/duct-tape/src/debug.c
+index 8756dc8..e8bc773 100644
+--- a/duct-tape/src/debug.c
++++ b/duct-tape/src/debug.c
+@@ -23,7 +23,10 @@ uint64_t dtape_debug_task_list_ports(dtape_task_t* task, dtape_debug_task_list_p
+ 		debug_port.name = MACH_PORT_MAKE(index, IE_BITS_GEN(entry->ie_bits));
+ 		debug_port.refs = IE_BITS_UREFS(entry->ie_bits);
+ 		debug_port.rights = IE_BITS_TYPE(entry->ie_bits);
+-		debug_port.messages = port->ip_messages.imq_msgcount;
++		/* START_DEBUG_PORT_QUEUE */
++		// only a port has a queue: a dead name has no object at all, and a port set is something else
++		debug_port.messages = entry->ie_object != IO_NULL && io_otype(entry->ie_object) == IOT_PORT ? port->ip_messages.imq_msgcount : 0;
++		/* END_DEBUG_PORT_QUEUE */
+ 
+ 		if (call_it) {
+ 			call_it = iterator(context, &debug_port);
+@@ -96,6 +99,14 @@ uint64_t dtape_debug_port_list_messages(dtape_task_t* task, uint32_t port, dtape
+ 		return 0;
+ 	}
+ 
++	/* START_DEBUG_SET_HAS_NO_QUEUE */
++	// the name may be a port set: where a port keeps the head of its queue, a set keeps its id
++	if (io_otype(object) != IOT_PORT) {
++		io_release(object);
++		return 0;
++	}
++	/* END_DEBUG_SET_HAS_NO_QUEUE */
++
+ 	for (ipc_kmsg_t kmsg = ipc_kmsg_queue_first(&mqueue->imq_messages); kmsg != NULL; kmsg = ipc_kmsg_queue_next(&mqueue->imq_messages, kmsg)) {
+ 		dtape_debug_message_t debug_message;
+ 
