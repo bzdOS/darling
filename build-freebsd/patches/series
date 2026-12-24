@@ -880,3 +880,7 @@ xnu xnu-abort-dies-by-signal.patch
 # before the exec was known to start. Applies after xnu-emulation-spawn-port-actions.patch. Checked by
 # spawn-port-actions-probe.
 xnu xnu-emulation-setexec-commit.patch
+# xnu-emulation-cpu-identity.patch: machdep.cpu.features named only one of the two feature words, the model of processors past family 0xF
+# took the extended model XNU does not give them, and the brand string kept its padding. Checked by host-facts-probe.
+# Applies after xnu-emulation-sysctl-machdep-cpu.patch.
+xnu xnu-emulation-cpu-identity.patch

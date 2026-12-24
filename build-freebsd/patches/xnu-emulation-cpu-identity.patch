@@ -1,0 +1,99 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_machdep.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_machdep.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_machdep.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_machdep.c
+@@ -243,8 +243,12 @@
+ 	unsigned int family = (signature >> 8) & 0xf;
+ 	unsigned int model = (signature >> 4) & 0xf;
+ 
++	/* START_CPU_MODEL: XNU tests the family with the extended one already added: 0xF with extfamily has no extmodel */
++	if (family == 0xf)
++		family += (signature >> 20) & 0xff;
+ 	if (family == 0x6 || family == 0xf)
+ 		model += ((signature >> 16) & 0xf) << 4;
++	/* END_CPU_MODEL */
+ 
+ 	sysctl_handle_size(sizeof(int));
+ 	*(int*) old = model;
+@@ -289,39 +293,57 @@
+ 		}
+ 
+     v.name[48] = 0;
+-    copyout_string(v.name, (char*) old, oldlen);
++
++    /* START_CPU_BRAND: XNU drops the leading spaces some processors pad the string with */
++    const char* brand = v.name;
++    while (*brand == ' ')
++        brand++;
++    copyout_string(brand, (char*) old, oldlen);
++    /* END_CPU_BRAND */
+ 
+     return 0;
+ }
+ 
++/* START_CPU_FEATURE_NAMES: the names and order of XNU's feature_map (osfmk/i386/cpuid.c) over the word of feature_bits */
+ sysctl_handler(handle_features)
+ {
++	static const struct { unsigned char bit; char name[10]; } map[] = {
++		{ 0, "FPU" }, { 1, "VME" }, { 2, "DE" }, { 3, "PSE" }, { 4, "TSC" }, { 5, "MSR" }, { 6, "PAE" },
++		{ 7, "MCE" }, { 8, "CX8" }, { 9, "APIC" }, { 11, "SEP" }, { 12, "MTRR" }, { 13, "PGE" },
++		{ 14, "MCA" }, { 15, "CMOV" }, { 16, "PAT" }, { 17, "PSE36" }, { 18, "PSN" }, { 19, "CLFSH" },
++		{ 21, "DS" }, { 22, "ACPI" }, { 23, "MMX" }, { 24, "FXSR" }, { 25, "SSE" }, { 26, "SSE2" },
++		{ 27, "SS" }, { 28, "HTT" }, { 29, "TM" }, { 31, "PBE" }, { 32, "SSE3" }, { 33, "PCLMULQDQ" },
++		{ 34, "DTES64" }, { 35, "MON" }, { 36, "DSCPL" }, { 37, "VMX" }, { 38, "SMX" }, { 39, "EST" },
++		{ 40, "TM2" }, { 41, "SSSE3" }, { 42, "CID" }, { 44, "FMA" }, { 45, "CX16" }, { 46, "TPR" },
++		{ 47, "PDCM" }, { 51, "SSE4.1" }, { 52, "SSE4.2" }, { 53, "x2APIC" }, { 54, "MOVBE" },
++		{ 55, "POPCNT" }, { 57, "AES" }, { 63, "VMM" }, { 49, "PCID" }, { 58, "XSAVE" },
++		{ 59, "OSXSAVE" }, { 43, "SEGLIM64" }, { 56, "TSCTMR" }, { 60, "AVX1.0" }, { 62, "RDRAND" },
++		{ 61, "F16C" },
++	};
++	char list[320];
++	int length = 0;
++	unsigned int regs[4];
++	unsigned long long bits;
++
++	cpuid_leaf(1, regs);
++	bits = ((unsigned long long) regs[2] << 32) | regs[3];
++
++	for (unsigned int i = 0; i < sizeof(map) / sizeof(map[0]); i++)
++	{
++		if (!(bits & (1ULL << map[i].bit)))
++			continue;
++
++		if (length)
++			list[length++] = ' ';
++		for (const char* c = map[i].name; *c; c++)
++			list[length++] = *c;
++	}
++	list[length] = '\0';
+ 
+-    setup(1);
+-
+-    static const char features[][7] = {"FPU","VME", "DE", "PSE", "TSC", "MSR", "PAE", "MCE", "CX8", "APIC", "","SEP","MTRR","PGE",
+-                        "MCA", "CMOV", "PAT", "PSE-36", "PSN", "CLFSH", "", "DS", "ACPI", "MMX", "FXSR", "SSE", "SSE2", "SS",
+-                        "HTT", "TM","IA64","PBE"};
+-    char list[sizeof(features)];
+-    int length = 0;
+-
+-    __cpuid(level, eax, ebx, ecx, edx);
+-
+-    for (int i = 0; i < 32; i++)
+-    {
+-        if (i == 10 || i == 20 || !(edx & (1u << i)))
+-            continue;
+-
+-        if (length)
+-            list[length++] = ' ';
+-        for (const char* c = features[i]; *c; c++)
+-            list[length++] = *c;
+-    }
+-    list[length] = '\0';
+-
+-    copyout_string(list, (char*) old, oldlen);
+-    return 0;
++	copyout_string(list, (char*) old, oldlen);
++	return 0;
+ }
++/* END_CPU_FEATURE_NAMES */
+ 
+ #endif /* __aarch64__ || __arm64__ */
+ 
