@@ -650,7 +650,8 @@ void setupShellspawnEnv(int sockfd)
 
 void setupWorkingDir(int sockfd)
 {
-	char buffer2[4096];
+	// room for both whole: a cut path would name another directory
+	char buffer2[sizeof(SYSTEM_ROOT) + sizeof(g_workingDirectory)];
 	snprintf(buffer2, sizeof(buffer2), SYSTEM_ROOT "%s", g_workingDirectory);
 	pushShellspawnCommand(sockfd, SHELLSPAWN_CHDIR, buffer2);
 }
