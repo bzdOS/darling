@@ -9,6 +9,7 @@ WAIT="${1:-120}"
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
 [ -f "${SRC}/tests/macos-version-parse-probe-macho" ] || { echo "FATAL: build it with build-macos-version-parse-probe.sh" >&2; exit 2; }
 . "$(dirname "$0")/series-guard.sh"; series_guard || exit 2
+. "$(dirname "$0")/probe-launch.sh" # probe_server_end
 LOG="${BD}/macos-version-parse-probe.log"
 before=$(pgrep -x darlingserver | tr "\n" " ")
 : > "${LOG}"
@@ -22,7 +23,7 @@ while [ "$i" -lt "$WAIT" ]; do
 done
 sleep 1
 for p in $(pgrep -x darlingserver); do
-    case " $before " in *" $p "*) ;; *) sudo kill -9 "$p" 2>/dev/null ;; esac
+    case " $before " in *" $p "*) ;; *) probe_server_end "$p" ;; esac
 done
 for g in $(pgrep -f "mldr-real/mldr .*macos-version-parse-probe-macho"); do sudo kill -9 "$g" 2>/dev/null; done
 if grep -qa "PROBE-OK" "$LOG"; then echo "VERDICT pass $(grep -a PROBE-OK "$LOG" | head -1) log=$LOG"

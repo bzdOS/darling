@@ -28,6 +28,7 @@ TEST="objc-got-slot-undoc-macho"
 
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
 export PATH
+. "$(dirname "$0")/probe-launch.sh" # probe_server_end
 
 LOG="${BD}/got-slot-undoc.log"
 echo "LOG=$LOG"
@@ -35,7 +36,7 @@ echo "LOG=$LOG"
 stop_server() {
     for p in $(pgrep -x darlingserver || true); do
         echo "stopping darlingserver pid=$p ($(ps -p "$p" -o comm= 2>/dev/null || echo '?'))"
-        kill -9 "$p" 2>/dev/null || true
+        probe_server_end "$p"
     done
     sleep 1
 }

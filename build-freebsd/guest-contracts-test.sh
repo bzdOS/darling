@@ -320,19 +320,86 @@ else
 	cat "$T/cc.log" >&2; ck extra-block-builds 1
 fi
 
-# the launcher's wait for the guest, cut out and built for the host: a server that ends first is named first
+# the launcher's words about the end of its server, cut out of the launcher and built for the host under its name (the
+# name is how probe_server_end knows a launcher): a server that ends first is named first, and an end nobody asked
+# for is a crash whatever its signal or status
 {
-	printf '#include <errno.h>\n#include <signal.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <sys/wait.h>\n#include <unistd.h>\n'
+	printf '#include <errno.h>\n#include <signal.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/wait.h>\n#include <unistd.h>\n'
+	printf 'static volatile pid_t g_guest_pid = 0;\n'
+	sed -n '/\/\* START_SERVER_END_ORDERED/,/\/\* END_SERVER_END_ORDERED/p' "$SMOKE"
 	sed -n '/\/\* START_REPORT_DSERVER_END/,/\/\* END_REPORT_DSERVER_END/p' "$SMOKE"
 	sed -n '/\/\* START_GUEST_WAIT/,/\/\* END_GUEST_WAIT/p' "$SMOKE"
+	printf '#define usleep(us) usleep((us) / 10)\n' # the same steps of the stop, ten times as fast
+	sed -n '/^static void stop_dserver(/,/^}/p' "$SMOKE"
+	printf '#undef usleep\n'
 	cat <<'EOT'
-int main(void) {
+static void leave0(int sig) { (void)sig; _exit(0); }
+static void leave1(int sig) { (void)sig; _exit(1); }
+/* leaves with 0 when the pipe closes, as darlingserver does, unless its mode says otherwise */
+static pid_t server(const char *mode, int *wfd) {
+	int p[2];
+	char c;
+	if (pipe(p)) exit(2);
+	if (!strcmp(mode, "deaf-kill")) signal(SIGTERM, SIG_IGN);
+	pid_t s = fork();
+	if (s == 0) {
+		close(p[1]);
+		if (!strncmp(mode, "deaf-", 5))
+			for (;;) pause();
+		while (read(p[0], &c, 1) != 0) ;
+		if (!strcmp(mode, "eof-killed")) raise(SIGKILL);
+		_exit(!strcmp(mode, "eof-fail"));
+	}
+	close(p[0]);
+	*wfd = p[1];
+	return s;
+}
+/* wait FILE: the server's pid goes to FILE, and the guest stays until that server has been reaped */
+static int told_from_outside(const char *file) {
+EOT
+	sed -n '/\/\* START_SERVER_END_ORDER_HANDLER/,/\/\* END_SERVER_END_ORDER_HANDLER/p' "$SMOKE"
+	cat <<'EOT'
+	signal(SIGUSR1, leave0);
+	signal(SIGUSR2, leave1);
+	int w, i;
+	pid_t s = server("eof", &w), watched = s;
+	pid_t guest = fork();
+	if (guest == 0) {
+		close(w);
+		setpgid(0, 0);
+		signal(SIGTERM, SIG_IGN);
+		for (i = 0; i < 1000 && kill(watched, 0) == 0; i++) usleep(10000);
+		_exit(0);
+	}
+	setpgid(guest, guest);
+	g_guest_pid = guest;
+	signal(SIGTERM, forward_signal);
+	char tmp[1024];
+	snprintf(tmp, sizeof(tmp), "%s.new", file);
+	FILE *f = fopen(tmp, "w");
+	if (!f) return 2;
+	fprintf(f, "%d\n", (int)s);
+	fclose(f);
+	rename(tmp, file);
+	wait_for_guest(guest, &s);
+	if (s > 0) stop_dserver(s, w);
+	return 0;
+}
+int main(int argc, char **argv) {
+	int w, st;
+	if (argc == 3 && !strcmp(argv[1], "wait"))
+		return told_from_outside(argv[2]);
+	if (argc == 3 && !strcmp(argv[1], "stop")) {
+		pid_t s = server(argv[2], &w);
+		stop_dserver(s, w);
+		return 0;
+	}
 	pid_t dead = fork();
 	if (dead == 0) abort();
 	pid_t guest = fork();
 	if (guest == 0) { sleep(1); fputs("guest-end\n", stderr); _exit(3); }
 	pid_t s = dead;
-	int st = wait_for_guest(guest, &s);
+	st = wait_for_guest(guest, &s);
 	fprintf(stderr, "guest=%d reaped=%d\n", WEXITSTATUS(st), s == -1);
 	pid_t alive = fork();
 	if (alive == 0) { pause(); _exit(0); }
@@ -347,13 +414,63 @@ int main(void) {
 }
 EOT
 } >"$T/wait.c"
-if "${CC:-cc}" -o "$T/wait" "$T/wait.c" 2>"$T/cc.log"; then
-	"$T/wait" >"$T/out" 2>&1
-	[ "$(sed 's/pid=[0-9]*/pid=N/; s/ core$//' "$T/out" | tr '\n' ';')" = \
-		"[launch] DSERVER-CRASH pid=N signal=6;guest-end;guest=3 reaped=1;guest=5 left=1;" ]; ck server-end-named-at-once $?
+said() { sed 's/pid=[0-9]*/pid=N/; s/ core$//; s/^\[launch\] //' "$T/out" | tr '\n' ';'; }
+if "${CC:-cc}" -o "$T/launch-dynamic" "$T/wait.c" 2>"$T/cc.log"; then
+	"$T/launch-dynamic" >"$T/out" 2>&1
+	[ "$(said)" = "DSERVER-CRASH pid=N signal=6;guest-end;guest=3 reaped=1;guest=5 left=1;" ]; ck server-end-named-at-once $?
+	# the launcher's own stop of its server: how it may end then, and what is still a crash
+	stopped() { # server-mode expected
+		"$T/launch-dynamic" stop "$1" >"$T/out" 2>&1
+		[ "$(said)" = "$2" ]; ck "server-stopped[$1:$(said)]" $?
+	}
+	stopped eof "DSERVER-EXIT pid=N graceful;"
+	stopped eof-killed "DSERVER-CRASH pid=N signal=9 unasked;"
+	stopped eof-fail "DSERVER-CRASH pid=N status=1;"
+	stopped deaf-term "DSERVER-EXIT pid=N no exit on pipe close, SIGTERM;DSERVER-EXIT pid=N signal=15;"
+	stopped deaf-kill "DSERVER-EXIT pid=N no exit on pipe close, SIGTERM;DSERVER-EXIT pid=N SIGKILL;DSERVER-EXIT pid=N signal=9;"
+	# the server ends while the guest runs: who asked decides, not the signal
+	ended() { # name what-is-done expected; $l is the launcher, $s its server
+		rm -f "$T/spid"
+		"$T/launch-dynamic" wait "$T/spid" >"$T/out" 2>&1 &
+		l=$!
+		i=0
+		while [ ! -s "$T/spid" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+		s=$(cat "$T/spid")
+		eval "$2"
+		wait "$l"
+		[ "$(said)" = "$3" ]; ck "server-ended[$1:$(said)]" $?
+	}
+	ended ordered '(. "$HERE/probe-launch.sh"; PROBE_SUDO=; probe_server_end "$s")' "DSERVER-EXIT pid=N signal=9;"
+	ended killed 'kill -KILL "$s"' "DSERVER-CRASH pid=N signal=9 unasked;"
+	ended termed 'kill -TERM "$s"' "DSERVER-CRASH pid=N signal=15 unasked;"
+	ended run-stopped 'kill -TERM "$l"; kill -KILL "$s"' "DSERVER-EXIT pid=N signal=9;"
+	ended left-by-itself 'kill -USR1 "$s"' "DSERVER-CRASH pid=N status=0 unasked;"
+	ended failed 'kill -USR2 "$s"' "DSERVER-CRASH pid=N status=1;"
+	ended segv-under-order 'kill -URG "$l"; kill -SEGV "$s"' "DSERVER-CRASH pid=N signal=11;"
 else
 	cat "$T/cc.log" >&2; ck guest-wait-builds 1
 fi
+awk '/START_SERVER_END_ORDER_HANDLER/ { h = NR } /pid_t dserver_pid = fork\(\);/ && !f { f = NR } END { exit !(h && f && h < f) }' "$SMOKE"
+ck order-handler-before-the-server $?
+
+# no script stops a server behind its launcher's back, and whoever uses probe_server_end has it by then
+hits=$(cd "$HERE" && awk '
+	FNR == 1 { loop = 0 }
+	/^[[:space:]]*#/ { next }
+	/for [A-Za-z_]+ in (\$\(pgrep [^)]*darlingserver|\$_server)/ { loop = 1 }
+	/kill (-9|-KILL|-s KILL) / && (loop || /\$_(pids|server)|darlingserver/) { print FILENAME ":" FNR }
+	/(pkill|killall)[^|]*darlingserver/ { print FILENAME ":" FNR }
+	loop && /(^|[ \t;])done([ \t;]|$)/ { loop = 0 }
+' $(ls *.sh probes/*.sh | grep -v '^guest-contracts-test\.sh$') | tr '\n' ' ')
+[ -z "$hits" ]; ck "server-killed-without-order:$hits" $?
+n=0
+for f in $(cd "$HERE" && grep -l '^[^#]*probe_server_end ' *.sh probes/*.sh); do
+	case "$f" in probe-launch.sh | guest-contracts-test.sh) continue ;; esac
+	n=$((n + 1))
+	awk '/^\. .*probe-launch\.sh/ { s = 1 } /^[^#]*probe_server_end / && !s { bad = 1 } END { exit bad }' "$HERE/$f"
+	ck "server-end-not-sourced:$f" $?
+done
+[ "$n" -ge 20 ]; ck "server-end-users:$n" $?
 
 if [ -z "$tfail" ]; then echo "GUEST-CONTRACTS-TEST pass"; exit 0; fi
 echo "GUEST-CONTRACTS-TEST fail$tfail"

@@ -8,6 +8,7 @@ WAIT="${1:-240}"
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
 [ -f "${SRC}/tests/semtw-probe-macho" ] || { echo "FATAL: build it with probes/semtw-build.sh" >&2; exit 2; }
 . "$(dirname "$0")/../series-guard.sh"; series_guard || exit 2
+. "$(dirname "$0")/../probe-launch.sh" # probe_server_end
 XDG=$(mktemp -d /tmp/semtw-xdg.XXXXXX); chmod 700 "$XDG"
 LOG="${BD}/semtw-probe.log"
 before=$(pgrep -x darlingserver | tr "\n" " ")
@@ -25,7 +26,7 @@ for p in $(pgrep -x darlingserver); do
     case " $before " in *" $p "*) ;; *) alive=y ;; esac
 done
 for p in $(pgrep -x darlingserver); do
-    case " $before " in *" $p "*) ;; *) sudo kill -9 "$p" 2>/dev/null ;; esac
+    case " $before " in *" $p "*) ;; *) probe_server_end "$p" ;; esac
 done
 for g in $(pgrep -f "mldr-real/mldr .*semtw-probe-macho"); do sudo kill -9 "$g" 2>/dev/null; done
 rmdir "$XDG" 2>/dev/null

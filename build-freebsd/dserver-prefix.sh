@@ -8,6 +8,7 @@
 if [ -z "$DSERVER_SOCKET_RCVBUF" ] && [ -f "${DARLING_ENV_FILE:-$DARLING_BUILD_DIR/darling.env}" ]; then
 	DSERVER_SOCKET_RCVBUF=$(sed -n 's/^DSERVER_SOCKET_RCVBUF=//p' "${DARLING_ENV_FILE:-$DARLING_BUILD_DIR/darling.env}")
 fi
+. "${DARLING_SRC_DIR:-$SRC}/build-freebsd/probe-launch.sh" # probe_server_end
 dsp_reap() {
 	[ -n "$DARLING_PREFIX" ] || return 0
 	_p=$DARLING_PREFIX
@@ -25,7 +26,7 @@ dsp_reap() {
 		# END_DSP_PIDMATCH
 		[ -n "$_pids" ] || break
 		[ $_i -lt 600 ] || { echo "dsp_reap: server pids $_pids for $_p still alive, prefix kept"; return 1; }
-		/usr/local/bin/sudo -n kill -9 $_pids 2>/dev/null
+		probe_server_end $_pids
 		_i=$((_i+1)); sleep 0.1
 	done
 	/usr/local/bin/sudo -n rm -rf "$_p"

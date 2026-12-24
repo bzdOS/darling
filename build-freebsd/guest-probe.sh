@@ -201,7 +201,7 @@ server_departure() {
 		echo "${VERDICT}-FAIL ${NAME} not run: no server or no guest process in the run"
 		return 2
 	fi
-	for _p in $_server; do /usr/local/bin/sudo -n kill -KILL "$_p"; done
+	probe_server_end $_server
 	_until=$(($(date +%s) + PROBE_SERVER_KILL))
 	while :; do
 		_left=

@@ -30,7 +30,7 @@ while [ "$i" -lt "$WAIT" ]; do
 done
 sleep 1
 for p in $(pgrep -x darlingserver); do
-    case " $before " in *" $p "*) ;; *) sudo kill -9 "$p" 2>/dev/null ;; esac
+    case " $before " in *" $p "*) ;; *) probe_server_end "$p" ;; esac
 done
 for g in $(pgrep -f "mldr-real/mldr .*ptattach-probe-macho"); do sudo kill -9 "$g" 2>/dev/null; done
 probe_server_gate "$LOG" "PTATTACH fail"

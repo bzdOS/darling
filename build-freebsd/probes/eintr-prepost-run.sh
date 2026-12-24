@@ -14,6 +14,7 @@
 SRC="${DARLING_SRC_DIR:?}"; BD="${DARLING_BUILD_DIR:?}"; OD="${DARLING_OVERLAY:?}"
 WAIT="${1:-240}"
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
+. "$(dirname "$0")/../probe-launch.sh" # probe_server_end
 if [ -z "$DARLING_LOCK_HELD" ]; then
     lockf -t "${EINTR_LOCK_WAIT:-0}" "${BD}/.darling-run.lock" env DARLING_LOCK_HELD=1 sh "$0" "$@"
     rc=$?
@@ -43,7 +44,7 @@ for p in $(pgrep -x darlingserver); do
     if grep -qa "^psynch ring:" "${DUMP}.$p"; then mv "${DUMP}.$p" "${DUMP}"; break; fi
 done
 for p in $(pgrep -x darlingserver); do
-    case " $before " in *" $p "*) ;; *) sudo kill -9 "$p" 2>/dev/null ;; esac
+    case " $before " in *" $p "*) ;; *) probe_server_end "$p" ;; esac
 done
 for g in $(pgrep -f "mldr-real/mldr .*eintr-prepost-probe-macho"); do sudo kill -9 "$g" 2>/dev/null; done
 echo "log=$LOG dump=$DUMP" >&2

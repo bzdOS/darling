@@ -13,6 +13,7 @@
 #
 # probe_server_gate / probe_server_crash (below): every probe asks, after its run and before its verdict, whether
 # the server crashed; runners that launch on their own source this file for that too.
+# probe_server_end (below): the one way to stop a server on purpose.
 probe_launch() {
 	_pl_log=$1; _pl_wait=$2; _pl_pat=$3; shift 3
 	probe_sweep_run_dirs
@@ -128,6 +129,22 @@ probe_sweep_run_dirs() {
 	done
 	echo "probe-sweep: removed $_pl_removed dir(s) older than ${_pl_maxh}h"
 }
+
+# START_SERVER_END
+# probe_server_end PID... - stop these darlingservers on purpose (KILL). The launcher of each is told first (SIGURG),
+# so it reports an end that was ordered; an end it was not told of is a crash in its report. Whatever ends a server
+# on purpose goes through here. The order is sent before the kill: the launcher has it when it sees the server gone.
+probe_server_end() {
+	for _se_pid in "$@"; do
+		_se_up=$(ps -o ppid= -p "$_se_pid" 2>/dev/null | tr -d ' ')
+		if [ -n "$_se_up" ] && [ "$(ps -o comm= -p "$_se_up" 2>/dev/null)" = launch-dynamic ]; then
+			${PROBE_SUDO-/usr/local/bin/sudo -n} kill -URG "$_se_up" 2>/dev/null
+		fi
+		${PROBE_SUDO-/usr/local/bin/sudo -n} kill -KILL "$_se_pid" 2>/dev/null
+	done
+	return 0
+}
+# END_SERVER_END
 
 # START_SERVER_CRASH
 # probe_server_crash LOG - did the darlingserver of the run that wrote LOG crash? Asked after the run has been

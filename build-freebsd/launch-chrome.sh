@@ -41,6 +41,7 @@ echo "LOG=$LOG"
 
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
 export PATH DARLING_SRC_DIR DARLING_OVERLAY DARLING_BUILD_DIR
+. "$(dirname "$0")/probe-launch.sh" # probe_server_end
 
 [ -f "$LD" ] || { echo "FATAL: $LD missing" >&2; exit 1; }
 [ -d "$CHROME_APP" ] || { echo "FATAL: $CHROME_APP missing" >&2; exit 1; }
@@ -99,7 +100,7 @@ while [ "$i" -lt "$WAIT_SECS" ]; do
 done
 sleep 1   # let trailing output flush
 for p in $(pgrep -x darlingserver); do
-  case " $DS_BEFORE " in *" $p "*) ;; *) sudo kill -9 "$p" 2>/dev/null ;; esac
+  case " $DS_BEFORE " in *" $p "*) ;; *) probe_server_end "$p" ;; esac
 done
 
 echo "=== chrome launch result ($(basename "$LOG"), waited ${i}s) ==="

@@ -8,6 +8,7 @@
 SRC="${DARLING_SRC_DIR:?}"; BD="${DARLING_BUILD_DIR:?}"; OD="${DARLING_OVERLAY:?}"
 WAIT="${1:-300}"
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
+. "$(dirname "$0")/probe-launch.sh" # probe_server_end
 [ -f "${SRC}/tests/suspend-wake-probe-macho" ] || { echo "FATAL: build it with build-suspend-wake-probe.sh" >&2; exit 2; }
 if [ -z "$DARLING_LOCK_HELD" ]; then
     DARLING_LOCK_HELD=1 lockf -t "${SWP_LOCK_WAIT:-300}" "$BD/.darling-run.lock" sh "$0" "$@"
@@ -27,10 +28,9 @@ while [ "$i" -lt "$WAIT" ]; do
 done
 sleep 1
 for p in $(pgrep -x darlingserver); do
-    case " $before " in *" $p "*) ;; *) sudo kill -9 "$p" 2>/dev/null ;; esac
+    case " $before " in *" $p "*) ;; *) probe_server_end "$p" ;; esac
 done
 for g in $(pgrep -f "mldr-real/mldr .*suspend-wake-probe-macho"); do sudo kill -9 "$g" 2>/dev/null; done
-. "$(dirname "$0")/probe-launch.sh"
 probe_server_gate "$LOG" "SUSPEND-WAKE-VERDICT fail"
 if grep -qa "^SUSPEND-WAKE-VERDICT" "$LOG"; then
     grep -a "^SUSPEND-WAKE-VERDICT" "$LOG" | head -1

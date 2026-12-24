@@ -32,6 +32,7 @@ TEST="${1:-load-wayland-backend-macho}"
 WAIT_SECS="${WAIT_SECS:-14}"
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
 export PATH DARLING_SRC_DIR DARLING_OVERLAY DARLING_BUILD_DIR
+. "$(dirname "$0")/probe-launch.sh" # probe_server_end
 
 [ -f "${DARLING_BUILD_DIR}/launch-dynamic" ] || { echo "FATAL: ${DARLING_BUILD_DIR}/launch-dynamic missing" >&2; exit 1; }
 [ -f "${SRC}/tests/${TEST}" ] || { echo "FATAL: test binary ${SRC}/tests/${TEST} missing" >&2; exit 1; }
@@ -74,7 +75,7 @@ fi
 ( sudo ${SUDO_ENV} "${DARLING_BUILD_DIR}/launch-dynamic" >> "${LOG}" 2>&1 & )
 sleep "${WAIT_SECS}"
 for p in $(pgrep -x darlingserver); do
-  case " $DS_BEFORE " in *" $p "*) ;; *) sudo kill -9 "$p" 2>/dev/null ;; esac
+  case " $DS_BEFORE " in *" $p "*) ;; *) probe_server_end "$p" ;; esac
 done
 [ -z "${KEEP}" ] || echo "overlay kept at /tmp/darling-local-overlay"
 

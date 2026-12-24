@@ -558,29 +558,55 @@ static const char *src_dir(void) {
 /* Guest process group, for forwarding termination signals (timeout, ^C). */
 static volatile pid_t g_guest_pid = 0;
 
+/* START_SERVER_END_ORDERED */
+/*
+ * Somebody ordered the end of the run or of its server: a TERM, INT or HUP to this launcher, or SIGURG from whoever
+ * is about to stop the server (probe_server_end). Without an order, a server that ends before this launcher asked
+ * it to has ended on its own.
+ */
+static volatile sig_atomic_t g_server_end_ordered = 0;
+
+static void note_server_end_ordered(int sig) {
+    (void)sig;
+    g_server_end_ordered = 1;
+}
+
 static void forward_signal(int sig) {
+    note_server_end_ordered(sig);
     if (g_guest_pid > 0)
         kill(-g_guest_pid, sig);
 }
+/* END_SERVER_END_ORDERED */
 
 /* START_REPORT_DSERVER_END */
 /*
- * purpose:  Say how the server ended. A crash gets a line of its own: every verdict of a run whose server crashed
- *           is a verdict about a broken server, whatever the guest printed.
- * input:    st — status from waitpid(); known — 0 when somebody else reaped the server and st says nothing
+ * purpose:  Say how the server ended. An end that nobody asked for is a crash and gets a line of its own: every
+ *           verdict of such a run is a verdict about a broken server, whatever the guest printed.
+ * input:    st — status from waitpid(); known — 0 when somebody else reaped the server and st says nothing;
+ *           asked — what this launcher has done to end it: DSERVER_ASKED_EXIT (closed the lifetime pipe),
+ *           DSERVER_ASKED_SIGNAL (sent TERM or KILL)
  */
-static void report_dserver_end(pid_t dserver_pid, int st, int known) {
-    if (!known)
+enum { DSERVER_ASKED_EXIT = 1, DSERVER_ASKED_SIGNAL = 2 };
+
+static void report_dserver_end(pid_t dserver_pid, int st, int known, int asked) {
+    if (g_server_end_ordered)
+        asked |= DSERVER_ASKED_EXIT | DSERVER_ASKED_SIGNAL;
+    if (!known) {
         fprintf(stderr, "[launch] DSERVER-EXIT pid=%d status unknown\n", (int)dserver_pid);
-    else if (WIFSIGNALED(st) && WTERMSIG(st) != SIGTERM && WTERMSIG(st) != SIGKILL)
-        fprintf(stderr, "[launch] DSERVER-CRASH pid=%d signal=%d%s\n", (int)dserver_pid, WTERMSIG(st),
-                WCOREDUMP(st) ? " core" : "");
-    else if (WIFSIGNALED(st))
-        fprintf(stderr, "[launch] DSERVER-EXIT pid=%d signal=%d\n", (int)dserver_pid, WTERMSIG(st));
-    else if (WEXITSTATUS(st) != 0)
-        fprintf(stderr, "[launch] DSERVER-EXIT pid=%d status=%d\n", (int)dserver_pid, WEXITSTATUS(st));
-    else
+    } else if (WIFSIGNALED(st)) {
+        int stop = WTERMSIG(st) == SIGTERM || WTERMSIG(st) == SIGKILL;
+        if (stop && (asked & DSERVER_ASKED_SIGNAL))
+            fprintf(stderr, "[launch] DSERVER-EXIT pid=%d signal=%d\n", (int)dserver_pid, WTERMSIG(st));
+        else
+            fprintf(stderr, "[launch] DSERVER-CRASH pid=%d signal=%d%s%s\n", (int)dserver_pid, WTERMSIG(st),
+                    WCOREDUMP(st) ? " core" : "", stop ? " unasked" : "");
+    } else if (WEXITSTATUS(st) == 0 && asked) {
         fprintf(stderr, "[launch] DSERVER-EXIT pid=%d graceful\n", (int)dserver_pid);
+    } else {
+        /* the server leaves with 0 only when the lifetime pipe closes */
+        fprintf(stderr, "[launch] DSERVER-CRASH pid=%d status=%d%s\n", (int)dserver_pid, WEXITSTATUS(st),
+                WEXITSTATUS(st) == 0 ? " unasked" : "");
+    }
 }
 /* END_REPORT_DSERVER_END */
 
@@ -598,7 +624,7 @@ static int wait_for_guest(pid_t guest, pid_t *dserver_pid) {
         if (r == guest)
             return st;
         if (r > 0 && r == *dserver_pid) {
-            report_dserver_end(r, st, 1);
+            report_dserver_end(r, st, 1, 0);
             *dserver_pid = -1;
         } else if (r < 0 && errno != EINTR) {
             return 0;
@@ -621,7 +647,7 @@ static void stop_dserver(pid_t dserver_pid, int lifetime_fd) {
     for (i = 0; i < 100; i++) {
         pid_t r = waitpid(dserver_pid, &st, WNOHANG);
         if (r == dserver_pid || (r < 0 && errno == ECHILD)) {
-            report_dserver_end(dserver_pid, st, r == dserver_pid);
+            report_dserver_end(dserver_pid, st, r == dserver_pid, DSERVER_ASKED_EXIT);
             return;
         }
         usleep(100000);
@@ -631,7 +657,7 @@ static void stop_dserver(pid_t dserver_pid, int lifetime_fd) {
     for (i = 0; i < 50; i++) {
         pid_t r = waitpid(dserver_pid, &st, WNOHANG);
         if (r != 0) {
-            report_dserver_end(dserver_pid, st, r == dserver_pid);
+            report_dserver_end(dserver_pid, st, r == dserver_pid, DSERVER_ASKED_EXIT | DSERVER_ASKED_SIGNAL);
             return;
         }
         usleep(100000);
@@ -642,7 +668,7 @@ static void stop_dserver(pid_t dserver_pid, int lifetime_fd) {
     while ((r = waitpid(dserver_pid, &st, 0)) < 0 && errno == EINTR)
         ;
     /* it may have crashed before the signal reached it */
-    report_dserver_end(dserver_pid, st, r == dserver_pid);
+    report_dserver_end(dserver_pid, st, r == dserver_pid, DSERVER_ASKED_EXIT | DSERVER_ASKED_SIGNAL);
 }
 
 static void cleanup_prefix(void) {
@@ -1355,6 +1381,16 @@ fprintf(stderr, "[launch] STAGE-STEP pre-dserver t=%lds\n", (long)(time(NULL) - 
      * or dies, the server sees EOF and exits (darlingserver-lifetime-pipe.patch). */
     int lifetime[2];
     if (pipe2(lifetime, O_CLOEXEC) < 0) { perror("pipe2"); return 1; }
+
+    /* START_SERVER_END_ORDER_HANDLER */
+    /* set before the server exists, so that no order about it is lost; an ignored signal where nobody listens */
+    struct sigaction urg;
+    memset(&urg, 0, sizeof(urg));
+    urg.sa_handler = note_server_end_ordered;
+    urg.sa_flags = SA_RESTART;
+    sigemptyset(&urg.sa_mask);
+    sigaction(SIGURG, &urg, NULL);
+    /* END_SERVER_END_ORDER_HANDLER */
 
     pid_t dserver_pid = fork();
     if (dserver_pid < 0) { perror("fork"); return 1; }

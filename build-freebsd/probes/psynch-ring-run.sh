@@ -38,7 +38,7 @@ for p in $(pgrep -x darlingserver); do
     if grep -qa "^psynch ring:" "${DUMP}.$p"; then ATTACH_FAILED=; mv "${DUMP}.$p" "${DUMP}"; break; fi
 done
 for p in $(pgrep -x darlingserver); do
-    case " $before " in *" $p "*) ;; *) sudo kill -9 "$p" 2>/dev/null ;; esac
+    case " $before " in *" $p "*) ;; *) probe_server_end "$p" ;; esac
 done
 for g in $(pgrep -f "mldr-real/mldr .*psynch-ring-probe-macho"); do sudo kill -9 "$g" 2>/dev/null; done
 if _cr=$(probe_server_crash "$LOG"); then echo "PSYNCH-RING fail server crashed: $_cr log=$LOG"; echo "RWLABEL fail server crashed"; exit 1; fi

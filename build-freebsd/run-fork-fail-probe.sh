@@ -10,6 +10,7 @@ WAIT="${1:-60}"
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
 [ -f "${SRC}/tests/fork-fail-probe-macho" ] || { echo "FATAL: build it with build-fork-fail-probe.sh" >&2; exit 2; }
 . "$(dirname "$0")/series-guard.sh"; series_guard || exit 2
+. "$(dirname "$0")/probe-launch.sh" # probe_server_end
 LOG="${BD}/fork-fail-probe.log"
 : > "$LOG"
 before=$(pgrep -x darlingserver | tr "\n" " ")
@@ -25,10 +26,9 @@ while [ "$i" -lt "$WAIT" ]; do
 done
 sleep 1
 for p in $(pgrep -x darlingserver); do
-    case " $before " in *" $p "*) ;; *) sudo kill -9 "$p" 2>/dev/null ;; esac
+    case " $before " in *" $p "*) ;; *) probe_server_end "$p" ;; esac
 done
 for g in $(pgrep -f "mldr-real/mldr .*fork-fail-probe-macho"); do sudo kill -9 "$g" 2>/dev/null; done
-. "$(dirname "$0")/probe-launch.sh"
 probe_server_gate "$LOG" "FORK-VERDICT FAIL"
 if grep -qa "^FORK-VERDICT" "$LOG"; then
     grep -a "^FORK-VERDICT" "$LOG" | head -1

@@ -80,7 +80,7 @@ done
 SWAYOK=n
 kill -0 "$SWAYPID" 2>/dev/null && [ -S "$XR/$WD" ] && SWAYOK=y
 for p in $(pgrep -x darlingserver); do
-    case " $before " in *" $p "*) ;; *) ps -o pid,ppid,lstart,args -p "$p" >&2; sudo kill -9 "$p" ;; esac
+    case " $before " in *" $p "*) ;; *) ps -o pid,ppid,lstart,args -p "$p" >&2; probe_server_end "$p" ;; esac
 done
 for g in $(pgrep -f "mldr-real/mldr .*${BIN}"); do ps -o pid,ppid,lstart,args -p "$g" >&2; sudo kill -9 "$g"; done
 ps -o pid,ppid,lstart,args -p "$SWAYPID" >&2; kill "$SWAYPID"

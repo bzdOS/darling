@@ -36,6 +36,7 @@ PROBE_ARG="${2:-}"
 
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
 export PATH DARLING_SRC_DIR="$SRC" DARLING_OVERLAY="$OD" DARLING_BUILD_DIR="$BD"
+. "$(dirname "$0")/probe-launch.sh" # probe_server_end
 
 LOG="${BD}/constdict-desc-probe.log"
 echo "LOG=$LOG"
@@ -44,7 +45,7 @@ echo "LOG=$LOG"
 stop_server() {
     for p in $(pgrep -x darlingserver || true); do
         echo "stopping darlingserver pid=$p ($(ps -p "$p" -o comm= 2>/dev/null || echo '?'))"
-        kill -9 "$p" 2>/dev/null || true
+        probe_server_end "$p"
     done
     sleep 1
 }
