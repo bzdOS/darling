@@ -8,7 +8,8 @@
  *   user: NOTE_TRIGGER given with EV_ADD or to a disabled knote is delivered; EV_ENABLE keeps a pending trigger.
  *   results: a receipt comes without pending events, an error keeps the flags of its change.
  *   dispatch: EV_ADD leaves a disabled knote disabled (in a child: a knote delivered while disabled ends it).
- *   wait: a timeout is not cut to whole milliseconds. vnode: a second EV_ADD is accepted.
+ *   wait: a timeout is not cut to whole milliseconds, nor ended by a knote with nothing to report.
+ *   vnode: a second EV_ADD is accepted and keeps the event already there.
  *   numbers: dup2() onto itself and a dup2() which fails keep the watch of the target.
  *   errors: ESRCH for a process which is not there, EMFILE from a full descriptor table; a queue closed under a
  *   wait wakes it also when the table is full.
@@ -264,6 +265,28 @@ static void timeouts(void) {
 		}
 	}
 	check(least >= 1900, "wait: 1.9 ms are not cut short (us)", (long)least);
+
+	// a file at its end has nothing to report: its knote must not end the wait
+	{
+		char path[] = "/tmp/kqueue-changes-XXXXXX";
+		struct timespec timeout = { 0, 200000000 };
+		int file = mkstemp(path);
+		uint64_t began, took;
+		int n;
+
+		if (file < 0) {
+			broken("mkstemp");
+		}
+		unlink(path);
+		if (change(kq, file, EVFILT_READ, EV_ADD, 0, 0, NULL) != 0) {
+			broken("a read knote on a file");
+		}
+		began = mach_absolute_time();
+		n = kevent(kq, NULL, 0, &event, 1, &timeout);
+		took = (mach_absolute_time() - began) * timebase.numer / timebase.denom / 1000000;
+		check(n == 0 && took >= 200, "wait: a file at its end does not end the wait (ms)", (long)took);
+		close(file);
+	}
 	close(kq);
 }
 /* END_WAIT */
@@ -283,6 +306,15 @@ static void vnode(void) {
 	} else {
 		n = change(kq, file, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_DELETE | NOTE_WRITE, 0, NULL);
 		check(n == 0, "vnode: a second EV_ADD is accepted", n == 0 ? 0 : errno);
+
+		struct kevent event;
+
+		if (write(file, "x", 1) != 1) {
+			broken("write");
+		}
+		change(kq, file, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_DELETE | NOTE_WRITE | NOTE_ATTRIB, 0, NULL);
+		n = wait_one(kq, &event, 1000);
+		check(n == 1 && (event.fflags & NOTE_WRITE), "vnode: other notes keep the event already there", n);
 	}
 	close(kq);
 	close(file);
@@ -355,7 +387,6 @@ static void errors(void) {
 	check(n == -1 && errno == ESRCH, "errors: a process which is not there is ESRCH", n == -1 ? errno : 0);
 
 	waiter.kq = new_queue();
-	change(waiter.kq, 1, EVFILT_USER, EV_ADD, 0, 0, NULL);
 	if (pthread_create(&thread, NULL, wait_forever, &waiter) != 0) {
 		broken("pthread_create");
 	}
