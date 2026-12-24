@@ -21,7 +21,9 @@ install_canon_locked() {
     _icl_timeout=${LOCK_TIMEOUT:-1800}
     mkdir -p "$(dirname "$_icl_lock")" || return 1
     echo "INSTALL-LOCK-WAIT $(date -u +%Y-%m-%dT%H:%M:%SZ) lock=$_icl_lock pid=$$ dst=$_icl_dst"
-    exec 9>>"$_icl_lock" || return 1
+    # The lock is only taken, never written: a user who may not write the file of another owner still locks it.
+    [ -e "$_icl_lock" ] || touch "$_icl_lock" || return 1
+    exec 9<"$_icl_lock" || return 1
     if ! lockf -s -t "$_icl_timeout" 9; then
         echo "FATAL: install lock timeout ($_icl_timeout s) for $_icl_dst" >&2
         exec 9>&-

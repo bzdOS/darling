@@ -444,6 +444,12 @@ class GuestImages(unittest.TestCase):
         self.assertEqual(self.get(self.bd + "/" + MLDR), b"old mldr\n")
         self.assertIn("reason=no-record", self.run_guest("--check", rc=1))
 
+    def test_install_takes_a_lock_that_the_user_may_not_write(self):
+        self.mldr_tree()
+        self.put(self.top + "/install.lock", "", 0o444)   # as root left it
+        self.assertIn("rc=0 via=user", self.build_mldr())
+        self.assertNotEqual(self.get(self.bd + "/" + MLDR), b"old mldr\n")
+
     def test_provenance_names_bytes_and_sources(self):
         self.run_guest("--rebuild")
         out = self.run_guest("--provenance")
