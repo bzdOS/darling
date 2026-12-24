@@ -4,7 +4,7 @@
  * /usr/lib/system/libsystem_info.dylib and answer. A name in LIBINFO_HOST is resolved too and only printed.
  * The interface list is also read by its sysctl: the loopback record, a short buffer and the two filters.
  * The two supplement libraries must still load over it; another error of theirs is only printed.
- * Prints LIBINFO <step> ok|FAIL and the verdict LIBINFO-OK or LIBINFO-FAIL. */
+ * Prints LIBINFO <step> ok|FAIL and the verdict PROBE-OK or PROBE-FAIL. */
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -312,9 +312,9 @@ int main(void)
 		printf("LIBINFO host %s resolved=%d\n", host, resolve(host, 0, 0));
 
 	if (bad)
-		printf("LIBINFO-FAIL steps=%d\n", bad);
+		printf("PROBE-FAIL libinfo-probe: steps=%d\n", bad);
 	else
-		printf("LIBINFO-OK\n");
+		printf("PROBE-OK libinfo-probe\n");
 	fflush(stdout);
 	return bad != 0;
 }
