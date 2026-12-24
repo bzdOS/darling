@@ -253,6 +253,28 @@ static void setexec_error(void)
 	check("setexec-errno", code == ENAMETOOLONG, code);
 }
 
+/* XNU executes regular files only. SETEXEC keeps the caller, so what the attempt opened has to be closed again. */
+static void directory_image(void)
+{
+	pid_t child;
+
+	refused("directory-image", "/private/tmp", NULL, EACCES);
+	child = fork();
+	if (child == 0) {
+		char *argv[] = { (char *)self, (char *)"state", NULL };
+		posix_spawnattr_t attr;
+		int before = open_count(), rc;
+		pid_t pid;
+
+		posix_spawnattr_init(&attr);
+		posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETEXEC);
+		rc = posix_spawn(&pid, "/private/tmp", NULL, &attr, argv, environ);
+		_exit(open_count() == before ? rc : 100);
+	}
+	int code = wait_code(child);
+	check("setexec-directory", code == EACCES, code);
+}
+
 static void attributes(void)
 {
 	char *argv[] = { (char *)self, (char *)"state", NULL };
@@ -287,6 +309,7 @@ int main(int argc, char **argv)
 	refusals();
 	closed_source();
 	setexec_error();
+	directory_image();
 	attributes();
 	if (failed[0])
 		printf("PROBE-FAIL spawn-file-actions:%s\n", failed);
