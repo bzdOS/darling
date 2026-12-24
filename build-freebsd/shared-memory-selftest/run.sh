@@ -22,7 +22,7 @@ SAN="-fsanitize=address,undefined -fno-sanitize-recover=all"
 cc -std=gnu11 -g -O1 $SAN -o "$W/lifetime" "$W/lifetime.c" "$T/duct-tape/src/freebsd_compat.c" -D_WITH_GETLINE
 {
 	cat "$H/bytes-stubs.hpp"
-	sed -n '/START_SHARED_MEMORY_BYTES/,/END_SHARED_MEMORY_BYTES/p' "$T/src/process.cpp"
+	sed -n -e '/START_HOST_VM_MAP/,/END_HOST_VM_MAP/p' -e '/START_SHARED_MEMORY_BYTES/,/END_SHARED_MEMORY_BYTES/p' "$T/src/process.cpp"
 	cat "$H/bytes-main.cpp"
 } > "$W/bytes.cpp"
 c++ -std=c++17 -g -O1 -DDARLING_FREEBSD $SAN -o "$W/bytes" "$W/bytes.cpp" -lutil

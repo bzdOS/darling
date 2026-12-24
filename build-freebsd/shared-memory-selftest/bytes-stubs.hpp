@@ -1,4 +1,4 @@
-// host test of Process::sharedMemoryBytes: the function itself is cut out of process.cpp by run.sh
+// host test of Process::sharedMemoryBytes: the function and the reader of the vm map are cut out of process.cpp by run.sh
 #include <sys/types.h>
 #include <sys/sysctl.h>
 #include <sys/user.h>
