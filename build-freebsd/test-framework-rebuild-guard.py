@@ -108,6 +108,36 @@ class Guard(unittest.TestCase):
         self.put("build-freebsd/framework-stage-list.txt", ROW.replace("lib/Two", "lib/Three"))
         self.assertIn("framework=Three the command did not install it", self.guard("--rebuild", rc=1))
 
+    def test_the_tree_list_runs_the_stub_generator_when_its_inputs_change(self):
+        """The tree's own row, on the throwaway tree with a stand-in for the generator's script."""
+        with open(os.path.join(HERE, "framework-stage-list.txt")) as f:
+            rows = [r for r in f.read().splitlines() if r.strip() and not r.startswith("#")]
+        stub = [n for n, r in enumerate(rows) if "build-stub-data.sh --install" in r]
+        self.assertEqual(stub, [len(rows) - 1], "one row runs the generator, after the frameworks it reads")
+        images, sources, command = (c.strip() for c in rows[-1].split("|"))
+        self.assertEqual(images, "usr/lib/darling-extras.dylib")
+        fake = []
+        for s in sources.split():
+            if s.startswith("submodule:"):
+                fake.append("submodule:foo")
+                continue
+            self.assertTrue(os.path.exists(os.path.join(HERE, os.pardir, s)), "no such source in the tree: " + s)
+            self.put(s + "behaviors/x.c" if s.endswith("/") else s, "first\n")
+            fake.append(s)
+        self.put("build-freebsd/build-stub-data.sh", 'echo "$@" >>"$BUILD/runs"; mkdir -p "$OVERLAY/usr/lib"\n'
+                                                     'echo built >"$OVERLAY/' + images + '"\n')
+        self.put("build-freebsd/framework-stage-list.txt", "%s | %s | %s\n" % (images, " ".join(fake), command))
+        self.guard("--rebuild")
+        self.guard("--rebuild")
+        with open(self.top + "/build/runs") as f:
+            self.assertEqual(f.read(), "--install\n")
+        changed = ["build-freebsd/rebuild-stub-data.py", "build-freebsd/stub-data-images.txt",
+                   "build-freebsd/stub-frameworks/behaviors/x.c"]
+        for n, path in enumerate(changed, 2):
+            self.put(path, "second\n")
+            self.assertIn("darling-extras.dylib:source-changed", self.guard("--rebuild"))
+            self.assertEqual(self.runs(), n)
+
 
 if __name__ == "__main__":
     unittest.main()
