@@ -135,6 +135,7 @@ struct Thread {
 		std::deque<Message> heldReplies;
 		std::shared_ptr<Call> interruptedCall;
 		bool suspendHandlerSeen = false;
+		bool answered = false;
 		uint64_t frame = 0;
 		bool entered = false;
 	};
