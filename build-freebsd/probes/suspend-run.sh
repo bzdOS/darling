@@ -34,6 +34,7 @@ case "$KIND" in
     cv)     LABEL=SUSPEND-CV;     WOP=cvwait; COP=cv_cont ;;
     *) echo "FATAL: SR_KIND=$KIND" >&2; exit 2 ;;
 esac
+. "$(dirname "$0")/../probe-launch.sh"
 BIN="suspend-${KIND}-probe-macho"
 WAIT="${1:-120}"
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
@@ -86,6 +87,7 @@ ps -o pid,ppid,lstart,args -p "$SWAYPID" >&2; kill "$SWAYPID"
 sleep 1; kill -0 "$SWAYPID" 2>/dev/null && kill -9 "$SWAYPID"
 ls -ld "$XR" >&2; rm -rf "$XR"
 echo "log=$LOG dump=$DUMP sway=$SWAYOK" >&2
+probe_server_gate "$LOG" "$LABEL pass=n"
 if [ "$SWAYOK" != y ]; then echo "RUN-INVALID sway-down"; exit 4; fi
 S=$(grep -a "^SUSPEND-SUMMARY" "$LOG" | head -1)
 f() { echo "$S" | sed -n "s/.* $1=\([^ ]*\).*/\1/p"; }

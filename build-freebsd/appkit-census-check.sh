@@ -18,6 +18,7 @@ LOG="$BD/appkit-census-check.log"
 probe_launch "$LOG" "$WAIT" "AKC DONE\|FATAL signal" sudo timeout -k 5 120 env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	DARLING_SMOKE_REFRESH=1 DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks:private/ "$BD/launch-dynamic"
 probe_owned_kill
+probe_server_gate "$LOG" "AKC RESULT FAIL"
 grep -a "^AKC" "$LOG"
 if grep -qa "^AKC DONE fail=0" "$LOG" && ! grep -qa "^AKC .* FAIL" "$LOG"; then echo "AKC RESULT pass"; exit 0; fi
 echo "AKC RESULT FAIL"; exit 1

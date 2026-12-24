@@ -21,6 +21,7 @@ LOG="$BD/sc-stubs-check.log"
 probe_launch "$LOG" "$WAIT" "SCCHK DONE\|FATAL signal" sudo timeout -k 5 120 env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	DARLING_SMOKE_REFRESH=1 "$BD/launch-dynamic"
 probe_owned_kill
+probe_server_gate "$LOG" "SCCHK RESULT FAIL"
 grep -a "^SCCHK" "$LOG"
 if grep -qa "^SCCHK DONE fail=0" "$LOG" && ! grep -qa "^SCCHK .* NULL" "$LOG"; then echo "SCCHK RESULT pass"; exit 0; fi
 echo "SCCHK RESULT FAIL"; exit 1

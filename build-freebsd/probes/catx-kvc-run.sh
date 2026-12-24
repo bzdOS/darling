@@ -10,6 +10,7 @@ export XDG_RUNTIME_DIR="$(mktemp -d)"; export XDG_CACHE_HOME="$XDG_RUNTIME_DIR"
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
 [ -f "${SRC}/tests/catx-kvc-probe-macho" ] || { echo "FATAL: build it with probes/catx-kvc-build.sh" >&2; exit 2; }
 . "$(dirname "$0")/../series-guard.sh"; series_guard || exit 2
+. "$(dirname "$0")/../probe-launch.sh"
 LOG="${BD}/catx-kvc-probe.log"
 before=$(pgrep -x darlingserver | tr "\n" " ")
 : > "${LOG}"
@@ -25,6 +26,7 @@ for p in $(pgrep -x darlingserver); do
     case " $before " in *" $p "*) ;; *) sudo kill -9 "$p" 2>/dev/null ;; esac
 done
 for g in $(pgrep -f "mldr-real/mldr .*catx-kvc-probe-macho"); do sudo kill -9 "$g" 2>/dev/null; done
+probe_server_gate "$LOG" "CATX-KVC-PROOF fail"
 echo "log=$LOG" >&2
 grep -a "^CATX-DETAIL\|^kCAT\|^valueForKey\|^dlopen" "${LOG}" | head -40
 L=$(grep -a "^CATX-KVC-PROOF" "$LOG" | head -1)

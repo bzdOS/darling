@@ -22,6 +22,7 @@ LOG="$BD/sc-chrome-bind-check.log"
 probe_launch "$LOG" "$WAIT" "SCBIND DONE\|FATAL signal" sudo timeout -k 5 120 env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	DARLING_SMOKE_REFRESH=1 "$BD/launch-dynamic"
 probe_owned_kill
+probe_server_gate "$LOG" "SCBIND RESULT FAIL"
 grep -a "^SCBIND" "$LOG"
 if grep -qa "^SCBIND DONE fail=0" "$LOG" && ! grep -qa "^SCBIND .* NULL" "$LOG"; then echo "SCBIND RESULT pass"; exit 0; fi
 echo "SCBIND RESULT FAIL"; exit 1

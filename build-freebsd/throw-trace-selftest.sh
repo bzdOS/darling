@@ -24,6 +24,7 @@ probe_launch "$LOG" "$WAIT" "SELFTEST-DONE\|FATAL signal" sudo timeout -k 5 "$WA
 	DARLING_GUEST_MKDIR=/throwtrace "DARLING_GUEST_COPY=$HOOK=/throwtrace/throw-trace.dylib" \
 	DYLD_INSERT_LIBRARIES=/throwtrace/throw-trace.dylib DARLING_THROW_TRACE=1 "$BD/launch-dynamic"
 probe_owned_kill
+probe_server_gate "$LOG" "THROW-TRACE-SELFTEST fail"
 o=0; c=0
 grep -aq "^THROW-TRACE objc " "$LOG" && o=1
 grep -aq "^THROW-TRACE cxx " "$LOG" && c=1

@@ -18,6 +18,7 @@ LOG="$BD/dns-check.log"
 probe_launch "$LOG" "$WAIT" "DNSW DONE\|FATAL signal" sudo timeout -k 5 120 env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" "DARLING_INSERT_EXTRA=${DNSW_INSERT:-/usr/lib/darling-bootstrap.dylib}" \
 	DARLING_SMOKE_REFRESH=1 "$BD/launch-dynamic"
 probe_owned_kill
+probe_server_gate "$LOG" "DNSW RESULT FAIL"
 grep -a "^DNSW" "$LOG"
 if grep -qa "^DNSW DONE fail=0" "$LOG" && ! grep -qa "^DNSW .* FAIL" "$LOG"; then echo "DNSW RESULT pass"; exit 0; fi
 echo "DNSW RESULT FAIL"; exit 1

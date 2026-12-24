@@ -25,6 +25,7 @@ SDK_FLAT="$BD/bundle-principal-class-test/sdk-flat"; T=imageio-probe-macho
 W=$(mktemp -d "$BD/imageio-probe.XXXXXX") || { echo "FATAL: mktemp workdir failed for imageio-probe" >&2; exit 1; }
 cleanup() { rm -rf "$W"; }
 trap cleanup EXIT INT TERM HUP
+. "$(dirname "$0")/../probe-launch.sh"
 F1="IMAGEIO-DECODE FAIL"; F2="IMGREP-NULL FAIL"
 [ -d "$SDK_FLAT/usr/include" ] || { echo "$F1 [no flattened SDK]"; echo "$F2 [no flattened SDK]"; exit 1; }
 # the generator makes its own directory: run it also in a fresh build directory
@@ -50,6 +51,7 @@ i=0; while [ $i -lt "$WAIT" ]; do grep -qa "IMAGEIO-PROBE-DONE\|FATAL signal" "$
 sleep 2
 for p in $(pgrep -x darlingserver); do case "$PRE" in *" $p "*) ;; *) sudo kill -9 "$p" 2>/dev/null;; esac; done
 # START_PAK_VERDICT
+if _cr=$(probe_server_crash "$LOG"); then echo "$F1 server crashed: $_cr log=$LOG"; echo "$F2 server crashed"; exit 1; fi
 RP=0
 want=$(sed -n 's/^PROVENANCE PNG-GEN pak_n=\([0-9]*\).*/\1/p' "$LOG" | head -1)
 if [ -z "$PNGGOUT" ]; then RP=1; echo "IMAGEIO-PAK FAIL images=0 [png-gen failed]"

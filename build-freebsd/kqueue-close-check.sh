@@ -21,6 +21,7 @@ LOG="$BD/kqueue-close-check.log"
 probe_launch "$LOG" "$WAIT" "KQCHK RESULT\|FATAL signal" sudo timeout -k 5 120 env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	DARLING_SMOKE_REFRESH=1 "$BD/launch-dynamic"
 probe_owned_kill
+probe_server_gate "$LOG" "KQCHK RESULT fail"
 grep -a "^KQCHK" "$LOG"
 if grep -qa "^KQCHK RESULT pass" "$LOG"; then exit 0; fi
 grep -qa "^KQCHK RESULT" "$LOG" || echo "KQCHK RESULT fail (no result line, probe did not finish)"

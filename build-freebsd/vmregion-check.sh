@@ -18,6 +18,7 @@ LOG="$BD/vmregion-check.log"
 probe_launch "$LOG" "$WAIT" "VMR DONE\|FATAL signal" sudo timeout -k 5 120 env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	DARLING_SMOKE_REFRESH=1 "$BD/launch-dynamic"
 probe_owned_kill
+probe_server_gate "$LOG" "VMR RESULT FAIL"
 grep -a "^VMR" "$LOG"
 if grep -qa "^VMR DONE fail=0" "$LOG" && ! grep -qa "^VMR .* FAIL" "$LOG"; then echo "VMR RESULT pass"; exit 0; fi
 echo "VMR RESULT FAIL"; exit 1

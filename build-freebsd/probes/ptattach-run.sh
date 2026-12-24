@@ -9,6 +9,7 @@ WAIT="${1:-120}"
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
 [ -f "${SRC}/tests/ptattach-probe-macho" ] || { echo "FATAL: build it with probes/ptattach-build.sh" >&2; exit 2; }
 . "$(dirname "$0")/../series-guard.sh"; series_guard || exit 2
+. "$(dirname "$0")/../probe-launch.sh"
 # START_LOADED_DYLIB_GUARD
 # Guard the guest's libsystem_kernel.dylib: the staging cache must match the slot overlay by
 # md5; the verified line is duplicated into the probe's run log, a mismatch stops before launch.
@@ -32,6 +33,7 @@ for p in $(pgrep -x darlingserver); do
     case " $before " in *" $p "*) ;; *) sudo kill -9 "$p" 2>/dev/null ;; esac
 done
 for g in $(pgrep -f "mldr-real/mldr .*ptattach-probe-macho"); do sudo kill -9 "$g" 2>/dev/null; done
+probe_server_gate "$LOG" "PTATTACH fail"
 echo "log=$LOG" >&2
 L=$(grep -a "^PTATTACH" "$LOG" | head -1)
 if [ -z "$L" ]; then echo "PTATTACH fail calls=0 fail=0 (no result line)"; exit 1; fi

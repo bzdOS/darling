@@ -277,12 +277,19 @@ printf '%s\n' "[launch] DSERVER pid=$gone" "[launch] DSERVER-CRASH pid=$gone sig
 printf '%s\n' "[launch] DSERVER pid=$gone" "[launch] DSERVER-EXIT pid=$gone graceful" >"$T/srv.log"
 (. "$HERE/probe-launch.sh"; probe_server_gate "$T/srv.log" "X-VERDICT FAIL"; echo went-on) >"$T/out" 2>&1
 [ $? = 0 ] && [ "$(cat "$T/out")" = went-on ]; ck gate-silent $?
-# every probe the stage gate runs on a server of its own asks
-for f in run-fsops-probe.sh run-fork-fail-probe.sh run-coretext-probe.sh run-suspend-wake-probe.sh vm-map-write-probe.sh \
-	font-metrics-probe.sh font-resolve-probe.sh font-families-probe.sh font-convert-trait-probe.sh port-construct-probe.sh \
-	syscall482-probe.sh layer-draw-probe.sh window-draw-probe.sh sig-reentry-probe-run.sh guest-probe.sh; do
+# every probe that starts a guest and gives a verdict asks: whoever launches through probe_launch, and whoever the
+# stage gate runs (sig-reentry-probe-run.sh is neither)
+n=0
+for f in $({ grep -lE '^[[:space:]]*probe_launch ' "$HERE"/*.sh
+	grep -oE '\$HERE/[A-Za-z0-9._/-]+\.sh' "$HERE/stage-gate.sh"
+	sed -n 's/.*gate_probe [A-Z0-9-]* \([A-Za-z0-9._-]*\.sh\).*/\1/p' "$HERE/stage-gate.sh"
+	echo sig-reentry-probe-run.sh; } | sed "s|^$HERE/||; s|^\$HERE/||" | sort -u); do
+	case "$f" in probe-log-race-test.sh) continue ;; esac # tests probe_launch itself, starts no server
+	grep -qE '^[^#]*(probe_launch |launch-dynamic)' "$HERE/$f" 2>/dev/null || continue
+	n=$((n + 1))
 	grep -qE 'probe_server_(gate|crash) "\$LOG"' "$HERE/$f"; ck "asks-about-the-server:$f" $?
 done
+[ "$n" -ge 40 ]; ck "asks-about-the-server-list:$n" $?
 
 # every probe of the tree's list has its source
 n=0

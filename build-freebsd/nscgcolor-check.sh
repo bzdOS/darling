@@ -29,6 +29,7 @@ LOG="$BD/nscgcolor-check.log"
 probe_launch "$LOG" "$WAIT" "NSCGCOLOR-PROBE DONE\|FATAL signal" sudo timeout -k 5 "$WAIT" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	DARLING_SMOKE_REFRESH=1 DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks:private/etc "$BD/launch-dynamic"
 probe_owned_kill
+probe_server_gate "$LOG" "NSCGCOLOR-VERDICT FAIL"
 L=$(grep -a "^NSCGCOLOR-SUMMARY " "$LOG" | tail -1)
 if [ -z "$L" ]; then echo "$F0 [guest died or timed out]"; exit 1; fi
 col=${L#*colors=}; col=${col%% *}; bad=${L#*bad=}; bad=${bad%% *}; first=${L#*first=}; first=${first%% *}; nul=${L#*null=}; nul=${nul%% *}

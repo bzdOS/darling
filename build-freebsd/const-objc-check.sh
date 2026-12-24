@@ -29,6 +29,7 @@ LOG="$BD/const-objc-check.log"
 probe_launch "$LOG" "$WAIT" "CONSTOBJC DONE\|FATAL signal" sudo timeout -k 5 "$WAIT" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	DARLING_SMOKE_REFRESH=1 DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks:private/etc "$BD/launch-dynamic"
 probe_owned_kill
+probe_server_gate "$LOG" "CONST-OBJC-VERDICT FAIL"
 grep -a "^CONSTOBJC \(BAD\|dlopen\)" "$LOG" | head -40
 if grep -qa "^CONST-OBJC-VERDICT" "$LOG"; then
 	grep -a "^CONST-OBJC-VERDICT" "$LOG" | tail -1

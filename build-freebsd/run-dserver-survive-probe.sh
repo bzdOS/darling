@@ -13,6 +13,7 @@ SRC="${DARLING_SRC_DIR:?}"; BD="${DARLING_BUILD_DIR:?}"; OD="${DARLING_OVERLAY:?
 PATH="/usr/local/bin/:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
 [ -f "${SRC}/tests/dserver-survive-probe-macho" ] || { echo "FATAL: build it with build-dserver-survive-probe.sh" >&2; exit 2; }
 . "$(dirname "$0")/series-guard.sh"; series_guard || exit 2
+. "$(dirname "$0")/probe-launch.sh"
 . "${SRC}/build-freebsd/dserver-prefix.sh"
 dsp_new || exit 2
 LOG="${BD}/dserver-survive-probe.log"
@@ -63,6 +64,7 @@ sudo tail -c 3000 "$DARLING_PREFIX/private/var/log/dserver.log" 2>/dev/null | ta
 echo "SURVIVE-INFO dropped=$(grep -ac "\[dserver\] dropped a call" "$LOG")"
 dsp_reap
 for g in $(pgrep -f "mldr-real/mldr .*dserver-survive-probe-macho"); do sudo kill -9 "$g" 2>/dev/null; done
+probe_server_gate "$LOG" "DSERVER-SURVIVE-VERDICT FAIL"
 echo "DSERVER-SURVIVE-VERDICT $([ "$nbad" = 0 ] && echo pass || echo FAIL) n=$n bad=$nbad [$bad]"
 echo "log=$LOG" >&2
 [ "$nbad" = 0 ]

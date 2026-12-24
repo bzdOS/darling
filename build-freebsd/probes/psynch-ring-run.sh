@@ -14,6 +14,7 @@ WAIT="${1:-180}"
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
 [ -f "${SRC}/tests/psynch-ring-probe-macho" ] || { echo "FATAL: build it with probes/psynch-ring-build.sh" >&2; exit 2; }
 . "$(dirname "$0")/../series-guard.sh"; series_guard || exit 2
+. "$(dirname "$0")/../probe-launch.sh"
 LOG="${BD}/psynch-ring-probe.log"; DUMP="${BD}/psynch-ring-probe.dump"
 before=$(pgrep -x darlingserver | tr "\n" " ")
 : > "${LOG}"
@@ -40,6 +41,7 @@ for p in $(pgrep -x darlingserver); do
     case " $before " in *" $p "*) ;; *) sudo kill -9 "$p" 2>/dev/null ;; esac
 done
 for g in $(pgrep -f "mldr-real/mldr .*psynch-ring-probe-macho"); do sudo kill -9 "$g" 2>/dev/null; done
+if _cr=$(probe_server_crash "$LOG"); then echo "PSYNCH-RING fail server crashed: $_cr log=$LOG"; echo "RWLABEL fail server crashed"; exit 1; fi
 echo "log=$LOG dump=$DUMP" >&2
 rc=0
 # PSYNCH-RING: count ring records of the phase-1 address in the psynch class ring (fields parsed, not matched as text)

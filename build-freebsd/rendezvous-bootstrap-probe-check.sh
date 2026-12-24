@@ -21,6 +21,7 @@ LOG="$BD/rendezvous-bootstrap-probe.log"
 probe_launch "$LOG" "$WAIT" "RBP RESULT\|FATAL signal" sudo timeout -k 5 120 env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" ${DARLING_NO_BOOTSTRAP_SHIM:+DARLING_NO_BOOTSTRAP_SHIM=1} \
 	DARLING_SMOKE_REFRESH=1 "$BD/launch-dynamic"
 probe_owned_kill
+probe_server_gate "$LOG" "RBP RESULT fail"
 grep -a "^RBP" "$LOG"
 if grep -qa "^RBP RESULT pass" "$LOG"; then echo "LOG=$LOG"; exit 0; fi
 grep -qa "^RBP RESULT" "$LOG" || echo "RBP RESULT fail (no result line, probe did not finish)"

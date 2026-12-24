@@ -18,6 +18,7 @@ LOG="$BD/notify-check.log"
 probe_launch "$LOG" "$WAIT" "NTFY DONE\|FATAL signal" sudo timeout -k 5 120 env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" "DARLING_INSERT_EXTRA=${NTFY_INSERT:-/usr/lib/darling-bootstrap.dylib}" \
 	DARLING_SMOKE_REFRESH=1 "$BD/launch-dynamic"
 probe_owned_kill
+probe_server_gate "$LOG" "NTFY RESULT FAIL"
 grep -a "^NTFY" "$LOG"
 if grep -qa "^NTFY DONE fail=0" "$LOG" && ! grep -qa "^NTFY .* FAIL" "$LOG"; then echo "NTFY RESULT pass"; exit 0; fi
 echo "NTFY RESULT FAIL"; exit 1

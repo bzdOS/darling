@@ -19,6 +19,7 @@ LOG="$BD/nsscreen-check.log"
 probe_launch "$LOG" "$WAIT" "NSS DONE\|FATAL signal" sudo timeout -k 5 120 env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" "WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1}" "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/tmp/wayland-test}" "DARLING_GUEST_EXPOSE=${XDG_RUNTIME_DIR:-/tmp/wayland-test}" \
 	DARLING_SMOKE_REFRESH=1 DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks:private/ "$BD/launch-dynamic"
 probe_owned_kill
+probe_server_gate "$LOG" "NSS RESULT FAIL"
 grep -a "^NSS" "$LOG"
 if grep -qa "^NSS DONE fail=0" "$LOG" && ! grep -qa "^NSS .* FAIL" "$LOG"; then echo "NSS RESULT pass"; exit 0; fi
 echo "NSS RESULT FAIL"; exit 1
