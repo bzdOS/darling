@@ -278,7 +278,10 @@ provenance() {
 		for rel in $images; do
 			_n=${rel##*/}
 			_kind=guest _path="$OVERLAY/$rel" _rec="$RECORD"
-			case "$rel" in build:*) _kind=host _path="$BUILD/${rel#build:}" _rec="$BUILD_RECORD" ;; esac
+			case "$rel" in
+			build:*) _kind=host _path="$BUILD/${rel#build:}" _rec="$BUILD_RECORD" ;;
+			src:*) _kind=host _path="$SRC/${rel#src:}" _rec="$BUILD_RECORD" ;;
+			esac
 			_state=$(printf '%s\n' "$_checked" |
 				sed -n "s/^FRAMEWORK-CHK ok framework=$_n .*/current/p; s/^STAGECHK FAIL framework=$_n .*reason=//p")
 			_in=$(awk -v k="$rel" '$1 == k { print $3; exit }' "$_rec" 2>/dev/null) || _in=
@@ -316,6 +319,8 @@ case "$mode" in
 --record) guard --record "$2" "$3" ;;
 --build)
 	configure
+	# ninja does not know that the linker is an input: an output older than the linker is linked again
+	[ ! "$SRC/build-host-tools/ld64/x86_64-apple-darwin20-ld" -nt "$BUILD/$2" ] || rm -f "$BUILD/$2"
 	ninja -C "$BUILD" "$2"
 	[ -s "$BUILD/$2" ] || fail "ninja made no $2"
 	covered ninja "$2" "$3"

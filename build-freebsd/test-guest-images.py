@@ -206,6 +206,22 @@ class GuestImages(unittest.TestCase):
         self.assertIn("keep fw=libsystem_kernel.dylib", self.run_guest("--rebuild"))
         self.assertEqual(self.builds(), 2)   # one target for each image of the kernel row
 
+    def test_output_older_than_the_linker_is_linked_again(self):
+        self.run_guest("--rebuild")
+        # a ninja that links only what is missing, as it does when nothing it knows of changed
+        self.put(self.top + "/bin/ninja", FAKE_NINJA.replace("*) echo", '*) [ ! -f "$bd/$1" ] || exit 0; echo'), 0o755)
+
+        def build():
+            r = subprocess.run(["sh", self.src + "/build-freebsd/guest-images.sh", "--build", TARGET, KERNEL, "6"],
+                               env=self.environ(), capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            return self.builds()
+
+        before = self.builds()
+        self.assertEqual(build(), before)
+        os.utime(self.src + "/build-host-tools/ld64/x86_64-apple-darwin20-ld", (4e9, 4e9))
+        self.assertEqual(build(), before + 1)
+
     def test_lock_library_that_calls_the_loader_is_not_installed(self):
         self.put(self.od + "/" + PLATFORM, "old platform\n")
         self.put(self.src + "/src/libsimple/a.c", "\0_close\0_dladdr\0_mprotect\0")
@@ -543,11 +559,12 @@ class GuestImages(unittest.TestCase):
         src = os.environ.get("DARLING_SRC_DIR") or os.path.dirname(HERE)
         text = self.get(HERE + "/guest-image-list.txt").decode()
         rows = [line.lstrip("#").split("|") for line in text.splitlines() if line.count("|") == 2]
-        self.assertEqual(sorted({i for r in rows for i in r[0].split() if i.startswith(("usr/", "build:"))}),
-                         ["build:./" + LAUNCHER, "build:" + MLDR, DYLD, UMBRELLA, ASL, LIBC, INFO, KERNEL, PLATFORM])
+        self.assertEqual(sorted({i for r in rows for i in r[0].split() if i.startswith(("usr/", "build:", "src:"))}),
+                         ["build:./" + LAUNCHER, "build:" + MLDR, "src:build-host-tools/ld64/x86_64-apple-darwin20-ld",
+                          DYLD, UMBRELLA, ASL, LIBC, INFO, KERNEL, PLATFORM])
         links = subprocess.run(["git", "-C", src, "ls-files", "-s", "src/external"],
                                capture_output=True, text=True, check=True).stdout
-        for row in (r for r in rows if r[0].strip().startswith(("usr/", "build:"))):
+        for row in (r for r in rows if r[0].strip().startswith(("usr/", "build:", "src:"))):
             for name in row[1].split():
                 if name.startswith("submodule:"):
                     self.assertIn("\tsrc/external/%s\n" % name[len("submodule:"):], links)

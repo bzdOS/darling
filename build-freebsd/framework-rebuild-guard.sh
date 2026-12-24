@@ -4,8 +4,8 @@
 # PURPOSE: an installed image follows its sources: rebuild it when their content changed, and prove it.
 # INTENT: one row of the stage list = one build command, all the images it installs, all the sources it reads.
 #         Staleness is content only: a branch switch touches files without changing them.
-#         An image is a path under the overlay, or build:<path> under $BUILD. A source is a path under the tree,
-#         build:<path> under $BUILD, submodule:<name> or tool:<name>.
+#         An image is a path under the overlay, build:<path> under $BUILD, or src:<path> under the tree. A source
+#         is a path under the tree, build:<path> under $BUILD, submodule:<name> or tool:<name>.
 # DEPENDENCIES: framework-stage-list.txt, submodule-sync.py --key, md5, stat, freebsd-version.
 # PUBLIC_API: framework-rebuild-guard.sh [--rebuild [image]|--check|--key|--nm <binary> <expected-kct>]
 #             framework-rebuild-guard.sh --inputs <image> | --record <image> <inputs>
@@ -42,10 +42,17 @@ log() { printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" >>"$LOG"; }
 
 # START_IMAGE_PATH
 # Contract: an image of the list is a path under the overlay; build:<path> is under $BUILD, for a host binary
-# that is run from there. Those are recorded apart, so their build script can record without an overlay.
+# that is run from there, and src:<path> under $SRC, for a host tool the build takes from the tree. Both are
+# recorded apart from the overlay: they do not travel with it, and a build script can record without one.
 MD5B="${FRAMEWORK_BUILD_MD5:-$MD5F}"
-image_path() { case "$1" in build:*) printf '%s' "$BUILD/${1#build:}" ;; *) printf '%s' "$OVERLAY/$1" ;; esac; }
-record_file() { case "$1" in build:*) printf '%s' "$MD5B" ;; *) printf '%s' "$MD5F" ;; esac; }
+image_path() {
+	case "$1" in
+	build:*) printf '%s' "$BUILD/${1#build:}" ;;
+	src:*) printf '%s' "$SRC/${1#src:}" ;;
+	*) printf '%s' "$OVERLAY/$1" ;;
+	esac
+}
+record_file() { case "$1" in build:*|src:*) printf '%s' "$MD5B" ;; *) printf '%s' "$MD5F" ;; esac; }
 # END_IMAGE_PATH
 
 # START_BUILD_RECORD

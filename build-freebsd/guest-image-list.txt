@@ -1,10 +1,12 @@
 # guest-image-list.txt - guest images that must follow their sources (guest-images.sh).
 # Format of framework-stage-list.txt: image under the overlay | sources under SRC | build command.
-# An image written build:<path> is under the build directory.
+# An image written build:<path> is under the build directory, src:<path> under the source tree.
 # START_GUEST_IMAGE_LIST
 # Contract: one row per build command, with every image it installs. Its sources cover every file of the tree
 # that the builds read; --build asks ninja and fails on a file no source covers, so a new dependency cannot
 # go stale in silence.
+# ld64 links the guest images and follows the cctools-port patch series like them: its row is the first.
+src:build-host-tools/ld64/x86_64-apple-darwin20-ld | submodule:cctools-port build-freebsd/build-ld64.sh build-host-tools/ld64-toolchain.cmake build-host-tools/ld64-prefix-fix.h | sh "$SRC/build-freebsd/build-ld64.sh"
 # darlingserver: the guest only takes the RPC headers and wrapper generator, a server change is not a guest change.
 # dyld is the prebuilt binary declared in guest-dyld.md5 and checked against the RPC generator of guest-dyld.rpc:
 # a dyld built from this tree has not been booted yet.

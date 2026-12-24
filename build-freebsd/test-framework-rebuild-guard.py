@@ -98,6 +98,18 @@ class Guard(unittest.TestCase):
         for _ in range(2):
             self.assertIn("broken source", self.guard("--rebuild", rc=1))
 
+    def test_image_of_the_source_tree(self):
+        self.put("build-freebsd/framework-stage-list.txt", "src:tool/ld | src/one.c | sh tool.sh\n")
+        self.put("tool.sh", 'echo run >>"$BUILD/runs"; mkdir -p "$SRC/tool"; cp "$SRC/src/one.c" "$SRC/tool/ld"\n')
+        self.assertIn("rebuilt fw=ld", self.guard("--rebuild"))
+        self.assertIn("keep fw=ld", self.guard("--rebuild"))
+        self.put("src/one.c", "changed\n")
+        self.assertIn("reason=source-changed", self.guard("--check", rc=1))
+        self.guard("--rebuild")
+        self.assertEqual(self.runs(), 2)
+        os.remove(self.src + "/tool/ld")
+        self.assertIn("reason=missing", self.guard("--check", rc=1))
+
     def test_missing_source_is_an_error(self):
         self.put("build-freebsd/framework-stage-list.txt", ROW.replace("src/one.c", "src/gone.c"))
         self.assertIn("no such source: src/gone.c", self.guard("--rebuild", rc=1))
