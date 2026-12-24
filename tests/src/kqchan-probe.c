@@ -4,8 +4,8 @@
  * neither fails kevent64 nor spins, and the port can be registered again; re-adding a knote while its notification is on
  * the way, and deleting knotes whose ports have just been sent to, lose no event and leave the server working.
  * With PROBE_SERVER_KILL set (guest-probe.sh passes it on): instead of the cases, a child waits for a reply that will
- * never come and the parent waits on a knote, then the probe asks for its server to be killed; both have to end by
- * themselves.
+ * never come, another runs its own code and asks nobody anything, and the parent waits on a knote; then the probe asks
+ * for its server to be killed, and all three have to end by themselves.
  * Prints "PROBE case ..." lines and a final "PROBE-OK ..." or "PROBE-FAIL ..." line. No Mach headers: the few
  * prototypes are declared here (all exported by libSystem). */
 #include <stdio.h>
@@ -315,6 +315,14 @@ static int departure(void)
 		fflush(stdout);
 		pause();
 		_exit(1);
+	}
+	if (child > 0 && (child = fork()) == 0) {
+		for (volatile unsigned long long turns = 0;; turns++)
+			;
+	}
+	if (child < 0) {
+		printf("PROBE-FAIL kqchan departure: no child\n");
+		return 1;
 	}
 	msleep(500);
 	int kq = kqueue();
