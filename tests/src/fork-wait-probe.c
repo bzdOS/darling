@@ -17,7 +17,8 @@
  *   death    (only with FORK_WAIT_EARLY_DEATH=1, runs last) the child aborts inside fork before
  *            its check-in: it cannot open its server socket under a lowered descriptor limit
  *
- * Output: FWAIT-T lines per phase, then  PROBE-OK fork-wait-probe ...  or  PROBE-FAIL ...  */
+ * Output: FWAIT-T lines per phase, then  PROBE-OK fork-wait-probe ...  or  PROBE-FAIL ...
+ * A failed quick round also prints one FWAIT-F line with the part of it that failed.  */
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -361,17 +362,44 @@ int main(void)
 
 	struct tally quick = {0};
 	phase = "quick";
+	/* START_QUICK: a round fails for one of four reasons, and the line says which and what was seen */
 	for (i = 0; i < ROUNDS; i++) {
 		quick.rounds++;
+		phase_round = i;
 		long t0 = now_ms();
 		pid_t pid = fork();
 		if (pid == 0)
 			_exit(7);
+		int err = pid < 0 ? errno : 0;
+		long forked = now_ms() - t0;
+		pid_t waited = 0;
+		int interrupted = 0;
 		status = 0;
-		if (pid < 0 || !reap(pid, &status) || !WIFEXITED(status) || WEXITSTATUS(status) != 7 ||
-		    now_ms() - t0 > 3000)
+		if (pid >= 0) {
+			while ((waited = waitpid(pid, &status, 0)) < 0 && errno == EINTR)
+				interrupted++;
+			if (waited != pid)
+				err = errno;
+		}
+		long ms = now_ms() - t0;
+		const char *why = pid < 0 ? "fork" : waited != pid ? "waitpid" :
+			!WIFEXITED(status) || WEXITSTATUS(status) != 7 ? "status" : ms > 3000 ? "slow" : NULL;
+		if (why != NULL) {
 			quick.broken++;
+			/* after the verdict: is there still a process or a zombie under this pid, and does a status turn up later */
+			int gone = pid > 0 && kill(pid, 0) != 0 ? errno : 0;
+			int later = 0;
+			pid_t again = 0;
+			if (pid > 0) {
+				usleep(200000);
+				again = waitpid(pid, &later, WNOHANG);
+			}
+			printf("FWAIT-F quick round=%d why=%s pid=%d waitpid=%d errno=%d status=0x%x fork_ms=%ld ms=%ld "
+			       "eintr=%d kill0=%d again=%d/0x%x\n", i, why, (int)pid, (int)waited, err, status, forked, ms,
+			       interrupted, gone, (int)again, later);
+		}
 	}
+	/* END_QUICK */
 	report("quick", &quick);
 
 	if (getenv("FORK_WAIT_EARLY_DEATH") != NULL)
