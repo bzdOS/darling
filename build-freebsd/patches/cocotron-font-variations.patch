@@ -1,0 +1,960 @@
+diff --git a/AppKit/NSFont.m b/AppKit/NSFont.m
+index b990efe..2e4ec65 100644
+--- a/AppKit/NSFont.m
++++ b/AppKit/NSFont.m
+@@ -225,7 +225,9 @@ static NSLock *_cacheLock = nil;
+     NSFont *result = nil;
+     CTFontRef ctFont = CTFontCreateUIFontForLanguage(type, size, nil);
+     if (ctFont) {
+-        NSString *name = (NSString *) CTFontCopyFullName(ctFont);
++        /* NSFont names are PostScript names: the families list their typefaces by them, and a full name does not
++         * always lead back to the face it was read from */
++        NSString *name = (NSString *) CTFontCopyPostScriptName(ctFont);
+ 
+         size = CTFontGetSize(ctFont);
+ 
+@@ -605,6 +607,12 @@ static NSLock *_cacheLock = nil;
+ - (NSString *) familyName {
+     NSString *familyName =
+             [[NSFontFamily fontFamilyWithTypefaceName: _name] name];
++    /* a name the families do not list, an alias or a full name: the family of the face that draws */
++    if (familyName == nil && _cgFont != NULL) {
++        NSString *face = O2FontCopyPostScriptName((O2FontRef) _cgFont);
++        familyName = [[NSFontFamily fontFamilyWithTypefaceName: face] name];
++        [face release];
++    }
+     if (familyName == nil) {
+         NSString *blank = @" ";
+         NSMutableArray *nameComponents = [NSMutableArray
+diff --git a/AppKit/NSFontFamily.m b/AppKit/NSFontFamily.m
+index eb2f73b..33dc1bb 100644
+--- a/AppKit/NSFontFamily.m
++++ b/AppKit/NSFontFamily.m
+@@ -19,9 +19,83 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ 
+ // Original - Christopher Lloyd <cjwl@objc.net>
+ #import <AppKit/NSDisplay.h>
++#import <AppKit/NSFontDescriptor.h>
+ #import <AppKit/NSFontFamily.h>
+ #import <AppKit/NSFontTypeface.h>
+ #import <AppKit/NSGraphicsContext.h>
++#include <dlfcn.h>
++#include <math.h>
++
++/* START_FONT_LIST_FROM_CORETEXT */
++/* The font list is CoreText's: a process with no window server has fonts too, and both frameworks then name the same
++ * faces. The display is asked only where CoreText has no answer. CoreText is reached through dlsym, as NSFont loads it
++ * and AppKit does not link it. */
++static NSSet *coreTextFamilyNames(void) {
++    CFArrayRef (*copy)(void) = dlsym(RTLD_DEFAULT, "CTFontManagerCopyAvailableFontFamilyNames");
++    NSArray *names = copy ? (NSArray *) copy() : nil;
++    NSSet *result = [names count] ? [NSSet setWithArray: names] : nil;
++
++    [names release];
++    return result;
++}
++
++/* The typefaces of a family, each under the PostScript name that NSFont opens it by; empty for a family that is not
++ * there, nil only without CoreText. */
++static NSArray *coreTextTypefaces(NSString *familyName) {
++    static const int appKitWeights[9] = {2, 3, 4, 5, 6, 8, 9, 10, 11}; /* CSS 100..900 */
++    static const double weightTraits[9] = {-0.8, -0.6, -0.4, 0, 0.23, 0.3, 0.4, 0.56, 0.62};
++    CFArrayRef (*match)(const void *, CFStringRef, const void *) =
++            dlsym(RTLD_DEFAULT, "CTFontCollectionCreateMatchingFontDescriptorsForFamily");
++    id (*attribute)(id, CFStringRef) = dlsym(RTLD_DEFAULT, "CTFontDescriptorCopyAttribute");
++
++    if (match == NULL || attribute == NULL || familyName == nil)
++        return nil;
++
++    NSArray *descriptors = (NSArray *) match(NULL, (CFStringRef) familyName, NULL);
++    NSMutableArray *regular = [NSMutableArray array];
++    NSMutableArray *others = [NSMutableArray array];
++
++    for (id descriptor in descriptors) {
++        NSString *name = attribute(descriptor, (CFStringRef) NSFontNameAttribute);
++        NSString *style = attribute(descriptor, (CFStringRef) NSFontFaceAttribute);
++        NSDictionary *traits = attribute(descriptor, (CFStringRef) NSFontTraitsAttribute);
++        unsigned symbolic = [[traits objectForKey: NSFontSymbolicTrait] unsignedIntValue];
++        double weight = [[traits objectForKey: NSFontWeightTrait] doubleValue];
++        NSFontTraitMask mask = 0;
++        int nearest = 3;
++
++        for (int i = 0; i < 9; i++)
++            if (fabs(weightTraits[i] - weight) < fabs(weightTraits[nearest] - weight))
++                nearest = i;
++        if (symbolic & (1 << 0))
++            mask |= NSItalicFontMask;
++        if (symbolic & (1 << 1))
++            mask |= NSBoldFontMask;
++        if (symbolic & (1 << 10))
++            mask |= NSFixedPitchFontMask;
++
++        if (name != nil) {
++            NSFontTypeface *typeface = [[NSFontTypeface alloc] initWithName: name
++                                                                  traitName: style ? style : @"Regular"
++                                                                     traits: mask];
++            [typeface setWeight: appKitWeights[nearest]];
++            /* a lookup by traits alone takes the first match: the regular and the bold weight go first */
++            if (nearest == 3 || nearest == 6)
++                [regular addObject: typeface];
++            else
++                [others addObject: typeface];
++            [typeface release];
++        }
++        [name release];
++        [style release];
++        [traits release];
++    }
++    [descriptors release];
++    [regular addObjectsFromArray: others];
++
++    return regular;
++}
++/* END_FONT_LIST_FROM_CORETEXT */
+ 
+ @interface NSFontFamily ()
+ + (NSMutableArray *) fontFamilies;
+@@ -61,14 +135,17 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ + (NSFontFamily *) addFontFamilyWithName: (NSString *) familyName {
+     NSFontFamily *family = [[self alloc] initWithName: familyName];
+     [self addFontFamily: family];
+-    NSArray *typefaces =
+-            [[NSDisplay currentDisplay] fontTypefacesForFamilyName: familyName];
++    NSArray *typefaces = coreTextTypefaces(familyName);
++    if (typefaces == nil)
++        typefaces = [[NSDisplay currentDisplay] fontTypefacesForFamilyName: familyName];
+     [family addTypefaces: typefaces];
+     return [family autorelease];
+ }
+ 
+ + (void) buildFontFamilies {
+-    NSSet *initialFamilyNames = [[NSDisplay currentDisplay] allFontFamilyNames];
++    NSSet *initialFamilyNames = coreTextFamilyNames();
++    if (initialFamilyNames == nil)
++        initialFamilyNames = [[NSDisplay currentDisplay] allFontFamilyNames];
+     for (NSString *familyName in initialFamilyNames) {
+         [self addFontFamilyWithName: familyName];
+     }
+diff --git a/AppKit/NSFontManager.m b/AppKit/NSFontManager.m
+index 345689e..1ae9320 100644
+--- a/AppKit/NSFontManager.m
++++ b/AppKit/NSFontManager.m
+@@ -27,6 +27,24 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <AppKit/NSMenuItem.h>
+ #import <AppKit/NSNibLoading.h>
+ #import <AppKit/NSRaise.h>
++#import <Onyx2D/O2Font.h>
++
++/* START_FONT_TYPEFACE_NAME */
++/* The name the families list a font under: one opened by another name, an alias such as Helvetica or a full name, is
++ * listed by the PostScript name of its face. */
++static NSString *typefaceName(NSFont *font) {
++    NSString *name = [font fontName];
++
++    if (name == nil || [NSFontFamily fontTypefaceWithName: name] != nil)
++        return name;
++
++    O2FontRef face = O2FontCreateWithFontName(name);
++    NSString *resolved = (face != NULL) ? O2FontCopyPostScriptName(face) : nil;
++    O2FontRelease(face);
++
++    return resolved ? [resolved autorelease] : name;
++}
++/* END_FONT_TYPEFACE_NAME */
+ 
+ @implementation NSFontManager
+ 
+@@ -172,9 +190,9 @@ static Class _fontPanelFactory;
+         // Callers expect an array of four objects
+         [result addObject: [NSArray arrayWithObjects: name, traitName,
+                                                       [NSNumber
+-                                                              numberWithInt: 0],
++                                                              numberWithInt: [typeface weight]],
+                                                       [NSNumber
+-                                                              numberWithInt: 0],
++                                                              numberWithUnsignedInt: [typeface traits]],
+                                                       nil]];
+     }
+ 
+@@ -204,23 +222,32 @@ static Class _fontPanelFactory;
+                      weight: (int) weight
+                        size: (CGFloat) size
+ {
+-    // Note : weight is ignored
+-
+     NSFontFamily *family = [NSFontFamily fontFamilyWithName: familyName];
+     NSArray *typefaces = [family typefaces];
+     int i, count = [typefaces count];
+     NSString *fontName = nil;
+ 
++    /* START_FONT_MATCH_WEIGHT */
++    /* the nearest weight of the same slant; the bold trait asks for bold whatever the weight argument says */
++    BOOL wantsBold = (traits & NSBoldFontMask) != 0;
++    int target = wantsBold ? 9 : weight, best = 0;
++
+     for (i = 0; i < count; i++) {
+         NSFontTypeface *typeface = [typefaces objectAtIndex: i];
+         NSFontTraitMask checkTraits = [typeface traits];
+-
+-        if (((traits & NSItalicFontMask) == (checkTraits & NSItalicFontMask)) &&
+-            ((traits & NSBoldFontMask) == (checkTraits & NSBoldFontMask))) {
++        BOOL bold = (checkTraits & NSBoldFontMask) != 0;
++        int distance = abs([typeface weight] - target);
++
++        if ((traits & NSItalicFontMask) != (checkTraits & NSItalicFontMask))
++            continue;
++        if ((wantsBold && !bold) || ((traits & NSUnboldFontMask) && bold))
++            continue;
++        if (fontName == nil || distance < best) {
+             fontName = [typeface name];
+-            break;
++            best = distance;
+         }
+     }
++    /* END_FONT_MATCH_WEIGHT */
+ 
+     if (fontName == nil) {
+         // match something!
+@@ -243,12 +270,15 @@ static Class _fontPanelFactory;
+ }
+ 
+ - (int) weightOfFont: (NSFont *) font {
+-    return 5; // default to the normal weight
++    NSFontTypeface *typeface =
++            [NSFontFamily fontTypefaceWithName: typefaceName(font)];
++
++    return typeface ? [typeface weight] : 5;
+ }
+ 
+ - (NSFontTraitMask) traitsOfFont: (NSFont *) font {
+     NSFontTypeface *typeface =
+-            [NSFontFamily fontTypefaceWithName: [font fontName]];
++            [NSFontFamily fontTypefaceWithName: typefaceName(font)];
+ 
+     return [typeface traits];
+ }
+@@ -432,8 +462,8 @@ static Class _fontPanelFactory;
+              toHaveTrait: (NSFontTraitMask) addTraits
+ {
+     NSFontFamily *family =
+-            [NSFontFamily fontFamilyWithTypefaceName: [font fontName]];
+-    NSFontTypeface *typeface = [family typefaceWithName: [font fontName]];
++            [NSFontFamily fontFamilyWithTypefaceName: typefaceName(font)];
++    NSFontTypeface *typeface = [family typefaceWithName: typefaceName(font)];
+     NSFontTraitMask traits = [typeface traits];
+ 
+     if (addTraits & NSItalicFontMask) {
+@@ -464,8 +494,8 @@ static Class _fontPanelFactory;
+     }
+ 
+     NSFontFamily *family =
+-            [NSFontFamily fontFamilyWithTypefaceName: [font fontName]];
+-    NSFontTypeface *typeface = [family typefaceWithName: [font fontName]];
++            [NSFontFamily fontFamilyWithTypefaceName: typefaceName(font)];
++    NSFontTypeface *typeface = [family typefaceWithName: typefaceName(font)];
+     NSFontTraitMask traits = [typeface traits];
+     NSFontTypeface *newface;
+ 
+@@ -494,8 +524,8 @@ static Class _fontPanelFactory;
+         return nil;
+     }
+ 
+-    NSFontFamily *family = [NSFontFamily fontFamilyWithName: [font familyName]];
+-    NSFontTypeface *typeface = [family typefaceWithName: [font fontName]];
++    NSFontFamily *family = [NSFontFamily fontFamilyWithTypefaceName: typefaceName(font)];
++    NSFontTypeface *typeface = [family typefaceWithName: typefaceName(font)];
+     NSFontTraitMask traits = [typeface traits];
+     traits &= ~trait; // remove the traits
+     NSFontTypeface *newface;
+@@ -531,8 +561,8 @@ static Class _fontPanelFactory;
+ 
+     // Get the current traits so we try and match them...
+     NSFontFamily *fontFamily =
+-            [NSFontFamily fontFamilyWithName: [font familyName]];
+-    NSFontTypeface *typeface = [fontFamily typefaceWithName: [font fontName]];
++            [NSFontFamily fontFamilyWithTypefaceName: typefaceName(font)];
++    NSFontTypeface *typeface = [fontFamily typefaceWithName: typefaceName(font)];
+     NSFontTraitMask traits = [typeface traits];
+     return [self fontWithFamily: family
+                          traits: traits
+diff --git a/AppKit/NSFontTypeface.h b/AppKit/NSFontTypeface.h
+index bf1b3ff..b4ac6ad 100644
+--- a/AppKit/NSFontTypeface.h
++++ b/AppKit/NSFontTypeface.h
+@@ -27,6 +27,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+     NSString *_traitName;
+     NSFontTraitMask _traits;
+     NSMutableArray *_metrics;
++    int _weight;
+ }
+ 
+ - initWithName: (NSString *) name
+@@ -44,4 +45,10 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ 
+ - (void) addMetric: (NSFontMetric *) metric;
+ 
++/* START_FONT_TYPEFACE_WEIGHT */
++/* on the NSFontManager scale: 5 is regular, 9 bold */
++- (int) weight;
++- (void) setWeight: (int) weight;
++/* END_FONT_TYPEFACE_WEIGHT */
++
+ @end
+diff --git a/AppKit/NSFontTypeface.m b/AppKit/NSFontTypeface.m
+index c0c410f..89013aa 100644
+--- a/AppKit/NSFontTypeface.m
++++ b/AppKit/NSFontTypeface.m
+@@ -32,6 +32,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+     _displayName = [displayName copy];
+     _traitName = [traitName copy];
+     _traits = traits;
++    _weight = 5;
+     _metrics = [NSMutableArray new];
+     return self;
+ }
+@@ -70,6 +71,16 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+     return _traits;
+ }
+ 
++/* START_FONT_TYPEFACE_WEIGHT */
++- (int) weight {
++    return _weight;
++}
++
++- (void) setWeight: (int) weight {
++    _weight = weight;
++}
++/* END_FONT_TYPEFACE_WEIGHT */
++
+ - (void) addMetric: (NSFontMetric *) metric {
+     [_metrics addObject: metric];
+ }
+diff --git a/CoreGraphics/CGFont.m b/CoreGraphics/CGFont.m
+index 0dfa6bb..c3f5f2f 100644
+--- a/CoreGraphics/CGFont.m
++++ b/CoreGraphics/CGFont.m
+@@ -18,6 +18,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ 
+ #import <CoreGraphics/CGFont.h>
++#import <Foundation/Foundation.h>
+ #import <Onyx2D/O2Font.h>
+ 
+ CGFontRef CGFontCreateWithFontName(CFStringRef name) {
+@@ -105,3 +106,76 @@ CFStringRef const kCGFontVariationAxisName = CFSTR("kCGFontVariationAxisName");
+ CFStringRef const kCGFontVariationAxisMinValue = CFSTR("kCGFontVariationAxisMinValue");
+ CFStringRef const kCGFontVariationAxisDefaultValue = CFSTR("kCGFontVariationAxisDefaultValue");
+ CFStringRef const kCGFontVariationAxisMaxValue = CFSTR("kCGFontVariationAxisMaxValue");
++
++/* START_FONT_VARIATION */
++/* the axes of the font, to be freed by the caller; 0 and NULL for a font without them */
++static size_t copyAxes(CGFontRef self, O2FontVariationAxis **axes) {
++    size_t count = (self != NULL) ? O2FontGetVariationAxes(self, NULL, 0) : 0;
++
++    *axes = (count != 0) ? calloc(count, sizeof(O2FontVariationAxis)) : NULL;
++    return (*axes != NULL) ? O2FontGetVariationAxes(self, *axes, count) : 0;
++}
++
++static NSString *axisName(const O2FontVariationAxis *axis) {
++    return [NSString stringWithUTF8String: axis->name];
++}
++
++CFArrayRef CGFontCopyVariationAxes(CGFontRef self) {
++    O2FontVariationAxis *axes;
++    size_t count = copyAxes(self, &axes);
++
++    if (count == 0) {
++        free(axes);
++        return NULL;
++    }
++    NSMutableArray *result = [[NSMutableArray alloc] initWithCapacity: count];
++    for (size_t i = 0; i < count; i++) {
++        [result addObject: @{
++            (NSString *) kCGFontVariationAxisName : axisName(&axes[i]),
++            (NSString *) kCGFontVariationAxisMinValue : @(axes[i].minimum),
++            (NSString *) kCGFontVariationAxisDefaultValue : @(axes[i].defaultValue),
++            (NSString *) kCGFontVariationAxisMaxValue : @(axes[i].maximum)
++        }];
++    }
++    free(axes);
++    return (CFArrayRef) result;
++}
++
++CFDictionaryRef CGFontCopyVariations(CGFontRef self) {
++    O2FontVariationAxis *axes;
++    size_t count = copyAxes(self, &axes);
++    double *values = (count != 0) ? calloc(count, sizeof(double)) : NULL;
++    NSMutableDictionary *result = nil;
++
++    if (values != NULL && O2FontGetVariationCoordinates(self, values, count) == count) {
++        result = [[NSMutableDictionary alloc] initWithCapacity: count];
++        for (size_t i = 0; i < count; i++) {
++            [result setObject: @(values[i]) forKey: axisName(&axes[i])];
++        }
++    }
++    free(values);
++    free(axes);
++    return (CFDictionaryRef) result;
++}
++
++CGFontRef CGFontCreateCopyWithVariations(CGFontRef self, CFDictionaryRef variations) {
++    O2FontVariationAxis *axes;
++    size_t count = copyAxes(self, &axes), asked = 0;
++    uint32_t *tags = (count != 0) ? calloc(count, sizeof(uint32_t)) : NULL;
++    double *values = (count != 0) ? calloc(count, sizeof(double)) : NULL;
++
++    for (size_t i = 0; tags != NULL && values != NULL && i < count; i++) {
++        id value = [(NSDictionary *) variations objectForKey: axisName(&axes[i])];
++        if ([value isKindOfClass: [NSNumber class]]) {
++            tags[asked] = axes[i].tag;
++            values[asked] = [value doubleValue];
++            asked++;
++        }
++    }
++    CGFontRef copy = (self != NULL) ? O2FontCreateCopyWithVariations(self, tags, values, asked) : NULL;
++    free(values);
++    free(tags);
++    free(axes);
++    return copy;
++}
++/* END_FONT_VARIATION */
+diff --git a/CoreGraphics/include/CoreGraphics/CGFont.h b/CoreGraphics/include/CoreGraphics/CGFont.h
+index 50a92d5..abdcb27 100644
+--- a/CoreGraphics/include/CoreGraphics/CGFont.h
++++ b/CoreGraphics/include/CoreGraphics/CGFont.h
+@@ -66,4 +66,12 @@ COREGRAPHICS_EXPORT CFStringRef const kCGFontVariationAxisMinValue;
+ COREGRAPHICS_EXPORT CFStringRef const kCGFontVariationAxisDefaultValue;
+ COREGRAPHICS_EXPORT CFStringRef const kCGFontVariationAxisMaxValue;
+ 
++/* START_FONT_VARIATION */
++/* variations are keyed by axis name; a font without axes has neither axes nor variations */
++COREGRAPHICS_EXPORT CFArrayRef CGFontCopyVariationAxes(CGFontRef font);
++COREGRAPHICS_EXPORT CFDictionaryRef CGFontCopyVariations(CGFontRef font);
++COREGRAPHICS_EXPORT CGFontRef CGFontCreateCopyWithVariations(CGFontRef font,
++                                                             CFDictionaryRef variations);
++/* END_FONT_VARIATION */
++
+ CF_IMPLICIT_BRIDGING_DISABLED
+diff --git a/Onyx2D/O2Font_freetype.m b/Onyx2D/O2Font_freetype.m
+index fbb7a8c..f9b1c94 100644
+--- a/Onyx2D/O2Font_freetype.m
++++ b/Onyx2D/O2Font_freetype.m
+@@ -117,10 +117,18 @@ FcConfig *O2FontSharedFontConfig() {
+     return fontConfig;
+ }
+ 
++/* START_FONT_VARIATION */
++/* A variable font is one file for all its weights: fontconfig names the instance it picked in FC_INDEX, the value
++ * FreeType takes as a face index. */
+ + (NSString *) filenameForPattern: (NSString *) pattern {
++    return [self filenameForPattern: pattern index: NULL];
++}
++
+++ (NSString *) filenameForPattern: (NSString *) pattern index: (int *) index {
+     FcConfig *config = O2FontSharedFontConfig();
+ 
+     FcPattern *pat = FcNameParse((unsigned char *) [pattern UTF8String]);
++    /* END_FONT_VARIATION */
+     FcConfigSubstitute(config, pat, FcMatchPattern);
+     FcDefaultSubstitute(pat);
+ 
+@@ -137,15 +145,103 @@ FcConfig *O2FontSharedFontConfig() {
+     NSString *res = nil;
+     if (filename != NULL) {
+         res = [NSString stringWithUTF8String: (char *) filename];
++        /* START_FONT_VARIATION */
++        if (index != NULL && FcPatternGetInteger(match, FC_INDEX, 0, index) == FcResultMatch && *index < 0) {
++            *index &= 0xFFFF;   /* the variable font as a whole: its default instance */
++        }
++        /* END_FONT_VARIATION */
++    }
++
++    FcPatternDestroy(match);
++    return res;
++}
++
++/* START_FONT_VARIATION */
++/* The file and face of the font with exactly this PostScript name, nil when there is none. A name pattern cannot ask
++ * for it: a weight instance of a variable font has its own PostScript name, and "-" means a size in a pattern. */
+++ (NSString *) filenameForPostScriptName: (NSString *) name index: (int *) index {
++    FcConfig *config = O2FontSharedFontConfig();
++    const char *wanted = [name UTF8String];
++    NSString *res = nil;
++
++    FcPattern *pat = FcPatternCreate();
++    FcPatternAddString(pat, FC_POSTSCRIPT_NAME, (const FcChar8 *) wanted);
++    FcConfigSubstitute(config, pat, FcMatchPattern);
++    FcDefaultSubstitute(pat);
++
++    FcResult fcResult;
++    FcPattern *match = FcFontMatch(config, pat, &fcResult);
++    FcPatternDestroy(pat);
++    if (match == NULL) {
++        return nil;
++    }
++
++    FcChar8 *found = NULL, *filename = NULL;
++    if (FcPatternGetString(match, FC_POSTSCRIPT_NAME, 0, &found) == FcResultMatch &&
++        strcmp((const char *) found, wanted) == 0 &&
++        FcPatternGetString(match, FC_FILE, 0, &filename) == FcResultMatch) {
++        res = [NSString stringWithUTF8String: (char *) filename];
++        if (FcPatternGetInteger(match, FC_INDEX, 0, index) != FcResultMatch || *index < 0) {
++            *index = 0;
++        }
+     }
+ 
+     FcPatternDestroy(match);
+     return res;
+ }
+ 
++/* The file and face of the font with this full name, nil when there is none. A weight instance of a variable font
++ * answers to its full name only here: a pattern takes the whole name for a family and finds the default face. */
+++ (NSString *) filenameForFullName: (NSString *) name index: (int *) index {
++    FcPattern *pat = FcPatternCreate();
++    FcPatternAddString(pat, FC_FULLNAME, (const FcChar8 *) [name UTF8String]);
++    FcObjectSet *props = FcObjectSetCreate();
++    FcObjectSetAdd(props, FC_FILE);
++    FcObjectSetAdd(props, FC_INDEX);
++
++    FcFontSet *set = FcFontList(O2FontSharedFontConfig(), pat, props);
++    FcChar8 *filename = NULL;
++    NSString *res = nil;
++    if (set != NULL && set->nfont > 0 && FcPatternGetString(set->fonts[0], FC_FILE, 0, &filename) == FcResultMatch) {
++        res = [NSString stringWithUTF8String: (char *) filename];
++        if (FcPatternGetInteger(set->fonts[0], FC_INDEX, 0, index) != FcResultMatch || *index < 0) {
++            *index = 0;
++        }
++    }
++
++    if (set != NULL) {
++        FcFontSetDestroy(set);
++    }
++    FcObjectSetDestroy(props);
++    FcPatternDestroy(pat);
++    return res;
++}
++/* END_FONT_VARIATION */
++
+ /* the generic family: fontconfig answers it with a face of what is installed */
+ static NSString *const O2FontDefaultName = @"sans";
+ 
++/* START_FONT_WEIGHT_NAMES */
++/* The generic family at the weight a style suffix names: "Helvetica-Bold" must not draw regular. */
++static NSString *O2FontWeightName(NSString *style) {
++    /* a longer word comes before the word it contains */
++    static NSString *const weights[][2] = {
++        {@"UltraLight", @"sans:extralight"}, {@"ExtraLight", @"sans:extralight"},
++        {@"SemiBold", @"sans:semibold"},     {@"DemiBold", @"sans:semibold"},
++        {@"ExtraBold", @"sans:extrabold"},   {@"UltraBold", @"sans:extrabold"},
++        {@"Thin", @"sans:thin"},             {@"Light", @"sans:light"},
++        {@"Medium", @"sans:medium"},         {@"Bold", @"sans:bold"},
++        {@"Black", @"sans:black"},           {@"Heavy", @"sans:black"},
++    };
++    for (size_t i = 0; i < sizeof(weights) / sizeof(weights[0]); i++) {
++        if ([style rangeOfString: weights[i][0] options: NSCaseInsensitiveSearch].location != NSNotFound) {
++            return weights[i][1];
++        }
++    }
++    return O2FontDefaultName;
++}
++/* END_FONT_WEIGHT_NAMES */
++
+ static NSString *O2FontFaceName(NSString *name) {
+     /* A macOS default family resolves to the generic one here, before any
+      * face is built: the free of a half-built font object corrupts the heap. */
+@@ -154,7 +250,7 @@ static NSString *O2FontFaceName(NSString *name) {
+         aliases = [[NSArray alloc] initWithObjects: @"Helvetica", @"HelveticaNeue",
+                            @"Arial", @"Times", @"Menlo", @"Courier", @"Monaco",
+                            @"LucidaGrande", @"Lucida Grande", @".LucidaGrandeUI", @"San Francisco",
+-                           @"SF Pro", @".SF NS", @".AppleSystemUIFont", nil];
++                           @"SF Pro", @".SF NS", @".AppleSystemUIFont", @"sans", nil];
+     }
+     if (name == nil || [name length] == 0) {
+         return O2FontDefaultName;
+@@ -166,13 +262,37 @@ static NSString *O2FontFaceName(NSString *name) {
+         if ([name hasPrefix: alias] && [name length] > [alias length]) {
+             unichar c = [name characterAtIndex: [alias length]];
+             if (c == '-' || c == ' ') {
+-                return O2FontDefaultName;
++                return O2FontWeightName([name substringFromIndex: [alias length] + 1]);
+             }
+         }
+     }
+     return name;
+ }
+ 
++/* START_FONT_VARIATION */
++/* a provider made from a file name has a path and no bytes */
++static int openProviderFace(O2DataProviderRef provider, long index, FT_Face *face) {
++    const void *bytes = [provider bytes];
++    NSString *path = [provider path];
++
++    if (bytes != NULL) {
++        return FT_New_Memory_Face(O2FontSharedFreeTypeLibrary(), bytes, [provider length], index, face);
++    }
++    if (path != nil) {
++        return FT_New_Face(O2FontSharedFreeTypeLibrary(), [path fileSystemRepresentation], index, face);
++    }
++    return -1;
++}
++
++static BOOL hasCoordinates(FT_Face face, const FT_Fixed *coords, FT_UInt count) {
++    FT_Fixed *current = malloc(count * sizeof(FT_Fixed));
++    BOOL same = current != NULL && FT_Get_Var_Design_Coordinates(face, count, current) == 0 &&
++                memcmp(current, coords, count * sizeof(FT_Fixed)) == 0;
++    free(current);
++    return same;
++}
++/* END_FONT_VARIATION */
++
+ - (instancetype) initWithDataProvider: (O2DataProviderRef) provider {
+     self = [super initWithDataProvider: provider];
+     if (self == nil) {
+@@ -189,20 +309,11 @@ static NSString *O2FontFaceName(NSString *name) {
+     _coveredCharSet = nil;
+     _advances = NULL;
+     _MacRomanEncoding = NULL;
++    _faceFile = nil;
++    _faceIndex = 0;
+ 
+-    const void *bytes = [provider bytes];
+-    NSString *path = [provider path];
+     FT_Face face;
+-    int error = -1;
+-
+-    /* a provider made from a file name has a path and no bytes */
+-    if (bytes != NULL) {
+-        error = FT_New_Memory_Face(O2FontSharedFreeTypeLibrary(), bytes,
+-                                   [provider length], 0, &face);
+-    } else if (path != nil) {
+-        error = FT_New_Face(O2FontSharedFreeTypeLibrary(),
+-                            [path fileSystemRepresentation], 0, &face);
+-    }
++    int error = openProviderFace(provider, 0, &face);
+ 
+     if (error != 0) {
+         NSLog(@"O2Font: cannot open the font data, error %d", error);
+@@ -231,11 +342,22 @@ static NSString *O2FontFaceName(NSString *name) {
+     _macRomanEncoding = nil;
+     _macExpertEncoding = nil;
+     _winAnsiEncoding = nil;
++    _faceFile = nil;
++    _faceIndex = 0;
+ 
+-    NSString *filename = [[self class] filenameForPattern: name];
++    /* START_FONT_VARIATION */
++    int faceIndex = 0;
++    NSString *filename = [[self class] filenameForPostScriptName: name index: &faceIndex];
++    if (filename == nil) {
++        filename = [[self class] filenameForFullName: name index: &faceIndex];
++    }
++    if (filename == nil) {
++        filename = [[self class] filenameForPattern: name index: &faceIndex];
++    }
+     if (filename == nil) {
+-        filename = [[self class] filenameForPattern: @""];
++        filename = [[self class] filenameForPattern: @"" index: &faceIndex];
+     }
++    /* END_FONT_VARIATION */
+     if (filename == nil) {
+         static const char *fallbacks[] = {
+             "/System/Library/Fonts/AnthropicSans.ttf",
+@@ -258,7 +380,7 @@ static NSString *O2FontFaceName(NSString *name) {
+ 
+     FT_Face face;
+     FT_Error error = FT_New_Face(O2FontSharedFreeTypeLibrary(),
+-                                 [filename fileSystemRepresentation], 0, &face);
++                                 [filename fileSystemRepresentation], faceIndex, &face);
+ 
+     if (error != 0) {
+         NSLog(@"FT_New_Face() = %d", error);
+@@ -266,9 +388,63 @@ static NSString *O2FontFaceName(NSString *name) {
+         return nil;
+     }
+ 
++    _faceFile = [filename copy];
++    _faceIndex = faceIndex;
+     return [self initWithFace: face];
+ }
+ 
++/* START_FONT_VARIATION */
++/* the same font at other coordinates: another face over the same file or data, as a face holds one instance */
++- (instancetype) initVariationOf: (O2Font_freetype *) source
++                       faceIndex: (long) faceIndex
++                     coordinates: (FT_Fixed *) coords
++                           count: (FT_UInt) count
++{
++    self = (source->_faceFile != nil) ? [super initWithFontName: source->_name]
++                                      : [super initWithDataProvider: source->_provider];
++    if (self == nil) {
++        return nil;
++    }
++    _face = NULL;
++    _macRomanEncoding = nil;
++    _macExpertEncoding = nil;
++    _winAnsiEncoding = nil;
++    _coveredCharSet = nil;
++    _advances = NULL;
++    _MacRomanEncoding = NULL;
++    _faceFile = [source->_faceFile copy];
++    _faceIndex = faceIndex;
++
++    FT_Face face;
++    int error = (_faceFile != nil)
++                        ? FT_New_Face(O2FontSharedFreeTypeLibrary(), [_faceFile fileSystemRepresentation],
++                                      faceIndex, &face)
++                        : openProviderFace(source->_provider, faceIndex, &face);
++    /* Setting coordinates, even the ones the face already has, makes FreeType report a generated PostScript name that
++     * no lookup knows: a named instance that is already there keeps its own. */
++    if (error == 0 && !hasCoordinates(face, coords, count)) {
++        /* before the face is read: its metrics belong to these coordinates */
++        error = FT_Set_Var_Design_Coordinates(face, count, coords);
++        if (error != 0) {
++            FT_Done_Face(face);
++        }
++    }
++    if (error != 0) {
++        NSLog(@"O2Font: cannot open a variation, error %d", error);
++        [self release];
++        return nil;
++    }
++
++    self = [self initWithFace: face];
++    const char *postscript = FT_Get_Postscript_Name(face);
++    if (postscript != NULL) {
++        [_name release];
++        _name = [[NSString alloc] initWithUTF8String: postscript];
++    }
++    return self;
++}
++/* END_FONT_VARIATION */
++
+ /* START_FONT_METRICS */
+ /* the top of a reference glyph, for a font whose OS/2 table predates the cap and x heights */
+ static NSInteger glyphTop(FT_Face face, FT_ULong code, NSInteger missing) {
+@@ -301,14 +477,16 @@ static NSInteger glyphTop(FT_Face face, FT_ULong code, NSInteger missing) {
+         _ftEncoding = FT_ENCODING_UNICODE;
+     } else if (hasMacRoman) {
+         _ftEncoding = FT_ENCODING_APPLE_ROMAN;
+-    } else {
++    } else if (numberOfCharMaps > 0) {
+         NSLog(@"encoding = %c %c %c %c", face->charmaps[0]->encoding >> 24,
+               face->charmaps[0]->encoding >> 16,
+               face->charmaps[0]->encoding >> 8, face->charmaps[0]->encoding);
+         _ftEncoding = face->charmaps[0]->encoding;
++    } else {
++        _ftEncoding = FT_ENCODING_NONE;   /* a font of glyph indices only */
+     }
+ 
+-    if (FT_Select_Charmap(face, _ftEncoding) != 0) {
++    if (numberOfCharMaps > 0 && FT_Select_Charmap(face, _ftEncoding) != 0) {
+         NSLog(@"FT_Select_Charmap(%d) failed", _ftEncoding);
+     }
+ 
+@@ -351,6 +529,7 @@ static NSInteger glyphTop(FT_Face face, FT_ULong code, NSInteger missing) {
+     [_macRomanEncoding release];
+     [_macExpertEncoding release];
+     [_winAnsiEncoding release];
++    [_faceFile release];
+     [super dealloc];
+ }
+ 
+@@ -676,6 +855,148 @@ NSString *O2FontCopyStyleName(O2FontRef font) {
+     return (face != NULL) ? faceString(face->style_name) : nil;
+ }
+ 
++/* START_FONT_VARIATION */
++/* The axes of a variable face (release with FT_Done_MM_Var) and its current coordinates (release with free), under
++ * the font lock. */
++static FT_MM_Var *faceVariation(FT_Face face, FT_Fixed **coords) {
++    FT_MM_Var *mm = NULL;
++
++    *coords = NULL;
++    if (face == NULL || !FT_HAS_MULTIPLE_MASTERS(face) || FT_Get_MM_Var(face, &mm) != 0) {
++        return NULL;
++    }
++    *coords = calloc(mm->num_axis, sizeof(FT_Fixed));
++    if (*coords == NULL || FT_Get_Var_Design_Coordinates(face, mm->num_axis, *coords) != 0) {
++        free(*coords);
++        *coords = NULL;
++        FT_Done_MM_Var(O2FontSharedFreeTypeLibrary(), mm);
++        return NULL;
++    }
++    return mm;
++}
++
++static BOOL axisCoordinate(FT_Face face, FT_ULong tag, double *value) {
++    FT_Fixed *coords;
++    BOOL found = NO;
++    FT_MM_Var *mm = faceVariation(face, &coords);
++
++    if (mm == NULL) {
++        return NO;
++    }
++    for (FT_UInt i = 0; i < mm->num_axis; i++) {
++        if (mm->axis[i].tag == tag) {
++            *value = coords[i] / 65536.0;
++            found = YES;
++        }
++    }
++    free(coords);
++    FT_Done_MM_Var(O2FontSharedFreeTypeLibrary(), mm);
++    return found;
++}
++
++size_t O2FontGetVariationCoordinates(O2FontRef font, double *values, size_t capacity) {
++    FT_Fixed *coords;
++    size_t total = 0;
++
++    O2FontFreeTypeLock();
++    FT_MM_Var *mm = faceVariation(freeTypeFace(font), &coords);
++    if (mm != NULL) {
++        total = mm->num_axis;
++        for (size_t i = 0; values != NULL && i < total && i < capacity; i++) {
++            values[i] = coords[i] / 65536.0;
++        }
++        free(coords);
++        FT_Done_MM_Var(O2FontSharedFreeTypeLibrary(), mm);
++    }
++    O2FontFreeTypeUnlock();
++    return total;
++}
++
++/* copies of named fonts are asked for over and over, like the fonts themselves; an animated axis makes new ones
++ * without end, so the cache starts over when full */
++static O2Font_freetype *variationCopy(O2Font_freetype *source, long faceIndex, FT_Fixed *coords, FT_UInt count) {
++    static NSMutableDictionary *cache = nil;
++    NSString *key = nil;
++    O2Font_freetype *copy = nil;
++
++    if (source->_faceFile != nil) {
++        NSMutableString *text = [NSMutableString stringWithFormat: @"%@|%ld", source->_faceFile, faceIndex];
++        for (FT_UInt i = 0; i < count; i++) {
++            [text appendFormat: @"|%ld", (long) coords[i]];
++        }
++        key = text;
++        if (cache == nil) {
++            cache = [[NSMutableDictionary alloc] init];
++        }
++        copy = [[cache objectForKey: key] retain];
++    }
++    if (copy == nil) {
++        copy = [[O2Font_freetype alloc] initVariationOf: source faceIndex: faceIndex coordinates: coords count: count];
++        if (copy != nil && key != nil) {
++            if ([cache count] >= 64) {
++                [cache removeAllObjects];
++            }
++            [cache setObject: copy forKey: key];
++        }
++    }
++    return copy;
++}
++
++/* The named instance to open for these coordinates, for the sake of its names: the one that has them all, else the
++ * first of the same weight, else the one the source was opened as, for the style name. */
++static long instanceFor(long sourceIndex, const FT_MM_Var *mm, const FT_Fixed *coords) {
++    long sameWeight = 0;
++
++    for (FT_UInt n = 0; n < mm->num_namedstyles; n++) {
++        const FT_Fixed *instance = mm->namedstyle[n].coords;
++        long index = (sourceIndex & 0xFFFF) | (long) (n + 1) << 16;
++        if (memcmp(instance, coords, mm->num_axis * sizeof(FT_Fixed)) == 0) {
++            return index;
++        }
++        for (FT_UInt i = 0; sameWeight == 0 && i < mm->num_axis; i++) {
++            if (mm->axis[i].tag == FT_MAKE_TAG('w', 'g', 'h', 't') && instance[i] == coords[i]) {
++                sameWeight = index;
++            }
++        }
++    }
++    return (sameWeight != 0) ? sameWeight : sourceIndex;
++}
++
++O2FontRef O2FontCreateCopyWithVariations(O2FontRef font, const uint32_t *tags, const double *values, size_t count) {
++    FT_Face face = freeTypeFace(font);
++    O2Font_freetype *source = (O2Font_freetype *) font;
++    O2Font *copy = nil;
++    FT_Fixed *coords;
++
++    O2FontFreeTypeLock();
++    FT_MM_Var *mm = faceVariation(face, &coords);
++    if (mm != NULL) {
++        BOOL moved = NO;
++        for (FT_UInt i = 0; i < mm->num_axis; i++) {
++            FT_Var_Axis *axis = &mm->axis[i];
++            for (size_t k = 0; k < count; k++) {
++                if (axis->tag != tags[k] || values[k] != values[k]) {   /* not this axis, or not a number */
++                    continue;
++                }
++                double value = MIN(MAX(values[k], axis->minimum / 65536.0), axis->maximum / 65536.0);
++                FT_Fixed fixed = (FT_Fixed) (value * 65536.0 + (value < 0 ? -0.5 : 0.5));
++                if (fixed != coords[i]) {
++                    coords[i] = fixed;
++                    moved = YES;
++                }
++            }
++        }
++        if (moved) {
++            copy = variationCopy(source, instanceFor(source->_faceIndex, mm, coords), coords, mm->num_axis);
++        }
++        free(coords);
++        FT_Done_MM_Var(O2FontSharedFreeTypeLibrary(), mm);
++    }
++    O2FontFreeTypeUnlock();
++    return (copy != nil) ? copy : O2FontRetain(font);
++}
++/* END_FONT_VARIATION */
++
+ BOOL O2FontGetTraits(O2FontRef font, O2FontTraits *traits) {
+     FT_Face face = freeTypeFace(font);
+     if (face == NULL) {
+@@ -687,6 +1008,13 @@ BOOL O2FontGetTraits(O2FontRef font, O2FontTraits *traits) {
+     traits->weight = (os2 != NULL && os2->usWeightClass != 0)
+                              ? os2->usWeightClass
+                              : ((face->style_flags & FT_STYLE_FLAG_BOLD) ? 700 : 400);
++    /* START_FONT_VARIATION */
++    /* OS/2 describes the default instance of a variable font; the weight of this one is its coordinate */
++    double weight = 0;
++    if (axisCoordinate(face, FT_MAKE_TAG('w', 'g', 'h', 't'), &weight) && weight >= 1 && weight <= 1000) {
++        traits->weight = (int) (weight + 0.5);
++    }
++    /* END_FONT_VARIATION */
+     traits->width = (os2 != NULL && os2->usWidthClass != 0) ? os2->usWidthClass : 5;
+     traits->italic = (face->style_flags & FT_STYLE_FLAG_ITALIC) != 0;
+     traits->monospaced = FT_IS_FIXED_WIDTH(face) != 0;
+diff --git a/Onyx2D/include/Onyx2D/O2Font.h b/Onyx2D/include/Onyx2D/O2Font.h
+index 909f1d3..10e880a 100644
+--- a/Onyx2D/include/Onyx2D/O2Font.h
++++ b/Onyx2D/include/Onyx2D/O2Font.h
+@@ -156,6 +156,15 @@ size_t O2FontGetVariationAxes(O2FontRef self, O2FontVariationAxis *axes,
+                               size_t capacity);
+ /* END_FONT_QUERIES */
+ 
++/* START_FONT_VARIATION */
++/* A variable font at other design coordinates, owned. The listed axes move, clamped to their range, the others stay;
++ * a font with nothing to move answers itself. */
++O2FontRef O2FontCreateCopyWithVariations(O2FontRef self, const uint32_t *tags,
++                                         const double *values, size_t count);
++/* the design coordinates, in the order of O2FontGetVariationAxes; answers their number */
++size_t O2FontGetVariationCoordinates(O2FontRef self, double *values, size_t capacity);
++/* END_FONT_VARIATION */
++
+ uint16_t O2FontUnicodeForGlyphName(CFStringRef name);
+ 
+ @end
+diff --git a/Onyx2D/include/Onyx2D/O2Font_freetype.h b/Onyx2D/include/Onyx2D/O2Font_freetype.h
+index e9a4704..c6de40b 100644
+--- a/Onyx2D/include/Onyx2D/O2Font_freetype.h
++++ b/Onyx2D/include/Onyx2D/O2Font_freetype.h
+@@ -23,6 +23,11 @@
+     O2Encoding *_macRomanEncoding;
+     O2Encoding *_macExpertEncoding;
+     O2Encoding *_winAnsiEncoding;
++    /* START_FONT_VARIATION */
++    /* where the face was opened from, for another face of the same font; nil for font data */
++    NSString *_faceFile;
++    long _faceIndex;
++    /* END_FONT_VARIATION */
+ }
+ 
+ - (instancetype) initWithFace: (FT_Face) face;

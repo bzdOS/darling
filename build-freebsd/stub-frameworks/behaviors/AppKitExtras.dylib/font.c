@@ -18,6 +18,8 @@ extern IMP class_replaceMethod(Class cls, SEL name, IMP imp, const char *types);
 extern unsigned char class_addMethod(Class cls, SEL name, IMP imp, const char *types);
 extern id class_createInstance(Class cls, unsigned long extra);
 extern unsigned long class_getInstanceSize(Class cls);
+extern void *class_getInstanceVariable(Class cls, const char *name);
+extern long ivar_getOffset(void *ivar);
 extern void *dlsym(void *, const char *);
 extern const void *CFRetain(const void *);
 extern unsigned char CFStringGetCString(const void *, char *, long, unsigned);
@@ -38,6 +40,8 @@ static Class nsfont;
  * creator below on an installed face: fontconfig answers the generic name with
  * what the system has, and no missing-face path is left alive. */
 static const char *const default_family = "sans";
+/* A name with a style suffix stays as it is: CoreText turns the suffix into a weight of the generic family, so
+ * "Helvetica-Bold" is not drawn regular. */
 static const char *face_alias(const char *name)
 {
     static const char *const missing[] = {
@@ -50,8 +54,7 @@ static const char *face_alias(const char *name)
     if (!name || !name[0]) return default_family;
     for (i = 0; i < sizeof missing / sizeof missing[0]; i++) {
         n = (unsigned long)__builtin_strlen(missing[i]);
-        if (!__builtin_strncmp(name, missing[i], n) &&
-            (name[n] == 0 || name[n] == '-' || name[n] == ' '))
+        if (!__builtin_strncmp(name, missing[i], n) && name[n] == 0)
             return default_family;
     }
     return name;
@@ -73,7 +76,20 @@ static id wrap(const void *font)
     if (o) *(const void **)((char *)o + class_getInstanceSize(nsfont)) = font;
     return o;
 }
-static const void *inner(id self) { return *(const void **)((char *)self + class_getInstanceSize(nsfont)); }
+/* START_FONT_INNER */
+/* An NSFont that AppKit initialised itself (it has a name) keeps its CTFont in _ctFont and has nothing behind it, and
+ * the replaced methods run on it as well; only the wrapper made here has the CTFont after the instance. */
+static const void *ivar_value(id self, const char *name)
+{
+    void *iv = class_getInstanceVariable(nsfont, name);
+    return iv ? *(const void *const *)((char *)self + ivar_getOffset(iv)) : 0;
+}
+static const void *inner(id self)
+{
+    if (ivar_value(self, "_name")) return ivar_value(self, "_ctFont");
+    return *(const void **)((char *)self + class_getInstanceSize(nsfont));
+}
+/* END_FONT_INNER */
 static double metric(id self, const char *sym, double dflt, double scale)
 {
     double (*f)(const void *) = ct(sym);
@@ -84,7 +100,21 @@ static id by_name(const char *name, double size) { return wrap(newct(cfs(face_al
 static id c_system(id s, SEL c, double sz) { return by_name("Helvetica", sz); }
 static id c_bold(id s, SEL c, double sz) { return by_name("Helvetica-Bold", sz); }
 static id c_fixed(id s, SEL c, double sz) { return by_name("Menlo-Regular", sz); }
-static id c_system_w(id s, SEL c, double sz, double w) { return by_name(w >= 0.4 ? "Helvetica-Bold" : "Helvetica", sz); }
+/* START_FONT_SYSTEM_WEIGHT */
+static id c_system_w(id s, SEL c, double sz, double w)
+{
+    /* NSFontWeightUltraLight .. NSFontWeightBlack, and the style word CoreText reads each as */
+    static const struct { double weight; const char *name; } weights[] = {
+        {-0.8, "Helvetica-Thin"},     {-0.6, "Helvetica-ExtraLight"}, {-0.4, "Helvetica-Light"},
+        {0.0, "Helvetica"},           {0.23, "Helvetica-Medium"},     {0.3, "Helvetica-SemiBold"},
+        {0.4, "Helvetica-Bold"},      {0.56, "Helvetica-ExtraBold"},  {0.62, "Helvetica-Black"},
+    };
+    unsigned long i, best = 3;
+    for (i = 0; i < sizeof weights / sizeof weights[0]; i++)
+        if (__builtin_fabs(weights[i].weight - w) < __builtin_fabs(weights[best].weight - w)) best = i;
+    return by_name(weights[best].name, sz);
+}
+/* END_FONT_SYSTEM_WEIGHT */
 static id c_name(id s, SEL c, id name, double sz)
 {
     char b[256];
@@ -147,18 +177,29 @@ static void conv_mark(const char *who, id font, const char *dflt)
     conv_n++;
     dprintf(2, "[appkit-font] #%d convertFont:toHaveTrait: (%s) -> %s\n", conv_n, who, font ? "arg" : dflt);
 }
+/* START_FONT_CONVERT_TRAIT */
+/* bold and unbold (NSBoldFontMask 2, NSUnboldFontMask 4) are a font at another weight, autoreleased; for any other
+ * trait the argument is the answer */
+static id converted(id font, unsigned int trait)
+{
+    const void *(*copy)(const void *, double, const void *, unsigned, unsigned) = ct("CTFontCreateCopyWithSymbolicTraits");
+    id other;
+    if (!(trait & 6) || !copy) return font;
+    other = wrap(copy(inner(font), 0, 0, trait & 2, 2));
+    return other ? objc_msgSend(other, S("autorelease")) : font;
+}
 static id i_convert_trait(id s, SEL c, id font, unsigned int trait)
 {
-    (void)trait;
     conv_mark("NSFont", font, "self");
-    return font ? font : s;
+    return font ? converted(font, trait) : s;
 }
 static id i_convert_trait_mgr(id s, SEL c, id font, unsigned int trait)
 {
-    (void)s; (void)trait;
+    (void)s;
     conv_mark("NSFontManager", font, default_family);
-    return font ? font : by_name(default_family, 13);
+    return font ? converted(font, trait) : by_name(default_family, 13);
 }
+/* END_FONT_CONVERT_TRAIT */
 
 #define CM(sel, fn, types) class_replaceMethod(object_getClass(nsfont), S(sel), (IMP)fn, types)
 #define IM(sel, fn, types) class_replaceMethod(nsfont, S(sel), (IMP)fn, types)

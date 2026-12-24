@@ -915,3 +915,6 @@ xnu xnu-emulation-workq-stack-top.patch
 # xnu-emulation-signal-stack-no-memory.patch: with no memory for its signal stack a new thread wrote to an address near 0 and
 # the process died. Checked by thread-no-memory-probe.
 xnu xnu-emulation-signal-stack-no-memory.patch
+# cocotron-font-variations.patch: a variable font was one face at its default instance. Weights and variations asked by
+# name, trait, descriptor or CGFont now move the axes, and the font lists name one face per weight.
+cocotron cocotron-font-variations.patch

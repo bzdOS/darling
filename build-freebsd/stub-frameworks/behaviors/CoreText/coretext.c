@@ -5,8 +5,10 @@
  * the name, the size and the CGFont that draws it, a CTFontDescriptor a CFDictionary of attributes (the real NS*
  * attribute key strings), a font collection a CFArray of descriptors. Every CTFont and CTFontDescriptor call of this
  * file accepts those objects, and a NULL or foreign argument gets the default font. Glyphs, metrics, tables and
- * outlines are the face's; there is no shaping, and a family has the one face its name resolves to. A family or font
- * name that no installed face carries matches nothing, and a font reports the names of the face that draws it.
+ * outlines are the face's; there is no shaping. A family of a variable font has one face per weight of its wght axis,
+ * any other family the one face its name resolves to; variations and weights asked through a descriptor or a symbolic
+ * trait move the axes of that face. A family or font name that no installed face carries matches nothing, and a font
+ * reports the names of the face that draws it.
  * Only CoreFoundation symbols are referenced directly (flat lookup); CoreGraphics ones through dlsym when present. */
 typedef const void *CFTypeRef;
 typedef const void *CFStringRef;
@@ -35,6 +37,9 @@ extern const void *CFDictionaryGetValue(CFDictionaryRef, const void *);
 extern unsigned long CFGetTypeID(CFTypeRef);
 extern unsigned long CFDictionaryGetTypeID(void);
 extern unsigned long CFStringGetTypeID(void);
+extern unsigned long CFNumberGetTypeID(void);
+extern CFIndex CFDictionaryGetCount(CFDictionaryRef);
+extern void CFDictionaryGetKeysAndValues(CFDictionaryRef, const void **, const void **);
 extern CFTypeRef CFRetain(CFTypeRef);
 extern void CFRelease(CFTypeRef);
 extern CFNumberRef CFNumberCreate(CFAllocatorRef, long, const void *);
@@ -73,21 +78,19 @@ K(kCTFontWeightTrait, "NSCTFontWeightTrait");
 K(kCTFontWidthTrait, "NSCTFontWidthTrait");
 K(kCTFontSlantTrait, "NSCTFontSlantTrait");
 
-static CFStringRef kFontName, kFontSize, kFontFace, kFontFamily, kFontStyle;   /* private keys of the CTFont dictionary */
+/* private keys of the CTFont dictionary: constants, so there is nothing to initialise and nothing to race */
+#define kFontName CFSTR("CTFakeFontName")
+#define kFontSize CFSTR("CTFakeFontSize")
+#define kFontFace CFSTR("CTFakeFontFace")
+#define kFontFamily CFSTR("CTFakeFontFamily")
+#define kFontStyle CFSTR("CTFakeFontStyle")
+/* the value of kCTFontVariationAttribute, which the reexporting images define, and that of AppKit's
+ * NSFontVariationAttribute, which is the same key on macOS */
+#define kVariationKey CFSTR("kCTFontVariationAttribute")
+#define kAppKitVariationKey CFSTR("NSCTFontVariationAttribute")
 static CFStringRef cstr(const char *s) { return CFStringCreateWithCString(0, s, UTF8); }
-static void init(void)
-{
-    if (!kFontName) {
-        kFontSize = cstr("CTFakeFontSize");
-        kFontFace = cstr("CTFakeFontFace");
-        kFontFamily = cstr("CTFakeFontFamily");
-        kFontStyle = cstr("CTFakeFontStyle");
-        kFontName = cstr("CTFakeFontName");
-    }
-}
 static CFMutableDictionaryRef newdict(void)
 {
-    init();
     return CFDictionaryCreateMutable(0, 0, kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks);
 }
 static CFNumberRef dnum(double v) { return CFNumberCreate(0, 6 /* kCFNumberDoubleType */, &v); }
@@ -104,13 +107,43 @@ static int isdict(CFTypeRef o) { return o && CFGetTypeID(o) == CFDictionaryGetTy
  * The AppKitExtras font shim resolves the NSFont creators the same way. */
 static CFStringRef default_name(void) { return CFSTR("sans"); }
 static CFStringRef default_family(void);   /* the family of the face that name opens */
+/* START_CT_WEIGHT_NAMES */
+/* the generic family at the weight a style suffix names (Onyx2D reads the same words): "Helvetica-Bold" must not draw
+ * regular */
+static CFStringRef weighted_default(const char *style)
+{
+    /* a longer word comes before the word it contains */
+    static const struct { const char *word; CFStringRef name; } weights[] = {
+        {"ultralight", CFSTR("sans:extralight")}, {"extralight", CFSTR("sans:extralight")},
+        {"semibold", CFSTR("sans:semibold")},     {"demibold", CFSTR("sans:semibold")},
+        {"extrabold", CFSTR("sans:extrabold")},   {"ultrabold", CFSTR("sans:extrabold")},
+        {"thin", CFSTR("sans:thin")},             {"light", CFSTR("sans:light")},
+        {"medium", CFSTR("sans:medium")},         {"bold", CFSTR("sans:bold")},
+        {"black", CFSTR("sans:black")},           {"heavy", CFSTR("sans:black")},
+    };
+    char low[64];
+    unsigned long i;
+    for (i = 0; style[i] && i < sizeof low - 1; i++)
+        low[i] = style[i] >= 'A' && style[i] <= 'Z' ? style[i] + 32 : style[i];
+    low[i] = 0;
+    for (i = 0; i < sizeof weights / sizeof weights[0]; i++)
+        if (__builtin_strstr(low, weights[i].word)) return weights[i].name;
+    return default_name();
+}
+/* the generic family at some weight: "sans" or "sans:..." */
+static int is_generic(CFStringRef name)
+{
+    char b[64];
+    return CFStringGetCString(name, b, sizeof b, UTF8) && !__builtin_strncmp(b, "sans", 4) && (b[4] == 0 || b[4] == ':');
+}
+/* END_CT_WEIGHT_NAMES */
 static CFStringRef face_alias(CFStringRef name)
 {
     static const char *const missing[] = {
         "Helvetica", "HelveticaNeue", "Arial", "ArialMT", "Times", "TimesNewRoman",
         "Times New Roman", "Courier", "Courier New", "Menlo", "Monaco",
         "LucidaGrande", "Lucida Grande", ".LucidaGrandeUI", "San Francisco", "SF Pro Text",
-        "SF Pro Display", ".SF NS Text", ".AppleSystemUIFont",
+        "SF Pro Display", ".SF NS Text", ".AppleSystemUIFont", ".Helvetica Neue DeskInterface", "sans",
     };
     char b[256];
     unsigned long i, n;
@@ -119,7 +152,7 @@ static CFStringRef face_alias(CFStringRef name)
     for (i = 0; i < sizeof missing / sizeof missing[0]; i++) {
         n = (unsigned long)__builtin_strlen(missing[i]);
         if (!__builtin_strncmp(b, missing[i], n) && (b[n] == 0 || b[n] == '-' || b[n] == ' '))
-            return default_name();
+            return b[n] ? weighted_default(b + n + 1) : default_name();
     }
     return name;
 }
@@ -129,21 +162,34 @@ static CFStringRef face_alias(CFStringRef name)
 extern void *objc_getClass(const char *);
 extern void *object_getClass(const void *);
 extern unsigned long class_getInstanceSize(void *);
+extern void *class_getInstanceVariable(void *, const char *);
+extern long ivar_getOffset(void *);
+/* START_CT_UNWRAP */
+/* an object ivar of the instance, 0 when the class has none of that name */
+static CFTypeRef ivar_value(CFTypeRef o, void *cls, const char *name)
+{
+    void *iv = class_getInstanceVariable(cls, name);
+    return iv ? *(const CFTypeRef *)((const char *)o + ivar_getOffset(iv)) : 0;
+}
 static CFTypeRef unwrap(CFTypeRef o)
 {
     void *nf;
+    CFTypeRef in;
     if (!o) return o;
     nf = objc_getClass("NSFont");
     if (nf && object_getClass(o) == nf) {
-        CFTypeRef in = *(CFTypeRef *)((const char *)o + class_getInstanceSize(nf));
+        /* An NSFont that AppKit initialised itself has a name, keeps its CTFont in _ctFont and has nothing behind it;
+         * the wrapper's ivars are all zero. */
+        in = ivar_value(o, nf, "_name") ? ivar_value(o, nf, "_ctFont")
+                                        : *(const CFTypeRef *)((const char *)o + class_getInstanceSize(nf));
         return in ? in : o;
     }
     return o;
 }
+/* END_CT_UNWRAP */
 static CFStringRef font_name(CFTypeRef font)
 {
     CFStringRef n = 0;
-    init();
     font = unwrap(font);
     if (isdict(font)) {
         n = CFDictionaryGetValue(font, kFontName);
@@ -155,7 +201,6 @@ static double font_size(CFTypeRef font)
 {
     double v = 0;
     CFNumberRef n;
-    init();
     font = unwrap(font);
     if (isdict(font) && (n = CFDictionaryGetValue(font, kFontSize)) && CFNumberGetValue(n, 6, &v) && v > 0)
         return v;
@@ -168,6 +213,7 @@ static CFStringRef family_of(CFStringRef name)
     name = face_alias(name);
     if (!CFStringGetCString(name, b, sizeof b, UTF8)) return CFRetain(default_family());
     if ((d = __builtin_strchr(b, '-'))) *d = 0;
+    if ((d = __builtin_strchr(b, ':'))) *d = 0;
     return __builtin_strcmp(b, "sans") ? cstr(b) : CFRetain(default_family());
 }
 /* START_CT_FACE */
@@ -199,7 +245,6 @@ static CGFontRef open_face(CFStringRef name)
 }
 static CGFontRef face_of(CFTypeRef font)
 {
-    init();
     font = unwrap(font);
     return isdict(font) ? CFDictionaryGetValue(font, kFontFace) : 0;
 }
@@ -292,6 +337,76 @@ static CFStringRef face_name(CGFontRef face, unsigned id)
     if (table) CFRelease(table);
     return n ? CFStringCreateWithCharacters(0, text, n) : 0;
 }
+/* START_CT_VARIATION */
+#define WGHT 0x77676874u   /* 'wght' */
+static unsigned long face_axes(CGFontRef face, FaceAxis *axes, unsigned long capacity)
+{
+    unsigned long (*get)(CGFontRef, FaceAxis *, unsigned long) = face ? sym("O2FontGetVariationAxes") : 0;
+    return get ? get(face, axes, capacity) : 0;
+}
+/* the range of the wght axis, 0 for a font without one */
+static int wght_range(CGFontRef face, double *minimum, double *maximum)
+{
+    FaceAxis axes[16];
+    unsigned long i, n = face_axes(face, axes, 16);
+    for (i = 0; i < n && i < 16; i++)
+        if (axes[i].tag == WGHT) {
+            *minimum = axes[i].minimum;
+            *maximum = axes[i].maximum;
+            return 1;
+        }
+    return 0;
+}
+/* the face at other axis coordinates, owned; the face itself when there is nothing to move */
+static CGFontRef vary(CGFontRef face, const unsigned *tags, const double *values, unsigned long count)
+{
+    CGFontRef (*copy)(CGFontRef, const unsigned *, const double *, unsigned long) =
+        face ? sym("O2FontCreateCopyWithVariations") : 0;
+    return copy ? copy(face, tags, values, count) : face ? CFRetain(face) : 0;
+}
+static CGFontRef at_weight(CGFontRef face, double weight)
+{
+    unsigned tag = WGHT;
+    return vary(face, &tag, &weight, 1);
+}
+/* {axis tag: coordinate} of a variable face, as CTFontCopyVariation reports it; empty for any other */
+static CFMutableDictionaryRef variation_of(CGFontRef face)
+{
+    unsigned long (*get)(CGFontRef, double *, unsigned long) = face ? sym("O2FontGetVariationCoordinates") : 0;
+    CFMutableDictionaryRef d = newdict();
+    FaceAxis axes[16];
+    double values[16];
+    unsigned long i, n = get ? get(face, values, 16) : 0;
+    if (!n || n > 16 || face_axes(face, axes, 16) != n) return d;
+    for (i = 0; i < n; i++) {
+        CFNumberRef tag = inum((int)axes[i].tag), value = dnum(values[i]);
+        CFDictionarySetValue(d, tag, value);
+        CFRelease(tag);
+        CFRelease(value);
+    }
+    return d;
+}
+/* name ID 4 is the full name of the default instance only: a variable face is its family and style */
+static CFStringRef full_name(CGFontRef face)
+{
+    FaceAxis axes[1];
+    char b[512];
+    CFStringRef family, style;
+    int ok;
+    if (!face_axes(face, axes, 1)) return face_name(face, 4);
+    family = face_string(face, "O2FontCopyFamilyName");
+    style = face_string(face, "O2FontCopyStyleName");
+    ok = family && style && CFStringGetCString(family, b, 256, UTF8);
+    if (ok) {
+        unsigned long n = __builtin_strlen(b);
+        b[n] = ' ';
+        ok = CFStringGetCString(style, b + n + 1, (CFIndex)(sizeof b - n - 1), UTF8);
+    }
+    if (family) CFRelease(family);
+    if (style) CFRelease(style);
+    return ok ? cstr(b) : face_name(face, 4);
+}
+/* END_CT_VARIATION */
 static int same_name(CFStringRef name, CFStringRef owned)
 {
     int same = owned && !CFStringCompare(name, owned, 1 /* case-insensitive */);
@@ -308,26 +423,26 @@ static CGFontRef face_named(CFStringRef name, int family_only)
     if (!name || CFGetTypeID(name) != CFStringGetTypeID()) return 0;
     alias = face_alias(name);
     face = open_face(alias);
-    if (!face || alias == default_name() || !CFStringCompare(name, default_name(), 1)) return face;
+    if (!face || is_generic(alias) || !CFStringCompare(name, default_name(), 1)) return face;
     if (same_name(name, face_string(face, "O2FontCopyFamilyName")) || same_name(name, face_name(face, 1))
         || same_name(name, face_name(face, 16))
         || (!family_only && (same_name(name, face_string(face, "O2FontCopyPostScriptName"))
-                             || same_name(name, face_name(face, 4)))))
+                             || same_name(name, full_name(face)))))
         return face;
     CFRelease(face);
     return 0;
 }
 /* END_CT_NAMES */
 
+static const double weight_traits[9] = {-0.8, -0.6, -0.4, 0, 0.23, 0.3, 0.4, 0.56, 0.62};   /* OS/2 100..900 */
 static CFDictionaryRef make_traits(CGFontRef face)
 {
-    static const double weights[9] = {-0.8, -0.6, -0.4, 0, 0.23, 0.3, 0.4, 0.56, 0.62};   /* OS/2 100..900 */
     CFMutableDictionaryRef t = newdict();
     FaceTraits f;
     double weight = 0, width = 0;
     if (face_traits(face, &f)) {
         int i = (f.weight + 50) / 100 - 1;
-        weight = weights[i < 0 ? 0 : i > 8 ? 8 : i];
+        weight = weight_traits[i < 0 ? 0 : i > 8 ? 8 : i];
         width = (f.width - 5) * 0.1;
     }
     put(t, kCTFontSymbolicTrait, inum((int)symbolic_of(face)));
@@ -362,7 +477,6 @@ static CFMutableDictionaryRef face_font(CGFontRef face, double size)
 static CFMutableDictionaryRef copy_font(CFTypeRef font, double size)
 {
     CFMutableDictionaryRef c;
-    init();
     font = unwrap(font);
     if (!isdict(font) || !CFDictionaryGetValue(font, kFontName))
         return make_font(font_name(font), size > 0 ? size : font_size(font));
@@ -373,7 +487,6 @@ static CFMutableDictionaryRef copy_font(CFTypeRef font, double size)
 static CFStringRef copy_family(CFTypeRef font)
 {
     CFStringRef v;
-    init();
     font = unwrap(font);
     v = isdict(font) ? CFDictionaryGetValue(font, kFontFamily) : 0;
     if (v) return CFRetain(v);
@@ -383,7 +496,6 @@ static CFStringRef copy_family(CFTypeRef font)
 static CFStringRef copy_style(CFTypeRef font)
 {
     CFStringRef v;
-    init();
     font = unwrap(font);
     v = isdict(font) ? CFDictionaryGetValue(font, kFontStyle) : 0;
     if (v) return CFRetain(v);
@@ -399,10 +511,29 @@ static CFStringRef copy_ps_name(CFTypeRef font)
 }
 static CFStringRef copy_full_name(CFTypeRef font)
 {
-    CFStringRef v = face_name(face_of(font), 4);
+    CFStringRef v = full_name(face_of(font));
     return v ? v : copy_ps_name(font);
 }
 /* END_CT_REPORTED_NAMES */
+/* START_CT_NAME_TRAITS */
+static CFDictionaryRef traits_of_name(CFStringRef name)
+{
+    static const struct { const char *name; int weight; } generic[] = {
+        {"sans:thin", 100}, {"sans:extralight", 200}, {"sans:light", 300}, {"sans:medium", 500}, {"sans:semibold", 600},
+        {"sans:bold", 700}, {"sans:extrabold", 800}, {"sans:black", 900},
+    };
+    CFMutableDictionaryRef t = (CFMutableDictionaryRef)make_traits(0);
+    char b[64];
+    unsigned long i;
+    if (CFStringGetCString(name, b, sizeof b, UTF8))
+        for (i = 0; i < sizeof generic / sizeof generic[0]; i++)
+            if (!__builtin_strcmp(b, generic[i].name)) {
+                put(t, kCTFontWeightTrait, dnum(weight_traits[generic[i].weight / 100 - 1]));
+                put(t, kCTFontSymbolicTrait, inum(generic[i].weight >= 600 ? 2 : 0));
+            }
+    return t;
+}
+/* END_CT_NAME_TRAITS */
 static CFMutableDictionaryRef make_desc(CFStringRef name, double size)
 {
     CFMutableDictionaryRef d = newdict();
@@ -412,7 +543,7 @@ static CFMutableDictionaryRef make_desc(CFStringRef name, double size)
     put(d, kCTFontFamilyNameAttribute, family_of(name));
     CFDictionarySetValue(d, kCTFontStyleNameAttribute, CFSTR("Regular"));
     if (size > 0) put(d, kCTFontSizeAttribute, dnum(size));
-    put(d, kCTFontTraitsAttribute, make_traits(0));
+    put(d, kCTFontTraitsAttribute, traits_of_name(name));
     return d;
 }
 /* the descriptor of a font carries its face, so that a font made from it draws the same glyphs */
@@ -424,6 +555,11 @@ static void describe(CFMutableDictionaryRef d, CFTypeRef font, CGFontRef face)
     put(d, kCTFontFamilyNameAttribute, copy_family(font));
     put(d, kCTFontStyleNameAttribute, copy_style(font));
     put(d, kCTFontTraitsAttribute, make_traits(face));
+    {
+        CFMutableDictionaryRef variation = variation_of(face);
+        if (CFDictionaryGetCount(variation)) CFDictionarySetValue(d, kVariationKey, variation);
+        CFRelease(variation);
+    }
 }
 static CFMutableDictionaryRef font_desc(CFTypeRef font)
 {
@@ -432,6 +568,81 @@ static CFMutableDictionaryRef font_desc(CFTypeRef font)
     if (face) describe(d, font, face);
     return d;
 }
+/* START_CT_ASKED */
+/* the OS/2 weight the traits of the attributes ask for, 0 when they ask for none */
+static int asked_weight(CFDictionaryRef attrs)
+{
+    CFDictionaryRef t = CFDictionaryGetValue(attrs, kCTFontTraitsAttribute);
+    CFNumberRef n;
+    double w = 0;
+    int symbolic = 0, has, i, best = 3;
+    if (!isdict(t)) return 0;
+    n = CFDictionaryGetValue(t, kCTFontWeightTrait);
+    has = n && CFNumberGetValue(n, 6, &w);
+    if (has && w != 0) {
+        for (i = 0; i < 9; i++)
+            if (__builtin_fabs(weight_traits[i] - w) < __builtin_fabs(weight_traits[best] - w)) best = i;
+        return (best + 1) * 100;
+    }
+    n = CFDictionaryGetValue(t, kCTFontSymbolicTrait);
+    if (n && CFNumberGetValue(n, 3, &symbolic) && (symbolic & 2)) return 700;
+    /* weight 0 asks for regular, unless it came along with a name, which says more */
+    return has && !CFDictionaryGetValue(attrs, kCTFontNameAttribute) ? 400 : 0;
+}
+static CFDictionaryRef asked_variation(CFDictionaryRef attrs)
+{
+    CFDictionaryRef v = CFDictionaryGetValue(attrs, kVariationKey);
+    return v ? v : CFDictionaryGetValue(attrs, kAppKitVariationKey);
+}
+/* The face with what the attributes ask of it, owned: their variation dictionary {axis tag: value}, or else, when
+ * they name no face of their own, the weight of their traits. */
+static CGFontRef face_asked(CGFontRef face, CFDictionaryRef attrs, int weight_too)
+{
+    CFDictionaryRef variation = asked_variation(attrs);
+    int weight;
+    if (isdict(variation)) {
+        const void *keys[32], *values[32];
+        unsigned tags[32];
+        double coords[32];
+        CFIndex i, count = CFDictionaryGetCount(variation);
+        unsigned long n = 0;
+        if (count > 0 && count <= 32) {
+            CFDictionaryGetKeysAndValues(variation, keys, values);
+            for (i = 0; i < count; i++) {
+                long long tag;
+                if (CFGetTypeID(keys[i]) != CFNumberGetTypeID() || CFGetTypeID(values[i]) != CFNumberGetTypeID()
+                    || !CFNumberGetValue(keys[i], 4 /* kCFNumberSInt64Type */, &tag)) continue;
+                if (!CFNumberGetValue(values[i], 6, &coords[n])) continue;
+                tags[n++] = (unsigned)tag;
+            }
+        }
+        return vary(face, tags, coords, n);
+    }
+    if (weight_too && (weight = asked_weight(attrs)) > 0) return at_weight(face, weight);
+    return face ? CFRetain(face) : 0;
+}
+/* gives the font another face; takes the face over */
+static CFMutableDictionaryRef with_face(CFMutableDictionaryRef font, CGFontRef face)
+{
+    CGFontRef old = CFDictionaryGetValue(font, kFontFace);
+    if (face && face != old) {
+        CFMutableDictionaryRef f = face_font(face, font_size(font));
+        CFRelease(font);
+        font = f;
+    }
+    if (face) CFRelease(face);
+    return font;
+}
+/* the font with what the attributes ask of it: a face they carry, then variations and weight; takes the font over */
+static CFMutableDictionaryRef asked_font(CFMutableDictionaryRef font, CFTypeRef attrs)
+{
+    CGFontRef face;
+    if (!isdict(attrs)) return font;
+    face = CFDictionaryGetValue(attrs, kFontFace);
+    if (face) font = with_face(font, CFRetain(face));
+    return with_face(font, face_asked(CFDictionaryGetValue(font, kFontFace), attrs, !face));
+}
+/* END_CT_ASKED */
 /* START_CT_MATCH */
 /* a descriptor of an installed face: the asked attributes with the names and traits of the face; takes the face over */
 static CFMutableDictionaryRef resolved_desc(CFDictionaryRef asked, CGFontRef face)
@@ -448,17 +659,44 @@ static CFTypeRef matching_desc(CFTypeRef desc)
 {
     CFStringRef name, family;
     CGFontRef face;
-    init();
     if (!isdict(desc)) return make_desc(0, 0);
-    if (CFDictionaryGetValue(desc, kFontFace)) return CFRetain(desc);   /* a concrete face already */
+    face = CFDictionaryGetValue(desc, kFontFace);
+    if (face) {   /* a concrete face already; a variation asked of it moves it */
+        if (!asked_variation(desc)) return CFRetain(desc);
+        return resolved_desc(desc, face_asked(face, desc, 0));
+    }
     name = CFDictionaryGetValue(desc, kCTFontNameAttribute);
     if (!name) name = CFDictionaryGetValue(desc, kCTFontDisplayNameAttribute);
     family = CFDictionaryGetValue(desc, kCTFontFamilyNameAttribute);
     /* only traits or a size: the default face */
     face = name ? face_named(name, 0) : family ? face_named(family, 1) : open_face(default_name());
+    if (face) {
+        CGFontRef asked = face_asked(face, desc, 1);
+        CFRelease(face);
+        face = asked;
+    }
     return face ? resolved_desc(desc, face) : 0;
 }
 /* END_CT_MATCH */
+/* START_CT_FAMILY */
+/* The descriptors of the family of a face: one per weight of a variable font, else the face itself. A caller picks the
+ * weight it wants among them. Takes the face over. */
+static CFArrayRef family_descs(CGFontRef face)
+{
+    const void *v[9];
+    double lo, hi;
+    int w, n = 0, i;
+    CFArrayRef a;
+    if (wght_range(face, &lo, &hi))
+        for (w = 100; w <= 900; w += 100)
+            if (w >= lo && w <= hi) v[n++] = resolved_desc(0, at_weight(face, w));
+    if (!n) v[n++] = resolved_desc(0, CFRetain(face));
+    CFRelease(face);
+    a = CFArrayCreate(0, v, n, kCFTypeArrayCallBacks);
+    for (i = 0; i < n; i++) CFRelease(v[i]);
+    return a;
+}
+/* END_CT_FAMILY */
 static CFArrayRef empty_array(void) { return CFArrayCreate(0, 0, 0, kCFTypeArrayCallBacks); }
 static CFArrayRef one_array(CFTypeRef o) { const void *v[1]; v[0] = o; return CFArrayCreate(0, v, 1, kCFTypeArrayCallBacks); }
 /* an array of one object that the caller owns */
@@ -480,7 +718,6 @@ CFTypeRef CTFontCreateWithFontDescriptor(CFTypeRef desc, CGFloat size, const voi
     CFNumberRef sz = 0;
     CGFontRef face = 0;
     double v = 0;
-    init();
     if (isdict(desc)) {
         face = CFDictionaryGetValue(desc, kFontFace);
         n = CFDictionaryGetValue(desc, kCTFontNameAttribute);
@@ -488,24 +725,41 @@ CFTypeRef CTFontCreateWithFontDescriptor(CFTypeRef desc, CGFloat size, const voi
         sz = CFDictionaryGetValue(desc, kCTFontSizeAttribute);
     }
     if (size <= 0 && sz) CFNumberGetValue(sz, 6, &v); else v = size;
-    return face ? face_font(face, v) : make_font(n, v);
+    if (face) return with_face(face_font(face, v), face_asked(face, desc, 0));
+    return asked_font(make_font(n, v), desc);
 }
 CFTypeRef CTFontCreateUIFontForLanguage(int uiType, CGFloat size, CFStringRef language)
 {
-    return make_font(0, size > 0 ? size : 13.0);
+    CFMutableDictionaryRef f = make_font(0, size > 0 ? size : 13.0);
+    /* the bold ones: EmphasizedSystem, SmallEmphasizedSystem, MiniEmphasizedSystem, WindowTitle, AlertHeader,
+     * EmphasizedSystemDetail */
+    if (uiType == 3 || uiType == 5 || uiType == 7 || uiType == 15 || uiType == 18 || uiType == 20)
+        f = with_face(f, at_weight(CFDictionaryGetValue(f, kFontFace), 700));
+    return f;
 }
 CFTypeRef CTFontCreateWithGraphicsFont(CFTypeRef gfont, CGFloat size, const void *matrix, CFTypeRef attrs)
 {
-    return gfont ? face_font(gfont, size) : make_font(0, size > 0 ? size : 12.0);
+    CFMutableDictionaryRef f = gfont ? face_font(gfont, size) : make_font(0, size > 0 ? size : 12.0);
+    if (isdict(attrs)) f = with_face(f, face_asked(CFDictionaryGetValue(f, kFontFace), attrs, 0));
+    return f;
 }
 CFTypeRef CTFontCreateCopyWithAttributes(CFTypeRef font, CGFloat size, const void *matrix, CFTypeRef attrs)
 {
-    return copy_font(font, size);
+    return asked_font(copy_font(font, size), attrs);
 }
+/* START_CT_SYMBOLIC_COPY */
+/* Bold is a weight of the wght axis. There is no italic face to turn to: the copy stays, never NULL, and the caller
+ * sees from its traits that it has to slant it itself. */
 CFTypeRef CTFontCreateCopyWithSymbolicTraits(CFTypeRef font, CGFloat size, const void *matrix, unsigned traits, unsigned mask)
 {
-    return copy_font(font, size);
+    CFMutableDictionaryRef f = copy_font(font, size);
+    CGFontRef face = CFDictionaryGetValue(f, kFontFace);
+    FaceTraits now;
+    if ((mask & 2) && face_traits(face, &now) && !(traits & 2) != !(now.weight >= 600))
+        f = with_face(f, at_weight(face, traits & 2 ? 700 : 400));
+    return f;
 }
+/* END_CT_SYMBOLIC_COPY */
 CFTypeRef CTFontCreateForString(CFTypeRef font, CFStringRef str, CFRange range)
 {
     return copy_font(font, 0);
@@ -649,7 +903,7 @@ const void *CTFontCopyCharacterSet(CFTypeRef font)
 }
 /* END_CT_CHARSET */
 CFArrayRef CTFontCopyDefaultCascadeListForLanguages(CFTypeRef font, CFArrayRef languages) { return empty_array(); }
-CFDictionaryRef CTFontCopyVariation(CFTypeRef font) { return newdict(); }   /* the face is at its default instance */
+CFDictionaryRef CTFontCopyVariation(CFTypeRef font) { return variation_of(face_of(font)); }
 CFArrayRef CTFontCopyVariationAxes(CFTypeRef font)
 {
     CGFontRef face = face_of(font);
@@ -838,7 +1092,15 @@ CFTypeRef CTFontDescriptorCreateMatchingFontDescriptor(CFTypeRef desc, CFTypeRef
 }
 CFArrayRef CTFontDescriptorCreateMatchingFontDescriptors(CFTypeRef desc, CFTypeRef mandatory)
 {
-    CFTypeRef match = matching_desc(desc);
+    CFTypeRef match;
+    /* a family and nothing that picks one of its faces: all of them */
+    if (isdict(desc) && !CFDictionaryGetValue(desc, kFontFace) && !CFDictionaryGetValue(desc, kCTFontNameAttribute)
+        && !CFDictionaryGetValue(desc, kCTFontDisplayNameAttribute) && !asked_variation(desc)
+        && CFDictionaryGetValue(desc, kCTFontFamilyNameAttribute) && !asked_weight(desc)) {
+        CGFontRef face = face_named(CFDictionaryGetValue(desc, kCTFontFamilyNameAttribute), 1);
+        return face ? family_descs(face) : 0;
+    }
+    match = matching_desc(desc);
     return match ? array_of(match) : 0;
 }
 Boolean CTFontDescriptorIsSystemUIFont(CFTypeRef desc) { return 0; }
@@ -864,7 +1126,7 @@ CFTypeRef CTFontManagerCreateFontDescriptorFromData(CFTypeRef data)
 static CFArrayRef all_descriptors(void)
 {
     CGFontRef face = open_face(default_name());
-    return array_of(face ? resolved_desc(0, face) : make_desc(0, 0));
+    return face ? family_descs(face) : array_of(make_desc(0, 0));
 }
 CFTypeRef CTFontCollectionCreateFromAvailableFonts(CFTypeRef options) { return all_descriptors(); }
 CFArrayRef CTFontCollectionCreateMatchingFontDescriptors(CFTypeRef collection)
@@ -875,7 +1137,7 @@ CFArrayRef CTFontCollectionCreateMatchingFontDescriptorsForFamily(CFTypeRef coll
 {
     /* no such family: NULL, and the caller goes on to the next one of its list */
     CGFontRef face = face_named(family, 1);
-    return face ? array_of(resolved_desc(0, face)) : 0;
+    return face ? family_descs(face) : 0;
 }
 CFArrayRef CTFontManagerCopyAvailableFontFamilyNames(void)
 {
