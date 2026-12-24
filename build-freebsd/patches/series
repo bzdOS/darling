@@ -1018,3 +1018,5 @@ xnu xnu-emulation-psynch-errors.patch
 # darlingserver-psynch-errors.patch: the error of a psynch wait is sent as XNU has it. Goes with
 # xnu-emulation-psynch-errors.patch. Checked by psynch-timeout-probe.
 darlingserver darlingserver-psynch-errors.patch
+# the audit token: a pid version per fork and exec, real ids and the security token follow a change of user
+darlingserver darlingserver-audit-token.patch

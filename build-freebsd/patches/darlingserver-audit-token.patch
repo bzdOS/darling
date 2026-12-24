@@ -1,0 +1,38 @@
+diff --git a/duct-tape/src/task.c b/duct-tape/src/task.c
+--- a/duct-tape/src/task.c
++++ b/duct-tape/src/task.c
+@@ -119,6 +119,16 @@
+ 
+ 	task->xnu_task.audit_token.val[5] = task->saved_pid;
+ 
++	// XNU gives a process a new pid version at fork and at exec, so that a token taken before either
++	// does not name what the pid stands for afterwards. Both make a task here. Only the kernel task,
++	// whose pid is 0, keeps version 0.
++	if (nsid != 0) {
++		static uint32_t last_pid_version;
++		task->xnu_task.audit_token.val[7] = __atomic_add_fetch(&last_pid_version, 1, __ATOMIC_RELAXED);
++		// the kernel's security token, which a task without a parent starts from, names group 1
++		task->xnu_task.sec_token.val[1] = task->xnu_task.audit_token.val[2];
++	}
++
+ 	if (architecture == dserver_rpc_architecture_x86_64 || architecture == dserver_rpc_architecture_arm64) {
+ 		task_set_64Bit_addr(&task->xnu_task);
+ 		task_set_64Bit_data(&task->xnu_task);
+@@ -176,11 +186,17 @@
+ 	if (old_gid) {
+ 		*old_gid = task->xnu_task.audit_token.val[2];
+ 	}
++	// the guest has one user id and one group id: the effective and the real words of the audit token
++	// and the security token all say the same
+ 	if (new_uid >= 0) {
+ 		task->xnu_task.audit_token.val[1] = new_uid;
++		task->xnu_task.audit_token.val[3] = new_uid;
++		task->xnu_task.sec_token.val[0] = new_uid;
+ 	}
+ 	if (new_gid >= 0) {
+ 		task->xnu_task.audit_token.val[2] = new_gid;
++		task->xnu_task.audit_token.val[4] = new_gid;
++		task->xnu_task.sec_token.val[1] = new_gid;
+ 	}
+ 	task_unlock(&task->xnu_task);
+ };
