@@ -980,3 +980,6 @@ xnu xnu-open-flags.patch
 # xnu-emulation-csops.patch: csops(2) reads the code signature of the program from its file; it called every program valid
 # and gave an empty blob, and a call without a buffer was a fault. Checked by csops-signature-probe.
 xnu xnu-emulation-csops.patch
+# xnu-emulation-spawn-new-program.patch: posix_spawn returns when the child is the new program; the path and the
+# signature of the child could be those of the caller for a moment. Checked by proc-info-probe and csops-signature-probe.
+xnu xnu-emulation-spawn-new-program.patch

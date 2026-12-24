@@ -1,0 +1,39 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h
+@@ -15,6 +15,7 @@
+ #define DARLING_PROC_PEERPID 0x103 // int32 pid at the other end of the local socket `arg`; no `pid`
+ #define DARLING_PROC_SIGWATCH 0x104 // a queue counting the sends of (Linux) signal `arg`: its descriptor; no `pid`
+ #define DARLING_PROC_SIGCOUNT 0x105 // int32 sends since the last call, of the queue `arg`; no `pid`
++#define DARLING_PROC_EXEC_DONE 0x106 // returns when the exec `pid` is in is over; no buffer
+ 
+ struct darling_proc_id {
+ 	int32_t pid, ppid, pgid, sid, zombie;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
+@@ -37,6 +37,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getpid.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/setpgid.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/setsid.h>
++#include <darling/emulation/xnu_syscall/bsd/helper/misc/sysctl_proc.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/fileport_makefd.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/signal/sigprocmask.h>
+ #include <darling/emulation/other/mach/lkm.h>
+@@ -973,8 +974,14 @@
+ 			while (LINUX_SYSCALL(__NR_wait4, my_pid, NULL, 0, NULL) == -EINTR)
+ 				;
+ 		}
+-		else if (pid != NULL)
+-			*pid = my_pid;
++		else
++		{
++			// the pipe closes a moment before the child has the path and the arguments of the new program, and the
++			// caller may ask for them at once
++			darling_proc_call(DARLING_PROC_EXEC_DONE, my_pid, 0, NULL, 0);
++			if (pid != NULL)
++				*pid = my_pid;
++		}
+ 	}
+ 
+ 	return ret;

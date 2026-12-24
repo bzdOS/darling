@@ -28,6 +28,7 @@
 #define DARLING_PROC_PEERPID 0x103 /* int32 pid at the other end of the local socket arg, for LOCAL_PEERPID */
 #define DARLING_PROC_SIGWATCH 0x104 /* a queue counting the sends of guest signal arg to this process: its descriptor */
 #define DARLING_PROC_SIGCOUNT 0x105 /* int32 sends since the last call, of the queue arg */
+#define DARLING_PROC_EXEC_DONE 0x106 /* returns when the exec pid is in is over */
 
 /* proc_pidinfo flavors, Darwin's numbers */
 #define DARWIN_PROC_PIDLISTFDS                1
@@ -257,22 +258,24 @@ mldr_proc_kinfo(int pid, struct kinfo_proc *kp)
     return len < sizeof(*kp) ? -ESRCH : 0;
 }
 
-/* START_PROC_ARGV_AFTER_EXEC
- * An exec of the host closes the close-on-exec descriptors before it puts the new arguments in place. The parent of a
- * posix_spawn() waits for that close, so it could still read the arguments, and with them the path and the name, of
- * the program the child was forked from. P_INEXEC goes in the same locked step that brings the new arguments.
+/* START_PROC_EXEC_DONE
+ * purpose: DARLING_PROC_EXEC_DONE, for the parent in posix_spawn(), whose child has passed the point of no return: be
+ *   done when it is the new program, as in XNU.
+ * An exec of the host closes the close-on-exec descriptors, which is what the parent sees, before it puts the new
+ * arguments in place, and the path and the name of a process of the guest come from its arguments. P_INEXEC goes in
+ * the same locked step that brings them. The end of the process ends the wait as well.
  */
 static long
-mldr_proc_argv(int pid, void *old, size_t *len)
+mldr_proc_exec_done(int pid)
 {
     const struct timespec moment = { 0, 20000 };
     struct kinfo_proc kp;
 
     while (mldr_proc_kinfo(pid, &kp) == 0 && (kp.ki_flag & P_INEXEC) != 0)
         freebsd_raw_syscall(SYS_nanosleep, (long)&moment, 0, 0, 0, 0, 0);
-    return mldr_proc_sysctl(KERN_PROC_ARGS, pid, old, len);
+    return 0;
 }
-/* END_PROC_ARGV_AFTER_EXEC */
+/* END_PROC_EXEC_DONE */
 
 /*
  * An exec of the guest starts mldr as "<path of mldr>!<host path of the executable>", followed by the guest's argv. The
@@ -318,7 +321,7 @@ mldr_proc_name(const struct kinfo_proc *kp, char *out, size_t outsize)
 
     if (p >= 0) {
         size_t len = size - 1; /* the mapping is zeroed, so the string always ends */
-        long r = mldr_proc_argv(kp->ki_pid, (void *)p, &len);
+        long r = mldr_proc_sysctl(KERN_PROC_ARGS, kp->ki_pid, (void *)p, &len);
         if ((r >= 0 || r == -ENOMEM) && len > 0 && *(const char *)p != '\0') {
             const char *argv;
             const char *path = mldr_proc_host_path((const char *)p, len, &argv);
@@ -804,7 +807,7 @@ mldr_proc_args(int pid, void *buffer, long size)
 
     char *raw = (char *)p;
     size_t len = room - 1;
-    long r = mldr_proc_argv(pid, raw, &len);
+    long r = mldr_proc_sysctl(KERN_PROC_ARGS, pid, raw, &len);
     if (r >= 0 || r == -ENOMEM) {
         if (len == 0) {
             r = -EINVAL; /* a zombie has none */
@@ -873,6 +876,8 @@ mldr_darling_proc_host(long what, int pid, uint64_t arg, void *buffer, long size
         return -ESRCH;
     if (size < 0)
         size = 0;
+    if (what == DARLING_PROC_EXEC_DONE)
+        return mldr_proc_exec_done(pid);
     if (what == DARLING_PROC_ARGS)
         return mldr_proc_args(pid, buffer, size);
     if (what == DARWIN_PROC_PIDLISTFDS && buffer == NULL)
