@@ -131,10 +131,6 @@ int main(int argc, char** argv, char** envp)
 	void** sp;
 	int pushCount = 0;
 	char *filename, *p = NULL;
-	size_t arg_strings_total_size_after = 0;
-	char* orig_argv0 = NULL;
-	size_t orig_argv0_len = 0;
-	const char* orig_argv1 = NULL;
 
 	mldr_load_results.kernfd = -1;
 	mldr_load_results.argc = argc;
@@ -204,6 +200,26 @@ int main(int argc, char** argv, char** envp)
 #endif
 
 	// adjust argv (remove mldr's argv[0])
+#ifdef DARLING_FREEBSD
+	/* START_MLDR_GUEST_ARGV */
+	// The host kernel keeps a short argument list from exec and reads a longer one from this memory. It stays as exec
+	// gave it, mldr with the path of the executable in front of the guest's arguments, so that either tells the path.
+	// The guest gets a list of its own.
+	mldr_load_results.argc = argc - 1;
+	mldr_load_results.argv = malloc(argc * sizeof(*argv));
+	if (mldr_load_results.argv == NULL)
+	{
+		fprintf(stderr, "mldr: no memory for the arguments\n");
+		return 1;
+	}
+	memcpy(mldr_load_results.argv, argv + 1, argc * sizeof(*argv));
+	/* END_MLDR_GUEST_ARGV */
+#else
+	size_t arg_strings_total_size_after = 0;
+	char* orig_argv0 = NULL;
+	size_t orig_argv0_len = 0;
+	const char* orig_argv1 = NULL;
+
 	// NOTE: this code assumes that the current argv array points to contiguous strings.
 	//       this is not necessarily true, although AFAIK this is always true on Linux.
 	// also note: we do it this way (moving the string contents in addition to the pointers)
@@ -226,6 +242,7 @@ int main(int argc, char** argv, char** envp)
 	if (arg_strings_total_size_after > 0)
 		memmove(orig_argv0, orig_argv1, arg_strings_total_size_after);
 	memset(orig_argv0 + arg_strings_total_size_after, 0, orig_argv0_len);
+#endif // DARLING_FREEBSD
 
 	if (p == NULL) {
 		vchroot_unexpand_interpreter(&mldr_load_results);

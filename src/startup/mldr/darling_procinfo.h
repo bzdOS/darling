@@ -287,8 +287,8 @@ mldr_proc_root_prefix(const char *path)
 }
 
 /*
- * ki_comm is "mldr" for every guest process, so the name comes from the arguments: the host path where the kernel kept
- * them from exec, the guest's argv where they are long and it reads them from the process.
+ * ki_comm is "mldr" for every guest process, so the name comes from the arguments: the host path behind mldr, which
+ * stays in front of the guest's argv whatever their length.
  */
 static void
 mldr_proc_name(const struct kinfo_proc *kp, char *out, size_t outsize)
@@ -676,16 +676,26 @@ mldr_proc_args(int pid, void *buffer, long size)
             const char *path = mldr_proc_host_path(raw, len, &argv);
             struct mldr_proc_args head = { 0, path != NULL };
 
+            /* START_PROC_ARGS_ARGV0 */
+            /* "mldr <path>": the path is argv[0] as well, and the guest got it under its own name for it */
+            const char *front = "";
             if (path == NULL)
                 path = raw;
-            else if (path == argv)
-                argv += mldr_proc_root_prefix(argv);
+            else if (path == argv) {
+                const size_t root_len = mldr_proc_root_prefix(argv);
+                if (root_len > 0)
+                    argv += root_len;
+                else if (mldr_load_results.root_path != NULL)
+                    front = SYSTEM_ROOT;
+            }
+            /* END_PROC_ARGS_ARGV0 */
             for (const char *s = argv; s < raw + len; s += strlen(s) + 1)
                 head.argc++;
 
             size_t path_len = strlen(path) + 1;
+            size_t front_len = strlen(front);
             size_t argv_len = (size_t)(raw + len - argv);
-            r = (long)(sizeof(head) + path_len + 1 + argv_len);
+            r = (long)(sizeof(head) + path_len + 1 + front_len + argv_len);
             if (buffer != NULL) {
                 if (size < r) {
                     r = -ENOMEM;
@@ -694,7 +704,8 @@ mldr_proc_args(int pid, void *buffer, long size)
                     memcpy(to, &head, sizeof(head));
                     memcpy(to + sizeof(head), path, path_len);
                     to[sizeof(head) + path_len] = '\0';
-                    memcpy(to + sizeof(head) + path_len + 1, argv, argv_len);
+                    memcpy(to + sizeof(head) + path_len + 1, front, front_len);
+                    memcpy(to + sizeof(head) + path_len + 1 + front_len, argv, argv_len);
                 }
             }
         }
