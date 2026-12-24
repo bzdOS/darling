@@ -998,3 +998,6 @@ cocotron cocotron-appkit-window-coordinates.patch
 # cocotron-appkit-window-compositor-size.patch: a window follows the size and the full screen state of xdg_toplevel
 # configure, and asks the compositor for full screen. Checked by window-compositor-size-probe.
 cocotron cocotron-appkit-window-compositor-size.patch
+# cocotron-appkit-spell-language.patch: the spell checker keeps one list of preferred languages and sets only a language it
+# has. Checked by appkit-spell-language-probe.
+cocotron cocotron-appkit-spell-language.patch

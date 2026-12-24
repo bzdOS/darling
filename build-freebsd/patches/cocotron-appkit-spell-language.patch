@@ -1,0 +1,32 @@
+diff --git a/AppKit/NSSpellChecker.m b/AppKit/NSSpellChecker.m
+index 4089d14..81475fa 100644
+--- a/AppKit/NSSpellChecker.m
++++ b/AppKit/NSSpellChecker.m
+@@ -112,15 +112,16 @@ static NSSpellChecker *shared = nil;
+ - (NSArray *) userPreferredLanguages {
+     static NSMutableArray *userPreferredLanguages = nil;
+     if (userPreferredLanguages == nil) {
+-        NSMutableArray *userPreferredLanguages = [[NSMutableArray alloc] init];
++        NSMutableArray *languages = [[NSMutableArray alloc] init];
+         NSArray *availableLanguages = [self availableLanguages];
+         NSArray *allPreferredLanguages = [NSLocale preferredLanguages];
+ 
+         for (NSString *language in allPreferredLanguages) {
+             if ([availableLanguages containsObject: language]) {
+-                [userPreferredLanguages addObject: language];
++                [languages addObject: language];
+             }
+         }
++        userPreferredLanguages = languages;
+     }
+     return userPreferredLanguages;
+ }
+@@ -139,7 +140,7 @@ static NSSpellChecker *shared = nil;
+ 
+ - (BOOL) setLanguage: (NSString *) language {
+     BOOL inPopup = [[self availableLanguages] containsObject: language];
+-    if ([[self userPreferredLanguages] containsObject: language]) {
++    if (inPopup) {
+         [_language autorelease];
+         _language = [language copy];
+     }
