@@ -1,0 +1,209 @@
+diff --git a/src/common/kevent.c b/src/common/kevent.c
+index 60f0b6c..f19c722 100644
+--- a/src/common/kevent.c
++++ b/src/common/kevent.c
+@@ -444,50 +444,57 @@ kevent64_impl(int kqfd, const struct kevent64_s *changelist, int nchanges,
+                 + (sec * 1000000000ULL + ts->tv_nsec) * timebase.denom / timebase.numer;
+         }
+         /* END_WAIT_DEADLINE */
+-again:
+-        rv = kqops.kevent_wait(kq, nevents, ts);
+-        dbg_printf("kqops.kevent_wait returned %d", rv);
+-
+-        kqueue_lock(kq);
+-        /* START_WAIT_CLOSED */
+-        // the last descriptor went away meanwhile: the knotes are gone with it, nothing is left to report
+-        int closed = kq->kq_closed;
+-        if (!closed && fastpath(rv > 0)) {
+-            rv = kqops.kevent_copyout(kq, rv, eventlist, nevents);
+-            ret += rv;
+-        }
++        /* START_WAIT_HARVEST */
++        // Events are taken from the queue under its lock only. A wait which took them by itself would carry knote
++        // pointers across the unlocked time, and another waiter of this queue deletes and frees a knote right there.
++        // So the wait only says that there is something, and what is taken may still be nothing: the other
++        // waiter was first, or all of it was dropped. Then the call waits for the rest of its time.
++        for (;;) {
++            kqueue_lock(kq);
++            /* START_WAIT_CLOSED */
++            // the last descriptor went away meanwhile: the knotes are gone with it, nothing is left to report
++            int closed = kq->kq_closed;
++            if (!closed && fastpath(rv >= 0))
++                rv = kqops.kevent_copyout(kq, 0, eventlist, nevents);
++
++            kqueue_cleanup(kq);
++            kqueue_unlock(kq);
++
++            if (closed) {
++                errno = EBADF;
++                rv = -1;
++                goto out;
++            }
++            /* END_WAIT_CLOSED */
+ 
+-        kqueue_cleanup(kq);
+-        kqueue_unlock(kq);
++            if (rv != 0)
++                break;
+ 
+-        if (closed) {
+-            errno = EBADF;
+-            rv = (ret > 0) ? 0 : -1;
+-            goto out;
+-        }
+-        /* END_WAIT_CLOSED */
+-
+-        if (rv == 0) {
+-            /* Timeout reached */
+-            /* Avoid returning 0 when waiting indefinitely in case of spurious wakeups */
+-            if (ts == NULL)
+-                goto again;
+             /* START_WAIT_REST */
+-            uint64_t now = (deadline != 0) ? mach_absolute_time() : 0;
++            if (ts != NULL) {
++                uint64_t now = (deadline != 0) ? mach_absolute_time() : 0;
++
++                if (now >= deadline)
++                    break;
+ 
+-            if (now < deadline) {
+                 uint64_t left = (deadline - now) * timebase.numer / timebase.denom;
+ 
+                 rest.tv_sec = left / 1000000000ULL;
+                 rest.tv_nsec = left % 1000000000ULL;
+                 ts = &rest;
+-                goto again;
+             }
+             /* END_WAIT_REST */
+-        } else {
++
++            rv = kqops.kevent_wait(kq, nevents, ts);
++            dbg_printf("kqops.kevent_wait returned %d", rv);
++        }
++        /* END_WAIT_HARVEST */
++
++        if (rv < 0) {
+             dbg_printf("(%u) kevent_wait failed", myid);
+             goto out;
+         }
++        ret += rv;
+     }
+ 
+ #ifndef NDEBUG
+diff --git a/src/linux/platform.c b/src/linux/platform.c
+index a022aa9..a085af3 100644
+--- a/src/linux/platform.c
++++ b/src/linux/platform.c
+@@ -21,11 +21,13 @@
+ #include <stdio.h>
+ #include <unistd.h>
+ #include <errno.h>
++#include <poll.h>
++
++extern int poll_nocancel(struct pollfd *, nfds_t, int) __asm__("_poll$NOCANCEL" __DARWIN_SUF_UNIX03);
+ #include "../common/private.h"
+ 
+ /*
+- * Per-thread epoll event buffer used to ferry data between
+- * kevent_wait() and kevent_copyout().
++ * Per-thread buffer for the epoll events which kevent_copyout() takes.
+  */
+ //static __thread struct epoll_event epevt[MAX_KEVENT];
+ static pthread_key_t epevt_key;
+@@ -200,28 +202,24 @@ static struct epoll_event* epevt_get()
+ 	return epevt;
+ }
+ 
++/** @return 0 when the time is over, >0 when there may be something for kevent_copyout() to take */
+ int
+ linux_kevent_wait(
+         struct kqueue *kq, 
+-        int nevents,
++        int nevents UNUSED,
+         const struct timespec *ts)
+ {
++    struct pollfd fds;
+     int timeout, nret;
+-	struct epoll_event* epevt;
+ 
+     /* START_WAIT_TIMEOUT */
+     /* Use a high-resolution syscall if the timeout value is less than one millisecond.  */
+     // pselect() cannot watch a descriptor from FD_SETSIZE on: its fd_set ends there
+     if (ts != NULL && ts->tv_sec == 0 && ts->tv_nsec > 0 && ts->tv_nsec < 1000000
+             && kqueue_epfd(kq) < FD_SETSIZE) {
+-        nret = linux_kevent_wait_hires(kq, ts);
+-        if (nret <= 0)
+-            return (nret);
+-
+-        /* epoll_wait() should have ready events */
+-        timeout = 0;
++        return (linux_kevent_wait_hires(kq, ts));
+     } else {
+-        /* Convert timeout to the format used by epoll_wait() */
++        /* Convert timeout to the format used by poll() */
+         if (ts == NULL) 
+             timeout = -1;
+         else if (ts->tv_sec >= INT_MAX / 1000)
+@@ -231,34 +229,49 @@ linux_kevent_wait(
+     }
+     /* END_WAIT_TIMEOUT */
+ 
+-	epevt = epevt_get();
++    /* START_WAIT_POLL */
++    // poll() leaves the events where they are, epoll_wait() would take them
++    fds.fd = kqueue_epfd(kq);
++    fds.events = POLLIN;
+     dbg_puts("waiting for events");
+-restart:
+-    nret = epoll_wait(kqueue_epfd(kq), &epevt[0], nevents, timeout);
++    nret = poll_nocancel(&fds, 1, timeout);
+     if (nret < 0) {
+-        if (errno == EINTR) // only happens when ptrace() is called
+-           goto restart;
+-        dbg_perror("epoll_wait");
++        if (errno == EINTR) // only happens when ptrace() is called: the caller waits for the rest of its time
++            return (1);
++        dbg_perror("poll");
+         return (-1);
+     }
++    /* END_WAIT_POLL */
+ 
+     return (nret);
+ }
+ 
+ int
+-linux_kevent_copyout(struct kqueue *kq, int nready,
+-        struct kevent64_s *eventlist, int nevents UNUSED)
++linux_kevent_copyout(struct kqueue *kq, int nready UNUSED,
++        struct kevent64_s *eventlist, int nevents)
+ {
+-    struct epoll_event *ev;
++    struct epoll_event *ev, *epevt;
+     struct filter *filt;
+     struct knote *kn;
+-    int i, nret, rv;
++    int i, nret, rv, ready;
+     int error = 0;
+     struct kevent64_s* event;
+ 
+-    nret = nready;
+-    for (i = 0; i < nready; i++) {
+-        ev = &epevt_get()[i];
++    /* START_COPYOUT_TAKE */
++    // the queue is locked from here to the end: a knote named by a taken event is not freed under it
++    epevt = epevt_get();
++    ready = epoll_wait(kqueue_epfd(kq), epevt, nevents, 0);
++    if (ready < 0) {
++        if (errno == EINTR)
++            return (0);
++        dbg_perror("epoll_wait");
++        return (-1);
++    }
++    /* END_COPYOUT_TAKE */
++
++    nret = ready;
++    for (i = 0; i < ready; i++) {
++        ev = &epevt[i];
+         kn = (struct knote *) ev->data.ptr;
+         event = eventlist;
+         if (kn->kev.filter == 0) {

@@ -841,3 +841,4 @@ cocotron cocotron-appkit-window-resize-animation.patch
 cocotron cocotron-appkit-composite-only.patch
 libkqueue libkqueue-udata-key.patch
 libkqueue libkqueue-defer-delete.patch
+libkqueue libkqueue-take-under-lock.patch
