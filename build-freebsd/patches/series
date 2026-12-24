@@ -654,3 +654,6 @@ darlingserver darlingserver-region-named-shm.patch
 cocotron cocotron-wayland-window-remap.patch
 # cocotron-layer-walk-snapshot.patch: delegates changed the layer and view lists while they were walked.
 cocotron cocotron-layer-walk-snapshot.patch
+# cocotron-wayland-deminiaturize.patch: a window that stayed on screen counted as miniaturized for good.
+# Applies after cocotron-wayland-window-remap.patch.
+cocotron cocotron-wayland-deminiaturize.patch

@@ -1,0 +1,156 @@
+diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
+index a1d2b0fd8..8af70f388 100644
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -1969,10 +1969,16 @@ static BOOL _allowsAutomaticWindowTabbing;
+         NSLog(@"FRAME-TRACE display window %p miniaturized %d depth %d", self,
+               (int) [self isMiniaturized], (int) _flushDisabled);
+ 
+-    if (![self isVisible] || [self isMiniaturized] ||
+-        ![self viewsNeedDisplay]) {
++    // START_NSWINDOW_MINIATURIZED_DRAWING
++    // A backend whose window system may leave a miniaturized window on screen keeps it drawn.
++    BOOL offScreen = [self isMiniaturized] &&
++                     ![_platformWindow respondsToSelector:
++                                               @selector(drawsWhileMiniaturized)];
++
++    if (![self isVisible] || offScreen || ![self viewsNeedDisplay]) {
+         return;
+     }
++    // END_NSWINDOW_MINIATURIZED_DRAWING
+ 
+     // cleared before the views draw: one marked while they do must not be forgotten with this pass
+     [self setViewsNeedDisplay: NO];
+diff --git a/AppKit/Wayland.backend/WaylandDisplay.m b/AppKit/Wayland.backend/WaylandDisplay.m
+index eeb78ff9e..ff150acf3 100644
+--- a/AppKit/Wayland.backend/WaylandDisplay.m
++++ b/AppKit/Wayland.backend/WaylandDisplay.m
+@@ -257,6 +257,9 @@ static void _wayland_keyboard_enter(void *data, struct wl_keyboard *keyboard,
+      * explicitly (WaylandInput.h:182-183), so it must be remembered
+      * here across the enter/leave pair. */
+     self->_keyboardFocusSurface = surface;
++    /* START_WAYLAND_DEMINIATURIZE */
++    [[self windowForSurface: surface] compositorShowsWindow];
++    /* END_WAYLAND_DEMINIATURIZE */
+ }
+ 
+ static void _wayland_keyboard_leave(void *data, struct wl_keyboard *keyboard,
+diff --git a/AppKit/Wayland.backend/WaylandInput.m b/AppKit/Wayland.backend/WaylandInput.m
+index e810763f0..db057a173 100644
+--- a/AppKit/Wayland.backend/WaylandInput.m
++++ b/AppKit/Wayland.backend/WaylandInput.m
+@@ -388,6 +388,9 @@
+     NSPoint local = NSMakePoint((CGFloat) surfaceX, (CGFloat) surfaceY);
+     _lastMotionPos = [_currentPointerTarget transformPoint: local]; // WaylandWindow.h:97
+     _lastMotionTarget = _currentPointerTarget;
++    /* START_WAYLAND_DEMINIATURIZE */
++    [_currentPointerTarget compositorShowsWindow];
++    /* END_WAYLAND_DEMINIATURIZE */
+     // X11Display's EnterNotify handler (X11Display.m:1222-1229) only
+     // updates the "last known cursor position" bookkeeping and doesn't
+     // post an NSEvent (AppKit has no direct NSMouseEntered-from-window-
+@@ -489,6 +492,11 @@
+     if (_currentPointerTarget == nil)
+         return;
+ 
++    /* START_WAYLAND_DEMINIATURIZE */
++    if (pressed)
++        [_currentPointerTarget compositorShowsWindow];
++    /* END_WAYLAND_DEMINIATURIZE */
++
+     NSWindow *window = [_currentPointerTarget delegate];
+ 
+     // Double-click detection: same approach as X11Display
+diff --git a/AppKit/Wayland.backend/WaylandWindow.h b/AppKit/Wayland.backend/WaylandWindow.h
+index 91ae6034b..a99afbe46 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.h
++++ b/AppKit/Wayland.backend/WaylandWindow.h
+@@ -81,6 +81,9 @@ typedef enum {
+     BOOL _hasFrame;   // the context holds a finished frame
+     NSString *_title; // sent again on a remap: an unmap discards it
+ /* END_WAYLAND_SURFACE_STATE */
++/* START_WAYLAND_DEMINIATURIZE */
++    BOOL _activated; // as of the last xdg_toplevel.configure
++/* END_WAYLAND_DEMINIATURIZE */
+     BOOL _minimized;           // what AppKit asked for, see -isMiniaturized
+ 
+     WaylandShmBuffer _buffers[WAYLAND_WINDOW_BUFFER_COUNT];
+@@ -109,4 +112,9 @@ typedef enum {
+ - (BOOL) isOrderedOut;
+ /* END_WAYLAND_SURFACE_STATE */
+ 
++/* START_WAYLAND_DEMINIATURIZE */
++/* Activation, focus or input reached the window: it is not minimized, whatever was asked. */
++- (void) compositorShowsWindow;
++/* END_WAYLAND_DEMINIATURIZE */
++
+ @end
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index 172237335..4a05632cc 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -116,6 +116,9 @@ static const struct wl_buffer_listener _wayland_buffer_listener = {
+ - (void) _presentFrame;
+ - (void) _orderIn;
+ /* END_WAYLAND_SURFACE_STATE */
++/* START_WAYLAND_DEMINIATURIZE */
++- (void) _setActivated: (BOOL) activated;
++/* END_WAYLAND_DEMINIATURIZE */
+ - (BOOL) _resizeBuffer: (WaylandShmBuffer *) buf
+                   width: (int32_t) width
+                  height: (int32_t) height;
+@@ -143,9 +146,16 @@ static void _wayland_xdg_toplevel_configure(void *data,
+                                              struct xdg_toplevel *toplevel,
+                                              int32_t width, int32_t height,
+                                              struct wl_array *states) {
+-    (void) data;
+     (void) toplevel;
+-    (void) states;
++    /* START_WAYLAND_DEMINIATURIZE */
++    BOOL activated = NO;
++    const uint32_t *state;
++    wl_array_for_each(state, states) {
++        if (*state == XDG_TOPLEVEL_STATE_ACTIVATED)
++            activated = YES;
++    }
++    [(WaylandWindow *) data _setActivated: activated];
++    /* END_WAYLAND_DEMINIATURIZE */
+     /* width/height == 0 means "you choose" (the common case for a freshly
+      * mapped, non-resized toplevel) — Cocotron already knows the size it
+      * asked for via -initWithDelegate:, so there's nothing to resize to
+@@ -840,7 +850,8 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+ 
+ /* START_WAYLAND_MINIATURIZED */
+ /* xdg-shell takes a minimize request but neither reports the state nor undoes
+- * it (the compositor does): the window answers with what AppKit asked for. */
++ * it (the compositor does): the window answers with what AppKit asked for,
++ * until the compositor is seen showing it. */
+ - (BOOL) isMiniaturized {
+     return _minimized;
+ }
+@@ -850,6 +861,25 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+ }
+ /* END_WAYLAND_MINIATURIZED */
+ 
++/* START_WAYLAND_DEMINIATURIZE */
++- (void) compositorShowsWindow {
++    _minimized = NO;
++}
++
++/* Only the change counts: a compositor that ignores the minimize request leaves the window
++ * activated all along. */
++- (void) _setActivated: (BOOL) activated {
++    if (activated && !_activated)
++        [self compositorShowsWindow];
++    _activated = activated;
++}
++
++/* Such a compositor also keeps it on screen, so AppKit must go on drawing it. */
++- (BOOL) drawsWhileMiniaturized {
++    return YES;
++}
++/* END_WAYLAND_DEMINIATURIZE */
++
+ /* core Wayland has no per surface opacity */
+ - (void) setAlphaValue: (CGFloat) value {
+ }
