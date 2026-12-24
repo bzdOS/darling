@@ -3,10 +3,11 @@
  * START_AI_HEADER
  * MODULE: tests/src/syscall-size-width-probe.c
  * PURPOSE: a length above INT_MAX is EINVAL in read, write, pread, pwrite (and their $NOCANCEL forms) and readlinkat,
- *   not its low 32 bits; getdirentries64 does not take 4 GiB for none; an ioctl request with anything above the low 32
- *   bits is ENOTTY; gettimeofday fills the mach time it is given and leaves out any output that is null; the seconds of
- *   __semwait_signal do not wrap in 32 bits, neither past a deadline nor past 2^32. Nothing large is allocated: every
- *   long length is refused or met by a few bytes of data.
+ *   not its low 32 bits; getdirentries64 does not take 4 GiB for none, is EINVAL on a regular file and ENOTSUP on a
+ *   pipe; an ioctl request with anything above the low 32 bits is ENOTTY; gettimeofday fills the mach time it is given,
+ *   leaves out any output that is null and is EFAULT for one it cannot write, through the library and, on x86_64, by
+ *   the system call instruction itself; the seconds of __semwait_signal do not wrap in 32 bits, neither past a deadline
+ *   nor past 2^32. Nothing large is allocated: every long length is refused or met by a few bytes of data.
  * INTERFACE: no arguments. One line per failed check, then one verdict line, exit 0 or 3:
  *   PROBE-OK syscall-size-width: all checks
  *   PROBE-FAIL syscall-size-width: <n> of <m> checks
@@ -210,6 +211,17 @@ static void group_dirent(void) {
 	check(got > 0 || (got == -1 && errno == EFAULT), "getdirentries64 of 4 GiB is not of none", got);
 	close(fd);
 	rmdir(DIR_PATH);
+
+	/* what is not a directory is EINVAL, what is no file at all ENOTSUP */
+	int file = open(FILE_PATH, O_CREAT | O_TRUNC | O_RDWR, 0600), ends[2] = { -1, -1 };
+	check(file >= 0 && pipe(ends) == 0, "file and pipe to read as a directory", file);
+	errno = 0;
+	refused(raw_getdirentries64(file, buf, sizeof(buf), &position), EINVAL, "getdirentries64 of a regular file");
+	errno = 0;
+	refused(raw_getdirentries64(ends[0], buf, sizeof(buf), &position), ENOTSUP, "getdirentries64 of a pipe");
+	close(file);
+	close(ends[0]);
+	close(ends[1]);
 }
 /* END_GROUP_PATHS */
 
@@ -252,8 +264,36 @@ static void group_time(void) {
 	check(got == 0 && mach >= after, "gettimeofday of the mach time alone", got);
 	got = syscall(SYS_gettimeofday, NULL, NULL, NULL);
 	check(got == 0, "gettimeofday with nothing to fill", got);
+	/* what a two-argument caller leaves as the third */
+	errno = 0;
+	refused(syscall(SYS_gettimeofday, &tv, NULL, (void*)1), EFAULT, "gettimeofday of an unwritable mach time");
 }
 /* END_GROUP_TIME */
+
+/* START_GROUP_RAW_TIME */
+#if defined(__x86_64__)
+/* past the C library, as a program with its own system call instructions does it: errno comes back negated */
+static long raw_gettimeofday(struct timeval* tv, void* tz, uint64_t* mach)
+{
+	long ret = 0x2000000 | SYS_gettimeofday;
+	unsigned char failed;
+	__asm__ volatile("syscall\n\tsetc %1" : "+a"(ret), "=q"(failed), "+d"(mach) : "D"(tv), "S"(tz)
+		: "rcx", "r8", "r9", "r10", "r11", "cc", "memory");
+	return failed ? -ret : ret;
+}
+
+static void group_raw_time(void)
+{
+	struct timeval tv = { 0, 0 };
+	uint64_t mach = 0, before = mach_absolute_time();
+	long got = raw_gettimeofday(&tv, NULL, &mach);
+	uint64_t after = mach_absolute_time();
+	check(got == 0 && mach >= before && mach <= after, "raw gettimeofday mach time", (long)mach);
+	got = raw_gettimeofday(&tv, NULL, (uint64_t*)1);
+	check(got == -EFAULT, "raw gettimeofday of an unwritable mach time", got);
+}
+#endif
+/* END_GROUP_RAW_TIME */
 
 /* START_GROUP_SEMWAIT */
 static long semwait(semaphore_t sem, int relative, int64_t seconds) {
@@ -293,6 +333,9 @@ int main(void) {
 	run("getdirentries64", group_dirent);
 	run("ioctl", group_ioctl);
 	run("gettimeofday", group_time);
+#if defined(__x86_64__)
+	run("raw gettimeofday", group_raw_time);
+#endif
 	run("semwait", group_semwait);
 	unlink(FILE_PATH);
 
