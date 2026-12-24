@@ -8,8 +8,14 @@
  *   thread's stack or on that sigaltstack, then waits in an interruptible call, so that the other signals land on top
  *   of it. Its own signal must not: without SA_NODEFER it is blocked until the handler returns. The signals come in
  *   bursts: after each one the target must return to its own calls.
- * INTERFACE: env STORM_SECONDS (20) - how long to run. Prints one verdict line, exit 0 or 3:
- *   PROBE-OK guest-handler-stack-probe calls=<N> chld=<N> usr1=<N> usr2=<N> nested=<N>
+ *   Before that one thread measures what is left of the signal stack of the library after 2, 3 and 5 handlers
+ *   interrupted each other: the handlers of the application do not run there, so nesting must not eat it.
+ *   PROBE_CASE=nested-msg instead: the main thread waits in mach_msg, a handler without SA_ONSTACK waits in another
+ *   mach_msg on top of it, the reply of the first arrives and a second signal interrupts the handler. Both waits
+ *   have to get their message, with the second handler on the interrupted stack and on the sigaltstack.
+ * INTERFACE: env STORM_SECONDS (20) - how long to run; PROBE_CASE - nested-msg. Prints one verdict line, exit 0 or 3:
+ *   PROBE-OK guest-handler-stack-probe calls=<N> chld=<N> usr1=<N> usr2=<N> nested=<N> libstack_left=<2>/<3>/<5>
+ *   PROBE-OK guest-handler-stack-probe case=nested-msg rounds=2
  *   PROBE-FAIL guest-handler-stack-probe <what is wrong> ...
  * END_AI_HEADER
  */
@@ -24,6 +30,9 @@
 #include <pthread.h>
 #include <sys/select.h>
 #include <sys/time.h>
+#include <mach/mach.h>
+#include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
 
 #define NAME "guest-handler-stack-probe"
 #define ALT_SIZE (128 * 1024)
@@ -115,6 +124,240 @@ static void* target(void* unused) {
 }
 /* END_STACK_TARGET */
 
+/* START_LIBRARY_STACK_DEPTH */
+#define LIBRARY_PAINT 0xa5
+#define LIBRARY_LEFT_MIN (16 * 1024)
+
+struct linux_stack {
+	unsigned char* sp;
+	int flags;
+	size_t size;
+};
+typedef long (*linux_syscall_fn)(long, long, long, long, long, long, int);
+
+static volatile int level, levels, reached;
+static const int ladder[] = { SIGUSR1, SIGUSR2, SIGHUP, SIGINT, SIGTERM };
+static long library_left[3] = { -1, -1, -1 };
+
+/* the raw syscall stub of libsystem_kernel, as it is or with its syscall made a trap by the loader */
+static linux_syscall_fn find_linux_syscall(void) {
+	static const unsigned char head[] = { 0x8b, 0x44, 0x24, 0x08, 0x49, 0x89, 0xca, 0x0f };
+	uint32_t image;
+
+	for (image = 0; image < _dyld_image_count(); ++image) {
+		const char* name = _dyld_get_image_name(image);
+		unsigned long size = 0, at;
+		uint8_t* text;
+
+		if (name == NULL || strstr(name, "libsystem_kernel") == NULL) {
+			continue;
+		}
+		text = getsectiondata((const struct mach_header_64*)_dyld_get_image_header(image), "__TEXT", "__text", &size);
+		for (at = 0; text != NULL && at + sizeof(head) + 2 <= size; ++at) {
+			if (memcmp(text + at, head, sizeof(head)) == 0 && (text[at + 8] == 0x05 || text[at + 8] == 0x0b)
+			    && text[at + 9] == 0xc3) {
+				return (linux_syscall_fn)(uintptr_t)(text + at);
+			}
+		}
+	}
+	return NULL;
+}
+
+static void on_ladder(int number) {
+	int mine = ++level;
+	(void)number;
+
+	if (mine < levels) {
+		pthread_kill(pthread_self(), ladder[mine]);
+		while (reached < levels) {
+			usleep(100);
+		}
+	} else {
+		reached = mine;
+	}
+}
+
+static void* depth_thread(void* unused) {
+	static const int nests[] = { 2, 3, 5 };
+	linux_syscall_fn raw = find_linux_syscall();
+	struct linux_stack library = { 0 };
+	struct sigaction action;
+	sigset_t all, before;
+	size_t i, left;
+	(void)unused;
+
+	/* 131: sigaltstack in the Linux numbering; it reports the stack the kernel knows, the library's own */
+	if (raw == NULL || raw(0, (long)&library, 0, 0, 0, 0, 131) != 0 || library.sp == NULL || library.size < 4096) {
+		fail_now("the signal stack of the library was not found, raw syscall stub", raw != NULL, NULL);
+	}
+	/* no sigaltstack: whatever does not move to the thread stack stays on the one of the library */
+	for (i = 0; i < sizeof(ladder) / sizeof(ladder[0]); ++i) {
+		memset(&action, 0, sizeof(action));
+		action.sa_handler = on_ladder;
+		sigaction(ladder[i], &action, NULL);
+	}
+	sigfillset(&all);
+	for (i = 0; i < 3; ++i) {
+		level = reached = 0;
+		levels = nests[i];
+		/* nothing of this thread is on that stack while it runs here */
+		pthread_sigmask(SIG_BLOCK, &all, &before);
+		memset(library.sp, LIBRARY_PAINT, library.size);
+		pthread_sigmask(SIG_SETMASK, &before, NULL);
+		pthread_kill(pthread_self(), ladder[0]);
+		while (reached < levels) {
+			usleep(100);
+		}
+		for (left = 0; left < library.size && library.sp[left] == LIBRARY_PAINT; ++left) {
+		}
+		library_left[i] = (long)left;
+		printf(NAME " libstack nest=%d left=%zu of %zu\n", nests[i], left, library.size);
+	}
+	return NULL;
+}
+
+static void measure_library_stack(void) {
+	pthread_t thread;
+	size_t i;
+
+	if (pthread_create(&thread, NULL, depth_thread, NULL) != 0) {
+		fail_now("pthread_create of the depth thread", errno, NULL);
+	}
+	pthread_join(thread, NULL);
+	for (i = 0; i < 3; ++i) {
+		if (library_left[i] >= 0 && library_left[i] < LIBRARY_LEFT_MIN) {
+			fail_now("the signal stack of the library is nearly used up, bytes left", (int)library_left[i], NULL);
+		}
+	}
+}
+/* END_LIBRARY_STACK_DEPTH */
+
+/* START_CASE_NESTED_MSG */
+static mach_port_t outer_port, inner_port;
+static volatile int inner_waiting, second_done, outer_got, inner_got, round_done;
+static pthread_t waiter;
+
+static mach_port_t new_port(void) {
+	mach_port_t port = MACH_PORT_NULL;
+
+	if (mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port) != KERN_SUCCESS
+	    || mach_port_insert_right(mach_task_self(), port, port, MACH_MSG_TYPE_MAKE_SEND) != KERN_SUCCESS) {
+		fail_now("mach_port_allocate", 0, NULL);
+	}
+	return port;
+}
+
+static int receive(mach_port_t port) {
+	struct {
+		mach_msg_header_t header;
+		char room[64];
+	} message;
+
+	memset(&message, 0, sizeof(message));
+	if (mach_msg(&message.header, MACH_RCV_MSG, 0, sizeof(message), port, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL)
+	    != MACH_MSG_SUCCESS) {
+		return -1;
+	}
+	return message.header.msgh_id;
+}
+
+static void post(mach_port_t port, int id) {
+	mach_msg_header_t message;
+
+	memset(&message, 0, sizeof(message));
+	message.msgh_bits = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
+	message.msgh_size = sizeof(message);
+	message.msgh_remote_port = port;
+	message.msgh_id = id;
+	if (mach_msg(&message, MACH_SEND_MSG, sizeof(message), 0, MACH_PORT_NULL, MACH_MSG_TIMEOUT_NONE, MACH_PORT_NULL)
+	    != MACH_MSG_SUCCESS) {
+		fail_now("mach_msg send", id, NULL);
+	}
+}
+
+static void on_waiting(int number) {
+	(void)number;
+	inner_waiting = 1;
+	inner_got = receive(inner_port);
+}
+
+static void on_interrupting(int number) {
+	(void)number;
+	(void)getppid();
+	second_done = 1;
+}
+
+static void* feeder(void* unused) {
+	(void)unused;
+	usleep(200000); /* the waiter is in its mach_msg */
+	pthread_kill(waiter, SIGUSR1);
+	while (!inner_waiting) {
+		usleep(1000);
+	}
+	usleep(100000); /* and the handler in its own */
+	post(outer_port, 1);
+	usleep(100000);
+	pthread_kill(waiter, SIGUSR2);
+	while (!second_done) {
+		usleep(1000);
+	}
+	usleep(100000);
+	post(inner_port, 2);
+	return NULL;
+}
+
+static void* watchdog(void* unused) {
+	int round = round_done, seconds;
+	(void)unused;
+
+	for (seconds = 0; seconds < STALL_SECONDS && round_done == round; ++seconds) {
+		sleep(1);
+	}
+	if (round_done == round) {
+		fail_now("case=nested-msg no message, state", inner_waiting * 100 + second_done * 10 + outer_got, NULL);
+	}
+	return NULL;
+}
+
+static int case_nested_msg(void) {
+	struct sigaction action;
+	pthread_t helper, guard;
+	stack_t alt;
+	int round;
+
+	outer_port = new_port();
+	inner_port = new_port();
+	waiter = pthread_self();
+	memset(&alt, 0, sizeof(alt));
+	alt.ss_sp = alt_stack;
+	alt.ss_size = ALT_SIZE;
+	if (sigaltstack(&alt, NULL) != 0) {
+		fail_now("sigaltstack, errno", errno, alt_stack);
+	}
+	for (round = 0; round < 2; ++round) {
+		inner_waiting = second_done = outer_got = inner_got = 0;
+		memset(&action, 0, sizeof(action));
+		action.sa_handler = on_waiting;
+		sigaction(SIGUSR1, &action, NULL);
+		action.sa_handler = on_interrupting;
+		action.sa_flags = round ? SA_ONSTACK : 0;
+		sigaction(SIGUSR2, &action, NULL);
+		if (pthread_create(&helper, NULL, feeder, NULL) != 0 || pthread_create(&guard, NULL, watchdog, NULL) != 0) {
+			fail_now("pthread_create", errno, NULL);
+		}
+		outer_got = receive(outer_port);
+		if (outer_got != 1 || inner_got != 2) {
+			fail_now("case=nested-msg wrong message", outer_got * 10 + inner_got, NULL);
+		}
+		++round_done;
+		pthread_join(helper, NULL);
+		pthread_join(guard, NULL);
+	}
+	printf("PROBE-OK " NAME " case=nested-msg rounds=%d\n", round);
+	return 0;
+}
+/* END_CASE_NESTED_MSG */
+
 static double now(void) {
 	struct timeval t;
 	gettimeofday(&t, NULL);
@@ -132,6 +375,10 @@ int main(void) {
 	int err;
 
 	setvbuf(stdout, NULL, _IONBF, 0);
+	if (getenv("PROBE_CASE") != NULL && strcmp(getenv("PROBE_CASE"), "nested-msg") == 0) {
+		return case_nested_msg();
+	}
+	measure_library_stack();
 	for (i = 0; i < sizeof(signals) / sizeof(signals[0]); ++i) {
 		memset(&action, 0, sizeof(action));
 		action.sa_handler = on_signal;
@@ -175,7 +422,7 @@ int main(void) {
 	if (chld == 0 || usr1 == 0 || usr2 == 0 || calls == 0 || nested == 0) {
 		fail_now("nothing was exercised, rounds", (int)round, NULL);
 	}
-	printf("PROBE-OK " NAME " calls=%lu chld=%d usr1=%d usr2=%d nested=%d\n", calls, (int)chld, (int)usr1, (int)usr2,
-	    (int)nested);
+	printf("PROBE-OK " NAME " calls=%lu chld=%d usr1=%d usr2=%d nested=%d libstack_left=%ld/%ld/%ld\n", calls,
+	    (int)chld, (int)usr1, (int)usr2, (int)nested, library_left[0], library_left[1], library_left[2]);
 	return 0;
 }

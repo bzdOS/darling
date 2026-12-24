@@ -586,3 +586,9 @@ xnu xnu-sigexc-interrupt-frame.patch
 # printed through stdio, which takes locks itself. The lock code is upstream's again, except that a recursive
 # lock names itself with one raw write before it traps.
 libplatform libplatform-lock-no-trace.patch
+# xnu-guest-altstack.patch: sigaltstack() gave the application's stack to the host kernel in the place of the signal
+# stack of the library, and every handler ran there, with SA_ONSTACK or without. The library keeps its own stack, the
+# one of the application is recorded per thread, and a handler runs on the stack XNU would use; the frames of the library
+# move there for the time of the handler. Applies after xnu-sigexc-interrupt-frame.patch; needs the loader which tells
+# where the interrupted stack is free.
+xnu xnu-guest-altstack.patch
