@@ -1,0 +1,165 @@
+diff --git a/src/common/kevent.c b/src/common/kevent.c
+index f80302e..12c9f6b 100644
+--- a/src/common/kevent.c
++++ b/src/common/kevent.c
+@@ -127,7 +127,7 @@ kevent_copyin_one(struct kqueue *kq, const struct kevent64_s *src)
+ 
+     dbg_printf("src=%s", kevent_dump(src));
+ 
+-    kn = knote_lookup(filt, src->ident);
++    kn = knote_lookup(filt, src->ident, src->flags, src->udata);
+     dbg_printf("knote_lookup: ident %d == %p", (int)src->ident, kn);
+     if (kn == NULL) {
+         if (src->flags & EV_ADD) {
+@@ -195,6 +195,7 @@ kevent_copyin_one(struct kqueue *kq, const struct kevent64_s *src)
+             dbg_printf("kn_disable returned %d", rv);
+         }
+         if (rv == 0 && update) {
++            // for an EV_UDATA_SPECIFIC knote it is part of the key: the lookup has matched it, so it does not move
+             kn->kev.udata = src->udata;
+             rv = filt->kn_modify(filt, kn, src);
+             dbg_printf("kn_modify returned %d", rv);
+diff --git a/src/common/knote.c b/src/common/knote.c
+index 520c7d0..75a0820 100644
+--- a/src/common/knote.c
++++ b/src/common/knote.c
+@@ -30,11 +30,32 @@ knote_init(void)
+ //    return (mem_init(sizeof(struct knote), 1024));
+ }
+ 
++/* START_KNOTE_KEY */
++// As knote_fdfind() in XNU: an EV_UDATA_SPECIFIC knote is named by its udata too, any other one only by
++// its number, and the two kinds do not see each other. So a number can hold many knotes of one filter.
+ static int
+ knote_cmp(struct knote *a, struct knote *b)
+ {
+-    return memcmp(&a->kev.ident, &b->kev.ident, sizeof(a->kev.ident)); 
++    int a_specific = (a->kev.flags & EV_UDATA_SPECIFIC) != 0;
++    int b_specific = (b->kev.flags & EV_UDATA_SPECIFIC) != 0;
++
++    if (a->kev.ident != b->kev.ident)
++        return a->kev.ident < b->kev.ident ? -1 : 1;
++    if (a_specific != b_specific)
++        return a_specific - b_specific;
++    if (a_specific && a->kev.udata != b->kev.udata)
++        return a->kev.udata < b->kev.udata ? -1 : 1;
++    return 0;
++}
++
++static void
++knote_key(struct knote *query, uintptr_t ident, unsigned short flags, uint64_t udata)
++{
++    query->kev.ident = ident;
++    query->kev.flags = flags;
++    query->kev.udata = udata;
+ }
++/* END_KNOTE_KEY */
+ 
+ RB_GENERATE(knt, knote, kn_entries, knote_cmp)
+ 
+@@ -94,7 +115,7 @@ knote_delete(struct filter *filt, struct knote *kn)
+      * Verify that the knote wasn't removed by another
+      * thread before we acquired the knotelist lock.
+      */
+-    query.kev.ident = kn->kev.ident;
++    knote_key(&query, kn->kev.ident, kn->kev.flags, kn->kev.udata);
+     pthread_rwlock_wrlock(&filt->kf_knote_mtx);
+     tmp = RB_FIND(knt, &filt->kf_knote, &query);
+     if (tmp == kn) {
+@@ -125,13 +146,30 @@ knote_free_all(struct filter *filt)
+ }
+ /* END_KNOTE_FREE_ALL */
+ 
++/* START_KNOTE_FREE_IDENT */
++// every knote of a number, whatever its udata, as knote_fdclose() in XNU
++void
++knote_free_ident(struct filter *filt, uintptr_t ident)
++{
++    struct knote query;
++    struct knote *kn, *next;
++
++    /* the lowest key of the number; the queue is locked, so the tree changes only here */
++    knote_key(&query, ident, 0, 0);
++    for (kn = RB_NFIND(knt, &filt->kf_knote, &query); kn != NULL && kn->kev.ident == ident; kn = next) {
++        next = RB_NEXT(knt, &filt->kf_knote, kn);
++        (void) knote_delete(filt, kn);
++    }
++}
++/* END_KNOTE_FREE_IDENT */
++
+ struct knote *
+-knote_lookup(struct filter *filt, uintptr_t ident)
++knote_lookup(struct filter *filt, uintptr_t ident, unsigned short flags, uint64_t udata)
+ {
+     struct knote query;
+     struct knote *ent = NULL;
+ 
+-    query.kev.ident = ident;
++    knote_key(&query, ident, flags, udata);
+ 
+     pthread_rwlock_rdlock(&filt->kf_knote_mtx);
+     ent = RB_FIND(knt, &filt->kf_knote, &query);
+diff --git a/src/common/kqueue.c b/src/common/kqueue.c
+index a3c15c5..bc73852 100644
+--- a/src/common/kqueue.c
++++ b/src/common/kqueue.c
+@@ -262,17 +262,8 @@ kqueue_closed_fd(int fd)
+ 	if (fcntl_nocancel(fd, F_GETFD) < 0)
+ 		return;
+ 
+-	struct kevent64_s ev[3];
+-
+-	ev[0].ident = fd;
+-	ev[0].flags = EV_DELETE | EV_RECEIPT;
+-	ev[0].filter = EVFILT_READ;
+-	ev[1].ident = fd;
+-	ev[1].flags = EV_DELETE | EV_RECEIPT;
+-	ev[1].filter = EVFILT_WRITE;
+-	ev[2].ident = fd;
+-	ev[2].flags = EV_DELETE | EV_RECEIPT;
+-	ev[2].filter = EVFILT_VNODE;
++	// a change cannot say "every udata", so the knotes are taken out of the filters themselves
++	static const short filters[] = { EVFILT_READ, EVFILT_WRITE, EVFILT_VNODE };
+ 	/* END_CLOSED_FD_KNOTES */
+ 
+ 	// we know it's not a kqueue FD (since kqueue_close() takes care of those),
+@@ -301,10 +292,14 @@ kqueue_closed_fd(int fd)
+ 		struct kqueue* kq = context.kqs_to_check[i];
+ 
+ 		kqueue_lock(kq);
+-		// we don't care whether these operations succeed or not
+-		kevent_copyin_one(kq, &ev[0]);
+-		kevent_copyin_one(kq, &ev[1]);
+-		kevent_copyin_one(kq, &ev[2]);
++		/* START_CLOSED_FD_DELETE */
++		for (size_t j = 0; j < sizeof(filters) / sizeof(*filters); ++j) {
++			struct filter* filt;
++
++			if (filter_lookup(&filt, kq, filters[j]) == 0)
++				knote_free_ident(filt, fd);
++		}
++		/* END_CLOSED_FD_DELETE */
+ 		kqueue_unlock(kq);
+ 	}
+ 
+diff --git a/src/common/private.h b/src/common/private.h
+index b0311f5..e96755e 100644
+--- a/src/common/private.h
++++ b/src/common/private.h
+@@ -347,7 +347,7 @@ int kevent_copyin_one(struct kqueue *kq, const struct kevent64_s *src);
+ /*
+  * knote internal API
+  */
+-struct knote * knote_lookup(struct filter *, uintptr_t);
++struct knote * knote_lookup(struct filter *, uintptr_t ident, unsigned short flags, uint64_t udata);
+ //DEADWOOD: struct knote * knote_get_by_data(struct filter *filt, intptr_t);
+ struct knote * knote_new(void);
+ #define knote_retain(kn) atomic_inc(&kn->kn_ref)
+@@ -362,6 +362,7 @@ int         filter_lookup(struct filter **, struct kqueue *, short);
+ int      	filter_register_all(struct kqueue *);
+ void     	filter_unregister_all(struct kqueue *);
+ void     	knote_free_all(struct filter *);
++void     	knote_free_ident(struct filter *, uintptr_t ident);
+ const char *filter_name(short);
+ 
+ int         kevent_wait(struct kqueue *, const struct timespec *);
