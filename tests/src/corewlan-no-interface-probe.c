@@ -2,9 +2,7 @@
  * Reached through objc_msgSend like the neighboring AppKit probes; no window, no device.
  * Prints "COREWLAN <case> ok" / "PROBE-FAIL corewlan-no-interface: <case>" and a final
  * "PROBE-OK corewlan-no-interface: N cases"; exit 0/1.
- * Red half: on the old forwarding-only CWWiFiClient, +sharedWiFiClient is a class message
- * the instance-based forwardInvocation: does not catch, so the runtime raises
- * doesNotRecognizeSelector: and the shared-client case is red before any answer is checked. */
+ * Red on an image whose CWWiFiClient has no class method sharedWiFiClient. */
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
