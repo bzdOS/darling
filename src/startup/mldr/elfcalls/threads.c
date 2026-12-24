@@ -42,6 +42,8 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
 
 #include <darlingserver/rpc.h>
 
+#define DARWIN_EAGAIN 35
+
 extern int __mldr_create_rpc_socket(void);
 extern void __mldr_close_rpc_socket(int socket);
 
@@ -124,6 +126,9 @@ static dthread_t dthread_structure_allocate(size_t stack_size, size_t guard_size
 
 	// allocate our stack, guard page, and dthread structure
 	void* base_addr = mmap(NULL, total_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (base_addr == MAP_FAILED) {
+		return NULL;
+	}
 
 	// protect our guard page
 	mprotect(base_addr, guard_size, PROT_NONE);
@@ -177,8 +182,14 @@ MLDR_GUEST_ENTRY void* __darling_thread_create(unsigned long stack_size, unsigne
 	// in those cases, just use what we're given (it also contains more information)
 	//
 	// otherwise, allocate them ourselves
+	void* allocated = NULL;
+
 	if (pth == NULL || args.is_workqueue) {
-		pth = dthread_structure_allocate(stack_size, DEFAULT_DTHREAD_GUARD_SIZE, (void**)&args.stack_addr);
+		pth = allocated = dthread_structure_allocate(stack_size, DEFAULT_DTHREAD_GUARD_SIZE, (void**)&args.stack_addr);
+		if (pth == NULL) {
+			pthread_attr_destroy(&attr);
+			return (void*)(intptr_t)-DARWIN_EAGAIN;
+		}
 	} else if (!args.is_workqueue) {
 		// `arg2` is `stack_addr` for normal threads
 		args.stack_addr = arg2;
@@ -214,8 +225,17 @@ MLDR_GUEST_ENTRY void* __darling_thread_create(unsigned long stack_size, unsigne
 	//pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
 
 	args.pth = pth;
-	pthread_create(&nativeLibcThread, &attr, darling_thread_entry, &args);
+	int failed = pthread_create(&nativeLibcThread, &attr, darling_thread_entry, &args);
 	pthread_attr_destroy(&attr);
+
+	if (failed != 0) {
+		// no thread will clear args.pth, and none will free what was allocated for it
+		if (allocated != NULL) {
+			struct _dthread* dthread = (struct _dthread*)allocated;
+			munmap(dthread->freeaddr, dthread->freesize);
+		}
+		return (void*)(intptr_t)-DARWIN_EAGAIN;
+	}
 
 	while (args.pth != NULL)
 		sched_yield();
