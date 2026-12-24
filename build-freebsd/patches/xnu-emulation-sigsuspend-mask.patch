@@ -1,0 +1,164 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/sigexc.h b/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/sigexc.h
+index 74cf202..fd27f6e 100644
+--- a/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/sigexc.h
++++ b/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/sigexc.h
+@@ -30,9 +30,10 @@ struct sigexc_thread_stack {
+ 	void* app_sp;
+ 	size_t app_size;
+ 	int app_enabled;
++	uint32_t mapping_size;
+ 	uint64_t inner_frame; // what interrupt_enter was given for the innermost handler under way, 0 if none
+ 	void* mapping; // what sigexc_thread_setup() mapped for the library stack, NULL for the static one
+-	size_t mapping_size;
++	struct sigexc_wait_mask* wait_mask; // of the call which waits under a mask of its own, see below
+ };
+ 
+ // the record of this thread, NULL without a library stack; `library` receives what the kernel has registered
+@@ -42,6 +43,20 @@ bool sigexc_on_app_stack(const struct sigexc_thread_stack* record, uintptr_t rsp
+ void sigexc_fork_child(void);
+ // END_SIGEXC_THREAD_STACK_DECL
+ 
++// START_SIGEXC_WAIT_MASK_DECL
++// A call which puts a mask of its own in place while it waits, sigsuspend() or pselect(). As in XNU the handler
++// which ends the wait runs under that mask with its sa_mask, and returns to the mask from before the call
++struct sigexc_wait_mask {
++	struct sigexc_thread_stack* record;
++	linux_sigset_t waiting; // the mask of the call
++	linux_sigset_t before; // the mask of the thread before the call
++};
++
++// begin() blocks every signal the thread has a mask bit for: the next one to arrive is the one which ends the wait
++void sigexc_wait_mask_begin(struct sigexc_wait_mask* wait, linux_sigset_t waiting);
++void sigexc_wait_mask_end(struct sigexc_wait_mask* wait);
++// END_SIGEXC_WAIT_MASK_DECL
++
+ // One handler between interrupt_enter and interrupt_exit; lives in its frame
+ struct sigexc_interrupt {
+ 	uint64_t frame;
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+index adf1e84..9f3cdfc 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -159,6 +159,7 @@ long sigexc_set_library_stack(void* base, size_t size)
+ 		value.inner_frame = old->inner_frame;
+ 		value.mapping = old->mapping;
+ 		value.mapping_size = old->mapping_size;
++		value.wait_mask = old->wait_mask;
+ 	}
+ 	*record = value;
+ 
+@@ -250,9 +251,32 @@ int sigexc_interrupt_exit(const struct sigexc_interrupt* interrupt)
+ }
+ // END_SIGEXC_INTERRUPT_FRAME
+ 
++// START_SIGEXC_WAIT_MASK
++void sigexc_wait_mask_begin(struct sigexc_wait_mask* wait, linux_sigset_t waiting)
++{
++	wait->record = sigexc_thread_stack(NULL);
++	if (wait->record == NULL)
++		return;
++
++	const linux_sigset_t all = ~(linux_sigset_t)0;
++	LINUX_SYSCALL(__NR_rt_sigprocmask, 2 /* LINUX_SIG_SETMASK */, &all, &wait->before, sizeof(linux_sigset_t));
++	wait->waiting = waiting;
++	wait->record->wait_mask = wait;
++}
++
++void sigexc_wait_mask_end(struct sigexc_wait_mask* wait)
++{
++	if (wait->record == NULL)
++		return;
++
++	wait->record->wait_mask = NULL;
++	LINUX_SYSCALL(__NR_rt_sigprocmask, 2 /* LINUX_SIG_SETMASK */, &wait->before, NULL, sizeof(linux_sigset_t));
++}
++// END_SIGEXC_WAIT_MASK
++
+ // START_SIGEXC_APP_HANDLER
+ // The mask the application asked for, in the place of the one of the registration with the kernel
+-static linux_sigset_t sigexc_app_handler_mask(int linux_signum, const struct linux_ucontext* ctxt)
++static linux_sigset_t sigexc_app_handler_mask(int linux_signum, struct linux_ucontext* ctxt)
+ {
+ // START_SIGEXC_HANDLER_MASK
+ 	// sig_masks and sig_flags keep the values of the application, in BSD numbering.
+@@ -267,8 +291,19 @@ static linux_sigset_t sigexc_app_handler_mask(int linux_signum, const struct lin
+ // START_SIGEXC_KEEP_INTERRUPTED_MASK
+ 	// sa_mask is added to the mask that was in force where the signal arrived, it does not
+ 	// replace it: a handler interrupted by this one keeps its own signal blocked, or two
+-	// signals sent in turn nest without limit until the stack runs out.
+-	set |= ctxt->uc_sigmask;
++	// signals sent in turn nest without limit until the stack runs out. The signal which ends
++	// a wait under a mask of the call was taken under that mask, and returns to the one before
++	// the call. It is taken off the record first: the handler may leave by siglongjmp.
++	struct sigexc_thread_stack* record = sigexc_thread_stack(NULL);
++	struct sigexc_wait_mask* wait = record != NULL ? record->wait_mask : NULL;
++
++	if (wait != NULL) {
++		record->wait_mask = NULL;
++		set |= wait->waiting;
++		ctxt->uc_sigmask = wait->before;
++	} else {
++		set |= ctxt->uc_sigmask;
++	}
+ // END_SIGEXC_KEEP_INTERRUPTED_MASK
+ 
+ 	return set;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/select/pselect.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/select/pselect.c
+index bf5aa6b..18033c7 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/select/pselect.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/select/pselect.c
+@@ -6,6 +6,7 @@
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++#include <darling/emulation/linux_premigration/signal/sigexc.h>
+ #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+ 
+ long sys_pselect(int nfds, void* rfds, void* wfds, void* efds, const struct timespec* timeout, const sigset_t* mask)
+@@ -36,10 +37,20 @@ long sys_pselect_nocancel(int nfds, void* rfds, void* wfds, void* efds, const st
+ 		data[1] = 65/8; // _NSIG / 8
+ 	}
+ 
++	/* START_PSELECT_MASK */
++	// as for sigsuspend(): a handler which ends the wait runs under the mask of the call
++	struct sigexc_wait_mask wait;
++	if (mask != NULL)
++		sigexc_wait_mask_begin(&wait, lmask);
++
+ 	ret = LINUX_SYSCALL(__NR_pselect6, nfds, rfds, wfds, efds,
+ 			(timeout != NULL) ? &lts : NULL,
+ 			(mask != NULL) ? data : NULL);
+ 
++	if (mask != NULL)
++		sigexc_wait_mask_end(&wait);
++	/* END_PSELECT_MASK */
++
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigsuspend.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigsuspend.c
+index 09ec30e..6d9e706 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigsuspend.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigsuspend.c
+@@ -6,6 +6,7 @@
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/conversion/signal/duct_signals.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++#include <darling/emulation/linux_premigration/signal/sigexc.h>
+ #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+ 
+ long sys_sigsuspend(sigset_t set)
+@@ -21,7 +22,13 @@ long sys_sigsuspend_nocancel(sigset_t set)
+ 
+ 	sigset_bsd_to_linux(&set, &set_linux);
+ 
++	/* START_SIGSUSPEND_MASK */
++	// XNU sigsuspend_nocancel(): the handler runs under this mask and returns to the one from before the call
++	struct sigexc_wait_mask wait;
++	sigexc_wait_mask_begin(&wait, set_linux);
+ 	ret = LINUX_SYSCALL(__NR_rt_sigsuspend, &set_linux, 8);
++	sigexc_wait_mask_end(&wait);
++	/* END_SIGSUSPEND_MASK */
+ 
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);

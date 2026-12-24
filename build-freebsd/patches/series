@@ -678,3 +678,5 @@ xnu xnu-emulation-tracee-stop.patch
 darlingserver darlingserver-tracer-attach-sigexc.patch
 # SIGEMT and SIGINFO travel as Linux SIGSTKFLT and SIGPWR, which macOS does not have
 xnu xnu-emulation-signal-emt-info.patch
+# a handler which ends sigsuspend() or pselect() runs under the mask of the call
+xnu xnu-emulation-sigsuspend-mask.patch
