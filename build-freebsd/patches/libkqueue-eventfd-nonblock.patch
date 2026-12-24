@@ -1,0 +1,36 @@
+diff --git a/src/linux/platform.c b/src/linux/platform.c
+--- a/src/linux/platform.c
++++ b/src/linux/platform.c
+@@ -272,7 +272,7 @@ linux_eventfd_init(struct eventfd *e)
+ {
+     int evfd;
+ 
+-    evfd = eventfd(0, 0);
++    evfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+     if (evfd < 0) {
+         dbg_perror("eventfd");
+         return (-1);
+diff --git a/src/linux/read.c b/src/linux/read.c
+--- a/src/linux/read.c
++++ b/src/linux/read.c
+@@ -170,7 +170,7 @@ evfilt_read_knote_create(struct filter *
+     if (kn->kn_flags & KNFL_REGULAR_FILE) {
+         int evfd;
+ 
+-        evfd = eventfd(0, 0);
++        evfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+         if (evfd < 0) {
+             dbg_perror("eventfd(2)");
+             return (-1);
+diff --git a/src/linux/user.c b/src/linux/user.c
+--- a/src/linux/user.c
++++ b/src/linux/user.c
+@@ -120,7 +120,7 @@ linux_evfilt_user_knote_create(struct fi
+     int evfd;
+ 
+     /* Create an eventfd */
+-    evfd = eventfd(0, 0);
++    evfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+     if (evfd < 0) {
+         dbg_perror("eventfd");
+         goto errout;

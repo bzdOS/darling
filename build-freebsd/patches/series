@@ -760,3 +760,5 @@ xnu xnu-emulation-getdirentries-refused.patch
 xnu xnu-emulation-gettimeofday-mach-time-fault.patch
 # dup2() is a close of its target for the event library too
 xnu xnu-emulation-dup2-closes-target.patch
+# the library reads its event descriptors under the lock of the queue
+libkqueue libkqueue-eventfd-nonblock.patch
