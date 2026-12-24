@@ -731,3 +731,5 @@ cocotron cocotron-wayland-event-wait.patch
 cocotron cocotron-appkit-occlusion-state.patch
 # cocotron-quartzcore-completion-block.patch: a completion block did not wait for the animations of its transaction.
 cocotron cocotron-quartzcore-completion-block.patch
+# cocotron-wayland-frame-pacing.patch: the scheduled display pass did not wait for the compositor's frame callback.
+cocotron cocotron-wayland-frame-pacing.patch

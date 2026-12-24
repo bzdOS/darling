@@ -1,0 +1,267 @@
+diff --git a/AppKit/NSApplication.m b/AppKit/NSApplication.m
+--- a/AppKit/NSApplication.m
++++ b/AppKit/NSApplication.m
+@@ -746,7 +746,8 @@
+ 
+ // This method is used by NSWindow
+ - (void) _displayAllWindowsIfNeeded {
+-    [[NSApp windows] makeObjectsPerformSelector: @selector(displayIfNeeded)];
++    // each window at most once per frame the window system takes
++    [[NSApp windows] makeObjectsPerformSelector: @selector(_displayIfFrameReady)];
+ }
+ 
+ - (NSEvent *) nextEventMatchingMask: (NSEventMask) mask
+diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -1995,6 +1995,23 @@
+     }
+ }
+ 
++// START_NSWINDOW_FRAME_PACING
++// The pass the run loop was asked for. It is held while the window system has not taken the last frame: the
++// marks stay and -platformWindowFrameReady: draws them. -displayIfNeeded called by a program draws at once.
++- (void) _displayIfFrameReady {
++    if ([_platformWindow isAwaitingFrame]) {
++        // held and not queued: a mark made from here on queues the pass again
++        __atomic_store_n(&_displayScheduled, NO, __ATOMIC_SEQ_CST);
++        return;
++    }
++    [self displayIfNeeded];
++}
++
++- (void) platformWindowFrameReady: (CGWindow *) window {
++    [self displayIfNeeded];
++}
++// END_NSWINDOW_FRAME_PACING
++
+ - (void) display {
+     // FIXME: See Issue #405, display when the window is not visible causes
+     // layout problems (maybe the underlying Win32 window doesn't exist and
+diff --git a/AppKit/Wayland.backend/WaylandWindow.h b/AppKit/Wayland.backend/WaylandWindow.h
+--- a/AppKit/Wayland.backend/WaylandWindow.h
++++ b/AppKit/Wayland.backend/WaylandWindow.h
+@@ -96,6 +96,12 @@
+     BOOL _hasShadow;
+     BOOL _mapped; // a buffer is attached
+ 
++    // START_WAYLAND_FRAME_STATE
++    struct wl_callback *_frameCallback; // the frame asked for and not answered yet
++    uint64_t _frameAskedAt;             // mach_absolute_time of that request
++    NSTimer *_frameTimer;               // not retained, the run loop holds it
++    // END_WAYLAND_FRAME_STATE
++
+     NSPoint _lastMotionPos; // where the pointer last was, in window coordinates
+ }
+ 
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -34,7 +34,9 @@
+ 
+ #import <errno.h>
+ #import <fcntl.h>
++#import <mach/mach_time.h>
+ #import <math.h>
++#import <poll.h>
+ #import <stdio.h>
+ #import <string.h>
+ #import <sys/mman.h>
+@@ -124,8 +126,40 @@
+                  height: (int32_t) height;
+ - (WaylandShmBuffer *) _acquireBackBufferForWidth: (int32_t) width
+                                             height: (int32_t) height;
++- (void) _requestFrame;
++- (void) _frameDone;
++- (void) _scheduleFrameStep;
++- (void) _armFrameTimer: (NSTimeInterval) delay;
++- (void) _readFrameEvents;
++- (void) _forgetFrame;
+ @end
+ 
++// START_WAYLAND_FRAME_PACING
++/* How long a frame is waited for. A compositor sends no done for a surface it does not repaint (hidden,
++ * minimized), and a window that waited for it would never draw again: there it draws once per this time. */
++#define WAYLAND_FRAME_LIMIT 1.0
++/* How often the socket is read while a frame is pending, for a program whose run loop does not read it. */
++#define WAYLAND_FRAME_POLL (1.0 / 30)
++
++static double _wayland_seconds_since(uint64_t then) {
++    static mach_timebase_info_data_t timebase;
++
++    if (timebase.denom == 0)
++        mach_timebase_info(&timebase);
++    return (double) (mach_absolute_time() - then) * timebase.numer /
++           timebase.denom / 1e9;
++}
++
++static void _wayland_frame_done(void *data, struct wl_callback *callback,
++                                uint32_t time) {
++    [(WaylandWindow *) data _frameDone];
++}
++
++static const struct wl_callback_listener _wayland_frame_listener = {
++    .done = _wayland_frame_done,
++};
++// END_WAYLAND_FRAME_PACING
++
+ /* ==========================================================================
+  * xdg_surface / xdg_toplevel listeners
+  * ========================================================================== */
+@@ -318,6 +352,7 @@
+     /* Mirrors X11Window's -invalidate contract (X11Window.m:392-422):
+      * releasable multiple times, tears down everything, notifies the
+      * delegate once. */
++    [self _forgetFrame];
+     [_context release];
+     _context = nil;
+ 
+@@ -766,6 +801,7 @@
+      * (top-left, unflipped raster) before using wl_surface_damage_buffer
+      * with anything less than the full frame. */
+     wl_surface_damage_buffer(_surface, 0, 0, width, height);
++    [self _requestFrame]; // takes effect with the commit that follows
+     wl_surface_commit(_surface);
+ 
+     if (wl_display_flush([_waylandDisplay waylandDisplay]) < 0 &&
+@@ -787,7 +823,102 @@
+     [self _orderIn];
+ }
+ 
++// START_WAYLAND_FRAME_METHODS
++- (void) _requestFrame {
++    // one asked for earlier and still waited for covers this commit too
++    if ([self isAwaitingFrame])
++        return;
++
++    [self _forgetFrame];
++    _frameCallback = wl_surface_frame(_surface);
++    wl_callback_add_listener(_frameCallback, &_wayland_frame_listener, self);
++    _frameAskedAt = mach_absolute_time();
++    [self _scheduleFrameStep];
++}
++
++// Whether the compositor still has to take the last frame. Past the limit it is not waited for.
++- (BOOL) isAwaitingFrame {
++    return _frameCallback != NULL &&
++           _wayland_seconds_since(_frameAskedAt) < WAYLAND_FRAME_LIMIT;
++}
++
++- (void) _frameDone {
++    if (getenv("DARLING_FRAME_TRACE") != NULL)
++        NSLog(@"FRAME-TRACE frame-done window %p after %.1f ms", self,
++              _wayland_seconds_since(_frameAskedAt) * 1000);
++    wl_callback_destroy(_frameCallback);
++    _frameCallback = NULL;
++    // this runs inside libwayland's dispatch: the delegate draws from the run loop
++    [self _scheduleFrameStep];
++}
++
++// The next look at the frame: at once when it has been answered, after a short wait when it has not.
++- (void) _scheduleFrameStep {
++    // the timer belongs to the run loop of the thread that draws the windows
++    if (![NSThread isMainThread]) {
++        [self performSelectorOnMainThread: @selector(_scheduleFrameStep)
++                               withObject: nil
++                            waitUntilDone: NO];
++        return;
++    }
++    [self _armFrameTimer: _frameCallback != NULL ? WAYLAND_FRAME_POLL : 0];
++}
++
++- (void) _armFrameTimer: (NSTimeInterval) delay {
++    [_frameTimer invalidate];
++    _frameTimer = [NSTimer timerWithTimeInterval: delay
++                                          target: self
++                                        selector: @selector(_frameTimerFired:)
++                                        userInfo: nil
++                                         repeats: NO];
++
++    NSRunLoop *runLoop = [NSRunLoop currentRunLoop];
++    [runLoop addTimer: _frameTimer forMode: NSDefaultRunLoopMode];
++    [runLoop addTimer: _frameTimer forMode: NSModalPanelRunLoopMode];
++    [runLoop addTimer: _frameTimer forMode: NSEventTrackingRunLoopMode];
++}
++
++- (void) _frameTimerFired: (NSTimer *) timer {
++    _frameTimer = nil;
++
++    if (_frameCallback != NULL) {
++        [self _readFrameEvents];
++        if (_frameCallback == NULL)
++            return; // -_frameDone has scheduled the next step
++        if ([self isAwaitingFrame]) {
++            [self _armFrameTimer: WAYLAND_FRAME_POLL];
++            return;
++        }
++        if (getenv("DARLING_FRAME_TRACE") != NULL)
++            NSLog(@"FRAME-TRACE frame-limit window %p", self);
++    }
++    [_delegate platformWindowFrameReady: self];
++}
++
++- (void) _readFrameEvents {
++    struct wl_display *display = [_waylandDisplay waylandDisplay];
++    struct pollfd readable = { .fd = wl_display_get_fd(display),
++                               .events = POLLIN };
++
++    wl_display_dispatch_pending(display);
++    wl_display_flush(display);
++    if (poll(&readable, 1, 0) > 0)
++        wl_display_dispatch(display);
++}
++
++- (void) _forgetFrame {
++    if (_frameCallback != NULL) {
++        wl_callback_destroy(_frameCallback);
++        _frameCallback = NULL;
++    }
++    [_frameTimer invalidate];
++    _frameTimer = nil;
++}
++// END_WAYLAND_FRAME_METHODS
++
+ - (void) hideWindow {
++    // an unmapped surface gets no done
++    [self _forgetFrame];
+     _orderedOut = YES;
+     if (_surface == NULL || !_mapped)
+         return;
+diff --git a/CoreGraphics/CGWindow.m b/CoreGraphics/CGWindow.m
+--- a/CoreGraphics/CGWindow.m
++++ b/CoreGraphics/CGWindow.m
+@@ -168,6 +168,13 @@
+     O2InvalidAbstractInvocation();
+ }
+ 
++// START_CGWINDOW_FRAME_PACING
++// a backend that does not learn when the window system takes a frame is never waited for
++- (BOOL) isAwaitingFrame {
++    return NO;
++}
++// END_CGWINDOW_FRAME_PACING
++
+ - (void) dirtyRect: (CGRect) rect {
+     // Default does nothing - that can be used for optimized redraws
+ }
+diff --git a/CoreGraphics/include/CoreGraphics/CGWindow.h b/CoreGraphics/include/CoreGraphics/CGWindow.h
+--- a/CoreGraphics/include/CoreGraphics/CGWindow.h
++++ b/CoreGraphics/include/CoreGraphics/CGWindow.h
+@@ -114,6 +114,8 @@
+ - (void) disableFlushWindow;
+ - (void) enableFlushWindow;
+ - (void) flushBuffer;
++// the last frame is still pending; when it is taken, the delegate gets -platformWindowFrameReady:
++- (BOOL) isAwaitingFrame;
+ 
+ - (NSPoint) mouseLocationOutsideOfEventStream;
+ 
+@@ -166,6 +168,8 @@
+ 
+ - (void) platformWindowShouldZoom: (CGWindow *) window;
+ 
++- (void) platformWindowFrameReady: (CGWindow *) window;
++
+ @end
+ #endif
+ 
