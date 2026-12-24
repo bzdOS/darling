@@ -14,6 +14,7 @@ Usage: repoint-real-providers.py <framework> [--list-only]
 """
 import struct
 import sys
+import tempfile
 import os
 import subprocess
 
@@ -53,8 +54,10 @@ def thin_exports(path):
             if ct == 0x01000007:
                 dd = dd[o:o + size]
                 break
-    open("/tmp/timg-repoint", "wb").write(dd)
-    r = subprocess.run(["llvm-nm", "-g", "/tmp/timg-repoint"], capture_output=True, text=True)
+    with tempfile.NamedTemporaryFile() as thin:
+        thin.write(dd)
+        thin.flush()
+        r = subprocess.run(["llvm-nm", "-g", thin.name], capture_output=True, text=True)
     return set(l.split()[2] for l in r.stdout.splitlines()
                if len(l.split()) >= 3 and l.split()[1] in "TDBRWS")
 

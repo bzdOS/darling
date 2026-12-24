@@ -80,10 +80,31 @@ echo "darlingserver OK"
 # ── 2c. sdk-flat (idempotent; required by bitmap/bootstrap probe scripts) ──
 log "sdk-flat"
 SDK_FLAT="${BD}/bundle-principal-class-test/sdk-flat"
+SDK_FLAT_TAR="${SRC}/tests/vendor/macosx-sdk-flat.tar.gz"
+SDK_FLAT_SUM="${SDK_FLAT}.tar.gz.sha256"
+_need_sdk_flat=""
 if [ ! -d "${SDK_FLAT}/Frameworks" ]; then
-	if [ -f "${SRC}/tests/vendor/macosx-sdk-flat.tar.gz" ]; then
-		mkdir -p "${SDK_FLAT}"
-		tar xzf "${SRC}/tests/vendor/macosx-sdk-flat.tar.gz" -C "${SDK_FLAT}"
+	_need_sdk_flat="missing"
+elif [ -f "${SDK_FLAT_TAR}" ]; then
+	_sum_src=$(sha256 -q "${SDK_FLAT_TAR}") || { echo "FAIL: sdk-flat: cannot hash ${SDK_FLAT_TAR}" >&2; exit 1; }
+	_sum_old=$(cat "${SDK_FLAT_SUM}" 2>/dev/null || true)
+	if [ -z "${_sum_old}" ] || [ "${_sum_old}" != "${_sum_src}" ]; then
+		_need_sdk_flat="stale"
+	fi
+fi
+if [ -n "${_need_sdk_flat}" ]; then
+	if [ -f "${SDK_FLAT_TAR}" ]; then
+		_sum_src=$(sha256 -q "${SDK_FLAT_TAR}") || { echo "FAIL: sdk-flat: cannot hash ${SDK_FLAT_TAR}" >&2; exit 1; }
+		_tmp=$(mktemp -d "${SDK_FLAT}.XXXXXX") || { echo "FAIL: sdk-flat: cannot make temp dir" >&2; exit 1; }
+		if ! tar xzf "${SDK_FLAT_TAR}" -C "${_tmp}"; then
+			rm -rf "${_tmp}"
+			echo "FAIL: sdk-flat: cannot unpack ${SDK_FLAT_TAR}" >&2
+			exit 1
+		fi
+		rm -rf "${SDK_FLAT}"
+		mv "${_tmp}" "${SDK_FLAT}"
+		printf '%s\n' "${_sum_src}" > "${SDK_FLAT_SUM}" || { echo "FAIL: sdk-flat: cannot write ${SDK_FLAT_SUM}" >&2; exit 1; }
+		echo "sdk-flat: unpacked (${_need_sdk_flat}, ${_sum_src})"
 	else
 		echo "WARN: macosx-sdk-flat.tar.gz missing; bitmap/bootstrap probes will fail [no flattened SDK]"
 	fi

@@ -6,8 +6,10 @@
 set -u
 
 SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-OUT=${1:-/tmp/bind-publish-probe.out}
-BIN=/tmp/bind-publish-probe.bin
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/bind-publish-probe.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT INT TERM
+OUT=${1:-$WORK/bind-publish-probe.out}
+BIN="$WORK/bind-publish-probe.bin"
 KINDS="sunlen=45 sunlen=106 sunlen=44 sunlen=3 server server server server server server"
 
 echo "PROVENANCE git_head=$(git -C "$SELF_DIR/.." rev-parse HEAD) kernel=$(uname -r) probe_src_sha=$(sha256 -q "$SELF_DIR/bind-publish-probe.c")" > "$OUT"
@@ -16,7 +18,7 @@ cc -O2 -o "$BIN" "$SELF_DIR/bind-publish-probe.c" || { echo "BUILD FAILED" >> "$
 for kind in $KINDS; do
 	dir=$(mktemp -d /tmp/darling-run.PXXXXX)
 	path="$dir/.darlingserver.sock"
-	hold_out=/tmp/bind-publish-probe.hold.$$
+	hold_out="$WORK/bind-publish-probe.hold.$$"
 	"$BIN" hold "$kind" "$path" 3 > "$hold_out" 2>&1 &
 	hp=$!
 	sleep 0.5
