@@ -494,11 +494,19 @@ if [ "$cgp" = FAIL ]; then
 fi
 # No script here may stop processes by name (pkill/killall hit other users' processes): comments are ignored,
 # this file is skipped (it names the words). NOKILL_DIR overrides the scanned directory (for tests).
-nk=ok; NKD="${NOKILL_DIR:-$HERE}"
-for f in "$NKD"/*.sh; do
-	[ "$(basename "$f")" = stage-gate.sh ] && continue
-	if sed 's/#.*//' "$f" 2>/dev/null | grep -Eq '(^|[^[:alnum:]_-])(pkill|killall)([^[:alnum:]_-]|$)'; then nk=FAIL; nkf="$nkf $(basename "$f")"; fi
-done
+# START_NOKILL
+# Contract: nk=FAIL and nkf = the names of the scripts of the directory that call pkill or killall; a script that cannot
+# be read is nk=FAIL too. One pass of one program over all of them (three processes per script took tens of seconds).
+nk=ok; nkf=""; NKD="${NOKILL_DIR:-$HERE}"
+_nkl=$(LC_ALL=C awk '
+	{ sub(/#.*/, "") }
+	/(^|[^[:alnum:]_-])(pkill|killall)([^[:alnum:]_-]|$)/ {
+		n = FILENAME; sub(/.*\//, "", n)
+		if (n != "stage-gate.sh" && !(n in seen)) { seen[n] = 1; printf " %s", n }
+	}
+' "$NKD"/*.sh) || { nk=FAIL; _nkl="$_nkl (unreadable script)"; }
+[ -z "$_nkl" ] || { nk=FAIL; nkf="$_nkl"; }
+# END_NOKILL
 if [ "$nk" = FAIL ]; then
 	echo "STAGECHK FAIL nokill=FAIL (name-based process kill in:${nkf}; stop own processes by pid)"; stage_fail
 fi
@@ -511,12 +519,18 @@ if [ "$dg" = FAIL ]; then
 fi
 # STAGED-DRIFT: no .c may be compiled from a staged copy (it would shadow the tree the series patches). Table: fixed strings that
 # name a staged source directory (literal and shell variable spellings); scanned in build-*.sh, comments ignored. pass files=0 when none.
-sd=0; sdf=""
-for f in "$HERE"/build-*.sh; do
-	[ -f "$f" ] || continue
-	c=$(sed 's/#.*//' "$f" | awk 'BEGIN{n=split("pthread-staged/|${PTHREAD_STAGED}/|$PTHREAD_STAGED/",K,"|")} {for(i=1;i<=n;i++) if(index($0,K[i])>0 && $0 ~ /\.c([^[:alnum:]_]|$)/){c++; break}} END{print c+0}')
-	[ "$c" -gt 0 ] && { sd=$((sd+c)); sdf="$sdf $(basename "$f")"; }
-done
+# START_STAGED_DRIFT
+# Contract: sd = the number of such lines in build-*.sh, sdf = the scripts that have one; a script that cannot be read
+# counts as one. One pass of one program over all of them.
+_sdl=$(LC_ALL=C awk '
+	BEGIN { n = split("pthread-staged/|${PTHREAD_STAGED}/|$PTHREAD_STAGED/", K, "|") }
+	{ sub(/#.*/, "") }
+	{ for (i = 1; i <= n; i++) if (index($0, K[i]) > 0 && $0 ~ /\.c([^[:alnum:]_]|$)/) {
+		f = FILENAME; sub(/.*\//, "", f); if (!(f in seen)) { seen[f] = 1; names = names " " f }; c++; break } }
+	END { print c + 0 names }
+' "$HERE"/build-*.sh) || _sdl="1 (unreadable script)"
+sd=${_sdl%% *}; sdf=${_sdl#"$sd"}
+# END_STAGED_DRIFT
 if [ "$sd" = 0 ]; then echo "STAGED-DRIFT pass files=0"; else echo "STAGED-DRIFT fail files=$sd in:$sdf"; echo "STAGECHK FAIL staged-drift=FAIL"; stage_fail; fi
 # darling.toml vs its generated files (gen-from-schema.py --check): one line SCHEMA-DRIFT pass|FAIL; FAIL fails the gate.
 python3 "$HERE/gen-from-schema.py" --check --out "$DARLING_BUILD_DIR" || { echo "STAGECHK FAIL schema-drift=FAIL"; stage_fail; }
@@ -539,16 +553,30 @@ python3 "$HERE/linux-syscall-coverage.py" --check --src "$SRCD/src/startup/mldr/
 # to the send queue (message-selftest), what a kqueue channel client may do to the event loop (monitor-selftest), and
 # that the build goes red on a failing step and builds an image again when its inputs changed (test-build-inputs.sh).
 # One line each, <NAME> pass|FAIL; a check that could not be built is a FAIL too.
-for _hc in "RPC-REPLY rpc-own-reply-check.sh" "SHARED-MEMORY shared-memory-selftest/run.sh" \
-	"SEND-QUEUE message-selftest/run.sh" "EVENT-LOOP monitor-selftest/run.sh" "BUILD-INPUTS test-build-inputs.sh"; do
-	_hcn=${_hc%% *}; _hcl=$(mktemp "${TMPDIR:-/tmp}/host-check.XXXXXX")
-	DARLING_SRC_DIR="$SRCD" sh "$HERE/${_hc#* }" > "$_hcl" 2>&1; _hcr=$?
-	if [ "$_hcr" = 0 ]; then echo "$_hcn pass"; rm -f "$_hcl"
-	else
-		echo "$_hcn FAIL rc=$_hcr"; tail -20 "$_hcl"; rm -f "$_hcl"
-		echo "STAGECHK FAIL $(echo "$_hcn" | tr A-Z a-z)=FAIL"; stage_fail
-	fi
-done
+# They share nothing (each works in its own temporary directory), so they run side by side; the lines come out in the
+# order of the list once all of them have ended, and a check that leaves no status is a FAIL.
+host_checks() { # "NAME script" ...
+	_hcd=$(mktemp -d "${TMPDIR:-/tmp}/host-checks.XXXXXX") || { echo "STAGECHK FAIL host-checks=FAIL (no temporary directory)"; stage_fail; return 0; }
+	_hcp=""; _hcf=0
+	for _hc in "$@"; do
+		_hcn=${_hc%% *}
+		( DARLING_SRC_DIR="$SRCD" sh "$HERE/${_hc#* }" > "$_hcd/$_hcn.log" 2>&1; echo $? > "$_hcd/$_hcn.rc" ) &
+		_hcp="$_hcp $!"
+	done
+	wait $_hcp
+	for _hc in "$@"; do
+		_hcn=${_hc%% *}; _hcr=$(cat "$_hcd/$_hcn.rc" 2>/dev/null)
+		if [ "$_hcr" = 0 ]; then echo "$_hcn pass"
+		else
+			echo "$_hcn FAIL rc=${_hcr:-none}"; tail -20 "$_hcd/$_hcn.log"
+			echo "STAGECHK FAIL $(echo "$_hcn" | tr A-Z a-z)=FAIL"; _hcf=1
+		fi
+	done
+	rm -rf "$_hcd"
+	[ "$_hcf" = 0 ] || stage_fail
+}
+host_checks "RPC-REPLY rpc-own-reply-check.sh" "SHARED-MEMORY shared-memory-selftest/run.sh" \
+	"SEND-QUEUE message-selftest/run.sh" "EVENT-LOOP monitor-selftest/run.sh" "BUILD-INPUTS test-build-inputs.sh"
 # END_SERVER_HOST_CHECKS
 # One tree, one final build, nothing grows: keep-one-check.sh --clean-sockets first removes stale mldr sockets (dead pid, unheld, >5 min; line KEEP-ONE sockets ...), the check itself is read-only.
 # keepone is reported as exactly three outcomes (decision 22.11 19:14; the gate never applies, only --clean-sockets):
