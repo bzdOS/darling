@@ -875,6 +875,96 @@ static void named_words(void)
 }
 /* END_NAMED_WORDS */
 
+/* START_CPU_IDENTITY: the fields XNU takes apart or spells out from cpuid (osfmk/i386/cpuid.c) */
+// XNU's feature_map in its own order, by bit of the leaf 1 word with ecx above edx
+static const struct { unsigned char bit; char name[10]; } feature_names[] = {
+	{ 0, "FPU" }, { 1, "VME" }, { 2, "DE" }, { 3, "PSE" }, { 4, "TSC" }, { 5, "MSR" }, { 6, "PAE" },
+	{ 7, "MCE" }, { 8, "CX8" }, { 9, "APIC" }, { 11, "SEP" }, { 12, "MTRR" }, { 13, "PGE" }, { 14, "MCA" },
+	{ 15, "CMOV" }, { 16, "PAT" }, { 17, "PSE36" }, { 18, "PSN" }, { 19, "CLFSH" }, { 21, "DS" },
+	{ 22, "ACPI" }, { 23, "MMX" }, { 24, "FXSR" }, { 25, "SSE" }, { 26, "SSE2" }, { 27, "SS" }, { 28, "HTT" },
+	{ 29, "TM" }, { 31, "PBE" }, { 32, "SSE3" }, { 33, "PCLMULQDQ" }, { 34, "DTES64" }, { 35, "MON" },
+	{ 36, "DSCPL" }, { 37, "VMX" }, { 38, "SMX" }, { 39, "EST" }, { 40, "TM2" }, { 41, "SSSE3" },
+	{ 42, "CID" }, { 44, "FMA" }, { 45, "CX16" }, { 46, "TPR" }, { 47, "PDCM" }, { 51, "SSE4.1" },
+	{ 52, "SSE4.2" }, { 53, "x2APIC" }, { 54, "MOVBE" }, { 55, "POPCNT" }, { 57, "AES" }, { 63, "VMM" },
+	{ 49, "PCID" }, { 58, "XSAVE" }, { 59, "OSXSAVE" }, { 43, "SEGLIM64" }, { 56, "TSCTMR" },
+	{ 60, "AVX1.0" }, { 62, "RDRAND" }, { 61, "F16C" },
+};
+
+static void cpu_number(const char *leaf, unsigned int wanted)
+{
+	char label[32];
+	int value = -1;
+	int read = cpu_word(leaf, &value, sizeof value);
+
+	snprintf(label, sizeof label, "cpu-%s", leaf);
+	check(label, read && value == (int)wanted, value, wanted);
+}
+
+static void cpu_text(const char *leaf, const char *wanted)
+{
+	char name[64], value[512] = "";
+	size_t len = sizeof value;
+	int same;
+
+	snprintf(name, sizeof name, "machdep.cpu.%s", leaf);
+	// the length XNU reports counts the terminating NUL
+	same = sysctlbyname(name, value, &len, NULL, 0) == 0 && len == strlen(wanted) + 1 && strcmp(value, wanted) == 0;
+	snprintf(name, sizeof name, "cpu-%s", leaf);
+	check(name, same, len, strlen(wanted) + 1);
+	if (!same)
+		printf("HOSTF %s text=\"%.500s\" wanted=\"%s\"\n", name, value, wanted);
+}
+
+static void cpu_identity(void)
+{
+	uint32_t regs[4], brand[13] = { 0 };
+	char vendor[13] = "", features[512] = "";
+	const char *start = (const char *)brand;
+	unsigned int family, model, i;
+	uint64_t bits;
+	int cores = 0, value = 0, known;
+	size_t len = sizeof cores;
+
+	cpuid(0, regs);
+	memcpy(vendor, &regs[1], 4);
+	memcpy(vendor + 4, &regs[3], 4);
+	memcpy(vendor + 8, &regs[2], 4);
+	cpu_text("vendor", vendor);
+
+	cpuid(1, regs);
+	family = regs[0] >> 8 & 0xf;
+	model = regs[0] >> 4 & 0xf;
+	if (family == 0xf)
+		family += regs[0] >> 20 & 0xff;
+	// XNU looks at the composed family here
+	if (family == 0x6 || family == 0xf)
+		model += (regs[0] >> 16 & 0xf) << 4;
+	cpu_number("family", family);
+	cpu_number("model", model);
+	cpu_number("stepping", regs[0] & 0xf);
+
+	bits = (uint64_t)regs[2] << 32 | regs[3];
+	for (i = 0; i < sizeof feature_names / sizeof feature_names[0]; i++) {
+		if (!(bits >> feature_names[i].bit & 1))
+			continue;
+		if (features[0] != '\0')
+			strcat(features, " ");
+		strcat(features, feature_names[i].name);
+	}
+	cpu_text("features", features);
+
+	for (i = 0; i < 3; i++)
+		cpuid(0x80000002u + i, brand + 4 * i);
+	while (*start == ' ')
+		start++;
+	cpu_text("brand_string", start);
+
+	// one package: the cores of a package are all of them
+	known = sysctlbyname("hw.physicalcpu", &cores, &len, NULL, 0) == 0 && cores > 0;
+	check("cpu-core-count", known && cpu_word("core_count", &value, sizeof value) && value == cores, value, cores);
+}
+/* END_CPU_IDENTITY */
+
 int main(void)
 {
 	host_basic_info_data_t info;
@@ -896,6 +986,7 @@ int main(void)
 	sizes_known();
 	processor_load(&info);
 	named_words();
+	cpu_identity();
 	residency();
 	if (failed[0] != '\0') {
 		printf("PROBE-FAIL host-facts:%s\n", failed);
