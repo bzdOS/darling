@@ -667,3 +667,5 @@ cocotron cocotron-quartzcore-transaction-handlers.patch
 cocotron cocotron-onyx2d-png-read-bounds.patch
 # cocotron-appkit-event-window-number.patch: a mouse event made with a window number crashed.
 cocotron cocotron-appkit-event-window-number.patch
+# cocotron-wayland-pointer-tracking.patch: the pointer over a Wayland window reached no tracking area.
+cocotron cocotron-wayland-pointer-tracking.patch

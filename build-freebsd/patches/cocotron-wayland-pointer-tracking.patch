@@ -1,0 +1,502 @@
+diff --git a/AppKit/NSDisplay.m b/AppKit/NSDisplay.m
+index cacd899..eefdc87 100644
+--- a/AppKit/NSDisplay.m
++++ b/AppKit/NSDisplay.m
+@@ -310,6 +310,10 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+     return 0;
+ }
+ 
++- (NSUInteger) pressedMouseButtons {
++    return 0;
++}
++
+ - (NSArray *) orderedWindowNumbers {
+     NSInvalidAbstractInvocation();
+     return nil;
+diff --git a/AppKit/NSEvent.subproj/NSEvent.m b/AppKit/NSEvent.subproj/NSEvent.m
+index d0bad98..d0b1b4a 100644
+--- a/AppKit/NSEvent.subproj/NSEvent.m
++++ b/AppKit/NSEvent.subproj/NSEvent.m
+@@ -40,6 +40,10 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+     return [[NSDisplay currentDisplay] currentModifierFlags];
+ }
+ 
+++ (NSUInteger) pressedMouseButtons {
++    return [[NSDisplay currentDisplay] pressedMouseButtons];
++}
++
+ - (instancetype) initWithType: (NSEventType) type
+                      location: (NSPoint) location
+                 modifierFlags: (NSEventModifierFlags) modifierFlags
+diff --git a/AppKit/NSView.m b/AppKit/NSView.m
+index 600bbce..a904761 100644
+--- a/AppKit/NSView.m
++++ b/AppKit/NSView.m
+@@ -1499,7 +1499,10 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+             NSTrackingArea *area = [_trackingAreas objectAtIndex: i];
+             NSRect rectOfInterest;
+ 
+-            rectOfInterest = NSIntersectionRect([area rect], [self bounds]);
++            // with NSTrackingInVisibleRect the rectangle of the area is ignored, and usually empty
++            rectOfInterest = ([area options] & NSTrackingInVisibleRect)
++                    ? [self visibleRect]
++                    : NSIntersectionRect([area rect], [self bounds]);
+ 
+             if (rectOfInterest.size.width > 0. &&
+                 rectOfInterest.size.height > 0.) {
+diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
+index 5476daf..bd3294c 100644
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -3158,7 +3158,14 @@ static BOOL _allowsAutomaticWindowTabbing;
+     return [NSApp modalWindow] != self;
+ }
+ 
+-- (BOOL) platformWindowSetCursorEvent: (CGWindow *) window {
++/* START_NSWINDOW_POINTER_TRACKING */
++// Everything tracking areas and cursor rects are told follows from two facts a backend reports: the pointer is over
++// the window, at mouseLocationOutsideOfEventStream, or it has left.
++- (BOOL) _updateTrackingAreasWithPointerInWindow: (BOOL) pointerInWindow {
++    // the handlers may close the window
++    [[self retain] autorelease];
++
++    NSUInteger buttons = [NSEvent pressedMouseButtons];
+     NSMutableArray *exited = [NSMutableArray array];
+     NSMutableArray *entered = [NSMutableArray array];
+     NSMutableArray *moved = [NSMutableArray array];
+@@ -3172,8 +3179,15 @@ static BOOL _allowsAutomaticWindowTabbing;
+     [self _resetTrackingAreas];
+ 
+     for (NSTrackingArea *area in _trackingAreas) {
++        // While a button is down the pointer belongs to the drag: an area that did not ask to follow drags keeps its
++        // state until the button is released.
++        if (buttons != 0 && ![area _isToolTip] &&
++            !([area options] & NSTrackingEnabledDuringMouseDrag)) {
++            continue;
++        }
++
+         BOOL mouseWasInside = [area _mouseInside];
+-        BOOL mouseIsInside = NSPointInRect(mousePoint, [area _rectInWindow]);
++        BOOL mouseIsInside = pointerInWindow && NSPointInRect(mousePoint, [area _rectInWindow]);
+         id owner = [area owner];
+ 
+         if ([area _isToolTip]) {
+@@ -3250,12 +3264,6 @@ static BOOL _allowsAutomaticWindowTabbing;
+                     mouseIsInside = NO;
+             }
+ 
+-            // FIXME:
+-            if (options & NSTrackingEnabledDuringMouseDrag) {
+-                // NSLog(@"NSTrackingEnabledDuringMouseDrag handling
+-                // unimplemented.");
+-            }
+-
+             // Send appropriate events.
+             if (options & NSTrackingMouseEnteredAndExited && !mouseWasInside &&
+                 mouseIsInside) {
+@@ -3266,8 +3274,8 @@ static BOOL _allowsAutomaticWindowTabbing;
+                 mouseWasInside && !mouseIsInside) {
+                 [exited addObject: area];
+             }
+-            if (options & NSTrackingMouseMoved &&
+-                [self acceptsMouseMovedEvents]) {
++            // to the owner of the area, whether or not the window accepts mouse-moved events
++            if (options & NSTrackingMouseMoved && mouseIsInside && buttons == 0) {
+                 [moved addObject: area];
+             }
+             if (options & NSTrackingCursorUpdate && !mouseWasInside &&
+@@ -3382,7 +3390,7 @@ static BOOL _allowsAutomaticWindowTabbing;
+                      afterDelay: delay];
+     }
+ 
+-    if (!cursorIsSet) {
++    if (!cursorIsSet && pointerInWindow) {
+         NSPoint check = [_contentView convertPoint: mousePoint fromView: nil];
+ 
+         // We set the cursor to the current cursor if it is inside the content
+@@ -3402,6 +3410,15 @@ static BOOL _allowsAutomaticWindowTabbing;
+     return cursorIsSet;
+ }
+ 
++- (BOOL) platformWindowSetCursorEvent: (CGWindow *) window {
++    return [self _updateTrackingAreasWithPointerInWindow: YES];
++}
++
++- (void) platformWindowPointerExited: (CGWindow *) window {
++    [self _updateTrackingAreasWithPointerInWindow: NO];
++}
++/* END_NSWINDOW_POINTER_TRACKING */
++
+ - (NSUndoManager *) undoManager {
+     if ([_delegate respondsToSelector: @selector(windowWillReturnUndoManager:)])
+         return [_delegate windowWillReturnUndoManager: self];
+diff --git a/AppKit/Wayland.backend/WaylandDisplay.h b/AppKit/Wayland.backend/WaylandDisplay.h
+index 4520a77..5b9adce 100644
+--- a/AppKit/Wayland.backend/WaylandDisplay.h
++++ b/AppKit/Wayland.backend/WaylandDisplay.h
+@@ -128,11 +128,10 @@
+      */
+     NSMutableDictionary *_windowsBySurface;
+ 
+-    /* Extension point for the input agent: last pointer location reported
+-     * by wl_pointer (once that listener exists). Until then this stays at
+-     * the origin and -mouseLocation says so honestly (see .m).
+-     */
+-    NSPoint _lastKnownMouseLocation;
++    /* START_WAYLAND_FOCUS */
++    /* the window AppKit was last told has the keyboard; not retained, cleared with its surface */
++    WaylandWindow *_activeWindow;
++    /* END_WAYLAND_FOCUS */
+ }
+ 
+ /// purpose: expose the live wl_display* so run-loop integration (event pump)
+diff --git a/AppKit/Wayland.backend/WaylandDisplay.m b/AppKit/Wayland.backend/WaylandDisplay.m
+index 4e3c044..d632c28 100644
+--- a/AppKit/Wayland.backend/WaylandDisplay.m
++++ b/AppKit/Wayland.backend/WaylandDisplay.m
+@@ -301,6 +301,8 @@ static void _wayland_pointer_leave(void *data, struct wl_pointer *pointer,
+     (void) pointer;
+     (void) serial;
+     WaylandDisplay *self = (WaylandDisplay *) data;
++    /* no release is coming for a button that was down when the pointer was taken away */
++    self->_pointerButtonMask = 0;
+     [self->_input waylandPointerLeave: surface];
+ }
+ 
+@@ -349,6 +351,9 @@ static void _wayland_pointer_button(void *data, struct wl_pointer *pointer,
+     [self->_input waylandPointerButton: button
+                                 pressed: pressed
+                           modifierFlags: modifierFlags];
++    /* the drag is over: tracking areas it was kept from catch up with the pointer */
++    if (!pressed)
++        [self->_input pointerStateChanged];
+ }
+ 
+ static void _wayland_pointer_axis(void *data, struct wl_pointer *pointer,
+@@ -409,6 +414,7 @@ static void _wayland_seat_capabilities(void *data, struct wl_seat *seat,
+         wl_pointer_destroy(self->_pointer);
+         self->_pointer = NULL;
+         self->_pointerButtonMask = 0;
++        [self->_input waylandPointerLeave: NULL];
+     }
+ }
+ 
+@@ -450,7 +456,6 @@ static const struct wl_seat_listener _wayland_seat_listener = {
+ 
+         _outputScale = 1;
+         _windowsBySurface = [NSMutableDictionary new];
+-        _lastKnownMouseLocation = NSZeroPoint;
+ 
+         _registry = wl_display_get_registry(_display);
+         wl_registry_add_listener(_registry, &_wayland_registry_listener, self);
+@@ -577,6 +582,8 @@ static const struct wl_seat_listener _wayland_seat_listener = {
+         [_input waylandForgetWindow: [_windowsBySurface objectForKey: key]];
+         if (_keyboardFocusSurface == surface)
+             _keyboardFocusSurface = NULL;
++        if (_activeWindow == [_windowsBySurface objectForKey: key])
++            _activeWindow = nil;
+         /* END_WAYLAND_FORGET_WINDOW */
+         [_windowsBySurface removeObjectForKey: key];
+     }
+@@ -738,18 +745,17 @@ static const struct wl_seat_listener _wayland_seat_listener = {
+     return 15.0;
+ }
+ 
++/* where the pointer last was over one of our surfaces: a client is told nothing about it elsewhere */
+ - (NSPoint) mouseLocation {
+-    /* Extension point for the input agent: once a wl_pointer.motion
+-     * listener exists, it should update _lastKnownMouseLocation (and
+-     * flip Y the same way -[WaylandWindow transformPoint:] does for
+-     * window-local coordinates). Until then this honestly reports the
+-     * origin rather than fabricating a plausible-looking position. */
+-    return _lastKnownMouseLocation;
++    return [_input mouseLocation];
++}
++
++- (NSUInteger) pressedMouseButtons {
++    return _pointerButtonMask;
+ }
+ 
+ - (NSUInteger) currentModifierFlags {
+-    /* TODO: needs wl_keyboard.modifiers tracking — input agent's job. */
+-    return 0;
++    return [_input currentModifierFlags];
+ }
+ 
+ - (NSArray *) orderedWindowNumbers {
+@@ -837,6 +843,29 @@ static const struct wl_seat_listener _wayland_seat_listener = {
+         wl_display_dispatch(_display);
+ }
+ 
++/* START_WAYLAND_FOCUS */
++/* Tells AppKit what the listeners recorded: which window has the keyboard, then where the pointer is. From the event
++ * loop only, because this runs application code. YES if a window was told anything. */
++- (BOOL) _deliverWindowState {
++    BOOL delivered = NO;
++    WaylandWindow *focused = _keyboardFocusSurface != NULL
++            ? [self windowForSurface: _keyboardFocusSurface] : nil;
++
++    if (focused != _activeWindow) {
++        WaylandWindow *previous = [[_activeWindow retain] autorelease];
++        _activeWindow = focused;
++        /* the new one first, so that the application is never seen without an active window in between */
++        [[focused delegate] platformWindowActivated: focused displayIfNeeded: YES];
++        /* its delegate is nil if the handlers of the activation closed it */
++        [[previous delegate] platformWindowDeactivated: previous checkForAppDeactivation: NO];
++        /* which tracking areas are active depends on the key window */
++        [_input pointerStateChanged];
++        delivered = YES;
++    }
++    return [_input deliverPointerState] || delivered;
++}
++/* END_WAYLAND_FOCUS */
++
+ - (NSEvent *) nextEventMatchingMask: (NSEventMask) mask
+                           untilDate: (NSDate *) untilDate
+                              inMode: (NSRunLoopMode) mode
+@@ -848,6 +877,7 @@ static const struct wl_seat_listener _wayland_seat_listener = {
+      * runs at most ~20 times a second and wakes at once on a socket event. The run loop (timers, ports) is given a
+      * non-blocking pass each round by the base implementation. */
+     [self _dispatchPendingWaylandEvents];
++    [self _deliverWindowState];
+     NSTimeInterval deadline = untilDate != nil ? [untilDate timeIntervalSinceReferenceDate]
+                                                : [[NSDate distantFuture] timeIntervalSinceReferenceDate];
+     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+@@ -861,6 +891,8 @@ static const struct wl_seat_listener _wayland_seat_listener = {
+         if (slice > 0.02)
+             slice = 0.02; /* wake for run loop sources (timers, ports) that the socket poll cannot see */
+         [self _waitForWaylandEventsFor: slice];
++        if ([self _deliverWindowState])
++            break; /* the caller redraws what the handlers changed */
+         if ([[NSRunLoop currentRunLoop] runMode: mode beforeDate: [NSDate date]])
+             break; /* a run loop source ran: return to the caller like the base implementation does */
+     }
+diff --git a/AppKit/Wayland.backend/WaylandInput.h b/AppKit/Wayland.backend/WaylandInput.h
+index a9a2f07..e74f5fb 100644
+--- a/AppKit/Wayland.backend/WaylandInput.h
++++ b/AppKit/Wayland.backend/WaylandInput.h
+@@ -132,6 +132,13 @@ struct wl_surface;
+      * need this ivar because every X event embeds its target window). */
+     WaylandWindow *_currentPointerTarget;
+ 
++    /* START_WAYLAND_POINTER_DELIVERY */
++    /* The window AppKit was last told holds the pointer, whether it has moved since, and where it is on the screen. */
++    WaylandWindow *_trackedWindow;
++    BOOL _pointerMoved;
++    NSPoint _mouseLocation;
++    /* END_WAYLAND_POINTER_DELIVERY */
++
+     __weak WaylandDisplay *_display;
+ }
+ 
+@@ -304,6 +311,17 @@ struct wl_surface;
+  */
+ - (NSEventModifierFlags) currentModifierFlags;
+ 
++/* START_WAYLAND_POINTER_DELIVERY */
++/* purpose: tell AppKit where the pointer is, for tracking areas and cursors. The listeners only record it: this
++ *          is called from the event loop, because what it calls is application code.
++ * output: YES if a window was told anything. */
++- (BOOL) deliverPointerState;
++/* something else changed what the pointer's position means: tell AppKit again */
++- (void) pointerStateChanged;
++/* in screen coordinates */
++- (NSPoint) mouseLocation;
++/* END_WAYLAND_POINTER_DELIVERY */
++
+ /* START_WAYLAND_FORGET_WINDOW */
+ /* purpose: drop the plain pointers to a window that is going away. */
+ - (void) waylandForgetWindow: (WaylandWindow *) window;
+diff --git a/AppKit/Wayland.backend/WaylandInput.m b/AppKit/Wayland.backend/WaylandInput.m
+index 02fe8d6..f13d723 100644
+--- a/AppKit/Wayland.backend/WaylandInput.m
++++ b/AppKit/Wayland.backend/WaylandInput.m
+@@ -385,9 +385,50 @@
+         _currentPointerTarget = nil;
+     if (_lastMotionTarget == window)
+         _lastMotionTarget = nil;
++    if (_trackedWindow == window)
++        _trackedWindow = nil;
+ }
+ /* END_WAYLAND_FORGET_WINDOW */
+ 
++/* START_WAYLAND_POINTER_DELIVERY */
++- (void) _recordPointer: (NSPoint) surfaceLocal {
++    [_currentPointerTarget setLastKnownCursorPosition: surfaceLocal];
++    NSPoint local = [_currentPointerTarget transformPoint: surfaceLocal];
++    NSRect frame = [_currentPointerTarget frame];
++    _mouseLocation = NSMakePoint(frame.origin.x + local.x, frame.origin.y + local.y);
++    _pointerMoved = YES;
++}
++
++- (void) pointerStateChanged {
++    _pointerMoved = YES;
++}
++
++- (NSPoint) mouseLocation {
++    return _mouseLocation;
++}
++
++/* The ivars are read again after each call out: the handlers may close either window. */
++- (BOOL) deliverPointerState {
++    BOOL delivered = NO;
++
++    if (_trackedWindow != nil && _trackedWindow != _currentPointerTarget) {
++        WaylandWindow *left = _trackedWindow;
++        _trackedWindow = nil;
++        [[left delegate] platformWindowPointerExited: left];
++        delivered = YES;
++    }
++    if (_pointerMoved) {
++        _pointerMoved = NO;
++        if (_currentPointerTarget != nil) {
++            _trackedWindow = _currentPointerTarget;
++            [[_trackedWindow delegate] platformWindowSetCursorEvent: _trackedWindow];
++            delivered = YES;
++        }
++    }
++    return delivered;
++}
++/* END_WAYLAND_POINTER_DELIVERY */
++
+ - (void) waylandPointerEnter: (struct wl_surface *) surface
+                     surfaceX: (double) surfaceX
+                     surfaceY: (double) surfaceY {
+@@ -398,23 +439,19 @@
+     NSPoint local = NSMakePoint((CGFloat) surfaceX, (CGFloat) surfaceY);
+     _lastMotionPos = [_currentPointerTarget transformPoint: local]; // WaylandWindow.h:97
+     _lastMotionTarget = _currentPointerTarget;
++    [self _recordPointer: local];
+     /* START_WAYLAND_DEMINIATURIZE */
+     [_currentPointerTarget compositorShowsWindow];
+     /* END_WAYLAND_DEMINIATURIZE */
+-    // X11Display's EnterNotify handler (X11Display.m:1222-1229) only
+-    // updates the "last known cursor position" bookkeeping and doesn't
+-    // post an NSEvent (AppKit has no direct NSMouseEntered-from-window-
+-    // server-crossing event in this code path - NSMouseEntered is
+-    // synthesized higher up from tracking areas, not from the display
+-    // backend). We match that: no event posted here either.
++    // No NSEvent is posted here: NSMouseEntered is made from tracking areas, which
++    // -deliverPointerState brings up to date.
+ }
+ 
+ - (void) waylandPointerLeave: (struct wl_surface *) surface {
+-    if ([_currentPointerTarget isEqual: [_display windowForSurface: surface]]) {
++    /* no surface: the one left is already destroyed, or the pointer itself is gone */
++    if (surface == NULL || _currentPointerTarget == [_display windowForSurface: surface]) {
+         _currentPointerTarget = nil;
+     }
+-    // Mirrors X11Display's LeaveNotify (X11Display.m:1231-1233): no
+-    // ivar update beyond bookkeeping, no NSEvent posted.
+ }
+ 
+ - (void) waylandPointerMotion: (double) surfaceX
+@@ -450,6 +487,7 @@
+     // whether it truly uses live surface height rather than something
+     // stale - could not be checked; flagging for whoever writes it.)
+     NSPoint pos = [_currentPointerTarget transformPoint: surfaceLocal];
++    [self _recordPointer: surfaceLocal];
+ 
+     CGFloat deltaX = pos.x - _lastMotionPos.x;
+     CGFloat deltaY = pos.y - _lastMotionPos.y;
+diff --git a/AppKit/Wayland.backend/WaylandWindow.h b/AppKit/Wayland.backend/WaylandWindow.h
+index a99afbe..872b15f 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.h
++++ b/AppKit/Wayland.backend/WaylandWindow.h
+@@ -96,7 +96,7 @@ typedef enum {
+     BOOL _hasShadow;
+     BOOL _mapped; // a buffer is attached
+ 
+-    NSPoint _lastMotionPos; // extension point for the input agent
++    NSPoint _lastMotionPos; // where the pointer last was, in window coordinates
+ }
+ 
+ - (instancetype) initWithDelegate: (NSWindow *) delegate;
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index 1d3bc2b..64626e2 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -916,17 +916,16 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+ }
+ /* END_WAYLAND_ABSTRACT_METHODS */
+ 
++/* START_WAYLAND_POINTER_POSITION */
++/* in window coordinates, converted once, when the pointer reported it */
+ - (NSPoint) mouseLocationOutsideOfEventStream {
+-    return [self transformPoint: _lastMotionPos];
++    return _lastMotionPos;
+ }
+ 
+ - (void) setLastKnownCursorPosition: (CGPoint) point {
+-    /* Extension point for the input agent's wl_pointer.motion listener —
+-     * mirrors X11Window's -setLastKnownCursorPosition:
+-     * (X11Window.m:646-648) exactly so wiring pointer input later is a
+-     * drop-in call to this existing method, not new plumbing. */
+     _lastMotionPos = [self transformPoint: point];
+ }
++/* END_WAYLAND_POINTER_POSITION */
+ 
+ - (void) addEntriesToDeviceDictionary: (NSDictionary *) entries {
+     (void) entries;
+@@ -936,19 +935,13 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+      * an NSMutableDictionary ivar if/when something needs it. */
+ }
+ 
++/* START_WAYLAND_WINDOW_POINT */
++/* Surface coordinates (from the top left) to window coordinates (from the bottom left): a point inside a window
++ * flips against the height of the window, unlike a frame on the screen below. */
+ - (NSPoint) transformPoint: (NSPoint) pos {
+-    /* Same top-left-origin (Wayland) <-> bottom-left-origin (Cocoa) flip
+-     * X11Window performs (X11Window.m:713-719), against our tracked
+-     * primary output height instead of X11's DisplayHeight(). Falls back
+-     * to the same 768px placeholder WaylandDisplay.m's -screens uses if no
+-     * real output mode has been reported yet, so the two stay consistent
+-     * with each other even in that degraded state. */
+-    NSArray *screens = [[NSDisplay currentDisplay] screens];
+-    CGFloat screenHeight = 768.0;
+-    if ([screens count] > 0)
+-        screenHeight = [(NSScreen *) [screens objectAtIndex: 0] frame].size.height;
+-    return NSMakePoint(pos.x, screenHeight - pos.y);
++    return NSMakePoint(pos.x, _frame.size.height - pos.y);
+ }
++/* END_WAYLAND_WINDOW_POINT */
+ 
+ - (O2Rect) transformFrame: (O2Rect) frame {
+     NSArray *screens = [[NSDisplay currentDisplay] screens];
+diff --git a/AppKit/include/AppKit/NSDisplay.h b/AppKit/include/AppKit/NSDisplay.h
+index 8860a08..77f6611 100644
+--- a/AppKit/include/AppKit/NSDisplay.h
++++ b/AppKit/include/AppKit/NSDisplay.h
+@@ -95,6 +95,8 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ 
+ - (NSPoint) mouseLocation;
+ - (NSUInteger) currentModifierFlags;
++/* bit 0 the left button, bit 1 the right one, bit 2 and up the others */
++- (NSUInteger) pressedMouseButtons;
+ 
+ - (NSArray *) orderedWindowNumbers;
+ 
+diff --git a/AppKit/include/AppKit/NSEvent.h b/AppKit/include/AppKit/NSEvent.h
+index 0677f2e..6b60ea5 100644
+--- a/AppKit/include/AppKit/NSEvent.h
++++ b/AppKit/include/AppKit/NSEvent.h
+@@ -212,6 +212,7 @@ enum { NSApplicationActivated = 0, NSApplicationDeactivated = 1 };
+ 
+ + (NSPoint) mouseLocation;
+ + (NSEventModifierFlags) modifierFlags;
+++ (NSUInteger) pressedMouseButtons;
+ 
+ - (instancetype) initWithType: (NSEventType) type
+                      location: (NSPoint) location
+diff --git a/CoreGraphics/include/CoreGraphics/CGWindow.h b/CoreGraphics/include/CoreGraphics/CGWindow.h
+index e1112f4..2ccc501 100644
+--- a/CoreGraphics/include/CoreGraphics/CGWindow.h
++++ b/CoreGraphics/include/CoreGraphics/CGWindow.h
+@@ -161,6 +161,7 @@ typedef uint32_t CGWindowID;
+ - (BOOL) platformWindowIgnoreModalMessages: (CGWindow *) window;
+ 
+ - (BOOL) platformWindowSetCursorEvent: (CGWindow *) window;
++- (void) platformWindowPointerExited: (CGWindow *) window;
+ 
+ - (void) platformWindowDidInvalidateCGContext: (CGWindow *) window;
+ 
