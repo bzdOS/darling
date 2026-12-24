@@ -1573,6 +1573,7 @@ mldr_wait_options_to_freebsd(long guest_options, int guest_is_linux)
 }
 
 #include "linux_ifioctl.h" /* Linux SIOCGIF* -> host ifreq ioctls; needs freebsd_raw_syscall */
+#include "linux_ttyioctl.h" /* Linux terminal ioctls -> host ones; needs freebsd_raw_syscall */
 
 /* START_EPOLL_KNOTES
  * An epoll registration is nothing but the knotes of the descriptor on the kqueue: close() and EPOLL_CTL_DEL take
@@ -1609,7 +1610,8 @@ mldr_epoll_add(int epfd, int fd, short filter, int extra, uint64_t data, uint32_
 /* END_EPOLL_KNOTES */
 
 /* START_FD_IOCTL_XLATE
- * The guest issues the descriptor ioctls with Linux numbers. The arguments have the same layout on both sides.
+ * The guest issues the descriptor ioctls with Linux numbers. The arguments have the same layout on both sides, the
+ * terminal settings excepted: those and the other terminal requests are in linux_ttyioctl.h.
  */
 static long
 linux_fd_ioctl(long fd, unsigned long cmd, long arg)
@@ -1617,6 +1619,8 @@ linux_fd_ioctl(long fd, unsigned long cmd, long arg)
     unsigned long host;
     long r;
 
+    if (ltty_ioctl(fd, (uint32_t)cmd, arg, &r))
+        return r;
     switch (cmd) {
     case 0x541B: host = FIONREAD; break;
     case 0x5421: host = FIONBIO; break;
