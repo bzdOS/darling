@@ -1,0 +1,344 @@
+diff --git a/AppKit/Wayland.backend/WaylandDisplay.h b/AppKit/Wayland.backend/WaylandDisplay.h
+index b2c364a..b37aa11 100644
+--- a/AppKit/Wayland.backend/WaylandDisplay.h
++++ b/AppKit/Wayland.backend/WaylandDisplay.h
+@@ -147,6 +147,13 @@ struct wp_cursor_shape_device_v1;
+     int _cursorHideCount;
+     BOOL _cursorHiddenUntilMove;
+     /* END_WAYLAND_CURSOR */
++
++    /* START_WAYLAND_RUNLOOP */
++    CFSocketRef _waylandSocket;
++    CFRunLoopSourceRef _waylandSocketSource;
++    CFRunLoopSourceRef _wakeSource;
++    CFRunLoopObserverRef _flushObserver;
++    /* END_WAYLAND_RUNLOOP */
+ }
+ 
+ /// purpose: expose the live wl_display* so run-loop integration (event pump)
+@@ -195,23 +202,22 @@ struct wp_cursor_shape_device_v1;
+ /// sideEffects: none
+ - (WaylandWindow *) windowForSurface: (struct wl_surface *) surface;
+ 
+-/// purpose: pump libwayland's socket (dispatch queued events, flush pending
+-///          requests) so buffer-release callbacks, xdg_surface.configure
+-///          acks, and (once wired up) input events actually get processed.
+-///          Cocotron's AppKit run loop has no built-in knowledge of a
+-///          Wayland fd, so this must be called from somewhere reachable on
+-///          every pass through the event loop; today that's
+-///          -nextEventMatchingMask:untilDate:inMode:dequeue: (mirroring how
+-///          X11Display folds XNextEvent-driven work into the same call,
+-///          X11Display.m:958-979), which is simple but polling-based. A
+-///          real integration would register the wl_display fd
+-///          (wl_display_get_fd) with CFRunLoop the way X11Display does for
+-///          its X11 socket under DARLING (X11Display.m:107-120) — not done
+-///          here; TODO for whoever wires the run loop up properly.
++/// purpose: read what the compositor has sent, run the listeners and flush pending
++///          requests, without blocking. The run loop calls it when the display's
++///          socket (wl_display_get_fd) becomes readable.
+ /// input: none
+ /// output: none
+-/// sideEffects: processes and dispatches any queued Wayland events; may
+-///              invoke buffer-release / configure listeners synchronously
++/// sideEffects: may invoke buffer-release / configure / input listeners synchronously
+ - (void) _dispatchPendingWaylandEvents;
+ 
++/* START_WAYLAND_RUNLOOP */
++/// purpose: make a wait in -nextEventMatchingMask:... return, for what was recorded
++///          outside of it (an event posted from another thread, a listener run by
++///          a blocking dispatch elsewhere).
++/// input: none
++/// output: none
++/// sideEffects: signals a source of the main run loop and wakes the loop
++- (void) wakeEventLoop;
++/* END_WAYLAND_RUNLOOP */
++
+ @end
+diff --git a/AppKit/Wayland.backend/WaylandDisplay.m b/AppKit/Wayland.backend/WaylandDisplay.m
+index 365c97a..4577472 100644
+--- a/AppKit/Wayland.backend/WaylandDisplay.m
++++ b/AppKit/Wayland.backend/WaylandDisplay.m
+@@ -33,7 +33,9 @@
+ #import <AppKit/NSScreen.h>
+ #import <AppKit/NSFontTypeface.h>
+ #import <AppKit/NSWindow.h>
++#import <CoreFoundation/CoreFoundation.h>
+ #import <Foundation/NSException.h>
++#import <Foundation/NSRunLoop.h>
+ #import <Foundation/NSValue.h>
+ 
+ #import <dlfcn.h>
+@@ -57,6 +59,10 @@
+ 
+ @interface WaylandDisplay ()
+ - (void) _applyCursor;
++/* START_WAYLAND_RUNLOOP */
++- (BOOL) _attachToRunLoop;
++- (void) _addToRunLoopMode: (NSString *) mode;
++/* END_WAYLAND_RUNLOOP */
+ @end
+ 
+ @implementation WaylandDisplay
+@@ -482,6 +488,31 @@ static const struct wl_seat_listener _wayland_seat_listener = {
+     .name = _wayland_seat_name,
+ };
+ 
++/* START_WAYLAND_RUNLOOP */
++/* ==========================================================================
++ * Run loop: it sleeps on the compositor socket and on its wake-up port at once
++ * ========================================================================== */
++
++static void _wayland_socket_ready(CFSocketRef socket, CFSocketCallBackType type,
++                                  CFDataRef address, const void *data, void *info) {
++    [(WaylandDisplay *) info _dispatchPendingWaylandEvents];
++}
++
++static void _wayland_wake_perform(void *info) {
++}
++
++static void _wayland_before_waiting(CFRunLoopObserverRef observer,
++                                    CFRunLoopActivity activity, void *info) {
++    WaylandDisplay *self = (WaylandDisplay *) info;
++
++    /* events a blocking roundtrip has read already: the socket will not announce them */
++    if (wl_display_dispatch_pending(self->_display) > 0)
++        [self wakeEventLoop];
++    /* requests made by timers and sources would stay in the buffer while the thread sleeps */
++    wl_display_flush(self->_display);
++}
++/* END_WAYLAND_RUNLOOP */
++
+ /* ==========================================================================
+  * NSDisplay overrides
+  * ========================================================================== */
+@@ -573,12 +604,38 @@ static const struct wl_seat_listener _wayland_seat_listener = {
+             return nil;
+         }
+ 
++        /* START_WAYLAND_RUNLOOP */
++        if (![self _attachToRunLoop]) {
++            NSLog(@"WaylandDisplay: cannot watch the compositor socket in the run loop");
++            [self release];
++            return nil;
++        }
++        /* END_WAYLAND_RUNLOOP */
++
+         return self;
+     }
+     return self;
+ }
+ 
+ - (void) dealloc {
++    /* START_WAYLAND_RUNLOOP */
++    /* before the disconnect, which closes the descriptor they watch */
++    if (_flushObserver != NULL) {
++        CFRunLoopObserverInvalidate(_flushObserver);
++        CFRelease(_flushObserver);
++    }
++    if (_wakeSource != NULL) {
++        CFRunLoopSourceInvalidate(_wakeSource);
++        CFRelease(_wakeSource);
++    }
++    if (_waylandSocketSource != NULL)
++        CFRelease(_waylandSocketSource);
++    if (_waylandSocket != NULL) {
++        CFSocketInvalidate(_waylandSocket);
++        CFRelease(_waylandSocket);
++    }
++    /* END_WAYLAND_RUNLOOP */
++
+     [_windowsBySurface release];
+     [_input release];
+ 
+@@ -612,6 +669,55 @@ static const struct wl_seat_listener _wayland_seat_listener = {
+     [super dealloc];
+ }
+ 
++/* START_WAYLAND_RUNLOOP */
++- (BOOL) _attachToRunLoop {
++    CFSocketContext socketContext = {0, self, NULL, NULL, NULL};
++    CFRunLoopSourceContext wakeContext = {0};
++    CFRunLoopObserverContext observerContext = {0, self, NULL, NULL, NULL};
++
++    _waylandSocket = CFSocketCreateWithNative(NULL, wl_display_get_fd(_display),
++                                              kCFSocketReadCallBack,
++                                              _wayland_socket_ready, &socketContext);
++    if (_waylandSocket == NULL)
++        return NO;
++    /* the descriptor belongs to libwayland */
++    CFSocketSetSocketFlags(_waylandSocket, CFSocketGetSocketFlags(_waylandSocket) &
++                                                   ~kCFSocketCloseOnInvalidate);
++    _waylandSocketSource = CFSocketCreateRunLoopSource(NULL, _waylandSocket, 0);
++
++    wakeContext.perform = _wayland_wake_perform;
++    _wakeSource = CFRunLoopSourceCreate(NULL, 0, &wakeContext);
++    /* the highest order: what other observers request before the sleep is flushed too */
++    _flushObserver = CFRunLoopObserverCreate(NULL, kCFRunLoopBeforeWaiting, true, 0x7fffffff,
++                                             _wayland_before_waiting, &observerContext);
++    if (_waylandSocketSource == NULL || _wakeSource == NULL || _flushObserver == NULL)
++        return NO;
++
++    [self _addToRunLoopMode: (NSString *) kCFRunLoopCommonModes];
++    return YES;
++}
++
++- (void) _addToRunLoopMode: (NSString *) mode {
++    CFRunLoopRef loop = CFRunLoopGetMain();
++
++    CFRunLoopAddSource(loop, _waylandSocketSource, (CFStringRef) mode);
++    CFRunLoopAddSource(loop, _wakeSource, (CFStringRef) mode);
++    CFRunLoopAddObserver(loop, _flushObserver, (CFStringRef) mode);
++}
++
++- (void) wakeEventLoop {
++    if (_wakeSource == NULL)
++        return;
++    CFRunLoopSourceSignal(_wakeSource);
++    CFRunLoopWakeUp(CFRunLoopGetMain());
++}
++
++- (void) postEvent: (NSEvent *) event atStart: (BOOL) atStart {
++    [super postEvent: event atStart: atStart];
++    [self wakeEventLoop];
++}
++/* END_WAYLAND_RUNLOOP */
++
+ - (struct wl_display *) waylandDisplay {
+     return _display;
+ }
+@@ -910,38 +1016,25 @@ static const struct wl_seat_listener _wayland_seat_listener = {
+ - (void) _dispatchPendingWaylandEvents {
+     if (_display == NULL)
+         return;
+-    /* wl_display_dispatch_pending only processes events already read off
+-     * the socket by a prior wl_display_dispatch/prepare_read cycle; since
+-     * we're not integrated with a real fd-watching run loop yet (see the
+-     * header doc), use the blocking-but-bounded wl_display_roundtrip-free
+-     * pattern from ipa-runtime/UIKit/src/UIWindow.m:359
+-     * (wl_display_dispatch_pending) followed by an explicit flush so any
+-     * requests we queued (e.g. a fresh wl_surface_commit) actually reach
+-     * the compositor. This does NOT block waiting for new events — if
+-     * nothing is queued, both calls are no-ops. */
+-    wl_display_dispatch_pending(_display);
++    int result = wl_display_dispatch_pending(_display);
+     if (wl_display_flush(_display) < 0 && errno != EAGAIN) {
+         NSLog(@"WaylandDisplay: wl_display_flush failed: %s", strerror(errno));
+     }
+-}
+ 
+-/* Wait for the compositor socket: up to `seconds`, returns early when events arrived. A readable socket is read and
+- * dispatched with wl_display_dispatch (the wayland shim exports no prepare_read/read_events), so configure, frame, key
+- * and pointer events are received while the application is inside its event loop (before this, nothing but a blocking
+- * wl_display_dispatch in window creation ever read the socket). */
+-- (void) _waitForWaylandEventsFor: (NSTimeInterval) seconds {
+-    if (_display == NULL)
+-        return;
+-    wl_display_dispatch_pending(_display);
+-    if (wl_display_flush(_display) < 0 && errno != EAGAIN)
+-        return;
++    /* START_WAYLAND_RUNLOOP */
+     struct pollfd pfd;
+     pfd.fd = wl_display_get_fd(_display);
+     pfd.events = POLLIN;
+     pfd.revents = 0;
+-    int ms = seconds <= 0 ? 0 : (int) (seconds * 1000.0 + 0.5);
+-    if (poll(&pfd, 1, ms) > 0 && (pfd.revents & POLLIN))
+-        wl_display_dispatch(_display);
++    /* wl_display_dispatch blocks when there is nothing to read; the wayland shim exports no prepare_read */
++    if (result >= 0 && poll(&pfd, 1, 0) > 0)
++        result = wl_display_dispatch(_display);
++    /* a broken connection stays readable for ever */
++    if (result < 0 && _waylandSocket != NULL) {
++        CFSocketInvalidate(_waylandSocket);
++        [self wakeEventLoop];
++    }
++    /* END_WAYLAND_RUNLOOP */
+ }
+ 
+ /* START_WAYLAND_FOCUS */
+@@ -972,31 +1065,28 @@ static const struct wl_seat_listener _wayland_seat_listener = {
+                              inMode: (NSRunLoopMode) mode
+                             dequeue: (BOOL) dequeue
+ {
+-    /* Block until an event is queued or the deadline passes, waking on the Wayland socket (no polling spin with a
+-     * zero timeout). A deadline that is already due (a modal session polls with [NSDate date] and the base class
+-     * answers with a placeholder event, never nil, so its loop would spin) is lifted to a short wait, so the loop
+-     * runs at most ~20 times a second and wakes at once on a socket event. The run loop (timers, ports) is given a
+-     * non-blocking pass each round by the base implementation. */
++    /* START_WAYLAND_RUNLOOP */
++    /* Sleep in the run loop until something happens or the deadline passes: the compositor socket, the wake-up
++     * source, the ports and timers of the mode all end the same sleep. The caller loops. A deadline that is already
++     * due (a modal session polls with [NSDate date] and the base class answers with a placeholder event, never nil,
++     * so its loop would spin) is lifted to a short wait. */
+     [self _dispatchPendingWaylandEvents];
+-    [self _deliverWindowState];
++    BOOL delivered = [self _deliverWindowState];
+     NSTimeInterval deadline = untilDate != nil ? [untilDate timeIntervalSinceReferenceDate]
+                                                : [[NSDate distantFuture] timeIntervalSinceReferenceDate];
+     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+     if ([mode isEqual: NSModalPanelRunLoopMode] && deadline <= now)
+         deadline = now + 0.05;
+-    while ([_eventQueue count] == 0) {
+-        now = [NSDate timeIntervalSinceReferenceDate];
+-        if (now >= deadline)
+-            break;
+-        NSTimeInterval slice = deadline - now;
+-        if (slice > 0.02)
+-            slice = 0.02; /* wake for run loop sources (timers, ports) that the socket poll cannot see */
+-        [self _waitForWaylandEventsFor: slice];
+-        if ([self _deliverWindowState])
+-            break; /* the caller redraws what the handlers changed */
+-        if ([[NSRunLoop currentRunLoop] runMode: mode beforeDate: [NSDate date]])
+-            break; /* a run loop source ran: return to the caller like the base implementation does */
++    /* the caller redraws what the handlers changed, so no sleep after a delivery */
++    if (!delivered && [_eventQueue count] == 0 && now < deadline) {
++        /* NSDefaultRunLoopMode is one of the common modes, under either of its names */
++        if (![mode isEqual: NSDefaultRunLoopMode] && ![mode isEqual: @"NSDefaultRunLoopMode"])
++            [self _addToRunLoopMode: mode];
++        [[NSRunLoop currentRunLoop] runMode: mode
++                                 beforeDate: [NSDate dateWithTimeIntervalSinceReferenceDate: deadline]];
++        [self _deliverWindowState];
+     }
++    /* END_WAYLAND_RUNLOOP */
+     return [super nextEventMatchingMask: mask
+                                untilDate: [NSDate date]
+                                   inMode: mode
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index 240ae42..186b151 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -247,6 +247,10 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+             return nil;
+         }
+     }
++    /* START_WAYLAND_RUNLOOP */
++    /* listeners ran outside the event loop: let it deliver what they recorded */
++    [_waylandDisplay wakeEventLoop];
++    /* END_WAYLAND_RUNLOOP */
+ 
+     return self;
+ }
+@@ -671,6 +675,9 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+                   strerror(errno));
+             return NULL;
+         }
++        /* START_WAYLAND_RUNLOOP */
++        [_waylandDisplay wakeEventLoop];
++        /* END_WAYLAND_RUNLOOP */
+     }
+ }
+ 
+@@ -801,7 +808,12 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+     /* Configures sent before the compositor saw the unmap are void, and acking one is a protocol
+      * error: take them in now, while they are ignored. Events can tear the window down, so nothing
+      * follows this. */
+-    wl_display_roundtrip([_waylandDisplay waylandDisplay]);
++    /* START_WAYLAND_RUNLOOP */
++    /* the display outlives the window, so it is taken before the events run */
++    WaylandDisplay *display = _waylandDisplay;
++    wl_display_roundtrip([display waylandDisplay]);
++    [display wakeEventLoop];
++    /* END_WAYLAND_RUNLOOP */
+ }
+ /* END_WAYLAND_SURFACE_STATE */
+ 

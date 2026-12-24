@@ -725,3 +725,5 @@ darlingserver darlingserver-tracer-exit-kills-tracees.patch
 # attributes beside them in silence. Applies after xnu-emulation-spawn-restricted-attributes.patch. Checked by
 # spawn-port-actions-probe.
 xnu xnu-emulation-spawn-port-actions.patch
+# cocotron-wayland-event-wait.patch: a run loop wake up did not end the wait for a window system event.
+cocotron cocotron-wayland-event-wait.patch
