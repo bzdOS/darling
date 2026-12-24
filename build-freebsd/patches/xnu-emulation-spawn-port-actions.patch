@@ -1,0 +1,519 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/conversion/process/posix_spawn.h b/darling/src/libsystem_kernel/emulation/include/conversion/process/posix_spawn.h
+index d6c9134..cd988ac 100644
+--- a/darling/src/libsystem_kernel/emulation/include/conversion/process/posix_spawn.h
++++ b/darling/src/libsystem_kernel/emulation/include/conversion/process/posix_spawn.h
+@@ -36,10 +36,16 @@ struct xnu__posix_spawnattr
+ 	int psa_darwin_role;
+ 	int psa_thread_limit;
+ 	uint64_t psa_max_addr;
+-	/* the fields that follow are not read */
++	_Bool psa_no_smt;
++	_Bool psa_tecs;
++	int psa_platform;
++	int psa_subcpuprefs[4];
++	uint32_t psa_options;
++	/* the pointers that follow are not read: the call hands their blocks over itself */
+ };
+ typedef struct xnu__posix_spawnattr* xnu_posix_spawnattr_t;
+ _Static_assert(__builtin_offsetof(struct xnu__posix_spawnattr, psa_max_addr) == 96, "layout of libsyscall's attributes");
++_Static_assert(__builtin_offsetof(struct xnu__posix_spawnattr, psa_options) == 128, "layout of libsyscall's attributes");
+ 
+ /* START_SPAWN_CREDENTIALS */
+ #define XNU_PROC_TYPE_MASK 0x0F00
+@@ -87,6 +93,43 @@ _Static_assert(sizeof(struct xnu__posix_spawn_persona_info) == 88, "layout of li
+ _Static_assert(sizeof(struct xnu__posix_spawn_coalition_info) == 48, "layout of libsyscall's coalitions");
+ /* END_SPAWN_CREDENTIALS */
+ 
++/* START_SPAWN_PORT_ACTIONS_LAYOUT */
++enum
++{
++	XNU_PSPA_SPECIAL = 0,
++	XNU_PSPA_EXCEPTION = 1,
++	XNU_PSPA_AU_SESSION = 2,
++	XNU_PSPA_IMP_WATCHPORTS = 3,
++	XNU_PSPA_REGISTERED_PORTS = 4,
++	XNU_PSPA_PTRAUTH_TASK_PORT = 5,
++	XNU_PSPA_SUID_CRED = 6
++};
++
++// XNU's limits: a page for the whole block, TASK_MAX_WATCHPORT_COUNT and TASK_PORT_REGISTER_MAX
++#define XNU_PORT_ACTIONS_LIMIT 4096
++#define XNU_MAX_WATCHPORTS 32
++#define XNU_PORT_REGISTER_MAX 3
++
++struct xnu__ps_port_action
++{
++	unsigned int port_type;
++	unsigned int mask;
++	mach_port_name_t new_port;
++	int behavior;
++	int flavor;
++	int which;
++};
++
++struct xnu__posix_spawn_port_actions
++{
++	int pspa_alloc;
++	int pspa_count;
++	struct xnu__ps_port_action pspa_actions[];
++};
++_Static_assert(sizeof(struct xnu__ps_port_action) == 24, "layout of libsyscall's port actions");
++_Static_assert(sizeof(struct xnu__posix_spawn_port_actions) == 8, "layout of libsyscall's port actions");
++/* END_SPAWN_PORT_ACTIONS_LAYOUT */
++
+ struct xnu__psfa_action
+ {
+ 	xnu_psfa_t psfaa_type;
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/process/posix_spawn.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/process/posix_spawn.h
+index 58198cf..97c6115 100644
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/process/posix_spawn.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/process/posix_spawn.h
+@@ -11,7 +11,7 @@ struct _posix_spawn_args_desc
+ 	unsigned long fact_size;
+ 	const xnu_posix_spawn_file_actions_t factp;
+ 	unsigned long port_actions_size;
+-	void* pactp;
++	const struct xnu__posix_spawn_port_actions* pactp;
+ 	unsigned long mac_extensions_size;
+ 	const void* mac_extensions;
+ 	unsigned long coal_info_size;
+@@ -20,6 +20,8 @@ struct _posix_spawn_args_desc
+ 	const struct xnu__posix_spawn_persona_info* persona_info;
+ 	unsigned long posix_cred_info_size;
+ 	const struct xnu__posix_spawn_posix_cred_info* posix_cred_info;
++	unsigned long subsystem_root_path_size;
++	const char* subsystem_root_path;
+ };
+ 
+ long sys_posix_spawn(int* pid, const char* path, const struct _posix_spawn_args_desc* desc,
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
+index e82f852..0ee0cfd 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
+@@ -7,6 +7,12 @@
+ #include <sys/fcntl.h>
+ #include <sys/errno.h>
+ #include <_libkernel_init.h>
++#include <mach/mach_init.h>
++#include <mach/mach_port.h>
++#include <mach/mach_traps.h>
++#include <mach/task.h>
++#include <mach/task_special_ports.h>
++#include <mach/vm_map.h>
+ 
+ #include <darling/emulation/xnu_syscall/bsd/impl/process/execve.h>
+ #include <darling/emulation/common/base.h>
+@@ -127,6 +133,64 @@ static int spawn_refusal(const struct _posix_spawn_args_desc* desc)
+ 		return 0;
+ 	attr = desc->attrp;
+ 
++	/* START_SPAWN_PORT_ACTIONS_REFUSAL */
++	if (desc->port_actions_size != 0)
++	{
++		const struct xnu__posix_spawn_port_actions* ports = desc->pactp;
++		int watched = 0, registered = 0, ptrauth = 0, suid = 0;
++		bool unsupported = false;
++
++		if (!ports || desc->port_actions_size < sizeof(*ports) + sizeof(ports->pspa_actions[0])
++				|| desc->port_actions_size > XNU_PORT_ACTIONS_LIMIT
++				|| desc->port_actions_size != sizeof(*ports)
++					+ (uint64_t)ports->pspa_count * sizeof(ports->pspa_actions[0]))
++			return -EINVAL;
++
++		for (int i = 0; i < ports->pspa_count; i++)
++		{
++			switch (ports->pspa_actions[i].port_type)
++			{
++				case XNU_PSPA_SPECIAL:
++					// the exec gives the image a new task, which does not take this port over
++					if (ports->pspa_actions[i].which == TASK_DEBUG_CONTROL_PORT)
++						unsupported = true;
++					break;
++				case XNU_PSPA_EXCEPTION:
++					break;
++				case XNU_PSPA_IMP_WATCHPORTS:
++					if (++watched > XNU_MAX_WATCHPORTS)
++						return -EINVAL;
++					break;
++				case XNU_PSPA_REGISTERED_PORTS:
++					if (++registered > XNU_PORT_REGISTER_MAX)
++						return -EINVAL;
++					break;
++				case XNU_PSPA_PTRAUTH_TASK_PORT:
++					if (++ptrauth > 1)
++						return -EINVAL;
++					break;
++				case XNU_PSPA_SUID_CRED:
++					if (++suid > 1)
++						return -EINVAL;
++					unsupported = true;
++					break;
++				case XNU_PSPA_AU_SESSION:
++					unsupported = true;
++					break;
++				default:
++					return -EINVAL;
++			}
++		}
++		// there are no audit sessions and no suid credentials to give either
++		if (unsupported)
++			return -ENOTSUP;
++	}
++	/* END_SPAWN_PORT_ACTIONS_REFUSAL */
++
++	// dyld of the new image would look for its libraries there
++	if (desc->subsystem_root_path_size != 0 && desc->subsystem_root_path)
++		return -ENOTSUP;
++
+ 	// a persona is for holders of an entitlement, and nothing here grants entitlements
+ 	if (desc->persona_info_size != 0 && desc->persona_info)
+ 		return desc->persona_info_size != sizeof(*desc->persona_info) ? -ERANGE : -EPERM;
+@@ -169,8 +233,26 @@ static int spawn_refusal(const struct _posix_spawn_args_desc* desc)
+ /* START_SPAWN_UNAPPLIED */
+ // Policy and limits that XNU would put on the new process and that nothing here enforces. The launch goes on, as
+ // every job of launchd carries some of them, but not without a word.
+-static void spawn_report_unapplied(const struct xnu__posix_spawnattr* attr)
++static void spawn_report_unapplied(const struct _posix_spawn_args_desc* desc)
+ {
++	const struct xnu__posix_spawnattr* attr = desc->attrp;
++	int subcpu = 0, mac_policies = 0, watched = 0;
++
++	/* START_SPAWN_UNAPPLIED_COMPANIONS */
++	for (int i = 0; i < 4; i++)
++		subcpu += attr->psa_subcpuprefs[i] != -1; // CPU_SUBTYPE_ANY
++	if (desc->mac_extensions_size >= 2 * sizeof(int) && desc->mac_extensions)
++		mac_policies = ((const int*) desc->mac_extensions)[1];
++	// a hint about priority, which launchd gives to every job with a listener
++	if (desc->port_actions_size != 0)
++		for (int i = 0; i < desc->pactp->pspa_count; i++)
++			watched += desc->pactp->pspa_actions[i].port_type == XNU_PSPA_IMP_WATCHPORTS;
++	if (attr->psa_no_smt || attr->psa_tecs || attr->psa_platform || attr->psa_options || subcpu || mac_policies || watched)
++		__simple_kprintf("posix_spawn: not applied: no_smt=%d tecs=%d platform=%d options=0x%x subcpu=%d "
++				"mac_policies=%d watchports=%d", attr->psa_no_smt, attr->psa_tecs, attr->psa_platform,
++				attr->psa_options, subcpu, mac_policies, watched);
++	/* END_SPAWN_UNAPPLIED_COMPANIONS */
++
+ 	if (!(attr->psa_apptype & XNU_PROC_TYPE_MASK) && !attr->psa_qos_clamp && !attr->psa_darwin_role
+ 			&& !attr->psa_pcontrol && !attr->psa_cpumonitor_percent && !attr->psa_jetsam_flags
+ 			&& !attr->psa_thread_limit && !attr->psa_max_addr)
+@@ -185,6 +267,180 @@ static void spawn_report_unapplied(const struct xnu__posix_spawnattr* attr)
+ }
+ /* END_SPAWN_UNAPPLIED */
+ 
++/* START_SPAWN_PORT_ACTIONS */
++// The rights of XNU's port actions. The names are the caller's, so the caller puts them on the task of the child,
++// which waits for that before it executes; a caller of SETEXEC changes its own task, and the new image takes the
++// rights over from it.
++
++// The kernel takes a name as a message takes it: the empty and the dead name stay what they are, and a right that
++// died under a name arrives as a dead name. Anything that holds no send right refuses the launch.
++static bool spawn_port_usable(mach_port_name_t name)
++{
++	mach_port_type_t type = 0;
++
++	if (!MACH_PORT_VALID(name))
++		return true;
++	return mach_port_type(mach_task_self(), name, &type) == KERN_SUCCESS
++			&& (type & (MACH_PORT_TYPE_SEND | MACH_PORT_TYPE_DEAD_NAME));
++}
++
++// The kernel lets neither of these be replaced, so a caller of SETEXEC could not get its old one back
++static bool spawn_port_set_once(const struct xnu__ps_port_action* act)
++{
++	return act->port_type == XNU_PSPA_SPECIAL
++			&& (act->which == TASK_SEATBELT_PORT || act->which == TASK_ACCESS_PORT);
++}
++
++static int spawn_ports_apply(task_t task, const struct xnu__posix_spawn_port_actions* ports)
++{
++	mach_port_t registered[XNU_PORT_REGISTER_MAX];
++	mach_msg_type_number_t registered_count = 0;
++
++	// what cannot be taken back goes after everything that may still be refused
++	for (int late = 0; late < 2; late++)
++	for (int i = 0; i < ports->pspa_count; i++)
++	{
++		const struct xnu__ps_port_action* act = &ports->pspa_actions[i];
++		kern_return_t kr = KERN_SUCCESS;
++
++		if (spawn_port_set_once(act) != late)
++			continue;
++		if (!spawn_port_usable(act->new_port))
++			return -EINVAL;
++
++		switch (act->port_type)
++		{
++			case XNU_PSPA_SPECIAL:
++				kr = task_set_special_port(task, act->which, act->new_port);
++				break;
++			case XNU_PSPA_EXCEPTION:
++				kr = task_set_exception_ports(task, act->mask, act->new_port, act->behavior, act->flavor);
++				break;
++			case XNU_PSPA_REGISTERED_PORTS:
++				registered[registered_count++] = act->new_port;
++				break;
++			default:
++				// watchports are reported as not applied, and only pointer authentication reads a ptrauth task port
++				break;
++		}
++		if (kr != KERN_SUCCESS)
++			return -EINVAL;
++	}
++
++	if (registered_count && mach_ports_register(task, registered, registered_count) != KERN_SUCCESS)
++		return -EINVAL;
++	return 0;
++}
++
++static int spawn_ports_apply_to_child(int pid, const struct xnu__posix_spawn_port_actions* ports)
++{
++	task_t task = TASK_NULL;
++	int ret;
++
++	if (task_for_pid(mach_task_self(), pid, &task) != KERN_SUCCESS)
++		return -ESRCH;
++	ret = spawn_ports_apply(task, ports);
++	mach_port_deallocate(mach_task_self(), task);
++	return ret;
++}
++
++// What a caller of SETEXEC had, to give back when the image does not start. A seatbelt or access port stays if
++// only the exec failed.
++#define SPAWN_SPECIAL_KEPT 8
++struct spawn_ports_kept
++{
++	int special_count;
++	int which[SPAWN_SPECIAL_KEPT];
++	mach_port_t special[SPAWN_SPECIAL_KEPT];
++	exception_mask_t exception_mask;
++	mach_msg_type_number_t exception_count;
++	exception_mask_t masks[EXC_TYPES_COUNT];
++	mach_port_t handlers[EXC_TYPES_COUNT];
++	exception_behavior_t behaviors[EXC_TYPES_COUNT];
++	thread_state_flavor_t flavors[EXC_TYPES_COUNT];
++	mach_port_array_t registered;
++	mach_msg_type_number_t registered_count;
++};
++
++static int spawn_ports_keep(struct spawn_ports_kept* kept, const struct xnu__posix_spawn_port_actions* ports)
++{
++	exception_mask_t mask = 0;
++	bool registered = false;
++
++	for (int i = 0; i < ports->pspa_count; i++)
++	{
++		const struct xnu__ps_port_action* act = &ports->pspa_actions[i];
++
++		if (act->port_type == XNU_PSPA_EXCEPTION)
++			mask |= act->mask;
++		else if (act->port_type == XNU_PSPA_REGISTERED_PORTS)
++			registered = true;
++		else if (act->port_type == XNU_PSPA_SPECIAL)
++		{
++			int k = 0;
++
++			while (k < kept->special_count && kept->which[k] != act->which)
++				k++;
++			if (k < kept->special_count)
++				continue;
++			if (k == SPAWN_SPECIAL_KEPT
++					|| task_get_special_port(mach_task_self(), act->which, &kept->special[k]) != KERN_SUCCESS)
++				return -EINVAL;
++			kept->which[k] = act->which;
++			kept->special_count = k + 1;
++		}
++	}
++
++	if (mask)
++	{
++		mach_msg_type_number_t count = EXC_TYPES_COUNT;
++
++		if (task_get_exception_ports(mach_task_self(), mask, kept->masks, &count, kept->handlers, kept->behaviors,
++				kept->flavors) != KERN_SUCCESS)
++			return -EINVAL;
++		kept->exception_mask = mask;
++		kept->exception_count = count;
++	}
++
++	if (registered && mach_ports_lookup(mach_task_self(), &kept->registered, &kept->registered_count) != KERN_SUCCESS)
++		return -EINVAL;
++	return 0;
++}
++
++static void spawn_port_release(mach_port_t port)
++{
++	if (MACH_PORT_VALID(port))
++		mach_port_deallocate(mach_task_self(), port);
++}
++
++static void spawn_ports_give_back(struct spawn_ports_kept* kept)
++{
++	for (int i = 0; i < kept->special_count; i++)
++	{
++		task_set_special_port(mach_task_self(), kept->which[i], kept->special[i]);
++		spawn_port_release(kept->special[i]);
++	}
++
++	if (kept->exception_mask)
++		task_set_exception_ports(mach_task_self(), kept->exception_mask, MACH_PORT_NULL, EXCEPTION_DEFAULT, 0);
++	for (mach_msg_type_number_t i = 0; i < kept->exception_count; i++)
++	{
++		task_set_exception_ports(mach_task_self(), kept->masks[i], kept->handlers[i], kept->behaviors[i],
++				kept->flavors[i]);
++		spawn_port_release(kept->handlers[i]);
++	}
++
++	if (kept->registered)
++	{
++		mach_ports_register(mach_task_self(), kept->registered, kept->registered_count);
++		for (mach_msg_type_number_t i = 0; i < kept->registered_count; i++)
++			spawn_port_release(kept->registered[i]);
++		vm_deallocate(mach_task_self(), (vm_address_t) kept->registered,
++				kept->registered_count * sizeof(mach_port_t));
++	}
++}
++/* END_SPAWN_PORT_ACTIONS */
++
+ /* START_SPAWN_ADOPT_CREDENTIALS */
+ // XNU's order: the user goes last, while the rest may still be changed
+ static long spawn_adopt_credentials(const struct xnu__posix_spawn_posix_cred_info* cred)
+@@ -211,12 +467,20 @@ long sys_posix_spawn(int* pid, const char* path, const struct _posix_spawn_args_
+ 	int* fileports = NULL;
+ 	unsigned int old_sigmask = 0;
+ 	bool sigmask_replaced = false;
++	const struct xnu__posix_spawn_port_actions* ports = (desc && desc->port_actions_size) ? desc->pactp : NULL;
++	int gate[2] = { -1, -1 }; // the child waits there for its port actions
++	struct spawn_ports_kept kept;
++	kept.special_count = 0;
++	kept.exception_mask = 0;
++	kept.exception_count = 0;
++	kept.registered = NULL;
++	kept.registered_count = 0;
+ 
+ 	ret = spawn_refusal(desc);
+ 	if (ret < 0)
+ 		return ret;
+ 	if (desc && desc->attrp)
+-		spawn_report_unapplied(desc->attrp);
++		spawn_report_unapplied(desc);
+ 
+ 	if (fileport_count > 0)
+ 	{
+@@ -234,6 +498,18 @@ long sys_posix_spawn(int* pid, const char* path, const struct _posix_spawn_args_
+ 		return errno_linux_to_bsd(ret);
+ 	}
+ 
++	if (ports)
++	{
++		ret = LINUX_SYSCALL(__NR_pipe2, gate, LINUX_O_CLOEXEC);
++		if (ret < 0)
++		{
++			close_internal(pipe[0]);
++			close_internal(pipe[1]);
++			spawn_fileports_close(fileports, fileport_count);
++			return errno_linux_to_bsd(ret);
++		}
++	}
++
+ 	// we don't want to call user atfork callbacks, but we *do* want to call most
+ 	// libsystem atfork callbacks to set up the environment for some of the calls we need
+ 	// to make for the setup
+@@ -245,6 +521,8 @@ long sys_posix_spawn(int* pid, const char* path, const struct _posix_spawn_args_
+ 		// child
+ 		// close the reading side
+ 		close_internal(pipe[0]);
++		if (gate[1] >= 0)
++			close_internal(gate[1]);
+ 
+ 		_libkernel_functions->posix_spawn_child();
+ 
+@@ -290,6 +568,9 @@ no_fork:
+ 				//__simple_kprintf("act count (on iter %d): %d\n", i, desc->factp->psfa_act_count);
+ 
+ 				ret = spawn_make_way(act, &pipe[1]);
++				if (ret < 0)
++					goto fail;
++				ret = spawn_make_way(act, &gate[0]);
+ 				if (ret < 0)
+ 					goto fail;
+ 				for (int held = fileport_index; held < fileport_count; held++)
+@@ -513,6 +794,34 @@ no_fork:
+ 			envp = new_envp;
+ 		}
+ 
++		/* START_SPAWN_PORTS_BEFORE_IMAGE */
++		// no code of the new image runs before its rights are there
++		if (ports)
++		{
++			if (desc->attrp && (desc->attrp->psa_flags & POSIX_SPAWN_SETEXEC))
++			{
++				ret = spawn_ports_keep(&kept, ports);
++				if (ret == 0)
++					ret = spawn_ports_apply(mach_task_self(), ports);
++			}
++			else
++			{
++				int verdict;
++				long len;
++
++				do
++				{
++					len = sys_read_nocancel(gate[0], &verdict, sizeof(verdict));
++				}
++				while (len == -EINTR);
++				// no word means no parent: nothing starts without its rights
++				ret = (len == sizeof(verdict)) ? verdict : -EINVAL;
++			}
++			if (ret != 0)
++				goto fail;
++		}
++		/* END_SPAWN_PORTS_BEFORE_IMAGE */
++
+ 		/* START_SPAWN_SETSIGDEF */
+ 		// As in XNU, the signals named here go back to default in the new image and nowhere else: a caller of
+ 		// SETEXEC whose exec fails keeps its dispositions.
+@@ -530,6 +839,7 @@ fail:
+ 			// XNU masks the new image only, so the caller whose launch failed gets its mask back
+ 			if (sigmask_replaced)
+ 				sys_sigprocmask(3 /* SIG_SETMASK */, &old_sigmask, NULL);
++			spawn_ports_give_back(&kept);
+ 			spawn_fileports_close(fileports + fileport_index, fileport_count - fileport_index);
+ 			return ret;
+ 		}
+@@ -552,9 +862,26 @@ fail:
+ 		if (my_pid < 0)
+ 		{
+ 			close_internal(pipe[0]);
++			if (ports)
++			{
++				close_internal(gate[0]);
++				close_internal(gate[1]);
++			}
+ 			return my_pid;
+ 		}
+ 
++		/* START_SPAWN_PORTS_TO_CHILD */
++		int ports_ret = 0;
++		if (ports)
++		{
++			ports_ret = spawn_ports_apply_to_child(my_pid, ports);
++			// our own read end is still open, so this cannot raise SIGPIPE however the child fared
++			sys_write_nocancel(gate[1], &ports_ret, sizeof(ports_ret));
++			close_internal(gate[0]);
++			close_internal(gate[1]);
++		}
++		/* END_SPAWN_PORTS_TO_CHILD */
++
+ 		/* START_SPAWN_EXEC_WAIT */
+ 		// end of file on exec, or the child's error. an interrupted read is neither
+ 		long len;
+@@ -566,6 +893,9 @@ fail:
+ 		if (len != sizeof(ret))
+ 			ret = 0;
+ 		/* END_SPAWN_EXEC_WAIT */
++		// an error of the child comes first, as XNU does its file actions before its port actions
++		if (ret == 0)
++			ret = ports_ret;
+ 		close_internal(pipe[0]);
+ 
+ 		if (ret != 0)

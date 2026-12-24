@@ -721,3 +721,7 @@ xnu xnu-emulation-saved-file-reference.patch
 darlingserver darlingserver-ptrace-detach-releases-tracer.patch
 # a debugger which exits without PT_DETACH takes what it traces with it
 darlingserver darlingserver-tracer-exit-kills-tracees.patch
+# xnu-emulation-spawn-port-actions.patch: posix_spawn dropped the port actions of its attributes and several of the
+# attributes beside them in silence. Applies after xnu-emulation-spawn-restricted-attributes.patch. Checked by
+# spawn-port-actions-probe.
+xnu xnu-emulation-spawn-port-actions.patch
