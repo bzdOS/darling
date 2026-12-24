@@ -1,0 +1,74 @@
+diff --git a/internal-include/darlingserver/process.hpp b/internal-include/darlingserver/process.hpp
+--- a/internal-include/darlingserver/process.hpp
++++ b/internal-include/darlingserver/process.hpp
+@@ -155,6 +155,8 @@
+ 
+ 		void _notifyListeningKqchannels(uint32_t event, int64_t data);
+ 
++		void _endTracees();
++
+ #if DSERVER_EXTENDED_DEBUG
+ 		void _registerName(uint32_t name, uintptr_t pointer);
+ 		void _unregisterName(uint32_t name);
+diff --git a/src/call.cpp b/src/call.cpp
+--- a/src/call.cpp
++++ b/src/call.cpp
+@@ -1131,6 +1131,13 @@
+ 				// simply indicates there was already a tracer set for the target
+ 				code = EPERM;
+ 			}
++			/* START_TRACER_GONE_ALREADY */
++			// a tracer which exited before this assignment let its tracees go without this one
++			else if (tracerProcess && tracerProcess->isDead()) {
++				targetProcess->clearTracerProcess(tracerProcess);
++				code = ESRCH;
++			}
++			/* END_TRACER_GONE_ALREADY */
+ 			/* START_TRACER_ATTACH_SIGEXC */
+ 			// PT_ATTACHEXC names its target and sends it a stop right after this call: as in XNU, the target
+ 			// takes signals as exceptions before that stop can reach it. PT_TRACE_ME names no target.
+diff --git a/src/process.cpp b/src/process.cpp
+--- a/src/process.cpp
++++ b/src/process.cpp
+@@ -1409,6 +1409,9 @@
+ 	// keep ourselves alive until the duct-taped context is done
+ 	_selfReference = shared_from_this();
+ 
++	// before the task goes: a tracee waiting for an answer from this process must not run on without it
++	_endTracees();
++
+ 	// TODO: get exit status
+ 	_notifyListeningKqchannels(NOTE_EXIT, 0);
+ 
+@@ -1445,6 +1448,31 @@
+ 	processRegistry().unregisterEntry(shared_from_this());
+ };
+ 
++/* START_TRACEES_END */
++// XNU (bsd/kern/kern_exit.c, proc_exit): what a process traces when it exits is no longer traced, and is killed
++void DarlingServer::Process::_endTracees() {
++	auto self = shared_from_this();
++
++	for (const auto& tracee: processRegistry().copyEntries()) {
++		if (tracee.get() == this || !tracee->clearTracerProcess(self)) {
++			continue;
++		}
++		processLog.info() << *tracee << ": killed, its tracer " << *this << " exited" << processLog.endLog;
++		for (const auto& thread: tracee->threads()) {
++			if (thread->isDead()) {
++				continue;
++			}
++			try {
++				thread->sendSignal(SIGKILL);
++				break;
++			} catch (const std::system_error&) {
++				// this thread has ended meanwhile: any other takes the signal for the process
++			}
++		}
++	}
++};
++/* END_TRACEES_END */
++
+ void DarlingServer::Process::_dispose() {
+ 	_selfReference = nullptr;
+ };

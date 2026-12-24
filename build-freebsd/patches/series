@@ -719,3 +719,5 @@ xnu xnu-emulation-spawn-restricted-attributes.patch
 xnu xnu-emulation-saved-file-reference.patch
 # PT_DETACH ends the tracing, so that the process can be attached to again
 darlingserver darlingserver-ptrace-detach-releases-tracer.patch
+# a debugger which exits without PT_DETACH takes what it traces with it
+darlingserver darlingserver-tracer-exit-kills-tracees.patch
