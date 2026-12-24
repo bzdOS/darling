@@ -374,8 +374,30 @@ for p in $(awk '!/^[[:space:]]*(#|$)/ { print $1 }' "$HERE/guest-contracts.txt")
 done
 [ "$n" -gt 0 ]; ck list-of-the-tree $?
 
-# the launcher's copy of the extra programs, cut out of the launcher and built for the host
 SMOKE="$HERE/../tests/launch-dynamic-smoke.c"
+
+# the layout of the guest root, cut out of the launcher and built for the host: a new root gets the /private
+# directories and the links into them, one made without them is not reused, one made with them is
+{
+	printf '#include <errno.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/stat.h>\n#include <unistd.h>\n'
+	sed -n '/\/\* START_GUEST_ROOT_LAYOUT/,/\/\* END_STAGE_KEEP_POLICY/p' "$SMOKE"
+	printf 'int main(int argc, char **argv) {\n(void)argv;\nif (argc > 1) return lay_out_guest_root() != 0;\n'
+	printf 'const char *why = full_stage_reason();\nputs(why ? why : "keep");\nreturn 0;\n}\n'
+} >"$T/layout.c"
+if "${CC:-cc}" -DLOCAL_OVERLAY="\"$T/sysroot\"" -o "$T/layout" "$T/layout.c" 2>"$T/cc.log"; then
+	mkdir -p "$T/sysroot/usr/lib" "$T/sysroot/tmp"; : >"$T/sysroot/usr/lib/libSystem.B.dylib"
+	env -u DARLING_SMOKE_REFRESH "$T/layout" | grep -q /private; ck root-without-layout-is-staged-again $?
+	rmdir "$T/sysroot/tmp"; "$T/layout" make; ck root-layout-made $?
+	: >"$T/sysroot/tmp/through-link"; [ -f "$T/sysroot/private/tmp/through-link" ] && [ -k "$T/sysroot/private/tmp" ] &&
+		[ -k "$T/sysroot/private/var/tmp" ] && [ -d "$T/sysroot/etc" ] && [ "$(readlink "$T/sysroot/var")" = private/var ]
+	ck root-layout-is-the-macos-one $?
+	[ "$(env -u DARLING_SMOKE_REFRESH "$T/layout")" = keep ]; ck root-with-layout-is-kept $?
+	"$T/layout" make; ck root-layout-made-twice $?
+else
+	cat "$T/cc.log" >&2; ck layout-block-builds 1
+fi
+
+# the launcher's copy of the extra programs, cut out of the launcher and built for the host
 {
 	printf '#include <fcntl.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/stat.h>\n#include <unistd.h>\n'
 	printf '#define LOCAL_OVERLAY getenv("FAKE_OVERLAY")\n'

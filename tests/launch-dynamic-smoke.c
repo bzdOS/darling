@@ -704,25 +704,74 @@ static void cleanup_prefix(void) {
     (void)system(cmd);
 }
 
-/* Wipe policy for the local staging cache, in one place: a full stage is
- * wanted only when it is asked for (DARLING_SMOKE_REFRESH=1) or there is
- * nothing to reuse (the sentinel stage_tree cannot run without is missing).
- * Every rm -rf of LOCAL_OVERLAY goes through this, so the start of a run and
- * its cleanup cannot disagree. */
-static int overlay_wipe_wanted(void) {
+/* START_GUEST_ROOT_LAYOUT
+ * Contract: the guest root has the top directories every macOS has, at the macOS places: the real ones are under
+ * /private, and /tmp, /var and /etc are links into it. So a path and its /private form name one file, and realpath()
+ * answers what a program written for macOS expects. None of the staged trees holds these, and a full stage builds the
+ * root from nothing: without them mkdtemp() under /tmp or /private/tmp fails with ENOENT. */
+static const char *const private_links[] = { "tmp", "var", "etc" };
+
+static int guest_root_laid_out(void) {
     struct stat st;
-    if (getenv("DARLING_SMOKE_REFRESH") != NULL) return 1;
-    if (stat(LOCAL_OVERLAY "/usr/lib/libSystem.B.dylib", &st) < 0) return 1;
+    for (size_t i = 0; i < sizeof(private_links) / sizeof(private_links[0]); i++) {
+        char path[256];
+        snprintf(path, sizeof(path), "%s/%s", LOCAL_OVERLAY, private_links[i]);
+        if (lstat(path, &st) < 0 || !S_ISLNK(st.st_mode)) return 0;
+    }
+    return 1;
+}
+
+static int lay_out_guest_root(void) {
+    static const struct { const char *path; mode_t mode; } dirs[] = {
+        { LOCAL_OVERLAY, 0755 },
+        { LOCAL_OVERLAY "/private", 0755 },
+        { LOCAL_OVERLAY "/private/etc", 0755 },
+        { LOCAL_OVERLAY "/private/tmp", 01777 },
+        { LOCAL_OVERLAY "/private/var", 0755 },
+        { LOCAL_OVERLAY "/private/var/tmp", 01777 },
+    };
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+        /* chmod: the umask takes the write bits of a shared directory away */
+        if ((mkdir(dirs[i].path, dirs[i].mode) < 0 && errno != EEXIST) || chmod(dirs[i].path, dirs[i].mode) < 0) {
+            fprintf(stderr, "guest root: %s: %s\n", dirs[i].path, strerror(errno));
+            return -1;
+        }
+    }
+    for (size_t i = 0; i < sizeof(private_links) / sizeof(private_links[0]); i++) {
+        char target[64], link[256];
+        snprintf(target, sizeof(target), "private/%s", private_links[i]);
+        snprintf(link, sizeof(link), "%s/%s", LOCAL_OVERLAY, private_links[i]);
+        if (symlink(target, link) < 0 && errno != EEXIST) {
+            fprintf(stderr, "guest root: %s: %s\n", link, strerror(errno));
+            return -1;
+        }
+    }
     return 0;
 }
+/* END_GUEST_ROOT_LAYOUT */
+
+/* START_STAGE_KEEP_POLICY
+ * Contract: why the local staging cache has to be staged from nothing, or NULL when it is reused: a full stage is
+ * asked for (DARLING_SMOKE_REFRESH=1), the sentinel stage_tree cannot run without is missing, or the root was made
+ * before it had the macOS layout. Every rm -rf of LOCAL_OVERLAY goes through this, so the start of a run and its
+ * cleanup cannot disagree. */
+static const char *full_stage_reason(void) {
+    struct stat st;
+    if (getenv("DARLING_SMOKE_REFRESH") != NULL) return "DARLING_SMOKE_REFRESH=1";
+    if (stat(LOCAL_OVERLAY "/usr/lib/libSystem.B.dylib", &st) < 0)
+        return "sentinel missing: " LOCAL_OVERLAY "/usr/lib/libSystem.B.dylib";
+    if (!guest_root_laid_out()) return "guest root without the /private layout";
+    return NULL;
+}
+/* END_STAGE_KEEP_POLICY */
 
 static void cleanup(void) {
     cleanup_prefix();
     /* The staged local overlay is kept between runs: staging the trees takes
      * minutes and a run does not modify the staged files (the launcher binary
      * is copied again each start). Wiped only by the same rule the start of a
-     * run uses (overlay_wipe_wanted). */
-    if (overlay_wipe_wanted())
+     * run uses (full_stage_reason). */
+    if (full_stage_reason() != NULL)
         system("rm -rf " LOCAL_OVERLAY);
 }
 
@@ -837,30 +886,22 @@ int main(void) {
      * We mirror the exact Mach-O paths so __mldr_DYLD_ROOT_PATH still works.
      */
     {
-        struct stat cached;
-
         /* Reuse an existing local copy. Re-reading the ~80MB tree over
          * virtiofs on every run retains ~50MB of fuse_msgbuf in the guest
          * kernel each time (see the FUSE_READLINK note below — the same client
          * holds on to buffers on plain reads too, just far more slowly).
          * Set DARLING_SMOKE_REFRESH=1 to force a fresh copy. */
-        /* START_STAGE_KEEP_POLICY
-         * contract: the local staging cache is wiped only when a full stage
-         * is asked for (DARLING_SMOKE_REFRESH=1) or nothing reusable is there
-         * (the usr/lib/libSystem.B.dylib sentinel is missing). Otherwise it is
-         * kept and stage_tree decides per tree by marker + md5. The mode is
-         * announced on a STAGE-GUARD line with its reason, so a log says why
-         * it staged or reused without reading this file. */
-        if (getenv("DARLING_SMOKE_REFRESH") != NULL) {
-            fprintf(stderr, "STAGE-GUARD full (DARLING_SMOKE_REFRESH=1)\n");
-            system("rm -rf " LOCAL_OVERLAY);
-        } else if (stat(LOCAL_OVERLAY "/usr/lib/libSystem.B.dylib", &cached) < 0) {
-            fprintf(stderr, "STAGE-GUARD full (sentinel missing: %s/usr/lib/libSystem.B.dylib)\n", LOCAL_OVERLAY);
+        /* The mode is announced on a STAGE-GUARD line with its reason, so a log
+         * says why it staged or reused without reading this file. A kept root
+         * is still compared tree by tree (stage_tree: marker + md5). */
+        const char *why_full = full_stage_reason();
+        if (why_full != NULL) {
+            fprintf(stderr, "STAGE-GUARD full (%s)\n", why_full);
             system("rm -rf " LOCAL_OVERLAY);
         } else {
             fprintf(stderr, "STAGE-GUARD keep-local auto (sentinel present, no refresh; per-tree marker+md5 decides kept/restage)\n");
         }
-        /* END_STAGE_KEEP_POLICY */
+        if (lay_out_guest_root() != 0) return 1;
 
         /* Which trees to stage is no longer a hand-written list. It comes from
          * the transitive dylib closure of the test binary, computed host-side
@@ -1229,18 +1270,6 @@ fprintf(stderr, "[launch] STAGE-STEP binary t=%lds\n", (long)(time(NULL) - launc
         /* update od to point to the local copy */
         od = LOCAL_OVERLAY;
     }
-
-    /* START_GUEST_TMPDIR
-     * Contract: the guest has a /tmp before it starts, whoever launches it. A
-     * full stage builds the guest root from nothing and none of the staged
-     * trees holds one; without it mkdtemp() fails with ENOENT and Chromium
-     * exits with "Failed to create socket directory." */
-    if ((mkdir(LOCAL_OVERLAY "/tmp", 01777) < 0 && errno != EEXIST) ||
-        chmod(LOCAL_OVERLAY "/tmp", 01777) < 0) {
-        fprintf(stderr, "guest /tmp: %s\n", strerror(errno));
-        return 1;
-    }
-    /* END_GUEST_TMPDIR */
 
     /*
      * DARLING_GUEST_EXPOSE: colon-separated absolute HOST directories that the
