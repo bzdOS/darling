@@ -747,3 +747,6 @@ cocotron cocotron-quartzcore-animation-delegate.patch
 # cocotron-appkit-animation-context.patch: NSAnimationContext was stubs and a window had no animator. Applies after
 # cocotron-quartzcore-animation-delegate.patch.
 cocotron cocotron-appkit-animation-context.patch
+# cocotron-quartzcore-layer-animation-lifetime.patch: finished and detached animations stayed in their layers. Applies
+# after cocotron-quartzcore-animation-delegate.patch.
+cocotron cocotron-quartzcore-layer-animation-lifetime.patch

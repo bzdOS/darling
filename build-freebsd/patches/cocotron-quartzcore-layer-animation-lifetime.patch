@@ -1,0 +1,130 @@
+diff --git a/QuartzCore/CALayer.m b/QuartzCore/CALayer.m
+index 720bc76..cc75864 100644
+--- a/QuartzCore/CALayer.m
++++ b/QuartzCore/CALayer.m
+@@ -48,26 +48,6 @@ NSString *const kCAContentsFormatGray8Uint = @"Gray8";
+ // per layer: animation key -> CAAnimationCompletionToken
+ static char kCompletionTokens;
+ 
+-// Seconds from now to the end of the animation, negative when it has no end.
+-static double secondsToEnd(CAAnimation *animation) {
+-    double seconds = [animation repeatDuration];
+-
+-    if (seconds <= 0) {
+-        double repeats = [animation repeatCount];
+-
+-        seconds = [animation duration] * (repeats > 0 ? repeats : 1) *
+-                  ([animation autoreverses] ? 2 : 1);
+-    }
+-    if (isinf(seconds))
+-        return -1;
+-    if ([animation speed] > 0)
+-        seconds /= [animation speed];
+-    if ([animation beginTime] > 0)
+-        seconds += [animation beginTime] - CACurrentMediaTime();
+-
+-    return seconds > 0 ? seconds : 0;
+-}
+-
+ static void finishCompletionTokens(CALayer *layer) {
+     NSMutableDictionary *tokens =
+             objc_getAssociatedObject(layer, &kCompletionTokens);
+@@ -85,29 +65,28 @@ static void finishCompletionToken(CALayer *layer, NSString *key) {
+     [tokens removeObjectForKey: key];
+ }
+ 
+-// The token is finished when the animation leaves the layer. Only a context with a surface drops expired
+-// animations, so the end time is kept here as well, a little later than the frame timer would act.
++// The token is finished when the animation leaves the layer. Only a context with a surface draws frames and drops
++// expired animations there, so the end is acted on here, a little later than the frame timer would.
+ static void trackCompletion(CALayer *layer, CAAnimation *animation,
+                             NSString *key) {
+     // taken before the old one is finished, so that a block the two share does not see a moment with none
+     CAAnimationCompletionToken *token =
+-            [CATransaction _completionTokenForNewAnimation];
++            [CATransaction _tokenForNewAnimation: animation];
+ 
+     finishCompletionToken(layer, key);
+-    if (token == nil)
+-        return;
+-
+-    NSMutableDictionary *tokens =
+-            objc_getAssociatedObject(layer, &kCompletionTokens);
+-
+-    if (tokens == nil) {
+-        tokens = [NSMutableDictionary dictionary];
+-        objc_setAssociatedObject(layer, &kCompletionTokens, tokens,
+-                                 OBJC_ASSOCIATION_RETAIN);
++    if (token != nil) {
++        NSMutableDictionary *tokens =
++                objc_getAssociatedObject(layer, &kCompletionTokens);
++
++        if (tokens == nil) {
++            tokens = [NSMutableDictionary dictionary];
++            objc_setAssociatedObject(layer, &kCompletionTokens, tokens,
++                                     OBJC_ASSOCIATION_RETAIN);
++        }
++        [tokens setObject: token forKey: key];
+     }
+-    [tokens setObject: token forKey: key];
+ 
+-    double seconds = secondsToEnd(animation);
++    double seconds = [animation _secondsToEnd];
+ 
+     if (seconds >= 0)
+         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+@@ -115,6 +94,9 @@ static void trackCompletion(CALayer *layer, CAAnimation *animation,
+                                                 NSEC_PER_SEC)),
+                        dispatch_get_main_queue(), ^{
+                            [token finish];
++                           if ([animation isRemovedOnCompletion] &&
++                               [layer animationForKey: key] == animation)
++                               [layer removeAnimationForKey: key];
+                        });
+ }
+ // END_CALAYER_ANIMATION_COMPLETION
+@@ -394,7 +376,25 @@ static void *repeatedDraw(void) {
+     _context = context;
+     [_sublayers makeObjectsPerformSelector: @selector(_setContext:)
+                                 withObject: context];
++    // START_CALAYER_ANIMATION_DROP
++    if (context == nil)
++        [self _dropAnimationsIfDetachedLater];
++    // END_CALAYER_ANIMATION_DROP
++}
++
++// START_CALAYER_ANIMATION_DROP
++// A layer that leaves every tree loses its animations. That is looked at on the next turn of the main run loop:
++// one moved to another parent is without a context only for a moment and keeps them.
++- (void) _dropAnimationsIfDetachedLater {
++    if ([_animations count] == 0)
++        return;
++
++    dispatch_async(dispatch_get_main_queue(), ^{
++        if (_context == nil)
++            [self removeAllAnimations];
++    });
+ }
++// END_CALAYER_ANIMATION_DROP
+ 
+ // START_CALAYER_CONTEXT_DETACH
+ // A layer does not retain its context and can outlive it: a hosted layer that its owner keeps, or one
+@@ -407,6 +407,9 @@ static void *repeatedDraw(void) {
+         [_textureId release];
+         _textureId = nil;
+         _context = nil;
++        // START_CALAYER_ANIMATION_DROP
++        [self _dropAnimationsIfDetachedLater];
++        // END_CALAYER_ANIMATION_DROP
+     }
+ 
+     for (CALayer *child in _sublayers)
+@@ -1140,6 +1143,8 @@ static void autoresizeSpan(CGFloat *origin, CGFloat *size, CGFloat delta,
+     if (_context == nil)
+         return;
+ 
++    // the layer keeps a copy of its own: what is done to the original later does not reach it
++    animation = [[animation copy] autorelease];
+     [_animations setObject: animation forKey: key];
+     // START_CALAYER_ANIMATION_COMPLETION
+     trackCompletion(self, animation, key);
