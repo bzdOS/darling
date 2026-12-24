@@ -1,0 +1,134 @@
+diff --git a/src/common/kevent.c b/src/common/kevent.c
+--- a/src/common/kevent.c
++++ b/src/common/kevent.c
+@@ -132,7 +132,7 @@ kevent_copyin_one(struct kqueue *kq, const struct kevent64_s *src)
+     if (kn == NULL) {
+         if (src->flags & EV_ADD) {
+             if ((kn = knote_new()) == NULL) {
+-                errno = ENOENT;
++                errno = ENOMEM;
+                 return (-1);
+             }
+             kevent_64_to_int(src, &kn->kev);
+@@ -150,11 +150,17 @@ kevent_copyin_one(struct kqueue *kq, const struct kevent64_s *src)
+                 kn->kn_flags |= KNFL_VANISH_REQUESTED;
+             kn->kev.flags &= ~EV_VANISHED;
+ 
++            /* START_KEVENT_CREATE_ERRNO */
++            // the reason reaches the caller (ESRCH, EMFILE); EBADF only when the filter left none
++            errno = 0;
+             if (filt->kn_create(filt, kn) < 0) {
++                int error = errno ? errno : EBADF;
++
+                 knote_release(kn);
+-                errno = EBADF;
++                errno = error;
+                 return (-1);
+-            } 
++            }
++            /* END_KEVENT_CREATE_ERRNO */
+             knote_insert(filt, kn);
+             dbg_printf("created kevent %s", kevent_dump(src));
+ 
+diff --git a/src/linux/fs.c b/src/linux/fs.c
+--- a/src/linux/fs.c
++++ b/src/linux/fs.c
+@@ -68,6 +68,7 @@ evfilt_fs_knote_create(struct filter *filt, struct knote *kn)
+ 
+     if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_ADD, kn->kdata.kn_dupfd, &ev) < 0) {
+         dbg_printf("epoll_ctl(2): %s", strerror(errno));
++        (void) __close_for_kqueue(kn->kdata.kn_dupfd);
+         return (-1);
+     }
+     return 0;
+diff --git a/src/linux/machport.c b/src/linux/machport.c
+--- a/src/linux/machport.c
++++ b/src/linux/machport.c
+@@ -156,6 +156,7 @@ evfilt_machport_knote_create(struct filter *filt, struct knote *kn)
+ 	int status = _dserver_rpc_kqchan_mach_port_open_4libkqueue(port, (void*)kn->kev.ext[0], kn->kev.ext[1], kn->kev.fflags, &kn->kdata.kn_dupfd);
+ 	if (status < 0) {
+ 		dbg_printf("evfilt_machport_open: %s", strerror(-status));
++		errno = -status;
+ 		return (-1);
+ 	}
+ 
+@@ -165,6 +166,7 @@ evfilt_machport_knote_create(struct filter *filt, struct knote *kn)
+ 
+     if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_ADD, kn->kdata.kn_dupfd, &ev) < 0) {
+         dbg_printf("epoll_ctl(2): %s", strerror(errno));
++        (void) __close_for_kqueue(kn->kdata.kn_dupfd);
+         return (-1);
+     }
+     return 0;
+diff --git a/src/linux/proc.c b/src/linux/proc.c
+--- a/src/linux/proc.c
++++ b/src/linux/proc.c
+@@ -224,6 +224,7 @@ evfilt_proc_knote_create(struct filter *filt, struct knote *kn)
+ 		int ret = _dserver_rpc_kqchan_proc_open_4libkqueue(kn->kev.ident, kn->kev.fflags, &kn->kdata.kn_dupfd);
+ 		if (ret < 0) {
+ 			dbg_printf("evproc_create() failed: %d (%s)\n", ret, strerror(-ret));
++			errno = -ret;
+ 			return -1;
+ 		}
+ 
+@@ -234,6 +235,7 @@ evfilt_proc_knote_create(struct filter *filt, struct knote *kn)
+ 
+     if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_ADD, kn->kdata.kn_dupfd, &ev) < 0) {
+         dbg_printf("epoll_ctl(2): %s", strerror(errno));
++        (void) __close_for_kqueue(kn->kdata.kn_dupfd);
+         return (-1);
+     }
+     return 0;
+diff --git a/src/linux/read.c b/src/linux/read.c
+--- a/src/linux/read.c
++++ b/src/linux/read.c
+@@ -186,17 +186,25 @@ evfilt_read_knote_create(struct filter *filt, struct knote *kn)
+ 
+         if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_ADD, kn->kdata.kn_eventfd, &ev) < 0) {
+             dbg_printf("epoll_ctl(2): %s", strerror(errno));
++            (void) __close_for_kqueue(evfd);
+             return (-1);
+         }
+         return (0);
+     }
+     else {
++        /* START_READ_DUP */
+         kn->kdata.kn_dupfd = _dup_4libkqueue(kn->kev.ident);
++        if (kn->kdata.kn_dupfd < 0) {
++            errno = -kn->kdata.kn_dupfd;
++            return (-1);
++        }
+         (void) _private_fd_4libkqueue(kn->kdata.kn_dupfd);
+         if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_ADD, kn->kdata.kn_dupfd, &ev) < 0) {
+             dbg_printf("epoll_ctl(2): %s", strerror(errno));
++            (void) __close_for_kqueue(kn->kdata.kn_dupfd);
+             return (-1);
+         }
++        /* END_READ_DUP */
+     }
+ 
+     return 0;
+diff --git a/src/linux/write.c b/src/linux/write.c
+--- a/src/linux/write.c
++++ b/src/linux/write.c
+@@ -95,13 +95,20 @@ evfilt_socket_knote_create(struct filter *filt, struct knote *kn)
+     ev.data.ptr = kn;
+ 
+     /* Duplicate the fd to workaround epoll's poor design */
++    /* START_WRITE_DUP */
+ 	kn->kdata.kn_dupfd = _dup_4libkqueue(kn->kev.ident);
++	if (kn->kdata.kn_dupfd < 0) {
++		errno = -kn->kdata.kn_dupfd;
++		return (-1);
++	}
+ 	(void) _private_fd_4libkqueue(kn->kdata.kn_dupfd);
+ 
+ 	if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_ADD, kn->kdata.kn_dupfd, &ev) < 0) {
+ 		dbg_printf("epoll_ctl(2): %s", strerror(errno));
++		(void) __close_for_kqueue(kn->kdata.kn_dupfd);
+ 		return (-1);
+ 	}
++    /* END_WRITE_DUP */
+     return 0;
+ }
+ 

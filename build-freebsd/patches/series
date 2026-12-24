@@ -778,3 +778,4 @@ xnu xnu-emulation-spawn-close-knotes.patch
 libkqueue libkqueue-user-trigger.patch
 libkqueue libkqueue-change-updates.patch
 libkqueue libkqueue-timer-due.patch
+libkqueue libkqueue-create-errors.patch
