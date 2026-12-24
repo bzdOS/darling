@@ -717,3 +717,5 @@ xnu xnu-emulation-spawn-restricted-attributes.patch
 # xnu-emulation-saved-file-reference.patch: FSPathMakeRef failed for every path on a host without file handles, and a
 # made-up reference was taken as an index. Checked by fsref-path-probe.
 xnu xnu-emulation-saved-file-reference.patch
+# PT_DETACH ends the tracing, so that the process can be attached to again
+darlingserver darlingserver-ptrace-detach-releases-tracer.patch

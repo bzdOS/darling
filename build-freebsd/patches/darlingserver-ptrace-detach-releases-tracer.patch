@@ -1,0 +1,64 @@
+diff --git a/internal-include/darlingserver/process.hpp b/internal-include/darlingserver/process.hpp
+--- a/internal-include/darlingserver/process.hpp
++++ b/internal-include/darlingserver/process.hpp
+@@ -233,6 +233,8 @@
+ 
+ 		std::shared_ptr<Process> tracerProcess() const;
+ 		bool setTracerProcess(std::shared_ptr<Process> tracerProcess);
++		// ends the tracing of this process by `tracerProcess`; false if that is not its tracer
++		bool clearTracerProcess(std::shared_ptr<Process> tracerProcess);
+ 
+ 		std::string executablePath() const;
+ 		void setExecutablePath(std::string path);
+diff --git a/src/call.cpp b/src/call.cpp
+--- a/src/call.cpp
++++ b/src/call.cpp
+@@ -1167,8 +1167,25 @@
+ 	if (auto maybeProcess = processRegistry().lookupEntryByNSID(_body.target)) {
+ 		auto process = *maybeProcess;
+ 
+-		dtape_task_set_sigexc_enabled(process->_dtapeTask, _body.enabled);
+-		dtape_task_try_resume(process->_dtapeTask);
++		/* START_PTRACE_DETACH */
++		// The guest turns the exceptions off for PT_DETACH alone. As in XNU (bsd/kern/mach_process.c) only the tracer
++		// may detach: EPERM when the target is not traced, EBUSY when another process traces it.
++		if (!_body.enabled) {
++			std::shared_ptr<Process> caller = nullptr;
++			if (auto thread = _thread.lock()) {
++				caller = thread->process();
++			}
++			if (!process->clearTracerProcess(caller)) {
++				// not negated: an answer to the guest, not an internal error
++				code = process->tracerProcess() ? EBUSY : EPERM;
++			}
++		}
++
++		if (code == 0) {
++			dtape_task_set_sigexc_enabled(process->_dtapeTask, _body.enabled);
++			dtape_task_try_resume(process->_dtapeTask);
++		}
++		/* END_PTRACE_DETACH */
+ 	} else {
+ 		// not negated because this isn't an internal error
+ 		code = ESRCH;
+diff --git a/src/process.cpp b/src/process.cpp
+--- a/src/process.cpp
++++ b/src/process.cpp
+@@ -1243,6 +1243,17 @@
+ 	return true;
+ };
+ 
++/* START_TRACER_CLEAR */
++bool DarlingServer::Process::clearTracerProcess(std::shared_ptr<Process> tracerProcess) {
++	std::unique_lock lock(_rwlock);
++	if (!tracerProcess || _tracerProcess.lock() != tracerProcess) {
++		return false;
++	}
++	_tracerProcess.reset();
++	return true;
++};
++/* END_TRACER_CLEAR */
++
+ std::shared_ptr<DarlingServer::Thread> DarlingServer::Process::_pickS2CThread(void) const {
+ 	if (isDead()) {
+ 		return nullptr;
