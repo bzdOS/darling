@@ -102,6 +102,11 @@ sh "$_FGHERE/guest-images.sh" --check || stage_fail
 # dlopen, one name per run; the static check lists all of them before a guest is started.
 python3 "$_FGHERE/browser-imports-check.py" "$DARLING_OVERLAY" "${CHROME_APP:-}" || { echo "STAGECHK FAIL browser-imports=FAIL"; stage_fail; }
 # END_BROWSER_IMPORTS
+# START_GUEST_STDOUT
+# Contract: a system library writes nothing of its own to the application's standard output: there it is
+# buffered, lost with a killed process and mixed into the program's result.
+python3 "$_FGHERE/guest-stdout-check.py" "$_DSRCD" || { echo "STAGECHK FAIL guest-stdout=FAIL"; stage_fail; }
+# END_GUEST_STDOUT
 # START_WRAPPER_NAMES
 # Contract: an *Extras wrapper adds to its framework and never stands in front of it: a name of a framework built
 # from its sources that the wrapper still defines is what the application gets instead of the framework.
