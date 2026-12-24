@@ -995,3 +995,6 @@ foundation foundation-integral-rect-with-options.patch
 # cocotron-appkit-window-coordinates.patch: view, window and screen convert points, rectangles and pixels into each other,
 # with the scale known to NSScreen alone; a responder keeps its touch bar. Checked by window-coordinates-probe.
 cocotron cocotron-appkit-window-coordinates.patch
+# cocotron-appkit-window-compositor-size.patch: a window follows the size and the full screen state of xdg_toplevel
+# configure, and asks the compositor for full screen. Checked by window-compositor-size-probe.
+cocotron cocotron-appkit-window-compositor-size.patch

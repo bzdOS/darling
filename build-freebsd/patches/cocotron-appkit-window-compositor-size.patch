@@ -1,0 +1,645 @@
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -159,6 +159,9 @@
+ }
+ 
+ - (NSRect) zoomedFrame;
++- (void) _beginFullScreenChange: (BOOL) entering;
++- (void) _endFullScreenChange;
++- (void) _fullScreenChangeUnanswered;
+ // START_NSWINDOW_OCCLUSION
+ - (void) _postOcclusionStateChange;
+ // END_NSWINDOW_OCCLUSION
+@@ -933,6 +936,10 @@
+     }
+     // END_NSWINDOW_ANIMATED_FRAME
+ 
++    // as with every frame that cannot be had, the one the window keeps is there to read when this returns
++    if ([_platformWindow isFrameImposed])
++        newFrame = _frame;
++
+     BOOL didSize = !NSEqualSizes(newFrame.size, _frame.size);
+     BOOL didMove = !NSEqualPoints(newFrame.origin, _frame.origin);
+ 
+@@ -2309,7 +2316,10 @@
+ 
+ - (void) close {
+     /* START_NSWINDOW_DEFERRED_NOTES */
+-    _closedDuringFullScreenChange = YES;
++    _fullScreenEnd = nil;
++    [NSObject cancelPreviousPerformRequestsWithTarget: self
++                                             selector: @selector(_fullScreenChangeUnanswered)
++                                               object: nil];
+     /* END_NSWINDOW_DEFERRED_NOTES */
+ 
+     /*
+@@ -2917,39 +2927,76 @@
+     [_backgroundView print: sender];
+ }
+ 
++/* START_NSWINDOW_FULLSCREEN_NOTES */
+ - (void) toggleFullScreen: (id) sender {
+-    NSWindowStyleMask mask = _styleMask;
+-    /* START_NSWINDOW_FULLSCREEN_NOTES */
+-    BOOL entering = !(mask & NSWindowStyleMaskFullScreen);
++    [self _beginFullScreenChange: !(_styleMask & NSWindowStyleMaskFullScreen)];
++}
+ 
+-    _closedDuringFullScreenChange = NO;
++- (void) _beginFullScreenChange: (BOOL) entering {
++    // one that is still under way ends first: whoever heard of its beginning hears of its end
++    [self _endFullScreenChange];
++    _fullScreenEnd = entering ? NSWindowDidEnterFullScreenNotification
++                              : NSWindowDidExitFullScreenNotification;
+     [self postNotificationName: entering ? NSWindowWillEnterFullScreenNotification
+                                          : NSWindowWillExitFullScreenNotification];
+-    /* END_NSWINDOW_FULLSCREEN_NOTES */
+ 
+-    if (mask & NSWindowStyleMaskFullScreen) {
+-        mask &= ~NSWindowStyleMaskFullScreen;
++    if (entering) {
++        [self setStyleMask: _styleMask | NSWindowStyleMaskFullScreen];
+     } else {
+-        mask |= NSWindowStyleMaskFullScreen;
++        [self setStyleMask: _styleMask & ~NSWindowStyleMaskFullScreen];
+     }
+-
+-    [self setStyleMask: mask];
+-    /* START_NSWINDOW_FULLSCREEN_NOTES */
+     // the end of the change is told from the run loop: an application waits for it after this method returns
+-    [self performSelectorOnMainThread: @selector(_postFullScreenEnd:)
+-                           withObject: entering ? NSWindowDidEnterFullScreenNotification
+-                                                : NSWindowDidExitFullScreenNotification
++    [self performSelectorOnMainThread: @selector(_fullScreenChangeAsked)
++                           withObject: nil
+                         waitUntilDone: NO];
+-    /* END_NSWINDOW_FULLSCREEN_NOTES */
+ }
+ 
+-/* START_NSWINDOW_DEFERRED_NOTES */
+-// Told from the run loop, so a handler of what was told before may have closed the window: it hears nothing more.
+-- (void) _postFullScreenEnd: (NSNotificationName) name {
+-    if (!_closedDuringFullScreenChange)
+-        [self postNotificationName: name];
++/* How long the window system has to answer. One that refuses may say nothing, and an application that waits for the
++ * end of the change would wait for ever. */
++#define FULL_SCREEN_ANSWER_LIMIT 1.0
++
++- (void) _fullScreenChangeAsked {
++    if (_fullScreenEnd == nil)
++        return;
++    if ([_platformWindow isChangingFullScreen]) {
++        [self performSelector: @selector(_fullScreenChangeUnanswered)
++                   withObject: nil
++                   afterDelay: FULL_SCREEN_ANSWER_LIMIT];
++        return;
++    }
++    [self _endFullScreenChange];
++}
++
++- (void) _fullScreenChangeUnanswered {
++    // where the window system has not made the change, it begins the way back, which ends this one first
++    if (![_platformWindow abandonFullScreenChange])
++        [self _endFullScreenChange];
++}
++
++- (void) _endFullScreenChange {
++    NSNotificationName name = _fullScreenEnd;
++
++    if (name == nil)
++        return;
++    _fullScreenEnd = nil;
++    [NSObject cancelPreviousPerformRequestsWithTarget: self
++                                             selector: @selector(_fullScreenChangeUnanswered)
++                                               object: nil];
++    [self postNotificationName: name];
+ }
+ 
++- (void) platformWindow: (CGWindow *) window
++        willChangeFullScreen: (BOOL) fullScreen
++{
++    [self _beginFullScreenChange: fullScreen];
++}
++
++- (void) platformWindowDidChangeFullScreen: (CGWindow *) window {
++    [self _endFullScreenChange];
++}
++/* END_NSWINDOW_FULLSCREEN_NOTES */
++
++/* START_NSWINDOW_DEFERRED_NOTES */
+ // queued by a backend for the windows on screen; one that left the screen meanwhile is not told
+ - (void) _postScreenChange {
+     if ([self isVisible])
+@@ -3402,15 +3449,17 @@
+     // Don't allow the platform window changes to violate our window size limits
+     // (if we have them). Windows (for example) likes to make the platform
+     // window very small so it fits in the task bar...
++    // A frame the window system imposes is out of their reach.
+     NSSize minSize, maxSize;
+     [self _getFrameMinSize: &minSize maxSize: &maxSize];
+-    if (!NSEqualSizes(maxSize, NSMakeSize(FLT_MAX, FLT_MAX))) {
++    BOOL limited = ![window isFrameImposed];
++    if (limited && !NSEqualSizes(maxSize, NSMakeSize(FLT_MAX, FLT_MAX))) {
+         frame.size.width = MIN(NSWidth(frame), maxSize.width);
+         frame.size.height = MIN(NSHeight(frame), maxSize.height);
+     }
+ 
+     // the minimum wins over a smaller maximum, as it does in the platform window
+-    if (!NSEqualSizes(minSize, NSMakeSize(0, 0))) {
++    if (limited && !NSEqualSizes(minSize, NSMakeSize(0, 0))) {
+         frame.size.width = MAX(NSWidth(frame), minSize.width);
+         frame.size.height = MAX(NSHeight(frame), minSize.height);
+     }
+@@ -3429,15 +3478,17 @@
+     [_drawers makeObjectsPerformSelector: @selector(parentWindowDidChangeFrame:)
+                               withObject: self];
+ 
++    // the frame to open at next time is not the one of the full screen
++    if (!(_styleMask & NSWindowStyleMaskFullScreen))
++        [self saveFrameUsingName: _autosaveFrameName];
++
+     if (didSize) {
+         // Don't redraw everything unless we really have to.
+         [_backgroundView setFrameSize: _frame.size];
+         [_backgroundView setNeedsDisplay: YES];
+         [self resetCursorRects];
+-        [self saveFrameUsingName: _autosaveFrameName];
+         [self postNotificationName: NSWindowDidResizeNotification];
+     } else {
+-        [self saveFrameUsingName: _autosaveFrameName];
+         [self postNotificationName: NSWindowDidMoveNotification];
+     }
+ }
+--- a/AppKit/Wayland.backend/WaylandDisplay.m
++++ b/AppKit/Wayland.backend/WaylandDisplay.m
+@@ -1138,9 +1138,9 @@
+     }
+     delivered = [_input deliverPointerState] || delivered;
+     /* START_WAYLAND_CLOSE */
+-    /* one request a call: closing a window changes the windows of the display, and the caller comes back */
++    /* one a call: the handlers of either may change the windows of the display, and the caller comes back */
+     for (WaylandWindow *window in [_windowsBySurface allValues]) {
+-        if ([window deliverCloseRequest])
++        if ([window deliverConfigure] || [window deliverCloseRequest])
+             return YES;
+     }
+     /* END_WAYLAND_CLOSE */
+--- a/AppKit/Wayland.backend/WaylandWindow.h
++++ b/AppKit/Wayland.backend/WaylandWindow.h
+@@ -76,6 +76,14 @@
+     int32_t minWidth, minHeight, maxWidth, maxHeight;
+ } WaylandSizeLimits;
+ 
++/* START_WAYLAND_ASSIGNED_FRAME */
++/* What an xdg_toplevel.configure says, 0 for a size left to the window. */
++typedef struct {
++    int32_t width, height;
++    BOOL maximized, fullScreen;
++} WaylandConfigure;
++/* END_WAYLAND_ASSIGNED_FRAME */
++
+ @interface WaylandWindow : CGWindow {
+     WaylandDisplay *_waylandDisplay; // not retained; owned by NSDisplay singleton
+     NSWindow *_delegate;             // not retained, mirrors X11Window's _delegate
+@@ -104,6 +112,18 @@
+     CGSize _minSize; // the limits AppKit gave for the frame
+     CGSize _maxSize;
+     NSUInteger _styleMask;
++
++    /* START_WAYLAND_ASSIGNED_FRAME */
++    WaylandConfigure _toplevelConfigure; // counts with the xdg_surface.configure that follows it
++    WaylandConfigure _configure;         // the one of the latest xdg_surface.configure
++    BOOL _sizeAssigned;   // _configure brought a size the window has not taken yet
++    BOOL _configureHeld;  // not acknowledged: AppKit has to hear of it first
++    uint32_t _heldSerial;
++    BOOL _frameImposed;   // the configure in force is of a maximized or a full screen window
++    BOOL _hasOwnFrame;    // _ownFrame is the one to come back to from that
++    O2Rect _ownFrame;
++    BOOL _fullScreenAsked; // of the compositor, which has not shown the state of _styleMask yet
++    /* END_WAYLAND_ASSIGNED_FRAME */
+     int _level;
+     BOOL _isOpaque;
+     BOOL _hasShadow;
+@@ -151,4 +171,10 @@
+ - (BOOL) deliverCloseRequest;
+ /* END_WAYLAND_CLOSE */
+ 
++/* START_WAYLAND_ASSIGNED_FRAME */
++/* Tells the delegate the frame and the full screen state the compositor gave the window, and acknowledges them.
++ * Answers whether there was anything to tell. */
++- (BOOL) deliverConfigure;
++/* END_WAYLAND_ASSIGNED_FRAME */
++
+ @end
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -101,10 +101,18 @@
+ - (WaylandSizeLimits) _sizeLimits;
+ - (void) _applySizeLimits;
+ - (void) _handleConfigure: (uint32_t) serial;
++- (BOOL) _hasToTellDelegate;
+ - (BOOL) _mayAttachBuffer;
+ - (void) _presentFrame;
+ - (void) _orderIn;
+ /* END_WAYLAND_SURFACE_STATE */
++/* START_WAYLAND_ASSIGNED_FRAME */
++- (void) _recordConfigure: (WaylandConfigure) configure;
++- (void) _takeConfigure;
++- (void) _acknowledge: (uint32_t) serial;
++- (void) _askForFullScreen;
++- (void) _takeFrame: (O2Rect) frame;
++/* END_WAYLAND_ASSIGNED_FRAME */
+ /* START_WAYLAND_DEMINIATURIZE */
+ - (void) _setActivated: (BOOL) activated;
+ /* END_WAYLAND_DEMINIATURIZE */
+@@ -187,22 +195,22 @@
+     (void) toplevel;
+     /* START_WAYLAND_DEMINIATURIZE */
+     BOOL activated = NO;
++    WaylandConfigure configure = {width, height, NO, NO};
+     const uint32_t *state;
+     wl_array_for_each(state, states) {
+         if (*state == XDG_TOPLEVEL_STATE_ACTIVATED)
+             activated = YES;
++        else if (*state == XDG_TOPLEVEL_STATE_MAXIMIZED)
++            configure.maximized = YES;
++        else if (*state == XDG_TOPLEVEL_STATE_FULLSCREEN)
++            configure.fullScreen = YES;
+     }
+     [(WaylandWindow *) data _setActivated: activated];
+     /* END_WAYLAND_DEMINIATURIZE */
+-    /* width/height == 0 means "you choose" (the common case for a freshly
+-     * mapped, non-resized toplevel) — Cocotron already knows the size it
+-     * asked for via -initWithDelegate:, so there's nothing to resize to
+-     * yet. A real resize-from-compositor path (user drags the SSD/CSD
+-     * border) would call -[self setFrame:] here when width/height != 0;
+-     * left as a TODO since interactive resize also needs xdg_toplevel's
+-     * resize-edge input, which is the input agent's territory. */
+-    (void) width;
+-    (void) height;
++    /* START_WAYLAND_ASSIGNED_FRAME */
++    /* the xdg_surface.configure that follows makes it count */
++    [(WaylandWindow *) data _recordConfigure: configure];
++    /* END_WAYLAND_ASSIGNED_FRAME */
+ }
+ 
+ static void _wayland_xdg_toplevel_close(void *data,
+@@ -214,7 +222,8 @@
+ }
+ 
+ /* START_WAYLAND_WM_CAPABILITIES */
+-/* Every event of the bound version needs a handler. The size of a window is AppKit's to choose. */
++/* Every event of the bound version needs a handler. The bounds are advice for a size that is left to the window, and
++ * that one is AppKit's to choose. */
+ static void _wayland_xdg_toplevel_configure_bounds(void *data, struct xdg_toplevel *toplevel, int32_t width,
+                                                    int32_t height) {
+     (void) data;
+@@ -300,7 +309,7 @@
+     [self _requestConfigure];
+ 
+     struct wl_display *wlDisplay = [_waylandDisplay waylandDisplay];
+-    while (_surfaceState == WaylandSurfaceAwaitingConfigure) {
++    while (_surfaceState == WaylandSurfaceAwaitingConfigure && !_configureHeld) {
+     /* END_WAYLAND_SURFACE_STATE */
+         if (wl_display_dispatch(wlDisplay) < 0) {
+             NSLog(@"WaylandWindow: wl_display_dispatch failed while waiting "
+@@ -327,6 +336,15 @@
+ 
+     [self _applySizeLimits];
+ 
++    /* START_WAYLAND_ASSIGNED_FRAME */
++    /* what the compositor knew and said of the surface went with the unmap */
++    _toplevelConfigure = _configure = (WaylandConfigure){0, 0, NO, NO};
++    _sizeAssigned = NO;
++    _fullScreenAsked = NO;
++    if (_styleMask & NSWindowStyleMaskFullScreen)
++        [self _askForFullScreen];
++    /* END_WAYLAND_ASSIGNED_FRAME */
++
+     _surfaceState = WaylandSurfaceAwaitingConfigure;
+     wl_surface_commit(_surface);
+     wl_display_flush([_waylandDisplay waylandDisplay]);
+@@ -337,6 +355,29 @@
+     if (_surfaceState == WaylandSurfaceUnconfigured)
+         return;
+ 
++    /* START_WAYLAND_ASSIGNED_FRAME */
++    [self _takeConfigure];
++    /* The acknowledgement says that the next frame is the one asked for, and a compositor ends the connection of a
++     * client whose maximized window then has another size. So AppKit takes the size over first, which runs the
++     * application: from the event loop, not from here. A later configure takes the place of one still held. */
++    if ([self _hasToTellDelegate]) {
++        _configureHeld = YES;
++        _heldSerial = serial;
++        [_waylandDisplay wakeEventLoop];
++        return;
++    }
++    [self _acknowledge: serial];
++}
++
++- (void) _acknowledge: (uint32_t) serial {
++    _configureHeld = NO;
++    _sizeAssigned = NO;
++    _frameImposed = _configure.maximized || _configure.fullScreen;
++    /* on the way to a full screen the window has not come back from the one before: hidden in it and shown again */
++    if (!_frameImposed && !(_styleMask & NSWindowStyleMaskFullScreen))
++        _hasOwnFrame = NO;
++    /* END_WAYLAND_ASSIGNED_FRAME */
++
+     xdg_surface_ack_configure(_xdgSurface, serial);
+     _surfaceState = WaylandSurfaceConfigured;
+ 
+@@ -345,6 +386,141 @@
+         [self _presentFrame];
+ }
+ 
++/* START_WAYLAND_ASSIGNED_FRAME */
++- (void) _recordConfigure: (WaylandConfigure) configure {
++    _toplevelConfigure = configure;
++}
++
++- (void) _takeConfigure {
++    WaylandConfigure configure = _toplevelConfigure;
++    /* A configure also comes for other changes of state and repeats the size then. That is not a new assignment: the
++     * frame an application has chosen since stays. */
++    if (configure.width <= 0 && configure.height <= 0)
++        _sizeAssigned = NO;
++    else if (configure.width != _configure.width ||
++             configure.height != _configure.height ||
++             _configure.maximized || _configure.fullScreen)
++        _sizeAssigned = YES;
++    _configure = configure;
++}
++
++/* The frame (as _frame, from the top left of the screen) the window has under the last configure. */
++- (O2Rect) _frameForConfigure {
++    BOOL fullScreenStyle = (_styleMask & NSWindowStyleMaskFullScreen) != 0;
++    BOOL imposed = _configure.maximized || _configure.fullScreen;
++    O2Rect frame = _frame;
++
++    if (imposed) {
++        frame.origin = NSMakePoint(0, 0);
++    } else {
++        /* back from the frame the compositor imposed, unless it is on the way to a full screen */
++        if (_hasOwnFrame && !fullScreenStyle)
++            frame = _ownFrame;
++        /* a window of a fixed size keeps it, whatever place it is given */
++        if (!_sizeAssigned || !(_styleMask & NSWindowStyleMaskResizable))
++            return frame;
++    }
++
++    if (_configure.width > 0)
++        frame.size.width = _configure.width;
++    if (_configure.height > 0)
++        frame.size.height = _configure.height;
++    if (!imposed) {
++        /* the minimum wins over a smaller maximum, as in NSWindow */
++        frame.size.width = fmax(fmin(frame.size.width, _maxSize.width), _minSize.width);
++        frame.size.height = fmax(fmin(frame.size.height, _maxSize.height), _minSize.height);
++    }
++    return frame;
++}
++
++/* Whether the last configure changes what AppKit believes about the window. */
++- (BOOL) _hasToTellDelegate {
++    BOOL fullScreenStyle = (_styleMask & NSWindowStyleMaskFullScreen) != 0;
++
++    if (_configure.fullScreen == fullScreenStyle ? _fullScreenAsked : !_fullScreenAsked)
++        return YES;
++    return !NSEqualRects([self _frameForConfigure], _frame);
++}
++
++- (BOOL) deliverConfigure {
++    /* AppKit does not take the frame of a miniaturized window, and one off the screen is configured anew */
++    if (_orderedOut || _minimized || !_configureHeld)
++        return NO;
++    [[self retain] autorelease]; // the handlers may close the window
++
++    uint32_t serial = _heldSerial;
++    BOOL fullScreenStyle = (_styleMask & NSWindowStyleMaskFullScreen) != 0;
++    if (_configure.fullScreen != fullScreenStyle && !_fullScreenAsked) {
++        /* The compositor began this change. From here on it is like one AppKit has asked for, and the style that
++         * AppKit is about to set asks for nothing more. */
++        _styleMask ^= NSWindowStyleMaskFullScreen;
++        _fullScreenAsked = YES;
++        [_delegate platformWindow: self willChangeFullScreen: _configure.fullScreen];
++        /* its handlers may have closed or hidden the window, or run a loop that got past this configure */
++        if (!_configureHeld || _heldSerial != serial)
++            return YES;
++        fullScreenStyle = (_styleMask & NSWindowStyleMaskFullScreen) != 0;
++    }
++
++    O2Rect frame = [self _frameForConfigure];
++    BOOL moved = !NSEqualRects(frame, _frame);
++    BOOL sized = !NSEqualSizes(frame.size, _frame.size);
++    BOOL fullScreenChanged = _fullScreenAsked && _configure.fullScreen == fullScreenStyle;
++
++    if ((_configure.maximized || _configure.fullScreen) && !_hasOwnFrame) {
++        _hasOwnFrame = YES;
++        _ownFrame = _frame;
++    }
++    /* No frame of the old size can follow the acknowledgement: the context is one of the new size already. It goes
++     * out before AppKit is told, as the handlers may run a loop that acknowledges a later configure. */
++    if (moved)
++        [self _takeFrame: frame];
++    [self _acknowledge: serial];
++    /* over before the delegate runs: its handlers may ask for the next change, whose end is not this one */
++    if (fullScreenChanged)
++        _fullScreenAsked = NO;
++    if (moved)
++        [_delegate platformWindow: self
++                     frameChanged: [self transformFrame: frame]
++                          didSize: sized];
++    if (fullScreenChanged && !_fullScreenAsked)
++        [_delegate platformWindowDidChangeFullScreen: self];
++    return YES;
++}
++
++- (BOOL) isFrameImposed {
++    return _frameImposed;
++}
++
++/* A surface that is not mapped takes its state with it when it is. */
++- (BOOL) isChangingFullScreen {
++    return _mapped && _fullScreenAsked;
++}
++
++- (BOOL) abandonFullScreenChange {
++    BOOL fullScreenStyle = (_styleMask & NSWindowStyleMaskFullScreen) != 0;
++
++    /* a surface off the screen is asked again when it is mapped */
++    if (!_mapped)
++        return NO;
++    _fullScreenAsked = NO;
++    if (_configure.fullScreen == fullScreenStyle)
++        return NO;
++    /* as for a change the compositor begins: the style AppKit is about to set asks for nothing */
++    _styleMask ^= NSWindowStyleMaskFullScreen;
++    [_delegate platformWindow: self willChangeFullScreen: _configure.fullScreen];
++    return YES;
++}
++
++- (void) _askForFullScreen {
++    if (_styleMask & NSWindowStyleMaskFullScreen)
++        xdg_toplevel_set_fullscreen(_xdgToplevel, NULL);
++    else
++        xdg_toplevel_unset_fullscreen(_xdgToplevel);
++    _fullScreenAsked = YES;
++}
++/* END_WAYLAND_ASSIGNED_FRAME */
++
+ /* The only place that says whether a buffer may go to the surface. */
+ - (BOOL) _mayAttachBuffer {
+     return _surface != NULL && !_orderedOut &&
+@@ -360,6 +536,11 @@
+     if (_surface == NULL)
+         return;
+ 
++    /* START_WAYLAND_ASSIGNED_FRAME */
++    if (_configureHeld)
++        [_waylandDisplay wakeEventLoop]; // it is not delivered while the window is off the screen
++    /* END_WAYLAND_ASSIGNED_FRAME */
++
+     if (_surfaceState == WaylandSurfaceUnconfigured)
+         [self _requestConfigure];
+     else if (!_mapped)
+@@ -449,10 +630,16 @@
+ }
+ 
+ - (void) setStyleMask: (NSUInteger) mask {
++    /* START_WAYLAND_ASSIGNED_FRAME */
++    BOOL changesFullScreen = ((mask ^ _styleMask) & NSWindowStyleMaskFullScreen) != 0;
+     _styleMask = mask;
+     [self _applySizeLimits];
+-    /* TODO: reflect fullscreen/maximized changes via
+-     * xdg_toplevel_(un)set_fullscreen/(un)set_maximized. */
++    /* a surface without a configure is told when it asks for one */
++    if (changesFullScreen && _xdgToplevel != NULL && _surfaceState != WaylandSurfaceUnconfigured) {
++        [self _askForFullScreen];
++        wl_display_flush([_waylandDisplay waylandDisplay]);
++    }
++    /* END_WAYLAND_ASSIGNED_FRAME */
+ }
+ 
+ /* START_WAYLAND_SIZE_LIMITS */
+@@ -469,9 +656,11 @@
+ 
+ - (WaylandSizeLimits) _sizeLimits {
+     WaylandSizeLimits limits;
+-    if (!(_styleMask & NSWindowStyleMaskResizable)) {
+-        limits.minWidth = limits.maxWidth = (int32_t) _frame.size.width;
+-        limits.minHeight = limits.maxHeight = (int32_t) _frame.size.height;
++    /* a window of a fixed size is held at it, but for the time it fills the screen */
++    if (!(_styleMask & (NSWindowStyleMaskResizable | NSWindowStyleMaskFullScreen))) {
++        NSSize size = _hasOwnFrame ? _ownFrame.size : _frame.size;
++        limits.minWidth = limits.maxWidth = (int32_t) size.width;
++        limits.minHeight = limits.maxHeight = (int32_t) size.height;
+         return limits;
+     }
+     limits.minWidth = _wayland_size_limit(ceil(_minSize.width));
+@@ -539,6 +728,15 @@
+     if (newFrame.size.height < 1.0)
+         newFrame.size.height = 1.0;
+ 
++    /* START_WAYLAND_ASSIGNED_FRAME */
++    if (_frameImposed || NSEqualRects(newFrame, _frame))
++        return;
++    _hasOwnFrame = NO; // chosen while the window was off the screen: it is not to go back to an older one
++    [self _takeFrame: newFrame];
++}
++
++- (void) _takeFrame: (O2Rect) newFrame {
++    /* END_WAYLAND_ASSIGNED_FRAME */
+     [self invalidateContextWithNewSize: newFrame.size];
+     _frame = newFrame;
+ 
+@@ -1005,6 +1203,10 @@
+     wl_surface_commit(_surface);
+     _mapped = NO;
+     _surfaceState = WaylandSurfaceUnconfigured;
++    /* START_WAYLAND_ASSIGNED_FRAME */
++    _configureHeld = NO; // its serial is void
++    _frameImposed = NO;
++    /* END_WAYLAND_ASSIGNED_FRAME */
+ 
+     /* Configures sent before the compositor saw the unmap are void, and acking one is a protocol
+      * error: take them in now, while they are ignored. Events can tear the window down, so nothing
+@@ -1083,6 +1285,10 @@
+ 
+ - (void) deminiaturize {
+     _minimized = NO;
++    /* START_WAYLAND_ASSIGNED_FRAME */
++    if (_configureHeld)
++        [_waylandDisplay wakeEventLoop];
++    /* END_WAYLAND_ASSIGNED_FRAME */
+ }
+ /* END_WAYLAND_MINIATURIZED */
+ 
+--- a/AppKit/include/AppKit/NSWindow.h
++++ b/AppKit/include/AppKit/NSWindow.h
+@@ -166,8 +166,8 @@
+     NSMutableArray<NSWindow *> *_childWindows;
+     // above or below the parent, as given to -addChildWindow:ordered:
+     NSWindowOrderingMode _childOrdering;
+-    // the window was closed since the latest change of full screen began
+-    BOOL _closedDuringFullScreenChange;
++    // what is still to be posted for the change of full screen under way; none once the window is closed
++    NSNotificationName _fullScreenEnd;
+ 
+     NSString *_representedFilename;
+     NSString *_title;
+--- a/CoreGraphics/CGWindow.m
++++ b/CoreGraphics/CGWindow.m
+@@ -179,6 +179,21 @@
+ }
+ // END_CGWINDOW_FRAME_PACING
+ 
++// START_CGWINDOW_ASSIGNED_FRAME
++// a backend without a word of the window system on these: the frame is the application's, a change is over at once
++- (BOOL) isFrameImposed {
++    return NO;
++}
++
++- (BOOL) isChangingFullScreen {
++    return NO;
++}
++
++- (BOOL) abandonFullScreenChange {
++    return NO;
++}
++// END_CGWINDOW_ASSIGNED_FRAME
++
+ - (void) dirtyRect: (CGRect) rect {
+     // Default does nothing - that can be used for optimized redraws
+ }
+--- a/CoreGraphics/include/CoreGraphics/CGWindow.h
++++ b/CoreGraphics/include/CoreGraphics/CGWindow.h
+@@ -87,6 +87,15 @@
+ - (void) setAlphaValue: (CGFloat) value;
+ - (void) setHasShadow: (BOOL) value;
+ - (void) setMinSize: (CGSize) minSize maxSize: (CGSize) maxSize;
++// The window system holds the window at its present frame, whatever the limits: maximized or full screen. The window
++// is not given another one with -setFrame: meanwhile.
++- (BOOL) isFrameImposed;
++// The window system was asked for a change of full screen and has not answered yet; when it has, the delegate gets
++// -platformWindowDidChangeFullScreen:.
++- (BOOL) isChangingFullScreen;
++// The change asked for has had its time. YES if the window system has not made it, and the delegate is told with
++// -platformWindow:willChangeFullScreen: that the window goes back.
++- (BOOL) abandonFullScreenChange;
+ 
+ - (void) sheetOrderFrontFromFrame: (NSRect) frame
+                       aboveWindow: (CGWindow *) aboveWindow;
+@@ -172,6 +181,12 @@
+ 
+ - (void) platformWindowFrameReady: (CGWindow *) window;
+ 
++// The window system takes the window full screen, or back, without having been asked.
++- (void) platformWindow: (CGWindow *) window
++        willChangeFullScreen: (BOOL) fullScreen;
++// A change of full screen is over, whoever began it, and the frame that came with it has been told.
++- (void) platformWindowDidChangeFullScreen: (CGWindow *) window;
++
+ @end
+ #endif
+ 
