@@ -54,7 +54,7 @@ stop_server
 
 i=0
 while [ "$i" -lt "$WAIT" ]; do
-    if grep -qa "SENDUNDOC DONE\|ret1=\|FATAL signal\|Terminating due to uncaught\|unrecognized selector" "${LOG}" 2>/dev/null; then
+    if grep -qa "SENDUNDOC DONE\|ret1=\|GUEST-EXIT pid=" "${LOG}" 2>/dev/null; then
         break
     fi
     sleep 1

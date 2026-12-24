@@ -24,7 +24,7 @@ before=$(pgrep -x darlingserver | tr "\n" " ")
     "${BD}/launch-dynamic" >>"${LOG}" 2>&1 & )
 i=0
 while [ "$i" -lt "$WAIT" ]; do
-    grep -qa "ULOCK-RT-VERDICT\|FATAL signal\|Terminating due to uncaught\|INTERNAL_CRASH" "${LOG}" 2>/dev/null && break
+    grep -qa "ULOCK-RT-VERDICT\|GUEST-EXIT pid=\|INTERNAL_CRASH" "${LOG}" 2>/dev/null && break
     sleep 1; i=$((i+1))
 done
 sleep 1

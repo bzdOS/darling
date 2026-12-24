@@ -18,7 +18,7 @@ ld64.lld -arch x86_64 -platform_version macos 10.12 10.12 -syslibroot "$OD" -Z -
 	|| { echo "$F0 bad=[build: $(tail -1 "$W/cc.err" "$W/link.err" | tr '\n' ' ')]"; exit 1; }
 LOG="$BD/port-construct-probe.log"
 . "$(dirname "$0")/probe-launch.sh"
-probe_launch "$LOG" "$WAIT" "PC-SUMMARY\|FATAL signal" sudo timeout -k 5 "$WAIT" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
+probe_launch "$LOG" "$WAIT" "PC-SUMMARY" sudo timeout -k 5 "$WAIT" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	$([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) "$BD/launch-dynamic"
 probe_owned_kill
 probe_server_gate "$LOG" "PORT-CONSTRUCT-VERDICT fail"

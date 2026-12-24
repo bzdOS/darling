@@ -316,6 +316,15 @@ EOT
 _word=WORD-VERDICT; run_one worded-probe; _word=
 [ "$rc" = 1 ] && has "$T/out" "WORD-VERDICT FAIL signal=11 stage=2" && has "$T/pattern.seen" "^WORD-VERDICT FAIL"
 ck one-probe-fail-in-capitals $?
+# a report about a fault is printed by a live process too: a probe which handles the fault goes on to its verdict
+probe handled-fault-probe <<'EOT'
+echo "[darling-mldr] FATAL signal 11 (code=1) at addr=0x10"
+echo "Terminating due to uncaught exception"
+sleep 3
+echo "PROBE-OK handled-fault: all cases"
+EOT
+run_one handled-fault-probe FAKE_SERVER=1
+[ "$rc" = 0 ] && has "$T/out" "PROBE-OK handled-fault: all cases"; ck one-probe-waits-past-a-fault-report $?
 if command -v lockf >/dev/null 2>&1; then
 	lockf -k "$T/bd/.darling-run.lock" sleep 8 &
 	sleep 1
@@ -609,6 +618,18 @@ for f in $(cd "$HERE" && grep -l '^[^#]*probe_server_end ' *.sh probes/*.sh); do
 	ck "server-end-not-sourced:$f" $?
 done
 [ "$n" -ge 20 ]; ck "server-end-users:$n" $?
+
+# the same for every script: no wait ends on such a report
+hits=$(cd "$HERE" && awk '
+	FNR == 1 { held = "" }
+	/^[[:space:]]*#/ { next }
+	held != "" { if ($1 == "break") print held; held = "" }
+	/FATAL signal|Terminating due to|uncaught exception/ {
+		if (/(^|[ \t;])(probe_launch |_wait_for=)/ || /&&[ \t]*break/) print FILENAME ":" FNR
+		else if (/grep .*;[ \t]*then$/) held = FILENAME ":" FNR
+	}
+' $(ls *.sh probes/*.sh | grep -v '^guest-contracts-test\.sh$') | tr '\n' ' ')
+[ -z "$hits" ]; ck "wait-ends-on-a-fault-report:$hits" $?
 
 if [ -z "$tfail" ]; then echo "GUEST-CONTRACTS-TEST pass"; exit 0; fi
 echo "GUEST-CONTRACTS-TEST fail$tfail"

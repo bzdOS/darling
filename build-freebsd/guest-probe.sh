@@ -276,7 +276,7 @@ take_locks
 LOG="${BD}/${NAME}.log"
 DECLARED_ENV=$(sed -n 's/^ \* *PROBE-ENV: *//p' "${SRC}/tests/src/${NAME}.c")
 EVIDENCE=$(sed -n 's/^ \* *PROBE-EVIDENCE: *//p' "${SRC}/tests/src/${NAME}.c" | head -1)
-_wait_for="^${VERDICT}-OK\|^${VERDICT}-RAN \|^${VERDICT}-FAIL\|^${VERDICT} pass\|^${VERDICT} fail\|^${VERDICT} FAIL\|FATAL signal\|Terminating due to uncaught"
+_wait_for="^${VERDICT}-OK\|^${VERDICT}-RAN \|^${VERDICT}-FAIL\|^${VERDICT} pass\|^${VERDICT} fail\|^${VERDICT} FAIL"
 [ -z "${PROBE_SERVER_KILL:-}" ] || _wait_for="${_wait_for}\|^${VERDICT} kill-server"
 probe_launch "$LOG" "$WAIT" "$_wait_for" \
 	$SUDO timeout -k 5 "$((WAIT + 30))" env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \

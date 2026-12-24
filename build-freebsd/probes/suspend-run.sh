@@ -68,7 +68,7 @@ before=$(pgrep -x darlingserver | tr "\n" " ")
     "${BD}/launch-dynamic" >>"${LOG}" 2>&1 & )
 i=0
 while [ "$i" -lt "$WAIT" ]; do
-    grep -qa "^SUSPEND-SUMMARY\|PROBE-FAIL\|FATAL signal\|Terminating due to uncaught" "${LOG}" 2>/dev/null && break
+    grep -qa "^SUSPEND-SUMMARY\|PROBE-FAIL\|GUEST-EXIT pid=" "${LOG}" 2>/dev/null && break
     sleep 1; i=$((i+1))
 done
 sleep 1

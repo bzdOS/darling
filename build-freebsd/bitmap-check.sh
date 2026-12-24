@@ -23,7 +23,7 @@ ld64.lld -arch x86_64 -platform_version macos 10.12 10.12 -syslibroot "$OD" -Z -
 	|| { echo "BITMAP-VERDICT FAIL got=none want=10,20,30,255 color=nil ms_per_call=0 [build: $(tail -1 "$W/link.err")]"; exit 1; }
 LOG="$BD/bitmap-check.log"
 . "$(dirname "$0")/probe-launch.sh"
-probe_launch "$LOG" "$WAIT" "BITMAP-PROBE DONE\|FATAL signal" sudo timeout -k 5 "$WAIT" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
+probe_launch "$LOG" "$WAIT" "BITMAP-PROBE DONE" sudo timeout -k 5 "$WAIT" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	DARLING_SMOKE_REFRESH=1 DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks:private/etc "$BD/launch-dynamic"
 probe_owned_kill
 probe_server_gate "$LOG" "BITMAP-VERDICT FAIL"

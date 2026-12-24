@@ -20,7 +20,7 @@ sudo -n env DARLING_SRC_DIR="$SRC" DARLING_OVERLAY="$OD" DARLING_BUILD_DIR="$BD"
 PID=$!
 i=0
 while [ "$i" -lt "$WAIT" ]; do
-	grep -qa "BIND_PROBE RESULT\|FATAL signal\|GUEST-EXIT\|launch\] GUEST-EXIT" "$LOG" 2>/dev/null && break
+	grep -qa "BIND_PROBE RESULT\|GUEST-EXIT\|launch\] GUEST-EXIT" "$LOG" 2>/dev/null && break
 	kill -0 "$PID" 2>/dev/null || break
 	sleep 1; i=$((i+1))
 done

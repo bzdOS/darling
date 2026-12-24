@@ -64,7 +64,7 @@ stop_server
 # Early exit: the probe prints its own terminal marker.
 i=0
 while [ "$i" -lt "$WAIT" ]; do
-    if grep -qa "CONSTDICT DONE\|desc-imp=\|FATAL signal\|Terminating due to uncaught" "${LOG}" 2>/dev/null; then
+    if grep -qa "CONSTDICT DONE\|desc-imp=\|GUEST-EXIT pid=" "${LOG}" 2>/dev/null; then
         break
     fi
     sleep 1

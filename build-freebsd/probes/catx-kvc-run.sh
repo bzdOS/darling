@@ -18,7 +18,7 @@ before=$(pgrep -x darlingserver | tr "\n" " ")
     "DARLING_TEST_BINARY=catx-kvc-probe-macho" $([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks:private/etc "${BD}/launch-dynamic" >>"${LOG}" 2>&1 & )
 i=0
 while [ "$i" -lt "$WAIT" ]; do
-    grep -qa "CATX-KVC-PROOF\|PROBE-OK\|PROBE-FAIL\|FATAL signal\|Terminating due to uncaught" "${LOG}" 2>/dev/null && break
+    grep -qa "CATX-KVC-PROOF\|PROBE-OK\|PROBE-FAIL\|GUEST-EXIT pid=" "${LOG}" 2>/dev/null && break
     sleep 1; i=$((i+1))
 done
 sleep 1

@@ -53,7 +53,7 @@ stop_server
 
 i=0
 while [ "$i" -lt "$WAIT" ]; do
-    if grep -qa "GOTSLOT DONE\|gotslot \|lookup ret=\|FATAL signal\|Terminating due to uncaught\|unrecognized selector" "${LOG}" 2>/dev/null; then
+    if grep -qa "GOTSLOT DONE\|gotslot \|lookup ret=\|GUEST-EXIT pid=" "${LOG}" 2>/dev/null; then
         break
     fi
     sleep 1

@@ -92,7 +92,7 @@ echo "Running: $LD (DARLING_TEST_BINARY=$TEST_BIN, CHROME_APP=$CHROME_APP)" | te
 # the full WAIT_SECS (a fast crash should not cost a minute).
 i=0
 while [ "$i" -lt "$WAIT_SECS" ]; do
-  if grep -qE "FATAL signal|Terminating due to uncaught|image not found|Symbol not found|Library not loaded|PROBE DONE|visible=" "$LOG" 2>/dev/null; then
+  if grep -qE "GUEST-EXIT pid=|PROBE DONE|visible=" "$LOG" 2>/dev/null; then
     break
   fi
   sleep 1

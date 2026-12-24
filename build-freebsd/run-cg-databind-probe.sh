@@ -22,7 +22,7 @@ sudo -n env DARLING_SRC_DIR="$SRC" DARLING_OVERLAY="$OD" DARLING_BUILD_DIR="$BD"
 PID=$!
 i=0
 while [ "$i" -lt "$WAIT" ]; do
-	grep -qaE "BIND-DATA sym=kCGColorSpaceITUR_2100_PQ|FATAL signal|GUEST-EXIT" "$LOG" 2>/dev/null && break
+	grep -qaE "BIND-DATA sym=kCGColorSpaceITUR_2100_PQ|GUEST-EXIT" "$LOG" 2>/dev/null && break
 	kill -0 "$PID" 2>/dev/null || break
 	sleep 1; i=$((i+1))
 done

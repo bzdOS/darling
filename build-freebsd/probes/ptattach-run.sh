@@ -25,7 +25,7 @@ printf '%s\n' "$_LOADED_DYLIB_LINE" >> "${LOG}"
     "DARLING_TEST_BINARY=ptattach-probe-macho" $([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) "${BD}/launch-dynamic" >>"${LOG}" 2>&1 & )
 i=0
 while [ "$i" -lt "$WAIT" ]; do
-    grep -qa "PROBE-OK\|PROBE-FAIL\|FATAL signal\|Terminating due to uncaught" "${LOG}" 2>/dev/null && break
+    grep -qa "PROBE-OK\|PROBE-FAIL\|GUEST-EXIT pid=" "${LOG}" 2>/dev/null && break
     sleep 1; i=$((i+1))
 done
 sleep 1

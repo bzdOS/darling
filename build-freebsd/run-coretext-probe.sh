@@ -20,7 +20,7 @@ for t in coretext-probe-macho coretext-extras-probe-macho; do
         "DARLING_TEST_BINARY=${t}" $([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) ${PROBE_ENV} "${BD}/launch-dynamic" >>"${LOG}" 2>&1 & )
     i=0
     while [ "$i" -lt "$WAIT" ]; do
-        grep -qa "CORETEXT-VERDICT\|FATAL signal\|Terminating due to uncaught" "${LOG}" 2>/dev/null && break
+        grep -qa "CORETEXT-VERDICT\|GUEST-EXIT pid=" "${LOG}" 2>/dev/null && break
         sleep 1; i=$((i+1))
     done
     sleep 1

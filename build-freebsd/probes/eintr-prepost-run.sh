@@ -34,7 +34,7 @@ before=$(pgrep -x darlingserver | tr "\n" " ")
     "DARLING_TEST_BINARY=eintr-prepost-probe-macho" DARLING_SMOKE_REFRESH=1 "${BD}/launch-dynamic" >>"${LOG}" 2>&1 & )
 i=0
 while [ "$i" -lt "$WAIT" ]; do
-    grep -qa "^EINTR-SUMMARY\|PROBE-FAIL\|FATAL signal\|Terminating due to uncaught" "${LOG}" 2>/dev/null && break
+    grep -qa "^EINTR-SUMMARY\|PROBE-FAIL\|GUEST-EXIT pid=" "${LOG}" 2>/dev/null && break
     sleep 1; i=$((i+1))
 done
 sleep 1
