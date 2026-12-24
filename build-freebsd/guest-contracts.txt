@@ -26,6 +26,7 @@ statfs-mounts-probe 60
 proc-info-probe 60
 spawn-sigign-probe 120
 spawn-file-actions-probe 60
+fsref-path-probe 60
 exec-environment-probe 60
 nslog-stderr-probe 60
 kqueue-portset-probe 90
