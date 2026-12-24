@@ -1,0 +1,58 @@
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/process/getpriority.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/process/getpriority.h
+@@ -3,6 +3,6 @@
+ 
+ #include <darling/emulation/conversion/process/priority.h>
+ 
+-int sys_getpriority(int which, id_t who);
++long sys_getpriority(int which, id_t who);
+ 
+ #endif // LINUX_GETPRIORITY_H
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/process/setpriority.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/process/setpriority.h
+@@ -3,6 +3,6 @@
+ 
+ #include <darling/emulation/conversion/process/priority.h>
+ 
+-int sys_setpriority(int which, int who, int prio);
++long sys_setpriority(int which, int who, int prio);
+ 
+ #endif // LINUX_SETPRIORITY_H
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/getpriority.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/getpriority.c
+@@ -2,13 +2,13 @@
+ 
+ #include <darling/emulation/conversion/errno.h>
+ 
+-int sys_getpriority(int which, id_t who) {
++long sys_getpriority(int which, id_t who) {
+ 	int ret = LINUX_SYSCALL(__NR_getpriority, which, who);
+ 
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+-	// The raw Linux call returns 20 - nice. A negative nice value cannot be told
+-	// from an error by the BSD return convention of this layer.
+-	return 20 - ret;
++	// The raw Linux call returns 20 - nice. The stub takes a result for an error when the whole register is
++	// in [-4095, -1], and a negative nice value is a success: zero-extend it, the caller reads an int.
++	return (unsigned int)(20 - ret);
+ }
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/setpriority.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/setpriority.c
+@@ -1,7 +1,12 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/process/setpriority.h>
+ 
+-int sys_setpriority(int which, int who, int prio) {
+-	return LINUX_SYSCALL(__NR_setpriority, which, who, prio);
++#include <darling/emulation/conversion/errno.h>
+ 
+-	// TODO: Errors
++long sys_setpriority(int which, int who, int prio) {
++	long ret = LINUX_SYSCALL(__NR_setpriority, which, who, prio);
++
++	if (ret < 0)
++		return errno_linux_to_bsd(ret);
++
++	return ret;
+ }

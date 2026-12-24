@@ -605,3 +605,8 @@ xnu xnu-guest-resethand.patch
 # number of a lookup error. Applies after xnu-guest-syscall-wrapper-args.patch and
 # xnu-emulation-spawn-file-actions.patch.
 xnu xnu-emulation-guest-path-bound.patch
+# xnu-emulation-priority-result.patch: the system call stub takes a result for an error when the whole register is in
+# [-4095, -1]. getpriority was declared int, so its negative errno arrived zero-extended and the caller got it as a
+# nice value with errno untouched; setpriority returned the Linux number. Both return long, and a negative nice value
+# is zero-extended on purpose. Applies after xnu-guest-syscall-wrapper-args.patch.
+xnu xnu-emulation-priority-result.patch
