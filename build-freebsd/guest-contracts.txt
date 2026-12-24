@@ -110,3 +110,4 @@ interrupt-left-altstack-probe 120 full
 guest-workqueue-nothread-probe 120 full
 guest-workqueue-stack-probe 60
 thread-no-memory-probe 120
+thread-stacks-probe 60

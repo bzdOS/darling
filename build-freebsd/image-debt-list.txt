@@ -113,7 +113,6 @@ usr/lib/system/libsystem_coretls.dylib cmake
 usr/lib/system/libsystem_darwin.dylib cmake
 usr/lib/system/libsystem_duct.dylib cmake
 usr/lib/system/libsystem_notify.dylib cmake
-usr/lib/system/libsystem_pthread.dylib cmake
 usr/lib/system/libsystem_trace.dylib cmake
 usr/lib/system/libunwind.dylib cmake
 System/Library/Frameworks/AVFAudio.framework/Versions/A/AVFAudio orphan

@@ -918,3 +918,6 @@ xnu xnu-emulation-signal-stack-no-memory.patch
 # cocotron-font-variations.patch: a variable font was one face at its default instance. Weights and variations asked by
 # name, trait, descriptor or CGFont now move the axes, and the font lists name one face per weight.
 cocotron cocotron-font-variations.patch
+# libpthread-bind-at-load.patch: the first call of an imported function in a signal handler ran the binder on the handler's
+# stack, which it does not fit. Checked by thread-stacks-probe and by the lazy bind check of guest-images.sh.
+libpthread libpthread-bind-at-load.patch

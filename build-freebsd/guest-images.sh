@@ -220,6 +220,17 @@ PY
 }
 # END_LOCK_IMPORTS
 
+# START_LAZY_BIND
+# Contract: the images whose code runs in a signal handler carry no lazy bind table. The first call of an
+# imported function runs dyld_stub_binder on the handler's stack and can overflow it (signal 11);
+# -Wl,-bind_at_load empties the table.
+lazy_bind_empty() {
+	case "$2" in usr/lib/system/libsystem_pthread.dylib|usr/lib/system/libsystem_platform.dylib) ;; *) return 0 ;; esac
+	_out=$(llvm-objdump --macho --lazy-bind "$1" 2>&1) || fail "llvm-objdump --macho --lazy-bind failed on $2"
+	_rows=$(printf "%s\n" "$_out" | grep -cE "^__DATA " || true)
+	[ "$_rows" -eq 0 ] || fail "$2 has $_rows lazy bind entries; a signal handler may reach dyld_stub_binder"
+}
+# END_LAZY_BIND
 # START_EXPORTS_COVERED
 # Contract: an image with a name list (guest-exports/<image>.txt) exports every name of it in the x86_64
 # slice. A stand-in or a partial build must not reach the overlay: a missing name shows only in a running guest.
@@ -344,6 +355,7 @@ case "$mode" in
 	covered ninja "$2" "$3"
 	macho_type "$BUILD/$2" "$4"
 	lock_imports "$BUILD/$2" "$3"
+	lazy_bind_empty "$BUILD/$2" "$3"
 	exports_covered "$BUILD/$2" "$3"
 	install_image "$BUILD/$2" "$OVERLAY/$3" ;;
 *) echo "usage: guest-images.sh --rebuild|--rebuild-guest|--check|--provenance|--ensure-launcher|--build <target> <image> <filetype>|--covered <target> <image>"
