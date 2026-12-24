@@ -105,10 +105,12 @@ log "stand-in data"
 brief 2 sh "${SRC}/build-freebsd/build-foundation-only.sh" --stand-ins
 
 # START_BUILD_STAGED_IMAGES
-# Contract: every image of framework-stage-list.txt follows its sources, and the overlay defines every
-# name the browser framework binds hard: a branch that breaks either is red here, not in a browser run.
+# Contract: every image of framework-stage-list.txt follows its sources, the overlay defines every
+# name the browser framework binds hard and each framework opens by its short path: a branch that
+# breaks one of these is red here, not in a browser run.
 log "staged images"
 OVERLAY="${OD}" BUILD="${BD}" DARLING_SRC_DIR="${SRC}" sh "${SRC}/build-freebsd/framework-rebuild-guard.sh" --rebuild
+python3 "${SRC}/build-freebsd/framework_links.py" --link "${OD}"
 python3 "${SRC}/build-freebsd/browser-imports-check.py" "${OD}" "${CHROME_APP:-}"
 # END_BUILD_STAGED_IMAGES
 
