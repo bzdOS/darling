@@ -89,7 +89,7 @@ diff -ru a/src/thread.cpp b/src/thread.cpp
  		_deactivateCallLocked(expectedCall);
  	}
  
-+	// checkin trace (planck-1517): the checkin reply of a new thread, where it goes and what the server expects next.
++	// checkin trace: the checkin reply of a new thread, where it goes and what the server expects next.
 +	// kind 15, n = sub << 56 | value: sub 1 = reply routed (0 outbox, 1 saved for interrupt_exit, 2 deferred for S2C,
 +	// 3 dropped, thread dead), sub 3 = next expected call index (calls received so far + 1); ret = hash of the socket path.
 +	// sub 2 (delivery attempt and its errno) is written by MessageQueue::sendMany.
@@ -203,7 +203,7 @@ diff -ru a/src/message.cpp b/src/message.cpp
  
  		ret = sendmmsg(socket, mmsgs, len, MSG_DONTWAIT);
 +		{
-+			// checkin trace (planck-1517), sub 2: delivery attempt of a checkin reply and its errno (0 = sent)
++			// checkin trace, sub 2: delivery attempt of a checkin reply and its errno (0 = sent)
 +			int sendErrno = (ret < 0) ? errno : 0;
 +			for (size_t i = 0; i < len; ++i) {
 +				if (ret >= 0 && i >= (size_t)ret) {

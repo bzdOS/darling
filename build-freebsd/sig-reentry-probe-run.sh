@@ -38,7 +38,7 @@ case ${PROBE_KTRACE:-} in 0*|[Nn][Oo]|[Oo][Ff][Ff]|[Ff][Aa][Ll][Ss][Ee]) PROBE_K
 # counters of mldr (signal 65 trampoline entries, Step 56 SIGILL duplicates) are printed when DARLING_SIG65_COUNT is set; the probe sets it unless PROBE_NO_COUNTERS=1
 [ -z "$PROBE_NO_COUNTERS" ] && PROBE_EXTRA_ENV="$PROBE_EXTRA_ENV DARLING_SIG65_COUNT=1"
 # The diag ring is always on with at least 4M entries (a hang that lasts tens of seconds wraps a smaller ring and loses the
-# start of the stuck thread: kind D, planck-1517). An explicit DSERVER_DIAG_RING in PROBE_EXTRA_ENV below 4194304 is raised.
+# start of the stuck thread: kind D). An explicit DSERVER_DIAG_RING in PROBE_EXTRA_ENV below 4194304 is raised.
 case " $PROBE_EXTRA_ENV " in
 	*" DSERVER_DIAG_RING="*)
 		PROBE_EXTRA_ENV=$(printf '%s' "$PROBE_EXTRA_ENV" | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^DSERVER_DIAG_RING=/) { v = substr($i, 19) + 0; if (v < 4194304) $i = "DSERVER_DIAG_RING=4194304" } print }')
