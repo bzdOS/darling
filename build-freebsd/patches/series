@@ -829,3 +829,5 @@ darlingserver darlingserver-env-switch.patch
 cocotron cocotron-frame-trace-switch.patch
 # xnu-emulation-env-switch.patch: the guest trace switch takes NAME=0, no, off, false as off; needs src/include/darling/env_switch.h of the tree
 xnu xnu-emulation-env-switch.patch
+# an anonymous file of the server grows with write()
+darlingserver darlingserver-libc-memfd.patch

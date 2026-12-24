@@ -1,0 +1,39 @@
+--- a/duct-tape/src/freebsd_compat.c
++++ b/duct-tape/src/freebsd_compat.c
+@@ -118,25 +118,6 @@
+ }
+ /* END_HOST_CPU_LOAD */
+ 
+-/* memfd_create: Linux syscall for anonymous file; FreeBSD uses shm_open(SHM_ANON).
+- * Used by dtape memory.c for mach_vm_remap shared descriptor backing. */
+-#include <sys/mman.h>
+-#include <fcntl.h>
+-
+-int memfd_create(const char *name, unsigned int flags)
+-{
+-    (void)name;
+-    int fd = shm_open(SHM_ANON, O_RDWR | O_CREAT, 0600);
+-    if (fd < 0)
+-        return -1;
+-    if (flags & 0x1u) { /* MFD_CLOEXEC */
+-        int fl = fcntl(fd, F_GETFD, 0);
+-        if (fl >= 0)
+-            fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+-    }
+-    return fd;
+-}
+-
+ /* START_SHM_UNMAPPED */
+ /* A POSIX shared memory object has one reference for itself and one per mapping entry in any process; the kernel
+  * reports the total as the link count of a descriptor of it, so 1 means that nothing maps it. */
+--- a/duct-tape/src/memory.c
++++ b/duct-tape/src/memory.c
+@@ -33,7 +33,7 @@
+ int munmap(void* addr, size_t length);
+ long sysconf(int name);
+ 
+-/* memfd_create provided by freebsd_compat.c (shim over shm_open(SHM_ANON)) */
++/* the one of libc: a file of it grows with write() */
+ int memfd_create(const char *name, unsigned int flags);
+ /* freebsd_compat.c: no process maps the shm object behind fd */
+ int dtape_shm_is_unmapped(int fd);
