@@ -702,3 +702,7 @@ libkqueue libkqueue-signal-watch.patch
 # directory reported EISDIR where XNU reports EACCES; a refused checkout left the exec pipe open. Applies after
 # xnu-emulation-spawn-sigign.patch. Checked by spawn-file-actions-probe.
 xnu xnu-emulation-setexec-header-errno.patch
+# xnu-emulation-received-cloexec.patch: descriptors that come with a reply of the server are received close-on-exec,
+# so that no fork and exec of another thread can take one along. Needs an mldr that translates MSG_CMSG_CLOEXEC.
+# Applies after xnu-emulation-setexec-header-errno.patch. Checked by spawn-file-actions-probe.
+xnu xnu-emulation-received-cloexec.patch
