@@ -26,6 +26,8 @@
 #define DARLING_PROC_PIDS  0x101  /* struct mldr_proc_id of every process of this user */
 #define DARLING_PROC_ARGS  0x102  /* struct mldr_proc_args of pid and the strings behind it */
 #define DARLING_PROC_PEERPID 0x103 /* int32 pid at the other end of the local socket arg, for LOCAL_PEERPID */
+#define DARLING_PROC_SIGWATCH 0x104 /* a queue counting the sends of guest signal arg to this process: its descriptor */
+#define DARLING_PROC_SIGCOUNT 0x105 /* int32 sends since the last call, of the queue arg */
 
 /* proc_pidinfo flavors, Darwin's numbers */
 #define DARWIN_PROC_PIDLISTFDS                1
@@ -736,6 +738,45 @@ mldr_proc_peerpid(int fd, int32_t *out, long size)
 }
 /* END_PROC_PEERPID */
 
+/* START_PROC_SIGWATCH */
+/*
+ * The guest's EVFILT_SIGNAL is the host's: both count every send of a signal to the process, whatever its mask and
+ * disposition, and change neither. A signal the host has no number for is never sent, its queue stays empty.
+ */
+static long
+mldr_proc_sigwatch(int guest_signal)
+{
+    long kq = freebsd_raw_syscall(SYS_kqueue, 0, 0, 0, 0, 0, 0);
+    int host_signal = bsdos_signo_guest_to_host(guest_signal);
+    if (kq < 0 || host_signal <= 0)
+        return kq;
+
+    struct kevent change;
+    EV_SET(&change, host_signal, EVFILT_SIGNAL, EV_ADD, 0, 0, NULL);
+    long r = freebsd_raw_syscall(SYS_kevent, kq, (long)&change, 1, 0, 0, 0);
+    if (r < 0) {
+        (void)freebsd_raw_syscall(SYS_close, kq, 0, 0, 0, 0, 0);
+        return r;
+    }
+    return kq;
+}
+
+static long
+mldr_proc_sigcount(int kq, int32_t *out, long size)
+{
+    if (out == NULL || size < (long)sizeof(*out))
+        return -EFAULT;
+
+    struct kevent event;
+    const struct timespec now = { 0, 0 };
+    long n = freebsd_raw_syscall(SYS_kevent, kq, 0, 0, (long)&event, 1, (long)&now);
+    if (n < 0)
+        return n;
+    *out = n == 0 ? 0 : event.data > INT32_MAX ? INT32_MAX : (int32_t)event.data;
+    return (long)sizeof(*out);
+}
+/* END_PROC_SIGWATCH */
+
 /* without a buffer: the size needed */
 static long
 mldr_proc_args(int pid, void *buffer, long size)
@@ -806,6 +847,10 @@ mldr_darling_proc(long what, int pid, uint64_t arg, void *buffer, long size)
         return mldr_proc_pids(buffer, size);
     if (what == DARLING_PROC_PEERPID) /* arg is the descriptor */
         return mldr_proc_peerpid((int)arg, buffer, size);
+    if (what == DARLING_PROC_SIGWATCH) /* arg is the signal */
+        return mldr_proc_sigwatch((int)arg);
+    if (what == DARLING_PROC_SIGCOUNT)
+        return mldr_proc_sigcount((int)arg, buffer, size);
     if (pid <= 0)
         return -ESRCH;
     if (size < 0)
