@@ -1588,6 +1588,123 @@ static int mldr_linux_msg_flags_to_bsd(int fl)
 }
 /* END_MSG_FLAGS_TRANSLATE */
 
+/* START_MLDR_GUEST_SIGMASK */
+/*
+ * purpose:  sigprocmask on behalf of the guest. While a trap handler runs, the
+ *           thread's kernel mask is the handler's, and sigreturn replaces it
+ *           with uc_sigmask of the trap frame, so a change made with a plain
+ *           syscall is thrown away on return. The guest's mask lives in that
+ *           frame: it is read and written there. A trap made by a guest signal
+ *           handler has its own frame, and returning from that handler restores
+ *           the mask of the frame below, as POSIX requires.
+ * input:    mc — machine context of the trap frame, NULL when not called from a
+ *           trap (the kernel mask is then the guest mask);
+ *           how — native SIG_BLOCK / SIG_UNBLOCK / SIG_SETMASK;
+ *           set, oldset — native masks, either may be NULL;
+ *           expressible — the signals the guest's sigset has a bit for.
+ * output:   0, or -errno.
+ */
+static long
+mldr_guest_sigprocmask(mcontext_t *mc, int how, const sigset_t *set,
+                       sigset_t *oldset, const sigset_t *expressible)
+{
+    ucontext_t *uc = NULL;
+    sigset_t cur, next;
+
+    sigemptyset(&cur);
+    if (mc != NULL) {
+        uc = (ucontext_t *)(void *)((char *)mc - offsetof(ucontext_t, uc_mcontext));
+        cur = uc->uc_sigmask;
+    } else {
+        long r = freebsd_raw_syscall(SYS_sigprocmask, SIG_BLOCK, 0, (long)&cur, 0, 0, 0);
+        if (r < 0)
+            return r;
+    }
+    if (oldset != NULL)
+        *oldset = cur;
+    if (set == NULL)
+        return 0;
+    if (how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK)
+        return -EINVAL;
+
+    /* SETMASK replaces only what the guest's mask can name. The rest stays as it is:
+     * thread_suspend (65) and S2C (66) are blocked for the duration of their handlers,
+     * and a SETMASK built from a saved guest mask must not reopen them. */
+    next = cur;
+    for (int nn = 1; nn <= _SIG_MAXSIG; nn++) {
+        int in_set = sigismember(set, nn);
+        if (how != SIG_SETMASK) {
+            if (in_set && how == SIG_BLOCK)
+                sigaddset(&next, nn);
+            else if (in_set)
+                sigdelset(&next, nn);
+        } else if (sigismember(expressible, nn)) {
+            if (in_set)
+                sigaddset(&next, nn);
+            else
+                sigdelset(&next, nn);
+        } else if (mldr_trap_log_enabled && nn >= 65 && sigismember(&cur, nn)) {
+            struct mldr_tlb t; t.n = 0;
+            mldr_tlb_s(&t, "[traplog] sigprocmask SETMASK keeps native "); mldr_tlb_d(&t, nn);
+            mldr_tlb_s(&t, " blocked");
+            mldr_tlb_emit(&t);
+        }
+    }
+
+    /* Guest syscalls arrive as SIGILL or SIGSYS and faults as the rest; a blocked
+     * synchronous signal kills the process. The traps are never left blocked. The
+     * fault signals the guest may open but not newly close: a frame inside a guest
+     * handler whose sa_mask holds them keeps them across a save/restore pair. */
+    sigdelset(&next, SIGILL);
+    sigdelset(&next, SIGSYS);
+    {
+        static const int fault_signals[] = { SIGTRAP, SIGBUS, SIGSEGV };
+        for (size_t i = 0; i < sizeof(fault_signals) / sizeof(fault_signals[0]); i++) {
+            if (!sigismember(&cur, fault_signals[i]))
+                sigdelset(&next, fault_signals[i]);
+        }
+    }
+    sigdelset(&next, SIGKILL);
+    sigdelset(&next, SIGSTOP);
+
+    if (uc != NULL) {
+        uc->uc_sigmask = next;
+        return 0;
+    }
+    long r = freebsd_raw_syscall(SYS_sigprocmask, SIG_SETMASK, (long)&next, 0, 0, 0, 0);
+    return r < 0 ? r : 0;
+}
+
+/* Darwin's sigset_t is 32 bits and numbers signals 1..31 as FreeBSD does. */
+static long
+mldr_macos_sigprocmask(mcontext_t *mc, int how, const uint32_t *mac_set, uint32_t *mac_oldset)
+{
+    sigset_t nset, oset, expressible;
+
+    sigemptyset(&nset);
+    sigemptyset(&oset);
+    sigemptyset(&expressible);
+    for (int signo = 1; signo <= 31; signo++) {
+        sigaddset(&expressible, signo);
+        if (mac_set != NULL && (*mac_set & (1U << (signo - 1))) != 0)
+            sigaddset(&nset, signo);
+    }
+    long r = mldr_guest_sigprocmask(mc, how, mac_set != NULL ? &nset : NULL,
+                                    &oset, &expressible);
+    if (r < 0)
+        return r;
+    if (mac_oldset != NULL) {
+        uint32_t bits = 0;
+        for (int signo = 1; signo <= 31; signo++) {
+            if (sigismember(&oset, signo))
+                bits |= 1U << (signo - 1);
+        }
+        *mac_oldset = bits;
+    }
+    return 0;
+}
+/* END_MLDR_GUEST_SIGMASK */
+
 /* ── macOS → FreeBSD syscall dispatcher ───────────────────────────────────── */
 
 /*
@@ -1595,13 +1712,14 @@ static int mldr_linux_msg_flags_to_bsd(int fl)
  *           and execute it.
  * input:    macos_nr — macOS BSD syscall number (class prefix already stripped)
  *           a1..a6  — syscall arguments from the saved mcontext
+ *           mc      — that mcontext, for the calls that change the trap frame
  * output:   FreeBSD kernel retval (negative = -errno) or 0/positive on success
  * sideEffects: performs the requested kernel operation
  */
 static long
 dispatch_macos_bsd_syscall(unsigned int macos_nr,
                            long a1, long a2, long a3,
-                           long a4, long a5, long a6)
+                           long a4, long a5, long a6, mcontext_t *mc)
 {
     switch (macos_nr) {
 
@@ -1764,9 +1882,7 @@ dispatch_macos_bsd_syscall(unsigned int macos_nr,
 
     /* ── signals ────────────────────────────────────────────────────── */
     case MACOS_SYS_sigprocmask:
-        /* Signal numbers differ between macOS and FreeBSD; pass through
-         * for now — libsystem_kernel handles translation in real use */
-        return freebsd_raw_syscall(SYS_sigprocmask, a1, a2, a3, 0, 0, 0);
+        return mldr_macos_sigprocmask(mc, (int)a1, (const uint32_t *)a2, (uint32_t *)a3);
 
     default:
         TRAPLOG(
@@ -4560,77 +4676,21 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         }
         /* END_SIGPROCMASK_HOW_XLATE */
 
-        sigset_t nset, oset;
+        sigset_t nset, oset, expressible;
         sigemptyset(&nset);
         sigemptyset(&oset);
-
-        if (lin_set != NULL) {
-            uint64_t bits = *lin_set;
-            for (int linux_signo = 1; linux_signo <= 64; linux_signo++) {
-                if ((bits & (1ULL << (linux_signo - 1))) == 0)
-                    continue;
-                int native = mldr_linux_signo_to_freebsd(linux_signo);
-                if (native > 0)
-                    sigaddset(&nset, native);
-            }
-
-            /*
-             * SIGILL and SIGSYS are not the guest's to block: they are how
-             * every guest syscall reaches mldr (the ud2-patched raw-syscall
-             * trampolines and the macOS syscall trap respectively). The guest
-             * asks to block "all signals" around each RPC, which before this
-             * translation existed always failed with EINVAL and so was
-             * harmless — now that the mask is really applied, honouring it
-             * literally would disarm the syscall mechanism the guest is
-             * itself using, in the middle of using it. Both are synchronous,
-             * thread-generated signals, so blocking them does not defer
-             * anything anyway: the kernel forces the default action and kills
-             * the process.
-             */
-            sigdelset(&nset, SIGILL);
-            sigdelset(&nset, SIGSYS);
-
-            /*
-             * Step 57. The guest's sigset is 8 bytes, but its real-time signals
-             * (thread_suspend = 65, S2C = 66) are FreeBSD 65..126: a SETMASK
-             * built from a saved guest mask has no bit for them, so the RPC
-             * layer's atomic_end (SETMASK to the mask atomic_begin read) cleared
-             * the block on 65 that the kernel had applied for the duration of the
-             * signal-65 handler. The pending next signal 65 was delivered right
-             * there, nested inside the handler, and the nesting never unwound.
-             * For SETMASK keep the current state of every native signal the guest
-             * mask cannot express.
-             */
-            if (freebsd_how == SIG_SETMASK) {
-                sigset_t cur, repr;
-                sigemptyset(&cur);
-                sigemptyset(&repr);
-                if (freebsd_raw_syscall(SYS_sigprocmask, SIG_BLOCK, 0, (long)&cur, 0, 0, 0) == 0) {
-                    for (int ls = 1; ls <= 64; ls++) {
-                        int nn = mldr_linux_signo_to_freebsd(ls);
-                        if (nn > 0)
-                            sigaddset(&repr, nn);
-                    }
-                    for (int nn = 1; nn <= 126; nn++) {
-                        if (!sigismember(&repr, nn) && sigismember(&cur, nn)
-                            && nn != SIGILL && nn != SIGSYS) {
-                            sigaddset(&nset, nn);
-                            if (mldr_trap_log_enabled && nn >= 65)
-                                {
-                                    struct mldr_tlb t; t.n = 0;
-                                    mldr_tlb_s(&t, "[traplog] sigprocmask SETMASK keeps native "); mldr_tlb_d(&t, nn);
-                                    mldr_tlb_s(&t, " blocked");
-                                    mldr_tlb_emit(&t);
-                                }
-                        }
-                    }
-                }
-            }
+        sigemptyset(&expressible);
+        for (int linux_signo = 1; linux_signo <= 64; linux_signo++) {
+            int native = mldr_linux_signo_to_freebsd(linux_signo);
+            if (native <= 0)
+                continue;
+            sigaddset(&expressible, native);
+            if (lin_set != NULL && (*lin_set & (1ULL << (linux_signo - 1))) != 0)
+                sigaddset(&nset, native);
         }
 
-        long r = freebsd_raw_syscall(SYS_sigprocmask, freebsd_how,
-                                     (lin_set != NULL) ? (long)&nset : 0,
-                                     (long)&oset, 0, 0, 0);
+        long r = mldr_guest_sigprocmask(mc, freebsd_how, lin_set != NULL ? &nset : NULL,
+                                        &oset, &expressible);
         if (r < 0)
             return r;
 
@@ -5373,7 +5433,7 @@ sigsys_handler_inner(int signo, siginfo_t *info, void *uctx_void)
     if ((raw_eax & MACOS_BSD_CLASS_MASK) == MACOS_BSD_CLASS) {
         /* ── macOS BSD syscall (class 0x02000000) ──────────────────── */
         unsigned int macos_nr = MACOS_BSD_NR(raw_eax);
-        ret = dispatch_macos_bsd_syscall(macos_nr, a1, a2, a3, a4, a5, a6);
+        ret = dispatch_macos_bsd_syscall(macos_nr, a1, a2, a3, a4, a5, a6, mc);
     } else if ((int32_t)raw_eax < 0 && (raw_eax & MACOS_BSD_CLASS_MASK) == 0xFF000000u) {
         /* ── macOS Mach trap (negative eax, upper byte = 0xFF) ────────
          *   e.g. task_self_trap = -28 = 0xFFFFFFE4, stored in uint32_t.
@@ -5467,7 +5527,7 @@ sigsys_handler_inner(int signo, siginfo_t *info, void *uctx_void)
     if ((raw_x16 & MACOS_BSD_CLASS_MASK) == MACOS_BSD_CLASS) {
         /* ── macOS BSD syscall (class 0x02000000) ──────────────────── */
         unsigned int macos_nr = MACOS_BSD_NR(raw_x16);
-        ret = dispatch_macos_bsd_syscall(macos_nr, a1, a2, a3, a4, a5, a6);
+        ret = dispatch_macos_bsd_syscall(macos_nr, a1, a2, a3, a4, a5, a6, mc);
     } else if ((int32_t)raw_x16 < 0 && (raw_x16 & MACOS_BSD_CLASS_MASK) == 0xFF000000u) {
         /* ── macOS Mach trap (negative x16, upper byte = 0xFF) ────────
          *   e.g. task_self_trap = -28 = 0xFFFFFFE4 in low 32 bits of x16. */

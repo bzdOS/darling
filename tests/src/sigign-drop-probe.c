@@ -1,6 +1,6 @@
 /* sigign-drop-probe: a signal the process ignores, by its choice or by default, is dropped as it is sent: it ends no
- * wait. A disposition nobody set reads as SIG_DFL. Every case runs in a child of its own. Prints SID lines and one
- * PROBE-OK / PROBE-FAIL line. */
+ * wait, and one already pending is gone once the action says so. A disposition nobody set reads as SIG_DFL. Every case
+ * runs in a child of its own. Prints SID lines and one PROBE-OK / PROBE-FAIL line. */
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
@@ -68,6 +68,24 @@ static int wait_dfl_urg(void) { return ignored_wakes_nothing(SIGURG, SIG_DFL); }
 static int wait_dfl_io(void) { return ignored_wakes_nothing(SIGIO, SIG_DFL); }
 #endif
 
+/* START_CASE_PENDING: a blocked signal is pending, the action becomes SIG_IGN and then a handler again. */
+static int ignore_discards_pending(void)
+{
+	sigset_t block;
+
+	set_action(SIGUSR1, on_hit, 0);
+	sigemptyset(&block);
+	sigaddset(&block, SIGUSR1);
+	sigprocmask(SIG_BLOCK, &block, NULL);
+	kill(getpid(), SIGUSR1);
+	set_action(SIGUSR1, SIG_IGN, 0);
+	set_action(SIGUSR1, on_hit, 0);
+	sigprocmask(SIG_UNBLOCK, &block, NULL);
+	usleep(100 * 1000);
+	return hits != 0;
+}
+/* END_CASE_PENDING */
+
 /* START_CASE_BACK: what was ignored is delivered again, and ends the process again. */
 static int handler_after_ignore(void)
 {
@@ -103,6 +121,7 @@ static const struct {
 #ifdef __APPLE__
 	{ "wait-default-io",      wait_dfl_io,             0 },
 #endif
+	{ "pending-discarded",    ignore_discards_pending, 0 },
 	{ "handler-after-ignore", handler_after_ignore,    0 },
 	{ "default-after-ignore", default_after_ignore,    SIGUSR1 },
 };

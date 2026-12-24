@@ -574,3 +574,12 @@ xnu xnu-emulation-signal-fault-address.patch
 # it has, with the si_code values XNU uses; waitid leaves the ones it does not report zero.
 # Applies after xnu-handler-uc-sigmask-write-back.patch and xnu-guest-syscall-wrapper-args.patch.
 xnu xnu-guest-siginfo-fields.patch
+# xnu-execve-sigmask-shift.patch: sys_execve built its signal mask with a shift by 64, so it blocked whatever bits
+# were in a register. Unnoticed while the loader dropped guest mask changes; applied, the exec'd image inherits them.
+xnu xnu-execve-sigmask-shift.patch
+# xnu-workq-thread-sigmask.patch: XNU gives workqueue threads their own mask; here they are plain pthreads and take
+# the requester's, which now holds in the loader and survives the thread's reuse.
+xnu xnu-workq-thread-sigmask.patch
+# xnu-sigexc-handler-sa-mask.patch: a forwarded handler ran with the sa_mask and SA_NODEFER of the application read
+# as Linux values. Unnoticed while the loader dropped guest mask changes. Applies after xnu-guest-trace-gate.patch.
+xnu xnu-sigexc-handler-sa-mask.patch

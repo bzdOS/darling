@@ -1,0 +1,48 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.c
+index 39407dc..9189768 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.c
+@@ -1,12 +1,14 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.h>
+ 
+ #include <sys/errno.h>
++#include <sys/signal.h>
+ #include <stdint.h>
+ #include <pthread/tsd_private.h>
+ 
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/signal/sigexc.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/signal/sigprocmask.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/common/simple.h>
+ 
+@@ -142,12 +144,27 @@ void wqueue_entry_point_wrapper(void* self, int thread_port, void* stackaddr,
+ 	wqueue_entry_point_asm_jump(self, thread_port, stackaddr, item, reuse, nevents);
+ }
+ 
++// START_WORKQ_THREAD_SIGMASK
++// XNU gives a workqueue thread its own mask, not its creator's, and puts it back before the thread is reused
++// (workq_threadmask): everything is blocked except the synchronous signals, SIGPIPE and SIGPROF.
++static void wqueue_reset_sigmask(void)
++{
++	sigset_t keep_open = sigmask(SIGILL) | sigmask(SIGTRAP) | sigmask(SIGEMT) | sigmask(SIGFPE) |
++		sigmask(SIGBUS) | sigmask(SIGSEGV) | sigmask(SIGSYS) | sigmask(SIGPIPE) |
++		sigmask(SIGKILL) | sigmask(SIGSTOP) | sigmask(SIGPROF);
++	sigset_t set = ~keep_open;
++	sys_sigprocmask(SIG_SETMASK, &set, NULL);
++}
++// END_WORKQ_THREAD_SIGMASK
++
+ // Before you make any changes to the assembly code, I strongly recommend looking at the `_start_wqthread`
+ // code. `_start_wqthread` does not follow the usual calling conventions you would expect. You can find the
+ // source in `libpthread/src/pthread_asm.S`.
+ void wqueue_entry_point_asm_jump(void* self, int thread_port, void* stackaddr,
+ 		void* item, int reuse, int nevents) {
+-	
++	// both the first entry and every reuse come through here
++	wqueue_reset_sigmask();
++
+ 	// No additional function calls should occur beyond this point. Otherwise, we will risk our
+ 	// registers being call-clobbered. I recommend reading the following doc for more details:
+ 	// https://gcc.gnu.org/onlinedocs/gcc/Local-Register-Variables.html
