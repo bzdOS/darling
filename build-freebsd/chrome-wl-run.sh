@@ -743,9 +743,17 @@ kill $RDP $RDP2 2>/dev/null; wait $RDP $RDP2 2>/dev/null; rm -f "$FIFO" "$FIFO2"
 SERVER_CRASH=$(probe_server_crash "$LOG" 2>> "$LOG") || SERVER_CRASH=""
 [ -z "$SERVER_CRASH" ] || { echo "SERVER-CRASH $SERVER_CRASH" >> "$LOG"; echo "SERVER-CRASH $SERVER_CRASH log=$LOG"; }
 # END_RUN_SERVER_CRASH
-# server log (only with CHROME_SR_SERVER_LOG), copied before the prefix is removed; capped at 100 MB (tail)
+# server log (only with CHROME_SR_SERVER_LOG), copied before the prefix is removed: the last 100 MB as text and the
+# whole log compressed, since the tail of a debug run starts minutes after the browser. Whole logs of the 3 newest runs stay.
 if [ -n "$CHROME_SR_SERVER_LOG" ]; then
 	$SUDO tail -c 100000000 "$DARLING_PREFIX/private/var/log/dserver.log" > "$BASE-dserver.txt" 2>/dev/null
+	$SUDO cat "$DARLING_PREFIX/private/var/log/dserver.log" 2>/dev/null | zstd -q -f -3 -T4 -o "$BASE-dserver-full.txt.zst" ||
+		echo "SERVER-LOG-FULL not saved: $BASE-dserver-full.txt.zst" >&2
+	_n=0
+	for _full in $(ls -1t "$DARLING_BUILD_DIR"/${_CHROME_LOG_PREFIX}-*-dserver-full.txt.zst 2>/dev/null); do
+		_n=$((_n+1))
+		[ "$_n" -gt 3 ] && rm -f "$_full"
+	done
 fi
 # full-rate DIAG resume ring (DSERVER_DIAG_RING), decoded oldest first
 RING="$DARLING_PREFIX/private/var/log/dserver-diag-ring.bin"

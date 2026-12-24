@@ -17,7 +17,8 @@
 # The batch runs in the background and is waited for by pid (kill -0, SERIES_PIDWAIT_MAX s, default N*(TIMEOUT+600)+600; then killed, SERIES-PIDWAIT-TIMEOUT line).
 # Very last line: SERIES-EXIT rc=<n> pid=<series pid> (after LEFTOVER); watchers wait on it instead of pgrep -f.
 #      chrome-series.sh --dump-selftest   (no Chrome: fake launcher + fake dump scripts, checks the rc124 hang dump)
-#      CHROME_SR_SERVER_LOG=debug  server runs with DSERVER_LOG_LEVEL=debug; its log is saved as chrome-sr-<run>-dserver.txt
+#      CHROME_SR_SERVER_LOG=debug  server runs with DSERVER_LOG_LEVEL=debug; its log is saved: the last 100 MB as chrome-sr-<run>-dserver.txt, all of it as
+#      chrome-sr-<run>-dserver-full.txt.zst (the 3 newest runs)
 #      Hang dump (rc124 runs): chrome-sr-<run>-dsdump.txt / -guest.txt, taken CHROME_SR_DUMP_LEAD (40) s before the timeout, CHROME_SR_DUMP=0 off.
 #      chrome-series.sh --series NAME   the preset [run.series.NAME] of darling.toml: reads (as data, never sourced) the node
 #      env file DARLING_ENV_FILE (default /opt/darling/build/darling.env; a variable already set in the env wins) and then
@@ -155,6 +156,7 @@ FAKE
 	chk 'grep -q "FAKE-DSDUMP $SP" "$TD/chrome-sr-st1-dsdump.txt"' dsdump-saved
 	chk 'grep -q "DSDUMP-CHECK registry=present .*dsdump=agree" "$L"' dsdump-agrees
 	chk 'grep -q "^level=debug" "$TD/chrome-sr-st1-dserver.txt"' dserver-log-saved
+	chk 'zstd -dqc "$TD/chrome-sr-st1-dserver-full.txt.zst" | grep -q "^level=debug"' dserver-log-whole
 	chk '! grep -aq "^SERVER-CRASH " "$L"' no-false-crash
 	chk 'grep -aq "^HANGDUMP server=$SP guest=$GP" "$L"' hangdump-line
 	chk '! ls /tmp/darling-run.* >/dev/null 2>&1 || ! kill -0 "$SP" 2>/dev/null' fake-server-gone
@@ -187,6 +189,7 @@ FAKE
 	chk 'grep -aq "^SERVER-CRASH DSERVER-CRASH pid=[0-9]* signal=9 unasked" "$L4"' crash-asked
 	chk '[ "$RC4" = 1 ]' crash-exit-status
 	chk 'tail -1 "$L4" | grep -aq "^WRAPPER_DURATION="' duration-still-last
+	chk '[ "$(ls "$TD"/chrome-sr-st*-dserver-full.txt.zst | wc -l)" -eq 3 ] && [ ! -e "$TD/chrome-sr-st1-dserver-full.txt.zst" ]' whole-logs-of-three-runs
 	kill -9 "$CP" "$CP2" "$CP3" 2>/dev/null
 	sudo -n kill -9 "$SP" "$SP2" "$SP3" 2>/dev/null; sudo -n rm -rf "$TD"
 	if [ $ok -eq 1 ]; then echo "DUMP-SELFTEST pass (rc=124 server=$SP wrapper=$GP carrier=$CP from proc-tree with registry agree; empty registry still carrier=$CP2; orphaned tree picks carrier=$CP3 from the reaper; outputs and dserver.log saved; a server crash past the log cap is named)"; exit 0; fi
