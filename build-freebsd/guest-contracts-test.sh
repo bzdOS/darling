@@ -1,7 +1,8 @@
 #!/bin/sh
 # guest-contracts-test.sh - the list mode of guest-probe.sh, its runner, the gate line, the run lock and the link lines
 # of a probe, and the launcher's copy of the extra programs, without a guest: the probes are shell scripts and one C file, the "compiler" copies or builds them
-# for the host, the "launcher" copies what it is asked for into a directory and runs the runner built for the host.
+# for the host, the "launcher" copies what it is asked for into a directory and runs the runner built for the host. The
+# processor meter of a list is a script that writes the lines a case needs (FAKE_METER), but for one case with the real one.
 # Prints one line: GUEST-CONTRACTS-TEST pass|fail [checks]; exit 0 on pass.
 HERE=$(cd "$(dirname "$0")" && pwd)
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
@@ -9,7 +10,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/guest-contracts-test.XXXXXX") || { echo "GUEST-CO
 trap 'rm -rf "$T"' EXIT
 ulimit -c 0
 unset DARLING_LOCK_HELD DARLING_NODE_LOCK PROBE_ENV DARLING_SMOKE_REFRESH GUEST_CONTRACTS_FULL STAGE_GATE_FULL \
-	STAGE_GATE_CONTRACTS_RUN STAGE_GATE_RUN_ALL FAKE_SERVER
+	STAGE_GATE_CONTRACTS_RUN STAGE_GATE_RUN_ALL FAKE_SERVER FAKE_METER PROBE_METER PROBE_HOST_CC
 tfail=""
 ck() { # name rc-of-the-condition(0 = ok)
 	[ "$2" = 0 ] || tfail="$tfail $1"
@@ -17,7 +18,7 @@ ck() { # name rc-of-the-condition(0 = ok)
 has() { grep -qF -- "$2" "$1"; } # file text
 
 SRC="$T/src"; mkdir -p "$SRC/build-freebsd" "$SRC/tests/src" "$T/bd" "$T/sdk/usr/include" "$T/overlay"
-cp "$HERE/guest-probe.sh" "$SRC/build-freebsd/"
+cp "$HERE/guest-probe.sh" "$HERE/host-meter.c" "$SRC/build-freebsd/"
 "${CC:-cc}" -Wall -o "$T/runner" "$HERE/../tests/src/guest-contracts-runner.c" 2>"$T/cc.log" ||
 	{ cat "$T/cc.log" >&2; echo "GUEST-CONTRACTS-TEST fail runner-does-not-build"; exit 1; }
 : >"$SRC/tests/src/guest-contracts-runner.c"
@@ -78,7 +79,19 @@ if [ -n "$FAKE_SERVER" ]; then
 fi
 GUEST_CONTRACTS_DIR="$FAKE_DIR/guest" exec "$FAKE_DIR/runner"
 EOT
-chmod 755 "$T/cc" "$T/bd/launch-dynamic"
+# the lines of host-meter.c, around now: 1.00 ms is the machine at its fastest, 5.00 ms a fifth of its processor
+cat >"$T/meter" <<'EOT'
+#!/bin/sh
+awk -v now="$(date +%s)" -v how="${FAKE_METER:-healthy}" 'BEGIN {
+	if (how == "none") exit
+	for (i = 0; i < 1000; i++) printf "%.3f 1.000 0.000\n", now - 100000 + i / 10
+	for (i = -1000; i < 6000; i++) {
+		work = how == "starved" || (how == "starved-before" && i < -250) ? "5.000" : how == "half" ? "2.000" : "1.000"
+		printf "%.3f %s 0.000\n", now + i / 50, work
+	}
+}'
+EOT
+chmod 755 "$T/cc" "$T/bd/launch-dynamic" "$T/meter"
 # a process that the wrapper takes for the server of the run by its name
 printf '#include <unistd.h>\nint main(void) { alarm(60); pause(); return 0; }\n' >"$T/darlingserver.c"
 "${CC:-cc}" -o "$T/darlingserver" "$T/darlingserver.c" 2>"$T/cc.log" ||
@@ -147,6 +160,10 @@ EOT
 # FAKE_SAY=never nothing notices. The probe itself is the first to end, as it may be in the guest: the others are left alone
 probe departing-probe <<'EOT'
 [ -n "${PROBE_SERVER_KILL:-}" ] || { echo "PROBE-OK departing: all cases"; exit 0; }
+# the first run of a never-once line is a never one, the second ends as it should
+if [ "${FAKE_SAY:-}" = never-once ]; then
+	[ -e "$FAKE_DIR/once.departing" ] && FAKE_SAY=3 || { : >"$FAKE_DIR/once.departing"; FAKE_SAY=never; }
+fi
 [ "${FAKE_SAY:-3}" != never ] || { echo "PROBE kill-server"; exec sleep 60; }
 watch() {
 	while :; do
@@ -169,13 +186,210 @@ echo "PROBE-OK early: all cases"
 EOT
 run_list() { # list text [VAR=value ...]; sets rc, the output is in $T/out
 	printf '%s\n' "$1" >"$T/list"; shift
-	rm -f "$T/launched"
+	rm -f "$T/launched" "$T"/once.* "$T"/runs.*
 	env "DARLING_SRC_DIR=$SRC" "DARLING_BUILD_DIR=$T/bd" "DARLING_OVERLAY=$T/overlay" "BSD_SDK_FLAT=$T/sdk" \
-		"FAKE_DIR=$T" "PROBE_SUDO=" "PROBE_CC=$T/cc" "PROBE_LD=$T/cc" WHAT=outer DARLING_LOCK_HELD=1 "$@" \
+		"FAKE_DIR=$T" "PROBE_SUDO=" "PROBE_CC=$T/cc" "PROBE_LD=$T/cc" "PROBE_METER=$T/meter" WHAT=outer DARLING_LOCK_HELD=1 "$@" \
 		sh "$SRC/build-freebsd/guest-probe.sh" "--list=$T/list" >"$T/out" 2>"$T/err"
 	rc=$?
 }
 verdict() { grep '^GUEST-CONTRACTS-VERDICT' "$T/out"; }
+
+# START_SECOND_RUN_CASES
+# The cases of the second run of a probe wait out as many time limits as all the cases after them, so they run beside
+# those, in a process and a directory of their own.
+if [ "${1:-}" = second-run ]; then
+# a probe whose time ran out while the meter says the machine did not get its processor runs once more, alone
+slow() { # name, the line of the first run, the status of the first run: the second one passes
+	probe "$1" <<EOT
+echo run >>"\$FAKE_DIR/runs.$1"
+[ -e "\$FAKE_DIR/once.$1" ] && { echo "PROBE-OK $1: env=\$WHAT"; exit 0; }
+: >"\$FAKE_DIR/once.$1"
+$2
+exit $3
+EOT
+}
+runs() { wc -l <"$T/runs.$1" 2>/dev/null | tr -d ' '; }
+never() { # name, the body: every run of it is counted
+	{ echo "echo run >>\"\$FAKE_DIR/runs.$1\""; cat; } | probe "$1"
+}
+slow slow-probe 'exec sleep 20' 0
+slow limit-probe 'sleep 1; echo "PROBE-FAIL timeout limit: hung in case one"' 1
+slow hung-probe 'sleep 1; echo "PROBE-HANG: no progress"' 3
+slow alarm-probe 'sleep 1; kill -ALRM $$' 0
+# words that only look like the line of a failed case
+slow words-probe 'echo "ok wait: EBADF (9), BADLY failed to init, FAILSAFE, a check failed, bad=0"; exec sleep 20' 0
+never stuck-probe <<'EOT'
+exec sleep 20
+EOT
+never wrong-probe <<'EOT'
+echo "PROBE-FAIL wrong: got=3 want=4"
+exit 1
+EOT
+never wrong-late-probe <<'EOT'
+echo "PROBE-FAIL wrong-late: got=3 want=4"
+echo "PROBE-FAIL timeout wrong-late: hung in case two"
+exit 1
+EOT
+never wrong-stuck-probe <<'EOT'
+echo "PROBE-FAIL wrong-stuck: got=3 want=4"
+exec sleep 20
+EOT
+never segv-probe <<'EOT'
+kill -SEGV $$
+EOT
+# the line of a failed case, before a time runs out: each way the probes write one
+never case-fail-probe <<'EOT'
+echo "PROBE case vanish FAIL n=0 errno=0"
+exec sleep 20
+EOT
+never case-bad-probe <<'EOT'
+echo "TSW-BAD case=sleep result=4"
+echo "PROBE-FAIL timeout case-bad: hung in case sleep"
+exit 1
+EOT
+never case-tag-probe <<'EOT'
+echo "PIPROBE-F taskinfo line=12 errno=3"
+kill -ALRM $$
+EOT
+never case-check-probe <<'EOT'
+echo "check failed: the lock is held (case lock, line 7)"
+exec sleep 20
+EOT
+never case-lower-probe <<'EOT'
+echo "SPA vanish bad value=3"
+exec sleep 20
+EOT
+never status-probe <<'EOT'
+echo "PROBE-OK status: all cases"
+exit 3
+EOT
+
+run_list 'slow-probe 1 WHAT=again
+limit-probe 10
+hung-probe 10
+alarm-probe 10
+words-probe 1
+two-probe 10' FAKE_METER=starved
+[ "$rc" = 0 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT pass ok=6 retried=5" ]; ck starved-runs-again $?
+[ "$(runs slow-probe) $(runs limit-probe) $(runs hung-probe) $(runs alarm-probe) $(runs words-probe)" = "2 2 2 2 2" ]; ck each-once $?
+has "$T/out" "PROBE-OK slow-probe: env=again" && [ "$(cat "$T/extra.seen")" = words-probe-macho ]; ck again-alone-same-way $?
+has "$T/out" "PROBE-DETAIL GUEST-CONTRACTS: slow-probe: out of time after " &&
+	has "$T/out" "the machine got 20% of its processor then (" && has "$T/out" "not measured, running it again alone"
+ck starved-detail $?
+
+run_list 'stuck-probe 1
+wrong-probe 10
+wrong-late-probe 10
+wrong-stuck-probe 1
+segv-probe 10
+status-probe 10
+case-fail-probe 1
+case-bad-probe 10
+case-tag-probe 10
+case-check-probe 1
+case-lower-probe 1
+two-probe 10' FAKE_METER=starved
+[ "$rc" = 1 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT FAIL ok=1 fail=11 stuck-probe:no-verdict(timeout=1) wrong-probe:fail wrong-late-probe:fail wrong-stuck-probe:fail segv-probe:no-verdict(signal=11) status-probe:exit=3 case-fail-probe:no-verdict(timeout=1) case-bad-probe:fail case-tag-probe:no-verdict(signal=14) case-check-probe:no-verdict(timeout=1) case-lower-probe:no-verdict(timeout=1) retried=1" ]
+ck only-a-time-is-run-again $?
+[ "$(runs stuck-probe)" = 2 ]; ck again-only-once $?
+[ "$(runs wrong-probe) $(runs wrong-late-probe) $(runs wrong-stuck-probe) $(runs segv-probe) $(runs status-probe)" = "1 1 1 1 1" ]
+ck wrong-answer-ran-once $?
+[ "$(runs case-fail-probe) $(runs case-bad-probe) $(runs case-tag-probe) $(runs case-check-probe) $(runs case-lower-probe)" = "1 1 1 1 1" ]
+ck failed-case-ran-once $?
+
+# more times that ran out than one starved machine explains: a server that answers nobody
+many=
+for i in 1 2 3 4 5 6 7 8 9; do
+	slow "many$i-probe" 'echo "PROBE-HANG: no progress"' 3
+	many="${many}many$i-probe 10
+"
+done
+run_list "${many}two-probe 10" FAKE_METER=starved
+[ "$rc" = 1 ] && [ "$(runs many1-probe) $(runs many9-probe)" = "1 1" ] &&
+	has "$T/out" "9 probes ran out of time, more than 8: none runs again"; ck too-many-run-once $?
+
+for meter in starved-before half none; do
+	run_list 'slow-probe 1
+two-probe 10' FAKE_METER=$meter
+	[ "$rc" = 1 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT FAIL ok=1 fail=1 slow-probe:no-verdict(timeout=1)" ] &&
+		[ "$(runs slow-probe)" = 1 ]; ck "not-starved[$meter]" $?
+	case "$meter" in
+	starved-before) has "$T/out" "the machine got 100% of its processor then (" ;;
+	half) has "$T/out" "the machine got 50% of its processor then (" ;;
+	none) has "$T/out" "the processor of those seconds is not measured" ;;
+	esac
+	ck "not-starved-detail[$meter]" $?
+done
+
+run_list 'stuck-probe 1
+crashed-server-probe 10' FAKE_METER=starved
+[ "$rc" = 1 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT FAIL ok=1 fail=1 stuck-probe:no-verdict(timeout=1) server:crash" ] &&
+	[ "$(runs stuck-probe)" = 1 ]; ck no-second-run-after-a-crash $?
+
+# a crash of the server in the second run fails the list
+probe crash-again-probe <<'EOT'
+[ -e "$FAKE_DIR/once.crash-again-probe" ] && { echo "PROBE-OK crash-again: all cases"; echo "[launch] DSERVER-CRASH pid=1 signal=11"; exit 0; }
+: >"$FAKE_DIR/once.crash-again-probe"
+exec sleep 20
+EOT
+run_list 'crash-again-probe 1' FAKE_METER=starved
+[ "$rc" = 1 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT FAIL ok=1 fail=0 server:crash retried=1" ]; ck crash-in-second-run $?
+
+# the departure: processes still there at the end of their limit is a time that ran out, silence about the server is not
+run_list 'two-probe 10
+departing-probe 30 PROBE_SERVER_KILL=10 FAKE_SAY=never-once' FAKE_SERVER=1 FAKE_METER=starved
+[ "$rc" = 0 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT pass ok=2 retried=1" ]; ck departure-runs-again $?
+has "$T/out" "PROBE-OK departing-probe.server-kill server killed: "; ck departure-second-run-is-the-result $?
+run_list 'two-probe 10
+departing-probe 30 PROBE_SERVER_KILL=10 FAKE_SAY=2' FAKE_SERVER=1 FAKE_METER=starved
+[ "$rc" = 1 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT FAIL ok=1 fail=1 departing-probe.server-kill:departure" ]
+ck departure-silent-runs-once $?
+
+# the meter of the tree: it builds, writes its lines while the list runs, and is gone with the script
+probe sleepy-probe <<'EOT'
+sleep 3
+echo "PROBE-OK sleepy: all cases"
+EOT
+run_list 'sleepy-probe 30' PROBE_METER=
+[ "$rc" = 0 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT pass ok=1" ]; ck real-meter-run $?
+awk -v now="$(date +%s)" 'NF == 3 && $1 > now - 60 && $1 <= now + 1 && $2 > 0 && $3 >= 0 { n++ } END { exit !(n >= 10 && NR - n <= 1) }' \
+	"$T/bd/guest-contracts.meter"; ck real-meter-lines $?
+! pgrep -f "$T/bd/guest-contracts-test[.][^/]*/host-meter" >/dev/null; ck real-meter-stopped $?
+
+# the share, from lines made by hand: 1.00 ms is the fastest of the run, the window of seconds 100..110 takes 4.00 ms
+{ i=0; while [ $i -lt 200 ]; do echo "$((i / 10)).$((i % 10)) 1.000 0.010"; i=$((i + 1)); done
+	i=1000; while [ $i -lt 1100 ]; do echo "$((i / 10)).$((i % 10)) 4.000 9.000"; i=$((i + 1)); done
+	echo "host-meter: a line of no sample"; } >"$T/meter.lines"
+share() { # from to [lines]
+	(METER_LOG=${3:-$T/meter.lines}; eval "$(sed -n '/^# START_PROCESSOR_SHARE/,/^# END_PROCESSOR_SHARE/p' "$HERE/guest-probe.sh")"
+		meter_share "$1" "$2")
+}
+[ "$(share 100 110)" = "25 100 4.00 1.00" ]; ck share-of-a-window "$?"
+[ "$(share 0 20)" = "100 200 1.00 1.00" ]; ck share-of-a-free-window $?
+[ -z "$(share 100 101)" ]; ck share-needs-lines-of-the-window $?
+head -99 "$T/meter.lines" >"$T/meter.short"
+[ -z "$(share 0 20 "$T/meter.short")" ]; ck share-needs-lines-of-the-run $?
+
+# every probe of the list that ends a hung case of its own says that its time ran out (the watchdog of xlate-probe lets
+# a read return and the probe goes on)
+own=$(cd "$HERE/../tests/src" && grep -lE '^static (void[* ]*)(watch|watchdog|stall_guard|hang_guard|on_hang|too_long|on_alarm|onalrm)\(void|^static void (on_hang|too_long|on_alarm|onalrm)\(int|signal\(SIGALRM, *on_signal\)' \
+	$(awk '!/^[[:space:]]*(#|$)/ && $1 != "xlate-probe" { print $1 ".c" }' "$HERE/guest-contracts.txt" | sort -u))
+unsaid=$(cd "$HERE/../tests/src" && grep -LE 'PROBE-FAIL timeout |PROBE-HANG|SIGALRM \? "timeout "' $own)
+[ -z "$unsaid" ]; ck "own-limit-unsaid:$(echo $unsaid)" $?
+[ "$(echo "$own" | grep -c .)" -ge 25 ]; ck own-limit-list $?
+# every probe of the list writes a failed case with a word that the verdict knows
+unknown=$(cd "$HERE/../tests/src" && grep -hoE '\? "(ok|OK|pass|PASS)" : "[^"]*"' \
+	$(awk '!/^[[:space:]]*(#|$)/ { sub(/[.]server-kill$/, "", $1); print $1 ".c" }' "$HERE/guest-contracts.txt" | sort -u) |
+	sed 's/.* : "//; s/"$//' | grep -vE '^(FAIL|FAILED|BAD|bad|fail|nil|NULL)( |$)' | sort -u)
+[ -z "$unknown" ]; ck "case-word-unknown:$(echo $unknown)" $?
+
+[ -z "$tfail" ] || { echo "$tfail"; exit 1; }
+echo SECOND-RUN-CASES-OK
+exit 0
+fi
+sh "$0" second-run >"$T/second.out" 2>"$T/second.err" &
+second=$!
+# END_SECOND_RUN_CASES
 
 run_list '# comment
 ok-probe 10 WHAT=list
@@ -283,10 +497,11 @@ run_list 'ok-probe 10' FAKE_IMAGES_RC=1
 hold_lock() {
 	rm -f "$T/lock.held" "$T/lock.free"
 	lockf -k "$T/bd/.darling-run.lock" sh -c ': >"$1/lock.held"; while [ -d "$1" ] && [ ! -e "$1/lock.free" ]; do sleep 0.2; done' hold "$T" &
-	while [ ! -e "$T/lock.held" ] && kill -0 $! 2>/dev/null; do sleep 0.1; done
+	holder=$!
+	while [ ! -e "$T/lock.held" ] && kill -0 "$holder" 2>/dev/null; do sleep 0.1; done
 	[ -e "$T/lock.held" ]; ck lock-holder-starts $?
 }
-free_lock() { : >"$T/lock.free"; wait; }
+free_lock() { : >"$T/lock.free"; wait "$holder"; }
 if command -v lockf >/dev/null 2>&1; then
 	hold_lock
 	run_list 'ok-probe 10' DARLING_LOCK_HELD= PROBE_LOCK_WAIT=1
@@ -364,7 +579,8 @@ gate() { # list text, DARLING_LOCK_HELD: the gate has two ways to call a probe; 
 		STAGE_GATE_FULL=$3; export STAGE_GATE_FULL
 		DARLING_BUILD_DIR="$T/bd"; DARLING_OVERLAY="$T/overlay"; BSD_SDK_FLAT="$T/sdk"
 		FAKE_DIR="$T"; PROBE_SUDO=; PROBE_CC="$T/cc"; PROBE_LD="$T/cc"
-		export DARLING_BUILD_DIR DARLING_OVERLAY BSD_SDK_FLAT FAKE_DIR PROBE_SUDO PROBE_CC PROBE_LD
+		PROBE_METER="$T/meter"
+		export DARLING_BUILD_DIR DARLING_OVERLAY BSD_SDK_FLAT FAKE_DIR PROBE_SUDO PROBE_CC PROBE_LD PROBE_METER
 		. "$T/step.sh"
 	) >"$T/out" 2>&1
 }
@@ -382,6 +598,19 @@ fail-probe 10 full' 1
 gate 'ok-probe 10
 two-probe 10 full' 1 1
 [ "$(cat "$T/out")" = "GUEST-CONTRACTS-VERDICT pass ok=2" ]; ck gate-full $?
+# a second run does not fail the gate, and the gate shows what was measured
+rm -f "$T"/once.*
+printf 'PROBE-OK gate-slow: all cases\n' >"$T/gate-slow.line"
+probe gate-slow-probe <<'EOT'
+[ -e "$FAKE_DIR/once.gate-slow" ] && { cat "$FAKE_DIR/gate-slow.line"; exit 0; }
+: >"$FAKE_DIR/once.gate-slow"
+exec sleep 20
+EOT
+FAKE_METER=starved; export FAKE_METER
+gate 'gate-slow-probe 1' 1
+has "$T/out" "GUEST-CONTRACTS-VERDICT pass ok=1 retried=1" && has "$T/out" "PROBE-DETAIL GUEST-CONTRACTS: gate-slow-probe: out of time" &&
+	! has "$T/out" STAGE-FAILED; ck gate-starved $?
+unset FAKE_METER
 
 # probe_server_crash and probe_server_gate, the way every probe reads the launcher's last word about the server
 crash_of() { # log lines; sets rc, the line found is in $T/out
@@ -409,7 +638,7 @@ crash_of "[launch] DSERVER pid=$srv" "[launch] DSERVER-EXIT pid=$srv SIGKILL"
 [ "$rc" = 0 ] && [ "$(cat "$T/out")" = "DSERVER-CRASH pid=$srv signal=11" ]; ck crash-line-waited-for $?
 CRASH_WAIT=1 crash_of "[launch] DSERVER pid=$srv"
 [ "$rc" = 1 ] && has "$T/err" "did not say how server pid $srv ended"; ck wait-is-bounded $?
-kill "$srv" 2>/dev/null; wait 2>/dev/null
+kill "$srv" 2>/dev/null; wait "$srv" 2>/dev/null
 printf '%s\n' "[launch] DSERVER pid=$gone" "[launch] DSERVER-CRASH pid=$gone signal=11" >"$T/srv.log"
 (. "$HERE/probe-launch.sh"; probe_server_gate "$T/srv.log" "X-VERDICT FAIL"; echo went-on) >"$T/out" 2>&1
 [ $? = 1 ] && [ "$(cat "$T/out")" = "X-VERDICT FAIL server crashed: DSERVER-CRASH pid=$gone signal=11 log=$T/srv.log" ]; ck gate-red $?
@@ -646,6 +875,8 @@ hits=$(cd "$HERE" && awk '
 ' $(ls *.sh probes/*.sh | grep -v '^guest-contracts-test\.sh$') | tr '\n' ' ')
 [ -z "$hits" ]; ck "wait-ends-on-a-fault-report:$hits" $?
 
+wait "$second" 2>/dev/null
+grep -qx SECOND-RUN-CASES-OK "$T/second.out" || { cat "$T/second.err" >&2; ck "second-run-cases:$(cat "$T/second.out")" 1; }
 if [ -z "$tfail" ]; then echo "GUEST-CONTRACTS-TEST pass"; exit 0; fi
 echo "GUEST-CONTRACTS-TEST fail$tfail"
 exit 1

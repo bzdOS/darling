@@ -88,7 +88,7 @@ static void *watch(void *unused)
 		}
 		if (now - moved < STUCK_SECONDS * 1000L && now - begun < RUN_SECONDS * 1000L)
 			continue;
-		printf("PROBE-FAIL kqchan %s in case %s: %s, round %d, begun %ld ms ago, %ld ms into the run\n",
+		printf("PROBE-FAIL timeout kqchan %s in case %s: %s, round %d, begun %ld ms ago, %ld ms into the run\n",
 		    now - moved < STUCK_SECONDS * 1000L ? "too slow" : "hung", current, call, round_now, now - moved, now - begun);
 		fflush(stdout);
 		_exit(1);

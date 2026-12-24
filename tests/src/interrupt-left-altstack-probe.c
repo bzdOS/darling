@@ -50,6 +50,14 @@ static void fail(const char* what) {
 	_exit(3);
 }
 
+/* no progress within the time the probe gives itself */
+static void out_of_time(const char* what) {
+	char line[200];
+	int n = snprintf(line, sizeof(line), "PROBE-FAIL timeout " NAME " %s round=%lu suspends=%lu\n", what, asked, suspends);
+	write(STDOUT_FILENO, line, (size_t)n);
+	_exit(3);
+}
+
 /* START_LEFT_HANDLERS */
 /* on the alternate stack, never returns */
 static void on_usr2(int number) {
@@ -180,7 +188,7 @@ static void* stall_guard(void* unused) {
 			last = asked + handled;
 			still = 0;
 		} else if (++still >= STALL_SECONDS) {
-			fail(handled < asked ? "stalled in the handler" : "stalled in mach_msg: its reply is lost");
+			out_of_time(handled < asked ? "stalled in the handler" : "stalled in mach_msg: its reply is lost");
 		}
 	}
 	return NULL;

@@ -55,7 +55,7 @@ static void *watchdog(void *unused)
 {
 	(void)unused;
 	sleep(WATCHDOG_S);
-	printf("PROBE-FAIL stopped-thread-signal: hung in case %s handled=%d left=%d stops=%d\n", current_case, handled,
+	printf("PROBE-FAIL timeout stopped-thread-signal: hung in case %s handled=%d left=%d stops=%d\n", current_case, handled,
 		left, stops);
 	_exit(3);
 }
@@ -109,8 +109,11 @@ static void run(const char *name, pthread_t thread, int asleep, int what)
 	usleep(100000);
 	moves = turns != before;
 
-	printf("STS %s early=%d moved=%d handled=%d left=%d moves=%d\n", name, early, moved, handled, left, moves);
-	if (early != 0 || moved || !arrived || handled != 1 || !returned || !moves)
+	int bad = early != 0 || moved || !arrived || handled != 1 || !returned || !moves;
+
+	printf("STS %s early=%d moved=%d handled=%d left=%d moves=%d%s\n", name, early, moved, handled, left, moves,
+		bad ? " BAD" : "");
+	if (bad)
 		++failures;
 }
 

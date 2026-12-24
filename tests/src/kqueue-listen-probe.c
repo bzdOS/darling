@@ -71,7 +71,7 @@ static void* watchdog(void* unused)
 	for (;;) {
 		sleep(HANG_SECONDS);
 		if (seen == steps) {
-			printf("PROBE-FAIL kqueue-listen nothing came back for %d s in step: %s\n", HANG_SECONDS, step);
+			printf("PROBE-FAIL timeout kqueue-listen nothing came back for %d s in step: %s\n", HANG_SECONDS, step);
 			_exit(1);
 		}
 		seen = steps;

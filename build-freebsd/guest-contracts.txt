@@ -5,6 +5,8 @@
 # "full": only with STAGE_GATE_FULL=1 (GUEST_CONTRACTS_FULL=1), for the probes that alone take tens of seconds.
 # "PROBE_SERVER_KILL=<secs>": the server is killed under this probe and every guest process must end by itself within
 # <secs>. One such line at most; it runs after all the others, wherever it is written.
+# A probe that ends a hung case of its own says "PROBE-FAIL timeout ...". Only a probe that failed for nothing but time,
+# while the host did not get its processor, runs a second time, and that run is its result.
 kqchan-probe 120 PROBE_SERVER_KILL=20
 cg-bitmap-format-probe 60
 msg-x-probe 60

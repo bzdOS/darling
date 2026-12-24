@@ -72,7 +72,7 @@ static void *watchdog(void *arg)
 			last = g_progress;
 			quiet = 0;
 		} else if (++quiet >= STALL_SEC) {
-			printf("PROBE-FAIL ulock-spin-probe reason=no-progress phase=%d progress=%llu\n",
+			printf("PROBE-FAIL timeout ulock-spin-probe reason=no-progress phase=%d progress=%llu\n",
 				g_phase, (unsigned long long)last);
 			fflush(stdout);
 			_exit(3);

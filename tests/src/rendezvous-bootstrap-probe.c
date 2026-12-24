@@ -86,7 +86,7 @@ int main(void)
 		printf("RBP child look_up kr=0x%x (%s) port=0x%x state=%s\n",
 		       c_lu, c_lu ? mach_error_string(c_lu) : "success", cport, kind(cport));
 		printf("RBP child verdict=%s\n",
-		       (!ppid_match) ? "getppid-mismatch" : (lookup_ok ? "ok" : "namespace-not-shared"));
+		       (!ppid_match) ? "BAD getppid-mismatch" : (lookup_ok ? "ok" : "BAD namespace-not-shared"));
 		fflush(stdout);
 		_exit((ppid_match && lookup_ok) ? 0 : 2);
 	}

@@ -88,7 +88,8 @@ static const char *current_case = "load";
 static void on_signal(int signal_number)
 {
 	char line[160];
-	int length = snprintf(line, sizeof(line), "PROBE-FAIL corevideo signal=%d case=%s\n", signal_number, current_case);
+	int length = snprintf(line, sizeof(line), "PROBE-FAIL %scorevideo signal=%d case=%s\n",
+	    signal_number == SIGALRM ? "timeout " : "", signal_number, current_case);
 
 	write(1, line, length);
 	_exit(1);

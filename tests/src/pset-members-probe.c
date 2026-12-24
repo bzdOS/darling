@@ -93,7 +93,9 @@ static void *watchdog(void *arg)
 		}
 		sleep(1);
 	}
-	fail("the case did not finish in time, seconds", CASE_LIMIT_S);
+	printf("PROBE-FAIL timeout pset-members %s: the case did not finish in %d s\n", current, CASE_LIMIT_S);
+	fflush(stdout);
+	_exit(1);
 	return arg;
 }
 

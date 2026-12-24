@@ -71,7 +71,7 @@ static void *watchdog(void *arg)
 	uint64_t start = mach_absolute_time();
 	while (microseconds(mach_absolute_time() - start) < 150e6)
 		usleep(200000);
-	printf("PROBE-FAIL thread-state-running: hung in case %s\n", current_case);
+	printf("PROBE-FAIL timeout thread-state-running: hung in case %s\n", current_case);
 	fflush(stdout);
 	_exit(1);
 	return NULL;

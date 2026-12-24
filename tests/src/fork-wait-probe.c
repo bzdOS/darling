@@ -53,7 +53,7 @@ static void on_hang(int sig)
 {
 	const char *p = phase;
 	(void)sig;
-	write(1, "PROBE-FAIL fork-wait-probe hang phase=", 38);
+	write(1, "PROBE-FAIL timeout fork-wait-probe hang phase=", 46);
 	write(1, p, strlen(p));
 	char num[8] = " r=000\n";
 	int r = phase_round;
@@ -171,7 +171,8 @@ static void one_fork(struct tally *t, int stormed)
 static void report(const char *name, const struct tally *t)
 {
 	int bad = t->early + t->never + t->broken;
-	printf("FWAIT-T %s rounds=%d early=%d never=%d broken=%d\n", name, t->rounds, t->early, t->never, t->broken);
+	printf("FWAIT-T %s rounds=%d early=%d never=%d broken=%d%s\n", name, t->rounds, t->early, t->never, t->broken,
+	       bad ? " BAD" : "");
 	bad_total += bad;
 }
 
@@ -229,7 +230,7 @@ static void early_death(void)
 		return;
 	}
 	printf("FWAIT-T death fork_ms=%ld child_status=0x%x %s\n", waited, status,
-	       waited < 3000 ? "ok" : "parent-stuck-until-signal");
+	       waited < 3000 ? "ok" : "BAD parent-stuck-until-signal");
 	if (waited >= 3000)
 		bad_total++;
 }

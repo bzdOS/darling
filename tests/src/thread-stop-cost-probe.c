@@ -46,7 +46,7 @@ static void check(kern_return_t kr, const char *what)
 
 static void on_alarm(int sig)
 {
-	static const char text[] = "PROBE-FAIL thread-stop-cost hung in ";
+	static const char text[] = "PROBE-FAIL timeout thread-stop-cost hung in ";
 
 	(void)sig;
 	write(1, text, sizeof(text) - 1);

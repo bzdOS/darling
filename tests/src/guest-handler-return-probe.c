@@ -144,7 +144,10 @@ static void* stall_guard(void* unused) {
 			last = progress;
 			still = 0;
 		} else if (++still >= STALL_SECONDS) {
-			fail_now("no progress, seconds", still);
+			char line[200];
+			int n = snprintf(line, sizeof(line), "PROBE-FAIL timeout " NAME " case=%s no progress for %d s, i=%d\n", current, still, iteration);
+			write(STDOUT_FILENO, line, (size_t)n);
+			_exit(3);
 		}
 	}
 	return unused;

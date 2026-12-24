@@ -74,7 +74,7 @@ static void broken(const char* what) {
 }
 
 static void too_long(int signum) {
-	static const char line[] = "PROBE-FAIL kqueue-changes: did not finish in time\n";
+	static const char line[] = "PROBE-FAIL timeout kqueue-changes: did not finish in time\n";
 
 	(void)signum;
 	(void)!write(STDOUT_FILENO, line, sizeof(line) - 1);

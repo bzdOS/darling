@@ -55,7 +55,7 @@ static void on_host_exit(void)
 static void on_hang(int sig)
 {
 	(void)sig;
-	write(1, "PROBE-FAIL guest-exit-probe hang\n", 33);
+	write(1, "PROBE-FAIL timeout guest-exit-probe hang\n", 41);
 	_exit(3);
 }
 

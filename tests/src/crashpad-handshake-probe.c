@@ -57,7 +57,7 @@ static void on_hang(int sig)
 {
 	const char *p = phase;
 	(void)sig;
-	write(2, "PROBE-FAIL crashpad-handshake-probe hang phase=", 47);
+	write(2, "PROBE-FAIL timeout crashpad-handshake-probe hang phase=", 55);
 	write(2, p, strlen(p));
 	write(2, "\n", 1);
 	_exit(3);

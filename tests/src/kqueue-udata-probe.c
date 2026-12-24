@@ -66,7 +66,7 @@ static void die(const char* what) {
 
 static void too_long(int number) {
 	(void)number;
-	static const char line[] = "PROBE-FAIL kqueue-udata: a wait did not end\n";
+	static const char line[] = "PROBE-FAIL timeout kqueue-udata: a wait did not end\n";
 	(void)!write(STDOUT_FILENO, line, sizeof(line) - 1);
 	_exit(3);
 }

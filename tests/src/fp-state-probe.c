@@ -413,7 +413,7 @@ static void *watchdog(void *arg)
 {
 	for (int i = 0; i < 400; i++)
 		usleep(100000);
-	printf("PROBE-FAIL fp-state: hung in case %s\n", current_case);
+	printf("PROBE-FAIL timeout fp-state: hung in case %s\n", current_case);
 	fflush(stdout);
 	_exit(1);
 	return NULL;

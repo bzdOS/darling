@@ -121,7 +121,11 @@ static void* watchdog(void* unused) {
 	while (!stop) {
 		sleep(15);
 		if (!stop && messages == seen) {
-			finish("no message for 15 s", 0, 0);
+			char line[200];
+			int n = snprintf(line, sizeof(line), "PROBE-FAIL timeout s2c-reply-match-probe no message for 15 s messages=%lu interrupts=%lu\n",
+			    messages, interrupts);
+			write(1, line, n);
+			_exit(3);
 		}
 		seen = messages;
 	}

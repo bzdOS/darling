@@ -48,6 +48,14 @@ static void fail(const char* what) {
 	_exit(3);
 }
 
+/* no progress within the time the probe gives itself */
+static void out_of_time(const char* what) {
+	char line[200];
+	int n = snprintf(line, sizeof(line), "PROBE-FAIL timeout " NAME " %s round=%lu jumps=%lu\n", what, asked, jumps);
+	write(STDOUT_FILENO, line, (size_t)n);
+	_exit(3);
+}
+
 /* one server call whose answer is known */
 static int thread_port_ok(void) {
 	mach_port_t own = mach_thread_self();
@@ -145,7 +153,7 @@ static void* stall_guard(void* unused) {
 			last = progress;
 			still = 0;
 		} else if (++still >= STALL_SECONDS) {
-			fail(in_jumps ? "stalled in the jumps from the top" : handled < asked ? "stalled in the handler" :
+			out_of_time(in_jumps ? "stalled in the jumps from the top" : handled < asked ? "stalled in the handler" :
 			    "stalled in mach_msg: its reply is lost");
 		}
 	}

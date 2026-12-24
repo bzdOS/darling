@@ -42,7 +42,7 @@ static void on_usr1(int signo)
 static void on_alarm(int signo)
 {
 	(void)signo;
-	const char msg[] = "PROBE-FAIL " NAME " timeout 90s\n";
+	const char msg[] = "PROBE-FAIL timeout " NAME " after 90s\n";
 	ssize_t w = write(STDERR_FILENO, msg, sizeof(msg) - 1);
 	(void)w;
 	_exit(3);

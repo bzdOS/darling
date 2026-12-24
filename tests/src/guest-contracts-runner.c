@@ -5,8 +5,9 @@
  * PURPOSE: one guest start for many probes. Each probe is its own process in its own process group, as when the
  *   launcher starts it alone, so what it does to itself or to its group, and how it dies, does not reach the next one.
  * INTERFACE: env GUEST_CONTRACTS_PLAN - lines "<name> <limit seconds> [VAR=value ...]"; the program of <name> is
- *   /<name>-macho. Prints for each line "CONTRACT-BEGIN <name>", the output of the probe and
- *   "CONTRACT-END <name> <how it ended>": exit=<n>, signal=<n>, timeout=<limit>, spawn=<errno> or wait=<errno>.
+ *   /<name>-macho. Prints for each line "CONTRACT-BEGIN <name> <when>", the output of the probe and
+ *   "CONTRACT-END <name> <how it ended> <when>": exit=<n>, signal=<n>, timeout=<limit>, spawn=<errno> or wait=<errno>.
+ *   <when> is the clock of the day in seconds, which the host compares with its own measurements of those seconds.
  *   A line with PROBE_SERVER_KILL=<secs> among its words has to be the last: the server is killed under its probe, so
  *   what the probe leaves behind is left alone, and the runner stays until its own watch on the server has ended it.
  *   Last line "CONTRACT-DONE <count>". The verdicts are read by whoever reads the output; exit 0 when the plan ran.
@@ -69,6 +70,13 @@ static double seconds_now(void) {
 	return (double)now.tv_sec + (double)now.tv_nsec / 1e9;
 }
 
+static double seconds_of_the_day(void) {
+	struct timespec now;
+
+	clock_gettime(CLOCK_REALTIME, &now);
+	return (double)now.tv_sec + (double)now.tv_nsec / 1e9;
+}
+
 /* 0 the child ended and *status is set, -1 it is still there after limit seconds, errno value when waitpid failed */
 static int wait_within(pid_t pid, double limit, int* status) {
 	const struct timespec pause = { 0, 20 * 1000 * 1000 };
@@ -121,7 +129,7 @@ static void run_probe(const char* name, unsigned long limit, char** words, int c
 	const int departs = server_departs(words, count);
 
 	/* every line of the runner starts its own line, whatever was written to the log before it */
-	printf("\nCONTRACT-BEGIN %s\n", name);
+	printf("\nCONTRACT-BEGIN %s %.3f\n", name, seconds_of_the_day());
 	fflush(stdout);
 	snprintf(path, sizeof(path), "%s/%s-macho", dir == NULL ? "" : dir, name);
 	argv[0] = path;
@@ -135,7 +143,7 @@ static void run_probe(const char* name, unsigned long limit, char** words, int c
 	}
 	free(env);
 	if (error != 0) {
-		printf("\nCONTRACT-END %s spawn=%d\n", name, error);
+		printf("\nCONTRACT-END %s spawn=%d %.3f\n", name, error, seconds_of_the_day());
 		fflush(stdout);
 		return;
 	}
@@ -151,13 +159,13 @@ static void run_probe(const char* name, unsigned long limit, char** words, int c
 		kill(pid, SIGKILL);
 		/* bounded too: a process that cannot be reaped must not hold the probes after it */
 		(void)wait_within(pid, KILLED_WAIT_SECONDS, &status);
-		printf("\nCONTRACT-END %s timeout=%lu\n", name, limit);
+		printf("\nCONTRACT-END %s timeout=%lu %.3f\n", name, limit, seconds_of_the_day());
 	} else if (waited != 0) {
-		printf("\nCONTRACT-END %s wait=%d\n", name, waited);
+		printf("\nCONTRACT-END %s wait=%d %.3f\n", name, waited, seconds_of_the_day());
 	} else if (WIFSIGNALED(status)) {
-		printf("\nCONTRACT-END %s signal=%d\n", name, WTERMSIG(status));
+		printf("\nCONTRACT-END %s signal=%d %.3f\n", name, WTERMSIG(status), seconds_of_the_day());
 	} else {
-		printf("\nCONTRACT-END %s exit=%d\n", name, WEXITSTATUS(status));
+		printf("\nCONTRACT-END %s exit=%d %.3f\n", name, WEXITSTATUS(status), seconds_of_the_day());
 	}
 	fflush(stdout);
 }
@@ -170,6 +178,8 @@ int main(void) {
 	int done = 0;
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
+	/* a probe killed at its limit keeps the lines it wrote: what a wrong case said must not end with it */
+	setenv("STDBUF1", "L", 0);
 	plan = text == NULL ? NULL : strdup(text);
 	if (plan == NULL) {
 		printf("\nCONTRACT-DONE 0\n");

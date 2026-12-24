@@ -32,7 +32,7 @@ static volatile sig_atomic_t faults;
 /* START_HANG_GUARD */
 /* A thread, not alarm(): signals are the thing under test. */
 static void* hang_guard(void* unused) {
-	static const char verdict[] = "PROBE-FAIL signal-delivery-cost hang: no verdict in time\n";
+	static const char verdict[] = "PROBE-FAIL timeout signal-delivery-cost hang: no verdict in time\n";
 
 	sleep(HANG_SECONDS);
 	write(1, verdict, sizeof(verdict) - 1);

@@ -97,7 +97,7 @@ static void *watchdog(void *arg)
 		}
 		sleep(1);
 	}
-	printf("PROBE-FAIL waitable-event %s: no progress for %d s, main thread: %s, sender: %s, step %d, handled=%d\n",
+	printf("PROBE-FAIL timeout waitable-event %s: no progress for %d s, main thread: %s, sender: %s, step %d, handled=%d\n",
 		current, WATCHDOG_S, step, helper, progress, (int)handled);
 	fflush(stdout);
 	_exit(1);

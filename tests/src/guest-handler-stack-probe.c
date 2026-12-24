@@ -66,6 +66,15 @@ static void fail_now(const char* what, int detail, const volatile void* at) {
 	_exit(3);
 }
 
+/* the probe ran out of its own time: the one failure a list may ask again on a starved machine */
+static void out_of_time(const char* what, int detail) {
+	char line[200];
+	int n = snprintf(line, sizeof(line), "PROBE-FAIL timeout " NAME " %s (%d) calls=%lu chld=%d usr1=%d usr2=%d\n", what, detail, calls,
+	    (int)chld, (int)usr1, (int)usr2);
+	write(STDOUT_FILENO, line, (size_t)n);
+	_exit(3);
+}
+
 /* START_STACK_HANDLER */
 static void on_signal(int number) {
 	volatile unsigned char mark[256];
@@ -351,7 +360,7 @@ static void* watchdog(void* unused) {
 		sleep(1);
 	}
 	if (round_done == round) {
-		fail_now("case=nested-msg no message, state", inner_waiting * 100 + second_done * 10 + outer_got, NULL);
+		out_of_time("case=nested-msg no message, state", inner_waiting * 100 + second_done * 10 + outer_got);
 	}
 	return NULL;
 }
@@ -525,7 +534,7 @@ int main(void) {
 		 * ones and the main loop. Between bursts the target has to get back to its own calls */
 		for (seen = calls, last = now(); calls == seen; usleep(1000)) {
 			if (now() - last > STALL_SECONDS) {
-				fail_now("the target stalled, rounds", (int)round, NULL);
+				out_of_time("the target stalled, rounds", (int)round);
 			}
 		}
 		/* END_BURST_DRAIN */

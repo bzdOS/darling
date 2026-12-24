@@ -46,7 +46,7 @@ static void onsig(int s, siginfo_t *si, void *uc)
 static void onalrm(int s)
 {
 	char b[96]; int n = snprintf(b, sizeof b, "TZ-VERDICT FAIL hang stage=%d\n", stage); (void)s; write(1, b, n);
-	n = snprintf(b, sizeof b, "PROBE-FAIL tz-probe: hang stage=%d\n", stage); write(1, b, n); _exit(1);
+	n = snprintf(b, sizeof b, "PROBE-FAIL timeout tz-probe: hang stage=%d\n", stage); write(1, b, n); _exit(1);
 }
 
 static int work(const char *who)

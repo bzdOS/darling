@@ -64,7 +64,7 @@ static void check(int ok, const char *what, int line)
 
 static void on_hang(int sig)
 {
-	static const char line[] = "PROBE-FAIL proc-info-probe hang\n";
+	static const char line[] = "PROBE-FAIL timeout proc-info-probe hang\n";
 
 	(void)sig;
 	write(1, line, sizeof(line) - 1);

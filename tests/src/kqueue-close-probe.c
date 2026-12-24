@@ -63,8 +63,9 @@ static void *watchdog(void *arg)
 {
 	msleep((int)(long)arg * 1000);
 	printf("KQCHK RESULT fail close blocked while a thread sits in kevent64 (closers done=%d/3, waiter events=%d)\n", closers_done, got);
+	printf("PROBE-FAIL timeout kqueue-close-probe\n");
 	fflush(stdout);
-	_exit(verdict(0));
+	_exit(1);
 	return NULL;
 }
 static void send_one(void)
