@@ -819,3 +819,5 @@ darlingserver darlingserver-fp-state.patch
 xnu xnu-emulation-fp-state.patch
 # thread_suspend costs the stopped thread one call instead of three
 darlingserver darlingserver-interrupt-suspend.patch
+# the stop of thread_suspend is one call
+xnu xnu-emulation-interrupt-suspend.patch

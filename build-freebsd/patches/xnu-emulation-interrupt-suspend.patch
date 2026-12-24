@@ -1,0 +1,104 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+index a0a0436..de894dc 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -209,8 +209,8 @@ static bool sigexc_uses_app_stack(const struct sigexc_thread_stack* record, int
+ // exit belongs to, and the signal stack of the thread: from these it sees which earlier handlers are gone. The values
+ // say where the code of the application runs. The frames of sigexc do not: they move to the stack of the handler and
+ // back (sigexc_run_below), and the next signal finds the library stack free again
+-int sigexc_interrupt_enter(struct sigexc_interrupt* interrupt, int linux_signum, const struct linux_ucontext* ctxt,
+-	uint64_t frame)
++static void sigexc_interrupt_frame(struct sigexc_interrupt* interrupt, int linux_signum, const struct linux_ucontext* ctxt,
++	uint64_t frame, struct linux_stack* named)
+ {
+ 	struct linux_stack stack;
+ 	struct sigexc_thread_stack* record = sigexc_thread_stack(&stack);
+@@ -254,6 +254,21 @@ int sigexc_interrupt_enter(struct sigexc_interrupt* interrupt, int linux_signum,
+ 	}
+ #endif
+ 
++	*named = stack;
++}
++
++static void sigexc_interrupt_leave(const struct sigexc_interrupt* interrupt)
++{
++	if (interrupt->record != NULL)
++		interrupt->record->inner_frame = interrupt->outer;
++}
++
++int sigexc_interrupt_enter(struct sigexc_interrupt* interrupt, int linux_signum, const struct linux_ucontext* ctxt,
++	uint64_t frame)
++{
++	struct linux_stack stack;
++
++	sigexc_interrupt_frame(interrupt, linux_signum, ctxt, frame, &stack);
+ 	return dserver_rpc_interrupt_enter(interrupt->frame, (uint64_t)(uintptr_t)stack.ss_sp, stack.ss_size);
+ }
+ 
+@@ -266,8 +281,7 @@ int sigexc_interrupt_exit(const struct sigexc_interrupt* interrupt)
+ 
+ 	const int status = dserver_rpc_interrupt_exit(interrupt->frame);
+ 
+-	if (interrupt->record != NULL)
+-		interrupt->record->inner_frame = interrupt->outer;
++	sigexc_interrupt_leave(interrupt);
+ 	return status;
+ }
+ // END_SIGEXC_INTERRUPT_FRAME
+@@ -756,6 +770,40 @@ void sigexc_setup(void)
+ 
+ void sigrt_handler(int signum, struct linux_siginfo* info, struct linux_ucontext* ctxt)
+ {
++#if defined(__x86_64__)
++	x86_thread_state64_t tstate;
++#elif defined(__i386__)
++	x86_thread_state32_t tstate;
++#elif defined(__aarch64__) || defined(__arm64__)
++	arm_thread_state64_t tstate;
++#endif
++	sigexc_float_state_t fstate;
++
++// START_SIGEXC_SUSPEND_ONE_CALL
++	// the stop of thread_suspend runs no code of the application here, so one call does the work of interrupt_enter,
++	// thread_suspended and interrupt_exit. no other call may be made around it: the thread may have been stopped inside
++	// one, and only this call makes the server take such a call over. the trace prints are calls of their own, so
++	// tracing keeps the three calls below
++	if (signum == SIGNAL_SIGEXC_SUSPEND && !darling_guest_trace) {
++		struct sigexc_interrupt held;
++		struct linux_stack stack;
++
++		// a handler nested in this one reports its place from the frames counted here, as after interrupt_enter
++		sigexc_interrupt_frame(&held, 0, ctxt, (uint64_t)(uintptr_t)__builtin_frame_address(0), &stack);
++		state_to_kernel(ctxt, &tstate, &fstate);
++
++		int ret = dserver_rpc_interrupt_suspend(&tstate, &fstate);
++		if (ret < 0) {
++			// the server did not take the state: the thread resumes what was captured
++			sigexc_note("dserver_rpc_interrupt_suspend", ret);
++		} else {
++			state_from_kernel(ctxt, &tstate, &fstate);
++		}
++		sigexc_interrupt_leave(&held);
++		return;
++	}
++// END_SIGEXC_SUSPEND_ONE_CALL
++
+ 	struct sigexc_interrupt interrupt;
+ 	int status = sigexc_interrupt_enter(&interrupt, 0, ctxt, (uint64_t)(uintptr_t)__builtin_frame_address(0));
+ 
+@@ -768,15 +816,6 @@ void sigrt_handler(int signum, struct linux_siginfo* info, struct linux_ucontext
+ // END_SIGEXC_DEGRADE_INTERRUPT_ENTER
+ 
+ 	if (signum == SIGNAL_SIGEXC_SUSPEND) {
+-#if defined(__x86_64__)
+-	x86_thread_state64_t tstate;
+-#elif defined(__i386__)
+-	x86_thread_state32_t tstate;
+-#elif defined(__aarch64__) || defined(__arm64__)
+-	arm_thread_state64_t tstate;
+-#endif
+-	sigexc_float_state_t fstate;
+-
+ 	kern_printf("sigexc: sigrt_handler SUSPEND\n");
+ 
+ 	state_to_kernel(ctxt, &tstate, &fstate);
