@@ -423,16 +423,21 @@ static uint64_t micros(time_value_t user, time_value_t system)
 	return ((uint64_t)user.seconds + system.seconds) * 1000000 + user.microseconds + system.microseconds;
 }
 
-/* compute for BUSY_US of this thread's time; the wall clock bounds a thread clock that does not move */
-static void burn(void)
+/* compute for `busy` of this thread's time; the wall clock bounds a thread clock that does not move */
+static void burn_for(uint64_t busy)
 {
 	uint64_t start = clock_us(CLOCK_THREAD_CPUTIME_ID), wall = clock_us(CLOCK_UPTIME_RAW);
 	volatile unsigned int sink = 0;
 
-	while (clock_us(CLOCK_THREAD_CPUTIME_ID) - start < BUSY_US && clock_us(CLOCK_UPTIME_RAW) - wall < GIVE_UP_US) {
+	while (clock_us(CLOCK_THREAD_CPUTIME_ID) - start < busy && clock_us(CLOCK_UPTIME_RAW) - wall < GIVE_UP_US) {
 		for (unsigned int i = 0; i < 100000; i++)
 			sink += i;
 	}
+}
+
+static void burn(void)
+{
+	burn_for(BUSY_US);
 }
 
 static kern_return_t thread_times(pthread_t thread, thread_basic_info_data_t *info)
@@ -479,6 +484,99 @@ static void *worker(void *unused)
 	write(worked[1], &byte, 1);
 	read(leave[0], &byte, 1);
 	return unused;
+}
+
+/* The host divides a thread's time into user and system time by the ticks of its clock and keeps each part from going
+ * back. A thread asked about before its first tick has all its time down as system time for good, and a sum of the two
+ * parts says that time twice. So: ask about new threads, let them work, then hold what is said of each against its own
+ * clock, and what is said of the task against what was said before while the threads leave one by one. */
+#define SPLIT_THREADS 16
+#define SPLIT_US      40000ULL
+/* one runtime cut to a microsecond twice, and the host may correct its tick rate in between */
+#define ROUND_US      2ULL
+
+struct split {
+	int done[2], go[2];
+	uint64_t before, after;
+};
+
+static void *split_worker(void *argument)
+{
+	struct split *split = argument;
+	char byte = 0;
+
+	write(split->done[1], &byte, 1);
+	read(split->go[0], &byte, 1);
+	burn_for(SPLIT_US);
+	split->before = clock_us(CLOCK_THREAD_CPUTIME_ID);
+	write(split->done[1], &byte, 1);
+	read(split->go[0], &byte, 1);
+	split->after = clock_us(CLOCK_THREAD_CPUTIME_ID);
+	return NULL;
+}
+
+/* the time of the live and the exited threads in one answer; 0 if there is none */
+static uint64_t task_total(void)
+{
+	struct task_absolutetime_info times;
+	mach_msg_type_number_t count = TASK_ABSOLUTETIME_INFO_COUNT;
+
+	memset(&times, 0, sizeof times);
+	if (task_info(mach_task_self(), TASK_ABSOLUTETIME_INFO, (task_info_t)&times, &count) != KERN_SUCCESS)
+		return 0;
+	return (times.total_user + times.total_system) / 1000;
+}
+
+static void cpu_split(void)
+{
+	static struct split workers[SPLIT_THREADS];
+	pthread_t thread[SPLIT_THREADS];
+	thread_basic_info_data_t info;
+	uint64_t told[SPLIT_THREADS], total, next, over = 0, under = 0, lost = 0;
+	char byte = 0;
+	int i, answered = 1;
+
+	for (i = 0; i < SPLIT_THREADS; i++) {
+		if (pipe(workers[i].done) != 0 || pipe(workers[i].go) != 0 ||
+			pthread_create(&thread[i], NULL, split_worker, &workers[i]) != 0) {
+			check("split-create", 0, errno, 0);
+			return;
+		}
+		read(workers[i].done[0], &byte, 1);
+		usleep(2000);
+		answered &= thread_times(thread[i], &info) == KERN_SUCCESS;
+		write(workers[i].go[1], &byte, 1);
+	}
+	for (i = 0; i < SPLIT_THREADS; i++)
+		read(workers[i].done[0], &byte, 1);
+	/* every one of them is asleep, so what the host says of it is exact */
+	usleep(100000);
+	for (i = 0; i < SPLIT_THREADS; i++) {
+		answered &= thread_times(thread[i], &info) == KERN_SUCCESS;
+		told[i] = micros(info.user_time, info.system_time);
+	}
+	total = task_total();
+	answered &= total != 0;
+	for (i = 0; i < SPLIT_THREADS; i++) {
+		write(workers[i].go[1], &byte, 1);
+		pthread_join(thread[i], NULL);
+		if (told[i] > workers[i].after && told[i] - workers[i].after > over)
+			over = told[i] - workers[i].after;
+		if (workers[i].before > told[i] && workers[i].before - told[i] > under)
+			under = workers[i].before - told[i];
+		next = task_total();
+		if (total > next && total - next > lost)
+			lost = total - next;
+		total = next;
+		close(workers[i].done[0]);
+		close(workers[i].done[1]);
+		close(workers[i].go[0]);
+		close(workers[i].go[1]);
+	}
+	check("split-answered", answered, answered, 1);
+	check("thread-time-within-clock", over <= ROUND_US, over, ROUND_US);
+	check("thread-time-whole", under <= ROUND_US, under, ROUND_US);
+	check("task-time-never-less", lost == 0, lost, 0);
 }
 
 static void cpu_times(void)
@@ -528,8 +626,7 @@ static void cpu_times(void)
 			break;
 	} while (exited_after < exited + BUSY_US / 2 && clock_us(CLOCK_UPTIME_RAW) - wall < GIVE_UP_US / 10);
 	check("exited-thread-time", exited_after >= exited + BUSY_US / 2, exited_after, exited + BUSY_US);
-	/* the kernel divides each sum into user and system time on its own, hence the millisecond */
-	check("task-time-kept", live_after + exited_after + 1000 >= live + exited, live_after + exited_after, live + exited);
+	check("task-time-kept", live_after + exited_after >= live + exited, live_after + exited_after, live + exited);
 
 	memset(&absolute, 0, sizeof absolute);
 	count = TASK_ABSOLUTETIME_INFO_COUNT;
@@ -542,6 +639,8 @@ static void cpu_times(void)
 	check("task-absolute-threads", kr == KERN_SUCCESS && absolute.threads_user + absolute.threads_system > 0 &&
 		(absolute.threads_user + absolute.threads_system) / 1000 + BUSY_US / 2 <= total,
 		(absolute.threads_user + absolute.threads_system) / 1000, total - BUSY_US);
+
+	cpu_split();
 }
 /* END_CPU_TIMES */
 
