@@ -1,0 +1,15 @@
+diff --git a/duct-tape/src/misc.c b/duct-tape/src/misc.c
+--- a/duct-tape/src/misc.c
++++ b/duct-tape/src/misc.c
+@@ -121,4 +121,11 @@ void (ipc_kmsg_trace_send)(ipc_kmsg_t km
+ 	ipc_port_t dest = kmsg->ikm_header->msgh_remote_port;
+ 
++	/* START_LOG_CUTOFF */
++	// the pid takes the port lock: not for a line that will be dropped
++	if (!dtape_hooks->log_enabled(dtape_log_level_debug)) {
++		return;
++	}
++	/* END_LOG_CUTOFF */
++
+ 	dest_pid = ipc_port_get_receiver_task(dest, NULL);
+ 
