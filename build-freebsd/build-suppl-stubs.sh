@@ -31,6 +31,7 @@
 #
 # Usage: DARLING_OVERLAY= DARLING_BUILD_DIR= sh build-freebsd/build-suppl-stubs.sh [outdir]
 set -e
+set -o pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="${DARLING_SRC_DIR:-${SCRIPT_DIR}}"
@@ -60,18 +61,23 @@ install_image "${OUT}/${SCX}.dylib" "${OVERLAY}/usr/lib/${SCX}.dylib"
 install_image "${OUT}/${SCX}.dylib" "${BUILD}/stub-data/${SCX}_dylib"
 # END_SC_EXTRAS
 
-# classification pass over the installed state; its exit status is the old state's, not ours
+# classification pass over the installed state; its exit status is the old state's, not ours. It must write its list
+# in this run: a list left by an earlier one would type the new wrappers after an older overlay.
+rm -f "${OUT}/data-names.txt"
 python3 "${SRC}/build-freebsd/check-data-as-code.py" --overlay "$OVERLAY" \
     --emit-data "${OUT}/data-names.txt" > "${OUT}/check-before.txt" 2>&1 || true
 tail -1 "${OUT}/check-before.txt"
+[ -f "${OUT}/data-names.txt" ] || { tail -20 "${OUT}/check-before.txt" >&2; echo "FATAL: no data list from check-data-as-code.py" >&2; exit 1; }
 for pair in "suppl:/usr/lib/supl.dylib" "cg-supl:/usr/lib/suppl.dylib"; do
     name="${pair%%:*}"
     install="${pair#*:}"
     src_dylib="${OVERLAY}/usr/lib/${name}.dylib"
     [ -f "$src_dylib" ] || { echo "FATAL: ${src_dylib} missing" >&2; exit 1; }
 
-    llvm-objdump --macho --exports-trie "$src_dylib" 2>/dev/null \
+    llvm-objdump --macho --exports-trie "$src_dylib" \
         | awk '$1 ~ /^0x/ {print $2}' > "${OUT}/${name}.names.txt"
+    # the wrapper is generated from these names and installed over the old one: none means they were not read
+    [ -s "${OUT}/${name}.names.txt" ] || { echo "FATAL: no export read from ${src_dylib}" >&2; exit 1; }
 
     echo "=== ${name} (install_name ${install}, $(wc -l < "${OUT}/${name}.names.txt") symbols)"
     python3 "${SRC}/build-freebsd/gen-cg-supl.py" "${OUT}/${name}.names.txt" "${OUT}/${name}.s" \

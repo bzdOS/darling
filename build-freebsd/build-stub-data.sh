@@ -30,8 +30,11 @@ PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
 W="$BD/stub-data"
 mkdir -p "$W"
 CHK="$SRC/build-freebsd/check-data-as-code.py"
+# the exit status is the old state's; the list must be of this run, a list left by an earlier one is not
+rm -f "$W/data-names.txt"
 python3 "$CHK" --overlay "$OV" --emit-data "$W/data-names.txt" > "$W/check-before.txt" 2>&1 || true
 tail -1 "$W/check-before.txt"
+[ -f "$W/data-names.txt" ] || { tail -20 "$W/check-before.txt"; echo "FATAL: no data list from check-data-as-code.py"; exit 1; }
 python3 "$CHK" --overlay "$OV" --list-stubs > "$W/stubs.txt"
 # images that have their own generator are left to it, and the real system libraries
 # under usr/lib/system are never rewritten

@@ -52,6 +52,7 @@ clang -target x86_64-apple-macos10.10 -c "$W/plain.s" -o "$W/plain.o" &&
 
 # (1) data-names from the installed overlay via the machinery classifier
 python3 "$SRC/build-freebsd/check-data-as-code.py" --overlay "$OVERLAY" --emit-data "$DN" > "$W/check-data-names.txt" 2>&1 || true
+[ -f "$DN" ] || { tail -20 "$W/check-data-names.txt"; log "FATAL no data list from check-data-as-code.py"; exit 2; }
 log "data-names lines=$(grep -c . "$DN" || echo 0)"
 
 # (2) rebuild the stub data through the machinery by data-names (no install: writes to $W/stub)

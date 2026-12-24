@@ -82,8 +82,8 @@ source_id() {
 	submodule:*) printf '%s\n' "$KEYS" | awk -v s="${1#submodule:}" \
 		'$1 == s && length($2) == 64 && $2 !~ /[^0-9a-f]/ { print $2; ok = 1 } END { exit !ok }' ;;
 	# LC_ALL=C: the order of the files is part of the hash, and the gate and a run do not share a locale
-	*/) [ -d "$SRC/$1" ] && (cd "$SRC/$1" && { find . -type f -print0 | LC_ALL=C sort -z | xargs -0 md5 -r
-		find . -type l -print0 | LC_ALL=C sort -z | xargs -0 stat -f '%N %Y'; } | md5 -q) ;;
+	*/) [ -d "$SRC/$1" ] && (set -o pipefail; cd "$SRC/$1" && { find . -type f -print0 | LC_ALL=C sort -z |
+		xargs -0 md5 -r && find . -type l -print0 | LC_ALL=C sort -z | xargs -0 stat -f '%N %Y'; } | md5 -q) ;;
 	*) md5 -q "$SRC/$1" 2>/dev/null ;;
 	esac
 }
@@ -142,7 +142,7 @@ rebuild_row() {
 	log "REBUILD reason=$why src_hash=$sh command: $cmd"
 	if ! (cd "$SRC" && env SRC="$SRC" OVERLAY="$OVERLAY" BUILD="$BUILD" sh -c "$cmd") >>"$LOG" 2>&1 </dev/null; then
 		log "REBUILD FAIL reason=$why"
-		echo "STAGECHK FAIL framework-rebuild=FAIL reason=$why log=$LOG"; tail -5 "$LOG"; return 1
+		tail -n 40 "$LOG"; echo "STAGECHK FAIL framework-rebuild=FAIL reason=$why log=$LOG"; return 1
 	fi
 	for rel in $images; do
 		_nb=$(m "$(image_path "$rel")")

@@ -85,4 +85,6 @@ if grep -q "FATAL signal" "${LOG}"; then
     echo ""
     echo "=== crash decoded ==="
     python3 "${SRC}/build-freebsd/decode-crash.py" "${LOG}" "${DARLING_OVERLAY}" "${SRC}/tests"
+    echo "BUILD-FAIL run-smoke: the guest got a fatal signal, log=${LOG}"
+    exit 1
 fi

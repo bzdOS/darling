@@ -6,6 +6,11 @@
 # Flags: set CFDBG=1 MLDRTACE=1 etc as env vars (forwarded to smoke).
 set -e
 set -o pipefail
+# START_BUILD_FAIL_LINE
+# Contract: a build that stops says so in one line that names the step; the line is the last one of the output.
+STEP=setup
+trap '_rc=$?; [ "$_rc" = 0 ] || echo "BUILD-FAIL build-all: step=\"$STEP\" rc=$_rc"' EXIT
+# END_BUILD_FAIL_LINE
 # submodule trees = recorded commits + patches/series (a tree already in that state is not touched)
 python3 "$(dirname "$0")/submodule-sync.py" || exit 1
 # START_ONE_OWNER
@@ -28,19 +33,39 @@ SO="${B}/staged-overlay"
 CF="${SRC}/src/external/corefoundation"
 FND="${SRC}/src/external/foundation"
 
-log() { printf '\033[1;32m=== %s ===\033[0m\n' "$1"; }
+log() { STEP=$1; printf '\033[1;32m=== %s ===\033[0m\n' "$1"; }
+
+# START_STEP_OUTPUT
+# Contract: brief N COMMAND... prints the last N lines of a command that passes, and the last 60 lines of one that
+# fails with the path of its whole output. The status is the command's.
+brief() {
+	_n=$1
+	shift
+	_out=$(mktemp "${TMPDIR:-/tmp}/build-step.XXXXXX")
+	_st=0
+	"$@" >"$_out" 2>&1 || _st=$?
+	if [ "$_st" = 0 ]; then
+		tail -n "$_n" "$_out"
+		rm -f "$_out"
+	else
+		tail -n 60 "$_out"
+		echo "whole output of the failed step: $_out"
+	fi
+	return "$_st"
+}
+# END_STEP_OUTPUT
 
 # ── 1. CoreFoundation ──────────────────────────────────────────────────────
 log "CF"
 rm -rf "${B}/cf-build"
-sh "${SRC}/build-freebsd/build-cf-only.sh" 2>&1 | tail -3
+brief 3 sh "${SRC}/build-freebsd/build-cf-only.sh"
 echo "CF OK"
 
 # ── 2. mldr (macOS→FreeBSD open-flags translation, MLDRTACE, open_nocancel) ─
 # sudo resets the environment: the installed-libexec override must be passed
 # explicitly, or a slot build installs into the host prefix shared by all slots.
 log "mldr"
-sudo GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes}" ${DARLING_INSTALLED_LIBEXEC:+DARLING_INSTALLED_LIBEXEC="${DARLING_INSTALLED_LIBEXEC}"} DARLING_BUILD_DIR="${BD}" sh "${SRC}/build-freebsd/build-mldr-only.sh" 2>&1 | tail -2
+brief 2 sudo GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes}" ${DARLING_INSTALLED_LIBEXEC:+DARLING_INSTALLED_LIBEXEC="${DARLING_INSTALLED_LIBEXEC}"} DARLING_BUILD_DIR="${BD}" sh "${SRC}/build-freebsd/build-mldr-only.sh"
 echo "mldr OK"
 
 # START_BUILD_PREREQS
@@ -80,7 +105,7 @@ DARLING_SRC_DIR="${SRC}" DARLING_OVERLAY="${OD}" DARLING_BUILD_DIR="${BD}" sh "$
 
 # ── 3. Foundation ──────────────────────────────────────────────────────────
 log "Foundation"
-sh "${SRC}/build-freebsd/build-foundation-only.sh" 2>&1 | tail -2
+brief 2 sh "${SRC}/build-freebsd/build-foundation-only.sh"
 echo "Foundation OK"
 
 # START_BUILD_STAGED_IMAGES
