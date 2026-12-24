@@ -1,0 +1,223 @@
+diff --git a/AppKit/NSView.m b/AppKit/NSView.m
+index 15783e4..a454887 100644
+--- a/AppKit/NSView.m
++++ b/AppKit/NSView.m
+@@ -22,6 +22,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #include <pthread.h>
+ #include <stdint.h>
+ #include <stdlib.h>
++#include "../../../include/darling/env_switch.h"
+ #import <AppKit/NSApplication.h>
+ #import <AppKit/NSClipView.h>
+ #import <AppKit/NSColor.h>
+@@ -50,6 +51,9 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <QuartzCore/CATransaction.h>
+ #import <AppKit/NSLayoutConstraint.h>
+ 
++// The frame trace switch is asked while drawing: the environment is read once.
++DARLING_ENV_SWITCH_CACHED(frameTraced, "DARLING_FRAME_TRACE")
++
+ @class IBMetricsTable;
+ 
+ NSString *const NSViewFrameDidChangeNotification =
+@@ -2157,7 +2161,7 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+     // cleared before anything is read: a change from here on asks for a pass of its own
+     __atomic_store_n(&_layerPresentScheduled, NO, __ATOMIC_SEQ_CST);
+ 
+-    if (getenv("DARLING_FRAME_TRACE") != NULL)
++    if (frameTraced())
+         NSLog(@"FRAME-TRACE present view %p visible %d software %d", self,
+               (int) [_window isVisible], (int) ([_window isVisible] && windowNeedsSoftwareLayers(_window)));
+ 
+@@ -2177,7 +2181,7 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+ - (void) _layerTreeDidChange {
+     BOOL own = threadValue(&ownWritesKey) != 0;
+ 
+-    if (getenv("DARLING_FRAME_TRACE") != NULL)
++    if (frameTraced())
+         NSLog(@"FRAME-TRACE changed view %p latched %d ignored %d", self,
+               (int) __atomic_load_n(&_layerPresentScheduled, __ATOMIC_SEQ_CST),
+               (int) own);
+diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
+index 7209891..cf04ac0 100644
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -19,6 +19,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ 
+ #include <stdlib.h>
++#include "../../../include/darling/env_switch.h"
+ #import <AppKit/NSApplication.h>
+ #import <AppKit/NSColor.h>
+ #import <AppKit/NSCursor.h>
+@@ -47,6 +48,9 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <ApplicationServices/ApplicationServices.h>
+ #import <CoreGraphics/CGWindow.h>
+ 
++// The frame trace switch is asked while drawing: the environment is read once.
++DARLING_ENV_SWITCH_CACHED(frameTraced, "DARLING_FRAME_TRACE")
++
+ const NSNotificationName NSWindowDidBecomeKeyNotification =
+         @"NSWindowDidBecomeKeyNotification";
+ const NSNotificationName NSWindowDidResignKeyNotification =
+@@ -1978,7 +1982,7 @@ static BOOL _allowsAutomaticWindowTabbing;
+ 
+ - (void) flushWindow {
+     if (_flushDisabled > 0) {
+-        if (getenv("DARLING_FRAME_TRACE") != NULL)
++        if (frameTraced())
+             NSLog(@"FRAME-TRACE flush-deferred window %p depth %d", self, (int) _flushDisabled);
+         _flushNeeded = YES;
+         return;
+@@ -2006,7 +2010,7 @@ static BOOL _allowsAutomaticWindowTabbing;
+     // this call answers whatever was queued; a mark made from here on queues again
+     __atomic_store_n(&_displayScheduled, NO, __ATOMIC_SEQ_CST);
+ 
+-    if (getenv("DARLING_FRAME_TRACE") != NULL && [self isVisible] && [self viewsNeedDisplay])
++    if (frameTraced() && [self isVisible] && [self viewsNeedDisplay])
+         NSLog(@"FRAME-TRACE display window %p miniaturized %d depth %d", self,
+               (int) [self isMiniaturized], (int) _flushDisabled);
+ 
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index 31c1e17..833f6ee 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -19,6 +19,7 @@
+  SOFTWARE. */
+ 
+ #include <stdlib.h>
++#include "../../../../include/darling/env_switch.h"
+ #import "WaylandDisplay.h"
+ #import "WaylandWindow.h"
+ 
+@@ -41,6 +42,9 @@
+ #import <sys/mman.h>
+ #import <unistd.h>
+ 
++// The frame trace switch is asked while drawing: the environment is read once.
++DARLING_ENV_SWITCH_CACHED(frameTraced, "DARLING_FRAME_TRACE")
++
+ /* ==========================================================================
+  * Shared-memory pool helper
+  *
+@@ -755,7 +759,7 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+      *              the release of one
+      */
+     if (_context == nil) {
+-        if (getenv("DARLING_FRAME_TRACE") != NULL)
++        if (frameTraced())
+             NSLog(@"FRAME-TRACE no-context window %p", self);
+         return;
+     }
+@@ -792,7 +796,7 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+             if (!_buffers[i].busy)
+                 return;
+         _presentPending = YES; // -_bufferReleased: comes back here
+-        if (getenv("DARLING_FRAME_TRACE") != NULL)
++        if (frameTraced())
+             NSLog(@"FRAME-TRACE buffers-held window %p", self);
+         return;
+     }
+@@ -817,7 +821,7 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+ 
+     memcpy(buf->shmData, srcBytes, srcLen);
+     buf->busy = YES;
+-    if (getenv("DARLING_FRAME_TRACE") != NULL)
++    if (frameTraced())
+         NSLog(@"FRAME-TRACE commit window %p %dx%d", self, width, height);
+ 
+     wl_surface_attach(_surface, buf->wlBuffer, 0, 0);
+@@ -880,7 +884,7 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+ }
+ 
+ - (void) _frameDone {
+-    if (getenv("DARLING_FRAME_TRACE") != NULL)
++    if (frameTraced())
+         NSLog(@"FRAME-TRACE frame-done window %p after %.1f ms", self,
+               _wayland_seconds_since(_frameAskedAt) * 1000);
+     wl_callback_destroy(_frameCallback);
+@@ -930,7 +934,7 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+             /* END_WAYLAND_BUFFER_RELEASE */
+             return;
+         }
+-        if (getenv("DARLING_FRAME_TRACE") != NULL)
++        if (frameTraced())
+             NSLog(@"FRAME-TRACE frame-limit window %p", self);
+     }
+     /* START_WAYLAND_BUFFER_RELEASE */
+diff --git a/QuartzCore/CALayer.m b/QuartzCore/CALayer.m
+index 2986a55..fe70f61 100644
+--- a/QuartzCore/CALayer.m
++++ b/QuartzCore/CALayer.m
+@@ -8,6 +8,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <dispatch/dispatch.h>
++#include "../../../include/darling/env_switch.h"
+ #include <objc/runtime.h>
+ #import <QuartzCore/CAAnimation.h>
+ #import <QuartzCore/CABase.h>
+@@ -286,6 +287,9 @@ static void useSurfaceContents(id contents, BOOL use) {
+ // END_CALAYER_SURFACE_USE
+ 
+ // START_CALAYER_FRAME_TRACE
++// The drawing path asks for every layer: the environment is read once.
++DARLING_ENV_SWITCH_CACHED(frameTraced, "DARLING_FRAME_TRACE")
++
+ // Diagnostic: the classes and the pixel size tell a frame handed over by a client from a drawing of the views.
+ static void traceContents(const char *event, id layer, id contents) {
+     IOSurfaceID surface = 0;
+@@ -385,7 +389,7 @@ static void *repeatedDraw(void) {
+             return;
+         }
+     }
+-    if (getenv("DARLING_FRAME_TRACE") != NULL)
++    if (frameTraced())
+         NSLog(@"FRAME-TRACE unobserved layer %p contents %p", self, _contents);
+ }
+ 
+@@ -662,7 +666,7 @@ static void autoresizeSpan(CGFloat *origin, CGFloat *size, CGFloat delta,
+ }
+ 
+ - (void) setContents: (id) value {
+-    if (getenv("DARLING_FRAME_TRACE") != NULL)
++    if (frameTraced())
+         traceContents("contents", self, value);
+     value = [value retain];
+     useSurfaceContents(value, YES);
+@@ -673,7 +677,7 @@ static void autoresizeSpan(CGFloat *origin, CGFloat *size, CGFloat delta,
+ }
+ 
+ - (void) setContentsChanged {
+-    if (getenv("DARLING_FRAME_TRACE") != NULL)
++    if (frameTraced())
+         traceContents("contents-changed", self, _contents);
+     [self _didChange];
+ }
+@@ -685,7 +689,7 @@ static void autoresizeSpan(CGFloat *origin, CGFloat *size, CGFloat delta,
+ 
+ - (void) setBackgroundColor: (CGColorRef) value {
+     // START_CALAYER_FRAME_TRACE
+-    if (getenv("DARLING_FRAME_TRACE") != NULL)
++    if (frameTraced())
+         NSLog(@"FRAME-TRACE background layer %p class %s color %p alpha %g",
+               self, object_getClassName(self), value,
+               value != NULL ? CGColorGetAlpha(value) : 0);
+@@ -1091,7 +1095,7 @@ static void autoresizeSpan(CGFloat *origin, CGFloat *size, CGFloat delta,
+     [self displayIfNeeded];
+ 
+     // START_CALAYER_FRAME_TRACE
+-    BOOL traced = getenv("DARLING_FRAME_TRACE") != NULL;
++    BOOL traced = frameTraced();
+     uint32_t before = traced ? middlePixel(context) : 0, background = 0;
+     // END_CALAYER_FRAME_TRACE
+ 
+@@ -1120,7 +1124,7 @@ static void autoresizeSpan(CGFloat *origin, CGFloat *size, CGFloat delta,
+         CGImageRef image = copyContentsImage(_contents);
+ 
+         // START_CALAYER_FRAME_TRACE
+-        if (getenv("DARLING_FRAME_TRACE") != NULL &&
++        if (frameTraced() &&
+             CFGetTypeID((CFTypeRef) _contents) == IOSurfaceGetTypeID())
+             NSLog(@"FRAME-TRACE composite layer %p surface %u image %d", self,
+                   IOSurfaceGetID((IOSurfaceRef) _contents), image != NULL);

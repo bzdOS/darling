@@ -825,3 +825,5 @@ xnu xnu-emulation-interrupt-suspend.patch
 darlingserver darlingserver-log-switches-off-at-zero.patch
 # darlingserver-env-switch.patch: a switch tested only for being set was turned on by NAME=0; needs src/include/darling/env_switch.h of the tree
 darlingserver darlingserver-env-switch.patch
+# cocotron-frame-trace-switch.patch: the frame trace switch was read on every draw and NAME=0 turned it on; needs src/include/darling/env_switch.h of the tree
+cocotron cocotron-frame-trace-switch.patch
