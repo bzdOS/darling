@@ -1,0 +1,142 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.c
+index 01124fa..1ecce70 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.c
+@@ -2,6 +2,7 @@
+ 
+ #include <sys/errno.h>
+ #include <stddef.h>
++#include <stdint.h>
+ #include <sys/queue.h>
+ #include <os/lock.h>
+ #include <pthread/tsd_private.h>
+@@ -87,6 +88,9 @@ struct timespec
+ //int __attribute__((weak)) __attribute__((visibility("default"))) pthread_setspecific(unsigned long key, const void* value) { return 1; }
+ 
+ static int priority_to_class(int prio);
++#ifndef VARIANT_DYLD
++extern int __linux_nanosleep(struct timespec* ts, struct timespec* rem);
++#endif
+ 
+ // This is horrible, but it may work
+ static struct wq_kevent_data* wq_event_pending = NULL;
+@@ -121,6 +125,72 @@ static int extract_wq_flags(int priority) {
+ 	return flags;
+ };
+ 
++#ifndef VARIANT_DYLD
++/* START_WORKQ_THREAD_REQUEST */
++/* Give one thread request a thread: a parked one, or a new one.
++ *
++ * XNU answers WQOPS_QUEUE_REQTHREADS as soon as the request is queued. A thread which cannot be made then is made
++ * later (workq_schedule_delayed_thread_creation: a timer, 200 us doubling to 50 ms), unless a parking thread takes
++ * the request first. There is no timer thread here, so the requester waits and does both itself. Failing the call
++ * instead would lose the request: libdispatch only logs the error. */
++#define WORKQ_RETRY_FIRST_NS (200 * 1000)
++#define WORKQ_RETRY_LAST_NS  (50 * 1000 * 1000)
++
++static void workq_fulfil_request(struct wq_kevent_data* wq_event, int flags)
++{
++	long delay = WORKQ_RETRY_FIRST_NS;
++	bool waiting = false;
++
++	for (;;)
++	{
++		os_unfair_lock_lock(&workq_parked_lock);
++
++		struct parked_thread* thread = workq_parked_head.tqh_first;
++		if (thread != NULL)
++		{
++			// Resume an existing thread
++			thread->flags = flags;
++			thread->event = wq_event;
++
++			// Dequeue
++			TAILQ_REMOVE(&workq_parked_head, thread, entries);
++
++			// Resume the thread
++			sem_up(&thread->sem);
++			os_unfair_lock_unlock(&workq_parked_lock);
++			return;
++		}
++
++		os_unfair_lock_unlock(&workq_parked_lock);
++
++		// __simple_printf("Spawning a new thread, nevents=%d\n", (wq_event != NULL) ? wq_event->nevents : -1);
++		wq_event_pending = wq_event;
++
++		intptr_t made = (intptr_t)__darling_thread_create(512*1024, pthread_obj_size, wqueue_entry_point_wrapper, 0,
++				(wq_event != NULL) ? wq_event->events : NULL, flags,
++				(wq_event != NULL) ? wq_event->nevents : 0,
++				&callbacks, NULL);
++		if (made >= 0)
++			return;
++
++		// the event waits for its own thread, not for whichever thread reports next
++		if (wq_event_pending == wq_event)
++			wq_event_pending = NULL;
++
++		if (!waiting)
++		{
++			__simple_printf("workq: no thread for a request (error %d), waiting\n", (int)-made);
++			waiting = true;
++		}
++
++		struct timespec pause = { 0, delay };
++		__linux_nanosleep(&pause, NULL);
++		delay = (delay < WORKQ_RETRY_LAST_NS / 2) ? delay * 2 : WORKQ_RETRY_LAST_NS;
++	}
++}
++/* END_WORKQ_THREAD_REQUEST */
++#endif
++
+ long sys_workq_kernreturn(int options, void* item, int affinity, int prio)
+ {
+ #ifndef VARIANT_DYLD
+@@ -253,45 +323,7 @@ resume_thread: // we want the thread to resume, but it might be just to die
+ 				// Increase the amount of running threads
+ 				sem_down(&workq_sem, -1);
+ 
+-				os_unfair_lock_lock(&workq_parked_lock);
+-
+-				if (workq_parked_head.tqh_first != NULL)
+-				{
+-					struct parked_thread* thread;
+-
+-					thread = workq_parked_head.tqh_first;
+-
+-					// Resume an existing thread
+-					// __simple_printf("Resuming thread %d\n", id);
+-
+-					thread->flags = flags;
+-					thread->event = wq_event;
+-
+-					// Dequeue
+-					TAILQ_REMOVE(&workq_parked_head, thread, entries);
+-
+-					// Resume the thread
+-					sem_up(&thread->sem);
+-					os_unfair_lock_unlock(&workq_parked_lock);
+-
+-					continue;
+-				}
+-
+-				os_unfair_lock_unlock(&workq_parked_lock);
+-
+-				// __simple_printf("Spawning a new thread, nevents=%d\n", (wq_event != NULL) ? wq_event->nevents : -1);
+-				wq_event_pending = wq_event;
+-
+-				__darling_thread_create(512*1024, pthread_obj_size, wqueue_entry_point_wrapper, 0,
+-						(wq_event != NULL) ? wq_event->events : NULL, flags,
+-						(wq_event != NULL) ? wq_event->nevents : 0,
+-						&callbacks, NULL);
+-
+-				/*if (ret < 0)
+-				{
+-					__simple_printf("Failed to spawn a new thread, err %d\n", -ret);
+-					return ret;
+-				}*/
++				workq_fulfil_request(wq_event, flags);
+ 			}
+ 			return 0;
+ 		}

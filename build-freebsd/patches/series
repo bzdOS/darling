@@ -628,3 +628,6 @@ xnu xnu-guest-altstack-nested.patch
 # The signal the emulation owes its own thread goes by tgkill alone; a kill(2)
 # retry could only repeat the same refusal.
 xnu xnu-emulation-signal-own-thread-only.patch
+# xnu-emulation-workq-request-kept.patch: a workqueue thread request for which no thread could be made was dropped
+# without a word, and its slot among the 64 running threads was never given back. XNU keeps the request and retries.
+xnu xnu-emulation-workq-request-kept.patch
