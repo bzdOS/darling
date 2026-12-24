@@ -897,3 +897,5 @@ cocotron cocotron-quartzcore-animation-start-after-stop.patch
 darlingserver darlingserver-log-below-cutoff.patch
 # darlingserver-send-trace-below-cutoff.patch: every Mach send took the destination port lock for a debug line that is normally dropped
 darlingserver darlingserver-send-trace-below-cutoff.patch
+# darlingserver-cpu-time-split.patch: the user or the system time of a task or thread could be less than in an earlier answer. Checked by cpu-times-check.sh and host-facts-probe. Applies after darlingserver-cpu-time-runtime.patch.
+darlingserver darlingserver-cpu-time-split.patch

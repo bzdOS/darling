@@ -1,0 +1,384 @@
+diff --git a/internal-include/darlingserver/cpu-account.hpp b/internal-include/darlingserver/cpu-account.hpp
+new file mode 100644
+--- /dev/null
++++ b/internal-include/darlingserver/cpu-account.hpp
+@@ -0,0 +1,151 @@
++/**
++ * This file is part of Darling.
++ *
++ * Copyright (C) 2026 Darling developers
++ *
++ * Darling is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * Darling is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with Darling.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#ifndef _DARLINGSERVER_CPU_ACCOUNT_HPP_
++#define _DARLINGSERVER_CPU_ACCOUNT_HPP_
++
++#include <sys/types.h>
++#include <algorithm>
++#include <cstdint>
++#include <unordered_map>
++
++/* START_CPU_ACCOUNT: the CPU time of one process as the guest is told it, all in microseconds. In every answer user and
++ * system time add up to the time spent, and neither is less than in an earlier answer */
++namespace DarlingServer {
++	struct CpuSplit {
++		uint64_t user = 0;
++		uint64_t system = 0;
++	};
++
++	// What the host says of a thread or of a process: the time spent, and the two parts it divides that into by its clock
++	// ticks. It keeps each of the parts from going back, so they can add up to more than `runtime` or to less: they give
++	// a proportion only.
++	struct HostCpuTime {
++		uint64_t runtime;
++		uint64_t user;
++		uint64_t system;
++	};
++
++	// `runtime` divided in the proportion `user` : `system`, but with neither part less than in `told`. The proportion of
++	// the ticks moves either way, so it cannot be done without what was told before.
++	// `runtime` is at least told.user + told.system.
++	inline CpuSplit divideCpuTime(uint64_t runtime, uint64_t user, uint64_t system, const CpuSplit& told) {
++		uint64_t inUser = told.user;
++		if (user + system != 0) {
++			inUser = static_cast<uint64_t>(static_cast<unsigned __int128>(runtime) * user / (user + system));
++		}
++		inUser = std::min(std::max(inUser, told.user), runtime - told.system);
++		return { inUser, runtime - inUser };
++	};
++
++	// Not thread safe: the process which owns it serializes the calls.
++	class CpuAccount {
++	public:
++		struct ProcessSplit {
++			CpuSplit live;
++			CpuSplit exited;
++		};
++
++		// one reading of the host's table of the threads: begin, see each thread, end
++		void beginReading() {
++			++_reading;
++		};
++
++		void see(pid_t tid, const HostCpuTime& host) {
++			Thread& thread = _threads[tid];
++			// never back: the host may correct the tick rate it converts with
++			thread.host = { std::max(thread.host.runtime, host.runtime), host.user, host.system };
++			thread.reading = _reading;
++		};
++
++		// a thread that is gone since the last reading stays counted with what it was last seen to have spent
++		void endReading() {
++			for (auto it = _threads.begin(); it != _threads.end();) {
++				if (it->second.reading == _reading) {
++					++it;
++				} else {
++					_exitedRuntime += it->second.host.runtime;
++					// what was told of it moves to the exited threads as it was told
++					_exited.user += it->second.told.user;
++					_exited.system += it->second.told.system;
++					it = _threads.erase(it);
++				}
++			}
++		};
++
++		// a thread seen in the last reading
++		CpuSplit tellThread(pid_t tid) {
++			return tell(_threads.at(tid));
++		};
++
++		// the whole process; `whole` was read before the threads of the last reading
++		ProcessSplit tellProcess(const HostCpuTime& whole) {
++			ProcessSplit answer;
++			uint64_t live = 0;
++			// the live threads' parts as the host has them
++			uint64_t liveUser = 0;
++			uint64_t liveSystem = 0;
++
++			for (auto& entry: _threads) {
++				const CpuSplit told = tell(entry.second);
++				answer.live.user += told.user;
++				answer.live.system += told.system;
++				live += entry.second.host.runtime;
++				liveUser += entry.second.host.user;
++				liveSystem += entry.second.host.system;
++			}
++
++			// What the process has spent and its live threads have not is what exited threads spent. The difference falls
++			// short by what the live threads spent after the process was read, so it only raises what was counted.
++			if (whole.runtime > live) {
++				_exitedRuntime = std::max(_exitedRuntime, whole.runtime - live);
++			}
++			uint64_t user = (whole.user > liveUser) ? whole.user - liveUser : 0;
++			uint64_t system = (whole.system > liveSystem) ? whole.system - liveSystem : 0;
++			if (user + system == 0) {
++				user = whole.user;
++				system = whole.system;
++			}
++			_exited = divideCpuTime(_exitedRuntime, user, system, _exited);
++			answer.exited = _exited;
++			return answer;
++		};
++
++	private:
++		struct Thread {
++			HostCpuTime host = {};
++			CpuSplit told;
++			uint64_t reading = 0;
++		};
++
++		static CpuSplit tell(Thread& thread) {
++			thread.told = divideCpuTime(thread.host.runtime, thread.host.user, thread.host.system, thread.told);
++			return thread.told;
++		};
++
++		std::unordered_map<pid_t, Thread> _threads;
++		uint64_t _reading = 0;
++		// all the exited threads spent, and what has been told of it
++		uint64_t _exitedRuntime = 0;
++		CpuSplit _exited;
++	};
++};
++/* END_CPU_ACCOUNT */
++
++#endif // _DARLINGSERVER_CPU_ACCOUNT_HPP_
+diff --git a/internal-include/darlingserver/process.hpp b/internal-include/darlingserver/process.hpp
+--- a/internal-include/darlingserver/process.hpp
++++ b/internal-include/darlingserver/process.hpp
+@@ -30,6 +30,7 @@
+ #include <unordered_map>
+ #include <unordered_set>
+ 
++#include <darlingserver/cpu-account.hpp>
+ #include <darlingserver/duct-tape.h>
+ #include <darlingserver/utility.hpp>
+ #include <darlingserver/kqchan.hpp>
+@@ -142,19 +143,13 @@
+ 		std::shared_ptr<Process> _selfReference = nullptr;
+ 		std::vector<uint32_t> _groups;
+ 		/* START_PROCESS_CPU_TIMES_KEPT */
+-		// What has been said of the CPU time spent, so that no later answer says less: the runtime of each thread as last
+-		// read and that of the threads that have exited. Under _cpuTimesMutex.
+-		struct ThreadRuntime {
+-			uint64_t micros = 0;
+-			uint64_t reading = 0;
+-		};
++		// What has been told of the CPU time spent, so that no later answer says less. Under _cpuTimesMutex. It lives as
++		// long as the process does, over exec as the host's own count.
+ 		mutable std::mutex _cpuTimesMutex;
+-		mutable std::unordered_map<pid_t, ThreadRuntime> _threadRuntimes;
+-		mutable uint64_t _threadReading = 0;
+-		mutable uint64_t _exitedRuntime = 0;
++		mutable CpuAccount _cpuAccount;
+ 
+-		// reads the host's table of the process' threads into the above; returns the number of threads in the table
+-		size_t readThreadRuntimes() const;
++		// reads the host's table of the process' threads into the account; returns the number of threads in the table
++		size_t readThreadTimes() const;
+ 		/* END_PROCESS_CPU_TIMES_KEPT */
+ 
+ #if DSERVER_EXTENDED_DEBUG
+diff --git a/scripts/generate-rpc-wrappers.py b/scripts/generate-rpc-wrappers.py
+--- a/scripts/generate-rpc-wrappers.py
++++ b/scripts/generate-rpc-wrappers.py
+@@ -703,6 +703,21 @@
+ 		('stack_base', 'uint64_t'),
+ 		('stack_size', 'uint64_t'),
+ 	], [], PUSH_UNKNOWN_REPLIES | PUSH_BEHIND_OWN_REPLY),
++
++	# the CPU time of a process or of one of its threads, divided into user and system time as task_info and thread_info
++	# answer it: getrusage and proc_pidinfo must not say less of either part than those did. kept at the end: no existing
++	# call number shifts
++	('cpu_times', [
++		('pid', 'int32_t'),
++		# a thread handle of proc_pidinfo, which is a host thread ID; 0 for the whole process
++		('tid', 'uint64_t'),
++	], [
++		('user_us', 'uint64_t'),
++		('system_us', 'uint64_t'),
++		# the part of the above which the live threads have spent
++		('live_user_us', 'uint64_t'),
++		('live_system_us', 'uint64_t'),
++	]),
+ ]
+ 
+ ALLOWED_PRIVATE_TYPES = [
+diff --git a/src/call.cpp b/src/call.cpp
+--- a/src/call.cpp
++++ b/src/call.cpp
+@@ -1319,6 +1319,44 @@
+ 	_sendReply(code);
+ }
+ 
++/* START_CPU_TIMES_CALL */
++void DarlingServer::Call::CpuTimes::processCall() {
++	int code = -ESRCH;
++	uint64_t liveUser = 0;
++	uint64_t liveSystem = 0;
++	uint64_t exitedUser = 0;
++	uint64_t exitedSystem = 0;
++
++#if defined(DARLING_FREEBSD)
++	if (auto maybeTargetProcess = processRegistry().lookupEntryByNSID(_body.pid)) {
++		auto targetProcess = *maybeTargetProcess;
++		try {
++			if (_body.tid == 0) {
++				auto usage = targetProcess->cpuUsage();
++				liveUser = usage.liveUserMicros;
++				liveSystem = usage.liveSystemMicros;
++				exitedUser = usage.exitedUserMicros;
++				exitedSystem = usage.exitedSystemMicros;
++				code = 0;
++			} else if (_body.tid <= INT32_MAX) {
++				if (auto usage = targetProcess->threadUsage(static_cast<pid_t>(_body.tid))) {
++					liveUser = usage->userMicros;
++					liveSystem = usage->systemMicros;
++					code = 0;
++				}
++			}
++		} catch (const std::system_error&) {
++			// the process is gone by now
++		}
++	}
++#else
++	code = -ENOSYS;
++#endif
++
++	_sendReply(code, liveUser + exitedUser, liveSystem + exitedSystem, liveUser, liveSystem);
++};
++/* END_CPU_TIMES_CALL */
++
+ void DarlingServer::Call::GetExecutablePath::processCall() {
+ 	int code = 0;
+ 	uint64_t fullLength;
+diff --git a/src/process.cpp b/src/process.cpp
+--- a/src/process.cpp
++++ b/src/process.cpp
+@@ -914,36 +914,18 @@
+ 	return static_cast<uint64_t>(time.tv_sec) * 1000000 + time.tv_usec;
+ };
+ 
+-// The user part of `runtime`, the rest of which is system time. ki_runtime is the time spent. The kernel divides it
+-// into user and system time by its clock ticks and keeps each of the two from going back on its own, so their sum can
+-// be more or less than the runtime: they serve as a proportion only.
+-static uint64_t userPart(uint64_t runtime, uint64_t user, uint64_t system) {
+-	if (user + system == 0) {
+-		return 0;
+-	}
+-	return static_cast<uint64_t>(static_cast<unsigned __int128>(runtime) * user / (user + system));
++static DarlingServer::HostCpuTime hostCpuTime(const struct kinfo_proc& entry) {
++	return { entry.ki_runtime, microseconds(entry.ki_rusage.ru_utime), microseconds(entry.ki_rusage.ru_stime) };
+ };
+ 
+-size_t DarlingServer::Process::readThreadRuntimes() const {
++size_t DarlingServer::Process::readThreadTimes() const {
+ 	size_t count = readThreadTable(_pid, threadTable);
+-	++_threadReading;
+ 
++	_cpuAccount.beginReading();
+ 	for (size_t i = 0; i < count; ++i) {
+-		ThreadRuntime& kept = _threadRuntimes[threadTable[i].ki_tid];
+-		// never back: the kernel may correct the tick rate it converts with
+-		kept.micros = std::max<uint64_t>(kept.micros, threadTable[i].ki_runtime);
+-		kept.reading = _threadReading;
+-	}
+-
+-	// a thread that is gone since the last reading stays counted with what it was last seen to have spent
+-	for (auto it = _threadRuntimes.begin(); it != _threadRuntimes.end();) {
+-		if (it->second.reading == _threadReading) {
+-			++it;
+-		} else {
+-			_exitedRuntime += it->second.micros;
+-			it = _threadRuntimes.erase(it);
+-		}
++		_cpuAccount.see(threadTable[i].ki_tid, hostCpuTime(threadTable[i]));
+ 	}
++	_cpuAccount.endReading();
+ 
+ 	return count;
+ };
+@@ -966,43 +948,15 @@
+ 	if (!proc) {
+ 		throw std::system_error(errno, std::generic_category(), "kinfo_getproc");
+ 	}
+-	uint64_t wholeRuntime = proc->ki_runtime;
+-	uint64_t wholeUser = microseconds(proc->ki_rusage.ru_utime);
+-	uint64_t wholeSystem = microseconds(proc->ki_rusage.ru_stime);
++	const HostCpuTime whole = hostCpuTime(*proc);
+ 	free(proc);
+ 
+-	size_t count = readThreadRuntimes();
+-	uint64_t live = 0;
+-	// the live threads' times as the kernel divides them
+-	uint64_t liveUser = 0;
+-	uint64_t liveSystem = 0;
+-	for (size_t i = 0; i < count; ++i) {
+-		const struct kinfo_proc& entry = threadTable[i];
+-		uint64_t runtime = _threadRuntimes.at(entry.ki_tid).micros;
+-		uint64_t user = microseconds(entry.ki_rusage.ru_utime);
+-		uint64_t system = microseconds(entry.ki_rusage.ru_stime);
+-		uint64_t inUser = userPart(runtime, user, system);
+-
+-		live += runtime;
+-		usage.liveUserMicros += inUser;
+-		usage.liveSystemMicros += runtime - inUser;
+-		liveUser += user;
+-		liveSystem += system;
+-	}
+-
+-	// What the process has spent and its live threads have not is what exited threads spent. The difference falls short
+-	// by what the live threads spent after the process was read, so it only raises what readThreadRuntimes() counted.
+-	if (wholeRuntime > live) {
+-		_exitedRuntime = std::max(_exitedRuntime, wholeRuntime - live);
+-	}
+-	uint64_t exitedUser = (wholeUser > liveUser) ? wholeUser - liveUser : 0;
+-	uint64_t exitedSystem = (wholeSystem > liveSystem) ? wholeSystem - liveSystem : 0;
+-	if (exitedUser + exitedSystem == 0) {
+-		exitedUser = wholeUser;
+-		exitedSystem = wholeSystem;
+-	}
+-	usage.exitedUserMicros = userPart(_exitedRuntime, exitedUser, exitedSystem);
+-	usage.exitedSystemMicros = _exitedRuntime - usage.exitedUserMicros;
++	readThreadTimes();
++	const CpuAccount::ProcessSplit told = _cpuAccount.tellProcess(whole);
++	usage.liveUserMicros = told.live.user;
++	usage.liveSystemMicros = told.live.system;
++	usage.exitedUserMicros = told.exited.user;
++	usage.exitedSystemMicros = told.exited.system;
+ #endif
+ 
+ 	return usage;
+@@ -1015,7 +969,7 @@
+ 	}
+ 
+ 	std::lock_guard<std::mutex> lock(_cpuTimesMutex);
+-	size_t count = readThreadRuntimes();
++	size_t count = readThreadTimes();
+ 	for (size_t i = 0; i < count; ++i) {
+ 		const struct kinfo_proc& entry = threadTable[i];
+ 		if (entry.ki_tid != tid) {
+@@ -1023,9 +977,9 @@
+ 		}
+ 
+ 		ThreadUsage usage;
+-		uint64_t runtime = _threadRuntimes.at(tid).micros;
+-		usage.userMicros = userPart(runtime, microseconds(entry.ki_rusage.ru_utime), microseconds(entry.ki_rusage.ru_stime));
+-		usage.systemMicros = runtime - usage.userMicros;
++		const CpuSplit told = _cpuAccount.tellThread(tid);
++		usage.userMicros = told.user;
++		usage.systemMicros = told.system;
+ 		usage.cpuPermille = std::min<uint64_t>(static_cast<uint64_t>(entry.ki_pctcpu) * 1000 / FSCALE, 1000);
+ 		switch (entry.ki_stat) {
+ 			case SSTOP:
