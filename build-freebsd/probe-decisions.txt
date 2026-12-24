@@ -1,0 +1,84 @@
+# Every tests/src/*probe.c, .m or .cpp is a row of guest-contracts.txt or a line here that says why it is not.
+# probe-decisions-check.sh holds this in the gate.
+# <probe> <kind> <rest>
+#   gate <script>      build-freebsd/<script> builds and runs it, and stage-gate.sh calls that script
+#   script <script>    build-freebsd/<script> builds or runs it, and only a person calls the script
+#   waits <reason>     it goes into guest-contracts.txt; this line is allowed before and after the row is there
+#   manual <reason>    a row of the list cannot run it
+#   duplicate <probe>  that probe checks what this one was written for; this one is to be deleted
+
+# run by the gate
+coretext-probe gate run-coretext-probe.sh
+font-families-probe gate font-families-probe.sh
+font-metrics-probe gate font-metrics-probe.sh
+font-resolve-probe gate font-resolve-probe.sh
+fork-fail-probe gate run-fork-fail-probe.sh
+fsops-probe gate run-fsops-probe.sh
+layer-draw-probe gate layer-draw-probe.sh
+# run by the gate with STAGE_GATE_FULL=1 only
+port-construct-probe gate port-construct-probe.sh
+suspend-wake-probe gate run-suspend-wake-probe.sh
+syscall482-probe gate syscall482-probe.sh
+# in the gate, off until their own STAGE_GATE_*_RUN=1
+cfinit-probe gate cfinit-check.sh
+dserver-survive-probe gate run-dserver-survive-probe.sh
+vm-map-write-probe gate vm-map-write-probe.sh
+window-draw-probe gate window-draw-probe.sh
+
+# a script of their own that the gate does not call
+cg-bind-resolver-probe script run-cg-bind-resolver-probe.sh
+cg-databind-probe script run-cg-databind-probe.sh
+cg-dlsym-probe script build-cg-dlsym-probe.sh
+const-objc-probe script const-objc-check.sh
+font-convert-trait-probe script font-convert-trait-probe.sh
+nsscreen-probe script nsscreen-check.sh
+osversion-probe script build-osversion-probe.sh
+unwind-probe script build-unwind-probe.sh
+
+# the list cannot run them
+animation-delegate-probe manual needs a Wayland compositor
+display-mode-probe manual needs a Wayland compositor
+frame-pacing-probe manual needs a Wayland compositor
+tracking-area-probe manual needs a Wayland compositor
+wayland-event-wake-probe manual needs a Wayland compositor
+appkit-window-notes-probe manual needs a Wayland compositor
+composite-only-probe manual needs a Wayland compositor
+window-query-quiet-probe manual needs a Wayland compositor
+window-resize-animation-probe manual needs a Wayland compositor
+window-occlusion-probe manual needs a Wayland compositor
+rtsig-constant-probe manual a host program, not a guest one
+s2c-late-reply-probe manual declares PROBE-ENV and PROBE-EVIDENCE, which a list row refuses
+s2c-nested-interrupt-probe manual declares PROBE-ENV and PROBE-EVIDENCE, which a list row refuses
+
+spawn-special-port-probe duplicate spawn-port-actions-probe
+
+# rows that are not in the list yet
+appkit-census-probe waits first green run in the guest
+bitmap-draw-probe waits first green run in the guest
+bitmap-probe waits first green run in the guest
+catransaction-handlers-probe waits first green run in the guest
+crashpad-handshake-probe waits first green run in the guest
+debug-list-probe waits first green run in the guest
+dns-probe waits first green run in the guest
+framework-short-path-probe waits first green run in the guest
+guest-handler-return-probe waits first green run in the guest
+guest-handler-stack-probe waits first green run in the guest
+guest-siginfo-probe waits first green run in the guest
+guest-workqueue-nothread-probe waits first green run in the guest
+host-call-cost-probe waits first green run in the guest
+interrupt-jump-probe waits first green run in the guest
+interrupt-left-altstack-probe waits first green run in the guest
+kqueue-changes-probe waits first green run in the guest
+kqueue-last-close-probe waits first green run in the guest
+libinfo-probe waits first green run in the guest
+nscgcolor-probe waits first green run in the guest
+pset-members-probe waits first green run in the guest
+spawn-port-actions-probe waits first green run in the guest
+thread-stacks-probe waits first green run in the guest
+thread-state-in-call-probe waits first green run in the guest
+thread-state-running-probe waits first green run in the guest
+thread-suspend-wait-probe waits first green run in the guest
+transaction-completion-probe waits first green run in the guest
+tty-ioctl-probe waits first green run in the guest
+tz-probe waits first green run in the guest
+waitable-event-probe waits first green run in the guest

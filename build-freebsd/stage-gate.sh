@@ -299,6 +299,11 @@ HERE=$(cd "$(dirname "$0")" && pwd); SRCD="${DARLING_SRC_DIR:-$(cd "$HERE/.." &&
 if ! DARLING_SRC_DIR="$SRCD" sh "$HERE/cfinit-check.sh" --static >/dev/null 2>&1; then
 	echo "STAGECHK FAIL cfinit=FAIL (CoreFoundation has no LC_ROUTINES and no ___CFInitialize __mod_init_func entry; see build-freebsd/cfinit-check.sh)"; stage_fail
 fi
+# START_PROBE_DECISIONS
+# A probe which is neither a row of guest-contracts.txt nor decided in probe-decisions.txt is a test nobody runs.
+sh "$HERE/probe-decisions-check.sh" --selftest >/dev/null || { echo "STAGECHK FAIL probe-decisions=SELFTEST"; stage_fail; }
+sh "$HERE/probe-decisions-check.sh" "$SRCD" || { echo "STAGECHK FAIL probe-decisions=FAIL"; stage_fail; }
+# END_PROBE_DECISIONS
 # CFINIT guest probe: OWN RESTAGE (keeps its DARLING_SMOKE_REFRESH): its meaning is "a fresh staging of the overlay yields a
 # CoreFoundation that initializes"; a reused staged tree would hide a staging fault. It runs in the restage group at the end of the gate.
 cfinit_run_group() {
