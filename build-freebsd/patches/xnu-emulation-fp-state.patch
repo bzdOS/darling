@@ -1,0 +1,439 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/conversion/signal/sigaction.h b/darling/src/libsystem_kernel/emulation/include/conversion/signal/sigaction.h
+index e164580..e410885 100644
+--- a/darling/src/libsystem_kernel/emulation/include/conversion/signal/sigaction.h
++++ b/darling/src/libsystem_kernel/emulation/include/conversion/signal/sigaction.h
+@@ -115,6 +115,49 @@ typedef struct _fpstate {
+         unsigned padding[24];
+ } *linux_fpregset_t;
+ 
++// START_LINUX_XSTATE
++// The image fpregs points at: the FXSAVE area, then, where the processor saves with
++// XSAVE, its header and extended components. The last bytes of the FXSAVE area are
++// left to software: they say that there is more and how long the image is.
++#define LINUX_FXSAVE_STATE_SIZE  416
++#define LINUX_FP_SW_OFFSET       464
++#define LINUX_FP_XSTATE_MAGIC1   0x46505853u
++#define LINUX_XSTATE_BV_OFFSET   512
++#define LINUX_YMMH_OFFSET        576
++#define LINUX_YMMH_SIZE          256
++
++struct linux_fpx_sw_bytes
++{
++	unsigned magic1;
++	unsigned extended_size;
++	unsigned long long xfeatures;
++	unsigned xstate_size;
++	unsigned reserved[7];
++};
++
++_Static_assert(__builtin_offsetof(struct _fpstate, padding) == LINUX_FXSAVE_STATE_SIZE,
++	"struct _fpstate is not the FXSAVE area");
++
++// The XSAVE state component bitmap of the image, or NULL if it is FXSAVE only.
++static inline unsigned long long* linux_fpstate_xstate_bv(struct _fpstate* fx)
++{
++	const struct linux_fpx_sw_bytes* sw = (const struct linux_fpx_sw_bytes*)((char*)fx + LINUX_FP_SW_OFFSET);
++	if (sw->magic1 != LINUX_FP_XSTATE_MAGIC1)
++		return 0;
++	return (unsigned long long*)((char*)fx + LINUX_XSTATE_BV_OFFSET);
++}
++
++// The upper halves of the ymm registers in the image, or NULL if it has none.
++static inline unsigned char* linux_fpstate_ymmh(struct _fpstate* fx)
++{
++	const struct linux_fpx_sw_bytes* sw = (const struct linux_fpx_sw_bytes*)((char*)fx + LINUX_FP_SW_OFFSET);
++	if (sw->magic1 != LINUX_FP_XSTATE_MAGIC1 || !(sw->xfeatures & 4)
++		|| sw->xstate_size < LINUX_YMMH_OFFSET + LINUX_YMMH_SIZE)
++		return 0;
++	return (unsigned char*)fx + LINUX_YMMH_OFFSET;
++}
++// END_LINUX_XSTATE
++
+ struct linux_gregset
+ {
+ 	long long r8, r9, r10, r11, r12, r13, r14, r15, rdi, rsi, rbp, rbx;
+@@ -234,7 +277,14 @@ struct bsd_thread_state
+ 
+ struct bsd_float_state
+ {
+-	// TODO
++#if defined(__x86_64__)
++	// x86_avx_state64_t. Without AVX the context ends where x86_float_state64_t does.
++	int reserved[2];
++	unsigned char fxsave[512];
++	int reserved1;
++	unsigned char avx_reserved1[64];
++	unsigned char ymmh[16][16];
++#endif
+ };
+ 
+ struct bsd_mcontext
+diff --git a/darling/src/libsystem_kernel/emulation/src/conversion/signal/sigaction.c b/darling/src/libsystem_kernel/emulation/src/conversion/signal/sigaction.c
+index b80afa3..a136f89 100644
+--- a/darling/src/libsystem_kernel/emulation/src/conversion/signal/sigaction.c
++++ b/darling/src/libsystem_kernel/emulation/src/conversion/signal/sigaction.c
+@@ -8,10 +8,14 @@
+ #include <darling/emulation/linux_premigration/signal/sigexc.h>
+ 
+ extern void* memset(void* dest, int v, __SIZE_TYPE__ len);
++extern void* memcpy(void* dest, const void* src, __SIZE_TYPE__ len);
+ 
+ void handler_linux_to_bsd(int linux_signum, struct linux_siginfo *info, void *ctxt);
+ static void mcontext_bsd_to_linux(const struct bsd_mcontext *bm, struct linux_mcontext *lm);
+ static void ucontext_linux_to_bsd(const struct linux_ucontext *lc, struct bsd_ucontext *bc, struct bsd_mcontext *bm);
++#if defined(__x86_64__)
++static void float_state_bsd_to_linux(const struct bsd_ucontext *bc, struct linux_mcontext *lm);
++#endif
+ 
+ // START_SIGINFO_PAYLOAD
+ #define LINUX_SI_KERNEL 0x80
+@@ -123,6 +127,9 @@ void handler_linux_to_bsd(int linux_signum, struct linux_siginfo* info, void* ct
+ 	if (lc != NULL)
+ 	{
+ 		mcontext_bsd_to_linux(bc.uc_mcontext, &lc->uc_mcontext);
++#if defined(__x86_64__)
++		float_state_bsd_to_linux(&bc, &lc->uc_mcontext);
++#endif
+ // START_HANDLER_UC_SIGMASK_WRITE_BACK
+ 		// sigreturn takes the mask of the interrupted code from the context the handler was
+ 		// given, edits included.
+@@ -180,6 +187,26 @@ static void ucontext_linux_to_bsd(const struct linux_ucontext* lc, struct bsd_uc
+ 	copyreg(cs); copyreg(fs); copyreg(gs);
+ 	bm->ss.rflags = lc->uc_mcontext.gregs.efl;
+ 
++// START_HANDLER_FLOAT_STATE
++	// As XNU does it: the float state follows the thread state, and uc_mcsize says
++	// whether the upper halves of the ymm registers are there.
++	memset(&bm->fs, 0, sizeof(bm->fs));
++	bc->uc_mcsize = (offsetof(struct bsd_mcontext, fs) + offsetof(struct bsd_float_state, avx_reserved1) + 7) & ~(size_t)7;
++	struct _fpstate* fx = lc->uc_mcontext.fpregs;
++	if (fx != NULL)
++	{
++		memcpy(bm->fs.fxsave, fx, LINUX_FXSAVE_STATE_SIZE);
++		const unsigned char* ymmh = linux_fpstate_ymmh(fx);
++		if (ymmh != NULL)
++		{
++			// a component in its initial state may be left out of the image
++			if (*linux_fpstate_xstate_bv(fx) & 4)
++				memcpy(bm->fs.ymmh, ymmh, LINUX_YMMH_SIZE);
++			bc->uc_mcsize = sizeof(struct bsd_mcontext);
++		}
++	}
++// END_HANDLER_FLOAT_STATE
++
+ #elif defined(__i386__)
+ 	copyreg(eax); copyreg(ebx); copyreg(ecx); copyreg(edx); copyreg(edi); copyreg(esi);
+ 	copyreg(ebp); copyreg(esp);
+@@ -192,6 +219,32 @@ static void ucontext_linux_to_bsd(const struct linux_ucontext* lc, struct bsd_uc
+ #undef copyreg
+ }
+ 
++// START_HANDLER_FLOAT_STATE_WRITE_BACK
++// sigreturn resumes with the float state the handler leaves in its context.
++#if defined(__x86_64__)
++static void float_state_bsd_to_linux(const struct bsd_ucontext* bc, struct linux_mcontext* lm)
++{
++	struct _fpstate* fx = lm->fpregs;
++	if (fx == NULL)
++		return;
++
++	memcpy(fx, bc->uc_mcontext->fs.fxsave, LINUX_FXSAVE_STATE_SIZE);
++
++	unsigned long long* xstate_bv = linux_fpstate_xstate_bv(fx);
++	if (xstate_bv == NULL)
++		return;
++	*xstate_bv |= 3; // x87 and SSE come from the area just written
++
++	unsigned char* ymmh = linux_fpstate_ymmh(fx);
++	if (ymmh != NULL && bc->uc_mcsize >= sizeof(struct bsd_mcontext))
++	{
++		memcpy(ymmh, bc->uc_mcontext->fs.ymmh, LINUX_YMMH_SIZE);
++		*xstate_bv |= 4;
++	}
++}
++#endif
++// END_HANDLER_FLOAT_STATE_WRITE_BACK
++
+ static void mcontext_bsd_to_linux(const struct bsd_mcontext* bm, struct linux_mcontext* lm)
+ {
+ #if defined(__aarch64__) || defined(__arm64__)
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+index fe00321..c99c05a 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -18,6 +18,7 @@
+ #include <darling/emulation/common/simple.h>
+ 
+ #include <darlingserver/rpc.h>
++#include <darlingserver/rpc-supplement.h>
+ 
+ // Support for Darwin debugging.
+ // Unlike other Unix-like systems, macOS doesn't use wait() to handle events in the debugged process.
+@@ -49,26 +50,30 @@ static char sigexc_altstack[SIGEXC_STACK_SIZE];
+ size_t default_sigaltstack_size = SIGEXC_STACK_SIZE;
+ 
+ #if defined(__x86_64__)
++// with the upper halves of the ymm registers, where the processor has them
++typedef x86_avx_state64_t sigexc_float_state_t;
+ static void mcontext_to_thread_state(const struct linux_gregset* regs, x86_thread_state64_t* s);
+-static void mcontext_to_float_state(const linux_fpregset_t fx, x86_float_state64_t* s);
++static void mcontext_to_float_state(const linux_fpregset_t fx, sigexc_float_state_t* s);
+ static void thread_state_to_mcontext(const x86_thread_state64_t* s, struct linux_gregset* regs);
+-static void float_state_to_mcontext(const x86_float_state64_t* s, linux_fpregset_t fx);
++static void float_state_to_mcontext(const sigexc_float_state_t* s, linux_fpregset_t fx);
+ #elif defined(__i386__)
++typedef x86_float_state32_t sigexc_float_state_t;
+ static void mcontext_to_thread_state(const struct linux_gregset* regs, x86_thread_state32_t* s);
+-static void mcontext_to_float_state(const linux_fpregset_t fx, x86_float_state32_t* s);
++static void mcontext_to_float_state(const linux_fpregset_t fx, sigexc_float_state_t* s);
+ static void thread_state_to_mcontext(const x86_thread_state32_t* s, struct linux_gregset* regs);
+-static void float_state_to_mcontext(const x86_float_state32_t* s, linux_fpregset_t fx);
++static void float_state_to_mcontext(const sigexc_float_state_t* s, linux_fpregset_t fx);
+ #elif defined(__aarch64__) || defined(__arm64__)
+ #include <mach/arm/thread_status.h>
+ typedef struct { unsigned int fpsr; unsigned int fpcr; __uint128_t vregs[32]; } arm_neon_state64_t_linux;
++typedef arm_neon_state64_t_linux sigexc_float_state_t;
+ static void mcontext_to_thread_state(const struct linux_gregset* regs, arm_thread_state64_t* s);
+ static void mcontext_to_float_state(const unsigned char* reserved, arm_neon_state64_t_linux* s);
+ static void thread_state_to_mcontext(const arm_thread_state64_t* s, struct linux_gregset* regs);
+ static void float_state_to_mcontext(const arm_neon_state64_t_linux* s, unsigned char* reserved);
+ #endif
+ 
+-static void state_from_kernel(struct linux_ucontext* ctxt, const void* tstate, const void* fstate);
+-static void state_to_kernel(struct linux_ucontext* ctxt, void* tstate, void* fstate);
++static void state_from_kernel(struct linux_ucontext* ctxt, const void* tstate, const sigexc_float_state_t* fstate);
++static void state_to_kernel(struct linux_ucontext* ctxt, void* tstate, sigexc_float_state_t* fstate);
+ 
+ // START_GUEST_TRACE
+ int darling_guest_trace = 0;
+@@ -120,7 +125,7 @@ static void sigexc_note(const char* what, int code)
+ #define SIGEXC_STACK_MAGIC 0x6b63617473657873ull
+ #define SIGEXC_STACK_RECORD_SIZE 64
+ // what an alternate stack has to have left for a handler once the frames set aside are on it
+-#define SIGEXC_APP_STACK_ROOM 3072
++#define SIGEXC_APP_STACK_ROOM 4096
+ 
+ _Static_assert(sizeof(struct sigexc_thread_stack) <= SIGEXC_STACK_RECORD_SIZE, "sigexc stack record");
+ 
+@@ -415,8 +420,13 @@ static void sigexc_app_call_moved(struct sigexc_app_call* held, uintptr_t from,
+ 	ctxt->uc_stack.ss_size = held->ss_size;
+ 	ctxt->uc_stack.ss_flags = held->ss_flags;
+ 
++	// the FPU image is part of what is set aside; its owner reads it at its own address
++	linux_fpregset_t image = ctxt->uc_mcontext.fpregs;
++	ctxt->uc_mcontext.fpregs = sigexc_held(image, from, held->end, shift);
++
+ 	LINUX_SYSCALL(__NR_rt_sigprocmask, 2 /* LINUX_SIG_SETMASK */, &held->mask, NULL, sizeof(linux_sigset_t));
+ 	handler_linux_to_bsd(held->linux_signum, info, ctxt);
++	ctxt->uc_mcontext.fpregs = image;
+ 
+ 	const linux_sigset_t all = ~(linux_sigset_t)0;
+ 	LINUX_SYSCALL(__NR_rt_sigprocmask, 2 /* LINUX_SIG_SETMASK */, &all, NULL, sizeof(linux_sigset_t));
+@@ -744,14 +754,12 @@ void sigrt_handler(int signum, struct linux_siginfo* info, struct linux_ucontext
+ 	if (signum == SIGNAL_SIGEXC_SUSPEND) {
+ #if defined(__x86_64__)
+ 	x86_thread_state64_t tstate;
+-	x86_float_state64_t fstate;
+ #elif defined(__i386__)
+ 	x86_thread_state32_t tstate;
+-	x86_float_state32_t fstate;
+ #elif defined(__aarch64__) || defined(__arm64__)
+ 	arm_thread_state64_t tstate;
+-	arm_neon_state64_t_linux fstate;
+ #endif
++	sigexc_float_state_t fstate;
+ 
+ 	kern_printf("sigexc: sigrt_handler SUSPEND\n");
+ 
+@@ -844,39 +852,39 @@ void darling_sigexc_self(void)
+ }
+ 
+ 
+-static void state_to_kernel(struct linux_ucontext* ctxt, void* tstate, void* fstate)
++static void state_to_kernel(struct linux_ucontext* ctxt, void* tstate, sigexc_float_state_t* fstate)
+ {
+ #if defined(__x86_64__)
+ 
+ 	dump_gregs(&ctxt->uc_mcontext.gregs);
+ 	mcontext_to_thread_state(&ctxt->uc_mcontext.gregs, (x86_thread_state64_t*) tstate);
+-	mcontext_to_float_state(ctxt->uc_mcontext.fpregs, (x86_float_state64_t*) fstate);
++	mcontext_to_float_state(ctxt->uc_mcontext.fpregs, fstate);
+ 
+ #elif defined(__i386__)
+ 	mcontext_to_thread_state(&ctxt->uc_mcontext.gregs, (x86_thread_state32_t*) tstate);
+-	mcontext_to_float_state(ctxt->uc_mcontext.fpregs, (x86_float_state32_t*) fstate);
++	mcontext_to_float_state(ctxt->uc_mcontext.fpregs, fstate);
+ #elif defined(__aarch64__) || defined(__arm64__)
+ 	mcontext_to_thread_state(&ctxt->uc_mcontext.gregs, (arm_thread_state64_t*) tstate);
+-	mcontext_to_float_state(ctxt->uc_mcontext.__reserved, (arm_neon_state64_t_linux*) fstate);
++	mcontext_to_float_state(ctxt->uc_mcontext.__reserved, fstate);
+ #endif
+ 
+ }
+ 
+-static void state_from_kernel(struct linux_ucontext* ctxt, const void* tstate, const void* fstate)
++static void state_from_kernel(struct linux_ucontext* ctxt, const void* tstate, const sigexc_float_state_t* fstate)
+ {
+ #if defined(__x86_64__)
+ 
+ 	thread_state_to_mcontext((const x86_thread_state64_t*) tstate, &ctxt->uc_mcontext.gregs);
+-	float_state_to_mcontext((const x86_float_state64_t*) fstate, ctxt->uc_mcontext.fpregs);
++	float_state_to_mcontext(fstate, ctxt->uc_mcontext.fpregs);
+ 
+ 	dump_gregs(&ctxt->uc_mcontext.gregs);
+ 
+ #elif defined(__i386__)
+ 	thread_state_to_mcontext((const x86_thread_state32_t*) tstate, &ctxt->uc_mcontext.gregs);
+-	float_state_to_mcontext((const x86_float_state32_t*) fstate, ctxt->uc_mcontext.fpregs);
++	float_state_to_mcontext(fstate, ctxt->uc_mcontext.fpregs);
+ #elif defined(__aarch64__) || defined(__arm64__)
+ 	thread_state_to_mcontext((const arm_thread_state64_t*) tstate, &ctxt->uc_mcontext.gregs);
+-	float_state_to_mcontext((const arm_neon_state64_t_linux*) fstate, ctxt->uc_mcontext.__reserved);
++	float_state_to_mcontext(fstate, ctxt->uc_mcontext.__reserved);
+ #endif
+ }
+ 
+@@ -945,14 +953,12 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
+ 
+ #if defined(__x86_64__)
+ 	x86_thread_state64_t tstate;
+-	x86_float_state64_t fstate;
+ #elif defined(__i386__)
+ 	x86_thread_state32_t tstate;
+-	x86_float_state32_t fstate;
+ #elif defined(__aarch64__) || defined(__arm64__)
+ 	arm_thread_state64_t tstate;
+-	arm_neon_state64_t_linux fstate;
+ #endif
++	sigexc_float_state_t fstate;
+ 
+ 	state_to_kernel(ctxt, &tstate, &fstate);
+ 	int ret = dserver_rpc_sigprocess(bsd_signum, linux_signum, info->si_pid, info->si_code, info->si_addr, &tstate, &fstate, &bsd_signum);
+@@ -1077,31 +1083,36 @@ void mcontext_to_thread_state(const struct linux_gregset* regs, x86_thread_state
+ 	DUMPREG(rsp);
+ }
+ 
+-void mcontext_to_float_state(const linux_fpregset_t fx, x86_float_state64_t* s)
++// START_SIGEXC_FLOAT_STATE
++// The FXSAVE area of the signal frame is x86_float_state64_t from fcw on: it is
++// copied as a whole, and nothing of it is lost on the way.
++_Static_assert(offsetof(x86_avx_state64_t, __fpu_xmm0) - offsetof(x86_avx_state64_t, __fpu_fcw) == 160
++	&& offsetof(x86_avx_state64_t, __fpu_ymmh0) - offsetof(x86_avx_state64_t, __fpu_fcw) == 580,
++	"x86_avx_state64_t does not hold an FXSAVE area");
++
++void mcontext_to_float_state(const linux_fpregset_t fx, sigexc_float_state_t* s)
+ {
+-	// fpregs is NULL on WSL1. See https://github.com/microsoft/WSL/issues/2555.
++	memset(s, 0, sizeof(*s));
++	// no FPU image in the signal frame
+ 	if (fx == NULL)
+-	{
+-		memset(s, 0, sizeof(x86_float_state64_t));
+ 		return;
+-	}
+ 
+ 	kern_printf("sigexc: fcw out: 0x%x", fx->cwd);
+ 	kern_printf("sigexc: xmm0 out: 0x%x", fx->_xmm[0].element[0]);
+-	*((uint16_t*)&s->__fpu_fcw) = fx->cwd;
+-	*((uint16_t*)&s->__fpu_fsw) = fx->swd;
+-	s->__fpu_ftw = fx->ftw;
+-	s->__fpu_fop = fx->fop;
+-	s->__fpu_ip = fx->rip;
+-	s->__fpu_cs = 0;
+-	s->__fpu_dp = fx->rdp;
+-	s->__fpu_ds = 0;
+-	s->__fpu_mxcsr = fx->mxcsr;
+-	s->__fpu_mxcsrmask = fx->mxcr_mask;
++	memcpy((char*)s + offsetof(x86_avx_state64_t, __fpu_fcw), fx, LINUX_FXSAVE_STATE_SIZE);
+ 
+-	memcpy(&s->__fpu_stmm0, fx->_st, 128);
+-	memcpy(&s->__fpu_xmm0, fx->_xmm, 256);
++	const unsigned char* ymmh = linux_fpstate_ymmh(fx);
++	if (ymmh != NULL)
++	{
++		// a component in its initial state may be left out of the image
++		if (*linux_fpstate_xstate_bv(fx) & 4)
++			memcpy(&s->__fpu_ymmh0, ymmh, LINUX_YMMH_SIZE);
++		// the server is to carry the upper halves both ways
++		s->__fpu_reserved[0] = DSERVER_FLOAT_STATE_AVX_0;
++		s->__fpu_reserved[1] = DSERVER_FLOAT_STATE_AVX_1;
++	}
+ }
++// END_SIGEXC_FLOAT_STATE
+ 
+ void thread_state_to_mcontext(const x86_thread_state64_t* s, struct linux_gregset* regs)
+ {
+@@ -1140,27 +1151,32 @@ void thread_state_to_mcontext(const x86_thread_state64_t* s, struct linux_gregse
+ 	DUMPREG(rsp);
+ }
+ 
+-void float_state_to_mcontext(const x86_float_state64_t* s, linux_fpregset_t fx)
++// START_SIGEXC_FLOAT_STATE_BACK
++void float_state_to_mcontext(const sigexc_float_state_t* s, linux_fpregset_t fx)
+ {
+ 	if (fx == NULL)
+ 	{
+ 		return;
+ 	}
+ 
+-	fx->cwd = *((uint16_t*)&s->__fpu_fcw);
+-	fx->swd = *((uint16_t*)&s->__fpu_fsw);
+-	fx->ftw = s->__fpu_ftw;
+-	fx->fop = s->__fpu_fop;
+-	fx->rip = s->__fpu_ip;
+-	fx->rdp = s->__fpu_dp;
+-	fx->mxcsr = s->__fpu_mxcsr;
+-	fx->mxcr_mask = s->__fpu_mxcsrmask;
++	memcpy(fx, (const char*)s + offsetof(x86_avx_state64_t, __fpu_fcw), LINUX_FXSAVE_STATE_SIZE);
+ 
+-	memcpy(fx->_st, &s->__fpu_stmm0, 128);
+-	memcpy(fx->_xmm, &s->__fpu_xmm0, 256);
++	// sigreturn loads only the components the image declares
++	unsigned long long* xstate_bv = linux_fpstate_xstate_bv(fx);
++	if (xstate_bv != NULL)
++	{
++		*xstate_bv |= 3;
++		unsigned char* ymmh = linux_fpstate_ymmh(fx);
++		if (ymmh != NULL)
++		{
++			memcpy(ymmh, &s->__fpu_ymmh0, LINUX_YMMH_SIZE);
++			*xstate_bv |= 4;
++		}
++	}
+ 	kern_printf("sigexc: fcw in: 0x%x", fx->cwd);
+ 	kern_printf("sigexc: xmm0 in: 0x%x", fx->_xmm[0].element[0]);
+ }
++// END_SIGEXC_FLOAT_STATE_BACK
+ 
+ #elif defined(__i386__)
+ void mcontext_to_thread_state(const struct linux_gregset* regs, x86_thread_state32_t* s)
+@@ -1183,8 +1199,15 @@ void mcontext_to_thread_state(const struct linux_gregset* regs, x86_thread_state
+ 	s->__gs = regs->gs;
+ }
+ 
+-void mcontext_to_float_state(const linux_fpregset_t fx, x86_float_state32_t* s)
++void mcontext_to_float_state(const linux_fpregset_t fx, sigexc_float_state_t* s)
+ {
++	// no FPU image in the signal frame
++	if (fx == NULL)
++	{
++		memset(s, 0, sizeof(*s));
++		return;
++	}
++
+ 	*((uint16_t*)&s->__fpu_fcw) = fx->cw;
+ 	*((uint16_t*)&s->__fpu_fsw) = fx->sw;
+ 	s->__fpu_ftw = fx->tag;
+@@ -1221,8 +1244,11 @@ void thread_state_to_mcontext(const x86_thread_state32_t* s, struct linux_gregse
+ 	regs->gs = s->__gs;
+ }
+ 
+-void float_state_to_mcontext(const x86_float_state32_t* s, linux_fpregset_t fx)
++void float_state_to_mcontext(const sigexc_float_state_t* s, linux_fpregset_t fx)
+ {
++	if (fx == NULL)
++		return;
++
+ 	fx->cw = *((uint16_t*)&s->__fpu_fcw);
+ 	fx->sw = *((uint16_t*)&s->__fpu_fsw);
+ 	fx->tag = s->__fpu_ftw;

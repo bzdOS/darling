@@ -815,3 +815,5 @@ darlingserver darlingserver-vm-allocate-fixed.patch
 xnu emulation-vm-allocate-fixed.patch
 # the AVX state of a stopped thread
 darlingserver darlingserver-fp-state.patch
+# the whole float state of a thread, in the guest
+xnu xnu-emulation-fp-state.patch
