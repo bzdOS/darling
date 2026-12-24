@@ -8,8 +8,6 @@
 # SCAN=1 additionally lists words on each stack that point into loaded images (conservative, noisy).
 # CORE=<file>[:<mldr path>] reads an (uncompressed) mldr core instead of attaching (PID is then ignored; use 0).
 # Output: "THREAD <n> lwp=<id> state=<wchan>" followed by "  #i image+0xoff[=sym]" lines.
-# GUEST-TID sections: one "GUEST-TID tid=0x..." per active guest mach tid found in the LOG ULOCK-OP ring,
-# with this-run caller frames resolved against the LOG image table.
 # Needs root (sudo) to attach. Exit 0 if at least one thread was dumped.
 PID="${1:?usage: guest-threads-snapshot.sh PID LOG}"; LOG="${2:?}"
 [ -r "$LOG" ] || { echo "unreadable $LOG" >&2; exit 2; }
@@ -131,54 +129,4 @@ for k in order:
         print('  stack-scan (words at rsp+off that point into guest images, first 48):')
         for off, a in sc[:48]:
             print('    +%s %s' % (off, fmt(a)))
-# START_GUEST_TID_RING
-# Contract: additive, read-only pass over the run LOG ULOCK-OP ring. The ring carries the
-# guest mach tid (e.g. 0x307) with op/addr/caller. The dserver Thread._tid/_nstid and the
-# host-lwp THREAD sections above are host-scale and are NOT guest tids, so this never
-# rewrites an lwp and never reads dserver memory. Emits one GUEST-TID section per active
-# guest tid with this-run resolved caller frames. No ring / parse error -> note only; the
-# lwp THREAD output above is always left intact.
-try:
-    _rx = re.compile(r'ULOCK-OP.*?op=(\S+).*?addr=(0x[0-9a-fA-F]+).*?tid=(0x[0-9a-fA-F]+).*?caller=(0x[0-9a-fA-F]+)')
-    _tids = {}
-    _order_t = []
-    for _rl in open(log, 'rb').read().decode('latin-1').split('\n'):
-        _mm = _rx.search(_rl)
-        if not _mm:
-            continue
-        _op, _addr_s, _tid_s, _cal_s = _mm.groups()
-        _tid = int(_tid_s, 16)
-        if _tid not in _tids:
-            _tids[_tid] = {'n': 0, 'ops': {}, 'addr': {}, 'cal': {}, 'last': None}
-            _order_t.append(_tid)
-        _d = _tids[_tid]
-        _d['n'] += 1
-        _d['ops'][_op] = _d['ops'].get(_op, 0) + 1
-        _d['addr'][_addr_s] = _d['addr'].get(_addr_s, 0) + 1
-        _cal = int(_cal_s, 16)
-        _d['cal'][_cal] = _d['cal'].get(_cal, 0) + 1
-        _d['last'] = (_op, _addr_s, _cal)
-    if not _tids:
-        print('# GUEST-TID no ULOCK-OP ring lines in LOG')
-    def _tid_rank(_tid):
-        return ({0x307: 0, 0xe03: 1, 0xf03: 2}.get(_tid, 9), -_tids[_tid]['n'])
-    _shown = 0
-    for _tid in sorted(_order_t, key=_tid_rank):
-        if _shown >= 8:
-            break
-        _d = _tids[_tid]
-        print('GUEST-TID tid=0x%x (source=ULOCK-ring LOG; guest mach tid, not host lwp; ops=%d)' % (_tid, _d['n']))
-        _ops_s = ' '.join('%s=%d' % (k, v) for k, v in sorted(_d['ops'].items(), key=lambda kv: -kv[1])[:6])
-        _top_addr = sorted(_d['addr'].items(), key=lambda kv: -kv[1])[:1]
-        print('  ops: %s ; top addr %s' % (_ops_s, _top_addr[0][0] if _top_addr else '-'))
-        if _d['last']:
-            _lop, _la, _lc = _d['last']
-            print('  last: op=%s addr=%s caller=%s' % (_lop, _la, fmt(_lc)))
-        print('  ring callers (this run):')
-        for _cal, _cnt in sorted(_d['cal'].items(), key=lambda kv: -kv[1])[:6]:
-            print('    x%d %s' % (_cnt, fmt(_cal)))
-        _shown += 1
-except Exception as _re:
-    print('# GUEST-TID ring parse skipped: %r' % (_re,))
-# END_GUEST_TID_RING
 PY

@@ -1,55 +1,147 @@
 diff --git a/src/os/lock.c b/src/os/lock.c
 --- a/src/os/lock.c
 +++ b/src/os/lock.c
-@@ -29,7 +29,6 @@
+@@ -27,9 +27,7 @@
+ #include "os/lock_private.h"
+ #include "os/once_private.h"
  
- #include <stdio.h>
+-#include <stdio.h>
  #include <unistd.h>
 -#include <sys/mman.h>
  #include <mach/mach_init.h>
  #include <mach/mach_traps.h>
  #include <mach/thread_switch.h>
-@@ -517,12 +516,22 @@
+@@ -516,50 +514,39 @@
+ 	__LIBPLATFORM_CLIENT_CRASH__(current, "os_unfair_lock is corrupt");
  }
  
++/* START_RECURSIVE_LOCK_REPORT */
++ssize_t __write_nocancel(int fd, const void *buf, size_t nbyte);
  
 -/* ulock op-history instrumentation (diagnostic, not for production) */
-+/* START_LOCK_TRACE */
+-typedef struct { void *addr; os_lock_owner_t tid; void *caller; int used; } __ulock_acq_entry_t;
+-static __ulock_acq_entry_t __ulock_acq_table[4096];
+-
+-static __ulock_acq_entry_t *__ulock_acq_find(void *addr, int create)
+-{
+-	uintptr_t h = ((uintptr_t)addr >> 4) & 4095;
+-	for (int i = 0; i < 64; i++) {
+-		__ulock_acq_entry_t *e = &__ulock_acq_table[(h + i) & 4095];
+-		if (!e->used) {
+-			if (create) { e->addr = addr; e->used = 1; }
+-			return create ? e : NULL;
 +/*
-+ * Lock tracing level, taken from DARLING_TRAP_LOG by __libplatform_init and read only
-+ * after that. 0 (unset, empty, "0"): quiet. 1: records on the contended path. 2: also a
-+ * record for every lock and unlock, which costs a system call per operation.
++ * Names the lock before the process dies. Locks are taken inside dyld, malloc and
++ * signal handlers, so the line is built on the stack and written by one call that
++ * takes no lock and is no cancellation point.
 + */
-+__attribute__((visibility("hidden"))) int _darling_lock_trace = 0;
-+/* END_LOCK_TRACE */
++OS_NOINLINE OS_COLD
++static void
++_os_unfair_lock_recursive_report(const void *lock, os_lock_owner_t self,
++		const void *caller)
++{
++	const char *const label[] = { "ULOCK-RECURSIVE lock=0x", " self=0x",
++			" current_caller=0x" };
++	const unsigned long long value[] = { (uintptr_t)lock, self,
++			(uintptr_t)caller };
++	char line[128];
++	size_t n = 0;
 +
-+/* who took a lock last: kept only while locks are traced, it is one table for all threads */
- typedef struct { void *addr; os_lock_owner_t tid; void *caller; int used; } __ulock_acq_entry_t;
- static __ulock_acq_entry_t __ulock_acq_table[4096];
++	for (int i = 0; i < 3; i++) {
++		for (const char *p = label[i]; *p; p++) {
++			line[n++] = *p;
++		}
++		for (int shift = 60; shift >= 0; shift -= 4) {
++			line[n++] = "0123456789abcdef"[(value[i] >> shift) & 0xf];
+ 		}
+-		if (e->addr == addr) return e;
+ 	}
+-	return NULL;
++	line[n++] = '\n';
++	(void)__write_nocancel(STDERR_FILENO, line, n);
+ }
++/* END_RECURSIVE_LOCK_REPORT */
  
- static __ulock_acq_entry_t *__ulock_acq_find(void *addr, int create)
- {
-+	if (likely(!_darling_lock_trace)) return NULL;
- 	uintptr_t h = ((uintptr_t)addr >> 4) & 4095;
- 	for (int i = 0; i < 64; i++) {
- 		__ulock_acq_entry_t *e = &__ulock_acq_table[(h + i) & 4095];
-@@ -541,15 +550,6 @@
- 	for (int i = 15; i >= 0; i--) { buf[i] = hex[v & 0xf]; v >>= 4; }
+-static void __ulock_write_u64_hex(char *buf, unsigned long long v)
+-{
+-	const char *hex = "0123456789abcdef";
+-	for (int i = 15; i >= 0; i--) { buf[i] = hex[v & 0xf]; v >>= 4; }
+-}
+-
+-static void __ulock_op_log(const char *op, void *addr, os_lock_owner_t tid, void *caller)
+-{
+-	/* async-signal-safe: no stdio locks (fprintf deadlocks inside lock paths) */
+-	char buf[160];
+-	int n = 0;
+-	const char *p;
+-	buf[n++] = 'U'; buf[n++] = 'L'; buf[n++] = 'O'; buf[n++] = 'C'; buf[n++] = 'K';
+-	buf[n++] = '-'; buf[n++] = 'O'; buf[n++] = 'P'; buf[n++] = ' ';
+-	buf[n++] = 'o'; buf[n++] = 'p'; buf[n++] = '=';
+-	for (p = op; *p && n < 120; p++) buf[n++] = *p;
+-	buf[n++] = ' '; buf[n++] = 'a'; buf[n++] = 'd'; buf[n++] = 'd'; buf[n++] = 'r'; buf[n++] = '='; buf[n++] = '0'; buf[n++] = 'x';
+-	__ulock_write_u64_hex(buf + n, (unsigned long long)(uintptr_t)addr); n += 16;
+-	buf[n++] = ' '; buf[n++] = 't'; buf[n++] = 'i'; buf[n++] = 'd'; buf[n++] = '='; buf[n++] = '0'; buf[n++] = 'x';
+-	__ulock_write_u64_hex(buf + n, (unsigned long long)(unsigned)tid); n += 16;
+-	buf[n++] = ' '; buf[n++] = 'c'; buf[n++] = 'a'; buf[n++] = 'l'; buf[n++] = 'l'; buf[n++] = 'e'; buf[n++] = 'r'; buf[n++] = '='; buf[n++] = '0'; buf[n++] = 'x';
+-	__ulock_write_u64_hex(buf + n, (unsigned long long)(uintptr_t)caller); n += 16;
+-	buf[n++] = '\n';
+-	(void)write(2, buf, (size_t)n);
+-}
+ 
+ OS_NOINLINE
+ static void
+@@ -577,10 +564,7 @@
+ 			OS_LOCK_NO_OWNER)) {
+ _retry:
+ 		if (unlikely(OS_ULOCK_IS_OWNER(current, self, allow_anonymous_owner))) {
+-			__ulock_acq_entry_t *e = __ulock_acq_find(l, 0);
+-			fprintf(stderr, "ULOCK-RECURSIVE lock=%p self=0x%x first_caller=%p current_caller=%p\n",
+-				(void *)l, (unsigned)self, e ? e->caller : NULL, __builtin_return_address(0));
+-			fflush(stderr);
++			_os_unfair_lock_recursive_report(l, self, __builtin_return_address(0));
+ 			return _os_unfair_lock_recursive_abort(self);
+ 		}
+ 		new = current & ~OS_ULOCK_NOWAITERS_BIT;
+@@ -615,10 +599,6 @@
+ 	bool r = os_atomic_cmpxchgv(&l->oul_value, OS_LOCK_NO_OWNER, new,
+ 			&current, acquire);
+ 	if (unlikely(!r)) goto _retry;
+-	{
+-		__ulock_acq_entry_t *e = __ulock_acq_find(l, 1);
+-		if (e) { e->tid = self; e->caller = __builtin_return_address(1); }
+-	}
  }
  
--/* START_LOCK_TRACE */
--/*
-- * Lock tracing level, taken from DARLING_TRAP_LOG by __libplatform_init and read only
-- * after that. 0 (unset, empty, "0"): quiet. 1: records on the contended path. 2: also a
-- * record for every lock and unlock, which costs a system call per operation.
-- */
--__attribute__((visibility("hidden"))) int _darling_lock_trace = 0;
--/* END_LOCK_TRACE */
--
- static void __ulock_op_log(const char *op, void *addr, os_lock_owner_t tid, void *caller)
+ OS_NOINLINE
+@@ -656,14 +636,8 @@
  {
- 	if (likely(_darling_lock_trace < 2)) return;
-@@ -736,202 +736,6 @@
+ 	_os_unfair_lock_t l = (_os_unfair_lock_t)lock;
+ 	os_lock_owner_t self = _os_lock_owner_get_self();
+-	void *caller = __builtin_return_address(0);
+-	__ulock_op_log("lock", lock, self, caller);
+ 	bool r = os_atomic_cmpxchg(&l->oul_value, OS_LOCK_NO_OWNER, self, acquire);
+-	if (likely(r)) {
+-		__ulock_acq_entry_t *e = __ulock_acq_find(lock, 1);
+-		if (e) { e->tid = self; e->caller = caller; }
+-		return;
+-	}
++	if (likely(r)) return;
+ 	return _os_unfair_lock_lock_slow(l, OS_UNFAIR_LOCK_NONE, self);
+ }
+ 
+@@ -673,245 +647,27 @@
+ {
+ 	_os_unfair_lock_t l = (_os_unfair_lock_t)lock;
+ 	os_lock_owner_t self = _os_lock_owner_get_self();
+-	void *caller = __builtin_return_address(0);
+-	__ulock_op_log("lock", lock, self, caller);
+ 	bool r = os_atomic_cmpxchg(&l->oul_value, OS_LOCK_NO_OWNER, self, acquire);
+-	if (likely(r)) {
+-		__ulock_acq_entry_t *e = __ulock_acq_find(lock, 1);
+-		if (e) { e->tid = self; e->caller = caller; }
+-		return;
+-	}
++	if (likely(r)) return;
  	return _os_unfair_lock_lock_slow(l, options, self);
  }
  
@@ -252,21 +344,63 @@ diff --git a/src/os/lock.c b/src/os/lock.c
  bool
  os_unfair_lock_trylock(os_unfair_lock_t lock)
  {
-@@ -939,9 +743,6 @@
+ 	_os_unfair_lock_t l = (_os_unfair_lock_t)lock;
  	os_lock_owner_t self = _os_lock_owner_get_self();
- 	void *caller = __builtin_return_address(0);
- 	__ulock_op_log("trylock", lock, self, caller);
+-	void *caller = __builtin_return_address(0);
+-	__ulock_op_log("trylock", lock, self, caller);
 -	/* START_UNLOCK_SLOT_TARGET_PROBE_TRYLOCK */
 -	__ulock_probe_unlock_slot("trylock", caller);
 -	/* END_UNLOCK_SLOT_TARGET_PROBE_TRYLOCK */
  	bool r = os_atomic_cmpxchg(&l->oul_value, OS_LOCK_NO_OWNER, self, acquire);
- 	if (r) {
- 		__ulock_acq_entry_t *e = __ulock_acq_find(lock, 1);
-@@ -963,7 +764,6 @@
+-	if (r) {
+-		__ulock_acq_entry_t *e = __ulock_acq_find(lock, 1);
+-		if (e) { e->tid = self; e->caller = caller; }
+-	}
+ 	return r;
+ }
+ 
+-
+-
+ void
+ os_unfair_lock_unlock(os_unfair_lock_t lock)
+ {
+ 	_os_unfair_lock_t l = (_os_unfair_lock_t)lock;
+ 	os_lock_owner_t self = _os_lock_owner_get_self();
+-	void *caller = __builtin_return_address(0);
+-	__ulock_op_log("unlock", lock, self, caller);
+ 	os_ulock_value_t current;
  	current = os_atomic_xchg(&l->oul_value, OS_LOCK_NO_OWNER, release);
- 	__ulock_acq_entry_t *e = __ulock_acq_find(lock, 0);
- 	if (e) e->used = 0;
+-	__ulock_acq_entry_t *e = __ulock_acq_find(lock, 0);
+-	if (e) e->used = 0;
 -	__ulock_probe_unlock_slot("unlock", caller);
+ 	if (likely(current == self)) return;
+ 	return _os_unfair_lock_unlock_slow(l, self, current, 0);
+ }
+@@ -921,14 +677,8 @@
+ 		os_unfair_lock_options_t options, mach_port_t self)
+ {
+ 	_os_unfair_lock_t l = (_os_unfair_lock_t)lock;
+-	void *caller = __builtin_return_address(0);
+-	__ulock_op_log("lock", lock, self, caller);
+ 	bool r = os_atomic_cmpxchg(&l->oul_value, OS_LOCK_NO_OWNER, self, acquire);
+-	if (likely(r)) {
+-		__ulock_acq_entry_t *e = __ulock_acq_find(lock, 1);
+-		if (e) { e->tid = self; e->caller = caller; }
+-		return;
+-	}
++	if (likely(r)) return;
+ 	return _os_unfair_lock_lock_slow(l, options, self);
+ }
+ 
+@@ -936,11 +686,8 @@
+ os_unfair_lock_unlock_no_tsd(os_unfair_lock_t lock, mach_port_t self)
+ {
+ 	_os_unfair_lock_t l = (_os_unfair_lock_t)lock;
+-	__ulock_op_log("unlock", lock, self, __builtin_return_address(0));
+ 	os_ulock_value_t current;
+ 	current = os_atomic_xchg(&l->oul_value, OS_LOCK_NO_OWNER, release);
+-	__ulock_acq_entry_t *e = __ulock_acq_find(lock, 0);
+-	if (e) e->used = 0;
  	if (likely(current == self)) return;
  	return _os_unfair_lock_unlock_slow(l, self, current, 0);
  }

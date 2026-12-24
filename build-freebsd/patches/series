@@ -11,10 +11,6 @@ xnu xnu-ulock-ret-probe.patch
 # positive code instead, for EVERY ulock consumer, and cerror_nocancel returns the
 # plain negative value with errno untouched. On top of xnu-ulock-ret-probe.patch.
 xnu xnu-ulock-noerrno-contract.patch
-# libplatform-ulock-r24-probe.patch: A-probe on the userspace side of the unfair-lock path:
-# _os_unfair_lock_lock_slow logs the owner word on entry and the FINAL __ulock_wait return
-# (after the kernel-side mapping) raw to fd 2. Log only, no behaviour change.
-libplatform libplatform-ulock-r24-probe.patch
 # xnu-kernel-link-platform-firstpass-input.patch: STRONG_SIBLINGS platform only feeds the FIRSTPASS link;
 # the final system_kernel link still had _os_unfair_lock_lock/_unlock undefined (file_handle.c,
 # audit_addr.c, workq_kernreturn.c) on a fresh link, clang rc=1. platform_firstpass (which exports both,
@@ -262,13 +258,6 @@ xnu xnu-fork-wait-child-pipe.patch
 # DARLING_TRAP_LOG; one line for a fault or an abort is always printed. Applies after
 # xnu-dserver-rpc-frame-token.patch.
 xnu xnu-guest-trace-gate.patch
-# libplatform-guest-trace-gate.patch: a line was written for every lock and unlock. Now the slow path is traced
-# with DARLING_TRAP_LOG=1 and every operation with DARLING_TRAP_LOG=2.
-libplatform libplatform-guest-trace-gate.patch
-# libplatform-no-unlock-slot-probe.patch: an experiment called dladdr on every unlock and trylock and rewrote the
-# import slot of the caller. dladdr locks too, so an unlock inside dyld or a signal handler entered it again and
-# the process died. Applies after libplatform-guest-trace-gate.patch.
-libplatform libplatform-no-unlock-slot-probe.patch
 # xnu-guest-syscall-wrapper-args.patch: wrappers that handed the kernel something else than the call takes:
 # pselect the address of a mask that was out of scope, sigpending the set instead of its address,
 # getpriority the raw 20 - nice result, futimes timevals for timespecs, waitid a host signal number as
@@ -593,3 +582,7 @@ darlingserver darlingserver-interrupt-frames.patch
 # frame and the signal stack of the thread with it, and the same address with interrupt_exit. Goes with
 # darlingserver-interrupt-frames.patch, which declares the parameters.
 xnu xnu-sigexc-interrupt-frame.patch
+# libplatform-lock-no-trace.patch: the unfair lock carried a trace of its own, and on a recursive lock it
+# printed through stdio, which takes locks itself. The lock code is upstream's again, except that a recursive
+# lock names itself with one raw write before it traps.
+libplatform libplatform-lock-no-trace.patch
