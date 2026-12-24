@@ -1003,3 +1003,6 @@ cocotron cocotron-appkit-window-compositor-size.patch
 cocotron cocotron-appkit-spell-language.patch
 # darlingserver-nofile-freebsd.patch: the limit of descriptors is read from kern.maxfilesperproc on a FreeBSD host.
 darlingserver darlingserver-nofile-freebsd.patch
+# darlingserver-direct-reply.patch: a worker sends its reply itself; the event loop sends only what the peer had no room for.
+# Checked by message-selftest.
+darlingserver darlingserver-direct-reply.patch

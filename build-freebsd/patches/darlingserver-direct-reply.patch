@@ -1,0 +1,147 @@
+--- a/src/message.cpp
++++ b/src/message.cpp
+@@ -557,6 +557,29 @@
+ //
+ // message queue
+ //
++
++// Two Address values name the same peer when their raw sockaddr storage matches up to the compared size.
++static bool sameAddress(const DarlingServer::Address& other, const DarlingServer::Address& address) {
++	return other.rawSize() == address.rawSize() &&
++		memcmp(&other.raw(), &address.raw(), std::min(address.rawSize(), sizeof(address.raw()))) == 0;
++};
++
++// A connected socket has no peer address: msg_name points at a zeroed sockaddr_un, which the kernel rejects with
++// EINVAL. Drop the name for that one send. This works on the local header copy the sendmsg uses; a queued Message keeps its address.
++static void prepareOutgoingHeader(struct msghdr& header) {
++	auto address = reinterpret_cast<sockaddr_un*>(header.msg_name);
++	bool isAddressEmpty = true;
++	for (size_t j = 0; j < sizeof(address->sun_path); ++j) {
++		if (address->sun_path[j] != '\0') {
++			isAddressEmpty = false;
++			break;
++		}
++	}
++	if (isAddressEmpty) {
++		header.msg_name = nullptr;
++		header.msg_namelen = 0;
++	}
++};
+ 
+ void DarlingServer::MessageQueue::push(Message&& message) {
+ 	std::unique_lock lock(_lock);
+@@ -570,7 +593,63 @@
+ 		}
+ 	}
+ };
++
++// START_MESSAGE_PUSH_OR_SEND
++/* contract:
++ *   in:  a reply Message for `socket`, possibly carrying descriptors; the caller does not hold the queue lock
++ *   out: sent on the spot when no queued message waits for the same peer and the socket takes it; queued with the
++ *        normal loop wakeup otherwise, and on any send error (sendMany classifies EAGAIN/ENOBUFS/EINTR/EPIPE and retries/drops)
++ *   why: a reply routed through the event loop pays an eventfd write, a loop wakeup and an eventfd read; the worker
++ *        thread can send one non-blocking datagram itself, with the queue and sendMany as the back-pressure fallback
++ */
++void DarlingServer::MessageQueue::sendOrPush(int socket, Message&& message) {
++	std::unique_lock lock(_lock);
++
++	const Address outgoing = message.address();
++	bool queuedForPeer = false;
++	for (const Message& queued: _messages) {
++		if (sameAddress(queued.address(), outgoing)) {
++			queuedForPeer = true;
++			break;
++		}
++	}
++
++	if (!queuedForPeer) {
++		struct msghdr header = message.rawHeader();
++		prepareOutgoingHeader(header);
++		ssize_t sent = sendmsg(socket, &header, MSG_DONTWAIT | MSG_NOSIGNAL);
++		if (sent >= 0) {
++			// The kernel owns the bytes; the Message destructor closes the descriptors, as after an erased sendMany batch.
++			const sockaddr_un* traceAddress = reinterpret_cast<const sockaddr_un*>(header.msg_name);
++			const auto& data = message.data();
++			const int sendErrno = 0;
++			if (data.size() >= sizeof(dserver_rpc_replyhdr_t) &&
++				reinterpret_cast<const dserver_rpc_replyhdr_t*>(data.data())->number == dserver_callnum_checkin) {
++				dsdiagRingEventRet(15, -1, -1, dsdiagAddrHash(traceAddress), (2ull << 56) | (uint64_t)sendErrno);
++			}
++			if (dserverRpcLogOn()) {
++				fprintf(stderr, "[dserver-rpc] %lu sendmmsg direct ret=%zd errno=%d to=%s\n", dserverRpcMs(), sent, sendErrno, traceAddress ? dserverRpcAddr(*traceAddress) : "(none)");
++				fflush(stderr);
++			}
++			auto sendCallback = message.sendNotificationCallback();
++			lock.unlock();
++			if (sendCallback) {
++				sendCallback();
++			}
++			return;
++		}
++		// EAGAIN/ENOBUFS/EINTR/EPIPE/...: fall through to the queued path; sendMany owns errno classification, retry and drop.
++	}
+ 
++	_messages.push_back(std::move(message));
++	auto arrivalCallback = _messageArrivalNotificationCallback;
++	lock.unlock();
++	if (arrivalCallback) {
++		arrivalCallback();
++	}
++}
++// END_MESSAGE_PUSH_OR_SEND
++
+ std::optional<DarlingServer::Message> DarlingServer::MessageQueue::pop() {
+ 	std::scoped_lock lock(_lock);
+ 	if (_messages.size() > 0) {
+@@ -584,7 +663,7 @@
+ 
+ static bool isAddressIn(const std::vector<DarlingServer::Address>& addresses, const DarlingServer::Address& address) {
+ 	for (const auto& other: addresses) {
+-		if (other.rawSize() == address.rawSize() && memcmp(&other.raw(), &address.raw(), std::min(address.rawSize(), sizeof(address.raw()))) == 0) {
++		if (sameAddress(other, address)) {
+ 			return true;
+ 		}
+ 	}
+@@ -631,19 +710,8 @@
+ 			mmsgs[i].msg_hdr = _messages[next].rawHeader();
+ 			mmsgs[i].msg_len = 0;
+ 
+-			// some systems report EINVAL when sending to an address filled with null bytes.
+-			auto address = reinterpret_cast<sockaddr_un*>(mmsgs[i].msg_hdr.msg_name);
+-			bool isAddressEmpty = true;
+-			for (size_t j = 0; j < sizeof(address->sun_path); ++j) {
+-				if (address->sun_path[j] != '\0') {
+-					isAddressEmpty = false;
+-					break;
+-				}
+-			}
+-			if (isAddressEmpty) {
+-				mmsgs[i].msg_hdr.msg_name = nullptr;
+-				mmsgs[i].msg_hdr.msg_namelen = 0;
+-			}
++			// zero a null peer address (connected socket); shared with the direct worker send
++			prepareOutgoingHeader(mmsgs[i].msg_hdr);
+ 
+ 			++len;
+ 		}
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -1208,5 +1208,5 @@
+ 	if (message.data().size() >= sizeof(dserver_rpc_replyhdr_t)) {
+ 		dsdiagRingEvent(9, -1, -1, reinterpret_cast<dserver_rpc_replyhdr_t*>(message.data().data())->number);
+ 	}
+-	_outbox.push(std::move(message));
++	_outbox.sendOrPush(_listenerSocket, std::move(message));
+ };
+--- a/internal-include/darlingserver/message.hpp
++++ b/internal-include/darlingserver/message.hpp
+@@ -175,6 +175,8 @@
+ 		void setMessageArrivalNotificationCallback(std::function<void()> messageArrivalNotificationCallback);
+ 
+ 		void push(Message&& message);
++		// Send a reply on the worker thread when its peer has no queued messages and the socket takes it; queue + wake the loop otherwise.
++		void sendOrPush(int socket, Message&& message);
+ 		std::optional<Message> pop();
+ 
+ 		/**
