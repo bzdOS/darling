@@ -866,3 +866,5 @@ libkqueue libkqueue-epoll-unregistered.patch
 copyfile copyfile-drop-membership-shim.patch
 # a subview inserted again keeps the requested place
 cocotron cocotron-appkit-subview-reorder.patch
+# a layer tree follows a view that moves and leaves with a view that is removed
+cocotron cocotron-appkit-moved-layer-views.patch

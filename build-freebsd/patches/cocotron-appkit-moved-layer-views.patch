@@ -1,0 +1,98 @@
+diff --git a/AppKit/NSView.m b/AppKit/NSView.m
+index e5c4112..ef3a225 100644
+--- a/AppKit/NSView.m
++++ b/AppKit/NSView.m
+@@ -76,6 +76,9 @@ const NSViewFullScreenModeOptionKey NSFullScreenModeApplicationPresentationOptio
+ - (void) _compositeDrawnRect: (NSRect) rect;
+ - (void) _presentPendingLayers;
+ - (BOOL) _layerStoreIsCurrent;
++- (void) _layerPlaceDidChange: (BOOL) told;
++- (NSRect) _takeComposedRect;
++- (void) _releaseComposedRects;
+ - (void) _displaySubviewsInRect: (NSRect) rect;
+ - (void) _compositeLayerTreesInContext: (CGContextRef) context;
+ - (void) _syncLayerGeometry;
+@@ -1238,6 +1241,11 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+ 
+     [_layerContext setFrame: layerFrame];
+ 
++    // START_NSVIEW_SOFTWARE_COMPOSITE
++    if (layersInUse && _window != nil)
++        [self _layerPlaceDidChange: NO];
++    // END_NSVIEW_SOFTWARE_COMPOSITE
++
+     [self _postFrameDidChange];
+ }
+ 
+@@ -1265,6 +1273,11 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+         [_window invalidateCursorRectsForView: self]; // this also invalidates
+                                                       // tracking areas
+ 
++        // START_NSVIEW_SOFTWARE_COMPOSITE
++        if (layersInUse && _window != nil)
++            [self _layerPlaceDidChange: NO];
++        // END_NSVIEW_SOFTWARE_COMPOSITE
++
+         if (_postsNotificationOnBoundsChange)
+             [[NSNotificationCenter defaultCenter]
+                     postNotificationName: NSViewBoundsDidChangeNotification
+@@ -1786,6 +1799,10 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+         [self viewWillMoveToSuperview: nil];
+     if ([_layer superlayer] != nil)
+         [_layer removeFromSuperlayer];
++    // START_NSVIEW_SOFTWARE_COMPOSITE
++    if (layersInUse && window != nil && removeFrom != nil)
++        [self _releaseComposedRects];
++    // END_NSVIEW_SOFTWARE_COMPOSITE
+ 
+     [removeFrom _removeViewWithoutDisplay: self];
+     [self _setSuperview: nil];
+@@ -2503,6 +2520,48 @@ static NSViewComposite *windowCompositeOf(NSView *top) {
+            NSEqualSizes(_storeSize, _frame.size) &&
+            NSContainsRect(_storeRect, [self visibleRect]);
+ }
++
++// A view that moves, resizes or scrolls takes the layer trees under it along, yet it draws nothing
++// and no layer is told: their composite is asked for here, for the new place and the last composited
++// one. A store that no longer holds all its view shows is drawn again.
++- (void) _layerPlaceDidChange: (BOOL) told {
++    if (_layer != nil) {
++        if (!told) {
++            [layerRootOf(self) _layerTreeDidChange];
++            told = YES;
++        }
++        if ([_layer isKindOfClass: [NSViewBackingLayer class]] &&
++            drawsIntoOwnStore(self) && !NSIsEmptyRect([self visibleRect]) &&
++            ![self _layerStoreIsCurrent])
++            [self setNeedsDisplay: YES];
++    }
++
++    for (NSView *child in _subviews)
++        [child _layerPlaceDidChange: told];
++}
++
++- (NSRect) _takeComposedRect {
++    NSRect rect = _composedRect;
++
++    _composedRect = NSZeroRect;
++    for (NSView *child in _subviews)
++        rect = NSUnionRect(rect, [child _takeComposedRect]);
++
++    return rect;
++}
++
++// The pictures of the layer trees under a view that leaves stay on the surface: the next composite
++// restores what they covered.
++- (void) _releaseComposedRects {
++    NSViewComposite *composite = topViewOf(self)->_composite;
++    NSRect composed = [self _takeComposedRect];
++
++    if (composite == NULL || NSIsEmptyRect(composed))
++        return;
++
++    composite->pending = NSUnionRect(composite->pending, composed);
++    [_window setViewsNeedDisplay: YES];
++}
+ // END_NSVIEW_SOFTWARE_COMPOSITE
+ 
+ - (void) _presentLayerTree {
