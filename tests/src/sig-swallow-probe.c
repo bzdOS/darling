@@ -1,9 +1,9 @@
 /* sig-swallow-probe.c - guest asks to die while a delivery is in flight.
  *
  * The SIGTRAP handler resets the disposition to SIG_DFL and re-raises the
- * signal from inside the handler (delivery depth > 0), exactly as a crash
- * handler does. The re-raise is SI_USER with the default disposition: the
- * explicit death request must be completed by the POST path, not swallowed.
+ * signal from inside the handler, as a crash handler does. The signal is
+ * blocked until the handler returns: the explicit death request must be
+ * completed then, not lost.
  *
  * Pass:  the process dies of SIGTRAP (wrapper rc 133); the log has
  *        HANDLER-ENTERED and no MAIN-CONTINUED.

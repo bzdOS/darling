@@ -180,9 +180,4 @@ void mldr_sigaction_inherit_ignored(uint32_t ignored);
 long mldr_sigaction_execve(const char *path, char *const argv[],
                            char *const envp[], uint32_t ignored);
 
-/* Control #148 step 27: who last wrote the Linux SIGTRAP (5) disposition,
- * formatted "tid=<n> from <site>"; "" before the first write. Quoted by
- * SIGTRAP-AUDIT-DEATH in both death paths. */
-const char *mldr_sat_sigtrap_resetter(void);
-
 #endif /* DARLING_FREEBSD */

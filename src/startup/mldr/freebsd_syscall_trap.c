@@ -4978,11 +4978,15 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         /* START_THREAD_DIRECTED_SEND */
         /* tgkill(2) names (process, thread, signal) as thr_kill2(2) does, and gettid
          * above is thr_self. The last two change places, so that the code below finds
-         * the signal where kill(2) has it. */
+         * the signal where kill(2) has it. Both ids are pid_t and Linux refuses those
+         * which are not positive; to thr_kill2 a thread id of -1 is every thread. */
         if (linux_nr == LINUX_SYS_tgkill) {
-            long target = a2;
+            int process = (int)a1, thread = (int)a2;
+            if (process <= 0 || thread <= 0)
+                return -EINVAL;
+            a1 = process;
             a2 = a3;
-            a3 = target;
+            a3 = thread;
         }
         /* END_THREAD_DIRECTED_SEND */
         if (a2 == 4 || a2 == 5 || a2 == 6) {
@@ -7088,8 +7092,7 @@ sigtrap_handler(int signo, siginfo_t *info, void *uctx_void)
         }
         /* Control #148 step 27: this is the native-default death of a
          * SIGTRAP mldr did not claim — print the DEATH line (disposition,
-         * slot, who reset the guest disposition, current handler) BEFORE
-         * the re-raise, then die honestly. */
+         * slot, current handler) BEFORE the re-raise, then die honestly. */
         {
             void *cur = mldr_sat_sigtrap_disposition();
             char hb[96];
@@ -7102,8 +7105,8 @@ sigtrap_handler(int signo, siginfo_t *info, void *uctx_void)
             }
             TRAPLOG(
                 "[darling-mldr] SIGTRAP-AUDIT-DEATH: disposition=native-default"
-                " slot=5 resetter=%s handler=%s site=%s\n",
-                mldr_sat_sigtrap_resetter(), hdesc, descr);
+                " slot=5 handler=%s site=%s\n",
+                hdesc, descr);
         }
         struct sigaction sa_dfl = { .sa_handler = SIG_DFL };
         sigaction(signo, &sa_dfl, NULL);
