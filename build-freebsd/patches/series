@@ -827,3 +827,5 @@ darlingserver darlingserver-log-switches-off-at-zero.patch
 darlingserver darlingserver-env-switch.patch
 # cocotron-frame-trace-switch.patch: the frame trace switch was read on every draw and NAME=0 turned it on; needs src/include/darling/env_switch.h of the tree
 cocotron cocotron-frame-trace-switch.patch
+# xnu-emulation-env-switch.patch: the guest trace switch takes NAME=0, no, off, false as off; needs src/include/darling/env_switch.h of the tree
+xnu xnu-emulation-env-switch.patch

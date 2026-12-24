@@ -1,0 +1,22 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+index e0314bc..6c46e57 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -19,6 +19,8 @@
+ 
+ #include <darlingserver/rpc.h>
+ #include <darlingserver/rpc-supplement.h>
++// no libc behind it, so it is usable before anything is set up
++#include "../../../../../../../../../include/darling/env_switch.h"
+ 
+ // Support for Darwin debugging.
+ // Unlike other Unix-like systems, macOS doesn't use wait() to handle events in the debugged process.
+@@ -93,7 +95,7 @@ void darling_guest_trace_init(const char** envp)
+ 
+ 		if (name[i] == '\0')
+ 		{
+-			darling_guest_trace = entry[i] != '\0' && entry[i] != '0';
++			darling_guest_trace = darling_env_value_on(entry + i);
+ 			return;
+ 		}
+ 	}
