@@ -1,0 +1,141 @@
+# Images of the guest root which no row rebuilds, one per line: <path under the guest root> <why>.
+# image-coverage.py is red on an installed image which is neither in a row of framework-stage-list.txt or
+# guest-image-list.txt nor here, and on a line here whose image has a row by now: the list only gets shorter.
+# Nothing says that an image below follows its sources.
+#   manual <what>   a script builds it, and nothing runs that script
+#   cmake           a CMake target of the tree, once built and copied in by hand
+#   base            came with the base guest root
+#   orphan          built once by hand: no script of the tree builds it
+# START_IMAGE_DEBT_LIST
+usr/lib/libobjc.A.dylib manual build-freebsd/build-libobjc-only.sh builds it and does not install it
+usr/lib/libz.1.dylib manual build-freebsd/build-libz.sh
+usr/lib/libz.dylib manual build-freebsd/build-libz.sh
+usr/lib/system/libcorecrypto.dylib manual build-freebsd/build-libcorecrypto-export.sh needs a static library the gate does not build
+usr/lib/system/libsystem_malloc.dylib manual build-freebsd/zone-contract/build-libmalloc-zone.sh
+System/Library/Frameworks/DirectoryService.framework/Versions/A/DirectoryService base
+System/Library/Frameworks/LDAP.framework/Versions/A/LDAP base
+System/Library/Frameworks/SystemConfiguration.framework/Versions/A/SystemConfiguration base
+usr/lib/darling/libxtrace.dylib base
+usr/lib/darling/xtrace-mig/libasl_ipc_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libclock_priv_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libclock_reply_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libclock_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libconfig_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libexc_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libfirehose_reply_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libfirehose_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libhelper_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libhost_priv_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libhost_security_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libinternal_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libjob_forward_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libjob_reply_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libjob_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libkextmanager_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/liblock_set_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libmach_exc_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libmach_host_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libmach_port_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libmach_vm_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libmach_voucher_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libmemberd_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libmemory_entry_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libnetname_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libnotify_ipc_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libnotify_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libprocessor_set_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libprocessor_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libprotocol_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libtask_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libthread_act_xtrace_mig.dylib base
+usr/lib/darling/xtrace-mig/libvm_map_xtrace_mig.dylib base
+usr/lib/libapple_nghttp2.dylib base
+usr/lib/libapr-1.0.dylib base
+usr/lib/libaprutil-1.0.dylib base
+usr/lib/libarchive.2.dylib base
+usr/lib/libauto.dylib base
+usr/lib/libc++.1.dylib base
+usr/lib/libc++abi.dylib base
+usr/lib/libcharset.1.dylib base
+usr/lib/libcoretls.dylib base
+usr/lib/libcrypto.0.9.8.dylib base
+usr/lib/libcrypto.35.dylib base
+usr/lib/libcrypto.41.dylib base
+usr/lib/libcrypto.42.dylib base
+usr/lib/libcrypto.44.dylib base
+usr/lib/libcurl.4.dylib base
+usr/lib/libdtrace.dylib base
+usr/lib/libedit.3.dylib base
+usr/lib/libexslt.0.dylib base
+usr/lib/libform.5.4.dylib base
+usr/lib/libgcc_s.1.dylib base
+usr/lib/libiconv.2.dylib base
+usr/lib/libicucore.A.dylib base
+usr/lib/liblzma.5.dylib base
+usr/lib/libmenu.5.4.dylib base
+usr/lib/libncurses.5.4.dylib base
+usr/lib/libobjc-trampolines.dylib base
+usr/lib/libpanel.5.4.dylib base
+usr/lib/libpcre.0.dylib base
+usr/lib/libpcreposix.0.dylib base
+usr/lib/libquit.dylib base
+usr/lib/libsasl2.2.dylib base
+usr/lib/libssl.0.9.8.dylib base
+usr/lib/libssl.35.dylib base
+usr/lib/libssl.43.dylib base
+usr/lib/libssl.44.dylib base
+usr/lib/libssl.46.dylib base
+usr/lib/libstdc++.6.dylib base
+usr/lib/libsysmon.dylib base
+usr/lib/libtls.15.dylib base
+usr/lib/libtls.16.dylib base
+usr/lib/libtls.18.dylib base
+usr/lib/libtls.6.dylib base
+usr/lib/libutil1.0.dylib base
+usr/lib/libxcselect.dylib base
+usr/lib/libxslt.1.dylib base
+usr/lib/native/libfuse.dylib base
+usr/lib/libbsm.0.dylib cmake
+usr/lib/libbz2.1.0.dylib cmake
+usr/lib/libresolv.9.dylib cmake
+usr/lib/system/libcache.dylib cmake
+usr/lib/system/libcommonCrypto.dylib cmake
+usr/lib/system/libcopyfile.dylib cmake
+usr/lib/system/libdispatch.dylib cmake
+usr/lib/system/libdyld.dylib cmake
+usr/lib/system/libkeymgr.dylib cmake
+usr/lib/system/liblaunch.dylib cmake
+usr/lib/system/libmacho.dylib cmake
+usr/lib/system/libquarantine.dylib cmake
+usr/lib/system/libremovefile.dylib cmake
+usr/lib/system/libsystem_blocks.dylib cmake
+usr/lib/system/libsystem_configuration.dylib cmake
+usr/lib/system/libsystem_coreservices.dylib cmake
+usr/lib/system/libsystem_coretls.dylib cmake
+usr/lib/system/libsystem_darwin.dylib cmake
+usr/lib/system/libsystem_dnssd.dylib cmake
+usr/lib/system/libsystem_duct.dylib cmake
+usr/lib/system/libsystem_m.dylib cmake
+usr/lib/system/libsystem_networkextension.dylib cmake
+usr/lib/system/libsystem_notify.dylib cmake
+usr/lib/system/libsystem_pthread.dylib cmake
+usr/lib/system/libsystem_sandbox.dylib cmake
+usr/lib/system/libsystem_trace.dylib cmake
+usr/lib/system/libunwind.dylib cmake
+usr/lib/system/libxpc.dylib cmake
+System/Library/Frameworks/AVFAudio.framework/Versions/A/AVFAudio orphan
+System/Library/Frameworks/Accessibility.framework/Versions/A/Accessibility orphan
+System/Library/Frameworks/CoreHaptics.framework/Versions/A/CoreHaptics orphan
+System/Library/Frameworks/CoreLocation.framework/Versions/A/CoreLocation orphan
+System/Library/Frameworks/CoreML.framework/Versions/A/CoreML orphan
+System/Library/Frameworks/CoreWLAN.framework/Versions/A/CoreWLAN orphan
+System/Library/Frameworks/CryptoTokenKit.framework/Versions/A/CryptoTokenKit orphan
+System/Library/Frameworks/IOBluetooth.framework/Versions/A/IOBluetooth orphan
+System/Library/Frameworks/LocalAuthentication.framework/Versions/A/LocalAuthentication orphan
+System/Library/Frameworks/LocalAuthenticationEmbeddedUI.framework/Versions/A/LocalAuthenticationEmbeddedUI orphan
+System/Library/Frameworks/SafariServices.framework/Versions/A/SafariServices orphan
+System/Library/Frameworks/SecurityInterface.framework/Versions/A/SecurityInterface orphan
+System/Library/Frameworks/UserNotifications.framework/Versions/A/UserNotifications orphan
+usr/lib/dyld-trace.dylib orphan
+usr/lib/testclass.dylib orphan
+# END_IMAGE_DEBT_LIST
