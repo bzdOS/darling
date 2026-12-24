@@ -5,7 +5,8 @@
  * MODULE: tests/src/interrupt-left-altstack-probe.c
  * PURPOSE: the main thread waits in mach_msg with an alternate signal stack which lies above the frames of the wait.
  *   A signal runs handler A on top of the wait, on the normal stack. In A: a handler with SA_ONSTACK leaves by
- *   siglongjmp; another signal is handled, which shows the server that the first handler is gone; the alternate stack
+ *   siglongjmp; another signal is handled, which shows the server that the first handler is gone - on the normal stack
+ *   in one round, on the alternate stack, where it gets the address of the gone one, in the next; the alternate stack
  *   is disabled; signals are handled LOOKS times, and A returns. Meanwhile a second thread suspends and resumes the
  *   first one, so that server signals arrive at any point of those handlers. The wait must still get the message sent
  *   afterwards. The point which matters is a few instructions wide: the probe fails by chance, not every time, on a
@@ -68,7 +69,7 @@ static void on_usr1(int number) {
 		raise(SIGUSR2);
 		fail("the handler on the alternate stack returned");
 	}
-	raise(SIGHUP);
+	raise((asked & 1) != 0 ? SIGWINCH : SIGHUP);
 	memset(&off, 0, sizeof(off));
 	off.ss_flags = SS_DISABLE;
 	off.ss_size = SIGSTKSZ;
@@ -206,8 +207,12 @@ int main(void) {
 	if (sigaction(SIGHUP, &action, NULL) != 0) {
 		fail("sigaction");
 	}
-	action.sa_handler = on_usr2;
+	action.sa_handler = on_hup;
 	action.sa_flags = SA_ONSTACK;
+	if (sigaction(SIGWINCH, &action, NULL) != 0) {
+		fail("sigaction");
+	}
+	action.sa_handler = on_usr2;
 	if (sigaction(SIGUSR2, &action, NULL) != 0) {
 		fail("sigaction");
 	}
