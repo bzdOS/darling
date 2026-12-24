@@ -30,6 +30,8 @@ probe_launch() {
 }
 probe_owned_kill() { :; }
 EOT
+# the functions that look for a crash of the server are the real ones
+sed -n '/^# START_SERVER_CRASH/,/^# END_SERVER_CRASH/p' "$HERE/probe-launch.sh" >>"$SRC/build-freebsd/probe-launch.sh"
 cat >"$T/cc" <<'EOT'
 #!/bin/sh
 out=; in=
@@ -106,6 +108,11 @@ probe crashed-server-probe <<'EOT'
 echo "PROBE-OK crashed-server: all cases"
 echo "[launch] DSERVER-CRASH pid=1 signal=11 core"
 EOT
+probe glued-server-probe <<'EOT'
+echo "PROBE-OK glued-server: all cases"
+printf 'half a line'
+echo "[launch] DSERVER-CRASH pid=1 signal=6"
+EOT
 probe broken-probe <<'EOT'
 FAKE-BROKEN
 EOT
@@ -152,6 +159,10 @@ run_list 'ok-probe 10
 crashed-server-probe 10'
 [ "$rc" = 1 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT FAIL ok=2 fail=0 server:crash" ]; ck server-crash $?
 has "$T/out" "PROBE-DETAIL GUEST-CONTRACTS: server: [launch] DSERVER-CRASH pid=1 signal=11 core"; ck server-crash-detail $?
+
+run_list 'glued-server-probe 10'
+[ "$rc" = 1 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT FAIL ok=1 fail=0 server:crash" ]; ck server-crash-glued $?
+has "$T/out" "PROBE-DETAIL GUEST-CONTRACTS: server: [launch] DSERVER-CRASH pid=1 signal=6"; ck server-crash-glued-detail $?
 
 run_list 'spawner-probe 10
 quiet-probe 10'
@@ -232,6 +243,46 @@ fail-probe 10 full' 1
 gate 'ok-probe 10
 two-probe 10 full' 1 1
 [ "$(cat "$T/out")" = "GUEST-CONTRACTS-VERDICT pass ok=2" ]; ck gate-full $?
+
+# probe_server_crash and probe_server_gate, the way every probe reads the launcher's last word about the server
+crash_of() { # log lines; sets rc, the line found is in $T/out
+	printf '%s\n' "$@" >"$T/srv.log"
+	(. "$HERE/probe-launch.sh"; PROBE_CRASH_WAIT=${CRASH_WAIT:-10} probe_server_crash "$T/srv.log") >"$T/out" 2>"$T/err"
+	rc=$?
+}
+gone=$(sh -c 'echo $$') # a pid with no process behind it
+crash_of "[launch] DSERVER pid=$gone" "PROBE-OK all cases" "[launch] DSERVER-CRASH pid=$gone signal=11 core"
+[ "$rc" = 0 ] && [ "$(cat "$T/out")" = "DSERVER-CRASH pid=$gone signal=11 core" ]; ck crash-line $?
+crash_of "[launch] DSERVER pid=$gone" "half a line[launch] DSERVER-CRASH pid=$gone signal=6"
+[ "$rc" = 0 ] && [ "$(cat "$T/out")" = "DSERVER-CRASH pid=$gone signal=6" ]; ck crash-line-glued $?
+for end in graceful signal=9 status=1 "status unknown"; do
+	crash_of "[launch] DSERVER pid=$gone" "[launch] DSERVER-EXIT pid=$gone $end"
+	[ "$rc" = 1 ] && [ ! -s "$T/out" ]; ck "no-crash[$end]" $?
+done
+crash_of "the launcher never got as far as a server"
+[ "$rc" = 1 ] && [ ! -s "$T/out" ] && [ ! -s "$T/err" ]; ck no-server $?
+crash_of "[launch] DSERVER pid=$gone" "PROBE-OK all cases"
+[ "$rc" = 1 ] && has "$T/err" "did not say how server pid $gone ended"; ck server-gone-without-a-word $?
+# the line comes after the question, while the server pid is still there; a line on the way there ends nothing
+sleep 5 & srv=$!
+(sleep 1; echo "[launch] DSERVER-CRASH pid=$srv signal=11" >>"$T/srv.log") &
+crash_of "[launch] DSERVER pid=$srv" "[launch] DSERVER-EXIT pid=$srv SIGKILL"
+[ "$rc" = 0 ] && [ "$(cat "$T/out")" = "DSERVER-CRASH pid=$srv signal=11" ]; ck crash-line-waited-for $?
+CRASH_WAIT=1 crash_of "[launch] DSERVER pid=$srv"
+[ "$rc" = 1 ] && has "$T/err" "did not say how server pid $srv ended"; ck wait-is-bounded $?
+kill "$srv" 2>/dev/null; wait 2>/dev/null
+printf '%s\n' "[launch] DSERVER pid=$gone" "[launch] DSERVER-CRASH pid=$gone signal=11" >"$T/srv.log"
+(. "$HERE/probe-launch.sh"; probe_server_gate "$T/srv.log" "X-VERDICT FAIL"; echo went-on) >"$T/out" 2>&1
+[ $? = 1 ] && [ "$(cat "$T/out")" = "X-VERDICT FAIL server crashed: DSERVER-CRASH pid=$gone signal=11 log=$T/srv.log" ]; ck gate-red $?
+printf '%s\n' "[launch] DSERVER pid=$gone" "[launch] DSERVER-EXIT pid=$gone graceful" >"$T/srv.log"
+(. "$HERE/probe-launch.sh"; probe_server_gate "$T/srv.log" "X-VERDICT FAIL"; echo went-on) >"$T/out" 2>&1
+[ $? = 0 ] && [ "$(cat "$T/out")" = went-on ]; ck gate-silent $?
+# every probe the stage gate runs on a server of its own asks
+for f in run-fsops-probe.sh run-fork-fail-probe.sh run-coretext-probe.sh run-suspend-wake-probe.sh vm-map-write-probe.sh \
+	font-metrics-probe.sh font-resolve-probe.sh font-families-probe.sh font-convert-trait-probe.sh port-construct-probe.sh \
+	syscall482-probe.sh layer-draw-probe.sh window-draw-probe.sh sig-reentry-probe-run.sh guest-probe.sh; do
+	grep -qE 'probe_server_(gate|crash) "\$LOG"' "$HERE/$f"; ck "asks-about-the-server:$f" $?
+done
 
 # every probe of the tree's list has its source
 n=0

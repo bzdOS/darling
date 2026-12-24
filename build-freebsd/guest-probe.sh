@@ -110,7 +110,9 @@ fi
 contracts_verdict() {
 	LC_ALL=C awk -v names="$NAMES" -v broken="$BROKEN" -v full_only="$FULL_ONLY" '
 	{ tail1 = tail2; tail2 = tail3; if (NF) tail3 = $0 }
-	$1 == "[launch]" && $2 == "DSERVER-CRASH" { crash = $0; next }
+	# anywhere in the line: the launcher may write after a line the guest has not finished
+	{ at = index($0, "[launch] DSERVER-CRASH ") }
+	at { crash = substr($0, at); next }
 	$1 == "CONTRACT-BEGIN" { cur = $2; began[cur] = 1; next }
 	$1 == "CONTRACT-END" { ended[$2] = $3; cur = ""; next }
 	cur != "" && NF {
@@ -262,8 +264,7 @@ probe_owned_kill
 echo "log=$LOG" >&2
 # the fixed-string filter goes first: an alternation over a log of this size takes minutes
 _line=$(grep -aF "${VERDICT}" "$LOG" | grep -a "^${VERDICT}-OK\|^${VERDICT}-RAN \|^${VERDICT}-FAIL\|^${VERDICT} pass\|^${VERDICT} fail" | head -1)
-_crash=$(grep -aF '[launch] DSERVER-CRASH ' "$LOG" | head -1)
-[ -z "$_crash" ] || { echo "${VERDICT}-FAIL ${NAME} the server crashed: ${_crash#\[launch\] } (verdict: ${_line:-none})"; exit 1; }
+_crash=$(probe_server_crash "$LOG") && { echo "${VERDICT}-FAIL ${NAME} the server crashed: ${_crash} (verdict: ${_line:-none})"; exit 1; }
 # START_EVIDENCE_VERDICT
 # why: a run that never met the case under test says nothing about it, so it must not read as green
 case "$_line" in

@@ -615,7 +615,11 @@ static void stop_dserver(pid_t dserver_pid, int lifetime_fd) {
     }
     fprintf(stderr, "[launch] DSERVER-EXIT pid=%d SIGKILL\n", (int)dserver_pid);
     kill(dserver_pid, SIGKILL);
-    waitpid(dserver_pid, &st, 0);
+    pid_t r;
+    while ((r = waitpid(dserver_pid, &st, 0)) < 0 && errno == EINTR)
+        ;
+    /* it may have crashed before the signal reached it */
+    report_dserver_end(dserver_pid, st, r == dserver_pid);
 }
 
 static void cleanup_prefix(void) {

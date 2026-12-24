@@ -20,6 +20,7 @@ LOG="$BD/syscall482-probe.log"
 probe_launch "$LOG" "$WAIT" "S482-SUMMARY\|FATAL signal" sudo timeout -k 5 "$WAIT" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	$([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) "$BD/launch-dynamic"
 probe_owned_kill
+probe_server_gate "$LOG" "SYSCALL482-VERDICT fail"
 L=$(grep -a "^S482-SUMMARY " "$LOG" | tail -1)
 [ -n "$L" ] || { echo "SYSCALL482-VERDICT fail n=0 bad=[no-summary] log=$LOG"; exit 1; }
 c=${L#*n=}; c=${c%% *}; b=${L#*bad=}; b=${b%% *}

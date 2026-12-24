@@ -111,6 +111,7 @@ PY
 fi
 probe_owned_kill
 kill $SWAYPID 2>/dev/null; sleep 1; kill -9 $SWAYPID 2>/dev/null; rm -rf "$RUN"
+probe_server_gate "$LOG" "$V fail mode=$MODE"
 [ -n "$color" ] || color=none
 far=${color#*;}; big=${far#*;}; far=${far%%;*}; color=${color%%;*}
 # a tiled view larger than the 400x308 buffer must be filled too: the pixel near its far corner has the same colour

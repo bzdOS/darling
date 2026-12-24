@@ -21,6 +21,7 @@ LOG="$BD/port-construct-probe.log"
 probe_launch "$LOG" "$WAIT" "PC-SUMMARY\|FATAL signal" sudo timeout -k 5 "$WAIT" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	$([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) "$BD/launch-dynamic"
 probe_owned_kill
+probe_server_gate "$LOG" "PORT-CONSTRUCT-VERDICT fail"
 L=$(grep -a "^PC-SUMMARY " "$LOG" | tail -1)
 if [ -z "$L" ]; then echo "PORT-CONSTRUCT-VERDICT fail n=0 hung=all bad=[no-summary: probe stalled or died] log=$LOG"; exit 1; fi
 c=${L#*n=}; c=${c%% *}; h=${L#*hung=}; h=${h%% *}; b=${L#*bad=}; b=${b%% *}

@@ -30,6 +30,7 @@ probe_launch "$LOG" "$WAIT" "FONTRES-DONE\|FATAL signal" sudo timeout -k 5 "$WAI
 	DARLING_INSERT_EXTRA=/usr/lib/darling-extras.dylib \
 	$([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks:private/etc "$BD/launch-dynamic"
 probe_owned_kill
+probe_server_gate "$LOG" "FONT-RESOLVE-VERDICT fail"
 L=$(grep -a "^FONTRES-R " "$LOG" | tail -1)
 if [ -z "$L" ]; then echo "$F0 [no result] log=$LOG"; exit 1; fi
 r=${L#FONTRES-R }

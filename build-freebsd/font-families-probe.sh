@@ -33,6 +33,7 @@ probe_launch "$LOG" "$WAIT" "FAMILIES-DONE\|FATAL signal\|only defined for abstr
 	$([ -n "${XDG_RUNTIME_DIR:-}" ] && echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-1} DARLING_GUEST_EXPOSE=$XDG_RUNTIME_DIR") \
 	$([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks:private/etc "$BD/launch-dynamic"
 probe_owned_kill
+probe_server_gate "$LOG" "FONT-FAMILIES-VERDICT fail"
 THREW=n; grep -qa "only defined for abstract class\|uncaught exception" "$LOG" && THREW=y
 L=$(grep -a "^FAMILIES-R " "$LOG" | tail -1)
 if [ -z "$L" ]; then

@@ -41,6 +41,7 @@ esac
 PROBE_ENV=PROBE_RUN=1; [ -n "$PROBE_TRAP_LOG" ] && PROBE_ENV=DARLING_TRAP_LOG=1
 KT=; [ -n "$PROBE_KTRACE" ] && KT="ktrace -i -t cs -f $DARLING_BUILD_DIR/$P-ktr.out"
 . "$DARLING_SRC_DIR/build-freebsd/dserver-prefix.sh"
+. "$DARLING_SRC_DIR/build-freebsd/probe-launch.sh"
 ok=0; bad=0; valid=0; i=1; th=0; st=0; STALL=${PROBE_STALL_S:-60}
 while [ $valid -lt "$N" ] && [ $i -le $((N*3)) ]; do
 	LOG=$DARLING_BUILD_DIR/$P.log
@@ -161,7 +162,8 @@ while [ $valid -lt "$N" ] && [ $i -le $((N*3)) ]; do
 		sig=$(grep -aE 'PROBE-HANG|FATAL signal|genuine SIGILL|SIGILL RE-RAISE|SIGILL-FAULT info|unfair|BAD (SEND|RECEIVE)|abort_with_payload|interrupt_enter failed' "$LOG" | head -1 | cut -c1-170)
 		# rc != 0 with no classification (no PROBE-HANG naming a role, no crash signature): UNCLASSIFIED, counted
 		# apart and in neither OK nor BAD, so a blind classifier cannot move the frequencies
-		if grep -aq '^PROBE-OK' "$LOG"; then v=OK; ok=$((ok+1))
+		if _cr=$(probe_server_crash "$LOG"); then v=BAD; bad=$((bad+1)); sig=$_cr
+		elif grep -aq '^PROBE-OK' "$LOG"; then v=OK; ok=$((ok+1))
 		elif [ "$rc" != 0 ] && [ -z "$sig" ]; then v=UNCLASSIFIED; uc=$((uc+1))
 		else v=BAD; bad=$((bad+1)); fi
 		ev=

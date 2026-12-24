@@ -18,6 +18,7 @@ fail() { echo "FAIL: $*"; rm -rf "$BD" "$TMP_SRC" "${BD2:-}" "${DARLING_OVERLAY:
 rm -rf "$BD" "$TMP_SRC"; mkdir -p "$BD" "$TMP_SRC/build-freebsd" "$TMP_SRC/tests"
 # stage the runner and its sourced helpers into temp SRC
 cp "$REAL_SRC/build-freebsd/run-fsops-probe.sh" "$TMP_SRC/build-freebsd/"
+cp "$REAL_SRC/build-freebsd/probe-launch.sh" "$TMP_SRC/build-freebsd/"
 cp "$REAL_SRC/build-freebsd/fsops-verdict-report.sh" "$TMP_SRC/build-freebsd/" 2>/dev/null || true
 cp "$REAL_SRC/build-freebsd/series-guard.sh" "$TMP_SRC/build-freebsd/" 2>/dev/null || true
 touch "$TMP_SRC/tests/fsops-probe-macho"

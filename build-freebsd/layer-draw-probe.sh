@@ -120,6 +120,7 @@ PY
 fi
 probe_owned_kill
 kill $SWAYPID 2>/dev/null; sleep 1; kill -9 $SWAYPID 2>/dev/null; rm -rf "$RUN"
+probe_server_gate "$LOG" "$V fail"
 [ -n "$result" ] || fail "no snapshot log=$LOG$gone"
 checks=$(grep -a "^LAYER-DRAW-PROBE CHECKS " "$LOG" | tail -1 | sed 's/^LAYER-DRAW-PROBE CHECKS //')
 [ "$checks" = ok ] || case $result in pass*) result="fail${result#pass}";; esac

@@ -30,6 +30,8 @@ for p in $(pgrep -x darlingserver); do
     case " $before " in *" $p "*) ;; *) sudo kill -9 "$p" 2>/dev/null ;; esac
 done
 for g in $(pgrep -f "mldr-real/mldr .*suspend-wake-probe-macho"); do sudo kill -9 "$g" 2>/dev/null; done
+. "$(dirname "$0")/probe-launch.sh"
+probe_server_gate "$LOG" "SUSPEND-WAKE-VERDICT fail"
 if grep -qa "^SUSPEND-WAKE-VERDICT" "$LOG"; then
     grep -a "^SUSPEND-WAKE-VERDICT" "$LOG" | head -1
     grep -a "^SWP-" "$LOG" | head -6 >&2

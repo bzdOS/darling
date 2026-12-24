@@ -10,6 +10,7 @@ for t in coretext-probe-macho coretext-extras-probe-macho; do
     [ -f "${SRC}/tests/$t" ] || { echo "FATAL: build it with build-coretext-probe.sh" >&2; exit 2; }
 done
 . "$(dirname "$0")/series-guard.sh"; series_guard || exit 2
+. "$(dirname "$0")/probe-launch.sh"
 tot=0; allbad=""; rc=0
 for t in coretext-probe-macho coretext-extras-probe-macho; do
     LOG="${BD}/${t}.log"
@@ -27,6 +28,7 @@ for t in coretext-probe-macho coretext-extras-probe-macho; do
         case " $before " in *" $p "*) ;; *) sudo kill -9 "$p" 2>/dev/null ;; esac
     done
     for g in $(pgrep -f "mldr-real/mldr .*${t}"); do sudo kill -9 "$g" 2>/dev/null; done
+    probe_server_gate "$LOG" "CORETEXT-VERDICT FAIL"
     pre=""; [ "$t" = coretext-extras-probe-macho ] && pre="x:"
     L=$(grep -a "^CORETEXT-VERDICT" "$LOG" | head -1)
     if [ -z "$L" ]; then

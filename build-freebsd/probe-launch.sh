@@ -10,6 +10,9 @@
 # started by any other run is never a descendant of our launcher and is never touched.
 # probe_owned_kill is safe on every exit path (normal, early break, timeout) and safe to
 # call twice or with nothing launched.
+#
+# probe_server_gate / probe_server_crash (below): every probe asks, after its run and before its verdict, whether
+# the server crashed; runners that launch on their own source this file for that too.
 probe_launch() {
 	_pl_log=$1; _pl_wait=$2; _pl_pat=$3; shift 3
 	probe_sweep_run_dirs
@@ -125,3 +128,42 @@ probe_sweep_run_dirs() {
 	done
 	echo "probe-sweep: removed $_pl_removed dir(s) older than ${_pl_maxh}h"
 }
+
+# START_SERVER_CRASH
+# probe_server_crash LOG - did the darlingserver of the run that wrote LOG crash? Asked after the run has been
+# stopped and before a verdict is printed: a verdict of a run whose server crashed is a verdict about a broken
+# server, whatever the guest printed. The launcher names the server's end once it has reaped it, so this waits for
+# that line while the server pid still exists, PROBE_CRASH_WAIT seconds at most (15).
+# Status: 0, the crash line on stdout; 1 no crash line: the server ended another way, or none was started.
+probe_server_crash() {
+	_sc_pid=$(grep -a -m1 -F '[launch] DSERVER pid=' "$1" 2>/dev/null | sed 's/.*DSERVER pid=\([0-9]*\).*/\1/')
+	[ -n "$_sc_pid" ] || return 1
+	_sc_from=0
+	_sc_until=$(($(date +%s) + ${PROBE_CRASH_WAIT:-15}))
+	while :; do
+		# the state is read before the log; a server that has just been reaped may be a moment ahead of its line
+		_sc_gone=
+		ps -p "$_sc_pid" >/dev/null 2>&1 || { _sc_gone=1; sleep 0.2; }
+		_sc_size=$(($(wc -c <"$1")))
+		# the launcher's words may follow a line the guest has not finished
+		_sc_end=$(tail -c "+$((_sc_from + 1))" "$1" | grep -a -o '\[launch\] DSERVER-.*') || :
+		_sc_crash=$(printf '%s\n' "$_sc_end" | sed -n 's/^\[launch\] \(DSERVER-CRASH .*\)/\1/p' | head -1)
+		[ -z "$_sc_crash" ] || { echo "$_sc_crash"; return 0; }
+		printf '%s\n' "$_sc_end" | grep -qE 'DSERVER-EXIT pid=[0-9]+ (status|signal=|graceful)' && return 1
+		[ -z "$_sc_gone" ] && [ "$(date +%s)" -lt "$_sc_until" ] || break
+		# only what is new is read again, with room for a line half written
+		_sc_from=$((_sc_size > 4096 ? _sc_size - 4096 : 0))
+		sleep 0.2
+	done
+	echo "probe-launch: the launcher did not say how server pid $_sc_pid ended" >&2
+	return 1
+}
+
+# probe_server_gate LOG HEAD - end the probe red, before it prints a verdict of its own, when the server of the run
+# behind LOG crashed. HEAD is the start of the probe's verdict line as the gate reads it.
+probe_server_gate() {
+	_sg_crash=$(probe_server_crash "$1") || return 0
+	echo "$2 server crashed: $_sg_crash log=$1"
+	exit 1
+}
+# END_SERVER_CRASH
