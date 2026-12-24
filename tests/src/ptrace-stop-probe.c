@@ -7,7 +7,8 @@
  *   the exception is answered, then run on. A signal the target ignores is reported too (XNU: P_LTRACED). A second
  *   attach is refused, and attaching to a process which is not there fails with ESRCH. PT_DETACH ends all of it: it
  *   fails with EPERM on a process which is not traced and with EBUSY for one who is not the tracer; after it the
- *   signals are no longer reported, and the same debugger or another one can attach.
+ *   signals are no longer reported, and the same debugger or another one can attach. A debugger which exits without
+ *   detaching takes its target with it: SIGKILL (XNU: proc_exit).
  * INTERFACE: no arguments. One line per case, then one verdict line, exit 0 or 3:
  *   PROBE-OK ptrace-stop: all cases
  *   PROBE-FAIL ptrace-stop: <n> of <m> cases: <case>: <what happened>; ...
@@ -378,6 +379,31 @@ static void detach_and_attach_again(struct shared* shared, pid_t child, mach_por
 }
 /* END_DETACH */
 
+/* START_DEBUGGER_EXITS */
+static void debugger_exits(struct shared* shared) {
+	char what[96];
+	const char* wrong;
+	int status = 0;
+
+	const pid_t child = start_target(shared);
+	if (child < 0) {
+		report("debugger-exit-kills", "no child to attach to");
+		return;
+	}
+	wrong = other_debugger(shared, child, 0);
+	const int gone = wrong == NULL && ended(child, WAIT_MS, &status);
+	if (wrong == NULL && !gone) {
+		wrong = "the target outlives its debugger";
+	} else if (gone && (!WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL)) {
+		snprintf(what, sizeof(what), "the target ends with status 0x%x", status);
+		wrong = what;
+	}
+	if (!gone)
+		end_child(child);
+	report("debugger-exit-kills", wrong);
+}
+/* END_DEBUGGER_EXITS */
+
 /* START_ATTACH_STOPS */
 static void attach_stops(struct shared* shared) {
 	union received message;
@@ -449,6 +475,7 @@ int main(void) {
 
 	attach_missing();
 	attach_stops(shared);
+	debugger_exits(shared);
 
 	if (failed == 0) {
 		printf("PROBE-OK " NAME ": all cases\n");
