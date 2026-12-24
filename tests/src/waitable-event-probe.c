@@ -330,10 +330,12 @@ static void on_signal(int sig) { (void)sig; handled++; }
  * the target in its handler for good, on XNU too, and the wait under test never runs */
 static void *storm(void *arg)
 {
-	sig_atomic_t sent = handled;
+	/* counted here: the handler may have run before pthread_kill returns */
+	const sig_atomic_t before = handled;
+	sig_atomic_t sent = 0;
 	while (storming) {
-		if (handled >= sent && pthread_kill(storm_target, SIGUSR1) == 0)
-			sent = handled + 1;
+		if (handled - before >= sent && pthread_kill(storm_target, SIGUSR1) == 0)
+			sent++;
 		usleep(1000);
 	}
 	return arg;
