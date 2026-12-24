@@ -1022,8 +1022,9 @@ mldr_deliver_guest_signal(void *uctx, int sa_onstack,
             sp = h->g_sp + h->g_size;
         }
 
-        size_t xlen = (uc->uc_mcontext.mc_flags & _MC_HASFPXSTATE)
-                          ? (size_t)uc->uc_mcontext.mc_xfpustate_len : 0;
+        /* These frames move on to the application's alternate stack, which may be
+         * the 8 KB minimum: no more of the extended state than the handler sees. */
+        size_t xlen = mldr_fpstate_xsave_len(uc);
         uintptr_t xsave = sp = (sp - xlen) & ~(uintptr_t)63;
         uintptr_t copy = sp = (sp - len) & ~(uintptr_t)15;
         sp = (sp - sizeof(struct mldr_guest_frame)) & ~(uintptr_t)15;
@@ -1040,6 +1041,7 @@ mldr_deliver_guest_signal(void *uctx, int sa_onstack,
         if (xlen != 0) {
             memcpy((void *)xsave, (const void *)uc->uc_mcontext.mc_xfpustate, xlen);
             f->uc.uc_mcontext.mc_xfpustate = xsave;
+            f->uc.uc_mcontext.mc_xfpustate_len = xlen;
         }
         memcpy((void *)copy, data, len);
         f->fn = fn;

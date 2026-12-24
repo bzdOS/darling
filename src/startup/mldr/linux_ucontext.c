@@ -230,6 +230,19 @@ mldr_fpstate_image_features(size_t end)
     return features;
 }
 
+/* The part of the XSAVE area the image reads and writes: what delivery has to set
+ * aside. sigreturn(2) keeps the thread's own data for a component that does not fit. */
+size_t
+mldr_fpstate_xsave_len(const ucontext_t *native)
+{
+    const mcontext_t *mc = &native->uc_mcontext;
+    if (!(mc->mc_flags & _MC_HASFPXSTATE))
+        return 0;
+    size_t end = mldr_fpstate_image_end(mc);
+    return end > LINUX_FXSAVE_SIZE ? end - LINUX_FXSAVE_SIZE
+                                   : (size_t)mc->mc_xfpustate_len;
+}
+
 size_t
 mldr_fpstate_image_size(const ucontext_t *native)
 {

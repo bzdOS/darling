@@ -253,6 +253,7 @@ void mldr_ucontext_linux_to_freebsd(const struct linux_ucontext_compat *in,
  *             the image was made from.
  * sideEffects: none beyond *image and the FPU state of *native.
  */
+size_t mldr_fpstate_xsave_len(const ucontext_t *native);
 size_t mldr_fpstate_image_size(const ucontext_t *native);
 void mldr_fpstate_freebsd_to_linux(const ucontext_t *native, void *image);
 void mldr_fpstate_linux_to_freebsd(const void *image, ucontext_t *native);
