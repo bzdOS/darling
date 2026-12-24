@@ -1,0 +1,56 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/sigexc.h b/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/sigexc.h
+--- a/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/sigexc.h
++++ b/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/sigexc.h
+@@ -62,6 +62,7 @@
+ 	uint64_t frame;
+ 	uint64_t outer;
+ 	uint64_t inner; // what enter left in record->inner_frame, 0 if nothing
++	uint64_t generation; // process generation at enter; a fork child does not match the parent's
+ 	struct sigexc_thread_stack* record;
+ };
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -36,6 +36,8 @@
+ 
+ void darling_sigexc_uninstall(void);
+ void sigrt_handler(int signum, struct linux_siginfo* info, struct linux_ucontext* ctxt);
++// process generation: grows in sigexc_fork_child, compared in sigexc_interrupt_exit
++static uint64_t sigexc_generation = 1;
+ 
+ #define SIGEXC_STACK_SIZE (48ULL * 1024ULL)
+ 
+@@ -192,6 +194,8 @@
+ 		record->app_size = 0;
+ 		record->inner_frame = 0;
+ 	}
++	// the child is a new process on the server: the parent's interrupt levels are not its
++	sigexc_generation++;
+ }
+ // END_SIGEXC_THREAD_STACK
+ 
+@@ -272,6 +276,7 @@
+ 	struct linux_stack stack;
+ 
+ 	sigexc_interrupt_frame(interrupt, linux_signum, ctxt, frame, &stack);
++	interrupt->generation = sigexc_generation;
+ 	return dserver_rpc_interrupt_enter(interrupt->frame, (uint64_t)(uintptr_t)stack.ss_sp, stack.ss_size);
+ }
+ 
+@@ -281,6 +286,15 @@
+ 	// signal must not name a frame below ours
+ 	if (interrupt->inner != 0)
+ 		interrupt->record->inner_frame = interrupt->inner;
++
++	// a fork child returns from the parent's handler: its thread is new on the server,
++	// the enter level belongs to the parent and names no record of it - do not send the exit,
++	// answer 0 and clear the inner frame so nothing stale remains
++	if (interrupt->generation != sigexc_generation) {
++		if (interrupt->record != NULL)
++			interrupt->record->inner_frame = 0;
++		return 0;
++	}
+ 
+ 	const int status = dserver_rpc_interrupt_exit(interrupt->frame);
+ 

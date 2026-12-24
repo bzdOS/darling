@@ -50,6 +50,7 @@ static volatile sig_atomic_t armed;
 static sigjmp_buf env;
 static char alt_stack[ALT_SIZE];
 static int iterations = 500;
+static int fork_pipe[2];
 static int pipe_fd[2];
 
 /* the process may not survive what made it fail: the verdict is written where the failure is seen */
@@ -355,6 +356,12 @@ static void on_fork(int signo) {
 	(void)signo;
 	forked = fork();
 	++handled;
+	if (forked == 0) {
+		// child: redirect fd 2 to the pipe so the parent sees what the handler writes on exit
+		dup2(fork_pipe[1], 2);
+		close(fork_pipe[0]);
+		close(fork_pipe[1]);
+	}
 }
 
 static void case_fork(void) {
@@ -367,12 +374,26 @@ static void case_fork(void) {
 		next_iteration(i);
 		fill(mark, sizeof(mark), i);
 		forked = -2;
+		if (pipe(fork_pipe) < 0)
+			fail_now("fork pipe", errno);
 		ask(SIGUSR1, 0, -1, NULL);
 		wait_handled(before);
 		check(mark, sizeof(mark), i);
 		if (forked == 0) {
 			_exit(0);
 		}
+		// parent: the child wrote to fd 2 (the pipe) on interrupt_exit; any such line fails the probe
+		close(fork_pipe[1]);
+		{
+			char buf[256];
+			ssize_t n;
+			while ((n = read(fork_pipe[0], buf, sizeof(buf) - 1)) > 0) {
+				buf[n] = '\0';
+				if (strstr(buf, "interrupt_exit") != NULL)
+					fail_now("child sent interrupt_exit after fork", 0);
+			}
+		}
+		close(fork_pipe[0]);
 		if (forked < 0) {
 			fail_now("fork in a handler", errno);
 		}
