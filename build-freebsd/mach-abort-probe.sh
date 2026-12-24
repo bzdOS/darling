@@ -20,9 +20,10 @@
 #      only decode. Reported as "not family D" explicitly -- a run that dies
 #      this way cannot reproduce family D, whatever else it proves.
 # Both branches add what neither side can print at the moment: the decoded
-# chain, and the migprobe recv-fail recency window ([migprobe] lines come from
-# darlingserver, a different process the guest cannot see -- the tie is a
-# log-line window, stated as such, not a causal claim).
+# chain, and the Mach receives that failed in darlingserver. The server records
+# them in its diagnostic ring (DSERVER_DIAG_RING), decoded beside the run log as
+# <log>-diag-ring.log; the ring carries no tie to lines of the run log, so the
+# block states the whole run and claims nothing about the moment of death.
 # The run itself must have DYLD_PRINT_SEGMENTS=1 (dyld: Mapping lines feed the
 # decoders) and, for kill-based deaths, MLDR_ABORT_TRACE=1. Env: DARLING_SRC_DIR,
 # DARLING_OVERLAY required; CHROME_APP optional (enables
@@ -52,12 +53,16 @@ HDR=$(sed -n "${N}p" "$L")
 LO=$((N - 80)); [ "$LO" -lt 1 ] && LO=1
 REASON=$(sed -n "${LO},${N}p" "$L" | awk -v lo="$LO" '/ABORT-MARKER:|failed \(internally\)/ {printf "  L%d %s\n", NR + lo - 1, $0}')
 
-# migprobe recv-fail window before the death (server-side lines; see header).
-WLO=$((N - 400)); [ "$WLO" -lt 1 ] && WLO=1
-MIG=$(sed -n "${WLO},${N}p" "$L" | awk -v lo="$WLO" '/\[migprobe\] recv-fail/ {n++; last=NR + lo - 1; line=$0}
-	END {if (n) {printf "  window=L%d..L%d count=%d last=L%d %s\n", lo, lo + NR - 1, n, last, line}
-	     else printf "  window=L%d..L%d count=0 (no [migprobe] recv-fail line in the window)\n", lo, lo + NR - 1}')
-MIGTOT=$(grep -c '\[migprobe\] recv-fail' "$L" || true)
+# Failed Mach receives of the whole run (server-side records; see header). A poll
+# that found nothing (mr=0x10004003) is counted apart: it is most of them.
+RING="${L%.log}-diag-ring.log"
+if [ -r "$RING" ]; then
+	MIG=$(awk '/\[migprobe\] recv-fail/ {all++; if ($0 ~ /mr=0x10004003 /) next; last[++n % 5] = $0}
+		END {printf "  recv-fail total=%d empty-poll=%d other=%d\n", all, all - n, n
+		     for (i = (n > 5 ? n - 4 : 1); i <= n; i++) print "  " last[i % 5]}' "$RING")
+else
+	MIG="  no decoded ring $RING: the run needs DSERVER_DIAG_RING set"
+fi
 
 # ABORT-TRACE lines (only present when the run had MLDR_ABORT_TRACE=1 and the
 # death went through kill -- a ud2 death never reaches the kill trap).
@@ -103,9 +108,8 @@ log $L
 death L$N $HDR
 reason (guest raw-write, fd 2, see header):
 ${REASON:-  none in L${LO}..L${N} -- aborting module printed nothing (or an old dylib: ___simple_printf to fd 1, which family D runs lost)}
-migprobe recv-fail before death (server-side lines, window is a log-line tie, not causal):
+server recv-fail records of the run (diagnostic ring; not tied to the moment of death):
 $MIG
-  whole-log recv-fail total=$MIGTOT
 abort-trace (kill-based deaths only; needs MLDR_ABORT_TRACE=1 in the run):
 ${ATR:-  none (run without MLDR_ABORT_TRACE, or the death was a ud2 FATAL that never called kill)}
 wrapper:

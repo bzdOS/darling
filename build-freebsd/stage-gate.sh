@@ -112,6 +112,15 @@ python3 "$_FGHERE/guest-stdout-check.py" "$_DSRCD" || { echo "STAGECHK FAIL gues
 # "is it set" turns the switch on.
 { python3 "$_FGHERE/env-switch-check.py" --selftest && python3 "$_FGHERE/env-switch-check.py" "$_DSRCD"; } || { echo "STAGECHK FAIL env-switch=FAIL"; stage_fail; }
 # END_ENV_SWITCHES
+# START_SERVER_QUIET
+# Contract: the Mach code of the server writes to no descriptor of its own accord: a write there runs on the server's
+# only thread for every message. What is worth keeping goes to the diagnostic ring (DSERVER_DIAG_RING).
+_sq=0
+grep -rnE '(^|[^A-Za-z0-9_])(write|dprintf)[[:space:]]*\([[:space:]]*(1|2|STDOUT_FILENO|STDERR_FILENO)[[:space:]]*,|(^|[^A-Za-z0-9_])stderr([^A-Za-z0-9_]|$)' \
+	--include='*.c' "$_DSRCD/src/external/darlingserver/duct-tape" || _sq=$?
+# grep leaves 1 when it read the sources and found nothing; a tree it could not read is not a pass
+if [ "$_sq" = 1 ]; then echo "SERVER-QUIET pass"; else echo "STAGECHK FAIL server-quiet=FAIL"; stage_fail; fi
+# END_SERVER_QUIET
 # START_WRAPPER_NAMES
 # Contract: an *Extras wrapper adds to its framework and never stands in front of it: a name of a framework built
 # from its sources that the wrapper still defines is what the application gets instead of the framework.

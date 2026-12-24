@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Decode darlingserver's DIAG ring (dserver-diag-ring.bin, see DSERVER_DIAG_RING in
 # darlingserver-resume-pending-wakeup.patch and darlingserver-diag-ring-sigexc-events.patch) into text,
-# oldest entry first.
+# oldest entry first. A Mach receive (kind 2) comes out as a "[migprobe] recv-fail" or "[migprobe] deliver" line.
 # Usage: diag-ring-decode.py <ring.bin> > <run>-diag-ring.log
 #        diag-ring-decode.py --hang-class <ring.bin>   one HANG-CLASS line per thread (livelock kind A/B):
 #   saved_reply=yes when the thread's last client-pushed reply save (kind 4) has no later re-send (kind 3),
@@ -10,7 +10,7 @@
 import struct
 import sys
 
-KINDS = {0: "resume-scheduled", 1: "resume-EARLY", 3: "saved-reply-resent", 4: "reply-saved",
+KINDS = {0: "resume-scheduled", 1: "resume-EARLY", 2: "mach-receive", 3: "saved-reply-resent", 4: "reply-saved",
          5: "signal", 8: "call", 9: "reply-outbox",
          10: "suspend-nosignal", 11: "reply-held", 12: "held-released", 13: "nosig-refused", 14: "signal-resent", 15: "checkin-trace"}
 
@@ -76,7 +76,21 @@ for i in range(first, nxt):
         last[tid] = "%s=%d@%s" % (KINDS[kind], n, t)
     if hang or counts:
         continue
-    if kind == 1:
+    if kind == 2:
+        # Mach receive (duct-tape mach_msg.c): bit 31 of n marks a failed receive
+        addr = ret & 0xFFFFFFFFFFFF
+        if n & 0x80000000:
+            out.write("%s DIAG mach-receive tid=%d nstid=%d [migprobe] recv-fail mr=0x%x addr=0x%x\n"
+                      % (t, tid, nstid, n & 0x7FFFFFFF, addr))
+        else:
+            packed = ret >> 48
+            bits = (packed & 0x1F) | ((packed >> 5) & 0x1F) << 8 | ((packed >> 10) & 0x1F) << 16 | (packed >> 15) << 31
+            msg_id = n >> 32
+            if msg_id & 0x80000000:
+                msg_id -= 1 << 32
+            out.write("%s DIAG mach-receive tid=%d nstid=%d [migprobe] deliver id=%d addr=0x%x size=%u bits=0x%x\n"
+                      % (t, tid, nstid, msg_id, addr, n & 0x7FFFFFFF, bits))
+    elif kind == 1:
         out.write("%s DIAG resume tid=%d nstid=%d EARLY-not-suspended caller-tid=%d ret=0x%x\n"
                   % (t, tid, nstid, struct.unpack("<q", struct.pack("<Q", n))[0], ret))
     elif kind == 0:
@@ -171,4 +185,4 @@ if counts or hang:
     out.write("OUTBOX partial_sends=%d eagain=%d waiting_for_epollout=%d epollout_seen=%d last=%s%s\n"
               % (len(part), eagain, waits, wakes, lastk, " STALLED-ON-EPOLLOUT" if lastk == (5, 1) else ""))
 if counts:
-    out.write("RING-COUNTS recorded=%d shown=%d %s\n" % (nxt, count, " ".join("k%d=%d" % (k, kc.get(k, 0)) for k in (0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15))))
+    out.write("RING-COUNTS recorded=%d shown=%d %s\n" % (nxt, count, " ".join("k%d=%d" % (k, kc.get(k, 0)) for k in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15))))
