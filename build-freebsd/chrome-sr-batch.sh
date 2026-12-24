@@ -134,6 +134,14 @@ if [ "${SEAT_INPUT:-0}" = 1 ]; then
 fi
 : "${CHROME_APP:?host path of the .app bundle}"; export CHROME_APP
 export DARLING_GUEST_DEV=${DARLING_GUEST_DEV-null:zero:urandom} DARLING_GUEST_EXPOSE=$XR DARLING_GUEST_MKDIR=/wlprofile DARLING_GUEST_COPY="$RUN/page.html=/wlpage/page.html${CHROME_SR_COPY:+:$CHROME_SR_COPY}"
+# a startup trace (--trace-startup=... in CHROME_EXTRA_ARGS) goes to the one directory that outlives the guest root
+STARTUP_TRACE=
+case " $CHROME_EXTRA_ARGS " in
+*" --trace-startup-file="*) ;;
+*" --trace-startup="*)
+	STARTUP_TRACE=$XR/startup-trace.json
+	CHROME_EXTRA_ARGS="$CHROME_EXTRA_ARGS --trace-startup-format=json --trace-startup-file=$STARTUP_TRACE" ;;
+esac
 export CHROME_ARGS="--no-sandbox --user-data-dir=/wlprofile --disable-gpu --no-first-run --no-default-browser-check --disable-background-networking --disable-component-update --disable-sync --disable-breakpad --disable-crash-reporter ${CHROME_EXTRA_ARGS} file:///wlpage/page.html"
 export CHROME_LOG_PREFIX=chrome-sr
 . "$DARLING_SRC_DIR/build-freebsd/tmp-run-sweep.sh"
@@ -175,6 +183,13 @@ while [ $valid -lt "$N" ] && [ $i -le $((2*N)) ]; do
 	sh "$DARLING_SRC_DIR/build-freebsd/chrome-wl-run.sh" "$S" "$T" DARLING_KEEP_LOCAL=1 DARLING_SR_RUN=1 $CHROME_SR_EXTRA > "$DARLING_BUILD_DIR/chrome-sr-$S-runwrap.log" 2>&1
 	_WRAP_START=$(sed -n 's/^WRAPPER_START=\([0-9][0-9]*\).*/\1/p' "$L" 2>/dev/null | head -1)
 	# END_RUN_WRAP_LOG
+	if [ -n "$STARTUP_TRACE" ]; then
+		if mv -f "$STARTUP_TRACE" "$DARLING_BUILD_DIR/chrome-sr-$S-startup-trace.json" 2>/dev/null; then
+			echo "STARTUP-TRACE run=$S file=$DARLING_BUILD_DIR/chrome-sr-$S-startup-trace.json"
+		else
+			echo "STARTUP-TRACE run=$S missing: the browser did not live to the end of --trace-startup-duration"
+		fi
+	fi
 	kill $SNAPPID 2>/dev/null; wait $SNAPPID 2>/dev/null; rm -f "$PNG.part"
 	# START_LOADED_DYLIB_LOG
 	# Record the verified loaded-dylib md5 as the first line of the run's internal log.
