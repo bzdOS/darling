@@ -267,6 +267,18 @@ static void group_time(void) {
 	/* what a two-argument caller leaves as the third */
 	errno = 0;
 	refused(syscall(SYS_gettimeofday, &tv, NULL, (void*)1), EFAULT, "gettimeofday of an unwritable mach time");
+	errno = 0;
+	refused(syscall(SYS_gettimeofday, (void*)1, NULL, NULL), EFAULT, "gettimeofday of an unwritable date");
+	errno = 0;
+	refused(syscall(SYS_gettimeofday, NULL, (void*)1, NULL), EFAULT, "gettimeofday of an unwritable time zone");
+
+	/* with both of the last two asked for, the mach time still arrives and is still checked */
+	struct timezone zone;
+	mach = 0;
+	got = syscall(SYS_gettimeofday, &tv, &zone, &mach);
+	check(got == 0 && mach >= after, "gettimeofday with a time zone and a mach time", (long)mach);
+	errno = 0;
+	refused(syscall(SYS_gettimeofday, &tv, &zone, (void*)1), EFAULT, "gettimeofday of a mach time unwritable after a time zone");
 }
 /* END_GROUP_TIME */
 
