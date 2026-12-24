@@ -5,22 +5,17 @@
  * (class_addMethod does not replace). The classes carry no room for new ivars, so every stored value is an associated object
  * on the receiver.
  *   NSWindow: -setTitlebarAppearsTransparent: -setAnimationBehavior: -addTitlebarAccessoryViewController: (retained, kept in an
- *     array) -convertPointFromScreen: (through -convertRectFromScreen: when the window answers it, else point - frame.origin)
+ *     array)
  *   NSTitlebarAccessoryViewController: -setFullScreenMinHeight: -setHidden: -setLayoutAttribute: (stored)
  *   +[NSEvent pressedMouseButtons] = 0 (no button held)
  *   -[NSApplication isFullKeyboardAccessEnabled] = NO (on the class, so the Chrome subclass inherits it)
  *   +[NSImage imageWithSystemSymbolName:accessibilityDescription:] = nil (no SF Symbols)
  *   +[NSAccessibilityRemoteUIElement remoteTokenForLocalUIElement:] = empty NSData (skipped when AppKit has no such class)
- * x86_64 ABI: an NSPoint (two doubles) is returned in xmm0/xmm1, hence a struct of two doubles as the C return type; an NSRect
- * (four doubles) is returned in memory, hence objc_msgSend_stret. */
+ */
 /* START_APPKIT_WINDOW_FILL */
 #include "../objc-proto.h"
-struct ak_point { double x, y; };
-struct ak_rect { double x, y, w, h; };
 extern Class object_getClass(id obj);
 extern unsigned char class_addMethod(Class cls, SEL name, IMP imp, const char *types);
-extern unsigned char class_respondsToSelector(Class cls, SEL sel);
-extern void objc_msgSend_stret(void *, id, SEL, ...);
 extern void objc_setAssociatedObject(id object, const void *key, id value, unsigned long policy);
 extern id objc_getAssociatedObject(id object, const void *key);
 struct mach_header;
@@ -60,22 +55,6 @@ static void win_add_accessory(id self, SEL cmd, id vc)
     if (arr && vc)
         MSG(void, id, SEL, id)(arr, sel_registerName("addObject:"), vc);   /* the array retains the controller */
 }
-static struct ak_point win_convert_point_from_screen(id self, SEL cmd, struct ak_point p)
-{
-    struct ak_point r;
-    struct ak_rect in, out;
-    (void)cmd;
-    in.x = p.x; in.y = p.y; in.w = 0; in.h = 0;
-    if (class_respondsToSelector(object_getClass(self), sel_registerName("convertRectFromScreen:"))) {
-        objc_msgSend_stret(&out, self, sel_registerName("convertRectFromScreen:"), in);
-        r.x = out.x; r.y = out.y;
-    } else {
-        objc_msgSend_stret(&out, self, sel_registerName("frame"));
-        r.x = p.x - out.x; r.y = p.y - out.y;
-    }
-    return r;
-}
-
 static void tb_set_minheight(id self, SEL cmd, double v) { (void)cmd; keep_double(self, &key_minheight, v); }
 static void tb_set_hidden(id self, SEL cmd, signed char f) { (void)cmd; keep_bool(self, &key_hidden, f); }
 static void tb_set_layout(id self, SEL cmd, long v) { (void)cmd; keep_long(self, &key_layout, v); }
@@ -134,7 +113,6 @@ static void try_add(void)
     class_addMethod(win, sel_registerName("setTitlebarAppearsTransparent:"), (IMP)win_set_transparent, "v20@0:8c16");
     class_addMethod(win, sel_registerName("setAnimationBehavior:"), (IMP)win_set_animation, "v24@0:8q16");
     class_addMethod(win, sel_registerName("addTitlebarAccessoryViewController:"), (IMP)win_add_accessory, "v24@0:8@16");
-    class_addMethod(win, sel_registerName("convertPointFromScreen:"), (IMP)win_convert_point_from_screen, "{CGPoint=dd}32@0:8{CGPoint=dd}16");
     class_addMethod(tb, sel_registerName("setFullScreenMinHeight:"), (IMP)tb_set_minheight, "v24@0:8d16");
     class_addMethod(tb, sel_registerName("setHidden:"), (IMP)tb_set_hidden, "v20@0:8c16");
     class_addMethod(tb, sel_registerName("setLayoutAttribute:"), (IMP)tb_set_layout, "v24@0:8q16");

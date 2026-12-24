@@ -1,9 +1,9 @@
 /* AppKitExtras behaviour: the NSScreen API that Chromium asks for and this AppKit does not implement
  * (each came back through the forward handler as OBJC-FWD-MISS and a zero, which for a CGFloat reply
- * is the wrong value: a backing scale of 0 divides by zero in the display code).
+ * is the wrong value: a refresh interval of 0 divides by zero in the display code).
  *
  * Added to NSScreen once AppKit is mapped (add-image retry as in workspace.c); existing methods are not replaced:
- *   backingScaleFactor 1.0, maximumFramesPerSecond 60, minimumRefreshInterval 1/60,
+ *   maximumFramesPerSecond 60, minimumRefreshInterval 1/60,
  *   maximumExtendedDynamicRangeColorComponentValue 1.0, maximumPotentialExtendedDynamicRangeColorComponentValue 1.0
  *   (no HiDPI, no EDR: SDR display at 60 Hz), colorSpace (sRGB), localizedName ("Built-in Display").
  *
@@ -12,8 +12,7 @@
  *   are unchanged (the stock one builds new objects on every call); +mainScreen is screens[0];
  *   -[NSWindow screen] is the cached screen whose frame intersects the window frame (else screens[0]);
  *   -[NSScreen deviceDescription] has NSScreenNumber (the CGDirectDisplayID, = index+1 as CGMainDisplayID gives for
- *   screens[0] = 1), NSDeviceSize, NSDeviceResolution 72x72, NSDeviceIsScreen YES;
- *   -[NSWindow backingScaleFactor] is the screen's (1.0). */
+ *   screens[0] = 1), NSDeviceSize, NSDeviceResolution 72x72, NSDeviceIsScreen YES. */
 #include "../objc-proto.h"
 #include "probe-print.h"
 extern unsigned char class_addMethod(Class cls, SEL name, IMP imp, const char *types);
@@ -165,12 +164,6 @@ static id device_description(id self, SEL cmd)
     return d;
 }
 
-static double window_backing_scale(id self, SEL cmd)
-{
-    id sc = MSG(id, id, SEL)(self, S("screen"));
-    (void)cmd;
-    return sc ? MSG(double, id, SEL)(sc, S("backingScaleFactor")) : 1.0;
-}
 static int done;
 
 static void try_add(void)
@@ -181,7 +174,6 @@ static void try_add(void)
     c = objc_getClass("NSScreen");
     if (!c)
         return;
-    class_addMethod(c, sel_registerName("backingScaleFactor"), (IMP)one, "d16@0:8");
     class_addMethod(c, sel_registerName("maximumExtendedDynamicRangeColorComponentValue"), (IMP)one, "d16@0:8");
     class_addMethod(c, sel_registerName("maximumPotentialExtendedDynamicRangeColorComponentValue"), (IMP)one, "d16@0:8");
     class_addMethod(c, sel_registerName("minimumRefreshInterval"), (IMP)refresh_interval, "d16@0:8");
@@ -196,7 +188,6 @@ static void try_add(void)
         class_replaceMethod(meta, sel_registerName("mainScreen"), (IMP)main_screen, "@16@0:8");
         class_replaceMethod(c, sel_registerName("deviceDescription"), (IMP)device_description, "@16@0:8");
         class_replaceMethod(w, sel_registerName("screen"), (IMP)window_screen, "@16@0:8");
-        class_replaceMethod(w, sel_registerName("backingScaleFactor"), (IMP)window_backing_scale, "d16@0:8");
     }
     done = 1;
 }
