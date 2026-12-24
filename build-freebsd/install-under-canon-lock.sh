@@ -31,7 +31,8 @@ install_canon_locked() {
     fi
     echo "INSTALL-LOCK-HELD $(date -u +%Y-%m-%dT%H:%M:%SZ) lock=$_icl_lock pid=$$"
     if ! mkdir -p "$_icl_dir" 2>/dev/null; then
-        if ! su -m root -c "mkdir -p '$_icl_dir'"; then
+        # sudo, not su: su asks this user for root's password
+        if ! sudo mkdir -p "$_icl_dir"; then
             echo "FATAL: could not create $_icl_dir" >&2
             exec 9>&-
             return 1
@@ -40,7 +41,7 @@ install_canon_locked() {
     if install -m "$_icl_mode" "$_icl_src" "$_icl_dst" 2>/dev/null; then
         _icl_via=user
         _icl_rc=0
-    elif su -m root -c "install -m '$_icl_mode' '$_icl_src' '$_icl_dst'"; then
+    elif sudo install -m "$_icl_mode" "$_icl_src" "$_icl_dst"; then
         _icl_via=root
         _icl_rc=0
     else
