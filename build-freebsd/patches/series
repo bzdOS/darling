@@ -1015,3 +1015,6 @@ xnu xnu-emulation-thread-cancel.patch
 # xnu-emulation-psynch-errors.patch: an error of the nine psynch calls reaches errno, the bits of a condition wait
 # included. Goes with darlingserver-psynch-errors.patch. Checked by psynch-timeout-probe.
 xnu xnu-emulation-psynch-errors.patch
+# darlingserver-psynch-errors.patch: the error of a psynch wait is sent as XNU has it. Goes with
+# xnu-emulation-psynch-errors.patch. Checked by psynch-timeout-probe.
+darlingserver darlingserver-psynch-errors.patch

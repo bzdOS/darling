@@ -1,0 +1,14 @@
+--- a/src/thread.cpp
++++ b/src/thread.cpp
+@@ -1281,10 +1281,7 @@
+ 			throw std::runtime_error("Attempt to return from syscall on thread with no active syscall");
+ 		}
+ 		if (call->isBSDTrap()) {
+-			// guest psynch wrappers test for -LINUX_EINTR (-4); a positive 4 would be taken as success
+-			if (resultCode == EINTR) {
+-				resultCode = -EINTR;
+-			}
++			// a positive code is an XNU errno, bits of the psynch code included; the guest makes an errno of it as it is
+ 			call->sendBSDReply(resultCode, currentThreadVar->_bsdReturnValue);
+ 		} else {
+ 			call->sendBasicReply(resultCode);
