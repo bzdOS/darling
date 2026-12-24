@@ -1,0 +1,174 @@
+diff -ru a/duct-tape/include/darlingserver/duct-tape.h b/duct-tape/include/darlingserver/duct-tape.h
+--- a/duct-tape/include/darlingserver/duct-tape.h	2026-12-24 15:32:40.685469882 +0300
++++ b/duct-tape/include/darlingserver/duct-tape.h	2026-12-24 15:32:40.689090336 +0300
+@@ -99,8 +99,11 @@
+ void dtape_task_uidgid(dtape_task_t* task, int new_uid, int new_gid, int* old_uid, int* old_gid);
+ void dtape_task_retain(dtape_task_t* task);
+ void dtape_task_release(dtape_task_t* task);
++// ends the waits for what only this task could have told
+ void dtape_task_dying(dtape_task_t* task);
+ void dtape_task_set_dyld_info(dtape_task_t* task, uint64_t address, uint64_t length);
++// gives a forked child the dyld info of its parent, whose memory it has; nothing while the parent told none
++void dtape_task_inherit_dyld_info(dtape_task_t* task, dtape_task_t* parent);
+ void dtape_task_set_sigexc_enabled(dtape_task_t* task, bool enabled);
+ bool dtape_task_try_resume(dtape_task_t* task);
+ bool dtape_task_is_stopped(dtape_task_t* task);
+diff -ru a/duct-tape/internal-include/darlingserver/duct-tape/task.h b/duct-tape/internal-include/darlingserver/duct-tape/task.h
+--- a/duct-tape/internal-include/darlingserver/duct-tape/task.h	2026-12-24 15:32:40.685406248 +0300
++++ b/duct-tape/internal-include/darlingserver/duct-tape/task.h	2026-12-24 15:32:40.689020538 +0300
+@@ -21,6 +21,7 @@
+ 	void* p_pthhash;
+ 	uint64_t dyld_info_addr;
+ 	uint64_t dyld_info_length;
++	bool dyld_info_dying; // the task ends: an address it has not told by now never comes
+ 	dtape_mutex_t dyld_info_lock;
+ 	dtape_condvar_t dyld_info_condvar;
+ 	struct proc_ident p_ident;
+diff -ru a/duct-tape/src/task.c b/duct-tape/src/task.c
+--- a/duct-tape/src/task.c	2026-12-24 15:32:40.685294793 +0300
++++ b/duct-tape/src/task.c	2026-12-24 15:32:40.688926214 +0300
+@@ -72,6 +72,7 @@
+ 	task->has_sigexc = false;
+ 	task->dyld_info_addr = 0;
+ 	task->dyld_info_length = 0;
++	task->dyld_info_dying = false;
+ 	task->p_ident.eid = dtape_hooks->task_eternal_id(context);
+ 	dtape_mutex_init(&task->dyld_info_lock);
+ 	dtape_condvar_init(&task->dyld_info_condvar);
+@@ -193,7 +194,11 @@
+ };
+ 
+ void dtape_task_dying(dtape_task_t* task) {
+-	// nothing for now
++	// may run on a thread of the server without a microthread; dtape_mutex_lock() has a mode for it
++	dtape_mutex_lock(&task->dyld_info_lock);
++	task->dyld_info_dying = true;
++	dtape_mutex_unlock(&task->dyld_info_lock);
++	dtape_condvar_signal(&task->dyld_info_condvar, SIZE_MAX);
+ };
+ 
+ void dtape_task_set_dyld_info(dtape_task_t* task, uint64_t address, uint64_t length) {
+@@ -205,6 +210,17 @@
+ 	dtape_condvar_signal(&task->dyld_info_condvar, SIZE_MAX);
+ };
+ 
++void dtape_task_inherit_dyld_info(dtape_task_t* task, dtape_task_t* parent) {
++	dtape_mutex_lock(&parent->dyld_info_lock);
++	uint64_t address = parent->dyld_info_addr;
++	uint64_t length = parent->dyld_info_length;
++	dtape_mutex_unlock(&parent->dyld_info_lock);
++
++	if (address != 0 || length != 0) {
++		dtape_task_set_dyld_info(task, address, length);
++	}
++};
++
+ void dtape_task_set_sigexc_enabled(dtape_task_t* task, bool enabled) {
+ 	// FIXME: we should probably have a lock for this
+ 	task->has_sigexc = enabled;
+@@ -490,18 +506,25 @@
+ 
+ 			// DARLING:
+ 			// This call may block, waiting for Darling to provide this information
+-			// shortly after startup.
++			// shortly after startup. A task that ends before that never will: its waiters are told so.
+ 
+ 			dtape_log_debug("going to read dyld info for task %p (%d)", task, task->saved_pid);
+ 
+ 			dtape_mutex_lock(&task->dyld_info_lock);
+ 
+-			while (task->dyld_info_addr == 0 && task->dyld_info_length == 0) {
++			while (task->dyld_info_addr == 0 && task->dyld_info_length == 0 && !task->dyld_info_dying) {
+ 				dtape_log_debug("going to wait for dyld info for task %p (%d)", task, task->saved_pid);
+ 				dtape_condvar_wait(&task->dyld_info_condvar, &task->dyld_info_lock);
+ 				dtape_log_debug("awoken from dyld info wait for task %p (%d)", task, task->saved_pid);
+ 			}
+ 
++			if (task->dyld_info_addr == 0 && task->dyld_info_length == 0) {
++				dtape_mutex_unlock(&task->dyld_info_lock);
++				dtape_log_debug("task %p (%d) ended without dyld info", task, task->saved_pid);
++				// what the call answers for a port whose task is gone
++				return KERN_INVALID_ARGUMENT;
++			}
++
+ 			info->all_image_info_addr = task->dyld_info_addr;
+ 			info->all_image_info_size = task->dyld_info_length;
+ 
+diff -ru a/src/process.cpp b/src/process.cpp
+--- a/src/process.cpp	2026-12-24 15:32:40.685189105 +0300
++++ b/src/process.cpp	2026-12-24 15:32:40.688835403 +0300
+@@ -617,6 +617,7 @@
+ 	std::unique_lock lock(_rwlock);
+ 
+ 	bool didExec = _pendingReplacement;
++	dtape_task_t* replacedTask = nullptr;
+ 
+ 	if (didExec) {
+ 		// exec case
+@@ -678,8 +679,8 @@
+ 		// release the main thread's old duct-taped thread
+ 		dtape_thread_release(oldThread);
+ 
+-		// release the old task
+-		dtape_task_release(oldTask);
++		// the old task ends below, without the lock: its mutexes may put this microthread to sleep
++		replacedTask = oldTask;
+ 
+ 		// create a new fork-wait semaphore for the new task
+ 		_dtapeForkWaitSemaphore = dtape_semaphore_create(_dtapeTask, 0);
+@@ -711,6 +712,11 @@
+ 
+ 	lock.unlock();
+ 
++	if (replacedTask) {
++		dtape_task_dying(replacedTask);
++		dtape_task_release(replacedTask);
++	}
++
+ 	if (didExec) {
+ 		// notify listeners that we have exec'd (i.e. been replaced)
+ 		_notifyListeningKqchannels(NOTE_EXEC, 0);
+@@ -719,6 +725,21 @@
+ 		// new threads check in too; only the check-in made by fork() is an arrival
+ 		if (auto parent = _parentProcess.lock()) {
+ 			bool posted = false;
++			dtape_task_t* parentTask = nullptr;
++			{
++				// an exec or the death of the parent takes its task away under the unique lock
++				std::shared_lock parentLock(parent->_rwlock);
++				parentTask = parent->_dtapeTask;
++				if (parentTask) {
++					dtape_task_retain(parentTask);
++				}
++			}
++			if (parentTask) {
++				// the child runs the images its parent loaded and never tells where they are. Before the parent
++				// goes on: whoever gets the port of the child from it may ask at once
++				dtape_task_inherit_dyld_info(_dtapeTask, parentTask);
++				dtape_task_release(parentTask);
++			}
+ 			{
+ 				// the parent may be dying; its semaphore goes away under the unique lock
+ 				std::shared_lock parentLock(parent->_rwlock);
+@@ -1449,17 +1470,19 @@
+ 	Thread::kernelAsync([self = shared_from_this()]() {
+ 		/* START_FORK_SEMAPHORE_DEATH */
+ 		dtape_semaphore_t* forkWaitSemaphore;
++		dtape_task_t* task;
+ 		{
+ 			std::unique_lock lock(self->_rwlock);
+ 			forkWaitSemaphore = self->_dtapeForkWaitSemaphore;
+ 			self->_dtapeForkWaitSemaphore = nullptr;
++			task = self->_dtapeTask;
++			self->_dtapeTask = nullptr;
+ 		}
+ 		if (forkWaitSemaphore) {
+ 			dtape_semaphore_destroy(forkWaitSemaphore);
+ 		}
+ 		/* END_FORK_SEMAPHORE_DEATH */
+-		dtape_task_release(self->_dtapeTask);
+-		self->_dtapeTask = nullptr;
++		dtape_task_release(task);
+ 	});
+ 
+ 	processRegistry().unregisterEntry(shared_from_this());
