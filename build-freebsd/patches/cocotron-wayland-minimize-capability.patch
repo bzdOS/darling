@@ -1,0 +1,109 @@
+diff --git a/AppKit/Wayland.backend/WaylandDisplay.m b/AppKit/Wayland.backend/WaylandDisplay.m
+index 546d91a..10fe06f 100644
+--- a/AppKit/Wayland.backend/WaylandDisplay.m
++++ b/AppKit/Wayland.backend/WaylandDisplay.m
+@@ -93,8 +93,11 @@ static void _wayland_registry_global(void *data, struct wl_registry *registry,
+         self->_shm = (struct wl_shm *) wl_registry_bind(
+                 registry, name, &wl_shm_interface, 1);
+     } else if (strcmp(interface, xdg_wm_base_interface.name) == 0) {
++        /* START_WAYLAND_WM_CAPABILITIES */
++        // version 5 has the compositor say whether it minimizes at all
+         self->_wmBase = (struct xdg_wm_base *) wl_registry_bind(
+-                registry, name, &xdg_wm_base_interface, 1);
++                registry, name, &xdg_wm_base_interface, version < 5 ? version : 5);
++        /* END_WAYLAND_WM_CAPABILITIES */
+     } else if (strcmp(interface, wl_output_interface.name) == 0 &&
+                self->_output == NULL) {
+         /* Bind only the first output. Real multi-monitor support needs one
+diff --git a/AppKit/Wayland.backend/WaylandWindow.h b/AppKit/Wayland.backend/WaylandWindow.h
+index c5062c9..811518d 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.h
++++ b/AppKit/Wayland.backend/WaylandWindow.h
+@@ -88,6 +88,9 @@ int _wayland_window_create_shm_fd(size_t size);
+     BOOL _activated; // as of the last xdg_toplevel.configure
+ /* END_WAYLAND_DEMINIATURIZE */
+     BOOL _minimized;           // what AppKit asked for, see -isMiniaturized
++    /* START_WAYLAND_WM_CAPABILITIES */
++    BOOL _cannotMinimize; // the compositor said it does not minimize
++    /* END_WAYLAND_WM_CAPABILITIES */
+ 
+     WaylandShmBuffer _buffers[WAYLAND_WINDOW_BUFFER_COUNT];
+ 
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index f885d96..e69e764 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -102,6 +102,9 @@ int _wayland_window_create_shm_fd(size_t size) {
+ /* START_WAYLAND_DEMINIATURIZE */
+ - (void) _setActivated: (BOOL) activated;
+ /* END_WAYLAND_DEMINIATURIZE */
++/* START_WAYLAND_WM_CAPABILITIES */
++- (void) _setCompositorMinimizes: (BOOL) minimizes;
++/* END_WAYLAND_WM_CAPABILITIES */
+ - (BOOL) _resizeBuffer: (WaylandShmBuffer *) buf
+                   width: (int32_t) width
+                  height: (int32_t) height;
+@@ -204,9 +207,36 @@ static void _wayland_xdg_toplevel_close(void *data,
+     /* END_WAYLAND_CLOSE */
+ }
+ 
++/* START_WAYLAND_WM_CAPABILITIES */
++/* Every event of the bound version needs a handler. The size of a window is AppKit's to choose. */
++static void _wayland_xdg_toplevel_configure_bounds(void *data, struct xdg_toplevel *toplevel, int32_t width,
++                                                   int32_t height) {
++    (void) data;
++    (void) toplevel;
++    (void) width;
++    (void) height;
++}
++
++static void _wayland_xdg_toplevel_wm_capabilities(void *data, struct xdg_toplevel *toplevel,
++                                                  struct wl_array *capabilities) {
++    (void) toplevel;
++    BOOL minimizes = NO;
++    const uint32_t *capability;
++    wl_array_for_each(capability, capabilities) {
++        if (*capability == XDG_TOPLEVEL_WM_CAPABILITIES_MINIMIZE)
++            minimizes = YES;
++    }
++    [(WaylandWindow *) data _setCompositorMinimizes: minimizes];
++}
++/* END_WAYLAND_WM_CAPABILITIES */
++
+ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+     .configure = _wayland_xdg_toplevel_configure,
+     .close = _wayland_xdg_toplevel_close,
++    /* START_WAYLAND_WM_CAPABILITIES */
++    .configure_bounds = _wayland_xdg_toplevel_configure_bounds,
++    .wm_capabilities = _wayland_xdg_toplevel_wm_capabilities,
++    /* END_WAYLAND_WM_CAPABILITIES */
+ };
+ 
+ @implementation WaylandWindow
+@@ -977,6 +1007,11 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+ }
+ 
+ - (void) miniaturize {
++    /* START_WAYLAND_WM_CAPABILITIES */
++    // such a window stays where it is, and reported miniaturized it would be taken for hidden
++    if (_cannotMinimize)
++        return;
++    /* END_WAYLAND_WM_CAPABILITIES */
+     _minimized = YES;
+     if (_xdgToplevel != NULL)
+         xdg_toplevel_set_minimized(_xdgToplevel);
+@@ -999,6 +1034,14 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+ }
+ /* END_WAYLAND_MINIATURIZED */
+ 
++/* START_WAYLAND_WM_CAPABILITIES */
++- (void) _setCompositorMinimizes: (BOOL) minimizes {
++    _cannotMinimize = !minimizes;
++    if (_cannotMinimize)
++        [self compositorShowsWindow]; // one asked to miniaturize before this was known never left the screen
++}
++/* END_WAYLAND_WM_CAPABILITIES */
++
+ /* START_WAYLAND_CLOSE */
+ /* A listener runs inside a dispatch of the display, also the one -hideWindow makes, and closing a window runs the
+  * application: the request is only recorded there, and -[WaylandDisplay _deliverWindowState] delivers it. */

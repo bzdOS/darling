@@ -737,3 +737,5 @@ cocotron cocotron-wayland-frame-pacing.patch
 cocotron cocotron-wayland-release-nowait.patch
 # cocotron-wayland-close-deferred.patch: xdg_toplevel.close ran -performClose: from inside a display dispatch.
 cocotron cocotron-wayland-close-deferred.patch
+# cocotron-wayland-minimize-capability.patch: a window the compositor keeps on screen was reported miniaturized.
+cocotron cocotron-wayland-minimize-capability.patch
