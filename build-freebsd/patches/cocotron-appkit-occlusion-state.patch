@@ -1,0 +1,238 @@
+diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
+index 2ffac7f..0916395 100644
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -135,9 +135,17 @@ NSInteger NSBitsPerPixelFromDepth(NSWindowDepth depth) {
+ @interface NSWindow () {
+     // a redisplay is queued and -displayIfNeeded has not run since
+     BOOL _displayScheduled;
++    // START_NSWINDOW_OCCLUSION
++    // the state NSWindowDidChangeOcclusionStateNotification was last posted for
++    NSWindowOcclusionState _postedOcclusionState;
++    BOOL _occlusionPostScheduled;
++    // END_NSWINDOW_OCCLUSION
+ }
+ 
+ - (NSRect) zoomedFrame;
++// START_NSWINDOW_OCCLUSION
++- (void) _postOcclusionStateChange;
++// END_NSWINDOW_OCCLUSION
+ 
+ @end
+ 
+@@ -763,6 +771,8 @@ static BOOL _allowsAutomaticWindowTabbing;
+             {NSWindowDidMiniaturizeNotification,
+              @selector(windowDidMiniaturize:)},
+             {NSWindowDidMoveNotification, @selector(windowDidMove:)},
++            {NSWindowDidChangeOcclusionStateNotification,
++             @selector(windowDidChangeOcclusionState:)},
+             {NSWindowDidResignKeyNotification, @selector(windowDidResignKey:)},
+             {NSWindowDidResignMainNotification,
+              @selector(windowDidResignMain:)},
+@@ -1503,6 +1513,37 @@ static BOOL _allowsAutomaticWindowTabbing;
+     return _isVisible;
+ }
+ 
++// START_NSWINDOW_OCCLUSION
++// A window that is ordered out, hidden with its application or miniaturized has no visible pixel. Cover by other
++// windows is not known: core Wayland does not report it.
++- (NSWindowOcclusionState) occlusionState {
++    if (!_isVisible || _hiddenForDeactivate || [self isMiniaturized])
++        return 0;
++    return NSWindowOcclusionStateVisible;
++}
++
++// To be called after anything -occlusionState reads has changed. The notification comes from the run loop, as with
++// the window server, and only for a state that differs from the one announced last.
++- (void) _occlusionStateMayHaveChanged {
++    if (_occlusionPostScheduled || [self occlusionState] == _postedOcclusionState)
++        return;
++    _occlusionPostScheduled = YES;
++    [self performSelectorOnMainThread: @selector(_postOcclusionStateChange)
++                           withObject: nil
++                        waitUntilDone: NO];
++}
++
++- (void) _postOcclusionStateChange {
++    _occlusionPostScheduled = NO;
++
++    NSWindowOcclusionState state = [self occlusionState];
++    if (state == _postedOcclusionState)
++        return;
++    _postedOcclusionState = state;
++    [self postNotificationName: NSWindowDidChangeOcclusionStateNotification];
++}
++// END_NSWINDOW_OCCLUSION
++
+ - (BOOL) isKeyWindow {
+     return ([NSApp keyWindow] == self) ? YES : NO;
+ }
+@@ -2152,6 +2193,10 @@ static BOOL _allowsAutomaticWindowTabbing;
+       crash the app.
+     */
+     [self orderOut: nil];
++    // START_NSWINDOW_OCCLUSION
++    // at once: the delegate that hears it may be released right after the close
++    [self _postOcclusionStateChange];
++    // END_NSWINDOW_OCCLUSION
+ 
+     [_childWindows makeObjectsPerformSelector: @selector(_parentWindowDidClose:)
+                                    withObject: self];
+@@ -2235,6 +2280,9 @@ static BOOL _allowsAutomaticWindowTabbing;
+         }
+         break;
+     }
++    // START_NSWINDOW_OCCLUSION
++    [self _occlusionStateMayHaveChanged];
++    // END_NSWINDOW_OCCLUSION
+ 
+     [self postNotificationName: NSWindowDidMoveNotification];
+ }
+@@ -2564,6 +2612,9 @@ static BOOL _allowsAutomaticWindowTabbing;
+     } else {
+         [[self platformWindow] hideWindow];
+     }
++    // START_NSWINDOW_OCCLUSION
++    [self _occlusionStateMayHaveChanged];
++    // END_NSWINDOW_OCCLUSION
+ }
+ 
+ - (void) orderFront: (id) sender {
+@@ -2683,10 +2734,16 @@ static BOOL _allowsAutomaticWindowTabbing;
+ 
+ - (void) miniaturize: (id) sender {
+     [[self platformWindow] miniaturize];
++    // START_NSWINDOW_OCCLUSION
++    [self _occlusionStateMayHaveChanged];
++    // END_NSWINDOW_OCCLUSION
+ }
+ 
+ - (void) deminiaturize: (id) sender {
+     [[self platformWindow] deminiaturize];
++    // START_NSWINDOW_OCCLUSION
++    [self _occlusionStateMayHaveChanged];
++    // END_NSWINDOW_OCCLUSION
+ }
+ 
+ - (void) print: (id) sender {
+@@ -2747,6 +2804,9 @@ static BOOL _allowsAutomaticWindowTabbing;
+     if (_hiddenForDeactivate) {
+         _hiddenForDeactivate = NO;
+         [[self platformWindow] showWindowForAppActivation: _frame];
++        // START_NSWINDOW_OCCLUSION
++        [self _occlusionStateMayHaveChanged];
++        // END_NSWINDOW_OCCLUSION
+     }
+ }
+ 
+@@ -2755,6 +2815,9 @@ static BOOL _allowsAutomaticWindowTabbing;
+         ![self isMiniaturized]) {
+         _hiddenForDeactivate = YES;
+         [[self platformWindow] hideWindowForAppDeactivation: _frame];
++        // START_NSWINDOW_OCCLUSION
++        [self _occlusionStateMayHaveChanged];
++        // END_NSWINDOW_OCCLUSION
+     }
+ }
+ 
+@@ -2763,6 +2826,9 @@ static BOOL _allowsAutomaticWindowTabbing;
+         _hiddenForDeactivate = YES;
+         // _hiddenKeyWindow=[self isKeyWindow];
+         [[self platformWindow] hideWindowForAppDeactivation: _frame];
++        // START_NSWINDOW_OCCLUSION
++        [self _occlusionStateMayHaveChanged];
++        // END_NSWINDOW_OCCLUSION
+     }
+ }
+ 
+@@ -2844,6 +2910,9 @@ static BOOL _allowsAutomaticWindowTabbing;
+ 
+ - (void) _setVisible: (BOOL) visible {
+     _isVisible = visible;
++    // START_NSWINDOW_OCCLUSION
++    [self _occlusionStateMayHaveChanged];
++    // END_NSWINDOW_OCCLUSION
+ }
+ 
+ // default NSDraggingDestination
+@@ -2928,6 +2997,9 @@ static BOOL _allowsAutomaticWindowTabbing;
+     [sheet display];
+     [[sheet platformWindow] sheetOrderFrontFromFrame: sheetFrame
+                                          aboveWindow: [self platformWindow]];
++    // START_NSWINDOW_OCCLUSION
++    [sheet _occlusionStateMayHaveChanged];
++    // END_NSWINDOW_OCCLUSION
+     [self makeKeyWindow];
+ }
+ 
+@@ -2949,6 +3021,9 @@ static BOOL _allowsAutomaticWindowTabbing;
+ 
+     sheet->_isVisible = NO;
+     [[sheet platformWindow] sheetOrderOutToFrame: sheetFrame];
++    // START_NSWINDOW_OCCLUSION
++    [sheet _occlusionStateMayHaveChanged];
++    // END_NSWINDOW_OCCLUSION
+ 
+     [_sheetContext release];
+     _sheetContext = nil;
+@@ -3012,6 +3087,9 @@ static BOOL _allowsAutomaticWindowTabbing;
+ }
+ 
+ - (void) platformWindowDeminiaturized: (CGWindow *) window {
++    // START_NSWINDOW_OCCLUSION
++    [self _occlusionStateMayHaveChanged];
++    // END_NSWINDOW_OCCLUSION
+     [self _updatePlatformWindowTitle];
+     if (_sheetContext != nil) {
+         [[_sheetContext sheet] orderWindow: NSWindowAbove
+@@ -3023,6 +3101,9 @@ static BOOL _allowsAutomaticWindowTabbing;
+ 
+ - (void) platformWindowMiniaturized: (CGWindow *) window {
+     _isActive = NO;
++    // START_NSWINDOW_OCCLUSION
++    [self _occlusionStateMayHaveChanged];
++    // END_NSWINDOW_OCCLUSION
+ 
+     [self _updatePlatformWindowTitle];
+     if (_sheetContext != nil) {
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index 186b151..20e47f6 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -875,7 +875,13 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+ 
+ /* START_WAYLAND_DEMINIATURIZE */
+ - (void) compositorShowsWindow {
++    if (!_minimized)
++        return;
+     _minimized = NO;
++    // START_NSWINDOW_OCCLUSION
++    if ([_delegate respondsToSelector: @selector(_occlusionStateMayHaveChanged)])
++        [_delegate performSelector: @selector(_occlusionStateMayHaveChanged)];
++    // END_NSWINDOW_OCCLUSION
+ }
+ 
+ /* Only the change counts: a compositor that ignores the minimize request leaves the window
+diff --git a/AppKit/include/AppKit/NSWindow.h b/AppKit/include/AppKit/NSWindow.h
+index a83c4d7..d76a6ae 100644
+--- a/AppKit/include/AppKit/NSWindow.h
++++ b/AppKit/include/AppKit/NSWindow.h
+@@ -101,6 +101,10 @@ enum {
+ };
+ typedef NSInteger NSWindowLevel;
+ 
++typedef NS_OPTIONS(NSUInteger, NSWindowOcclusionState) {
++    NSWindowOcclusionStateVisible = 1UL << 1,
++};
++
+ typedef NS_OPTIONS(NSUInteger, NSWindowCollectionBehavior) {
+     NSWindowCollectionBehaviorDefault = 0x00,
+     NSWindowCollectionBehaviorCanJoinAllSpaces = 0x01,
+@@ -446,6 +450,7 @@ APPKIT_EXPORT const NSNotificationName NSWindowDidExposeNotification;
+ - (BOOL) isDocumentEdited;
+ - (BOOL) isZoomed;
+ - (BOOL) isVisible;
++- (NSWindowOcclusionState) occlusionState;
+ - (BOOL) isKeyWindow;
+ - (BOOL) isMainWindow;
+ - (BOOL) isMiniaturized;

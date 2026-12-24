@@ -727,3 +727,5 @@ darlingserver darlingserver-tracer-exit-kills-tracees.patch
 xnu xnu-emulation-spawn-port-actions.patch
 # cocotron-wayland-event-wait.patch: a run loop wake up did not end the wait for a window system event.
 cocotron cocotron-wayland-event-wait.patch
+# cocotron-appkit-occlusion-state.patch: the occlusion state notification did not follow the state.
+cocotron cocotron-appkit-occlusion-state.patch
