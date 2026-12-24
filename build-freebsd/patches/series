@@ -647,3 +647,5 @@ darlingserver darlingserver-region-residency.patch
 xnu xnu-emulation-host-units.patch
 # arm64 counts its cores as x86 does
 xnu xnu-emulation-core-count-arm64.patch
+# darlingserver-region-named-shm.patch: the host gives a POSIX shm mapping no kve_obj, so two pieces a process mapped of one object were not counted as its own; objects that still have a name are matched by it
+darlingserver darlingserver-region-named-shm.patch

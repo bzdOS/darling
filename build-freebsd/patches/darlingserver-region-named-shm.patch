@@ -1,0 +1,14 @@
+diff --git a/src/process.cpp b/src/process.cpp
+--- a/src/process.cpp
++++ b/src/process.cpp
+@@ -1124,6 +1124,10 @@
+ 				if (file) {
+ 					return other.kve_type == KVME_TYPE_VNODE && other.kve_vn_fsid == entry->kve_vn_fsid && other.kve_vn_fileid == entry->kve_vn_fileid;
+ 				}
++				// a shm object has no kve_obj: the host tells the ones still linked apart by their names
++				if (entry->kve_obj == 0 && (entry->kve_flags & KVME_FLAG_POSIXSHM) && entry->kve_path[0] == '/') {
++					return other.kve_obj == 0 && (other.kve_flags & KVME_FLAG_POSIXSHM) && strcmp(other.kve_path, entry->kve_path) == 0;
++				}
+ 				return entry->kve_obj != 0 && other.kve_type != KVME_TYPE_VNODE && other.kve_obj == entry->kve_obj;
+ 			};
+ 			info.objectIdentifier = file ? (static_cast<uint64_t>(entry->kve_vn_fsid) << 40) ^ entry->kve_vn_fileid : entry->kve_obj;
