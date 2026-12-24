@@ -346,6 +346,63 @@ static void directory_image(void)
 	check("setexec-directory", code == EACCES, code);
 }
 
+static int sigusr2_blocked(void)
+{
+	sigset_t now;
+
+	sigemptyset(&now);
+	sigprocmask(SIG_BLOCK, NULL, &now);
+	return sigismember(&now, SIGUSR2);
+}
+
+/* XNU changes what the process is only after the file actions, and masks the new image only: the caller of SETEXEC
+ * whose launch failed is in the session and has the mask it had. Runs in a child of its own. */
+static int setexec_failure(short flags, const char *path, int failing_action, int expect)
+{
+	posix_spawn_file_actions_t acts;
+	posix_spawnattr_t attr;
+	sigset_t mask;
+	char *argv[] = { (char *)self, (char *)"state", NULL };
+	pid_t pid;
+	int rc;
+
+	sigemptyset(&mask);
+	sigprocmask(SIG_SETMASK, &mask, NULL);
+	sigaddset(&mask, SIGUSR2);
+	posix_spawnattr_init(&attr);
+	posix_spawnattr_setsigmask(&attr, &mask);
+	posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETEXEC | POSIX_SPAWN_SETSIGMASK | flags);
+	posix_spawn_file_actions_init(&acts);
+	if (failing_action) {
+		close(200);
+		posix_spawn_file_actions_adddup2(&acts, 200, 201);
+	}
+	rc = posix_spawn(&pid, path, &acts, &attr, argv, environ);
+	if (rc != expect)
+		return 100 + rc;
+	if (getsid(0) == getpid())
+		return 2;
+	return sigusr2_blocked() ? 3 : 0;
+}
+
+static void setexec_untouched(void)
+{
+	pid_t child;
+	int code;
+
+	child = fork();
+	if (child == 0)
+		_exit(setexec_failure(POSIX_SPAWN_SETSID, self, 1, EBADF));
+	code = wait_code(child);
+	check("setexec-action-fails", code == 0, code);
+
+	child = fork();
+	if (child == 0)
+		_exit(setexec_failure(0, "/tmp/no-such-image", 0, ENOENT));
+	code = wait_code(child);
+	check("setexec-image-fails", code == 0, code);
+}
+
 static void attributes(void)
 {
 	char *argv[] = { (char *)self, (char *)"state", NULL };
@@ -382,6 +439,7 @@ int main(int argc, char **argv)
 	refusals();
 	closed_source();
 	setexec_error();
+	setexec_untouched();
 	directory_image();
 	attributes();
 	if (failed[0])
