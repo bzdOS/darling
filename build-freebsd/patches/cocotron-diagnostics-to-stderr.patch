@@ -1,0 +1,1343 @@
+diff --git a/AppKit/nib.subproj/NSNibAXRelationshipConnector.m b/AppKit/nib.subproj/NSNibAXRelationshipConnector.m
+index eb84c28..eb45d15 100644
+--- a/AppKit/nib.subproj/NSNibAXRelationshipConnector.m
++++ b/AppKit/nib.subproj/NSNibAXRelationshipConnector.m
+@@ -1,4 +1,5 @@
+ #import "NSNibAXRelationshipConnector.h"
++#include <stdio.h>
+ 
+ @implementation NSNibAXRelationshipConnector
+ 
+@@ -17,11 +18,11 @@
+ @implementation NSNibAXAttributeConnector
+ 
+ - (void) encodeWithCoder: (NSCoder *) aCoder {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+ }
+ 
+ - (id) initWithCoder: (NSCoder *) coder {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return self;
+ }
+ 
+diff --git a/AppKit/NSAccessibility.m b/AppKit/NSAccessibility.m
+index 39d1b10..bcfe4a0 100644
+--- a/AppKit/NSAccessibility.m
++++ b/AppKit/NSAccessibility.m
+@@ -2,6 +2,7 @@
+ #import <Foundation/NSString.h>
+ #import <AppKit/NSAccessibilityConstants.h>
+ #import <AppKit/NSView.h>
++#include <stdio.h>
+ 
+ NSString *const NSAccessibilityChildrenAttribute =
+         @"NSAccessibilityChildrenAttribute";
+@@ -582,7 +583,7 @@ NSString *const NSAccessibilityAnnouncementRequestedNotification = @"AXAnnouncem
+ NSString *const NSAccessibilityPriorityKey = @"AXPriorityKey";
+ 
+ NSRect NSAccessibilityFrameInView(NSView *parentView, NSRect frame) {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return frame;
+ }
+ 
+@@ -598,17 +599,17 @@ id NSAccessibilityUnignoredAncestor(id element) {
+ }
+ 
+ id NSAccessibilityUnignoredDescendant(id element) {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ NSArray *NSAccessibilityUnignoredChildren(NSArray *originalChildren) {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ NSArray *NSAccessibilityUnignoredChildrenForOnlyChild(id originalChild) {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+@@ -616,5 +617,5 @@ void NSAccessibilityPostNotificationWithUserInfo(id element,
+                                                  NSAccessibilityNotificationName notification,
+                                                  NSDictionary<NSAccessibilityNotificationUserInfoKey, id> *userInfo)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+ }
+diff --git a/AppKit/NSAppearance.m b/AppKit/NSAppearance.m
+index acb1985..c1a57f7 100644
+--- a/AppKit/NSAppearance.m
++++ b/AppKit/NSAppearance.m
+@@ -18,6 +18,7 @@
+ */
+ 
+ #import <AppKit/NSAppearance.h>
++#include <stdio.h>
+ 
+ NSString *const NSAppearanceNameAqua = @"NSAppearanceNameAqua";
+ NSString *const NSAppearanceNameDarkAqua = @"NSAppearanceNameDarkAqua";
+@@ -43,16 +44,16 @@ NSString *const NSAppearanceNameControlStrip =
+ @implementation NSAppearance
+ 
+ + (NSAppearance *) appearanceNamed: (NSAppearanceName) name {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return [NSAppearance alloc];
+ }
+ 
+ - (void) encodeWithCoder: (NSCoder *) aCoder {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+ }
+ 
+ - (id) initWithCoder: (NSCoder *) aDecoder {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return self;
+ }
+ 
+diff --git a/AppKit/NSBitmapImageRep.m b/AppKit/NSBitmapImageRep.m
+index d2f0508..5b7ba6b 100644
+--- a/AppKit/NSBitmapImageRep.m
++++ b/AppKit/NSBitmapImageRep.m
+@@ -24,6 +24,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <AppKit/NSPasteboard.h>
+ #import <AppKit/NSRaise.h>
+ #import <AppKit/NSView.h>
++#include <stdio.h>
+ 
+ NSBitmapImageRepPropertyKey NSImageCompressionFactor =
+         @"NSImageCompressionFactor";
+@@ -935,7 +936,7 @@ static CGBlendMode CGBlendModeForCompositingOperation(
+ }
+ 
+ - (NSBitmapImageRep *) bitmapImageRepByRetaggingWithColorSpace: (NSColorSpace *) newSpace {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+diff --git a/AppKit/NSColor.subproj/NSColor_catalog.m b/AppKit/NSColor.subproj/NSColor_catalog.m
+index 7361d09..7d32a62 100644
+--- a/AppKit/NSColor.subproj/NSColor_catalog.m
++++ b/AppKit/NSColor.subproj/NSColor_catalog.m
+@@ -21,6 +21,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <AppKit/NSColor_catalog.h>
+ #import <AppKit/NSDisplay.h>
+ #import <AppKit/NSGraphics.h>
++#include <stdio.h>
+ 
+ @interface NSColor (NSAppKitPrivate)
+ - (CGColorRef) CGColorRef;
+@@ -146,7 +147,7 @@ NSColor *NSColorGetCatalogColor(NSColorListName catalogName,
+ }
+ 
+ - (NSColor *) highlightWithLevel: (CGFloat) level {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+ 
+     level = MIN(1.0, MAX(0.0, level));
+ 
+diff --git a/AppKit/NSGraphics.m b/AppKit/NSGraphics.m
+index 763f353..8784d6f 100644
+--- a/AppKit/NSGraphics.m
++++ b/AppKit/NSGraphics.m
+@@ -27,6 +27,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <ApplicationServices/ApplicationServices.h>
+ 
+ #import "NSPoofAnimation.h"
++#include <stdio.h>
+ 
+ const CGFloat NSBlack = 0;
+ const CGFloat NSDarkGray = 0.333;
+@@ -541,5 +542,5 @@ void NSShowAnimationEffect(NSAnimationEffect effect, NSPoint center,
+ }
+ 
+ void NSSetFocusRingStyle(NSFocusRingPlacement placement) {
+-    printf("STUB: %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB: %s\n", __PRETTY_FUNCTION__);
+ }
+diff --git a/AppKit/NSImage.m b/AppKit/NSImage.m
+index af98aca..72bb2f4 100644
+--- a/AppKit/NSImage.m
++++ b/AppKit/NSImage.m
+@@ -29,6 +29,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <AppKit/NSPasteboard.h>
+ #import <AppKit/NSRaise.h>
+ #import <Foundation/NSKeyedArchiver.h>
++#include <stdio.h>
+ 
+ NSImageName const NSImageNameActionTemplate = @"NSActionTemplate";
+ NSImageName const NSImageNameAddTemplate = @"NSAddTemplate";
+@@ -1280,7 +1281,7 @@ NSImageName const NSImageNameTouchBarVolumeUpTemplate =
+      respectFlipped: (BOOL) respectFlipped
+                  hints: (NSDictionary<NSString *, id> *) hints
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+ 
+     [self drawInRect: rect
+             fromRect: source
+diff --git a/AppKit/NSPasteboard.m b/AppKit/NSPasteboard.m
+index 2b8569b..0b6a352 100644
+--- a/AppKit/NSPasteboard.m
++++ b/AppKit/NSPasteboard.m
+@@ -20,6 +20,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <AppKit/NSDisplay.h>
+ #import <AppKit/NSPasteboard.h>
+ #import <AppKit/NSRaise.h>
++#include <stdio.h>
+ 
+ const NSPasteboardType NSPasteboardTypeString = @"NSStringPboardType";
+ const NSPasteboardType NSPasteboardTypePDF = @"NSPDFPboardType";
+@@ -187,12 +188,12 @@ const NSPasteboardReadingOptionKey
+ }
+ 
+ - (BOOL) canReadItemWithDataConformingToTypes:(NSArray<NSString *> *) types {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return NO;
+ }
+ 
+ - (nullable NSArray *)readObjectsForClasses:(NSArray<Class> *)classArray options:(nullable NSDictionary<NSPasteboardReadingOptionKey, id> *) options {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+diff --git a/AppKit/NSRunningApplication.m b/AppKit/NSRunningApplication.m
+index 6c3d268..999ef4d 100644
+--- a/AppKit/NSRunningApplication.m
++++ b/AppKit/NSRunningApplication.m
+@@ -1,4 +1,5 @@
+ #import <AppKit/NSRunningApplication.h>
++#include <stdio.h>
+ 
+ // DUMMY
+ 
+@@ -20,7 +21,7 @@
+ @implementation NSRunningApplication
+ 
+ + (NSArray<NSRunningApplication *> *) runningApplicationsWithBundleIdentifier: (NSString *) bundleIdentifier {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return [NSArray array];
+ }
+ 
+diff --git a/AppKit/NSTextView.subproj/NSBidiHelper.m b/AppKit/NSTextView.subproj/NSBidiHelper.m
+index 6a5131e..b8dfdb6 100644
+--- a/AppKit/NSTextView.subproj/NSBidiHelper.m
++++ b/AppKit/NSTextView.subproj/NSBidiHelper.m
+@@ -387,7 +387,7 @@ void buildUnicharData() {
+  ------------------------------------------------------------------------*/
+ #define ASSERT(x)                                                              \
+     if (!(x))                                                                  \
+-        fprintf(stdout, "assert failed: %s\n", #x);                            \
++        fprintf(stderr, "assert failed: %s\n", #x);                            \
+     else                                                                       \
+         ;
+ 
+diff --git a/CoreGraphics/CGBitmapContext.m b/CoreGraphics/CGBitmapContext.m
+index 12cf7e8..890c7ce 100644
+--- a/CoreGraphics/CGBitmapContext.m
++++ b/CoreGraphics/CGBitmapContext.m
+@@ -19,6 +19,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ 
+ #import <CoreGraphics/CGBitmapContext.h>
+ #import <Onyx2D/O2BitmapContext.h>
++#include <stdio.h>
+ 
+ CGContextRef CGBitmapContextCreate(void *bytes, size_t width, size_t height,
+                                    size_t bitsPerComponent, size_t bytesPerRow,
+@@ -35,7 +36,7 @@ CGContextRef CGBitmapContextCreateWithData(void *data, size_t width, size_t heig
+                                            CGBitmapContextReleaseDataCallback releaseCallback,
+                                            void *releaseInfo)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+diff --git a/CoreGraphics/CGContext.m b/CoreGraphics/CGContext.m
+index d073c9f..a7d5b43 100644
+--- a/CoreGraphics/CGContext.m
++++ b/CoreGraphics/CGContext.m
+@@ -21,6 +21,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <CoreGraphics/CGContext.h>
+ #import <Onyx2D/O2Context.h>
+ #import <Onyx2D/O2MutablePath.h>
++#include <stdio.h>
+ 
+ CGContextRef CGContextRetain(CGContextRef context) {
+     return O2ContextRetain(context);
+@@ -598,19 +599,19 @@ void CGContextDrawLinearGradient(CGContextRef c,
+                                  CGGradientRef gradient, CGPoint startPoint, CGPoint endPoint,
+                                  CGGradientDrawingOptions options)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+ }
+ 
+ void CGContextDrawRadialGradient(CGContextRef c,
+                                  CGGradientRef gradient, CGPoint startCenter, CGFloat startRadius,
+                                  CGPoint endCenter, CGFloat endRadius, CGGradientDrawingOptions options)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+ }
+ 
+ void CGContextDrawTiledImage(CGContextRef c, CGRect rect, CGImageRef image)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+ }
+ 
+ void CGContextShowGlyphsAtPositions(CGContextRef c,
+diff --git a/CoreGraphics/CGDirectDisplay.m b/CoreGraphics/CGDirectDisplay.m
+index e213b06..757298a 100644
+--- a/CoreGraphics/CGDirectDisplay.m
++++ b/CoreGraphics/CGDirectDisplay.m
+@@ -24,6 +24,7 @@
+ #import <IOKit/graphics/IOGraphicsLib.h>
+ #import <IOKit/graphics/IOGraphicsTypes.h>
+ #include <dlfcn.h>
++#include <stdio.h>
+ 
+ // not sure what type or value this has
+ unsigned int kCGDisplayPixelHeight = kCGDisplayHeight;
+@@ -250,7 +251,7 @@ CFArrayRef CGDisplayAvailableModes(CGDirectDisplayID displayIndex) {
+ }
+ 
+ boolean_t CGDisplayIsInMirrorSet(CGDirectDisplayID display) {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+ 
+     return FALSE;
+ }
+@@ -354,7 +355,7 @@ static NSData *edidForDisplay(CGDirectDisplayID displayId) {
+ }
+ 
+ CGSize CGDisplayScreenSize(CGDirectDisplayID display) {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+ 
+     NSData *edid = edidForDisplay(display);
+ 
+diff --git a/CoreGraphics/CGEventSource.m b/CoreGraphics/CGEventSource.m
+index 537c67a..47abeb0 100644
+--- a/CoreGraphics/CGEventSource.m
++++ b/CoreGraphics/CGEventSource.m
+@@ -18,6 +18,7 @@
+ */
+ #include "CGEventObjC.h"
+ #include <CoreGraphics/CGEventSource.h>
++#include <stdio.h>
+ 
+ static CGEventFlags g_sourceStates[3];
+ 
+@@ -74,5 +75,5 @@ CGEventFlags CGEventSourceFlagsState(CGEventSourceStateID stateID) {
+ }
+ 
+ void CGEventSourceSetLocalEventsSuppressionInterval(CGEventSourceRef source, CFTimeInterval seconds) {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+ }
+diff --git a/CoreGraphics/CGPSConverter.m b/CoreGraphics/CGPSConverter.m
+index d0b8e8a..d64e1e9 100644
+--- a/CoreGraphics/CGPSConverter.m
++++ b/CoreGraphics/CGPSConverter.m
+@@ -1,6 +1,7 @@
+ #import <CoreGraphics/CGPSConverter.h>
++#include <stdio.h>
+ 
+ extern CGPSConverterRef CGPSConverterCreate(void *info, const CGPSConverterCallbacks *callbacks, CFDictionaryRef options) {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+diff --git a/CoreGraphics/CGRemoteOperation.m b/CoreGraphics/CGRemoteOperation.m
+index 1d7fdb4..9a7e616 100644
+--- a/CoreGraphics/CGRemoteOperation.m
++++ b/CoreGraphics/CGRemoteOperation.m
+@@ -1,11 +1,12 @@
+ #import <CoreGraphics/CGRemoteOperation.h>
++#include <stdio.h>
+ 
+ CGError CGScreenRegisterMoveCallback(CGScreenUpdateMoveCallback callback, void *userInfo) {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ void CGScreenUnregisterMoveCallback(CGScreenUpdateMoveCallback callback, void *userInfo) {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+diff --git a/CoreGraphics/CGSWindow.m b/CoreGraphics/CGSWindow.m
+index e1da261..d473783 100644
+--- a/CoreGraphics/CGSWindow.m
++++ b/CoreGraphics/CGSWindow.m
+@@ -19,6 +19,7 @@
+ #import <CoreGraphics/CGSConnection.h>
+ #import <CoreGraphics/CGSWindow.h>
+ #import <Foundation/NSRaise.h>
++#include <stdio.h>
+ 
+ const CFStringRef kCGSWindowTitle = CFSTR("WindowTitle");
+ 
+@@ -103,7 +104,7 @@ CGError CGSSetWindowTitle(CGSConnectionID cid, CGSWindowID wid,
+ 
+ CFArrayRef __nullable CGWindowListCreate(CGWindowListOption option, CGWindowID relativeToWindow)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+@@ -112,7 +113,7 @@ CGImageRef __nullable CGWindowListCreateImage(CGRect screenBounds,
+                                               CGWindowID windowID,
+                                               CGWindowImageOption imageOption)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+diff --git a/CoreGraphics/src/CGEvent.c b/CoreGraphics/src/CGEvent.c
+index fba9fd8..ba92696 100644
+--- a/CoreGraphics/src/CGEvent.c
++++ b/CoreGraphics/src/CGEvent.c
+@@ -21,5 +21,5 @@
+ #include <stdio.h>
+ 
+ CGError CGPostMouseEvent(CGPoint mouseCursorPosition, boolean_t updateMouseCursorPosition, CGButtonCount buttonCount, boolean_t mouseButtonDown, ...) {
+-    printf("STUB CGPostMouseEvent called\n");
++    fprintf(stderr, "STUB CGPostMouseEvent called\n");
+ }
+diff --git a/CoreGraphics/src/stubs.c b/CoreGraphics/src/stubs.c
+index 2c7fd5f..1360b9a 100644
+--- a/CoreGraphics/src/stubs.c
++++ b/CoreGraphics/src/stubs.c
+@@ -33,64 +33,64 @@ __attribute__((constructor)) static void initme(void) {
+ 
+ boolean_t CGCursorIsVisible(void) {
+     if(verbose)
+-        puts("STUB: CGCursorIsVisible called");
++        fputs("STUB: CGCursorIsVisible called\n", stderr);
+     return false;
+ }
+ 
+ CGOpenGLDisplayMask CGDisplayIDToOpenGLDisplayMask(CGDirectDisplayID a) {
+     if(verbose)
+-        puts("STUB: CGDisplayIDToOpenGLDisplayMask called");
++        fputs("STUB: CGDisplayIDToOpenGLDisplayMask called\n", stderr);
+     return 0;
+ }
+ 
+ CGError CGDisplayMoveCursorToPoint(CGDirectDisplayID a, CGPoint b) {
+     if(verbose)
+-        puts("STUB: CGDisplayMoveCursorToPoint called");
++        fputs("STUB: CGDisplayMoveCursorToPoint called\n", stderr);
+     return (CGError)0;
+ }
+ 
+ void CGDisplayRestoreColorSyncSettings(void) {
+     if(verbose)
+-        puts("STUB: CGDisplayRestoreColorSyncSettings called");
++        fputs("STUB: CGDisplayRestoreColorSyncSettings called\n", stderr);
+ }
+ 
+ CGError CGGetDisplayTransferByFormula(CGDirectDisplayID a, CGGammaValue *b, CGGammaValue *c, CGGammaValue *d, CGGammaValue *e, CGGammaValue *f, CGGammaValue *g, CGGammaValue *h, CGGammaValue *i, CGGammaValue *j) {
+     if(verbose)
+-        puts("STUB: CGGetDisplayTransferByFormula called");
++        fputs("STUB: CGGetDisplayTransferByFormula called\n", stderr);
+     return (CGError)0;
+ }
+ 
+ CGError CGGetDisplayTransferByTable(CGDirectDisplayID a, uint32_t b, CGGammaValue *c, CGGammaValue *d, CGGammaValue *e, uint32_t *f) {
+     if(verbose)
+-        puts("STUB: CGGetDisplayTransferByTable called");
++        fputs("STUB: CGGetDisplayTransferByTable called\n", stderr);
+     return (CGError)0;
+ }
+ 
+ void CGGetLastMouseDelta(int32_t *a, int32_t *b) {
+     if(verbose)
+-        puts("STUB: CGGetLastMouseDelta called");
++        fputs("STUB: CGGetLastMouseDelta called\n", stderr);
+ }
+ 
+ CGError CGSetDisplayTransferByFormula(CGDirectDisplayID a, CGGammaValue b, CGGammaValue c, CGGammaValue d, CGGammaValue e, CGGammaValue f, CGGammaValue g, CGGammaValue h, CGGammaValue i, CGGammaValue j) {
+     if(verbose)
+-        puts("STUB: CGSetDisplayTransferByFormula called");
++        fputs("STUB: CGSetDisplayTransferByFormula called\n", stderr);
+     return (CGError)0;
+ }
+ 
+ CGError CGSetDisplayTransferByTable(CGDirectDisplayID a, uint32_t b, const CGGammaValue *c, const CGGammaValue *d, const CGGammaValue *e) {
+     if(verbose)
+-        puts("STUB: CGSetDisplayTransferByTable called");
++        fputs("STUB: CGSetDisplayTransferByTable called\n", stderr);
+     return (CGError)0;
+ }
+ 
+ CGError CGSetLocalEventsSuppressionInterval(CFTimeInterval a) {
+     if(verbose)
+-        puts("STUB: CGSetLocalEventsSuppressionInterval called");
++        fputs("STUB: CGSetLocalEventsSuppressionInterval called\n", stderr);
+     return (CGError)0;
+ }
+ 
+ CGWindowLevel CGShieldingWindowLevel(void) {
+     if(verbose)
+-        puts("STUB: CGShieldingWindowLevel called");
++        fputs("STUB: CGShieldingWindowLevel called\n", stderr);
+     return 0;
+ }
+diff --git a/CoreText/CTFontCollection.m b/CoreText/CTFontCollection.m
+index 585cb49..d17cd9e 100644
+--- a/CoreText/CTFontCollection.m
++++ b/CoreText/CTFontCollection.m
+@@ -1,20 +1,21 @@
+ #import <CoreText/CTFontCollection.h>
++#include <stdio.h>
+ 
+ CTFontCollectionRef CTFontCollectionCreateFromAvailableFonts(CFDictionaryRef options)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CFArrayRef _Nullable CTFontCollectionCreateMatchingFontDescriptors(CTFontCollectionRef collection)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CTFontCollectionRef CTFontCollectionCreateWithFontDescriptors(CFArrayRef _Nullable queryDescriptors,
+                                                               CFDictionaryRef _Nullable options)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+diff --git a/CoreText/CTFontDescriptor.m b/CoreText/CTFontDescriptor.m
+index 8866ce5..989d6d0 100644
+--- a/CoreText/CTFontDescriptor.m
++++ b/CoreText/CTFontDescriptor.m
+@@ -27,6 +27,6 @@ const CFStringRef kCTFontPriorityAttribute = CFSTR("NSCTFontPriorityAttribute");
+ 
+ CFTypeRef CTFontDescriptorCopyAttribute(CTFontDescriptorRef descriptor, CFStringRef attribute)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+diff --git a/CoreText/CTFont.m b/CoreText/CTFont.m
+index 5bb94e4..839958e 100644
+--- a/CoreText/CTFont.m
++++ b/CoreText/CTFont.m
+@@ -20,6 +20,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <CoreText/CTFont.h>
+ #import <CoreText/CoreText.h>
+ #import <CoreText/KTFont.h>
++#include <stdio.h>
+ 
+ const CFStringRef kCTFontCopyrightNameKey = CFSTR("CTFontCopyrightName");
+ const CFStringRef kCTFontFamilyNameKey = CFSTR("CTFontFamilyName");
+@@ -60,7 +61,7 @@ const CFStringRef kCTFontFeatureTooltipTextKey = CFSTR("CTFeatureTooltipText");
+ 
+ CTFontRef CTFontCreateWithName(CFStringRef name, CGFloat size, const CGAffineTransform *matrix)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+@@ -68,14 +69,14 @@ CTFontRef CTFontCreateWithNameAndOptions(CFStringRef name, CGFloat size,
+                                          const CGAffineTransform *matrix,
+                                          CTFontOptions options)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CTFontRef CTFontCreateWithFontDescriptor(CTFontDescriptorRef descriptor, CGFloat size,
+                                          const CGAffineTransform *matrix)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+@@ -83,7 +84,7 @@ CTFontRef CTFontCreateWithFontDescriptorAndOptions(CTFontDescriptorRef descripto
+                                                    const CGAffineTransform *matrix,
+                                                    CTFontOptions options)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+@@ -99,7 +100,7 @@ CTFontRef CTFontCreateCopyWithAttributes(CTFontRef font, CGFloat size,
+                                          const CGAffineTransform *matrix,
+                                          CTFontDescriptorRef attributes)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+@@ -108,39 +109,39 @@ CTFontRef CTFontCreateCopyWithSymbolicTraits(CTFontRef font, CGFloat size,
+                                              CTFontSymbolicTraits symTraitValue, 
+                                              CTFontSymbolicTraits symTraitMask)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CTFontRef CTFontCreateCopyWithFamily(CTFontRef font, CGFloat size,
+                                      const CGAffineTransform *matrix, CFStringRef family)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CTFontRef CTFontCreateForString(CTFontRef currentFont, CFStringRef string, CFRange range)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CTFontRef CTFontCreateForStringWithLanguage(CTFontRef currentFont, CFStringRef string,
+                                             CFRange range, CFStringRef language)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CTFontDescriptorRef CTFontCopyFontDescriptor(CTFontRef font)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CFTypeRef CTFontCopyAttribute(CTFontRef font, CFStringRef attribute)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+@@ -150,37 +151,37 @@ CGFloat CTFontGetSize(CTFontRef self) {
+ 
+ CGAffineTransform CTFontGetMatrix(CTFontRef font)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return CGAffineTransformIdentity;
+ }
+ 
+ CTFontSymbolicTraits CTFontGetSymbolicTraits(CTFontRef font)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return kCTFontTraitItalic;
+ }
+ 
+ CFDictionaryRef CTFontCopyTraits(CTFontRef font)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CFArrayRef CTFontCopyDefaultCascadeListForLanguages(CTFontRef font, CFArrayRef languagePrefList)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CFStringRef CTFontCopyPostScriptName(CTFontRef font)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CFStringRef CTFontCopyFamilyName(CTFontRef font)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+@@ -190,38 +191,38 @@ CFStringRef CTFontCopyFullName(CTFontRef self) {
+ 
+ CFStringRef CTFontCopyDisplayName(CTFontRef font)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CFStringRef _Nullable CTFontCopyName(CTFontRef font, CFStringRef nameKey)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CFStringRef CTFontCopyLocalizedName(CTFontRef font, CFStringRef nameKey,
+                                     CFStringRef  _Nullable *actualLanguage)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CFCharacterSetRef CTFontCopyCharacterSet(CTFontRef font)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CFStringEncoding CTFontGetStringEncoding(CTFontRef font)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return CFStringGetSystemEncoding();
+ }
+ 
+ CFArrayRef CTFontCopySupportedLanguages(CTFontRef font)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+@@ -239,7 +240,7 @@ CGFloat CTFontGetLeading(CTFontRef self) {
+ 
+ unsigned int CTFontGetUnitsPerEm(CTFontRef font)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return 0;
+ }
+ 
+@@ -279,7 +280,7 @@ CGPathRef CTFontCreatePathForGlyph(CTFontRef self, CGGlyph glyph,
+ 
+ CGGlyph CTFontGetGlyphWithName(CTFontRef font, CFStringRef glyphName)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return CGNullGlyph;
+ }
+ 
+@@ -287,7 +288,7 @@ CGRect CTFontGetBoundingRectsForGlyphs(CTFontRef font, CTFontOrientation orienta
+                                        const CGGlyph *glyphs, CGRect *boundingRects,
+                                        CFIndex count)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return CGRectMake(0, 0, 0, 0);
+ }
+ 
+@@ -310,37 +311,37 @@ CGRect CTFontGetOpticalBoundsForGlyphs(CTFontRef font, const CGGlyph *glyphs,
+                                        CGRect *boundingRects, CFIndex count,
+                                        CFOptionFlags options)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return CGRectMake(0, 0, 0, 0);
+ }
+ 
+ void CTFontGetVerticalTranslationsForGlyphs(CTFontRef font, const CGGlyph *glyphs,
+                                             CGSize *translations, CFIndex count)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+ }
+ 
+ CFArrayRef CTFontCopyVariationAxes(CTFontRef font)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CFDictionaryRef CTFontCopyVariation(CTFontRef font)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CFArrayRef CTFontCopyFeatures(CTFontRef font)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CFArrayRef CTFontCopyFeatureSettings(CTFontRef font)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+@@ -355,19 +356,19 @@ bool CTFontGetGlyphsForCharacters(CTFontRef font, const UniChar *characters,
+ void CTFontDrawGlyphs(CTFontRef font, const CGGlyph *glyphs, const CGPoint *positions,
+                       size_t count, CGContextRef context)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+ }
+ 
+ CFIndex CTFontGetLigatureCaretPositions(CTFontRef font, CGGlyph glyph, CGFloat *positions,
+                                         CFIndex maxPositions)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return -1;
+ }
+ 
+ CGFontRef CTFontCopyGraphicsFont(CTFontRef font, CTFontDescriptorRef _Nullable *attributes)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+@@ -381,7 +382,7 @@ CTFontCreateWithGraphicsFont(CGFontRef cgFont, CGFloat size,
+ 
+ ATSFontRef CTFontGetPlatformFont(CTFontRef font, CTFontDescriptorRef  _Nullable *attributes)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return 0;
+ }
+ 
+@@ -389,31 +390,31 @@ CTFontRef CTFontCreateWithPlatformFont(ATSFontRef platformFont, CGFloat size,
+                                        const CGAffineTransform *matrix,
+                                        CTFontDescriptorRef attributes)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CTFontRef CTFontCreateWithQuickdrawInstance(ConstStr255Param name, int16_t identifier,
+                                             uint8_t style, CGFloat size)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CFArrayRef CTFontCopyAvailableTables(CTFontRef font, CTFontTableOptions options)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CFDataRef CTFontCopyTable(CTFontRef font, CTFontTableTag table, CTFontTableOptions options)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CFTypeID CTFontGetTypeID(void)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return 0;
+ }
+diff --git a/CoreText/CTFontManager.m b/CoreText/CTFontManager.m
+index 943e1b7..70acf4a 100644
+--- a/CoreText/CTFontManager.m
++++ b/CoreText/CTFontManager.m
+@@ -1,27 +1,28 @@
+ #import <CoreText/CTFontManager.h>
++#include <stdio.h>
+ 
+ const CFStringRef kCTFontManagerRegisteredFontsChangedNotification = CFSTR("CTFontManagerFontChangedNotification");
+ 
+ bool CTFontManagerRegisterGraphicsFont(CGFontRef font, CFErrorRef* error)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ bool CTFontManagerUnregisterGraphicsFont(CGFontRef font, CFErrorRef *error)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CFArrayRef CTFontManagerCopyAvailableFontFamilyNames(void)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ bool CTFontManagerRegisterFontsForURL(CFURLRef fontURL, CTFontManagerScope scope, CFErrorRef * error)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return false;
+ }
+diff --git a/CoreText/CTFrame.m b/CoreText/CTFrame.m
+index 36e73a3..2ae24d2 100644
+--- a/CoreText/CTFrame.m
++++ b/CoreText/CTFrame.m
+@@ -1,41 +1,42 @@
+ #import <CoreText/CTFrame.h>
++#include <stdio.h>
+ 
+ CFRange CTFrameGetStringRange(CTFrameRef frame)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return CFRangeMake(0, 0);
+ }
+ 
+ CFRange CTFrameGetVisibleStringRange(CTFrameRef frame)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return CFRangeMake(0, 0);
+ }
+ 
+ CGPathRef CTFrameGetPath(CTFrameRef frame)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CFDictionaryRef _Nullable CTFrameGetFrameAttributes(CTFrameRef frame)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CFArrayRef CTFrameGetLines(CTFrameRef frame)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ void CTFrameGetLineOrigins(CTFrameRef frame, CFRange range, CGPoint origins[_Nonnull])
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+ }
+ 
+ void CTFrameDraw(CTFrameRef frame, CGContextRef context)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+ }
+diff --git a/CoreText/CTFrameSetter.m b/CoreText/CTFrameSetter.m
+index e801890..afe15ee 100644
+--- a/CoreText/CTFrameSetter.m
++++ b/CoreText/CTFrameSetter.m
+@@ -1,20 +1,21 @@
+ #import <CoreText/CTFrameSetter.h>
++#include <stdio.h>
+ 
+ CFTypeID CTFramesetterGetTypeID(void)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return 0;
+ }
+ 
+ CTFramesetterRef CTFramesetterCreateWithTypesetter(CTTypesetterRef typesetter)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CTFramesetterRef CTFramesetterCreateWithAttributedString(CFAttributedStringRef attrString)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+@@ -23,13 +24,13 @@ CTFrameRef CTFramesetterCreateFrame(CTFramesetterRef framesetter,
+                                     CGPathRef path,
+                                     CFDictionaryRef frameAttributes)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CTTypesetterRef CTFramesetterGetTypesetter(CTFramesetterRef framesetter)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+@@ -39,6 +40,6 @@ CGSize CTFramesetterSuggestFrameSizeWithConstraints(CTFramesetterRef framesetter
+                                                     CGSize constraints,
+                                                     CFRange *fitRange)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return CGSizeZero;
+ }
+diff --git a/CoreText/CTLine.m b/CoreText/CTLine.m
+index 25873ff..b1b334b 100644
+--- a/CoreText/CTLine.m
++++ b/CoreText/CTLine.m
+@@ -1,14 +1,15 @@
+ #import <CoreText/CTLine.h>
++#include <stdio.h>
+ 
+ CFTypeID CTLineGetTypeID(void)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return 0;
+ }
+ 
+ CTLineRef CTLineCreateWithAttributedString(CFAttributedStringRef attrString)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+@@ -16,78 +17,78 @@ CTLineRef CTLineCreateTruncatedLine(CTLineRef line, double width,
+                                     CTLineTruncationType truncationType,
+                                     CTLineRef truncationToken)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CTLineRef CTLineCreateJustifiedLine(CTLineRef line, CGFloat justificationFactor, double justificationWidth)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CFIndex CTLineGetGlyphCount(CTLineRef line)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return -1;
+ }
+ 
+ CFArrayRef CTLineGetGlyphRuns(CTLineRef line)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CFRange CTLineGetStringRange(CTLineRef line)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return CFRangeMake(0, 0);
+ }
+ 
+ double CTLineGetPenOffsetForFlush(CTLineRef line, CGFloat flushFactor, double flushWidth)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return -1.0;
+ }
+ 
+ void CTLineDraw(CTLineRef line, CGContextRef context)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+ }
+ 
+ double CTLineGetTypographicBounds(CTLineRef line, CGFloat *ascent, CGFloat *descent, CGFloat *leading)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return -1.0;
+ }
+ 
+ CGRect CTLineGetBoundsWithOptions(CTLineRef line, CTLineBoundsOptions options)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return CGRectMake(0, 0, 0, 0);
+ }
+ 
+ double CTLineGetTrailingWhitespaceWidth(CTLineRef line)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return -1.0;
+ }
+ 
+ CGRect CTLineGetImageBounds(CTLineRef line, CGContextRef context)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return CGRectMake(0, 0, 0, 0);
+ }
+ 
+ CFIndex CTLineGetStringIndexForPosition(CTLineRef line, CGPoint position)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return -1;
+ }
+ 
+ CGFloat CTLineGetOffsetForStringIndex(CTLineRef line, CFIndex charIndex, CGFloat *secondaryOffset)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return -1.0f;
+ }
+ 
+diff --git a/CoreText/CTParagraphStyle.m b/CoreText/CTParagraphStyle.m
+index 08419e1..89e04d9 100644
+--- a/CoreText/CTParagraphStyle.m
++++ b/CoreText/CTParagraphStyle.m
+@@ -3,11 +3,11 @@
+ #include <stdio.h>
+ 
+ CTParagraphStyleRef CTParagraphStyleCreate(const CTParagraphStyleSetting *settings, size_t settingCount) {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ bool CTParagraphStyleGetValueForSpecifier(CTParagraphStyleRef paragraphStyle, CTParagraphStyleSpecifier spec, size_t valueBufferSize, void *valueBuffer) {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+diff --git a/CoreText/CTRun.m b/CoreText/CTRun.m
+index 51b812e..8783cf6 100644
+--- a/CoreText/CTRun.m
++++ b/CoreText/CTRun.m
+@@ -1,103 +1,104 @@
+ #import <CoreText/CTRun.h>
++#include <stdio.h>
+ 
+ CFTypeID CTRunGetTypeID(void)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return 0;
+ }
+ 
+ CFIndex CTRunGetGlyphCount(CTRunRef run)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return -1;
+ }
+ 
+ CFDictionaryRef CTRunGetAttributes(CTRunRef run)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ CTRunStatus CTRunGetStatus(CTRunRef run)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return 0;
+ }
+ 
+ const CGGlyph * CTRunGetGlyphsPtr(CTRunRef run)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ void CTRunGetGlyphs(CTRunRef run, CFRange range, CGGlyph *buffer)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+ }
+ 
+ const CGPoint * CTRunGetPositionsPtr(CTRunRef run)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ void CTRunGetPositions(CTRunRef run, CFRange range, CGPoint *buffer)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+ }
+ 
+ const CGSize * CTRunGetAdvancesPtr(CTRunRef run)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ void CTRunGetAdvances(CTRunRef run, CFRange range, CGSize *buffer)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+ }
+ 
+ const CFIndex * CTRunGetStringIndicesPtr(CTRunRef run)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return nil;
+ }
+ 
+ void CTRunGetStringIndices(CTRunRef run, CFRange range, CFIndex *buffer)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+ }
+ 
+ CFRange CTRunGetStringRange(CTRunRef run)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return CFRangeMake(0, 0);
+ }
+ 
+ double CTRunGetTypographicBounds(CTRunRef run, CFRange range, CGFloat *ascent, CGFloat *descent, CGFloat *leading)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return -1.0;
+ }
+ 
+ CGRect CTRunGetImageBounds(CTRunRef run, CGContextRef context, CFRange range)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return CGRectMake(0, 0, 0, 0);
+ }
+ 
+ CGAffineTransform CTRunGetTextMatrix(CTRunRef run)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return CGAffineTransformIdentity;
+ }
+ 
+ void CTRunGetBaseAdvancesAndOrigins(CTRunRef runRef, CFRange range, CGSize *advancesBuffer, CGPoint *originsBuffer)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+ }
+ 
+ void CTRunDraw(CTRunRef run, CGContextRef context, CFRange range)
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+ }
+diff --git a/CoreText/stubs.c b/CoreText/stubs.c
+index 1287daa..044e89c 100644
+--- a/CoreText/stubs.c
++++ b/CoreText/stubs.c
+@@ -1,6 +1,6 @@
+ #include <stdio.h>
+ 
+ void *CTFontDescriptorCreateWithAttributes(void) {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+     return NULL;
+ }
+diff --git a/Onyx2D/O2ColorSpace.m b/Onyx2D/O2ColorSpace.m
+--- a/Onyx2D/O2ColorSpace.m
++++ b/Onyx2D/O2ColorSpace.m
+@@ -21,6 +21,7 @@
+ #import <Foundation/NSString.h>
+ #import <Onyx2D/O2ColorSpace.h>
+ #include <string.h>
++#include <stdio.h>
+ 
+ const CFStringRef kO2ColorSpaceDisplayP3 = CFSTR("kCGColorSpaceDisplayP3");
+ const CFStringRef kO2ColorSpaceGenericGray = CFSTR("kCGColorSpaceGenericGray");
+@@ -188,33 +189,33 @@
+ /* END_O2_NAMED_COLOR_SPACES */
+ 
+ O2ColorSpaceRef O2ColorSpaceCreateWithName(CFStringRef name) {
+-    printf("CALLED: O2ColorSpaceCreateWithName\n");
++    fprintf(stderr, "CALLED: O2ColorSpaceCreateWithName\n");
+     if (name == NULL) {
+-        printf("RETURN: O2ColorSpaceCreateWithName NULL\n");
++        fprintf(stderr, "RETURN: O2ColorSpaceCreateWithName NULL\n");
+         return NULL;
+     }
+     if (CFStringCompare(name, kO2ColorSpaceSRGB, 0) == kCFCompareEqualTo) {
+         O2ColorSpaceRef cs = [[O2ColorSpace alloc] initWithDeviceRGB];
+         cs->_name = kO2ColorSpaceSRGB;
+-        printf("RETURN: O2ColorSpaceCreateWithName sRGB %p\n", (void *)cs);
++        fprintf(stderr, "RETURN: O2ColorSpaceCreateWithName sRGB %p\n", (void *)cs);
+         return cs;
+     }
+     if (CFStringCompare(name, kO2ColorSpaceDisplayP3, 0) == kCFCompareEqualTo) {
+         O2ColorSpaceRef cs = [[O2ColorSpace alloc] init];
+         cs->_type = kO2ColorSpaceModelRGB;
+-        printf("RETURN: O2ColorSpaceCreateWithName P3 %p\n", (void *)cs);
++        fprintf(stderr, "RETURN: O2ColorSpaceCreateWithName P3 %p\n", (void *)cs);
+         return cs;
+     }
+     int model = namedColorSpaceModel(name);
+     if (model >= 0) {
+         O2ColorSpaceRef cs = [[O2ColorSpace alloc] init];
+         cs->_type = model;
+-        printf("RETURN: O2ColorSpaceCreateWithName named %p\n", (void *)cs);
++        fprintf(stderr, "RETURN: O2ColorSpaceCreateWithName named %p\n", (void *)cs);
+         return cs;
+     }
+-    printf("unknown color space name\n");
++    fprintf(stderr, "unknown color space name\n");
+     CFShow(name);
+-    printf("RETURN: O2ColorSpaceCreateWithName NULL\n");
++    fprintf(stderr, "RETURN: O2ColorSpaceCreateWithName NULL\n");
+     return NULL;
+ }
+ 
