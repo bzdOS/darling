@@ -676,3 +676,5 @@ cocotron cocotron-wayland-cursor.patch
 xnu xnu-emulation-tracee-stop.patch
 # a tracee takes signals as exceptions before the stop of PT_ATTACHEXC can reach it
 darlingserver darlingserver-tracer-attach-sigexc.patch
+# SIGEMT and SIGINFO travel as Linux SIGSTKFLT and SIGPWR, which macOS does not have
+xnu xnu-emulation-signal-emt-info.patch

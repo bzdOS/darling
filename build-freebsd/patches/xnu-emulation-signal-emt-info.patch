@@ -1,0 +1,26 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/conversion/signal/duct_signals.c b/darling/src/libsystem_kernel/emulation/src/conversion/signal/duct_signals.c
+index 184af58..7ad8ba5 100644
+--- a/darling/src/libsystem_kernel/emulation/src/conversion/signal/duct_signals.c
++++ b/darling/src/libsystem_kernel/emulation/src/conversion/signal/duct_signals.c
+@@ -63,6 +63,12 @@ int signum_linux_to_bsd(int signum)
+ 			return SIGUSR1;
+ 		case LINUX_SIGUSR2:
+ 			return SIGUSR2;
++		// Linux has no SIGEMT and no SIGINFO: they travel as STKFLT and PWR, which the loader turns into
++		// the signals of the host.
++		case LINUX_SIGSTKFLT:
++			return SIGEMT;
++		case LINUX_SIGPWR:
++			return SIGINFO;
+ 		case SIGNAL_TRACEE_STOP:
+ 			return SIGSTOP;
+ 		default:
+@@ -134,6 +140,8 @@ int signum_bsd_to_linux(int signum)
+ 			return LINUX_SIGUSR2;
+ 		case SIGINFO:
+ 			return LINUX_SIGPWR;
++		case SIGEMT:
++			return LINUX_SIGSTKFLT;
+ 		default:
+ 			return 0;
+ 	}
