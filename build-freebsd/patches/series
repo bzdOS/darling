@@ -706,3 +706,7 @@ xnu xnu-emulation-setexec-header-errno.patch
 # so that no fork and exec of another thread can take one along. Needs an mldr that translates MSG_CMSG_CLOEXEC.
 # Applies after xnu-emulation-setexec-header-errno.patch. Checked by spawn-file-actions-probe.
 xnu xnu-emulation-received-cloexec.patch
+# xnu-emulation-spawn-attribute-order.patch: posix_spawn changed ids, group, session and signal mask before the file
+# actions, and a failed SETEXEC kept them. Applies after xnu-emulation-received-cloexec.patch. Checked by
+# spawn-file-actions-probe.
+xnu xnu-emulation-spawn-attribute-order.patch
