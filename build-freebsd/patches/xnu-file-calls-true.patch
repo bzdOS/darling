@@ -1,0 +1,223 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchownat.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchownat.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchownat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchownat.c
+@@ -14,12 +14,11 @@
+ 
+ long sys_fchownat(int fd, const char* path, int uid, int gid, int flag)
+ {
+-#if 0
+ 	int ret;
+ 	struct vchroot_expand_args vc;
+ 	int linux_flags;
+ 
+-	vc.flags = VCHROOT_FOLLOW;
++	vc.flags = (flag & BSD_AT_SYMLINK_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
+ 	vc.dfd = atfd(fd);
+ 	
+ 	ret = vchroot_expand_path(&vc, path);
+@@ -36,7 +35,4 @@
+ 		ret = errno_linux_to_bsd(ret);
+ 
+ 	return ret;
+-#else
+-	return 0;
+-#endif
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchmodat.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchmodat.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchmodat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchmodat.c
+@@ -32,31 +32,6 @@
+ 	#define __NR_fstatat64 __NR_newfstatat
+ #endif
+ 
+-int do_linux_fchmodat(int fd, const char* path, int mode, int flag) {
+-	if (flag == 0) {
+-		return LINUX_SYSCALL(__NR_fchmodat, fd, path, mode);
+-	} else {
+-		struct linux_stat st;
+-		if (LINUX_SYSCALL(__NR_fstatat64, fd, path, &st, LINUX_AT_EMPTY_PATH | LINUX_AT_SYMLINK_NOFOLLOW) != 0)
+-			return -1;
+-
+-		// on Linux, symlinks can't be chmodded (only their targets)
+-		//
+-		// we can't open a file handle directly on the symlink
+-		// and do fchmod/chmod on that because Linux ignores us
+-		// and follows the symlink anyways
+-		//
+-		// this still happens even if we try to open a file handle to
+-		// the symlink and modify it through `/proc/self/fd`
+-		//
+-		// so instead, just return success
+-		if (S_ISLNK(st.st_mode))
+-			return 0;
+-
+-		return LINUX_SYSCALL(__NR_fchmodat, fd, path, mode);
+-	}
+-};
+-
+ long sys_fchmodat(int fd, const char* path, int mode, int flag)
+ {
+ 	int ret;
+@@ -74,7 +49,7 @@
+ 	if (linux_flags == LINUX_AT_INVALID)
+ 		return -EINVAL;
+ 
+-	ret = do_linux_fchmodat(vc.dfd, vc.path, mode, linux_flags);
++	ret = LINUX_SYSCALL(__NR_fchmodat, vc.dfd, vc.path, mode, linux_flags);
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchmod_extended.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchmod_extended.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchmod_extended.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchmod_extended.c
+@@ -11,18 +11,22 @@
+ {
+ 	int ret;
+ 
+-	// apparently, these are supposed to go through successfully
+-	if (uid == KAUTH_UID_NONE || gid == KAUTH_GID_NONE || mode == -1) {
+-		return 0;
+-	}
++	int linux_uid = (uid == KAUTH_UID_NONE) ? -1 : uid;
++	int linux_gid = (gid == KAUTH_GID_NONE) ? -1 : gid;
+ 
+-	ret = LINUX_SYSCALL2(__NR_fchmod, fd, mode);
+-	if (ret < 0)
+-		return errno_linux_to_bsd(ret);
++	// each field changes on its own; mode == -1 and KAUTH_*_NONE mean leave that field unchanged
++
++	if (mode != -1) {
++		ret = LINUX_SYSCALL2(__NR_fchmod, fd, mode);
++		if (ret < 0)
++			return errno_linux_to_bsd(ret);
++	}
+ 	
+-	ret = LINUX_SYSCALL(__NR_fchown, fd, uid, gid);
+-	if (ret < 0)
+-		return errno_linux_to_bsd(ret);
++	if (linux_uid != -1 || linux_gid != -1) {
++		ret = LINUX_SYSCALL(__NR_fchown, fd, linux_uid, linux_gid);
++		if (ret < 0)
++			return errno_linux_to_bsd(ret);
++	}
+ 
+ 	return ret;
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/chmod_extended.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/chmod_extended.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/chmod_extended.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/chmod_extended.c
+@@ -5,6 +5,7 @@
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/common/bsdthread/per_thread_wd.h>
+ #include <darling/emulation/linux_premigration/vchroot_expand.h>
++#include <sys/kauth.h>
+ 
+ long sys_chmod_extended(const char* path, int uid, int gid, int mode, void* xsec)
+ {
+@@ -18,21 +19,28 @@
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
++	int linux_uid = (uid == KAUTH_UID_NONE) ? -1 : uid;
++	int linux_gid = (gid == KAUTH_GID_NONE) ? -1 : gid;
++
++	if (mode != -1) {
+ 	#if defined(__NR_chmod)
+ 		ret = LINUX_SYSCALL(__NR_chmod, vc.path, mode);
+ 	#else
+ 		ret = LINUX_SYSCALL(__NR_fchmodat, LINUX_AT_FDCWD, vc.path, mode, 0);
+ 	#endif
+-	if (ret < 0)
+-		return errno_linux_to_bsd(ret);
++		if (ret < 0)
++			return errno_linux_to_bsd(ret);
++	}
+ 
++	if (linux_uid != -1 || linux_gid != -1) {
+ 	#if defined(__NR_chown)
+-		ret = LINUX_SYSCALL(__NR_chown, vc.path, uid, gid);
++		ret = LINUX_SYSCALL(__NR_chown, vc.path, linux_uid, linux_gid);
+ 	#else
+-		ret = LINUX_SYSCALL(__NR_fchownat, LINUX_AT_FDCWD, vc.path, uid, gid, 0);
++		ret = LINUX_SYSCALL(__NR_fchownat, LINUX_AT_FDCWD, vc.path, linux_uid, linux_gid, 0);
+ 	#endif
+-	if (ret < 0)
+-		return errno_linux_to_bsd(ret);
++		if (ret < 0)
++			return errno_linux_to_bsd(ret);
++	}
+ 
+ 	return ret;
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/fcntl/fcntl.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/fcntl/fcntl.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/fcntl/fcntl.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/fcntl/fcntl.c
+@@ -123,8 +123,8 @@
+ 		case F_FULLFSYNC: {
+ 			ret = LINUX_SYSCALL1(__NR_fsync, fd);
+ 			if (ret < 0)
+-				ret = errno_linux_to_bsd(ret);
+-			return 0;
++				return errno_linux_to_bsd(ret);
++			return ret;
+ 		};
+ 		// TODO: implement remaining commands
+ 		default:
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchown.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchown.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchown.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchown.c
+@@ -6,7 +6,6 @@
+ 
+ long sys_fchown(int fd, int uid, int gid)
+ {
+-#if 0
+ 	int ret;
+ 
+ #ifdef __NR_fchown32
+@@ -18,7 +17,4 @@
+ 		ret = errno_linux_to_bsd(ret);
+ 
+ 	return ret;
+-#else
+-	return 0;
+-#endif
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/lchown.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/lchown.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/lchown.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/lchown.c
+@@ -9,7 +9,6 @@
+ 
+ long sys_lchown(const char* path, int uid, int gid)
+ {
+-#if 0
+ 	int ret;
+ 	struct vchroot_expand_args vc;
+ 
+@@ -29,7 +28,4 @@
+ 		ret = errno_linux_to_bsd(ret);
+ 
+ 	return ret;
+-#else
+-	return 0;
+-#endif
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/xattr/setattrlist_generic.c b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/xattr/setattrlist_generic.c
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/xattr/setattrlist_generic.c
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/xattr/setattrlist_generic.c
+@@ -8,7 +8,6 @@
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ 
+ extern char *strcpy(char *dest, const char *src);
+-extern int do_linux_fchmodat(int fd, const char* path, int mode, int flag);
+ 
+ #define ATTR_BIT_MAP_COUNT 5
+ 
+@@ -129,7 +128,7 @@
+ 	{
+ 		int perms = *((int*) next);
+ #if HAS_PATH
+-		rv = do_linux_fchmodat(LINUX_AT_FDCWD, vc.path, perms, linux_at_flag);
++		rv = LINUX_SYSCALL(__NR_fchmodat, LINUX_AT_FDCWD, vc.path, perms, linux_at_flag);
+ #else
+ 		rv = LINUX_SYSCALL(__NR_fchmod, fd, perms);
+ #endif

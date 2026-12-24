@@ -1020,3 +1020,5 @@ xnu xnu-emulation-psynch-errors.patch
 darlingserver darlingserver-psynch-errors.patch
 # the audit token: a pid version per fork and exec, real ids and the security token follow a change of user
 darlingserver darlingserver-audit-token.patch
+# chown, extended chmod, chmod of a link and F_FULLFSYNC do their work and return its result
+xnu xnu-file-calls-true.patch
