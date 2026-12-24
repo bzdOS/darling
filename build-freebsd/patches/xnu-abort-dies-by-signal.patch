@@ -1,0 +1,48 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/abort_with_payload.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/abort_with_payload.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/abort_with_payload.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/abort_with_payload.c
+@@ -1,5 +1,6 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/abort_with_payload.h>
+ 
++#include <sys/errno.h>
+ #include <sys/signal.h>
+ 
+ #include <darling/emulation/xnu_syscall/bsd/impl/signal/kill.h>
+@@ -11,26 +12,23 @@ long sys_abort_with_payload(unsigned int
+ {
+ 	__simple_printf("abort_with_payload: reason: %s; code: %lu\n",
+ 	                reason_string ? reason_string : "(null)", reason_code);
+-	// First raise SIGABRT for the current thread so a coredump / signal
+-	// handler can run. Then ensure the process actually terminates — caller
+-	// (dyld's abort_with_payload_wrapper) treats this as __noreturn__ and
+-	// emits `brk #1` if we ever return.
++	// START_ABORT_DIES_BY_SIGNAL
++	// XNU sends SIGABRT to the calling thread, and the libsyscall wrapper follows with SIGKILL
++	// when a handler returns or the signal is ignored: the parent sees a death by signal either
++	// way, never an exit status. This call does not return to a caller which counts on that.
+ 	linux_signal_own_thread(LINUX_SIGABRT);
+-	LINUX_SYSCALL1(__NR_exit_group, 128 + SIGABRT);
++	linux_signal_own_thread(LINUX_SIGKILL);
++	LINUX_SYSCALL1(__NR_exit_group, 128 + SIGKILL);
+ 	__builtin_unreachable();
++	// END_ABORT_DIES_BY_SIGNAL
+ }
+ 
+ long sys_terminate_with_payload(int pid, unsigned int reason_namespace, unsigned long long reason_code, void *payload, unsigned int payload_size, const char *reason_string, unsigned long long reason_flags)
+ {
+ 	__simple_printf("terminate_with_payload: pid=%d reason: %s; code: %lu\n",
+ 	                pid, reason_string ? reason_string : "(null)", reason_code);
+-	// On Darwin this targets the given pid; we approximate by exiting if it
+-	// refers to us (pid<=0 means current process group / -1 means self in
+-	// many call sites). For other pids we send SIGKILL.
+-	if (pid <= 0) {
+-		LINUX_SYSCALL1(__NR_exit_group, 128 + SIGKILL);
+-		__builtin_unreachable();
+-	}
+-	sys_kill(pid, SIGKILL, 1);
+-	return 0;
++	// XNU: SIGKILL to that process; no number stands for the caller or a group
++	if (pid <= 0)
++		return -EINVAL;
++	return sys_kill(pid, SIGKILL, 1);
+ }

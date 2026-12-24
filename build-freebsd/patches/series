@@ -874,3 +874,5 @@ cocotron cocotron-appkit-miniaturize-order.patch
 xnu xnu-sigexc-classify-frame.patch
 # darlingserver-mach-receive-ring.patch: every receive, an empty poll included, formatted a [migprobe] line and wrote it to standard error on the server's single thread; the record goes to the diagnostic ring, and only with DSERVER_DIAG_RING set
 darlingserver darlingserver-mach-receive-ring.patch
+# xnu-abort-dies-by-signal.patch: abort_with_payload left with an exit status when SIGABRT did not end the process, and terminate_with_payload took pid 0 and below for the caller and swallowed the error of the kill
+xnu xnu-abort-dies-by-signal.patch
