@@ -870,3 +870,5 @@ cocotron cocotron-appkit-subview-reorder.patch
 cocotron cocotron-appkit-moved-layer-views.patch
 # the delegate hears of miniaturizing and restoring in order, and children come back
 cocotron cocotron-appkit-miniaturize-order.patch
+# an 8 KB alternate stack holds a handler
+xnu xnu-sigexc-classify-frame.patch

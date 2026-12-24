@@ -1,0 +1,114 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+index e0314bc..36c7911 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -960,6 +960,58 @@ static void sigexc_host_default(int linux_signum)
+ }
+ // END_SIGEXC_HOST_DEFAULT
+ 
++// START_SIGEXC_CLASSIFY
++// The server, and a tracer through it, say what becomes of the signal: they take the state of the thread and may
++// change it. That state is large, and the frame of sigexc_handler is set aside on the stack of the handler together
++// with the frames below it (sigexc_run_below), which may be as small as the kernel accepts. So the state lives in a
++// frame of its own, gone by the time the handler is called.
++// Updates the numbers of the signal to act on; false for a signal that is dropped.
++static __attribute__((noinline)) bool sigexc_classify(int* linux_signum, int* bsd_signum,
++	const struct linux_siginfo* info, struct linux_ucontext* ctxt)
++{
++#ifdef __x86_64__
++	kern_printf("sigexc: have RIP 0x%llx\n", ctxt->uc_mcontext.gregs.rip);
++#endif
++
++#if defined(__x86_64__)
++	x86_thread_state64_t tstate;
++#elif defined(__i386__)
++	x86_thread_state32_t tstate;
++#elif defined(__aarch64__) || defined(__arm64__)
++	arm_thread_state64_t tstate;
++#endif
++	sigexc_float_state_t fstate;
++
++	state_to_kernel(ctxt, &tstate, &fstate);
++	int ret = dserver_rpc_sigprocess(*bsd_signum, *linux_signum, info->si_pid, info->si_code, info->si_addr, &tstate, &fstate, bsd_signum);
++// START_SIGEXC_DEGRADE_SIGPROCESS
++	if (ret < 0) {
++		// the server could not classify the signal: it takes, as it is, the action the application
++		// set for it. Dropping one with the default action would leave a fault to repeat for ever.
++		{
++			char _buf[192];
++			int _n = __simple_sprintf(_buf,
++				"sigexc: dserver_rpc_sigprocess failed code=%d (guest_errno=%d host_ECONNREFUSED=61 maps->111) pid=%d tid=%d linux_signum=%d\n",
++				ret, -ret, (int)LINUX_SYSCALL(__NR_getpid), (int)LINUX_SYSCALL(__NR_gettid), *linux_signum);
++			if (_n > 0)
++				LINUX_SYSCALL(__NR_write, 2, _buf, _n);
++		}
++		*bsd_signum = signum_linux_to_bsd(*linux_signum);
++		// the tracee stop arrives as a number the tables of the handlers do not cover
++		*linux_signum = signum_bsd_to_linux(*bsd_signum);
++		return true;
++	}
++// END_SIGEXC_DEGRADE_SIGPROCESS
++	state_from_kernel(ctxt, &tstate, &fstate);
++
++	if (!*bsd_signum)
++		return false;
++
++	*linux_signum = signum_bsd_to_linux(*bsd_signum);
++	return true;
++}
++// END_SIGEXC_CLASSIFY
++
+ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_ucontext* ctxt)
+ {
+ 	struct sigexc_interrupt interrupt;
+@@ -1003,49 +1055,12 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
+ 	}
+ // END_SIGEXC_CONT_NOT_REPORTED
+ 
+-#ifdef __x86_64__
+-	kern_printf("sigexc: have RIP 0x%llx\n", ctxt->uc_mcontext.gregs.rip);
+-#endif
+-
+-#if defined(__x86_64__)
+-	x86_thread_state64_t tstate;
+-#elif defined(__i386__)
+-	x86_thread_state32_t tstate;
+-#elif defined(__aarch64__) || defined(__arm64__)
+-	arm_thread_state64_t tstate;
+-#endif
+-	sigexc_float_state_t fstate;
+-
+-	state_to_kernel(ctxt, &tstate, &fstate);
+-	int ret = dserver_rpc_sigprocess(bsd_signum, linux_signum, info->si_pid, info->si_code, info->si_addr, &tstate, &fstate, &bsd_signum);
+-// START_SIGEXC_DEGRADE_SIGPROCESS
+-	if (ret < 0) {
+-		// the server could not classify the signal: it takes, as it is, the action the application
+-		// set for it. Dropping one with the default action would leave a fault to repeat for ever.
+-		{
+-			char _buf[192];
+-			int _n = __simple_sprintf(_buf,
+-				"sigexc: dserver_rpc_sigprocess failed code=%d (guest_errno=%d host_ECONNREFUSED=61 maps->111) pid=%d tid=%d linux_signum=%d\n",
+-				ret, -ret, (int)LINUX_SYSCALL(__NR_getpid), (int)LINUX_SYSCALL(__NR_gettid), linux_signum);
+-			if (_n > 0)
+-				LINUX_SYSCALL(__NR_write, 2, _buf, _n);
+-		}
+-		bsd_signum = signum_linux_to_bsd(linux_signum);
+-		// the tracee stop arrives as a number the tables of the handlers do not cover
+-		linux_signum = signum_bsd_to_linux(bsd_signum);
+-		goto forward;
+-	}
+-// END_SIGEXC_DEGRADE_SIGPROCESS
+-	state_from_kernel(ctxt, &tstate, &fstate);
+-
+-	if (!bsd_signum)
++	if (!sigexc_classify(&linux_signum, &bsd_signum, info, ctxt))
+ 	{
+ 		kern_printf("sigexc: drop signal\n");
+ 		goto out;
+ 	}
+ 
+-	linux_signum = signum_bsd_to_linux(bsd_signum);
+-
+ forward:
+ 	if (sig_handlers[linux_signum] != SIG_IGN)
+ 	{
