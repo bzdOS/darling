@@ -1,0 +1,81 @@
+diff --git a/QuartzCore/CATransactionGroup.h b/QuartzCore/CATransactionGroup.h
+--- a/QuartzCore/CATransactionGroup.h
++++ b/QuartzCore/CATransactionGroup.h
+@@ -30,6 +30,8 @@
+             animation: (CAAnimation *) animation;
+ // the animation has ended or was taken away, which of the two the clock says; counted once however often called
+ - (void) finish;
++// sends -animationDidStart: when it is due; called once, after the animation this one replaces has been finished
++- (void) reportStartWhenDue;
+ @end
+ 
+ @interface CATransaction (CAAnimationCompletion)
+diff --git a/QuartzCore/CATransactionGroup.m b/QuartzCore/CATransactionGroup.m
+--- a/QuartzCore/CATransactionGroup.m
++++ b/QuartzCore/CATransactionGroup.m
+@@ -83,17 +83,27 @@
+         _animation = [animation retain];
+         _start = MAX([animation beginTime], now);
+         _end = seconds < 0 ? HUGE_VAL : now + seconds;
++    }
++    return self;
++}
+ 
+-        if ([[animation delegate]
++// Not from -init: a report that is due at once goes to the main queue at once, ahead of the stop of an animation
++// that is finished afterwards.
++- (void) reportStartWhenDue {
++    double delay;
++
++    @synchronized(self) {
++        if (_startReported || ![[_animation delegate]
+                     respondsToSelector: @selector(animationDidStart:)])
+-            dispatch_after(
+-                    dispatch_time(DISPATCH_TIME_NOW,
+-                                  (int64_t) ((_start - now) * NSEC_PER_SEC)),
+-                    dispatch_get_main_queue(), ^{
+-                        [self _reportStart];
+-                    });
++            return;
++        delay = _start - CACurrentMediaTime();
+     }
+-    return self;
++
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
++                                 (int64_t) (MAX(delay, 0) * NSEC_PER_SEC)),
++                   dispatch_get_main_queue(), ^{
++                       [self _reportStart];
++                   });
+ }
+ 
+ // The delegate is told on the main thread and never inside the caller, and before the completion blocks count
+diff --git a/QuartzCore/CALayer.m b/QuartzCore/CALayer.m
+--- a/QuartzCore/CALayer.m
++++ b/QuartzCore/CALayer.m
+@@ -74,6 +74,7 @@
+             [CATransaction _tokenForNewAnimation: animation];
+ 
+     finishCompletionToken(layer, key);
++    [token reportStartWhenDue];
+     if (token != nil) {
+         NSMutableDictionary *tokens =
+                 objc_getAssociatedObject(layer, &kCompletionTokens);
+diff --git a/AppKit/NSAnimation/NSAnimationContext.m b/AppKit/NSAnimation/NSAnimationContext.m
+--- a/AppKit/NSAnimation/NSAnimationContext.m
++++ b/AppKit/NSAnimation/NSAnimationContext.m
+@@ -30,6 +30,7 @@
+ // implemented in QuartzCore
+ @protocol NSAnimationContextToken
+ - (void) finish;
++- (void) reportStartWhenDue;
+ @end
+ 
+ @interface CATransaction (NSAnimationContext)
+@@ -162,6 +163,7 @@
+ 
+     [(id<NSAnimationContextToken>) [tokens objectForKey: key] finish];
+     [tokens removeObjectForKey: key];
++    [token reportStartWhenDue];
+     if (token == nil)
+         return;
+ 

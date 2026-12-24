@@ -890,3 +890,6 @@ darlingserver darlingserver-send-timeout-trace.patch
 darlingserver darlingserver-attach-resume-only-stopped.patch
 # a fixed vm_remap() of shared pages succeeded at another address
 darlingserver darlingserver-vm-remap-fixed.patch
+# cocotron-quartzcore-animation-start-after-stop.patch: a replaced animation reported its stop after the new start.
+# Applies after cocotron-quartzcore-layer-animation-lifetime.patch.
+cocotron cocotron-quartzcore-animation-start-after-stop.patch
