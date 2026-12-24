@@ -8,6 +8,8 @@
 #
 # Usage: DARLING_SRC_DIR=... DARLING_OVERLAY=... DARLING_BUILD_DIR=... sh build-freebsd/build-source-framework.sh <Name>
 set -e
+# the tools the stage list records as tool:<name> are the ones of this PATH
+PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
 
 NAME="${1:?framework name, e.g. CoreWLAN}"
 SRC="${DARLING_SRC_DIR:?}"; OV="${DARLING_OVERLAY:?}"; BD="${DARLING_BUILD_DIR:?}"
@@ -50,9 +52,11 @@ for rel in $SOURCES; do
 done
 
 # -syslibroot/-Z: resolve libSystem.B.dylib re-exports inside the staged overlay, not the host.
+# Provider versions 65535.255.255, as build-gui.sh sets them: a binary linked against this framework may require
+# any compatibility version of it.
 ld64.lld -dylib -arch x86_64 -platform_version macos 10.12 10.12 \
 	-syslibroot "$STAGED" -Z \
-	-compatibility_version 1.0.0 -current_version 1.0.0 \
+	-compatibility_version 65535.255.255 -current_version 65535.255.255 \
 	-install_name "/System/Library/Frameworks/$NAME.framework/Versions/A/$NAME" \
 	-o "$WORK/$NAME" $OBJS \
 	"$STAGED/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation" \
