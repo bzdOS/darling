@@ -1,0 +1,545 @@
+diff --git a/AppKit/CMakeLists.txt b/AppKit/CMakeLists.txt
+index 65ad195..ac06cd1 100644
+--- a/AppKit/CMakeLists.txt
++++ b/AppKit/CMakeLists.txt
+@@ -100,6 +100,39 @@ else()
+ 	set(XDG_SHELL_HEADERS "")
+ endif()
+ 
++# cursor-shape (the standard cursors of Wayland.backend) names the tablet tool interface, so the tablet protocol
++# comes with it. Both are generated like xdg-shell and join its lists.
++if (XDG_SHELL_SOURCES)
++	set(WAYLAND_CURSOR_PROTOCOLS stable/tablet/tablet-v2 staging/cursor-shape/cursor-shape-v1)
++	foreach (PROTOCOL ${WAYLAND_CURSOR_PROTOCOLS})
++		get_filename_component(PROTOCOL_DIR "${PROTOCOL}" DIRECTORY)
++		get_filename_component(PROTOCOL_NAME "${PROTOCOL}" NAME)
++		find_file(WAYLAND_XML_${PROTOCOL_NAME} ${PROTOCOL_NAME}.xml
++			PATHS
++				/usr/share/wayland-protocols/${PROTOCOL_DIR}
++				/usr/local/share/wayland-protocols/${PROTOCOL_DIR}
++		)
++		if (NOT WAYLAND_XML_${PROTOCOL_NAME})
++			message(WARNING "${PROTOCOL_NAME}.xml not found; Wayland.backend disabled")
++			set(XDG_SHELL_SOURCES "")
++			set(XDG_SHELL_HEADERS "")
++			break()
++		endif()
++		set(PROTOCOL_HEADER "${CMAKE_CURRENT_BINARY_DIR}/${PROTOCOL_NAME}-client-protocol.h")
++		set(PROTOCOL_CODE   "${CMAKE_CURRENT_BINARY_DIR}/${PROTOCOL_NAME}-client-protocol.c")
++		add_custom_command(
++			OUTPUT  "${PROTOCOL_HEADER}"
++			COMMAND "${WAYLAND_SCANNER}" client-header "${WAYLAND_XML_${PROTOCOL_NAME}}" "${PROTOCOL_HEADER}"
++		)
++		add_custom_command(
++			OUTPUT  "${PROTOCOL_CODE}"
++			COMMAND "${WAYLAND_SCANNER}" private-code "${WAYLAND_XML_${PROTOCOL_NAME}}" "${PROTOCOL_CODE}"
++		)
++		list(APPEND XDG_SHELL_SOURCES "${PROTOCOL_CODE}")
++		list(APPEND XDG_SHELL_HEADERS "${PROTOCOL_HEADER}")
++	endforeach()
++endif()
++
+ include_directories(
+ 	${CMAKE_SOURCE_DIR}/src/external/icu/icuSources/i18n
+ 	${CMAKE_SOURCE_DIR}/src/external/icu/icuSources/common
+@@ -696,6 +729,7 @@ if (XDG_SHELL_SOURCES)
+ 			Wayland.backend/WaylandDisplay.m
+ 			Wayland.backend/WaylandWindow.m
+ 			Wayland.backend/WaylandInput.m
++			Wayland.backend/WaylandCursor.m
+ 			${XDG_SHELL_SOURCES}
+ 			${XDG_SHELL_HEADERS}
+ 		INFO_PLIST
+diff --git a/AppKit/NSCursor.m b/AppKit/NSCursor.m
+index 0d2203b..c133299 100644
+--- a/AppKit/NSCursor.m
++++ b/AppKit/NSCursor.m
+@@ -257,6 +257,15 @@ static NSMutableArray *_cursorStack = nil;
+     return shared;
+ }
+ 
+++ (NSCursor *) IBeamCursorForVerticalLayout {
++    static NSCursor *shared = nil;
++
++    if (shared == nil)
++        shared = [[self alloc] initWithName: NSStringFromSelector(_cmd)];
++
++    return shared;
++}
++
+ + (NSCursor *) openHandCursor {
+     static NSCursor *shared = nil;
+ 
+@@ -365,10 +374,7 @@ static NSMutableArray *_cursorStack = nil;
+ }
+ 
+ + (void) setHiddenUntilMouseMoves: (BOOL) flag {
+-    if (flag)
+-        [self hide];
+-    else
+-        [self unhide];
++    [[NSDisplay currentDisplay] setCursorHiddenUntilMouseMoves: flag];
+ }
+ 
+ - initWithImage: (NSImage *) image
+diff --git a/AppKit/NSDisplay.m b/AppKit/NSDisplay.m
+index eefdc87..abb2ddc 100644
+--- a/AppKit/NSDisplay.m
++++ b/AppKit/NSDisplay.m
+@@ -136,6 +136,14 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+     NSInvalidAbstractInvocation();
+ }
+ 
++// A backend that sees the pointer move shows the cursor again then.
++- (void) setCursorHiddenUntilMouseMoves: (BOOL) flag {
++    if (flag)
++        [self hideCursor];
++    else
++        [self unhideCursor];
++}
++
+ // Arrow, IBeam, HorizontalResize, VerticalResize
+ - (id) cursorWithName: (NSString *) name {
+     NSInvalidAbstractInvocation();
+diff --git a/AppKit/Wayland.backend/WaylandCursor.h b/AppKit/Wayland.backend/WaylandCursor.h
+new file mode 100644
+index 0000000..e707988
+--- /dev/null
++++ b/AppKit/Wayland.backend/WaylandCursor.h
+@@ -0,0 +1,31 @@
++/* The cursor of the Wayland backend: either a shape the compositor draws itself (cursor-shape-v1), or the
++ * application's own image in a wl_buffer for the pointer's cursor surface. */
++
++#import <Foundation/Foundation.h>
++
++#include <wayland-client.h>
++
++@class NSImage;
++
++@interface WaylandCursor : NSObject {
++    uint32_t _shape;
++    struct wl_buffer *_buffer;
++    NSPoint _hotSpot;
++}
++
++/* a standard NSCursor, by the name of its class method; an unknown name gets the default shape */
+++ (instancetype) cursorWithName: (NSString *) name;
++
++/* nil if the image cannot be put into a buffer */
++- (instancetype) initWithImage: (NSImage *) image
++                       hotSpot: (NSPoint) hotSpot
++                           shm: (struct wl_shm *) shm;
++
++/* 0 for an image cursor */
++- (uint32_t) shape;
++/* NULL for a shape cursor */
++- (struct wl_buffer *) buffer;
++/* from the top left corner of the image */
++- (NSPoint) hotSpot;
++
++@end
+diff --git a/AppKit/Wayland.backend/WaylandCursor.m b/AppKit/Wayland.backend/WaylandCursor.m
+new file mode 100644
+index 0000000..5536429
+--- /dev/null
++++ b/AppKit/Wayland.backend/WaylandCursor.m
+@@ -0,0 +1,136 @@
++#import "WaylandCursor.h"
++#import "WaylandWindow.h"
++
++#import <AppKit/NSGraphicsContext.h>
++#import <AppKit/NSImage.h>
++
++#include <cursor-shape-v1-client-protocol.h>
++
++#import <math.h>
++#import <sys/mman.h>
++#import <unistd.h>
++
++/* compositors accept larger ones, but no pointer image is meant to be */
++#define WAYLAND_CURSOR_MAX_SIZE 256
++
++@implementation WaylandCursor
++
+++ (instancetype) cursorWithName: (NSString *) name {
++    static const struct {
++        NSString *name;
++        uint32_t shape;
++    } shapes[] = {
++        { @"arrowCursor", WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT },
++        { @"IBeamCursor", WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT },
++        { @"IBeamCursorForVerticalLayout", WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_VERTICAL_TEXT },
++        { @"pointingHandCursor", WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER },
++        { @"closedHandCursor", WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRABBING },
++        { @"openHandCursor", WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_GRAB },
++        { @"crosshairCursor", WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CROSSHAIR },
++        { @"resizeLeftRightCursor", WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_EW_RESIZE },
++        { @"resizeLeftCursor", WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_W_RESIZE },
++        { @"resizeRightCursor", WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_E_RESIZE },
++        { @"resizeUpCursor", WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_N_RESIZE },
++        { @"resizeDownCursor", WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_S_RESIZE },
++        { @"resizeUpDownCursor", WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NS_RESIZE },
++        { @"dragCopyCursor", WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_COPY },
++        { @"dragLinkCursor", WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_ALIAS },
++        { @"operationNotAllowedCursor", WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NOT_ALLOWED },
++        { @"contextualMenuCursor", WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_CONTEXT_MENU },
++    };
++
++    WaylandCursor *cursor = [[[self alloc] init] autorelease];
++    cursor->_shape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT;
++    for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
++        if ([name isEqualToString: shapes[i].name])
++            cursor->_shape = shapes[i].shape;
++    }
++    return cursor;
++}
++
++- (instancetype) initWithImage: (NSImage *) image
++                       hotSpot: (NSPoint) hotSpot
++                           shm: (struct wl_shm *) shm
++{
++    self = [super init];
++    if (self == nil)
++        return nil;
++
++    NSSize size = [image size];
++    int32_t width = (int32_t) ceil(size.width);
++    int32_t height = (int32_t) ceil(size.height);
++    if (width < 1 || height < 1 || width > WAYLAND_CURSOR_MAX_SIZE ||
++        height > WAYLAND_CURSOR_MAX_SIZE) {
++        NSLog(@"WaylandCursor: no cursor from a %gx%g image", size.width, size.height);
++        [self release];
++        return nil;
++    }
++    _hotSpot = NSMakePoint(fmax(0, fmin(hotSpot.x, width - 1)),
++                           fmax(0, fmin(hotSpot.y, height - 1)));
++
++    int32_t stride = width * 4;
++    size_t length = (size_t) stride * (size_t) height;
++    int fd = _wayland_window_create_shm_fd(length);
++    if (fd < 0) {
++        [self release];
++        return nil;
++    }
++    void *pixels = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    if (pixels == MAP_FAILED) {
++        close(fd);
++        [self release];
++        return nil;
++    }
++
++    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
++    CGContextRef context = CGBitmapContextCreate(pixels, width, height, 8, stride, colorSpace,
++            kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Host);
++    CGColorSpaceRelease(colorSpace);
++
++    if (context != NULL) {
++        [NSGraphicsContext saveGraphicsState];
++        [NSGraphicsContext setCurrentContext:
++                [NSGraphicsContext graphicsContextWithGraphicsPort: context flipped: NO]];
++        [image drawInRect: NSMakeRect(0, 0, width, height)
++                 fromRect: NSZeroRect
++                operation: NSCompositeCopy
++                 fraction: 1.0];
++        [NSGraphicsContext restoreGraphicsState];
++        CGContextRelease(context);
++
++        struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, (int32_t) length);
++        _buffer = wl_shm_pool_create_buffer(pool, 0, width, height, stride,
++                                            WL_SHM_FORMAT_ARGB8888);
++        wl_shm_pool_destroy(pool);
++    }
++
++    /* the request above carries its own duplicate of the descriptor */
++    munmap(pixels, length);
++    close(fd);
++
++    if (_buffer == NULL) {
++        [self release];
++        return nil;
++    }
++    return self;
++}
++
++- (void) dealloc {
++    if (_buffer != NULL)
++        wl_buffer_destroy(_buffer);
++    [super dealloc];
++}
++
++- (uint32_t) shape {
++    return _shape;
++}
++
++- (struct wl_buffer *) buffer {
++    return _buffer;
++}
++
++- (NSPoint) hotSpot {
++    return _hotSpot;
++}
++
++@end
+diff --git a/AppKit/Wayland.backend/WaylandDisplay.h b/AppKit/Wayland.backend/WaylandDisplay.h
+index 5b9adce..b2c364a 100644
+--- a/AppKit/Wayland.backend/WaylandDisplay.h
++++ b/AppKit/Wayland.backend/WaylandDisplay.h
+@@ -53,6 +53,10 @@
+ 
+ @class WaylandWindow;
+ @class WaylandInput;
++@class WaylandCursor;
++
++struct wp_cursor_shape_manager_v1;
++struct wp_cursor_shape_device_v1;
+ 
+ @interface WaylandDisplay : NSDisplay {
+     struct wl_display *_display;
+@@ -132,6 +136,17 @@
+     /* the window AppKit was last told has the keyboard; not retained, cleared with its surface */
+     WaylandWindow *_activeWindow;
+     /* END_WAYLAND_FOCUS */
++
++    /* START_WAYLAND_CURSOR */
++    struct wp_cursor_shape_manager_v1 *_cursorShapeManager; // NULL if the compositor has none
++    struct wp_cursor_shape_device_v1 *_cursorShapeDevice;
++    struct wl_surface *_cursorSurface; // for image cursors
++    WaylandCursor *_cursor;
++    uint32_t _pointerEnterSerial;
++    BOOL _pointerOnSurface;
++    int _cursorHideCount;
++    BOOL _cursorHiddenUntilMove;
++    /* END_WAYLAND_CURSOR */
+ }
+ 
+ /// purpose: expose the live wl_display* so run-loop integration (event pump)
+diff --git a/AppKit/Wayland.backend/WaylandDisplay.m b/AppKit/Wayland.backend/WaylandDisplay.m
+index d632c28..8600b57 100644
+--- a/AppKit/Wayland.backend/WaylandDisplay.m
++++ b/AppKit/Wayland.backend/WaylandDisplay.m
+@@ -21,6 +21,9 @@
+ #import "WaylandDisplay.h"
+ #import "WaylandWindow.h"
+ #import "WaylandInput.h"
++#import "WaylandCursor.h"
++
++#include <cursor-shape-v1-client-protocol.h>
+ 
+ #import <AppKit/NSApplication.h>
+ #import <AppKit/NSColor.h>
+@@ -52,6 +55,10 @@
+ #define BSD_WL_BTN_LEFT   0x110
+ #define BSD_WL_BTN_RIGHT  0x111
+ 
++@interface WaylandDisplay ()
++- (void) _applyCursor;
++@end
++
+ @implementation WaylandDisplay
+ 
+ /* ==========================================================================
+@@ -99,6 +106,10 @@ static void _wayland_registry_global(void *data, struct wl_registry *registry,
+          * the version-1 callback set. */
+         self->_seat = (struct wl_seat *) wl_registry_bind(
+                 registry, name, &wl_seat_interface, 1);
++    } else if (strcmp(interface, wp_cursor_shape_manager_v1_interface.name) == 0 &&
++               self->_cursorShapeManager == NULL) {
++        self->_cursorShapeManager = (struct wp_cursor_shape_manager_v1 *) wl_registry_bind(
++                registry, name, &wp_cursor_shape_manager_v1_interface, 1);
+     }
+ }
+ 
+@@ -289,8 +300,13 @@ static void _wayland_pointer_enter(void *data, struct wl_pointer *pointer,
+                                     uint32_t serial, struct wl_surface *surface,
+                                     wl_fixed_t surfaceX, wl_fixed_t surfaceY) {
+     (void) pointer;
+-    (void) serial;
+     WaylandDisplay *self = (WaylandDisplay *) data;
++    /* START_WAYLAND_CURSOR */
++    /* the image of the pointer over this surface is ours to set, with the serial of this event */
++    self->_pointerEnterSerial = serial;
++    self->_pointerOnSurface = YES;
++    [self _applyCursor];
++    /* END_WAYLAND_CURSOR */
+     [self->_input waylandPointerEnter: surface
+                               surfaceX: wl_fixed_to_double(surfaceX)
+                               surfaceY: wl_fixed_to_double(surfaceY)];
+@@ -301,6 +317,7 @@ static void _wayland_pointer_leave(void *data, struct wl_pointer *pointer,
+     (void) pointer;
+     (void) serial;
+     WaylandDisplay *self = (WaylandDisplay *) data;
++    self->_pointerOnSurface = NO;
+     /* no release is coming for a button that was down when the pointer was taken away */
+     self->_pointerButtonMask = 0;
+     [self->_input waylandPointerLeave: surface];
+@@ -312,6 +329,12 @@ static void _wayland_pointer_motion(void *data, struct wl_pointer *pointer,
+     (void) pointer;
+     (void) time;
+     WaylandDisplay *self = (WaylandDisplay *) data;
++    /* START_WAYLAND_CURSOR */
++    if (self->_cursorHiddenUntilMove) {
++        self->_cursorHiddenUntilMove = NO;
++        [self _applyCursor];
++    }
++    /* END_WAYLAND_CURSOR */
+     [self->_input waylandPointerMotion: wl_fixed_to_double(surfaceX)
+                                surfaceY: wl_fixed_to_double(surfaceY)
+                             buttonsDown: self->_pointerButtonMask];
+@@ -411,9 +434,14 @@ static void _wayland_seat_capabilities(void *data, struct wl_seat *seat,
+         self->_pointer = wl_seat_get_pointer(seat);
+         wl_pointer_add_listener(self->_pointer, &_wayland_pointer_listener, self);
+     } else if (!hasPointer && self->_pointer != NULL) {
++        if (self->_cursorShapeDevice != NULL) {
++            wp_cursor_shape_device_v1_destroy(self->_cursorShapeDevice);
++            self->_cursorShapeDevice = NULL;
++        }
+         wl_pointer_destroy(self->_pointer);
+         self->_pointer = NULL;
+         self->_pointerButtonMask = 0;
++        self->_pointerOnSurface = NO;
+         [self->_input waylandPointerLeave: NULL];
+     }
+ }
+@@ -534,6 +562,14 @@ static const struct wl_seat_listener _wayland_seat_listener = {
+     [_windowsBySurface release];
+     [_input release];
+ 
++    [_cursor release];
++    if (_cursorSurface != NULL)
++        wl_surface_destroy(_cursorSurface);
++    if (_cursorShapeDevice != NULL)
++        wp_cursor_shape_device_v1_destroy(_cursorShapeDevice);
++    if (_cursorShapeManager != NULL)
++        wp_cursor_shape_manager_v1_destroy(_cursorShapeManager);
++
+     if (_keyboard != NULL)
+         wl_keyboard_destroy(_keyboard);
+     if (_pointer != NULL)
+@@ -682,24 +718,69 @@ static const struct wl_seat_listener _wayland_seat_listener = {
+     return 0.5;
+ }
+ 
++/* START_WAYLAND_CURSOR */
++/* Puts the current cursor, or none, on the pointer if it is over one of our surfaces. */
++- (void) _applyCursor {
++    if (_pointer == NULL || !_pointerOnSurface)
++        return;
++
++    struct wl_buffer *buffer = [_cursor buffer];
++    if (_cursorShapeManager != NULL && _cursorShapeDevice == NULL)
++        _cursorShapeDevice = wp_cursor_shape_manager_v1_get_pointer(_cursorShapeManager, _pointer);
++
++    if (_cursorHideCount > 0 || _cursorHiddenUntilMove) {
++        /* hide only what can be shown again */
++        if (_cursorShapeDevice != NULL || buffer != NULL)
++            wl_pointer_set_cursor(_pointer, _pointerEnterSerial, NULL, 0, 0);
++    } else if (buffer != NULL) {
++        if (_cursorSurface == NULL)
++            _cursorSurface = wl_compositor_create_surface(_compositor);
++        NSPoint hotSpot = [_cursor hotSpot];
++        wl_pointer_set_cursor(_pointer, _pointerEnterSerial, _cursorSurface,
++                              (int32_t) hotSpot.x, (int32_t) hotSpot.y);
++        wl_surface_attach(_cursorSurface, buffer, 0, 0);
++        wl_surface_damage(_cursorSurface, 0, 0, INT32_MAX, INT32_MAX);
++        wl_surface_commit(_cursorSurface);
++    } else if (_cursorShapeDevice != NULL) {
++        uint32_t shape = _cursor != nil ? [_cursor shape] : WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT;
++        wp_cursor_shape_device_v1_set_shape(_cursorShapeDevice, _pointerEnterSerial, shape);
++    }
++    wl_display_flush(_display);
++}
++
+ - (void) hideCursor {
+-    /* TODO: needs a wl_pointer to call wl_pointer_set_cursor(NULL) on —
+-     * input agent's responsibility. */
++    if (_cursorHideCount++ == 0)
++        [self _applyCursor];
+ }
+ 
+ - (void) unhideCursor {
+-    /* TODO: see -hideCursor. */
++    if (_cursorHideCount > 0 && --_cursorHideCount == 0)
++        [self _applyCursor];
++}
++
++- (void) setCursorHiddenUntilMouseMoves: (BOOL) flag {
++    _cursorHiddenUntilMove = flag;
++    [self _applyCursor];
+ }
+ 
+ - (id) cursorWithName: (NSString *) name {
+-    /* TODO: cursor theme loading (wl_cursor_theme_load) belongs with the
+-     * input agent's pointer wiring. */
+-    return nil;
++    return [WaylandCursor cursorWithName: name];
++}
++
++- (id) cursorWithImage: (NSImage *) image hotSpot: (NSPoint) hotSpot {
++    return [[[WaylandCursor alloc] initWithImage: image hotSpot: hotSpot shm: _shm] autorelease];
+ }
+ 
++/* the same cursor is set again on every movement of the pointer */
+ - (void) setCursor: (id) cursor {
+-    /* TODO: see -cursorWithName:. */
++    if (cursor == _cursor)
++        return;
++    WaylandCursor *previous = _cursor;
++    _cursor = [cursor retain];
++    [self _applyCursor];
++    [previous release];
+ }
++/* END_WAYLAND_CURSOR */
+ 
+ - (void) beep {
+     /* No system bell concept over Wayland core protocol; intentionally a
+diff --git a/AppKit/Wayland.backend/WaylandWindow.h b/AppKit/Wayland.backend/WaylandWindow.h
+index 872b15f..8358399 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.h
++++ b/AppKit/Wayland.backend/WaylandWindow.h
+@@ -68,6 +68,9 @@ typedef enum {
+ } WaylandSurfaceState;
+ /* END_WAYLAND_SURFACE_STATE */
+ 
++/* an unlinked shared memory file of the given size for a wl_shm pool, or -1 */
++int _wayland_window_create_shm_fd(size_t size);
++
+ @interface WaylandWindow : CGWindow {
+     WaylandDisplay *_waylandDisplay; // not retained; owned by NSDisplay singleton
+     NSWindow *_delegate;             // not retained, mirrors X11Window's _delegate
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index 64626e2..cc68218 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -50,7 +50,7 @@
+  * whatever glibc dev/test host this also gets built on.
+  * ========================================================================== */
+ 
+-static int _wayland_window_create_shm_fd(size_t size) {
++int _wayland_window_create_shm_fd(size_t size) {
+     int fd = -1;
+ 
+ /* START_WAYLAND_SHM_FILE */
+diff --git a/AppKit/include/AppKit/NSCursor.h b/AppKit/include/AppKit/NSCursor.h
+index cb5bb98..2d9f4d9 100644
+--- a/AppKit/include/AppKit/NSCursor.h
++++ b/AppKit/include/AppKit/NSCursor.h
+@@ -39,6 +39,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ + (NSCursor *) crosshairCursor;
+ + (NSCursor *) disappearingItemCursor;
+ + (NSCursor *) IBeamCursor;
+++ (NSCursor *) IBeamCursorForVerticalLayout;
+ + (NSCursor *) openHandCursor;
+ + (NSCursor *) pointingHandCursor;
+ + (NSCursor *) resizeDownCursor;
+diff --git a/AppKit/include/AppKit/NSDisplay.h b/AppKit/include/AppKit/NSDisplay.h
+index 77f6611..def46eb 100644
+--- a/AppKit/include/AppKit/NSDisplay.h
++++ b/AppKit/include/AppKit/NSDisplay.h
+@@ -47,6 +47,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ 
+ - (void) hideCursor;
+ - (void) unhideCursor;
++- (void) setCursorHiddenUntilMouseMoves: (BOOL) flag;
+ 
+ - (id) cursorWithImage: (NSImage *) image hotSpot: (NSPoint) hotSpot;
+ - (id) cursorWithName: (NSString *) name;

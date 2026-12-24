@@ -3,7 +3,7 @@
 # sources in the tree and install it into the overlay.
 #
 # Sources: src/external/cocotron/AppKit/Wayland.backend with the series of build-freebsd/patches applied.
-# The xdg-shell client code is generated from wayland-protocols; libwayland-client and libxkbcommon are
+# The protocol client code (xdg-shell, cursor-shape) is generated from wayland-protocols; libwayland-client and libxkbcommon are
 # reached through the host library wrappers of build-native-wrappers.sh.
 #
 # Env:
@@ -49,7 +49,14 @@ done
 for p in wayland-client wayland-protocols xkbcommon; do
 	pkg-config --exists "${p}" 2>/dev/null || missing="${missing} pkg:${p}"
 done
-for f in "${SDK_TARBALL}" "${BACKEND}/Info.plist" ${LINK_INPUTS}; do
+# cursor-shape names the tablet tool interface, so the tablet protocol comes with it
+PROTOCOLS="stable/xdg-shell/xdg-shell stable/tablet/tablet-v2 staging/cursor-shape/cursor-shape-v1"
+WP="$(pkg-config --variable=pkgdatadir wayland-protocols 2>/dev/null || true)"
+PROTOCOL_XMLS=""
+for p in ${PROTOCOLS}; do
+	PROTOCOL_XMLS="${PROTOCOL_XMLS} ${WP}/${p}.xml"
+done
+for f in "${SDK_TARBALL}" "${BACKEND}/Info.plist" ${PROTOCOL_XMLS} ${LINK_INPUTS}; do
 	[ -f "${f}" ] || missing="${missing} ${f}"
 done
 [ -z "${missing}" ] || fail "missing:${missing}"
@@ -66,9 +73,11 @@ WL_INC="$(pkg-config --variable=includedir wayland-client)"
 XKB_INC="$(pkg-config --variable=includedir xkbcommon)"
 cp "${WL_INC}"/wayland-client*.h "${WL_INC}/wayland-util.h" "${WL_INC}/wayland-version.h" "${BUILD}/inc/"
 cp "${XKB_INC}"/xkbcommon/*.h "${BUILD}/inc/xkbcommon/"
-XDG_XML="$(pkg-config --variable=pkgdatadir wayland-protocols)/stable/xdg-shell/xdg-shell.xml"
-wayland-scanner client-header "${XDG_XML}" "${BUILD}/gen/xdg-shell-client-protocol.h"
-wayland-scanner private-code "${XDG_XML}" "${BUILD}/gen/xdg-shell-protocol.c"
+for p in ${PROTOCOLS}; do
+	n="$(basename "${p}")"
+	wayland-scanner client-header "${WP}/${p}.xml" "${BUILD}/gen/${n}-client-protocol.h"
+	wayland-scanner private-code "${WP}/${p}.xml" "${BUILD}/gen/${n}-protocol.c"
+done
 # END_HOST_HEADERS
 
 . "${SRC}/build-freebsd/gui-compile.sh"
@@ -85,9 +94,14 @@ PREFIX_HEADERS="-include CoreGraphics/CGGeometry.h -include math.h -include stdl
 OBJC_FLAGS="-fobjc-weak -O0 -Wno-everything -Werror=implicit-function-declaration -Werror=int-conversion
 	-Werror=incompatible-pointer-types -Werror=objc-method-access -Werror=return-type"
 
-OBJS="${BUILD}/obj/xdg-shell-protocol.o"
-clang ${CLANG_BASE} ${SDK_SYSTEM_INCLUDES} -I"${BUILD}/inc" ${SDK_INCLUDES} -O0 -w \
-	-c "${BUILD}/gen/xdg-shell-protocol.c" -o "${OBJS}" || fail "xdg-shell-protocol.c does not compile"
+OBJS=""
+for p in ${PROTOCOLS}; do
+	n="$(basename "${p}")"
+	o="${BUILD}/obj/${n}-protocol.o"
+	clang ${CLANG_BASE} ${SDK_SYSTEM_INCLUDES} -I"${BUILD}/inc" ${SDK_INCLUDES} -O0 -w \
+		-c "${BUILD}/gen/${n}-protocol.c" -o "${o}" || fail "${n}-protocol.c does not compile"
+	OBJS="${OBJS} ${o}"
+done
 for m in "${BACKEND}"/*.m; do
 	o="${BUILD}/obj/$(basename "${m}" .m).o"
 	clang ${CLANG_BASE} ${SDK_SYSTEM_INCLUDES} ${BACKEND_INCLUDES} ${SDK_INCLUDES} ${PREFIX_HEADERS} ${OBJC_FLAGS} \

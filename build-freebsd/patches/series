@@ -669,3 +669,5 @@ cocotron cocotron-onyx2d-png-read-bounds.patch
 cocotron cocotron-appkit-event-window-number.patch
 # cocotron-wayland-pointer-tracking.patch: the pointer over a Wayland window reached no tracking area.
 cocotron cocotron-wayland-pointer-tracking.patch
+# cocotron-wayland-cursor.patch: NSCursor did nothing on Wayland.
+cocotron cocotron-wayland-cursor.patch
