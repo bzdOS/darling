@@ -1,0 +1,14 @@
+diff --git a/src/util.m b/src/util.m
+index 06e36f632c..548fa690f6 100644
+--- a/src/util.m
++++ b/src/util.m
+@@ -257,8 +257,7 @@ void _xpc_stub(const char* function, const char* file, size_t line) {
+ 	xpc_log(stubs, "libxpc stub called: %s (at %s:%zu)", function, file, line);
+ 
+ 	if (verbose_stub_messages) {
+-		printf("libxpc stub called: %s (at %s:%zu)\n", function, file, line);
+-		fflush(stdout);
++		fprintf(stderr, "libxpc stub called: %s (at %s:%zu)\n", function, file, line);
+ 	}
+ };
+ 

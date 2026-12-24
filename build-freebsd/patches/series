@@ -852,3 +852,6 @@ darlingserver darlingserver-suspend-covered.patch
 darlingserver darlingserver-dead-saved-reply.patch
 # configd-stub-notice-stderr.patch: the unimplemented SystemConfiguration functions wrote their notice to standard output.
 configd configd-stub-notice-stderr.patch
+# libxpc-stub-notice-stderr.patch: the notice asked for with STUB_VERBOSE was printed on standard output.
+# Applies after every earlier libxpc patch.
+libxpc libxpc-stub-notice-stderr.patch
