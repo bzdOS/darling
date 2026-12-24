@@ -26,6 +26,12 @@ ROOTS = (
     "src/external/corefoundation",
     "src/external/xnu/darling/src/libsystem_kernel",
     "src/external/xnu/libsyscall",
+    # Of configd, what is built into the framework and libsystem_configuration.
+    "src/external/configd/darling/src",
+    "src/external/configd/nwi",
+    "src/external/configd/libSystemConfiguration",
+    "src/external/configd/config-agent-info",
+    "src/external/libxpc",
 )
 
 # Programs, whose standard output is their result, and sources nothing builds.
@@ -36,6 +42,7 @@ SKIP = (
     "src/clt",
     "src/hosttools",
     "src/launchd",
+    "src/libelfloader/wrapgen",
     "src/PlistBuddy",
     "src/shellspawn",
     "src/startup",
@@ -52,12 +59,24 @@ SKIP = (
     "src/external/foundation/tools",
     "src/external/corefoundation/Examples",
     "src/external/corefoundation/submodules",
+    "src/external/libxpc/test",
 )
 
 # Writes to standard output by contract: (file, function or None) -> why.
 ALLOWED = {
     ("src/external/corefoundation/CFString.c", "CFShowStr"): "prints to stdout on macOS too",
     ("src/external/corefoundation/CFURL.c", "CFShowURL"): "prints to stdout on macOS too",
+    ("src/CoreAudio/AudioToolbox/AudioToolbox.cpp", "CAShow"): "prints to stdio on macOS too",
+    ("src/CoreAudio/CoreAudio/AudioHardwareImpl.cpp", "AudioHardwareImpl::show"):
+        "AudioObjectShow, which prints to standard output on macOS too",
+    ("src/external/configd/nwi/network_information.c", "nwi_ifstate_print"):
+        "the test program under #ifdef TEST_NWI",
+    ("src/external/configd/nwi/network_information.c", "traverse_ifstates"):
+        "the test program under #ifdef TEST_NWI",
+    ("src/external/configd/nwi/network_information.c", "nwi_state_print_common"):
+        "the test program under #ifdef TEST_NWI",
+    ("src/external/configd/nwi/network_information.c", "nwi_state_print_diff"):
+        "the test program under #ifdef TEST_NWI",
     ("src/external/corefoundation/plconvert.c", None): "a program",
     ("src/external/foundation/src/NSPredicateLexer.m", None):
         "flex's default stream; ECHO, its only user, is redefined to stderr",
@@ -82,6 +101,7 @@ WRITES = re.compile(
     r"(?<![\w.>])(?:printf|vprintf|puts|putchar|wprintf|vwprintf|putwchar)\s*\("
     r"|(?<![\w.>])(?<!void )__simple_vprintf\s*\("
     r"|(?<![\w.>])(?<!fflush\()stdout\b"
+    r"|(?<![\w.>])w?cout\b"
     r"|(?<![\w.>])(?:write|writev|dprintf|vdprintf|__simple_fprintf|__simple_vfprintf)\s*\(\s*" + FD1 +
     r"|\b__NR_write\w*\s*,\s*" + FD1
 )
@@ -185,7 +205,7 @@ def check(tree, allowed):
         count += 1
         with open(os.path.join(tree, path), encoding="latin-1", newline="") as handle:
             text = handle.read()
-        if not any(word in text for word in ("print", "put", "stdout", "write", "STDOUT")):
+        if not any(word in text for word in ("print", "put", "stdout", "write", "STDOUT", "cout")):
             continue
         notices += requested(text)[1]
         for number, function in writes(text):
@@ -212,7 +232,11 @@ BAD = {
     "src/a/raw.c": "void f(void)\n{\n\twrite(STDOUT_FILENO, b, n);\n}\n",
     "src/a/syscall.c": "void f(void)\n{\n\tLINUX_SYSCALL3(__NR_write, 1, b, n);\n}\n",
     "src/a/trace.c": "void f(void)\n{\n\t__simple_vprintf(fmt, args);\n}\n",
+    "src/a/cout.cpp": "void f()\n{\n\tstd::cout << \"x\";\n}\n",
+    "src/a/wcout.cpp": "void f()\n{\n\tstd::wcout << L\"x\";\n}\n",
+    "src/a/using.cpp": "using namespace std;\nvoid f() { cout << 1; }\n",
     "src/a/else.c": '#if 1\n#else\n#endif\n#if 0\n#else\nvoid f(void) { printf("live"); }\n#endif\n',
+    "src/external/libxpc/src/x.m": 'void f(void)\n{\n\tprintf("x");\n}\n',
     "src/external/cocotron/AppKit/x.m": '- (void)draw {\n    printf("STUB %s\\n", __PRETTY_FUNCTION__);\n}\n',
 }
 GOOD = {
@@ -223,9 +247,11 @@ GOOD = {
     "src/a/dup.c": "void f(void)\n{\n\tdup2(fd, STDOUT_FILENO);\n\twrite(2, b, n);\n}\n",
     "src/clt/tool.c": 'int main(void) { printf("result\\n"); }\n',
     "src/a/proto.h": "void __simple_vprintf(const char* format, va_list args);\n",
+    "src/a/cerr.cpp": "void f()\n{\n\tstd::cerr << 1;\n\tstd::clog << 2;\n\to.cout << 3;\n\taccount << 4;\n}\n",
     "src/xcselect/xcrun.c": 'int main(void) { printf("x"); }\n',
     "src/external/foundation/tools/tool.m": 'int main(void) { putchar(1); }\n',
     "src/external/perl/x.c": 'void f(void) { printf("x"); }\n',
+    "src/external/libxpc/test/t.c": 'int main(void) { printf("x"); }\n',
 }
 # A generated stub file: the notice as generated passes, everything next to it is red.
 SWITCHED = ('static int verbose = 0;\nstatic void initme(void) {\n'
