@@ -1,8 +1,9 @@
 /* spawn-sigign-probe: a signal ignored before execv, posix_spawn or posix_spawn with POSIX_SPAWN_SETEXEC stays ignored
  * in the new image, a caught one goes back to default, and POSIX_SPAWN_SETSIGDEF puts the signals it names back to
  * default, in the new image only. In the new image a raised ignored signal does nothing and an ignored SIGCHLD leaves
- * no child to wait for; the image after that one inherits the same set. An ignored signal sent over and over while
- * the image is being replaced changes nothing. Prints SSI lines and one PROBE-OK / PROBE-FAIL line. */
+ * no child to wait for and a defaulted one leaves it to be waited for; the image after that one inherits the same
+ * set. An ignored signal sent over and over while the image is being replaced changes nothing. Prints SSI lines and
+ * one PROBE-OK / PROBE-FAIL line. */
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -78,18 +79,17 @@ static int report_main(int fd)
 {
 	char line[512];
 	size_t used = 0;
-	int i, chld_ignored = disposition(SIGCHLD) == 'I';
+	int i;
 
 	for (i = 0; i < SIGS; i++)
 		used += snprintf(line + used, sizeof(line) - used, "%s=%c ", sigs[i].name, disposition(sigs[i].number));
 	say(fd, line);
-	if (chld_ignored) {
-		pid_t child = fork();
-		if (child == 0)
-			_exit(0);
-		int status, waited = waitpid(child, &status, 0);
-		say(fd, child < 0 ? "wait=nofork " : waited < 0 && errno == ECHILD ? "wait=ECHILD " : "wait=reaped ");
-	}
+	/* whatever SIGCHLD is here: a state left over from the ignoring image would show under the default */
+	pid_t child = fork();
+	if (child == 0)
+		_exit(0);
+	int status, waited = waitpid(child, &status, 0);
+	say(fd, child < 0 ? "wait=nofork " : waited == child ? "wait=reaped " : errno == ECHILD ? "wait=ECHILD " : "wait=error ");
 	for (i = 0; i < SIGS; i++)
 		if (sigs[i].raised && disposition(sigs[i].number) == 'I')
 			raise(sigs[i].number);
@@ -108,7 +108,7 @@ static void expected(enum path path, char *line, size_t size)
 			chld_ignored = ignored;
 		used += snprintf(line + used, size - used, "%s=%c ", sigs[i].name, ignored ? 'I' : 'D');
 	}
-	snprintf(line + used, size - used, "%salive", chld_ignored ? "wait=ECHILD " : "");
+	snprintf(line + used, size - used, "wait=%s alive", chld_ignored ? "ECHILD" : "reaped");
 }
 
 /* sends the launcher an ignored signal until it and every image it started are gone, keeping what they report */
