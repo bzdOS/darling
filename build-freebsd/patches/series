@@ -905,3 +905,5 @@ xnu xnu-emulation-cpu-time-split.patch
 darlingserver darlingserver-mldr-path-length.patch
 # xnu-emulation-root-prefix.patch: a directory next to the guest root whose name begins like the root's was taken for a part of it.
 xnu xnu-emulation-root-prefix.patch
+# the limits of the size of a window reach the compositor
+cocotron cocotron-appkit-window-size-limits.patch

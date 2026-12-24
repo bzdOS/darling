@@ -1,0 +1,270 @@
+diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
+index 4ac6f91..cd04585 100644
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -357,6 +357,8 @@ static BOOL _allowsAutomaticWindowTabbing;
+     _minSize = NSZeroSize;
+     // "The default maximum size of a window is {FLT_MAX, FLT_MAX}"
+     _maxSize = NSMakeSize(FLT_MAX, FLT_MAX);
++    _contentMinSize = NSZeroSize;
++    _contentMaxSize = NSMakeSize(FLT_MAX, FLT_MAX);
+     _title = @"";
+     _miniwindowTitle = @"";
+     _backgroundColor = [[NSColor windowBackgroundColor] copy];
+@@ -479,6 +481,7 @@ static BOOL _allowsAutomaticWindowTabbing;
+         return;
+     _platformWindow = [[NSDisplay currentDisplay] newWindowWithDelegate: self];
+ 
++    [self _updatePlatformWindowSizeLimits];
+     [self _updatePlatformWindowTitle];
+ 
+     [[NSDraggingManager draggingManager] registerWindow: self dragTypes: nil];
+@@ -491,6 +494,8 @@ static BOOL _allowsAutomaticWindowTabbing;
+ - (void) setStyleMask: (NSWindowStyleMask) mask {
+     _styleMask = mask;
+     [_platformWindow setStyleMask: _styleMask];
++    // the frame around the same content depends on the style
++    [self _updatePlatformWindowSizeLimits];
+ 
+     [self _hideMenuViewIfNeeded];
+ 
+@@ -996,22 +1001,50 @@ static BOOL _allowsAutomaticWindowTabbing;
+     [self setFrame: frame display: NO];
+ }
+ 
++// START_NSWINDOW_SIZE_LIMITS
++- (NSSize) _frameSizeForContentSize: (NSSize) size {
++    NSRect content = NSMakeRect(0, 0, size.width, size.height);
++    return [self frameRectForContentRect: content].size;
++}
++
++// The limits of the frame that are in force: those of the content take
++// precedence over those of the frame once they are set.
++- (void) _getFrameMinSize: (NSSize *) minSize maxSize: (NSSize *) maxSize {
++    *minSize = _minSize;
++    if (!NSEqualSizes(_contentMinSize, NSZeroSize))
++        *minSize = [self _frameSizeForContentSize: _contentMinSize];
++
++    *maxSize = _maxSize;
++    if (!NSEqualSizes(_contentMaxSize, NSMakeSize(FLT_MAX, FLT_MAX)))
++        *maxSize = [self _frameSizeForContentSize: _contentMaxSize];
++}
++
++- (void) _updatePlatformWindowSizeLimits {
++    NSSize minSize, maxSize;
++    [self _getFrameMinSize: &minSize maxSize: &maxSize];
++    [_platformWindow setMinSize: minSize maxSize: maxSize];
++}
++
+ - (void) setMinSize: (NSSize) size {
+     _minSize = size;
++    [self _updatePlatformWindowSizeLimits];
+ }
+ 
+ - (void) setMaxSize: (NSSize) size {
+     _maxSize = size;
++    [self _updatePlatformWindowSizeLimits];
+ }
+ 
+ - (void) setContentMinSize: (NSSize) value {
+     _contentMinSize = value;
+-    NSUnimplementedMethod();
++    [self _updatePlatformWindowSizeLimits];
+ }
+ 
+ - (void) setContentMaxSize: (NSSize) value {
+     _contentMaxSize = value;
++    [self _updatePlatformWindowSizeLimits];
+ }
++// END_NSWINDOW_SIZE_LIMITS
+ 
+ - (void) setContentBorderThickness: (CGFloat) thickness
+                            forEdge: (NSRectEdge) edge
+@@ -1410,7 +1443,7 @@ static BOOL _allowsAutomaticWindowTabbing;
+ }
+ 
+ - (NSButton *) standardWindowButton: (NSWindowButton) value {
+-    NSUnimplementedMethod();
++    // the compositor draws the title bar, so no button is in the view hierarchy
+     return nil;
+ }
+ 
+@@ -3284,14 +3317,17 @@ static BOOL _allowsAutomaticWindowTabbing;
+     // Don't allow the platform window changes to violate our window size limits
+     // (if we have them). Windows (for example) likes to make the platform
+     // window very small so it fits in the task bar...
+-    if (!NSEqualSizes([self minSize], NSMakeSize(0, 0))) {
+-        frame.size.width = MAX(NSWidth(frame), [self minSize].width);
+-        frame.size.height = MAX(NSHeight(frame), [self minSize].height);
++    NSSize minSize, maxSize;
++    [self _getFrameMinSize: &minSize maxSize: &maxSize];
++    if (!NSEqualSizes(maxSize, NSMakeSize(FLT_MAX, FLT_MAX))) {
++        frame.size.width = MIN(NSWidth(frame), maxSize.width);
++        frame.size.height = MIN(NSHeight(frame), maxSize.height);
+     }
+ 
+-    if (!NSEqualSizes([self maxSize], NSMakeSize(FLT_MAX, FLT_MAX))) {
+-        frame.size.width = MIN(NSWidth(frame), [self maxSize].width);
+-        frame.size.height = MIN(NSHeight(frame), [self maxSize].height);
++    // the minimum wins over a smaller maximum, as it does in the platform window
++    if (!NSEqualSizes(minSize, NSMakeSize(0, 0))) {
++        frame.size.width = MAX(NSWidth(frame), minSize.width);
++        frame.size.height = MAX(NSHeight(frame), minSize.height);
+     }
+ 
+     // We don't want the miniaturized frame.
+diff --git a/AppKit/Wayland.backend/WaylandWindow.h b/AppKit/Wayland.backend/WaylandWindow.h
+index 811518d..20e6c3e 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.h
++++ b/AppKit/Wayland.backend/WaylandWindow.h
+@@ -71,6 +71,11 @@ typedef enum {
+ /* an unlinked shared memory file of the given size for a wl_shm pool, or -1 */
+ int _wayland_window_create_shm_fd(size_t size);
+ 
++/* What xdg_toplevel is told, 0 for no limit. */
++typedef struct {
++    int32_t minWidth, minHeight, maxWidth, maxHeight;
++} WaylandSizeLimits;
++
+ @interface WaylandWindow : CGWindow {
+     WaylandDisplay *_waylandDisplay; // not retained; owned by NSDisplay singleton
+     NSWindow *_delegate;             // not retained, mirrors X11Window's _delegate
+@@ -96,6 +101,8 @@ int _wayland_window_create_shm_fd(size_t size);
+ 
+     O2Context *_context; // Onyx2D drawing context AppKit renders into
+     O2Rect _frame;        // Cocoa (bottom-left origin) coordinates
++    CGSize _minSize; // the limits AppKit gave for the frame
++    CGSize _maxSize;
+     NSUInteger _styleMask;
+     int _level;
+     BOOL _isOpaque;
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index efd06f4..243fbbb 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -98,6 +98,8 @@ int _wayland_window_create_shm_fd(size_t size) {
+ @interface WaylandWindow ()
+ /* START_WAYLAND_SURFACE_STATE */
+ - (void) _requestConfigure;
++- (WaylandSizeLimits) _sizeLimits;
++- (void) _applySizeLimits;
+ - (void) _handleConfigure: (uint32_t) serial;
+ - (BOOL) _mayAttachBuffer;
+ - (void) _presentFrame;
+@@ -255,6 +257,7 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+     _delegate = delegate;
+     _level = [delegate level];
+     _styleMask = [delegate styleMask];
++    _maxSize = CGSizeMake(FLT_MAX, FLT_MAX);
+ 
+     _waylandDisplay = (WaylandDisplay *) [NSDisplay currentDisplay];
+ 
+@@ -322,15 +325,7 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+     if (title != NULL)
+         xdg_toplevel_set_title(_xdgToplevel, title);
+ 
+-    if (_styleMask & NSWindowStyleMaskResizable) {
+-        xdg_toplevel_set_min_size(_xdgToplevel, 0, 0);
+-        xdg_toplevel_set_max_size(_xdgToplevel, 0, 0);
+-    } else {
+-        xdg_toplevel_set_min_size(_xdgToplevel, (int32_t) _frame.size.width,
+-                                   (int32_t) _frame.size.height);
+-        xdg_toplevel_set_max_size(_xdgToplevel, (int32_t) _frame.size.width,
+-                                   (int32_t) _frame.size.height);
+-    }
++    [self _applySizeLimits];
+ 
+     _surfaceState = WaylandSurfaceAwaitingConfigure;
+     wl_surface_commit(_surface);
+@@ -455,11 +450,50 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+ 
+ - (void) setStyleMask: (NSUInteger) mask {
+     _styleMask = mask;
+-    /* TODO: reflect resizable/fullscreen/maximized changes via
+-     * xdg_toplevel_set_min_size/set_max_size (as in -initWithDelegate:)
+-     * and xdg_toplevel_(un)set_fullscreen/(un)set_maximized. Not done in
+-     * this skeleton — only the at-creation-time state is applied. */
++    [self _applySizeLimits];
++    /* TODO: reflect fullscreen/maximized changes via
++     * xdg_toplevel_(un)set_fullscreen/(un)set_maximized. */
++}
++
++/* START_WAYLAND_SIZE_LIMITS */
++- (void) setMinSize: (CGSize) minSize maxSize: (CGSize) maxSize {
++    _minSize = minSize;
++    _maxSize = maxSize;
++    [self _applySizeLimits];
++}
++
++/* 0 is "no limit" in xdg-shell. A negative one, or a maximum below the minimum, ends the connection. */
++static int32_t _wayland_size_limit(CGFloat value) {
++    return (value >= 1.0 && value < INT32_MAX) ? (int32_t) value : 0;
++}
++
++- (WaylandSizeLimits) _sizeLimits {
++    WaylandSizeLimits limits;
++    if (!(_styleMask & NSWindowStyleMaskResizable)) {
++        limits.minWidth = limits.maxWidth = (int32_t) _frame.size.width;
++        limits.minHeight = limits.maxHeight = (int32_t) _frame.size.height;
++        return limits;
++    }
++    limits.minWidth = _wayland_size_limit(ceil(_minSize.width));
++    limits.minHeight = _wayland_size_limit(ceil(_minSize.height));
++    limits.maxWidth = _wayland_size_limit(floor(_maxSize.width));
++    limits.maxHeight = _wayland_size_limit(floor(_maxSize.height));
++    if (limits.maxWidth != 0 && limits.maxWidth < limits.minWidth)
++        limits.maxWidth = limits.minWidth;
++    if (limits.maxHeight != 0 && limits.maxHeight < limits.minHeight)
++        limits.maxHeight = limits.minHeight;
++    return limits;
++}
++
++/* The compositor takes them with the next commit of the surface. */
++- (void) _applySizeLimits {
++    if (_xdgToplevel == NULL)
++        return;
++    WaylandSizeLimits limits = [self _sizeLimits];
++    xdg_toplevel_set_min_size(_xdgToplevel, limits.minWidth, limits.minHeight);
++    xdg_toplevel_set_max_size(_xdgToplevel, limits.maxWidth, limits.maxHeight);
+ }
++/* END_WAYLAND_SIZE_LIMITS */
+ 
+ - (void) setLevel: (int) value {
+     _level = value;
+@@ -513,6 +547,9 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+                                          (int32_t) newFrame.size.width,
+                                          (int32_t) newFrame.size.height);
+     }
++    /* a window of a fixed size is held at its new one */
++    if (!(_styleMask & NSWindowStyleMaskResizable))
++        [self _applySizeLimits];
+ }
+ 
+ - (struct wl_surface *) surface {
+diff --git a/CoreGraphics/CGWindow.m b/CoreGraphics/CGWindow.m
+index c979ab0..d63275f 100644
+--- a/CoreGraphics/CGWindow.m
++++ b/CoreGraphics/CGWindow.m
+@@ -90,6 +90,10 @@ const CFStringRef kCGWindowIsOnscreen = CFSTR("kCGWindowIsOnscreen");
+     O2InvalidAbstractInvocation();
+ }
+ 
++- (void) setMinSize: (CGSize) minSize maxSize: (CGSize) maxSize {
++    // a platform without limits on the size of a window
++}
++
+ - (void) sheetOrderFrontFromFrame: (NSRect) frame
+                       aboveWindow: (CGWindow *) aboveWindow
+ {
+diff --git a/CoreGraphics/include/CoreGraphics/CGWindow.h b/CoreGraphics/include/CoreGraphics/CGWindow.h
+index 9fe60e6..f6ee9e0 100644
+--- a/CoreGraphics/include/CoreGraphics/CGWindow.h
++++ b/CoreGraphics/include/CoreGraphics/CGWindow.h
+@@ -86,6 +86,7 @@ typedef uint32_t CGWindowID;
+ - (void) setOpaque: (BOOL) value;
+ - (void) setAlphaValue: (CGFloat) value;
+ - (void) setHasShadow: (BOOL) value;
++- (void) setMinSize: (CGSize) minSize maxSize: (CGSize) maxSize;
+ 
+ - (void) sheetOrderFrontFromFrame: (NSRect) frame
+                       aboveWindow: (CGWindow *) aboveWindow;
