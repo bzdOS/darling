@@ -1376,6 +1376,36 @@ mldr_clockid_linux_to_freebsd(long linux_clockid)
     /* END_CLOCKID_XLATE */
 }
 
+/* START_MLDR_HOST_CLOCK
+ * why: a guest clock read made as a system call costs a trap, a signal frame and its
+ * return; made through libc it stays in user space (vDSO). The guest calls this on its
+ * own thread, with its own %gs: libc keeps its thread data behind %fs, which the guest
+ * leaves alone, and a successful read touches none of it. */
+MLDR_GUEST_ENTRY int
+mldr_host_clock_gettime(int linux_clockid, void *timespec)
+{
+    long clockid = mldr_clockid_linux_to_freebsd(linux_clockid);
+
+    if (clockid < 0)
+        return -bsdos_errno_host_to_guest(EINVAL);
+    if (clock_gettime((clockid_t)clockid, timespec) != 0)
+        return -bsdos_errno_host_to_guest(errno);
+    return 0;
+}
+
+void
+mldr_host_clock_prepare(void)
+{
+    /* the three kinds the guest reads: the last has no vDSO form and binds the system call */
+    static const clockid_t used[] = { CLOCK_MONOTONIC, CLOCK_REALTIME, CLOCK_THREAD_CPUTIME_ID };
+    struct timespec ts;
+    size_t i;
+
+    for (i = 0; i < sizeof(used) / sizeof(used[0]); i++)
+        (void)clock_gettime(used[i], &ts);
+}
+/* END_MLDR_HOST_CLOCK */
+
 /*
  * purpose:  DARLING_TRAP_LOG diagnostic for the guest's anonymous/large mmap.
  *           Logs the arguments the guest passed, the flags and fd actually

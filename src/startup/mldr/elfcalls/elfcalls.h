@@ -75,6 +75,11 @@ struct elf_calls
 	// signals delivered to the calling thread: (server requests << 32) | guest signals.
 	// appended last: a libsystem_kernel that calls it needs a loader that sets it
 	uint64_t (*signal_counts)(void);
+
+	// clock_gettime(2) of the host made in the calling thread, with no trap: Linux clock id,
+	// 0 or -(Linux errno). NULL where the guest's own system call is as cheap.
+	// appended last, under the same rule
+	int (*host_clock_gettime)(int linux_clockid, void* timespec);
 };
 
 /* A call began at signal_counts() == start, was last entered at last and ended early at now.

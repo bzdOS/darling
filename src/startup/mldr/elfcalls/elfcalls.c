@@ -212,4 +212,14 @@ void elfcalls_make(struct elf_calls* calls)
 #else
 	calls->signal_counts = no_signal_counts;
 #endif
+
+	/* START_HOST_CLOCK_ENTRY */
+#ifdef DARLING_FREEBSD
+	/* a guest system call is a trap here, so clocks are read by a direct call */
+	calls->host_clock_gettime = mldr_host_clock_gettime;
+	mldr_host_clock_prepare();
+#else
+	calls->host_clock_gettime = NULL;
+#endif
+	/* END_HOST_CLOCK_ENTRY */
 }

@@ -62,6 +62,17 @@ void mldr_count_signal(int from_server);
 /* elfcalls signal_counts: (server requests << 32) | guest signals of the calling thread. */
 MLDR_GUEST_ENTRY uint64_t mldr_signal_counts(void);
 
+/* elfcalls host_clock_gettime: the host clock read in the calling thread. Linux clock id;
+ * 0 or -(Linux errno). Safe in a signal handler; timespec must be writable. */
+MLDR_GUEST_ENTRY int mldr_host_clock_gettime(int linux_clockid, void *timespec);
+
+/*
+ * purpose:   Make the first use of the host clock before any guest code runs: the vDSO
+ *            maps its data then (it opens a device for that) and the symbols get bound,
+ *            neither of which may happen later inside a guest signal handler.
+ */
+void mldr_host_clock_prepare(void);
+
 /*
  * purpose:   Deliver a signal to a guest handler the way a kernel does, with no
  *            mldr frame live under it. A signal taken on mldr's own signal stack
