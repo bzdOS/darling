@@ -19,6 +19,10 @@ MIG="$BOOT/migcom.tproj"
 XNU="$SRC/src/external/darlingserver/duct-tape/xnu"
 INC="$SRC/build-freebsd/mig-includes"
 OUT="$SRC/build-host-tools"
+# The caller must not choose the tools: the server is built under sudo, whose PATH puts another clang first, and the
+# guest images without it. Other bytes from the second of them make every image look stale.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin
+export PATH
 
 # START_MIG_BUILD
 # Contract: built from nothing in a directory of its own, so the two builds that need the generator may run at once.
