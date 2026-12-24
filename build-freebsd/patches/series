@@ -962,3 +962,6 @@ darlingserver darlingserver-pset-extract-of-several.patch
 # replace the shared entry, white is the sum of the three luminance parts and not the blue one, a secure field takes no
 # pictures. Checked by appkit-color-conversion-probe.
 cocotron cocotron-appkit-color-conversions.patch
+# cocotron-appkit-color-picker-defaults.patch: a colour picker that overrides nothing answers the panel; four methods of
+# the base class raised NSInvalidAbstractInvocation. Checked by appkit-color-picker-defaults-probe.
+cocotron cocotron-appkit-color-picker-defaults.patch

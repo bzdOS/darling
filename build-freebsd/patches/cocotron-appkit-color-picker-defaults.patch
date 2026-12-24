@@ -1,0 +1,64 @@
+diff --git a/AppKit/NSColorPicker.subproj/NSColorPicker.m b/AppKit/NSColorPicker.subproj/NSColorPicker.m
+--- a/AppKit/NSColorPicker.subproj/NSColorPicker.m
++++ b/AppKit/NSColorPicker.subproj/NSColorPicker.m
+@@ -22,7 +22,7 @@
+ #import <AppKit/NSColorPicker.h>
+ #import <AppKit/NSImage.h>
+ #import <AppKit/NSNibLoading.h>
+-#import <AppKit/NSRaise.h>
++#import <AppKit/NSView.h>
+ 
+ @implementation NSColorPicker
+ 
+@@ -48,7 +48,6 @@
+ }
+ 
+ - (void) setMode: (NSColorPanelMode) mode {
+-    NSInvalidAbstractInvocation();
+ }
+ 
+ - (void) attachColorList: (NSColorList *) colorList {
+@@ -71,7 +70,6 @@
+ }
+ 
+ - (void) viewSizeChanged: sender {
+-    NSInvalidAbstractInvocation();
+ }
+ 
+ - (int) currentMode {
+@@ -82,22 +80,27 @@
+     return NO;
+ }
+ 
+-- (void) setColor: (NSColor *) color {
+-    NSInvalidAbstractInvocation();
+-}
+-
+ - (NSView *) provideNewView: (BOOL) firstTime {
+     return _subview;
+ }
+ 
++// the panel may shrink the picker only along the axes its view can be resized on
+ - (NSSize) minContentSize {
+-    NSInvalidAbstractInvocation();
+-    return NSMakeSize(0, 0);
++    NSView *view = [self provideNewView: NO];
++    if (view == nil)
++        return NSZeroSize;
++
++    NSSize size = [view frame].size;
++    NSUInteger mask = [view autoresizingMask];
++    if (mask & NSViewWidthSizable)
++        size.width = 0;
++    if (mask & NSViewHeightSizable)
++        size.height = 0;
++    return size;
+ }
+ 
+ - (NSString *) buttonToolTip {
+-    NSInvalidAbstractInvocation();
+-    return nil;
++    return NSStringFromClass([self class]);
+ }
+ 
+ - (NSColorPanel *) colorPanel {
