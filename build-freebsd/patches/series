@@ -844,3 +844,5 @@ libkqueue libkqueue-defer-delete.patch
 libkqueue libkqueue-take-under-lock.patch
 # interrupt_suspend names the frame of its handler
 darlingserver darlingserver-suspend-frame.patch
+# the stop of thread_suspend names the frame of its handler
+xnu xnu-emulation-suspend-frame.patch
