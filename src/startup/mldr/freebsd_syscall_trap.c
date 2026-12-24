@@ -6162,6 +6162,16 @@ mldr_patch_linux_raw_syscalls(void *base, size_t size)
 }
 #endif /* __x86_64__ */
 
+/* START_SENT_SIGNAL */
+/* What a process or a thread sends arrives in the handler mldr has for the faults and
+ * the traps of the same number, and is not one of them. */
+static int
+mldr_signal_was_sent(const siginfo_t *info)
+{
+    return info->si_code == SI_USER || info->si_code == SI_QUEUE || info->si_code == SI_LWP;
+}
+/* END_SENT_SIGNAL */
+
 /* START_SENT_TRAP_SIGNAL */
 /* SIGILL and SIGSYS are mldr's system call traps, so one that a process or a thread
  * sent arrives in the same handler, where it would run a call nobody made.
@@ -6170,7 +6180,7 @@ mldr_patch_linux_raw_syscalls(void *base, size_t size)
 static int
 mldr_trap_signal_was_sent(int signo, siginfo_t *info, void *uctx_void)
 {
-    if (info->si_code != SI_USER && info->si_code != SI_QUEUE && info->si_code != SI_LWP)
+    if (!mldr_signal_was_sent(info))
         return 0;
     if (mldr_sat_guest_disposition(signo) != (void *)SIG_IGN &&
         !mldr_sat_chain_fatal(signo, info, uctx_void)) {
@@ -7408,6 +7418,14 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
 {
     ucontext_t *uctx = (ucontext_t *)uctx_void;
     mcontext_t *mc   = &uctx->uc_mcontext;
+
+    /* START_SENT_IGNORED */
+    /* XNU discards a sent signal which is ignored: nothing has failed and nothing is to
+     * be reported. The abort() that follows a lost signal stack is mldr's own. */
+    if (mldr_signal_was_sent(info) && !mldr_stack_switch_failed &&
+        mldr_sat_guest_disposition(signo) == (void *)SIG_IGN)
+        return;
+    /* END_SENT_IGNORED */
 
     if (!mldr_crash_claim()) {
         char mk[] = "[darling-mldr] duplicate fatal suppressed signal=000\n";
