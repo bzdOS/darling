@@ -75,9 +75,6 @@ ___cxa_finalize
 ___cxa_finalize_ranges
 ___cxa_thread_atexit
 ___d2b_D2A
-___darling_kqueue_get_listen_status
-___darling_kqueue_register_listen
-___darling_kqueue_unregister_listen
 ___dbpanic
 ___decrement_D2A
 ___default_hash

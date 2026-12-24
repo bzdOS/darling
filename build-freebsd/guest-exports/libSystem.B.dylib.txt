@@ -23,9 +23,6 @@ R8289209$_time
 R8289209$_unlink
 R8289209$_write
 ___crashreporter_info__
-___darling_kqueue_get_listen_status
-___darling_kqueue_register_listen
-___darling_kqueue_unregister_listen
 __asl_fork_child
 __libSC_info_fork_child
 __libSC_info_fork_parent
