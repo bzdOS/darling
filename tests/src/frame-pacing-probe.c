@@ -1,7 +1,9 @@
 /* frame-pacing-probe: a window whose layer marks itself while drawn is composited no faster than the display shows
  * frames, a change made while a frame is pending is drawn later, a display the program asks for is not held, a
  * compositor that never answers does not stop the window, one that keeps both buffers neither blocks the program
- * nor loses the frame, and a buffer that cannot be allocated costs one frame and not the ones after it.
+ * nor loses the frame, and a buffer that cannot be allocated costs one frame and not the ones after it. A request of
+ * the compositor to close a window reaches the delegate from the event loop, and not at all once the window is off
+ * screen.
  * Needs a Wayland compositor: WAYLAND_DISPLAY and XDG_RUNTIME_DIR. The only link dependency is libSystem;
  * everything else is loaded at run time.
  * Prints "FRAME-PACING <case> ok|FAIL (...)" and then "PROBE-OK frame-pacing: N cases" or
@@ -40,6 +42,7 @@ static int draws[2];
 static int redraws_itself[2]; /* the draw of this layer marks it again */
 static int version, drawn_version; /* what the program wants shown, and what the first layer last drew */
 static int failed, total;
+static int asked_to_close;
 
 static void die(const char *what)
 {
@@ -77,6 +80,16 @@ static void draw_layer(id self, SEL cmd, id drawn, void *context)
 		drawn_version = version;
 	if (redraws_itself[i])
 		SEND(void)(drawn, S("setNeedsDisplay"));
+}
+
+/* the window stays, the question is only counted */
+static signed char should_close(id self, SEL cmd, id sender)
+{
+	(void)self;
+	(void)cmd;
+	(void)sender;
+	asked_to_close++;
+	return 0;
 }
 
 /* one turn of the application's event loop, the way -run takes it */
@@ -372,12 +385,37 @@ int main(void)
 	snprintf(detail, sizeof detail, "%d draws in 1 s after the resize", draws[0] - before);
 	res("resize-keeps-drawing", draws[0] - before >= (int)(rate / 4), detail);
 
+	/* xdg_toplevel.close, through the backend's own listener, as a dispatch of the display calls it */
+	void *wayland = dlopen("/usr/lib/native/libwayland-client.dylib", RTLD_NOW | RTLD_GLOBAL);
+	const void *(*listener_of)(void *) = need(wayland, "wl_proxy_get_listener");
+	void *(*data_of)(void *) = need(wayland, "wl_proxy_get_user_data");
+	variable = instance_variable(backend, "_xdgToplevel");
+	if (!variable)
+		die("the window backend has no toplevel");
+	void *toplevel = *(void **)((char *)backing + variable_offset(variable));
+	const struct { void *configure; void (*close)(void *, void *); } *listener = listener_of(toplevel);
+	add_method(delegate_class, S("windowShouldClose:"), (void *)should_close, "c24@0:8@16");
+	SEND(void, id)(window[0], S("setDelegate:"), delegate);
+	listener->close(data_of(toplevel), toplevel);
+	int at_once = asked_to_close;
+	pump(0.5);
+	snprintf(detail, sizeof detail, "asked %d times inside the listener, %d after the event loop", at_once,
+			asked_to_close);
+	res("close-is-asked-from-the-event-loop", at_once == 0 && asked_to_close == 1, detail);
+
 	SEND(void, id)(window[0], S("orderOut:"), 0);
 	pump(0.2);
 	before = draws[0];
 	pump(1.3);
 	snprintf(detail, sizeof detail, "%d draws in 1.3 s", draws[0] - before);
 	res("ordered-out-draws-nothing", draws[0] == before, detail);
+
+	/* a request that arrives while the window is being taken off screen, as in the roundtrip of -orderOut: */
+	asked_to_close = 0;
+	listener->close(data_of(toplevel), toplevel);
+	pump(0.3);
+	snprintf(detail, sizeof detail, "asked %d times", asked_to_close);
+	res("close-of-an-ordered-out-window-is-dropped", asked_to_close == 0, detail);
 
 	/* a backend without -_presentFrame cannot map a window a second time, and the compositor would drop us */
 	if (instance_method(backend, S("_presentFrame"))) {
