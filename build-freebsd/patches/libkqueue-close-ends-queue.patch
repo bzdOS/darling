@@ -1,0 +1,371 @@
+diff --git a/src/common/kevent.c b/src/common/kevent.c
+--- a/src/common/kevent.c
++++ b/src/common/kevent.c
+@@ -345,7 +345,7 @@ kevent64_impl(int kqfd, const struct kev
+     kq = kqueue_lookup(kqfd);
+     if (kq == NULL) {
+         pthread_mutex_unlock(&kq_mtx);
+-        errno = ENOENT;
++        errno = EBADF;
+         return (-1);
+     }
+ 
+@@ -365,7 +365,14 @@ kevent64_impl(int kqfd, const struct kev
+      */
+     if (nchanges > 0) {
+         kqueue_lock(kq);
+-        rv = kevent_copyin(kq, changelist, nchanges, eventlist, nevents);
++        /* START_KEVENT_CLOSED */
++        if (kq->kq_closed) {
++            errno = EBADF;
++            rv = -1;
++        } else {
++            rv = kevent_copyin(kq, changelist, nchanges, eventlist, nevents);
++        }
++        /* END_KEVENT_CLOSED */
+         kqueue_unlock(kq);
+         dbg_printf("(%u) changelist: rv=%d", myid, rv);
+         if (rv < 0)
+@@ -393,7 +400,10 @@ again:
+         dbg_printf("kqops.kevent_wait returned %d", rv);
+ 
+         kqueue_lock(kq);
+-        if (fastpath(rv > 0)) {
++        /* START_WAIT_CLOSED */
++        // the last descriptor went away meanwhile: the knotes are gone with it, nothing is left to report
++        int closed = kq->kq_closed;
++        if (!closed && fastpath(rv > 0)) {
+             rv = kqops.kevent_copyout(kq, rv, eventlist, nevents);
+             ret += rv;
+         }
+@@ -401,6 +411,13 @@ again:
+         kqueue_cleanup(kq);
+         kqueue_unlock(kq);
+ 
++        if (closed) {
++            errno = EBADF;
++            rv = (ret > 0) ? 0 : -1;
++            goto out;
++        }
++        /* END_WAIT_CLOSED */
++
+         if (rv == 0) {
+             /* Timeout reached */
+             /* Avoid returning 0 when waiting indefinitely in case of spurious wakeups */
+@@ -429,9 +446,14 @@ out:
+ 	// FIXME: optimize this; we shouldn't be grabbing the kq_mtx every time we delref a kqueue.
+ 	//        this is just a quick-and-dirty fix because kqueue_delref can call kqueue_free,
+     //        which needs the kq_mtx to be held.
++    /* dropping the last reference closes descriptors, which may touch errno */
++    int error = errno;
++
+     pthread_mutex_lock(&kq_mtx);
+     kqueue_delref(kq);
+     pthread_mutex_unlock(&kq_mtx);
+ 
++    errno = error;
++
+     return (rv < 0) ? rv : ret;
+ }
+diff --git a/src/common/kqueue.c b/src/common/kqueue.c
+--- a/src/common/kqueue.c
++++ b/src/common/kqueue.c
+@@ -156,25 +156,58 @@ kqueue_lookup(int kq)
+     return ((struct kqueue *) map_lookup(kqmap, kq));
+ }
+ 
++/* START_CLOSE_KQUEUE */
++// XNU ends a kqueue with its last descriptor and not with the last thread which is using it: the knotes and
++// what they hold go at once, and a thread which waits gets EBADF.
++// The number is only taken away from its queue here. The descriptor stays the caller's to close, or has
++// already got another file, so the answer is always "not consumed".
+ int VISIBLE
+ kqueue_close(int kqfd)
+ {
+-	int result = 0;
++	struct kqueue *kq;
++	int closed = 0;
+ 
+-    if (kqmap == NULL)
+-        return 0;
++	if (kqmap == NULL)
++		return 0;
+ 
+-    pthread_mutex_lock(&kq_mtx);
++	pthread_mutex_lock(&kq_mtx);
++	kq = kqueue_lookup(kqfd);
++	if (kq != NULL)
++		kqueue_addref(kq);
++	pthread_mutex_unlock(&kq_mtx);
++
++	if (kq == NULL)
++		return 0;
+ 
+-    struct kqueue* kq = kqueue_lookup(kqfd);
+-	if (kq != NULL) {
+-		result = 1;
+-		kqueue_delref(kq);
++	// the lock of the queue first: kqueue_delref() may free it and is called under the global one
++	kqueue_lock(kq);
++	pthread_mutex_lock(&kq_mtx);
++	if (kqueue_lookup(kqfd) == kq) {
++		map_delete(kqmap, kqfd);
++		closed = --kq->kq_numfds == 0;
++		kqueue_delref(kq); /* of this descriptor; ours is still held */
+ 	}
+-    pthread_mutex_unlock(&kq_mtx);
++	pthread_mutex_unlock(&kq_mtx);
+ 
+-	return result;
++	if (closed) {
++		int i;
++
++		kq->kq_closed = 1;
++		for (i = 0; i < EVFILT_SYSCOUNT; i++)
++			knote_free_all(&kq->kq_filt[i]);
++		/* anything beside our own reference may be a thread on its way to sleep or asleep */
++		if (kq->kq_ref > 1 && kqops.kqueue_wake != NULL)
++			kqops.kqueue_wake(kq);
++	}
++	kqueue_unlock(kq);
++
++	pthread_mutex_lock(&kq_mtx);
++	kqueue_delref(kq);
++	pthread_mutex_unlock(&kq_mtx);
++
++	return 0;
+ }
++/* END_CLOSE_KQUEUE */
+ 
+ struct kqueue_close_context {
+ 	// optimization to avoid allocations in most cases
+@@ -288,14 +321,20 @@ kqueue_dup(int oldfd, int newfd)
+     if (kqmap == NULL)
+         return;
+ 
++    /* START_DUP_KQUEUE */
++    // newfd got another file: dup2() over a queue closes it
++    if (newfd != oldfd)
++        (void) kqueue_close(newfd);
++
+     pthread_mutex_lock(&kq_mtx);
+ 
+     struct kqueue* kq = kqueue_lookup(oldfd);
+-    if (kq != NULL)
++    if (kq != NULL && map_insert(kqmap, newfd, kq) == 0)
+     {
+         kqueue_addref(kq);
+-        map_insert(kqmap, newfd, kq);
++        kq->kq_numfds++;
+     }
++    /* END_DUP_KQUEUE */
+ 
+     pthread_mutex_unlock(&kq_mtx);
+ 
+@@ -318,6 +357,8 @@ static void _kqueue_close_atfork_cb(int
+     // otherwise the next file with this number would be taken for a kqueue.
+     map_delete(kqmap, kqfd);
+     kq->kq_inherited = 1;
++    // The descriptors are left alone: the host passes no kqueue to a child, so the numbers are free there or
++    // already name a file which the child has opened.
+     /* END_FORK_KQUEUE */
+ 
+     kqueue_delref(kq);
+@@ -349,7 +390,6 @@ int VISIBLE
+ kqueue_impl(void)
+ {
+ 	struct kqueue *kq;
+-    struct kqueue *tmp;
+ 
+ #ifdef _WIN32
+     if (InterlockedCompareExchange(&kq_init_begin, 0, 1) == 0) {
+@@ -370,6 +410,7 @@ kqueue_impl(void)
+         return (-1);
+ 
+     kq->kq_ref = 1;
++    kq->kq_numfds = 1;
+ 	tracing_mutex_init(&kq->kq_mtx, NULL);
+     LIST_INIT(&kq->kq_tofree);
+ 
+@@ -380,17 +421,19 @@ kqueue_impl(void)
+ 
+     dbg_printf("created kqueue, fd=%d", kq->kq_id);
+ 
++    /* the number is this queue's now: one still known under it was closed without a word to us */
++    (void) kqueue_close(kq->kq_id);
++
+     pthread_mutex_lock(&kq_mtx);
+-    tmp = map_delete(kqmap, kq->kq_id);
+-    if (tmp != NULL) {
+-        dbg_puts("FIXME -- memory leak here");
+-        // TODO: kqops.kqueue_free(tmp), or (better yet) decrease it's refcount
+-    }
+     if (map_insert(kqmap, kq->kq_id, kq) < 0) {
+         pthread_mutex_unlock(&kq_mtx);
+ 
+         dbg_puts("map insertion failed");
++        int kqfd = kq->kq_id;
+         kqops.kqueue_free(kq);
++        free(kq);
++        close(kqfd);
++        errno = EMFILE;
+         return (-1);
+     }
+     pthread_mutex_unlock(&kq_mtx);
+diff --git a/src/common/private.h b/src/common/private.h
+--- a/src/common/private.h
++++ b/src/common/private.h
+@@ -58,6 +58,7 @@ struct evfilt_data;
+ typedef int timer_t;
+ int __close_for_kqueue(int fd);
+ int _private_fd_4libkqueue(int fd);
++int _dup_4libkqueue(int fd);
+ int _signal_watch_open_4libkqueue(int signum);
+ int _signal_watch_take_4libkqueue(int fd);
+ 
+@@ -304,6 +305,10 @@ struct kqueue {
+     RB_ENTRY(kqueue) entries;
+     LIST_HEAD(knt2free, knote) kq_tofree;
+     int             kq_inherited; /* the queue of the parent, seen by a forked child */
++    /* START_KQUEUE_DESCRIPTORS */
++    int             kq_numfds; /* descriptors of the guest which name the queue; under the global lock */
++    int             kq_closed; /* the last of them is gone; written under the lock of the queue */
++    /* END_KQUEUE_DESCRIPTORS */
+ };
+ 
+ struct kqueue_vtable {
+@@ -326,6 +331,8 @@ struct kqueue_vtable {
+     int  (*eventfd_raise)(struct eventfd *);
+     int  (*eventfd_lower)(struct eventfd *);
+     int  (*eventfd_descriptor)(struct eventfd *);
++    /* brings back every thread which sleeps in kevent_wait, now and later; may be absent */
++    void (*kqueue_wake)(struct kqueue *);
+ };
+ extern const struct kqueue_vtable kqops;
+ 
+diff --git a/src/linux/platform.c b/src/linux/platform.c
+--- a/src/linux/platform.c
++++ b/src/linux/platform.c
+@@ -45,7 +45,8 @@ const struct kqueue_vtable kqops = {
+     linux_eventfd_close,
+     linux_eventfd_raise,
+     linux_eventfd_lower,
+-    linux_eventfd_descriptor
++    linux_eventfd_descriptor,
++    linux_kqueue_wake
+ };
+ 
+ static void tls_setup(void)
+@@ -63,7 +64,21 @@ linux_kqueue_init(struct kqueue *kq)
+     }
+     (void) _private_fd_4libkqueue(kq->kq_id);
+ 
++    /* START_OWN_DESCRIPTOR */
++    // The guest's descriptors only name the queue: it may duplicate them, close them or put a file over
++    // them while the knotes and the waits are still there.
++    kq->kq_wakefd = -1;
++    kq->kq_epfd = _dup_4libkqueue(kq->kq_id);
++    if (kq->kq_epfd < 0) {
++        errno = -kq->kq_epfd;
++        __close_for_kqueue(kq->kq_id);
++        return (-1);
++    }
++    (void) _private_fd_4libkqueue(kq->kq_epfd);
++    /* END_OWN_DESCRIPTOR */
++
+     if (filter_register_all(kq) < 0) {
++        __close_for_kqueue(kq->kq_epfd);
+         __close_for_kqueue(kq->kq_id);
+         return (-1);
+     }
+@@ -94,12 +109,46 @@ linux_kqueue_init(struct kqueue *kq)
+     return (0);
+ }
+ 
++/* START_QUEUE_FREE */
++void
++linux_kqueue_free(struct kqueue *kq)
++{
++    // The guest's descriptors are not the library's to close. A forked child has none of the library's
++    // own: their numbers may name other files there.
++    if (kq->kq_inherited)
++        return;
++
++    __close_for_kqueue(kq->kq_epfd);
++    if (kq->kq_wakefd >= 0)
++        __close_for_kqueue(kq->kq_wakefd);
++}
++/* END_QUEUE_FREE */
++
++/* START_QUEUE_WAKE */
+ void
+-linux_kqueue_free(struct kqueue *kq UNUSED)
++linux_kqueue_wake(struct kqueue *kq)
+ {
+-    __close_for_kqueue(kq->kq_id);
+-    // abort();//FIXME
++    struct epoll_event ev;
++    int fd;
++
++    /* readable from the start and never read: every wait returns, one which has not begun yet too */
++    fd = eventfd(1, EFD_CLOEXEC);
++    if (fd < 0) {
++        dbg_perror("eventfd");
++        return;
++    }
++    (void) _private_fd_4libkqueue(fd);
++
++    memset(&ev, 0, sizeof(ev));
++    ev.events = EPOLLIN;
++    if (epoll_ctl(kq->kq_epfd, EPOLL_CTL_ADD, fd, &ev) < 0) {
++        dbg_perror("epoll_ctl(2)");
++        __close_for_kqueue(fd);
++        return;
++    }
++    kq->kq_wakefd = fd;
+ }
++/* END_QUEUE_WAKE */
+ 
+ static int
+ linux_kevent_wait_hires(
+diff --git a/src/linux/platform.h b/src/linux/platform.h
+--- a/src/linux/platform.h
++++ b/src/linux/platform.h
+@@ -56,8 +56,8 @@ extern long int syscall (long int __sysn
+ #endif /* DARLING */
+  
+ /* Convenience macros to access the epoll descriptor for the kqueue */
+-#define kqueue_epfd(kq)     ((kq)->kq_id)
+-#define filter_epfd(filt)   ((filt)->kf_kqueue->kq_id)
++#define kqueue_epfd(kq)     ((kq)->kq_epfd)
++#define filter_epfd(filt)   ((filt)->kf_kqueue->kq_epfd)
+ 
+ /*
+  * Additional members of struct filter
+@@ -84,11 +84,14 @@ extern long int syscall (long int __sysn
+  * Additional members of struct kqueue
+  */
+ #define KQUEUE_PLATFORM_SPECIFIC \
++    int kq_epfd; /* the library's own descriptor of the queue; kq_id is the number the guest got */ \
++    int kq_wakefd; /* ends the waits of a closed queue */ \
+     struct epoll_event kq_plist[MAX_KEVENT]; \
+     size_t kq_nplist
+ 
+ int     linux_kqueue_init(struct kqueue *);
+ void    linux_kqueue_free(struct kqueue *);
++void    linux_kqueue_wake(struct kqueue *);
+ 
+ int     linux_kevent_wait(struct kqueue *, int, const struct timespec *);
+ int     linux_kevent_copyout(struct kqueue *, int, struct kevent64_s *, int);
+diff --git a/src/linux/proc.c b/src/linux/proc.c
+--- a/src/linux/proc.c
++++ b/src/linux/proc.c
+@@ -153,7 +153,7 @@ evfilt_proc_copyout(struct kevent64_s *d
+ 			int private_status = _private_fd_4libkqueue(fd);
+ 			if (private_status < 0) {
+ 				dbg_puts("evfilt_proc_copyout() failed to make new kqchan private");
+-				close(fd);
++				__close_for_kqueue(fd);
+ 				errno = -private_status;
+ 				return -1;
+ 			}

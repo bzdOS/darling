@@ -762,3 +762,5 @@ xnu xnu-emulation-gettimeofday-mach-time-fault.patch
 xnu xnu-emulation-dup2-closes-target.patch
 # the library reads its event descriptors under the lock of the queue
 libkqueue libkqueue-eventfd-nonblock.patch
+# a kqueue and its knotes go with the last descriptor
+libkqueue libkqueue-close-ends-queue.patch
