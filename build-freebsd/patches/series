@@ -680,3 +680,5 @@ darlingserver darlingserver-tracer-attach-sigexc.patch
 xnu xnu-emulation-signal-emt-info.patch
 # a handler which ends sigsuspend() or pselect() runs under the mask of the call
 xnu xnu-emulation-sigsuspend-mask.patch
+# the host action follows the handler table, which a delivery with SA_RESETHAND changes too
+xnu xnu-emulation-resethand-host-follow.patch

@@ -1,0 +1,19 @@
+--- a/darling/src/libsystem_kernel/emulation/src/conversion/signal/sigaction.c
++++ b/darling/src/libsystem_kernel/emulation/src/conversion/signal/sigaction.c
+@@ -5,6 +5,7 @@
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/conversion/signal/duct_signals.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/signal/sigaction.h>
++#include <darling/emulation/linux_premigration/signal/sigexc.h>
+ 
+ extern void* memset(void* dest, int v, __SIZE_TYPE__ len);
+ 
+@@ -112,6 +113,8 @@
+ 	{
+ 		sig_handlers[linux_signum] = NULL; // SIG_DFL
+ 		sig_flags[linux_signum] &= ~(BSD_SA_SIGINFO | BSD_SA_NODEFER);
++		// the host drops what the process now ignores by default
++		sigexc_host_follow(linux_signum);
+ 	}
+ // END_SIGACTION_RESETHAND
+ 
