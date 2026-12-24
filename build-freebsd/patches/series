@@ -965,3 +965,6 @@ cocotron cocotron-appkit-color-conversions.patch
 # cocotron-appkit-color-picker-defaults.patch: a colour picker that overrides nothing answers the panel; four methods of
 # the base class raised NSInvalidAbstractInvocation. Checked by appkit-color-picker-defaults-probe.
 cocotron cocotron-appkit-color-picker-defaults.patch
+# xnu-emulation-setexec-identity.patch: SETEXEC takes the new group, session and personality once the image is good; a
+# launch that failed left the caller with them. Checked by spawn-port-actions-probe.
+xnu xnu-emulation-setexec-identity.patch

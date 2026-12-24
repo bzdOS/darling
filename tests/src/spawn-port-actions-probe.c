@@ -3,7 +3,8 @@
  * a message sent to each arrives at the receive right it was made from; a right that died arrives as a dead name; a
  * name that holds no send right and a port the task may not be given refuse the launch and leave no child; a kind
  * that cannot be done says so. SETEXEC changes the caller only when the new image starts: a launch that fails leaves
- * it its ports and no request to start suspended. Prints SPA lines and one PROBE-OK / PROBE-FAIL line. */
+ * it its ports, its group, its session and no request to start suspended, and one that starts has the group and the
+ * session asked for, with port actions or without. Prints SPA lines and one PROBE-OK / PROBE-FAIL line. */
 #include <errno.h>
 #include <signal.h>
 #include <spawn.h>
@@ -25,6 +26,12 @@ extern char **environ;
 #endif
 #ifndef POSIX_SPAWN_START_SUSPENDED
 #define POSIX_SPAWN_START_SUSPENDED 0x0080
+#endif
+#ifndef POSIX_SPAWN_SETPGROUP
+#define POSIX_SPAWN_SETPGROUP 0x0002
+#endif
+#ifndef POSIX_SPAWN_SETSID
+#define POSIX_SPAWN_SETSID 0x0400
 #endif
 #ifndef TASK_PORT_REGISTER_MAX
 #define TASK_PORT_REGISTER_MAX 3 /* the kernel's limit, which its user headers do not carry */
@@ -163,6 +170,15 @@ static int child_all(void)
 	bad += reg[1] != MACH_PORT_DEAD;
 	bad += reach("registered-2", reg[2], 4);
 	return bad;
+}
+
+/* the image stands at the head of a group, or of a session, of its own */
+static int child_leads(const char *what)
+{
+	pid_t id = strcmp(what, "leads-session") ? getpgrp() : getsid(0);
+
+	printf("SPA child %s id=%d pid=%d\n", what, id, getpid());
+	return id == getpid() ? 0 : 1;
 }
 
 static int child_dead(void)
@@ -310,8 +326,10 @@ static int bad_image(void)
 }
 
 /* mode 0: the image starts with its rights; 1: there is no image, and it was to start suspended; 2: an action is
- * refused; 3: the exec itself refuses the image. Three registered ports are all that comes over fork, so the first two
- * serve twice. */
+ * refused; 3: the exec itself refuses the image; 4 and 5: there is no image, and it was to lead a group or a session;
+ * 6: the caller leads a group, so it may not have a session; 7: it may not join the group; 8: it would lead the group
+ * it asks for, so it may not have a session, and it goes back to its old group. Three registered ports are all that
+ * comes over fork, so the first two serve twice. */
 static int setexec_child(int mode)
 {
 	mach_port_t parents[TASK_PORT_REGISTER_MAX];
@@ -320,8 +338,10 @@ static int setexec_child(int mode)
 	struct held before, after;
 	char *argv[] = { (char *) self, (char *) "all", NULL };
 	char *next[] = { (char *) self, (char *) "nothing", NULL };
-	const char *image = mode == 1 ? "/nonexistent/spawn-port-actions" : mode == 3 ? BAD_IMAGE : self;
+	const int no_image = mode == 1 || mode == 4 || mode == 5;
+	const char *image = no_image ? "/nonexistent/spawn-port-actions" : mode == 3 ? BAD_IMAGE : self;
 	mach_port_t own, dead;
+	pid_t group, session;
 	int ret, wanted;
 
 	if (registered(parents) != TASK_PORT_REGISTER_MAX)
@@ -337,17 +357,25 @@ static int setexec_child(int mode)
 	mach_port_mod_refs(mach_task_self(), dead, MACH_PORT_RIGHT_RECEIVE, -1);
 	if (mode == 3 && !bad_image())
 		return 94;
+	if (mode == 6 && setpgid(0, 0))
+		return 98;
 
+	group = getpgrp();
+	session = getsid(0);
 	hold(&before);
 	posix_spawnattr_init(&attr);
-	posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETEXEC | (mode == 1 ? POSIX_SPAWN_START_SUSPENDED : 0));
+	posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETEXEC | (mode == 1 ? POSIX_SPAWN_START_SUSPENDED : 0)
+			| (mode == 4 || mode >= 7 ? POSIX_SPAWN_SETPGROUP : 0)
+			| (mode == 5 || mode == 6 || mode == 8 ? POSIX_SPAWN_SETSID : 0));
+	if (mode == 7)
+		posix_spawnattr_setpgroup(&attr, 1);
 	add_all(&attr, dead);
 	posix_spawnattr_set_importancewatch_port_np(&attr, 1, watched);
 	if (mode == 2)
 		posix_spawnattr_setspecialport_np(&attr, own, HOST_SLOT);
 
 	ret = posix_spawn(NULL, image, NULL, &attr, argv, environ);
-	wanted = mode == 1 ? ENOENT : mode == 3 ? ENOEXEC : EINVAL;
+	wanted = no_image ? ENOENT : mode == 3 ? ENOEXEC : mode >= 6 ? EPERM : EINVAL;
 	hold(&after);
 	printf("SPA setexec mode=%d ret=%d bootstrap=0x%x->0x%x access=0x%x->0x%x handler=0x%x->0x%x reg0=0x%x->0x%x\n",
 			mode, ret, before.bootstrap, after.bootstrap, before.access, after.access, before.handler,
@@ -357,8 +385,10 @@ static int setexec_child(int mode)
 		return 91; /* returning at all is a failure */
 	if (ret != wanted)
 		return 92;
+	if (getpgrp() != group || getsid(0) != session)
+		return 96;
 	/* an access port cannot be taken back once set, so it stays when only the exec itself refused; a missing
-	 * image and a refused action are answered before it is set */
+	 * image, a refused action, group or session are answered before it is set */
 	if (mode == 3)
 		after.access = before.access;
 	if (memcmp(&before, &after, sizeof(before)))
@@ -383,6 +413,33 @@ static int setexec(int mode)
 	return pid < 0 ? -3 : finish(pid);
 }
 
+/* an image that is to lead a group or a session, with no port action to go with it: in place of a forked child when
+ * SETEXEC is asked for, and as a child of this process when it is not */
+static int leads(const char *what, int in_place)
+{
+	short flag = strcmp(what, "leads-session") ? POSIX_SPAWN_SETPGROUP : POSIX_SPAWN_SETSID;
+	char *argv[] = { (char *) self, (char *) what, NULL };
+	posix_spawnattr_t attr;
+	pid_t pid;
+	int code = -1, ret;
+
+	posix_spawnattr_init(&attr);
+	posix_spawnattr_setflags(&attr, flag | (in_place ? POSIX_SPAWN_SETEXEC : 0));
+	if (!in_place) {
+		ret = launch(&attr, NULL, what, &code);
+		posix_spawnattr_destroy(&attr);
+		return ret ? 1000 + ret : code;
+	}
+	fflush(stdout);
+	pid = fork();
+	if (pid == 0) {
+		posix_spawn(NULL, self, NULL, &attr, argv, environ);
+		_exit(91);
+	}
+	posix_spawnattr_destroy(&attr);
+	return pid < 0 ? -3 : finish(pid);
+}
+
 int main(int argc, char **argv)
 {
 	posix_spawnattr_t attr;
@@ -397,6 +454,8 @@ int main(int argc, char **argv)
 			return child_all();
 		if (!strcmp(argv[1], "dead"))
 			return child_dead();
+		if (!strncmp(argv[1], "leads-", 6))
+			return child_leads(argv[1]);
 		return 0;
 	}
 
@@ -486,6 +545,15 @@ int main(int argc, char **argv)
 	check("watch-and-ptrauth", ret == 0 && code == 0, ret ? ret : code);
 	posix_spawnattr_destroy(&attr);
 
+	code = leads("leads-group", 0);
+	check("spawn-leads-a-group", code == 0, code);
+	code = leads("leads-session", 0);
+	check("spawn-leads-a-session", code == 0, code);
+	code = leads("leads-group", 1);
+	check("setexec-leads-a-group", code == 0, code);
+	code = leads("leads-session", 1);
+	check("setexec-leads-a-session", code == 0, code);
+
 	{
 		mach_port_t saved[TASK_PORT_REGISTER_MAX], none[TASK_PORT_REGISTER_MAX] = { MACH_PORT_NULL };
 		mach_port_t mine[TASK_PORT_REGISTER_MAX] = { box[0], box[1], box[2] };
@@ -507,6 +575,16 @@ int main(int argc, char **argv)
 		code = setexec(3);
 		check("setexec-bad-image-gives-ports-back", code == 0, code);
 		unlink(BAD_IMAGE);
+		code = setexec(4);
+		check("setexec-no-image-keeps-group", code == 0, code);
+		code = setexec(5);
+		check("setexec-no-image-keeps-session", code == 0, code);
+		code = setexec(6);
+		check("setexec-session-refused-to-a-leader", code == 0, code);
+		code = setexec(7);
+		check("setexec-group-refused", code == 0, code);
+		code = setexec(8);
+		check("setexec-session-refused-gives-group-back", code == 0, code);
 
 		/* a caller that has forked still changes its own ports: the empty names first, which need no right */
 		kr = mach_ports_register(mach_task_self(), none, TASK_PORT_REGISTER_MAX);

@@ -1,0 +1,174 @@
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
+@@ -33,6 +33,8 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/setuid.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/setgid.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getgroups.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/unistd/getpgrp.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/unistd/getpid.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/setpgid.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/setsid.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/fileport_makefd.h>
+@@ -447,18 +449,72 @@
+ 
+ // XNU puts the actions of SETEXEC on the new task, so a launch that fails there never touched the caller. Here the
+ // caller's own task changes, and it must do so as late as the exec allows.
+-struct spawn_ports_setexec
++struct spawn_setexec_ctx
+ {
+ 	const struct xnu__posix_spawn_port_actions* ports;
+ 	struct spawn_ports_kept* kept;
++	const struct xnu__posix_spawnattr* attrp;
+ };
+ 
+-static int spawn_ports_commit(void* context)
++/* XNU changes group, session and personality on the new task once the image is good. A forked child changes itself
++ * before it execs; SETEXEC changes the caller, so it waits for the commit: a launch that fails leaves it as it was. */
++static int spawn_adopt_group(const struct xnu__posix_spawnattr* attrp)
+ {
+-	const struct spawn_ports_setexec* setexec = context;
+-	int ret = spawn_ports_keep(setexec->kept, setexec->ports);
++	if (attrp && (attrp->psa_flags & POSIX_SPAWN_SETPGROUP))
++		return sys_setpgid(0, attrp->psa_pgroup);
++	return 0;
++}
++
++/* after the group, as in XNU: the group of a session leader cannot be changed */
++static int spawn_adopt_session(const struct xnu__posix_spawnattr* attrp)
++{
++	if (attrp && (attrp->psa_flags & POSIX_SPAWN_SETSID))
++	{
++		int ret = sys_setsid();
++		if (ret < 0)
++			return ret;
++	}
++	if (attrp && (attrp->psa_flags & _POSIX_SPAWN_DISABLE_ASLR))
++	{
++		unsigned int pers = LINUX_SYSCALL(__NR_personality, 0xffffffff);
++		if (!(pers & LINUX_ADDR_NO_RANDOMIZE))
++		{
++			pers |= LINUX_ADDR_NO_RANDOMIZE;
++			LINUX_SYSCALL(__NR_personality, pers);
++		}
++	}
++	return 0;
++}
++
++static int spawn_adopt_identity(const struct xnu__posix_spawnattr* attrp)
++{
++	int ret = spawn_adopt_group(attrp);
++
++	return ret ? ret : spawn_adopt_session(attrp);
++}
++
++/* An access port cannot be taken back once it is set, and a session cannot be left. What may be refused therefore goes
++ * first: the group, which can be put back, and the question whether setsid(2) would take a caller that leads one. */
++static int spawn_setexec_commit(void* context)
++{
++	const struct spawn_setexec_ctx* setexec = context;
++	const struct xnu__posix_spawnattr* attrp = setexec->attrp;
++	int group = sys_getpgrp();
++	int ret = spawn_adopt_group(attrp);
+ 
+-	return ret ? ret : spawn_ports_apply(mach_task_self(), setexec->ports);
++	if (ret == 0 && attrp && (attrp->psa_flags & POSIX_SPAWN_SETSID) && sys_getpgrp() == sys_getpid())
++		ret = -EPERM;
++	if (ret == 0 && setexec->ports)
++	{
++		ret = spawn_ports_keep(setexec->kept, setexec->ports);
++		if (ret == 0)
++			ret = spawn_ports_apply(mach_task_self(), setexec->ports);
++	}
++	if (ret == 0)
++		ret = spawn_adopt_session(attrp);
++	if (ret != 0 && sys_getpgrp() != group)
++		sys_setpgid(0, group);
++	return ret;
+ }
+ /* END_SPAWN_PORT_ACTIONS */
+ 
+@@ -753,19 +809,12 @@
+ 				if (ret < 0)
+ 					goto fail;
+ 			}
+-			if (desc->attrp->psa_flags & POSIX_SPAWN_SETPGROUP)
+-			{
+-				ret = sys_setpgid(0, desc->attrp->psa_pgroup);
++			// SETEXEC takes them at the commit, once the image is good
++			if (!(desc->attrp->psa_flags & POSIX_SPAWN_SETEXEC)) {
++				ret = spawn_adopt_identity(desc->attrp);
+ 				if (ret != 0)
+ 					goto fail;
+ 			}
+-			// after the group, as in XNU: the group of a session leader cannot be changed
+-			if (desc->attrp->psa_flags & POSIX_SPAWN_SETSID)
+-			{
+-				ret = sys_setsid();
+-				if (ret < 0)
+-					goto fail;
+-			}
+ 			if (desc->attrp->psa_flags & POSIX_SPAWN_SETSIGMASK)
+ 			{
+ 				ret = sys_sigprocmask(3 /* SIG_SETMASK */, &desc->attrp->psa_sigmask, &old_sigmask);
+@@ -773,15 +822,6 @@
+ 					goto fail;
+ 				sigmask_replaced = true;
+ 			}
+-			if (desc->attrp->psa_flags & _POSIX_SPAWN_DISABLE_ASLR)
+-			{
+-				unsigned int pers = LINUX_SYSCALL(__NR_personality, 0xffffffff);
+-				if (!(pers & LINUX_ADDR_NO_RANDOMIZE))
+-				{
+-					pers |= LINUX_ADDR_NO_RANDOMIZE;
+-					LINUX_SYSCALL(__NR_personality, pers);
+-				}
+-			}
+ 			if (desc->attrp->psa_flags & POSIX_SPAWN_START_SUSPENDED)
+ 			{
+ 				int status = dserver_rpc_stop_after_exec();
+@@ -819,28 +859,28 @@
+ 
+ 		/* START_SPAWN_PORTS_BEFORE_IMAGE */
+ 		// no code of the new image runs before its rights are there
+-		struct spawn_ports_setexec setexec = { ports, &kept };
++		struct spawn_setexec_ctx setexec = { ports, &kept, desc ? desc->attrp : NULL };
+ 		int (*commit)(void*) = NULL;
++		bool se_exec = (desc && desc->attrp && (desc->attrp->psa_flags & POSIX_SPAWN_SETEXEC)) != 0;
++
++		// SETEXEC changes the caller at the commit, a forked child with ports waits for the word of its parent
++		if (se_exec)
++			commit = spawn_setexec_commit;
+ 
+-		if (ports)
++		if (ports && !se_exec)
+ 		{
+-			if (desc->attrp && (desc->attrp->psa_flags & POSIX_SPAWN_SETEXEC))
+-				commit = spawn_ports_commit;
+-			else
+-			{
+-				int verdict;
+-				long len;
++			int verdict;
++			long len;
+ 
+-				do
+-				{
+-					len = sys_read_nocancel(gate[0], &verdict, sizeof(verdict));
+-				}
+-				while (len == -EINTR);
+-				// no word means no parent: nothing starts without its rights
+-				ret = (len == sizeof(verdict)) ? verdict : -EINVAL;
+-				if (ret != 0)
+-					goto fail;
++			do
++			{
++				len = sys_read_nocancel(gate[0], &verdict, sizeof(verdict));
+ 			}
++			while (len == -EINTR);
++			// no word means no parent: nothing starts without its rights
++			ret = (len == sizeof(verdict)) ? verdict : -EINVAL;
++			if (ret != 0)
++				goto fail;
+ 		}
+ 		/* END_SPAWN_PORTS_BEFORE_IMAGE */
+ 
