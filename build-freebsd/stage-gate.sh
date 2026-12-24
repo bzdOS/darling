@@ -107,6 +107,11 @@ python3 "$_FGHERE/browser-imports-check.py" "$DARLING_OVERLAY" "${CHROME_APP:-}"
 # buffered, lost with a killed process and mixed into the program's result.
 python3 "$_FGHERE/guest-stdout-check.py" "$_DSRCD" || { echo "STAGECHK FAIL guest-stdout=FAIL"; stage_fail; }
 # END_GUEST_STDOUT
+# START_ENV_SWITCHES
+# Contract: a switch of ours is read through darling/env_switch.h: a launcher passes NAME=0 for off, and a test of
+# "is it set" turns the switch on.
+{ python3 "$_FGHERE/env-switch-check.py" --selftest && python3 "$_FGHERE/env-switch-check.py" "$_DSRCD"; } || { echo "STAGECHK FAIL env-switch=FAIL"; stage_fail; }
+# END_ENV_SWITCHES
 # START_WRAPPER_NAMES
 # Contract: an *Extras wrapper adds to its framework and never stands in front of it: a name of a framework built
 # from its sources that the wrapper still defines is what the application gets instead of the framework.
