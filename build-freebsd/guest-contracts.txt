@@ -77,6 +77,7 @@ kqueue-close-probe 60
 notify-probe 60 DYLD_INSERT_LIBRARIES=/usr/lib/darling-bootstrap.dylib
 bootstrap-probe 60 DYLD_INSERT_LIBRARIES=/usr/lib/darling-bootstrap.dylib
 rendezvous-bootstrap-probe 60 DYLD_INSERT_LIBRARIES=/usr/lib/darling-bootstrap.dylib
+crashpad-handshake-probe 90 DYLD_INSERT_LIBRARIES=/usr/lib/darling-bootstrap.dylib CPH_HELPER=/none
 sc-stubs-probe 60
 sc-chrome-bind-probe 60
 sandbox-chrome-bind-probe 60

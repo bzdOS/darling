@@ -199,6 +199,40 @@ static void stage_tree(const char *od, const char *rel) {
     printf("cached locally: %s\n", dst);
 }
 
+/* START_STAGE_PACKAGE_TREE
+ * purpose:  The guest runs a third-party package as it was shipped: dst is a
+ *           copy of src with the same regular files and the same symlinks.
+ * input:    src -- a directory of the package, dst -- its place in the guest root.
+ * output:   0 when dst holds exactly the files of src, -1 otherwise.
+ * sideEffects: replaces dst when it differs.
+ * Contract: a file missing, added, cut short or replaced in dst is a mismatch,
+ *           and a run never starts on one. A stand-in put in place of a helper
+ *           of the package reads in the log as a defect of the guest. */
+static int stage_package_tree(const char *src, const char *dst) {
+    char hsrc[1024], hdst[1024], cmd[4400];
+
+    tree_md5(src, hsrc, sizeof(hsrc));
+    if (hsrc[0] == '\0' || access(src, R_OK | X_OK) < 0) {
+        fprintf(stderr, "GUARD package tree unreadable: %s\n", src);
+        return -1;
+    }
+    tree_md5(dst, hdst, sizeof(hdst));
+    if (access(dst, F_OK) == 0 && strcmp(hsrc, hdst) == 0 && !darling_env_switch("DARLING_SMOKE_REFRESH")) {
+        printf("package tree already staged: %s\n", dst);
+        return 0;
+    }
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s' && mkdir -p '%s' && cp -RPp '%s/.' '%s/'", dst, dst, src, dst);
+    int r = system(cmd);
+    tree_md5(dst, hdst, sizeof(hdst));
+    if (r != 0 || strcmp(hsrc, hdst) != 0) {
+        fprintf(stderr, "GUARD package tree differs after staging (rc=%d source=%s staged=%s): %s\n", r, hsrc, hdst, dst);
+        return -1;
+    }
+    printf("package tree staged: %s\n", dst);
+    return 0;
+}
+/* END_STAGE_PACKAGE_TREE */
+
 /* Symlinks: the manifest transfer, and why it exists.
  *
  * stage_tree's `find . -type f` emits REGULAR FILES ONLY, so the staged copy
@@ -1104,15 +1138,9 @@ fprintf(stderr, "[launch] STAGE-STEP binary t=%lds\n", (long)(time(NULL) - launc
         /* END_EXTRA_BINARIES */
 
         /*
-         * Chrome staging: when running chrome-macho, stage the embedded
-         * Chrome framework into $LOCAL/Frameworks (so the guest sees it at
-         * /Frameworks/Google Chrome for Testing Framework.framework/...) and
-         * create a /tmp/Frameworks symlink so Chrome's @loader_path/../
-         * resolution works.
-         *
-         * Skip the staging when the test isn't chrome-macho, when CHROME_APP
-         * isn't set, or when the framework is already cached. Use
-         * DARLING_SMOKE_REFRESH=1 to force a re-stage.
+         * Chrome staging: chrome-macho needs the framework of its package at
+         * $LOCAL/Frameworks (the guest sees /Frameworks/...) and a
+         * /tmp/Frameworks symlink for its @loader_path/../ resolution.
          */
         if (strcmp(test_bin, "chrome-macho") == 0) {
             const char *chrome_app = getenv("CHROME_APP");
@@ -1124,130 +1152,8 @@ fprintf(stderr, "[launch] STAGE-STEP binary t=%lds\n", (long)(time(NULL) - launc
                 snprintf(fw_dst, sizeof(fw_dst),
                          "%s/Frameworks/Google Chrome for Testing Framework.framework",
                          LOCAL_OVERLAY);
-                struct stat fw_st, fw_src_st;
-                char fw_file[1400], fw_src_file[1400];
-                snprintf(fw_file, sizeof(fw_file), "%s/Versions/Current/Google Chrome for Testing Framework", fw_dst);
-                snprintf(fw_src_file, sizeof(fw_src_file), "%s/Versions/Current/Google Chrome for Testing Framework", fw_src);
-                int fw_missing = (stat(fw_file, &fw_st) < 0) || (stat(fw_src_file, &fw_src_st) < 0);
-                int fw_size_mismatch = (!fw_missing) && (fw_st.st_size != fw_src_st.st_size);
-                int need_stage = darling_env_switch("DARLING_SMOKE_REFRESH") || fw_missing || fw_size_mismatch;
-                if (need_stage) {
-                    char stage_cmd[1536];
-                    /* The framework's top-level entry is itself a symlink
-                     * ("Google Chrome for Testing Framework.framework" ->
-                     * "Versions/Current/...").  find -type f would skip it
-                     * and pax -rw would then deposit Versions/ at the
-                     * FRAMEWORKS root instead of inside the framework dir —
-                     * "/tmp/.../Frameworks/Versions/..." not
-                     * "/tmp/.../Frameworks/Google Chrome for Testing
-                     * Framework.framework/Versions/...".  dyld then can't
-                     * resolve the framework at the path Chrome asks for.
-                     *
-                     * Fix: create fw_dst first (so pax -rw copies INTO it),
-                     * not just its parent Frameworks/. */
-                    snprintf(stage_cmd, sizeof(stage_cmd),
-                             "cd '%s' && "
-                             "mkdir -p '%s' && "
-                             "find . -type f | pax -rw '%s'",
-                             fw_src, fw_dst, fw_dst);
-                    int r = system(stage_cmd);
-                    if (r != 0) {
-                        fprintf(stderr, "Chrome framework stage failed (rc=%d)\n", r);
-                        return 1;
-                    }
-                    /* Restore the top-level symlinks that pax's -type f skip
-                     * would otherwise drop. Without these, dyld cannot
-                     * resolve Chrome's @loader_path/Google Chrome for Testing
-                     * Framework which depends on the framework's root symlink.
-                     *
-                     * Order matters: Versions/Current must be created FIRST,
-                     * because the framework root symlink points to
-                     * Versions/Current/<file>.
-                     *
-                     * Each symlink is created via a separate system() call —
-                     * a single sh -c "&&"-chained command silently returns
-                     * the first failure's exit code but, more importantly,
-                     * here we have observed `ln` exit 0 yet no symlink
-                     * appearing, suggesting a parse-quirk with the &&-chain
-                     * inside /bin/sh under load-dynamic's system(). */
-                    char link_cmd[1024];
-                    int lr;
-                    snprintf(link_cmd, sizeof(link_cmd),
-                             "ln -sf '154.0.8029.0' '%s/Versions/Current'",
-                             fw_dst);
-                    lr = system(link_cmd);
-                    if (lr != 0) fprintf(stderr, "  link Versions/Current rc=%d\n", lr);
-                    snprintf(link_cmd, sizeof(link_cmd),
-                             "ln -sf 'Versions/Current/Google Chrome for Testing Framework' "
-                             "'%s/Google Chrome for Testing Framework'",
-                             fw_dst);
-                    lr = system(link_cmd);
-                    if (lr != 0) fprintf(stderr, "  link framework root rc=%d\n", lr);
-                    snprintf(link_cmd, sizeof(link_cmd),
-                             "ln -sf 'Versions/Current/Helpers' '%s/Helpers'",
-                             fw_dst);
-                    lr = system(link_cmd);
-                    snprintf(link_cmd, sizeof(link_cmd),
-                             "ln -sf 'Versions/Current/Libraries' '%s/Libraries'",
-                             fw_dst);
-                    lr = system(link_cmd);
-                    snprintf(link_cmd, sizeof(link_cmd),
-                             "ln -sf 'Versions/Current/Resources' '%s/Resources'",
-                             fw_dst);
-                    lr = system(link_cmd);
-                    if (fw_missing) {
-                        printf("GUARD staged framework missing staged copy %s\n", fw_file);
-                    } else if (fw_size_mismatch) {
-                        printf("GUARD staged framework size mismatch source=%lld staged=%lld\n", (long long)fw_src_st.st_size, (long long)fw_st.st_size);
-                    }
-                    printf("Chrome framework staged: %s\n", fw_dst);
-                } else {
-                    printf("Chrome framework already staged (DARLING_SMOKE_REFRESH=1 to re-stage)\n");
-                }
-
-                /* START_HIDE_CRASHPAD_HELPER
-                 * The stand must not spawn the crashpad helper at all: hide it
-                 * in the staged overlay copy only (the bundle on disk is not
-                 * touched). Idempotent, and it runs even when staging was
-                 * skipped, so a kept overlay is covered too. */
-                {
-                    char hide_cmd[1400];
-                    snprintf(hide_cmd, sizeof(hide_cmd),
-                             "if [ -e '%s/Helpers/chrome_crashpad_handler' ]; then "
-                             "mv '%s/Helpers/chrome_crashpad_handler' "
-                             "'%s/Helpers/chrome_crashpad_handler.stand-hidden'; fi",
-                             fw_dst, fw_dst, fw_dst);
-                    (void)system(hide_cmd);
-                }
-                /* END_HIDE_CRASHPAD_HELPER */
-
-                /* START_CRASHPAD_HANDLER_STUB
-                 * purpose:  keep the crash reporter off without the real helper.
-                 *           No switch or environment variable turns crashpad
-                 *           off in this build: --disable-breakpad,
-                 *           --disable-crash-reporter and CHROME_HEADLESS=1 are
-                 *           already in argv and crashpad still forks. With the
-                 *           helper hidden, crashpad's posix_spawnp fails and
-                 *           CHECKs (spawn_subprocess.cc:222) before the
-                 *           handler start can fail gracefully. An immediate-
-                 *           exit stand-in at the same path makes the spawn
-                 *           succeed; the handshake then fails and Chrome
-                 *           carries on without a handler.
-                 * input:    fw_dst -- the staged framework directory.
-                 * output:   none.
-                 * sideEffects: writes the stand-in in the staged overlay only
-                 *           (the bundle on disk is not touched). */
-                {
-                    char stub_cmd[1400];
-                    snprintf(stub_cmd, sizeof(stub_cmd),
-                             "if [ ! -e '%s/Helpers/chrome_crashpad_handler' ] && "
-                             "[ -x '%s/usr/bin/true' ]; then "
-                             "cp '%s/usr/bin/true' '%s/Helpers/chrome_crashpad_handler' && "
-                             "chmod 755 '%s/Helpers/chrome_crashpad_handler'; fi",
-                             fw_dst, LOCAL_OVERLAY, LOCAL_OVERLAY, fw_dst, fw_dst);
-                    (void)system(stub_cmd);
-                }
-                /* END_CRASHPAD_HANDLER_STUB */
+                if (stage_package_tree(fw_src, fw_dst) != 0)
+                    return 1;
 
                 /* A stale /tmp/Frameworks directory (left over from an old
                  * hand-staging) shadows the symlink we're about to create

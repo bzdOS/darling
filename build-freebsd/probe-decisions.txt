@@ -58,7 +58,6 @@ appkit-census-probe waits first green run in the guest
 bitmap-draw-probe waits first green run in the guest
 bitmap-probe waits first green run in the guest
 catransaction-handlers-probe waits first green run in the guest
-crashpad-handshake-probe waits the handler of the program under test leaves before it answers
 debug-list-probe waits first green run in the guest
 dns-probe waits first green run in the guest
 framework-short-path-probe waits first green run in the guest
