@@ -567,3 +567,5 @@ darlingserver darlingserver-debug-list-names.patch
 # xnu-emulation-signal-handler-return.patch: with a loader that resumes after a fault handler, the host default is no
 # longer set behind a returning one, and an unclassified signal with no handler is not dropped.
 xnu xnu-emulation-signal-handler-return.patch
+# xnu-emulation-signal-fault-address.patch: a fault handler was given the instruction pointer as the faulting address.
+xnu xnu-emulation-signal-fault-address.patch

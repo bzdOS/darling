@@ -1,0 +1,15 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/conversion/signal/sigaction.c b/darling/src/libsystem_kernel/emulation/src/conversion/signal/sigaction.c
+--- a/darling/src/libsystem_kernel/emulation/src/conversion/signal/sigaction.c
++++ b/darling/src/libsystem_kernel/emulation/src/conversion/signal/sigaction.c
+@@ -113,7 +113,10 @@
+ 	bm->es.cpu = 0;
+ 	bm->es.err = lc->uc_mcontext.gregs.err;
+ #ifdef __x86_64__
+-	bm->es.faultvaddr = lc->uc_mcontext.gregs.rip;
++// START_HANDLER_FAULT_ADDRESS
++	// the address the fault was at, not the instruction: a handler reads it to mend the access
++	bm->es.faultvaddr = lc->uc_mcontext.gregs.cr2;
++// END_HANDLER_FAULT_ADDRESS
+ #else
+ 	bm->es.faultvaddr = lc->uc_mcontext.gregs.eip;
+ #endif
