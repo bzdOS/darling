@@ -1,0 +1,13 @@
+diff --git a/darling/src/SystemConfiguration.fproj/stubs.c b/darling/src/SystemConfiguration.fproj/stubs.c
+index bf32a51a94..bd5fac5351 100644
+--- a/darling/src/SystemConfiguration.fproj/stubs.c
++++ b/darling/src/SystemConfiguration.fproj/stubs.c
+@@ -1,6 +1,7 @@
+ #include <SystemConfiguration/SystemConfiguration.h>
++#include <stdio.h>
+ 
+-#define STUB() printf("STUB %s\n", __func__)
++#define STUB() fprintf(stderr, "STUB %s\n", __func__)
+ 
+ /* Without configd there is no store: answer with a real object where callers dereference the result
+  * (the reachability "object" is an empty dictionary, reported reachable) instead of NULL. */

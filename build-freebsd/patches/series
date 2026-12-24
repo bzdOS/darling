@@ -850,3 +850,5 @@ xnu xnu-emulation-suspend-frame.patch
 darlingserver darlingserver-suspend-covered.patch
 # no saved reply is sent for a dead thread
 darlingserver darlingserver-dead-saved-reply.patch
+# configd-stub-notice-stderr.patch: the unimplemented SystemConfiguration functions wrote their notice to standard output.
+configd configd-stub-notice-stderr.patch
