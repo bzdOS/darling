@@ -19,6 +19,21 @@
 
 #include <Foundation/Foundation.h>
 
+@class CWInterface;
+
 @interface CWWiFiClient : NSObject
+
++ (CWWiFiClient *)sharedWiFiClient;
++ (NSArray *)interfaceNames;
+
+@property (assign) id delegate;
+
+- (CWInterface *)interface;
+- (CWInterface *)interfaceWithName:(NSString *)name;
+- (NSArray *)interfaces;
+
+- (BOOL)startMonitoringEventWithType:(NSInteger)type error:(NSError **)error;
+- (BOOL)stopMonitoringEventWithType:(NSInteger)type error:(NSError **)error;
+- (BOOL)stopMonitoringAllEventsAndReturnError:(NSError **)error;
 
 @end

@@ -19,16 +19,68 @@
 
 #import <CoreWLAN/CWWiFiClient.h>
 
+#include <errno.h>
+#include <dispatch/dispatch.h>
+
 @implementation CWWiFiClient
 
-- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
+// A machine without a Wi-Fi interface: these are the answers macOS gives there —
+// one shared client, no interface, and event monitoring that cannot start (ENXIO).
++ (CWWiFiClient *)sharedWiFiClient
 {
-    return [NSMethodSignature signatureWithObjCTypes: "v@:"];
+    static CWWiFiClient *sharedClient = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sharedClient = [[CWWiFiClient alloc] init];
+    });
+    return sharedClient;
 }
 
-- (void)forwardInvocation:(NSInvocation *)anInvocation
++ (NSArray *)interfaceNames
 {
-    NSLog(@"Stub called: %@ in %@", NSStringFromSelector([anInvocation selector]), [self class]);
+    return [NSArray array];
+}
+
+@synthesize delegate = _delegate;
+
+- (CWInterface *)interface
+{
+    return nil;
+}
+
+- (CWInterface *)interfaceWithName:(NSString *)name
+{
+    (void)name;
+    return nil;
+}
+
+- (NSArray *)interfaces
+{
+    return [NSArray array];
+}
+
+- (BOOL)startMonitoringEventWithType:(NSInteger)type error:(NSError **)error
+{
+    (void)type;
+    if (error != NULL) {
+        *error = [NSError errorWithDomain:NSPOSIXErrorDomain
+                                     code:ENXIO
+                                 userInfo:nil];
+    }
+    return NO;
+}
+
+- (BOOL)stopMonitoringEventWithType:(NSInteger)type error:(NSError **)error
+{
+    (void)type;
+    (void)error;
+    return YES;
+}
+
+- (BOOL)stopMonitoringAllEventsAndReturnError:(NSError **)error
+{
+    (void)error;
+    return YES;
 }
 
 @end

@@ -120,7 +120,6 @@ System/Library/Frameworks/Accessibility.framework/Versions/A/Accessibility orpha
 System/Library/Frameworks/CoreHaptics.framework/Versions/A/CoreHaptics orphan
 System/Library/Frameworks/CoreLocation.framework/Versions/A/CoreLocation orphan
 System/Library/Frameworks/CoreML.framework/Versions/A/CoreML orphan
-System/Library/Frameworks/CoreWLAN.framework/Versions/A/CoreWLAN orphan
 System/Library/Frameworks/CryptoTokenKit.framework/Versions/A/CryptoTokenKit orphan
 System/Library/Frameworks/IOBluetooth.framework/Versions/A/IOBluetooth orphan
 System/Library/Frameworks/LocalAuthentication.framework/Versions/A/LocalAuthentication orphan

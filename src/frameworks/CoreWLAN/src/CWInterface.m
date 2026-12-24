@@ -21,6 +21,24 @@
 
 @implementation CWInterface
 
+// Legacy class accessors: on a machine with no Wi-Fi hardware there is no interface.
+// The instance-method forwarding below stays for the rest of CWInterface's surface.
++ (CWInterface *)interface
+{
+    return nil;
+}
+
++ (NSSet *)interfaceNames
+{
+    return [NSSet set];
+}
+
++ (CWInterface *)interfaceWithName:(NSString *)name
+{
+    (void)name;
+    return nil;
+}
+
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
 {
     return [NSMethodSignature signatureWithObjCTypes: "v@:"];

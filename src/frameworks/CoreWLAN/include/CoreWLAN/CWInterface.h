@@ -21,4 +21,8 @@
 
 @interface CWInterface : NSObject
 
++ (CWInterface *)interface;
++ (NSSet *)interfaceNames;
++ (CWInterface *)interfaceWithName:(NSString *)name;
+
 @end
