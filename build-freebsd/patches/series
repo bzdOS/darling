@@ -599,3 +599,9 @@ xnu xnu-guest-thread-stack-free.patch
 # path tested the Linux bit of SA_RESETHAND, so sigaction() kept reporting a handler which was to be gone after one
 # delivery, and it kept running. Applies after xnu-guest-thread-stack-free.patch.
 xnu xnu-guest-resethand.patch
+# xnu-emulation-guest-path-bound.patch: the path calls copied the caller's string into a 4096-byte buffer with
+# strcpy, so a long path overwrote the wrapper's stack and NULL crashed the process. One copier now answers
+# ENAMETOOLONG at XNU's MAXPATHLEN and EFAULT for NULL; getattrlist and setattrlist no longer return the Linux
+# number of a lookup error. Applies after xnu-guest-syscall-wrapper-args.patch and
+# xnu-emulation-spawn-file-actions.patch.
+xnu xnu-emulation-guest-path-bound.patch

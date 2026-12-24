@@ -1,0 +1,520 @@
+--- a/darling/src/libsystem_kernel/emulation/include/linux_premigration/vchroot_expand.h
++++ b/darling/src/libsystem_kernel/emulation/include/linux_premigration/vchroot_expand.h
+@@ -2,6 +2,8 @@
+ #define _VCHROOT_EXPAND_H
+ 
+ #define VCHROOT_FOLLOW	1
++// Longest path a guest call may pass, terminator included: XNU's MAXPATHLEN.
++#define VCHROOT_GUEST_PATH_MAX 1024
+ struct vchroot_expand_args
+ {
+ 	char path[4096]; // contains evaluated path on return
+@@ -22,6 +24,8 @@
+ };
+ 
+ int vchroot_expand(struct vchroot_expand_args* args);
++// Copy a guest's path into args->path and expand it. Negative Linux errno, like vchroot_expand().
++int vchroot_expand_path(struct vchroot_expand_args* args, const char* path);
+ int vchroot_unexpand(struct vchroot_unexpand_args* args);
+ int vchroot_fdpath(struct vchroot_fdpath_args* args);
+ 
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/xattr/getattrlist_generic.c
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/xattr/getattrlist_generic.c
+@@ -64,11 +64,10 @@
+ 	vc.flags = (options & FSOPT_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
+ 	vc.dfd = atfd(fd);
+ 
+-	strcpy(vc.path, path);
+-	rv = vchroot_expand(&vc);
++	rv = vchroot_expand_path(&vc, path);
+ 	
+ 	if (rv < 0)
+-		return rv;
++		return errno_linux_to_bsd(rv);
+ #endif
+ 
+ 	if (alist->bitmapcount < ATTR_BIT_MAP_COUNT)
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/xattr/setattrlist_generic.c
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/xattr/setattrlist_generic.c
+@@ -61,11 +61,10 @@
+ 	vc.flags = (options & FSOPT_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
+ 	vc.dfd = atfd(fd);
+ 
+-	strcpy(vc.path, path);
+-	rv = vchroot_expand(&vc);
++	rv = vchroot_expand_path(&vc, path);
+ 	
+ 	if (rv < 0)
+-		return rv;
++		return errno_linux_to_bsd(rv);
+ #endif
+ 
+ 	if (alist->bitmapcount < ATTR_BIT_MAP_COUNT)
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/fanotify.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/fanotify.c
+@@ -30,8 +30,7 @@
+ 	vc.flags = 0;
+ 	vc.dfd = dfd;
+ 
+-	strcpy(vc.path, pathname);
+-	int rv = vchroot_expand(&vc);
++	int rv = vchroot_expand_path(&vc, pathname);
+ 
+ 	if (rv < 0)
+ 	{
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/file_handle.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/file_handle.c
+@@ -38,8 +38,7 @@
+ 	vc.flags = follow ? VCHROOT_FOLLOW : 0;
+ 	vc.dfd = get_perthread_wd();
+ 
+-	strcpy(vc.path, name);
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, name);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/inotify_add_watch.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/inotify_add_watch.c
+@@ -22,8 +22,7 @@
+ 	vc.flags = 0;
+ 	vc.dfd = get_perthread_wd();
+ 
+-	strcpy(vc.path, __name);
+-	rv = vchroot_expand(&vc);
++	rv = vchroot_expand_path(&vc, __name);
+ 
+ 	if (rv < 0)
+ 		return errno_linux_to_bsd(rv);
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/vchroot_userspace.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/vchroot_userspace.c
+@@ -14,6 +14,7 @@
+ 
+ #	define LINUX_SYSCALL(...) ({ int __rv = syscall(__VA_ARGS__); if (__rv == -1) __rv = -errno; __rv; })
+ #	define LINUX_ENOENT ENOENT
++#	define LINUX_EFAULT EFAULT
+ #	define LINUX_ELOOP ELOOP
+ #	define LINUX_ENAMETOOLONG ENAMETOOLONG
+ 
+@@ -134,6 +135,26 @@
+ 	return 0;
+ }
+ 
++// The only way a guest's path gets into the fixed buffer: its length is the guest's to choose.
++int vchroot_expand_path(struct vchroot_expand_args* args, const char* path)
++{
++	if (path == NULL)
++	{
++		args->path[0] = '\0';
++		return -LINUX_EFAULT;
++	}
++
++	for (unsigned int i = 0; i < VCHROOT_GUEST_PATH_MAX; i++)
++	{
++		args->path[i] = path[i];
++		if (path[i] == '\0')
++			return vchroot_expand(args);
++	}
++
++	args->path[0] = '\0';
++	return -LINUX_ENAMETOOLONG;
++}
++
+ #ifndef TEST
+ VISIBLE
+ int __darling_vchroot_expand(const char* path, char* out)
+@@ -143,9 +164,7 @@
+ 		.flags = 0
+ 	};
+ 
+-	strcpy(a.path, path);
+-
+-	int rv = vchroot_expand(&a);
++	int rv = vchroot_expand_path(&a, path);
+ 
+ 	strcpy(out, a.path);
+ 	return rv;
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/fcntl/openat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/fcntl/openat.c
+@@ -68,8 +68,7 @@
+ 	vc.flags = (flags & BSD_O_SYMLINK || flags & BSD_O_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
+ 	vc.dfd = atfd(fd);
+ 
+-	strcpy(vc.path, filename);
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, filename);
+ 	if (ret < 0) {
+ 		return errno_linux_to_bsd(ret);
+ 	}
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/execve.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/execve.c
+@@ -54,9 +54,7 @@
+ 	vc.flags = VCHROOT_FOLLOW;
+ 	vc.dfd = get_perthread_wd();
+ 
+-	strcpy(vc.path, fname);
+-
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, fname);
+ 	__simple_kprintf("execve expand %s -> %s, ret %d", fname, vc.path, ret);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+@@ -145,11 +143,9 @@
+ 				modargvp[i+j] = argvp[j];
+ 
+ 			argvp = modargvp;
+-			strcpy(vc.path, interp);
+-
+-			ret = vchroot_expand(&vc);
++			ret = vchroot_expand_path(&vc, interp);
+ 			if (ret < 0)
+ 				return errno_linux_to_bsd(ret);
+ 
+ 			path_to_exec = mldr_path;
+ 	} else if (is_macho) {
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstatat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstatat.c
+@@ -25,8 +25,7 @@
+ 	vc.flags = (flag & BSD_AT_SYMLINK_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
+ 	vc.dfd = atfd(fd);
+ 
+-	strcpy(vc.path, path);
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, path);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+@@ -61,8 +60,7 @@
+ 	vc.flags = (flag & BSD_AT_SYMLINK_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
+ 	vc.dfd = atfd(fd);
+ 
+-	strcpy(vc.path, path);
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, path);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/lstat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/lstat.c
+@@ -22,9 +22,7 @@
+ 	vc.flags = 0;
+ 	vc.dfd = get_perthread_wd();
+ 	
+-	strcpy(vc.path, path);
+-
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, path);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+@@ -57,9 +55,7 @@
+ 	vc.flags = 0;
+ 	vc.dfd = get_perthread_wd();
+ 	
+-	strcpy(vc.path, path);
+-
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, path);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/mkdirat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/mkdirat.c
+@@ -23,9 +23,7 @@
+ 	vc.flags = 0;
+ 	vc.dfd = atfd(fd);
+ 	
+-	strcpy(vc.path, path);
+-
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, path);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/mkfifo.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/mkfifo.c
+@@ -23,9 +23,7 @@
+ 	vc.flags = 0;
+ 	vc.dfd = get_perthread_wd();
+ 	
+-	strcpy(vc.path, path);
+-
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, path);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/rmdir.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/rmdir.c
+@@ -23,9 +23,7 @@
+ 	vc.flags = 0;
+ 	vc.dfd = get_perthread_wd();
+ 	
+-	strcpy(vc.path, path);
+-
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, path);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/statfs.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/statfs.c
+@@ -42,8 +42,7 @@
+ 	vc.flags = 0;
+ 	vc.dfd = get_perthread_wd();
+ 
+-	strcpy(vc.path, path);
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, path);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/time/utimes.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/time/utimes.c
+@@ -24,9 +24,7 @@
+ 	vc.flags = VCHROOT_FOLLOW;
+ 	vc.dfd = get_perthread_wd();
+ 	
+-	strcpy(vc.path, path);
+-
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, path);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/chdir.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/chdir.c
+@@ -15,9 +15,7 @@
+ 	vc.flags = VCHROOT_FOLLOW;
+ 	vc.dfd = get_perthread_wd();
+ 	
+-	strcpy(vc.path, path);
+-
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, path);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/chmod_extended.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/chmod_extended.c
+@@ -14,8 +14,7 @@
+ 	vc.flags = VCHROOT_FOLLOW;
+ 	vc.dfd = get_perthread_wd();
+ 
+-	strcpy(vc.path, path);
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, path);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/faccessat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/faccessat.c
+@@ -21,9 +21,7 @@
+ 	vc.flags = (flag & BSD_AT_SYMLINK_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
+ 	vc.dfd = atfd(fd);
+ 
+-	strcpy(vc.path, filename);
+-
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, filename);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchmodat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchmodat.c
+@@ -66,9 +66,7 @@
+ 	vc.flags = (flag & BSD_AT_SYMLINK_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;;
+ 	vc.dfd = atfd(fd);
+ 
+-	strcpy(vc.path, path);
+-
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, path);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchownat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fchownat.c
+@@ -22,9 +22,7 @@
+ 	vc.flags = VCHROOT_FOLLOW;
+ 	vc.dfd = atfd(fd);
+ 	
+-	strcpy(vc.path, path);
+-
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, path);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/lchown.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/lchown.c
+@@ -16,9 +16,7 @@
+ 	vc.flags = 0;
+ 	vc.dfd = get_perthread_wd();
+ 	
+-	strcpy(vc.path, path);
+-
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, path);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/linkat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/linkat.c
+@@ -19,18 +19,14 @@
+ 	vc.flags = (flag & BSD_AT_SYMLINK_FOLLOW) ? VCHROOT_FOLLOW : 0;
+ 	vc.dfd = atfd(fd);
+ 
+-	strcpy(vc.path, path);
+-
+ 	vc2.flags = 0;
+ 	vc2.dfd = atfd(fdlink);
+ 
+-	strcpy(vc2.path, link);
+-
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, path);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+-	ret = vchroot_expand(&vc2);
++	ret = vchroot_expand_path(&vc2, link);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/mknod.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/mknod.c
+@@ -15,9 +15,7 @@
+ 	vc.flags = 0;
+ 	vc.dfd = get_perthread_wd();
+ 	
+-	strcpy(vc.path, path);
+-
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, path);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/readlinkat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/readlinkat.c
+@@ -19,9 +19,7 @@
+ 	vc.flags = 0;
+ 	vc.dfd = atfd(fd);
+ 	
+-	strcpy(vc.path, path);
+-
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, path);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/renameat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/renameat.c
+@@ -19,17 +19,14 @@
+ 	vc.flags = 0;
+ 	vc.dfd = atfd(oldfd);
+ 	
+-	strcpy(vc.path, oldpath);
+ 
+ 	vc2.flags = 0;
+ 	vc2.dfd = atfd(newfd);
+ 
+-	strcpy(vc2.path, newpath);
+-
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, oldpath);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+-	ret = vchroot_expand(&vc2);
++	ret = vchroot_expand_path(&vc2, newpath);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/symlinkat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/symlinkat.c
+@@ -18,9 +18,7 @@
+ 	vc.flags = 0;
+ 	vc.dfd = get_perthread_wd();
+ 	
+-	strcpy(vc.path, link);
+-
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, link);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/truncate.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/truncate.c
+@@ -15,9 +15,7 @@
+ 	vc.flags = VCHROOT_FOLLOW;
+ 	vc.dfd = get_perthread_wd();
+ 	
+-	strcpy(vc.path, path);
+-
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, path);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/unlinkat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/unlinkat.c
+@@ -21,9 +21,7 @@
+ 	vc.flags = 0;
+ 	vc.dfd = atfd(fd);
+ 	
+-	strcpy(vc.path, path);
+-
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, path);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/getxattr.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/getxattr.c
+@@ -23,8 +23,7 @@
+ 	vc.flags = (options & XATTR_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
+ 	vc.dfd = get_perthread_wd();
+ 
+-	strcpy(vc.path, path);
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, path);
+ 
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/listxattr.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/listxattr.c
+@@ -16,9 +16,7 @@
+ 	vc.flags = (options & XATTR_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
+ 	vc.dfd = get_perthread_wd();
+ 	
+-	strcpy(vc.path, path);
+-
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, path);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/removexattr.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/removexattr.c
+@@ -17,8 +17,7 @@
+ 	vc.flags = (options & XATTR_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
+ 	vc.dfd = get_perthread_wd();
+ 
+-	strcpy(vc.path, path);
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, path);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/setxattr.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/setxattr.c
+@@ -22,8 +22,7 @@
+ 	vc.flags = (options & XATTR_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
+ 	vc.dfd = get_perthread_wd();
+ 
+-	strcpy(vc.path, path);
+-	ret = vchroot_expand(&vc);
++	ret = vchroot_expand_path(&vc, path);
+ 
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
