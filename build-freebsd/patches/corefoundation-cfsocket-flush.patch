@@ -1,0 +1,12 @@
+diff --git a/CFSocket.c b/CFSocket.c
+index 11121a844b..92bea569dc 100644
+--- a/CFSocket.c
++++ b/CFSocket.c
+@@ -1652,7 +1652,6 @@ static void __CFSocketHandleRead(CFSocketRef s, Boolean causedByTimeout)
+                     if (s->_bytesToBufferPos == 0 && s->_leftoverBytes == NULL) {
+ #if defined(LOG_CFSOCKET)
+                 fprintf(stderr, "TIMEOUT - but no bytes, restoring to active set\n");
+-                fflush(stdout);
+ #endif
+                 // Clear the timeout notification time if there is no prefetched data left
+                 timerclear(&s->_readBufferTimeoutNotificationTime);
