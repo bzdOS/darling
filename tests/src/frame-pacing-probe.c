@@ -416,7 +416,7 @@ int main(void)
 			miniaturized);
 	res("miniaturize-answers-as-the-screen-does", shown ? visible && !miniaturized : !visible && miniaturized,
 			detail);
-	redraw_itself(0, 0);
+	/* the window goes on redrawing itself: the cases below are about when it stops and starts again */
 	SEND(void, id)(window[0], S("deminiaturize:"), 0);
 	pump(0.3);
 

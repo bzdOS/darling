@@ -176,14 +176,21 @@ static void res(const char *name, int ok, const char *detail)
 
 static void forget_draws(void) { memset(draws, 0, sizeof draws); }
 
-/* after the change: the views drew as often as told, and the window holds what a full redraw holds */
-static void check(const char *name, int content, int first, int second, int also)
+/* after the change: the views drew as often as told, the window holds what a full redraw holds, and so does whatever
+ * else is asked of the case. That is read once the change is shown, hence the macro: an argument of a function would be
+ * read before the event loop ran. */
+#define check(name, content, first, second, also) \
+	do { \
+		pump(0.6); \
+		check_shown(name, content, first, second, also); \
+	} while (0)
+
+static void check_shown(const char *name, int content, int first, int second, int also)
 {
 	char detail[192];
 	size_t size, full_size, at, different = 0;
-
-	pump(0.6);
 	int counted[VIEWS];
+
 	memcpy(counted, draws, sizeof draws);
 	unsigned char *shown = snapshot(&size);
 
@@ -194,8 +201,9 @@ static void check(const char *name, int content, int first, int second, int also
 		die("the window changed its size under the probe");
 	for (at = 0; at < size; at++)
 		different += shown[at] != full[at];
-	snprintf(detail, sizeof detail, "draws content %d first %d second %d host %d, wanted %d %d %d 0; %zu bytes differ",
-			counted[CONTENT], counted[FIRST], counted[SECOND], counted[HOST], content, first, second, different);
+	snprintf(detail, sizeof detail, "draws content %d first %d second %d host %d, wanted %d %d %d 0; %zu bytes differ, "
+			"the rest %s", counted[CONTENT], counted[FIRST], counted[SECOND], counted[HOST], content, first,
+			second, different, also ? "holds" : "does not hold");
 	res(name, counted[CONTENT] == content && counted[FIRST] == first && counted[SECOND] == second &&
 			counted[HOST] == 0 && different == 0 && also, detail);
 	free(shown);

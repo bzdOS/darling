@@ -5,7 +5,9 @@
  * back, and the children leave and return with the window. The compositor is told to have said that it minimizes, so
  * that one which does not (sway) runs the same AppKit path; and to hold the window active already, so that the focus it
  * gets back when the children leave is no news.
- * Needs a Wayland compositor, a headless one is enough: give XDG_RUNTIME_DIR, WAYLAND_DISPLAY and DARLING_GUEST_EXPOSE
+ * Needs a wlroots compositor, a headless one is enough: the seat gets a virtual keyboard, without which no window is
+ * ever the key window, and a virtual pointer, which gives the parent the focus that the children took when they appeared.
+ * Give XDG_RUNTIME_DIR, WAYLAND_DISPLAY and DARLING_GUEST_EXPOSE
  * in PROBE_ENV. With SCREEN_CHANGE_SECS=<n> it also waits that long for the delegate to hear of another output size,
  * which the host has to make meanwhile (swaymsg output HEADLESS-1 resolution ...). The only link dependency is
  * libSystem; everything else is loaded at run time. Prints "WINDOW-NOTES <case> ok|FAIL [log]" and then
@@ -49,6 +51,8 @@ static void *need(void *lib, const char *name)
 		die(name);
 	return symbol;
 }
+
+#include "virtual-input.h"
 
 static void res(const char *name, int ok)
 {
@@ -108,6 +112,18 @@ static void pump(int tenths, const int *count)
 	}
 }
 
+/* whether the window became the key and the main window: over the output, to where the compositor has put it */
+static int focus(id window)
+{
+	for (uint32_t x = 20; x < 1000; x += 60) {
+		move_pointer(x, 500);
+		pump(3, 0);
+		if (SEND(id)(app, S("keyWindow")) == window)
+			return SEND(id)(app, S("mainWindow")) == window;
+	}
+	return 0;
+}
+
 static id new_window(double x, double y)
 {
 	Rect frame = { x, y, 200, 150 };
@@ -162,6 +178,7 @@ int main(void)
 	add_method(delegate_class, S("windowDidBecomeMain:"), (void *)on_become_main, "v24@0:8@16");
 	register_class(delegate_class);
 
+	make_input_devices();
 	app = SEND(id)(C("NSApplication"), S("sharedApplication"));
 	run_mode = SEND(id, const char *)(C("NSString"), S("stringWithUTF8String:"), "kCFRunLoopDefaultMode");
 
@@ -203,10 +220,8 @@ int main(void)
 		res("another-output-size-is-a-screen-change", screen > 0);
 	}
 
-	SEND(void, id)(parent, S("makeKeyAndOrderFront:"), 0);
-	pump(10, 0);
+	res("the-window-with-the-focus-is-key-and-main", focus(parent));
 	id platform = SEND(id)(parent, S("platformWindow"));
-	int was_both = SEND(id)(app, S("keyWindow")) == parent && SEND(id)(app, S("mainWindow")) == parent;
 
 	/* nothing is heard from the compositor between a call and what is looked at after it */
 	SEND(void, signed char)(platform, S("_setActivated:"), 1);
@@ -214,7 +229,7 @@ int main(void)
 	record();
 	SEND(void, id)(parent, S("miniaturize:"), 0);
 	res_heard("a-window-that-cannot-be-miniaturized-is-not-told-that-it-will",
-	    was_both && !SEND(signed char)(parent, S("isMiniaturized")) && !heard[0]);
+	    !SEND(signed char)(parent, S("isMiniaturized")) && !heard[0]);
 
 	SEND(void, signed char)(platform, S("_setCompositorMinimizes:"), 1);
 	record();

@@ -75,6 +75,19 @@ static Size frame_of(double w, double h)
 	return (Size){ frame.w, frame.h };
 }
 
+static void expect_frame(const char *name, Size wanted)
+{
+	Rect frame = {0, 0, 0, 0};
+	((void (*)(Rect *, id, SEL))dlsym(RTLD_DEFAULT, "objc_msgSend_stret"))(&frame, window, S("frame"));
+	int ok = frame.w == wanted.w && frame.h == wanted.h;
+
+	printf("SIZE-LIMITS %s %s (frame %.0fx%.0f, wanted %.0fx%.0f)\n", name, ok ? "ok" : "FAIL", frame.w, frame.h,
+			wanted.w, wanted.h);
+	fflush(stdout);
+	total++;
+	failed += !ok;
+}
+
 static void expect(const char *name, double min_w, double min_h, double max_w, double max_h)
 {
 	id platform = SEND(id)(window, S("platformWindow"));
@@ -146,6 +159,28 @@ int main(void)
 	SEND(void, unsigned long)(window, S("setStyleMask:"), 1 | 2 | 4 | RESIZABLE);
 	least = frame_of(20, 20);
 	expect("resizable-again", least.w, least.h, 0, 0);
+
+	/* the menu strip comes and goes with the title, and the frame with the strip: the content keeps its size */
+	const unsigned long titled = 1 | 2 | 4 | RESIZABLE;
+	set("setContentSize:", 400, 300);
+	SEND(void, unsigned long)(window, S("setStyleMask:"), 0);
+	Size without = frame_of(400, 300);
+	expect_frame("titled-to-borderless-shrinks", without);
+	SEND(void, id)(window, S("setMenu:"), SEND(id)(app, S("mainMenu")));
+	expect_frame("a-menu-set-without-a-strip-keeps-the-frame", without);
+	SEND(void, unsigned long)(window, S("setStyleMask:"), titled);
+	Size with = frame_of(400, 300);
+	expect_frame("borderless-to-titled-grows", with);
+
+	/* a modal session takes the strip away for as long as it runs, whatever the style does meanwhile */
+	void *session = SEND(void *, id)(app, S("beginModalSessionForWindow:"), window);
+	expect_frame("modal-session-hides-the-strip", without);
+	SEND(void, unsigned long)(window, S("setStyleMask:"), 0);
+	SEND(void, unsigned long)(window, S("setStyleMask:"), titled);
+	expect_frame("a-style-change-does-not-bring-it-back", without);
+	SEND(void, void *)(app, S("endModalSession:"), session);
+	expect_frame("the-end-of-the-session-does", with);
+
 	/* a compositor that was told something illegal has ended the connection by now */
 	pump(500);
 	SEND(void)(window, S("close"));

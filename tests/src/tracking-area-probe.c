@@ -3,7 +3,8 @@
  * libwayland-client, then reads what AppKit tells the owners of tracking areas in two windows, which window is
  * key, where the pointer is said to be, which buttons are down, and what the cursor calls tell the compositor.
  * Needs a wlroots compositor that shows two new windows side by side (sway with its default layout),
- * WAYLAND_DISPLAY, XDG_RUNTIME_DIR, and WAYLAND_DEBUG=client for the cursor cases.
+ * WAYLAND_DISPLAY and XDG_RUNTIME_DIR; the cursor cases read the requests libwayland prints:
+ *   PROBE-ENV: WAYLAND_DEBUG=client
  * The only link dependency is libSystem; everything else is loaded at run time.
  * Prints "TRACK <case> ok|FAIL" and then "PROBE-OK tracking-area: N cases" or
  * "PROBE-FAIL tracking-area: F of N cases failed"; exit code 0 / 1. */
@@ -47,118 +48,7 @@ static void *need(void *lib, const char *name)
 	return symbol;
 }
 
-/* --- the input devices, spoken to the compositor over a connection of the probe's own -------------------- */
-
-struct wl_message { const char *name; const char *signature; const void **types; };
-struct wl_interface {
-	const char *name; int version;
-	int method_count; const struct wl_message *methods;
-	int event_count; const struct wl_message *events;
-};
-union wl_argument { int32_t i; uint32_t u; const char *s; void *o; uint32_t n; int32_t h; };
-
-static const void *no_types[8];
-static struct wl_interface pointer_if, pointer_manager_if, keyboard_if, keyboard_manager_if;
-static const void *new_pointer_types[2], *new_keyboard_types[2];
-static const struct wl_message pointer_requests[] = {
-	{ "motion", "uff", no_types }, { "motion_absolute", "uuuuu", no_types }, { "button", "uuu", no_types },
-	{ "axis", "uuf", no_types }, { "frame", "", no_types }, { "axis_source", "u", no_types },
-	{ "axis_stop", "uu", no_types }, { "axis_discrete", "uufi", no_types }, { "destroy", "", no_types },
-};
-static const struct wl_message pointer_manager_requests[] = {
-	{ "create_virtual_pointer", "?on", new_pointer_types }, { "destroy", "", no_types },
-};
-static const struct wl_message keyboard_requests[] = {
-	{ "keymap", "uhu", no_types }, { "key", "uuu", no_types }, { "modifiers", "uuuu", no_types },
-	{ "destroy", "", no_types },
-};
-static const struct wl_message keyboard_manager_requests[] = {
-	{ "create_virtual_keyboard", "on", new_keyboard_types },
-};
-
-static void *(*marshal)(void *proxy, uint32_t opcode, const void *interface, uint32_t version, uint32_t flags,
-		union wl_argument *args);
-static uint32_t (*proxy_version)(void *proxy);
-static int (*roundtrip)(void *display);
-static int (*flush)(void *display);
-static void *registry_interface, *seat_interface;
-static void *wl, *wl_seat, *pointer_manager, *keyboard_manager, *virtual_pointer;
-
-static void *bind_global(void *registry, uint32_t name, const void *interface, const char *interface_name)
-{
-	union wl_argument args[4];
-	args[0].u = name;
-	args[1].s = interface_name;
-	args[2].u = 1;
-	args[3].n = 0;
-	return marshal(registry, 0, interface, 1, 0, args);
-}
-
-static void on_global(void *data, void *registry, uint32_t name, const char *interface, uint32_t version)
-{
-	(void)data;
-	(void)version;
-	if (!strcmp(interface, "wl_seat") && !wl_seat)
-		wl_seat = bind_global(registry, name, seat_interface, "wl_seat");
-	else if (!strcmp(interface, "zwlr_virtual_pointer_manager_v1"))
-		pointer_manager = bind_global(registry, name, &pointer_manager_if, pointer_manager_if.name);
-	else if (!strcmp(interface, "zwp_virtual_keyboard_manager_v1"))
-		keyboard_manager = bind_global(registry, name, &keyboard_manager_if, keyboard_manager_if.name);
-}
-
-static void on_global_remove(void *data, void *registry, uint32_t name)
-{
-	(void)data;
-	(void)registry;
-	(void)name;
-}
-
-static const struct {
-	void (*global)(void *, void *, uint32_t, const char *, uint32_t);
-	void (*global_remove)(void *, void *, uint32_t);
-} registry_listener = { on_global, on_global_remove };
-
-static void make_input_devices(void)
-{
-	void *lib = dlopen("/usr/lib/native/libwayland-client.dylib", RTLD_NOW);
-	if (!lib)
-		die("libwayland-client");
-	void *(*display_connect)(const char *) = need(lib, "wl_display_connect");
-	int (*add_listener)(void *, const void *, void *) = need(lib, "wl_proxy_add_listener");
-	marshal = need(lib, "wl_proxy_marshal_array_flags");
-	proxy_version = need(lib, "wl_proxy_get_version");
-	roundtrip = need(lib, "wl_display_roundtrip");
-	flush = need(lib, "wl_display_flush");
-	registry_interface = need(lib, "wl_registry_interface");
-	seat_interface = need(lib, "wl_seat_interface");
-
-	pointer_if = (struct wl_interface){ "zwlr_virtual_pointer_v1", 1, 9, pointer_requests, 0, 0 };
-	pointer_manager_if = (struct wl_interface){ "zwlr_virtual_pointer_manager_v1", 1, 2,
-			pointer_manager_requests, 0, 0 };
-	keyboard_if = (struct wl_interface){ "zwp_virtual_keyboard_v1", 1, 4, keyboard_requests, 0, 0 };
-	keyboard_manager_if = (struct wl_interface){ "zwp_virtual_keyboard_manager_v1", 1, 1,
-			keyboard_manager_requests, 0, 0 };
-	new_pointer_types[0] = seat_interface;
-	new_pointer_types[1] = &pointer_if;
-	new_keyboard_types[0] = seat_interface;
-	new_keyboard_types[1] = &keyboard_if;
-
-	wl = display_connect(0);
-	if (!wl)
-		die("no compositor");
-	union wl_argument args[2];
-	args[0].n = 0;
-	void *registry = marshal(wl, 1, registry_interface, proxy_version(wl), 0, args);
-	add_listener(registry, &registry_listener, 0);
-	roundtrip(wl);
-	if (!wl_seat || !pointer_manager || !keyboard_manager)
-		die("compositor without a seat or without virtual input");
-	args[0].o = wl_seat;
-	args[1].n = 0;
-	virtual_pointer = marshal(pointer_manager, 0, &pointer_if, 1, 0, args);
-	marshal(keyboard_manager, 0, &keyboard_if, 1, 0, args);
-	roundtrip(wl);
-}
+#include "virtual-input.h"
 
 /* --- AppKit, through the runtime ------------------------------------------------------------------------ */
 
@@ -248,20 +138,9 @@ static void pump(int milliseconds)
 	}
 }
 
-static uint32_t stamp = 100;
-
-/* x and y in thousandths of the output, from its top left corner */
 static void move_to(uint32_t x, uint32_t y, int milliseconds)
 {
-	union wl_argument args[5];
-	args[0].u = stamp += 10;
-	args[1].u = x;
-	args[2].u = y;
-	args[3].u = 1000;
-	args[4].u = 1000;
-	marshal(virtual_pointer, 1, 0, 1, 0, args);
-	marshal(virtual_pointer, 4, 0, 1, 0, args);
-	flush(wl);
+	move_pointer(x, y);
 	pump(milliseconds);
 }
 
@@ -270,7 +149,7 @@ static void point_at(uint32_t x, uint32_t y) { move_to(x, y, 700); }
 static void button(int down)
 {
 	union wl_argument args[3];
-	args[0].u = stamp += 10;
+	args[0].u = input_time += 10;
 	args[1].u = 272; /* BTN_LEFT */
 	args[2].u = down ? 1 : 0;
 	marshal(virtual_pointer, 2, 0, 1, 0, args);

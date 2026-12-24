@@ -1,0 +1,107 @@
+--- a/AppKit/include/AppKit/NSWindow.h
++++ b/AppKit/include/AppKit/NSWindow.h
+@@ -177,6 +177,7 @@
+     NSThemeFrame *_backgroundView;
+     NSMenu *_menu;
+     NSView *_menuView;
++    BOOL _menuViewHiddenForModal;
+     NSView *_contentView;
+     NSColor *_backgroundColor;
+ 
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -387,19 +387,8 @@
+     [_contentView
+             setAutoresizingMask: NSViewWidthSizable | NSViewHeightSizable];
+ 
+-    if ([self hasMainMenu]) {
+-        NSRect menuFrame = NSMakeRect(
+-                contentViewFrame.origin.x, NSMaxY(contentViewFrame),
+-                contentViewFrame.size.width, [NSMainMenuView menuHeight]);
+-
+-        // We all need to share the main menu!
+-        _menu = [[NSApp mainMenu] retain];
+-
+-        _menuView = [[NSMainMenuView alloc] initWithFrame: menuFrame
+-                                                     menu: _menu];
+-        [_menuView setAutoresizingMask: NSViewWidthSizable | NSViewMinYMargin];
+-        [_backgroundView addSubview: _menuView];
+-    }
++    if ([self hasMainMenu])
++        [self _ensureMenuView];
+ 
+     [_backgroundView addSubview: _contentView];
+     [_backgroundView setNeedsDisplay: YES];
+@@ -494,11 +483,11 @@
+ - (void) setStyleMask: (NSWindowStyleMask) mask {
+     _styleMask = mask;
+     [_platformWindow setStyleMask: _styleMask];
+-    // the frame around the same content depends on the style
++    // The strip first: the limits are those of the frame, and the frame
++    // around the same content depends on the strip.
++    [self _syncMenuViewForStyleMask];
+     [self _updatePlatformWindowSizeLimits];
+ 
+-    [self _hideMenuViewIfNeeded];
+-
+     [_backgroundView resizeSubviewsWithOldSize: [_backgroundView frame].size];
+     [_backgroundView setNeedsDisplay: YES]; // FIXME: verify this is done
+ }
+@@ -3012,23 +3001,51 @@
+     [_backgroundView setNeedsDisplay: YES];
+ }
+ 
+-- (void) _hideMenuViewIfNeeded {
+-    if ([self hasMainMenu] && _menuView != nil && ![_menuView isHidden]) {
++- (void) _ensureMenuView {
++    if (_menuView != nil)
++        return;
++    NSRect contentViewFrame = [_contentView frame];
++    NSRect menuFrame = NSMakeRect(contentViewFrame.origin.x, NSMaxY(contentViewFrame),
++                                  contentViewFrame.size.width, [NSMainMenuView menuHeight]);
++    if (_menu == nil)
++        _menu = [[NSApp mainMenu] retain];
++    _menuView = [[NSMainMenuView alloc] initWithFrame: menuFrame menu: _menu];
++    [_menuView setAutoresizingMask: NSViewWidthSizable | NSViewMinYMargin];
++    [_backgroundView addSubview: _menuView];
++}
++
++- (void) _syncMenuViewForStyleMask {
++    BOOL shouldShow = [self hasMainMenu] && !_menuViewHiddenForModal;
++    if (shouldShow) {
++        BOOL created = (_menuView == nil);
++        [self _ensureMenuView];
++        if (created)
++            [_menuView setHidden: YES];
++        if ([_menuView isHidden]) {
++            [_menuView setHidden: NO];
++            [self _resizeWithOldMenuViewSize: NSZeroSize];
++        }
++    } else if (_menuView != nil && ![_menuView isHidden]) {
+         [_menuView setHidden: YES];
+         [self _resizeWithOldMenuViewSize: [_menuView frame].size];
+     }
+ }
+ 
++- (void) _hideMenuViewIfNeeded {
++    _menuViewHiddenForModal = YES;
++    [self _syncMenuViewForStyleMask];
++}
++
+ - (void) _showMenuViewIfNeeded {
+-    if ([self hasMainMenu] && _menuView != nil && [_menuView isHidden]) {
+-        [_menuView setHidden: NO];
+-        [self _resizeWithOldMenuViewSize: NSZeroSize];
+-    }
++    _menuViewHiddenForModal = NO;
++    [self _syncMenuViewForStyleMask];
+ }
+ 
+ - (void) setMenu: (NSMenu *) menu {
+     if (_menuView != nil) {
+         NSSize oldSize = [_menuView frame].size;
++        if ([_menuView isHidden])
++            oldSize.height = 0;
+         [_menuView setMenu: menu];
+         [self _resizeWithOldMenuViewSize: oldSize];
+     }

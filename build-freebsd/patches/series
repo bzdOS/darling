@@ -932,3 +932,6 @@ darlingserver darlingserver-thread-policy-none.patch
 # bootstrap_cmds-kpd-copy.patch: the stubs left the copy field of a descriptor of an array of ports at 0, which the kernel
 # refuses (MACH_SEND_INVALID_TYPE). Checked by dtape-mig-fail-test.sh and by spawn-port-actions-probe.
 bootstrap_cmds bootstrap_cmds-kpd-copy.patch
+# cocotron-appkit-menu-strip.patch: a window with a main menu keeps the height of its content when the menu strip appears,
+# goes or is hidden; the strip took its height from the content. Checked by window-size-limits-probe.
+cocotron cocotron-appkit-menu-strip.patch
