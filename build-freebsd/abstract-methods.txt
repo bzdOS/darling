@@ -1,0 +1,15 @@
+# The abstract methods that stay without a body, checked by abstract-methods-check.py; the format is in its header.
+CAMetalLayer * needs a Metal device, and MTLCreateSystemDefaultDevice answers nil: Metal is not in this build
+CGSConnection * CGSNewConnection makes one from a backend, no backend is built, and it answers kCGErrorCannotComplete
+CGSWindow * a CGSConnection makes them, and there is none
+CGSSurface * a CGSWindow makes them, and there is none
+CGSubWindow * its one subclass belongs to the X11 backend, which is not built
+NSATSTypesetter * NSTypesetter makes an NSTypesetter_concrete, never this one
+NSTypesetter_concrete -_paragraphStyleAfterGlyphIndex:,-_paragraphStyleBeforeGlyphIndex:,-attributesForExtraLineFragment,-baselineOffsetInLayoutManager:glyphIndex:,-beginLineWithGlyphAtIndex:,-beginParagraph,-boundingBoxForControlGlyphAtIndex:forTextContainer:proposedLineFragment:glyphPosition:characterIndex:,-endLineWithGlyphRange:,-endParagraph,-getLineFragmentRect:usedRect:forParagraphSeparatorGlyphRange:atProposedOrigin:,-layoutParagraphAtPoint:,-paragraphCharacterRange,-paragraphGlyphRange,-paragraphSeparatorCharacterRange,-paragraphSeparatorGlyphRange,-setHardInvalidation:forGlyphRange:,-setParagraphGlyphRange:separatorGlyphRange:,-shouldBreakLineByHyphenatingBeforeCharacterAtIndex:,-shouldBreakLineByWordBeforeCharacterAtIndex: it lays the text out itself; these are for layoutParagraphAtPoint:, which nothing calls
+NSDynamicNamedColor * nothing creates one; it is here for the programs that name the class
+NSColor_catalog -getComponents:,-getCyan:magenta:yellow:black:alpha:,-getHue:saturation:brightness:alpha:,-getRed:green:blue:alpha:,-getWhite:alpha:,-numberOfComponents a catalog colour has no components, asking for them raises as in macOS; colorUsingColorSpaceName: converts it
+NSColor_CGColor -colorNameComponent only a catalog colour has a name in a catalog, asking another one raises as in macOS
+WaylandDisplay -_addSystemColor:forName: nothing calls it; the backend answers colorWithName: itself
+NSNibAXRelationshipConnector -establishConnection NSIBObjectData catches it and goes on without that accessibility relation
+O2PDFContext -captureBitmapInRect:,-copyBitsInRect:toPoint:gState: a PDF page holds drawing commands, there are no pixels to copy or to read
+O2Context_distill * nothing creates one

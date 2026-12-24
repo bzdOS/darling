@@ -13,7 +13,7 @@ for p in SERVER_HOST_CHECKS NOKILL STAGED_DRIFT; do
 done
 
 # --- 1. host checks: stand-ins for every "NAME script" pair of the section, that pass only when all are running at once
-WANTED="RPC-REPLY SHARED-MEMORY SEND-QUEUE EVENT-LOOP BUILD-INPUTS CPU-TIMES TREE-OWNER FIXED-TMP-NAMES MEDIA-WORDS CSOPS-SIGNATURE SELFTESTS"
+WANTED="RPC-REPLY SHARED-MEMORY SEND-QUEUE EVENT-LOOP BUILD-INPUTS CPU-TIMES TREE-OWNER FIXED-TMP-NAMES MEDIA-WORDS CSOPS-SIGNATURE ABSTRACT-METHODS SELFTESTS"
 sed -n '/^host_checks "/,$p' "$T/SERVER_HOST_CHECKS.sh" | grep -v '^#' | grep -oE '"[A-Z-]+ [^" ]+"' | tr -d '"' >"$T/pairs"
 NAMES=$(cut -d' ' -f1 "$T/pairs" | tr '\n' ' ')
 [ "${NAMES% }" = "$WANTED" ] || bad "the gate runs the host checks: ${NAMES}, wanted: $WANTED"
