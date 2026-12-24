@@ -118,7 +118,8 @@ dif_in6_ifstat(long fd, uint32_t cmd, void *guest)
  * The answer is the one of XNU and its network family: an interface without media is EOPNOTSUPP; count 0 asks
  * for the number of words; a list shorter than that is filled and is not an error, and count comes back as the
  * number of words written; ifm_mask is not touched. SIOCGIFMEDIA shows an extended subtype as IFM_OTHER.
- * The host is always asked with room for the whole list, because it returns nothing but E2BIG otherwise.
+ * The host is always asked with room for the whole list, because it returns nothing but E2BIG otherwise: a list that
+ * does not fit in the usual room gets a bigger one.
  */
 #pragma pack(push, 4)
 struct darwin_ifmediareq {
@@ -136,7 +137,8 @@ _Static_assert(sizeof(struct darwin_ifmediareq) == 44, "Darwin's struct ifmediar
 
 #define DARWIN_SIOCGIFMEDIA  _IOWR('i', 56, struct darwin_ifmediareq)
 #define DARWIN_SIOCGIFXMEDIA _IOWR('i', 72, struct darwin_ifmediareq)
-#define DIF_MEDIA_LIST_MAX   256
+#define DIF_MEDIA_ROOM       256
+#define DIF_MEDIA_ROOM_MAX   (DIF_MEDIA_ROOM << 8)
 
 static int32_t
 dif_media_word(int32_t host, int extended)
@@ -153,49 +155,78 @@ dif_media_refused(long r)
 }
 
 static long
+dif_media_ask(long fd, struct ifmediareq *host)
+{
+    long r = freebsd_raw_syscall(SYS_ioctl, fd, (long)SIOCGIFXMEDIA, (long)host, 0, 0, 0);
+
+    if (dif_media_refused(r)) /* a driver may know the older command only */
+        r = freebsd_raw_syscall(SYS_ioctl, fd, (long)SIOCGIFMEDIA, (long)host, 0, 0, 0);
+    return dif_media_refused(r) ? -EOPNOTSUPP : r;
+}
+
+/* purpose: the answer to the guest from the one of the host; host->ifm_ulist has room for host->ifm_count words. */
+static long
+dif_media_answer(struct darwin_ifmediareq *req, const struct ifmediareq *host, int extended, void *guest)
+{
+    int32_t *list = host->ifm_ulist;
+
+    if (req->ifm_count > 0) {
+        int32_t count = req->ifm_count < host->ifm_count ? req->ifm_count : host->ifm_count;
+
+        for (int32_t i = 0; i < count; i++)
+            list[i] = dif_media_word(list[i], extended);
+        if (req->ifm_ulist != 0) {
+            if (mldr_copyout((void *)(uintptr_t)req->ifm_ulist, list, (size_t)count * sizeof(list[0])) != 0)
+                return -EFAULT;
+        } else if (count < host->ifm_count) {
+            return -E2BIG;
+        }
+        req->ifm_count = count;
+    } else {
+        req->ifm_count = host->ifm_count;
+    }
+    req->ifm_current = dif_media_word(host->ifm_current, extended);
+    req->ifm_active = dif_media_word(host->ifm_active, extended);
+    req->ifm_status = host->ifm_status & (IFM_AVALID | IFM_ACTIVE);
+    return mldr_copyout(guest, req, sizeof(*req)) == 0 ? 0 : -EFAULT;
+}
+
+static long
 dif_ifmedia(long fd, int extended, void *guest)
 {
     struct darwin_ifmediareq req;
     struct ifmediareq host = { 0 };
-    int32_t list[DIF_MEDIA_LIST_MAX];
+    int32_t usual[DIF_MEDIA_ROOM];
+    size_t room = DIF_MEDIA_ROOM;
     long r;
 
     if (mldr_copyin(&req, guest, sizeof(req)) != 0)
         return -EFAULT;
     memcpy(host.ifm_name, req.ifm_name, sizeof(host.ifm_name));
-    if (req.ifm_count > 0) {
-        host.ifm_count = DIF_MEDIA_LIST_MAX;
-        host.ifm_ulist = list;
-    }
-    r = freebsd_raw_syscall(SYS_ioctl, fd, (long)SIOCGIFXMEDIA, (long)&host, 0, 0, 0);
-    if (dif_media_refused(r)) /* a driver may know the older command only */
-        r = freebsd_raw_syscall(SYS_ioctl, fd, (long)SIOCGIFMEDIA, (long)&host, 0, 0, 0);
-    if (dif_media_refused(r))
-        return -EOPNOTSUPP;
-    if (r < 0)
-        return r;
     if (req.ifm_count < 0)
         return -EINVAL;
-
     if (req.ifm_count > 0) {
-        int32_t count = req.ifm_count < host.ifm_count ? req.ifm_count : host.ifm_count;
-
-        for (int32_t i = 0; i < count; i++)
-            list[i] = dif_media_word(list[i], extended);
-        if (req.ifm_ulist != 0) {
-            if (mldr_copyout((void *)(uintptr_t)req.ifm_ulist, list, (size_t)count * sizeof(list[0])) != 0)
-                return -EFAULT;
-        } else if (count < host.ifm_count) {
-            return -E2BIG;
-        }
-        req.ifm_count = count;
-    } else {
-        req.ifm_count = host.ifm_count;
+        host.ifm_count = (int)room;
+        host.ifm_ulist = usual;
     }
-    req.ifm_current = dif_media_word(host.ifm_current, extended);
-    req.ifm_active = dif_media_word(host.ifm_active, extended);
-    req.ifm_status = host.ifm_status & (IFM_AVALID | IFM_ACTIVE);
-    return mldr_copyout(guest, &req, sizeof(req)) == 0 ? 0 : -EFAULT;
+    r = dif_media_ask(fd, &host);
+    while (r == -E2BIG && room < DIF_MEDIA_ROOM_MAX) {
+        if (host.ifm_ulist != usual)
+            freebsd_raw_syscall(SYS_munmap, (long)host.ifm_ulist, (long)(room * sizeof(int)), 0, 0, 0, 0);
+        room *= 4;
+        r = freebsd_raw_syscall(SYS_mmap, 0, (long)(room * sizeof(int)), PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (r < 0)
+            return r;
+        host.ifm_count = (int)room;
+        host.ifm_ulist = (int *)r;
+        r = dif_media_ask(fd, &host);
+    }
+    if (r >= 0)
+        r = dif_media_answer(&req, &host, extended, guest);
+    if (host.ifm_ulist != NULL && host.ifm_ulist != usual)
+        freebsd_raw_syscall(SYS_munmap, (long)host.ifm_ulist, (long)(room * sizeof(int)), 0, 0, 0, 0);
+    return r;
 }
 /* END_DIF_IFMEDIA */
 
