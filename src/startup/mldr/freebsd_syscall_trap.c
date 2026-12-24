@@ -409,16 +409,23 @@ struct mldr_sigstk_hdr {
 #define MLDR_SPILL_SIZE      SIGSYS_ALTSTACK_SIZE
 #define MLDR_SIGSTK_TOTAL    (2 * MLDR_SIGSTK_PAGE + SIGSYS_ALTSTACK_SIZE + MLDR_SPILL_SIZE)
 
+/* The header of the signal stack that `ss` names, or NULL if it is none of ours. */
+static struct mldr_sigstk_hdr *
+mldr_hdr_of(const stack_t *ss)
+{
+    /* after SS_DISABLE FreeBSD still reports the old ss_sp, and what was there is unmapped */
+    if (ss->ss_sp == NULL || (ss->ss_flags & SS_DISABLE))
+        return NULL;
+    struct mldr_sigstk_hdr *h =
+        (struct mldr_sigstk_hdr *)((char *)ss->ss_sp - MLDR_SIGSTK_PAGE);
+    return h->magic == MLDR_SIGSTK_MAGIC ? h : NULL;
+}
+
 static struct mldr_sigstk_hdr *
 mldr_cur_hdr(void)
 {
     stack_t cur;
-    /* after SS_DISABLE FreeBSD still reports the old ss_sp, and what was there is unmapped */
-    if (sigaltstack(NULL, &cur) < 0 || cur.ss_sp == NULL || (cur.ss_flags & SS_DISABLE))
-        return NULL;
-    struct mldr_sigstk_hdr *h =
-        (struct mldr_sigstk_hdr *)((char *)cur.ss_sp - MLDR_SIGSTK_PAGE);
-    return h->magic == MLDR_SIGSTK_MAGIC ? h : NULL;
+    return sigaltstack(NULL, &cur) < 0 ? NULL : mldr_hdr_of(&cur);
 }
 
 /* START_MLDR_SIGSTK_LIFETIME */
@@ -5743,6 +5750,7 @@ mldr_linux_wait_of(unsigned int nr, const long *a, struct mldr_wait *w)
     case LINUX_SYS_mprotect:
     case LINUX_SYS_lseek:
     case LINUX_SYS_sched_yield:
+    case LINUX_SYS_rt_sigprocmask:
     case LINUX_SYS_read:
     case LINUX_SYS_write:
     case LINUX_SYS_readv:
@@ -5849,15 +5857,13 @@ mldr_macos_wait_of(unsigned int nr, struct mldr_wait *w)
 static long
 dispatch_macos_bsd_syscall(unsigned int macos_nr,
                            long a1, long a2, long a3,
-                           long a4, long a5, long a6, mcontext_t *mc)
+                           long a4, long a5, long a6, mcontext_t *mc,
+                           const struct mldr_sigstk_hdr *h)
 {
     struct mldr_wait w = { .form = MLDR_TIME_NONE };
     long a[6] = { a1, a2, a3, a4, a5, a6 };
-    const struct mldr_sigstk_hdr *h = NULL;
 
-    if (mldr_macos_wait_of(macos_nr, &w))
-        h = mldr_cur_hdr();
-    if (h == NULL)
+    if (h == NULL || !mldr_macos_wait_of(macos_nr, &w))
         return dispatch_macos_bsd_syscall_once(macos_nr, a1, a2, a3, a4, a5, a6, mc);
     return mldr_call_through_stops(dispatch_macos_bsd_syscall_once, macos_nr, a, mc, h, &w);
 }
@@ -5866,15 +5872,12 @@ static long
 mldr_linux_syscall(unsigned int linux_nr,
                    long a1, long a2, long a3,
                    long a4, long a5, long a6,
-                   mcontext_t *mc)
+                   mcontext_t *mc, const struct mldr_sigstk_hdr *h)
 {
     struct mldr_wait w = { .form = MLDR_TIME_NONE };
     long a[6] = { a1, a2, a3, a4, a5, a6 };
-    const struct mldr_sigstk_hdr *h = NULL;
 
-    if (mldr_linux_wait_of(linux_nr, a, &w))
-        h = mldr_cur_hdr();
-    if (h == NULL)
+    if (h == NULL || !mldr_linux_wait_of(linux_nr, a, &w))
         return dispatch_linux_syscall_host_errno(linux_nr, a1, a2, a3, a4, a5, a6, mc);
     return mldr_call_through_stops(dispatch_linux_syscall_host_errno, linux_nr, a, mc, h, &w);
 }
@@ -5892,9 +5895,9 @@ static long
 dispatch_linux_syscall(unsigned int linux_nr,
                        long a1, long a2, long a3,
                        long a4, long a5, long a6,
-                       mcontext_t *mc)
+                       mcontext_t *mc, const struct mldr_sigstk_hdr *h)
 {
-    long r = mldr_linux_syscall(linux_nr, a1, a2, a3, a4, a5, a6, mc);
+    long r = mldr_linux_syscall(linux_nr, a1, a2, a3, a4, a5, a6, mc, h);
 
     if (r < 0 && r > -4096)
         r = -(long)bsdos_errno_host_to_guest((int)-r);
@@ -6166,7 +6169,8 @@ mldr_sysring_dump(const char *why, unsigned int eax, long a1)
 }
 
 static void
-sigsys_handler_inner(int signo, siginfo_t *info, void *uctx_void)
+sigsys_handler_inner(int signo, siginfo_t *info, void *uctx_void,
+                     const struct mldr_sigstk_hdr *h)
 {
     if (mldr_trap_signal_was_sent(signo, info, uctx_void))
         return;
@@ -6238,7 +6242,7 @@ sigsys_handler_inner(int signo, siginfo_t *info, void *uctx_void)
     if ((raw_eax & MACOS_BSD_CLASS_MASK) == MACOS_BSD_CLASS) {
         /* ── macOS BSD syscall (class 0x02000000) ──────────────────── */
         unsigned int macos_nr = MACOS_BSD_NR(raw_eax);
-        ret = dispatch_macos_bsd_syscall(macos_nr, a1, a2, a3, a4, a5, a6, mc);
+        ret = dispatch_macos_bsd_syscall(macos_nr, a1, a2, a3, a4, a5, a6, mc, h);
     } else if ((int32_t)raw_eax < 0 && (raw_eax & MACOS_BSD_CLASS_MASK) == 0xFF000000u) {
         /* ── macOS Mach trap (negative eax, upper byte = 0xFF) ────────
          *   e.g. task_self_trap = -28 = 0xFFFFFFE4, stored in uint32_t.
@@ -6253,7 +6257,7 @@ sigsys_handler_inner(int signo, siginfo_t *info, void *uctx_void)
          * Kept as a fallback since it still works correctly for any
          * MOV EAX,imm32 site whose immediate happens not to collide with a
          * real FreeBSD syscall number. */
-        ret = dispatch_linux_syscall(raw_eax, a1, a2, a3, a4, a5, a6, mc);
+        ret = dispatch_linux_syscall(raw_eax, a1, a2, a3, a4, a5, a6, mc, h);
         linux_abi_retval = true;
     } else {
         /* Unknown syscall class — log and re-raise as default signal */
@@ -6332,7 +6336,7 @@ sigsys_handler_inner(int signo, siginfo_t *info, void *uctx_void)
     if ((raw_x16 & MACOS_BSD_CLASS_MASK) == MACOS_BSD_CLASS) {
         /* ── macOS BSD syscall (class 0x02000000) ──────────────────── */
         unsigned int macos_nr = MACOS_BSD_NR(raw_x16);
-        ret = dispatch_macos_bsd_syscall(macos_nr, a1, a2, a3, a4, a5, a6, mc);
+        ret = dispatch_macos_bsd_syscall(macos_nr, a1, a2, a3, a4, a5, a6, mc, h);
     } else if ((int32_t)raw_x16 < 0 && (raw_x16 & MACOS_BSD_CLASS_MASK) == 0xFF000000u) {
         /* ── macOS Mach trap (negative x16, upper byte = 0xFF) ────────
          *   e.g. task_self_trap = -28 = 0xFFFFFFE4 in low 32 bits of x16. */
@@ -6686,7 +6690,8 @@ mldr_sigill_dup_register_atexit(void)
 }
 
 static void
-sigill_handler_inner(int signo, siginfo_t *info, void *uctx_void)
+sigill_handler_inner(int signo, siginfo_t *info, void *uctx_void,
+                     const struct mldr_sigstk_hdr *h)
 {
     ucontext_t *uctx = (ucontext_t *)uctx_void;
     mcontext_t *mc = &uctx->uc_mcontext;
@@ -6953,7 +6958,7 @@ sigill_handler_inner(int signo, siginfo_t *info, void *uctx_void)
     long a5 = (long)mc->mc_r8;
     long a6 = (long)mc->mc_r9;
 
-    long ret = dispatch_linux_syscall(linux_nr, a1, a2, a3, a4, a5, a6, mc);
+    long ret = dispatch_linux_syscall(linux_nr, a1, a2, a3, a4, a5, a6, mc, h);
 
     /* Linux raw-syscall ABI: rax = retval; negative rax IS -errno already
      * (dispatch_linux_syscall's own contract) — no carry-flag encoding,
@@ -7844,15 +7849,17 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
 #endif /* __x86_64__ */
 
 /* The trap handlers publish the guest rsp of the trap in the thread's stack header for the
- * guest sigaltstack emulation. Restored on exit, so nesting works. */
+ * guest sigaltstack emulation. Restored on exit, so nesting works.
+ * The header is taken from uc_stack, which sendsig() fills with the signal stack of the thread:
+ * every system call of the guest comes this way, and asking sigaltstack(2) would add one to it. */
 #define MLDR_TRAP_WRAPPER(name)                                                      \
 static void                                                                          \
 name(int signo, siginfo_t *info, void *uctx_void)                                    \
 {                                                                                    \
-    struct mldr_sigstk_hdr *h = mldr_cur_hdr();                                      \
+    struct mldr_sigstk_hdr *h = mldr_hdr_of(&((ucontext_t *)uctx_void)->uc_stack);   \
     uintptr_t prev = h ? h->trap_guest_rsp : 0;                                      \
     if (h) h->trap_guest_rsp = MLDR_UCTX_RSP(uctx_void);                             \
-    name##_inner(signo, info, uctx_void);                                            \
+    name##_inner(signo, info, uctx_void, h);                                         \
     if (h) h->trap_guest_rsp = prev;                                                 \
 }
 #if defined(__x86_64__)
@@ -7865,7 +7872,7 @@ MLDR_TRAP_WRAPPER(sigsys_handler)
 static void
 sigill_handler(int signo, siginfo_t *info, void *uctx_void)
 {
-    struct mldr_sigstk_hdr *h = mldr_cur_hdr();
+    struct mldr_sigstk_hdr *h = mldr_hdr_of(&((ucontext_t *)uctx_void)->uc_stack);
     uintptr_t prev = h ? h->trap_guest_rsp : 0;
     int slot = -1;
     if (h) h->trap_guest_rsp = MLDR_UCTX_RSP(uctx_void);
@@ -7873,7 +7880,7 @@ sigill_handler(int signo, siginfo_t *info, void *uctx_void)
         slot = mldr_dupdiag_slot();
         __atomic_add_fetch(&mldr_sigill_depth[slot], 1, __ATOMIC_RELAXED);
     }
-    sigill_handler_inner(signo, info, uctx_void);
+    sigill_handler_inner(signo, info, uctx_void, h);
 #if defined(__x86_64__)
     if (h && h->trap_redirect) {
         ((ucontext_t *)uctx_void)->uc_mcontext.mc_rip = (register_t)h->trap_redirect;
