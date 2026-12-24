@@ -560,3 +560,5 @@ darlingserver darlingserver-cpu-time-runtime.patch
 darlingserver darlingserver-monitor-callback-errors.patch
 # darlingserver-kqchan-modify-refused-ack.patch: a modify refused for an unknown thread left the channel muted.
 darlingserver darlingserver-kqchan-modify-refused-ack.patch
+# darlingserver-debug-list-answer.patch: the debug list calls wrote the whole answer into a pipe that is read only after the reply, so more than 64 KiB stopped the single-threaded server for good; three of the four also never closed the write end (leaked descriptor, no end of file). The answer now comes as an anonymous file; the one-byte acknowledgement of push_reply, written into a descriptor the client sent, no longer waits either
+darlingserver darlingserver-debug-list-answer.patch
