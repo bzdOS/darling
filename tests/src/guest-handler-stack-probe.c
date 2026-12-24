@@ -9,7 +9,8 @@
  *   of it. Its own signal must not: without SA_NODEFER it is blocked until the handler returns. The signals come in
  *   bursts: after each one the target must return to its own calls.
  *   Before that one thread measures what is left of the signal stack of the library after 2, 3 and 5 handlers
- *   interrupted each other: the handlers of the application do not run there, so nesting must not eat it.
+ *   interrupted each other: the handlers of the application do not run there, so nesting must not eat it. The stack
+ *   has to be unmapped once that thread is gone.
  *   PROBE_CASE=nested-msg instead: the main thread waits in mach_msg, a handler without SA_ONSTACK waits in another
  *   mach_msg on top of it, the reply of the first arrives and a second signal interrupts the handler. Both waits
  *   have to get their message, with the second handler on the interrupted stack and on the sigaltstack.
@@ -138,6 +139,7 @@ typedef long (*linux_syscall_fn)(long, long, long, long, long, long, int);
 static volatile int level, levels, reached;
 static const int ladder[] = { SIGUSR1, SIGUSR2, SIGHUP, SIGINT, SIGTERM };
 static long library_left[3] = { -1, -1, -1 };
+static unsigned char* depth_library;
 
 /* the raw syscall stub of libsystem_kernel, as it is or with its syscall made a trap by the loader */
 static linux_syscall_fn find_linux_syscall(void) {
@@ -190,6 +192,7 @@ static void* depth_thread(void* unused) {
 	if (raw == NULL || raw(0, (long)&library, 0, 0, 0, 0, 131) != 0 || library.sp == NULL || library.size < 4096) {
 		fail_now("the signal stack of the library was not found, raw syscall stub", raw != NULL, NULL);
 	}
+	depth_library = library.sp;
 	/* no sigaltstack: whatever does not move to the thread stack stays on the one of the library */
 	for (i = 0; i < sizeof(ladder) / sizeof(ladder[0]); ++i) {
 		memset(&action, 0, sizeof(action));
@@ -216,6 +219,33 @@ static void* depth_thread(void* unused) {
 	return NULL;
 }
 
+/* START_LIBRARY_STACK_RELEASE */
+/* a write() from memory which is not mapped fails with EFAULT */
+static void expect_released(const unsigned char* address) {
+	int ends[2], attempt;
+	char byte;
+
+	if (pipe(ends) != 0) {
+		fail_now("pipe", errno, NULL);
+	}
+	/* the join returns before the thread is gone */
+	for (attempt = 0; attempt < 500; ++attempt) {
+		if (write(ends[1], address, 1) < 0 && errno == EFAULT) {
+			break;
+		}
+		if (read(ends[0], &byte, 1) != 1) {
+			fail_now("read of the pipe", errno, NULL);
+		}
+		usleep(10000);
+	}
+	close(ends[0]);
+	close(ends[1]);
+	if (attempt == 500) {
+		fail_now("the signal stack of the library outlives its thread", 0, NULL);
+	}
+}
+/* END_LIBRARY_STACK_RELEASE */
+
 static void measure_library_stack(void) {
 	pthread_t thread;
 	size_t i;
@@ -224,6 +254,7 @@ static void measure_library_stack(void) {
 		fail_now("pthread_create of the depth thread", errno, NULL);
 	}
 	pthread_join(thread, NULL);
+	expect_released(depth_library);
 	for (i = 0; i < 3; ++i) {
 		if (library_left[i] >= 0 && library_left[i] < LIBRARY_LEFT_MIN) {
 			fail_now("the signal stack of the library is nearly used up, bytes left", (int)library_left[i], NULL);

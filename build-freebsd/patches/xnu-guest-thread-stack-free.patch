@@ -1,0 +1,109 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/sigexc.h b/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/sigexc.h
+index dad315ec..7cb36e0e 100644
+--- a/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/sigexc.h
++++ b/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/sigexc.h
+@@ -29,6 +29,8 @@ struct sigexc_thread_stack {
+ 	size_t app_size;
+ 	int app_enabled;
+ 	uint64_t inner_frame; // what interrupt_enter was given for the innermost handler under way, 0 if none
++	void* mapping; // what sigexc_thread_setup() mapped for the library stack, NULL for the static one
++	size_t mapping_size;
+ };
+ 
+ // the record of this thread, NULL without a library stack; `library` receives what the kernel has registered
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+index b133ec35..2477f4ab 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -157,6 +157,8 @@ long sigexc_set_library_stack(void* base, size_t size)
+ 		value.app_size = old->app_size;
+ 		value.app_enabled = old->app_enabled;
+ 		value.inner_frame = old->inner_frame;
++		value.mapping = old->mapping;
++		value.mapping_size = old->mapping_size;
+ 	}
+ 	*record = value;
+ 
+@@ -1272,28 +1274,48 @@ void sigexc_thread_setup(void)
+ 	char* base;
+ 
+ #if SIGALTSTACK_GUARD
+-	base = (char*) sys_mmap(NULL, size + 4096, PROT_READ | PROT_WRITE,
++	const size_t mapping_size = size + 4096;
++	char* mapping = (char*) sys_mmap(NULL, mapping_size, PROT_READ | PROT_WRITE,
+ 			MAP_ANON | MAP_PRIVATE, -1, 0);
+-	sys_mprotect(base, 4096, PROT_NONE);
+-	base += 4096;
++	sys_mprotect(mapping, 4096, PROT_NONE);
++	base = mapping + 4096;
+ #else
+-	base = (char*) sys_mmap(NULL, size, PROT_READ | PROT_WRITE,
++	const size_t mapping_size = size;
++	char* mapping = (char*) sys_mmap(NULL, mapping_size, PROT_READ | PROT_WRITE,
+ 			MAP_ANON | MAP_PRIVATE, -1, 0);
++	base = mapping;
+ #endif
+ 	sigexc_set_library_stack(base, size);
++
++	struct sigexc_thread_stack* record = sigexc_thread_stack(NULL);
++	if (record != NULL) {
++		record->mapping = mapping;
++		record->mapping_size = mapping_size;
++	}
+ }
+ 
++// START_SIGEXC_THREAD_EXIT
++// Gives back the library stack of a thread which ends. The host is told to forget it first: a signal it still sends
++// runs on the thread stack, which outlives this call
+ void sigexc_thread_exit(void)
+ {
+-	struct linux_stack library;
++	const struct sigexc_thread_stack* record = sigexc_thread_stack(NULL);
+ 
+-	// the library's stack only: sys_sigaltstack() reports the one of the application
+-	if (sigexc_thread_stack(&library) == NULL)
++	// the first thread of a process has a static stack and nothing to give back
++	if (record == NULL || record->mapping == NULL)
+ 		return;
+ 
+-#if SIGALTSTACK_GUARD
+-	sys_munmap((char*)library.ss_sp - 4096, library.ss_size + SIGEXC_STACK_RECORD_SIZE + 4096);
+-#else
+-	sys_munmap(library.ss_sp, library.ss_size + SIGEXC_STACK_RECORD_SIZE);
+-#endif
++	char* mapping = record->mapping;
++	const size_t mapping_size = record->mapping_size;
++
++	// code which runs on the stack cannot unmap it
++	if ((uintptr_t)__builtin_frame_address(0) - (uintptr_t)mapping < mapping_size)
++		return;
++
++	const struct linux_stack none = { .ss_sp = NULL, .ss_flags = LINUX_SS_DISABLE, .ss_size = 0 };
++	if (LINUX_SYSCALL(__NR_sigaltstack, &none, NULL) != 0)
++		return;
++
++	sys_munmap(mapping, mapping_size);
+ }
++// END_SIGEXC_THREAD_EXIT
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/bsdthread_terminate.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/bsdthread_terminate.c
+index 14a8238d..9a02ff27 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/bsdthread_terminate.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/bsdthread_terminate.c
+@@ -10,6 +10,7 @@
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
+ #include <darling/emulation/common/guarded/table.h>
++#include <darling/emulation/linux_premigration/signal/sigexc.h>
+ #include <darling/emulation/other/mach/lkm.h>
+ 
+ int bsdthread_terminate_trap(
+@@ -38,6 +39,9 @@ long sys_bsdthread_terminate(void* stackaddr, unsigned long freesize, int port,
+ 	// we can also unguard the RPC FD for this thread now
+ 	guard_table_remove(mach_driver_get_fd());
+ 
++	// the signal stack of the library which sigexc_thread_setup() mapped for this thread
++	sigexc_thread_exit();
++
+ 	return __darling_thread_terminate(stackaddr, freesize, pthread_obj_size);
+ #else
+ 	return bsdthread_terminate_trap((uintptr_t) stackaddr, freesize,

@@ -592,3 +592,6 @@ libplatform libplatform-lock-no-trace.patch
 # move there for the time of the handler. Applies after xnu-sigexc-interrupt-frame.patch; needs the loader which tells
 # where the interrupted stack is free.
 xnu xnu-guest-altstack.patch
+# xnu-guest-thread-stack-free.patch: nothing called sigexc_thread_exit(), so the signal stack of the library stayed
+# mapped after its thread was gone, 52 KB for each thread. Applies after xnu-guest-altstack.patch.
+xnu xnu-guest-thread-stack-free.patch
