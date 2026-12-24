@@ -1,0 +1,32 @@
+--- a/duct-tape/src/stubs.c
++++ b/duct-tape/src/stubs.c
+@@ -167,13 +167,27 @@
+ };
+ 
+ int proc_get_effective_thread_policy(thread_t thread, int flavor) {
++	/* START_THREAD_POLICY_NONE */
++	/* contract:
++	 *   in:  flavor - one of the flavours XNU's proc_get_effective_thread_policy knows
++	 *   out: 0, what XNU answers for a thread nobody set a policy on (THREAD_QOS_UNSPECIFIED for the QoS)
++	 *   why: the server keeps no thread policy; -1 is no value of any flavour, and XNU panics on an unknown one
++	 */
+ 	switch (flavor) {
++		case TASK_POLICY_DARWIN_BG:
++		case TASK_POLICY_IO:
++		case TASK_POLICY_PASSIVE_IO:
++		case TASK_POLICY_ALL_SOCKETS_BG:
++		case TASK_POLICY_NEW_SOCKETS_BG:
+ 		case TASK_POLICY_LATENCY_QOS:
++		case TASK_POLICY_THROUGH_QOS:
++		case TASK_POLICY_QOS:
+ 			return 0;
+ 		default:
+-			dtape_stub("unimplemented flavor");
+-			return -1;
++			panic("unknown thread policy flavor %d", flavor);
++			return 0;
+ 	}
++	/* END_THREAD_POLICY_NONE */
+ };
+ 
+ boolean_t PE_parse_boot_argn(const char* arg_string, void* arg_ptr, int max_len) {

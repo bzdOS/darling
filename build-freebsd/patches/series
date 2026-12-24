@@ -924,3 +924,8 @@ libpthread libpthread-bind-at-load.patch
 # xnu-sigexc-fork-generation.patch: a child of fork() in a signal handler ended the interrupt of its parent, which the
 # server knows nothing of. Checked by guest-handler-return-probe, case fork.
 xnu xnu-sigexc-fork-generation.patch
+# darlingserver-mutex-native-wait-report.patch: every lock of a mutex by a thread without a microthread wrote a warning.
+# The line is now written once, and only when such a thread has to spin for a held mutex.
+darlingserver darlingserver-mutex-native-wait-report.patch
+# darlingserver-thread-policy-none.patch: the policy of a thread nobody set one on is 0, for each flavour XNU knows.
+darlingserver darlingserver-thread-policy-none.patch
