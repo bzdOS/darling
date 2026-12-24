@@ -502,19 +502,21 @@ done
 if [ "$cgp" = FAIL ]; then
 	echo "STAGECHK FAIL cgpatch=FAIL (CoreGraphics CGColor accessors not NULL-safe; run build-freebsd/cg-color-nullsafe.py on the overlay and staged copy)"; stage_fail
 fi
-# No script here may stop processes by name (pkill/killall hit other users' processes): comments are ignored,
-# this file is skipped (it names the words). NOKILL_DIR overrides the scanned directory (for tests).
+# No script here or in probes/ may stop processes by name (pkill/killall hit other users' processes): comments are
+# ignored, this file and the test of this check are skipped (they name the words). NOKILL_DIR overrides the scanned
+# directory (for tests).
 # START_NOKILL
-# Contract: nk=FAIL and nkf = the names of the scripts of the directory that call pkill or killall; a script that cannot
-# be read is nk=FAIL too. One pass of one program over all of them (three processes per script took tens of seconds).
+# Contract: nk=FAIL and nkf = the names of the scripts of the directory and of its probes/ that call pkill or killall;
+# a script that cannot be read is nk=FAIL too. One pass of one program over all of them (three processes per script
+# took tens of seconds).
 nk=ok; nkf=""; NKD="${NOKILL_DIR:-$HERE}"
 _nkl=$(LC_ALL=C awk '
 	{ sub(/#.*/, "") }
 	/(^|[^[:alnum:]_-])(pkill|killall)([^[:alnum:]_-]|$)/ {
 		n = FILENAME; sub(/.*\//, "", n)
-		if (n != "stage-gate.sh" && !(n in seen)) { seen[n] = 1; printf " %s", n }
+		if (n != "stage-gate.sh" && n != "gate-host-side-test.sh" && !(n in seen)) { seen[n] = 1; printf " %s", n }
 	}
-' "$NKD"/*.sh) || { nk=FAIL; _nkl="$_nkl (unreadable script)"; }
+' "$NKD"/*.sh $(ls "$NKD"/probes/*.sh 2>/dev/null)) || { nk=FAIL; _nkl="$_nkl (unreadable script)"; }
 [ -z "$_nkl" ] || { nk=FAIL; nkf="$_nkl"; }
 # END_NOKILL
 if [ "$nk" = FAIL ]; then

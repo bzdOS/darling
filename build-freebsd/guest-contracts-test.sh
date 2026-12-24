@@ -591,13 +591,13 @@ fi
 awk '/START_SERVER_END_ORDER_HANDLER/ { h = NR } /pid_t dserver_pid = fork\(\);/ && !f { f = NR } END { exit !(h && f && h < f) }' "$SMOKE"
 ck order-handler-before-the-server $?
 
-# no script stops a server behind its launcher's back, and whoever uses probe_server_end has it by then
+# no script stops a server behind its launcher's back (by name: the NOKILL check of stage-gate.sh, for every process),
+# and whoever uses probe_server_end has it by then
 hits=$(cd "$HERE" && awk '
 	FNR == 1 { loop = 0 }
 	/^[[:space:]]*#/ { next }
 	/for [A-Za-z_]+ in (\$\(pgrep [^)]*darlingserver|\$_server)/ { loop = 1 }
 	/kill (-9|-KILL|-s KILL) / && (loop || /\$_(pids|server)|darlingserver/) { print FILENAME ":" FNR }
-	/(pkill|killall)[^|]*darlingserver/ { print FILENAME ":" FNR }
 	loop && /(^|[ \t;])done([ \t;]|$)/ { loop = 0 }
 ' $(ls *.sh probes/*.sh | grep -v '^guest-contracts-test\.sh$') | tr '\n' ' ')
 [ -z "$hits" ]; ck "server-killed-without-order:$hits" $?

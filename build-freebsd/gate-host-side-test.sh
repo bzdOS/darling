@@ -67,28 +67,31 @@ t0=$(date +%s); OTHER=1; checks; OTHER=; t1=$(date +%s)
 # --- 2. one pass against the loops it replaces
 ref_nokill() { # dir -> "nk:names"
 	nk=ok; nkf=""
-	for f in "$1"/*.sh; do
-		[ "$(basename "$f")" = stage-gate.sh ] && continue
+	for f in "$1"/*.sh "$1"/probes/*.sh; do
+		case "$(basename "$f")" in stage-gate.sh | gate-host-side-test.sh | '*.sh') continue ;; esac
 		if sed 's/#.*//' "$f" 2>/dev/null | grep -Eq '(^|[^[:alnum:]_-])(pkill|killall)([^[:alnum:]_-]|$)'; then nk=FAIL; nkf="$nkf $(basename "$f")"; fi
 	done
 	echo "$nk:$nkf"
 }
 nokill() { ( NOKILL_DIR="$1"; HERE="$1"; . "$T/NOKILL.sh"; echo "$nk:$nkf" ) 2>/dev/null; }
-mkdir -p "$T/k/bad" "$T/k/clean" "$T/k/empty"
+mkdir -p "$T/k/bad/probes" "$T/k/clean/probes" "$T/k/empty"
 echo 'echo ok # pkill in a comment' >"$T/k/clean/a.sh"
 echo 'xpkill; pkill-helper; my_killall; killall_x; skill 1' >"$T/k/clean/near.sh"
-echo 'pkill x' >"$T/k/clean/stage-gate.sh"
+echo 'pkill x' | tee "$T/k/clean/stage-gate.sh" >"$T/k/clean/gate-host-side-test.sh"
+echo 'kill "$pid"' >"$T/k/clean/probes/p.sh"
 cp "$T/k/clean"/*.sh "$T/k/bad/"
 echo 'ps; pkill foo' >"$T/k/bad/b.sh"
 printf 'true &&\n\tkillall -9 x' >"$T/k/bad/c d.sh"	# no newline at the end
 printf 'pkill\n' >"$T/k/bad/e.sh"
 echo '(pkill x)' >"$T/k/bad/z.sh"
+echo 'sudo pkill -9 x' >"$T/k/bad/probes/p.sh"
 for d in bad clean; do
 	[ "$(nokill "$T/k/$d")" = "$(ref_nokill "$T/k/$d")" ] || bad "nokill $d: $(nokill "$T/k/$d") != $(ref_nokill "$T/k/$d")"
 done
-[ "$(ref_nokill "$T/k/bad")" = "FAIL: b.sh c d.sh e.sh z.sh" ] || bad "nokill reference: $(ref_nokill "$T/k/bad")"
+[ "$(ref_nokill "$T/k/bad")" = "FAIL: b.sh c d.sh e.sh z.sh p.sh" ] || bad "nokill reference: $(ref_nokill "$T/k/bad")"
 ln -s "$T/nowhere" "$T/k/empty/gone.sh"
 case "$(nokill "$T/k/empty")" in FAIL:*) ;; *) bad "a script that cannot be read passes nokill";; esac
+[ "$(nokill "$D")" = "ok:" ] || bad "a script stops processes by name: $(nokill "$D")"
 
 ref_drift() { # dir -> "n:names"
 	sd=0; sdf=""
