@@ -18,8 +18,12 @@ void model_server_hold_trap(void);
 void model_server_answer_trap(void);
 // send its reply at once, past the interrupt levels: what a server that failed to hold it back would do
 void model_server_leak_trap(void);
-// the interrupt_exit of the next handler parks until a reply is pushed, as for a suspended thread
+// the next handler or interrupt_suspend parks until a reply is pushed, as for a suspended thread
 void model_server_park_next_exit(void);
+// answer the unanswered thread_self_trap while the next interrupt_suspend holds the thread
+void model_server_answer_trap_in_suspend(void);
+// the same, but send the reply past the interrupt levels
+void model_server_leak_trap_in_suspend(void);
 // wait until that call is parked; 0 if it did not park within MODEL_PATIENCE seconds
 int model_server_wait_parked(void);
 // whether such a parked call saw the reply arrive (0 if it timed out or nothing parked)

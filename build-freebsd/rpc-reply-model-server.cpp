@@ -20,6 +20,7 @@
 #include <shared_mutex>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -39,6 +40,9 @@ static bool parkedUntilPush;
 static bool parkWaitsForPush = true;
 static int parks;
 static std::atomic<int> signalStates;
+static bool parkWanted;
+static bool answerTrapInSuspend;
+static bool leakTrapInSuspend;
 
 namespace DarlingServer {
 
@@ -155,6 +159,7 @@ struct Thread {
 	bool _suspendHandlerSeen = false;
 	bool _dead = false;
 	std::atomic<uint64_t> _callSeq{0};
+	std::atomic<uint64_t> _suspendedCalls{0};
 	int _tid = 1;
 	int _nstid = 1;
 	void* _dtapeThread = nullptr;
@@ -165,6 +170,9 @@ struct Thread {
 	bool parkNextExit = false;
 	size_t _abandonedStates = 0;
 
+	bool isDead() { return _dead; }
+	static void _handleInterruptEnterForCurrentThread();
+	void waitWhileUserSuspended(uintptr_t threadStateAddress, uintptr_t floatStateAddress);
 	void _openInterruptRecordLocked(uint64_t frame, uint64_t stackBase, uint64_t stackSize);
 	bool _unwindToInterruptLocked(uint64_t frame);
 	bool _dropInterruptRecordLocked();
@@ -188,10 +196,15 @@ public:
 	enum class Number {
 		InterruptEnter = dserver_callnum_interrupt_enter,
 		InterruptExit = dserver_callnum_interrupt_exit,
+		InterruptSuspend = dserver_callnum_interrupt_suspend,
 		ThreadSelfTrap = dserver_callnum_thread_self_trap,
 	};
 	class InterruptEnter;
 	class InterruptExit;
+	class InterruptSuspend;
+
+	static void noteSignalArrival(const std::shared_ptr<Thread>& thread);
+	static void closeInterruptLevel(const std::shared_ptr<Call>& self, const std::shared_ptr<Thread>& thread, uint64_t frame, int code);
 
 	std::weak_ptr<Thread> _thread;
 	Address _replyAddress;
@@ -216,6 +229,7 @@ public:
 
 #include "interrupt_enter.inc"
 #include "interrupt_exit.inc"
+#include "interrupt_suspend.inc"
 
 // stands for any ordinary call of the guest
 class TrapCall: public Call, public std::enable_shared_from_this<TrapCall> {
@@ -260,9 +274,13 @@ unsigned int TrapCall::made = 0;
 
 static std::shared_ptr<Thread> guest;
 
-static bool dtape_thread_wait_while_user_suspended_exit(void*) {
+// the held thread stays parked until a reply is pushed back to it
+static bool parkUntilPush() {
 	std::unique_lock lock(modelMutex);
-	++parks;
+	if (!parkWanted) {
+		return false;
+	}
+	parkWanted = false;
 	if (!parkWaitsForPush) {
 		return true;
 	}
@@ -276,8 +294,37 @@ static bool dtape_thread_wait_while_user_suspended_exit(void*) {
 	std::this_thread::sleep_for(std::chrono::milliseconds(200));
 	return true;
 }
+static bool dtape_thread_wait_while_user_suspended_exit(void*) {
+	{
+		std::unique_lock lock(modelMutex);
+		++parks;
+	}
+	return parkUntilPush();
+}
 static void dtape_thread_sigexc_exit(void*) {
 	--signalStates;
+}
+
+// what happens to the interrupted call while its thread is held in interrupt_suspend
+void Thread::waitWhileUserSuspended(uintptr_t, uintptr_t) {
+	std::shared_ptr<TrapCall> call;
+	bool answer, leak;
+	{
+		std::unique_lock lock(modelMutex);
+		answer = std::exchange(answerTrapInSuspend, false);
+		leak = std::exchange(leakTrapInSuspend, false);
+		if (answer || leak) {
+			call = std::exchange(TrapCall::held, nullptr);
+		}
+	}
+	if ((answer || leak) && !call) {
+		serverLog += "no unanswered thread_self_trap\n";
+	} else if (answer) {
+		call->sendBasicReply(0);
+	} else if (leak) {
+		Server::sharedInstance().sendMessage(call->reply());
+	}
+	parkUntilPush();
 }
 
 void Thread::setPendingCall(std::shared_ptr<Call> newPendingCall) {
@@ -291,17 +338,23 @@ void Thread::setPendingCall(std::shared_ptr<Call> newPendingCall) {
 	modelChanged.notify_all();
 }
 
-// what the server does before it runs a call: the record of an interrupt_enter is in place first
+// what the server does before it runs a call: the record of a call which opens a level is in place first
 void Thread::makeCallActive(std::shared_ptr<Call> call) {
 	std::unique_lock lock(_rwlock);
-	if (call->number() == Call::Number::InterruptEnter) {
-		const auto& frame = static_cast<Call::InterruptEnter*>(call.get())->body();
-		_openInterruptRecordLocked(frame.frame, frame.stack_base, frame.stack_size);
+	const bool suspend = call->number() == Call::Number::InterruptSuspend;
+	if (suspend || call->number() == Call::Number::InterruptEnter) {
+		if (suspend) {
+			_openInterruptRecordLocked(0, 0, 0);
+		} else {
+			const auto& frame = static_cast<Call::InterruptEnter*>(call.get())->body();
+			_openInterruptRecordLocked(frame.frame, frame.stack_base, frame.stack_size);
+		}
 		_interrupts.back().interruptedCall = _activeCall;
 		if (parkNextExit) {
 			parkNextExit = false;
 			_interrupts.back().suspendHandlerSeen = true;
 			_suspendHandlerSeen = true;
+			parkWanted = true;
 		}
 		_runningLevel = _interrupts.size();
 	}
@@ -322,11 +375,15 @@ void Thread::makeCallActive(std::shared_ptr<Call> call) {
 
 using namespace DarlingServer;
 
-#include "interrupt_exit_process.inc"
+void DarlingServer::Call::noteSignalArrival(const std::shared_ptr<Thread>&) {}
 
-void DarlingServer::Call::InterruptEnter::processCall() {
+#include "close_level.inc"
+#include "interrupt_exit_process.inc"
+#include "interrupt_suspend_process.inc"
+
+void DarlingServer::Thread::_handleInterruptEnterForCurrentThread() {
 	// an earlier server kept a reply pushed while this call was pending aside until here
-	if (auto thread = _thread.lock()) {
+	if (auto thread = guest) {
 		// as the server's handler does: what dropped records left goes before the state of this level is pushed
 		thread->_dropAbandonedInterruptStates();
 		++signalStates;
@@ -342,6 +399,10 @@ void DarlingServer::Call::InterruptEnter::processCall() {
 			thread->_pendingSavedReply = std::nullopt;
 		}
 	}
+}
+
+void DarlingServer::Call::InterruptEnter::processCall() {
+	Thread::_handleInterruptEnterForCurrentThread();
 	_sendReply(0);
 }
 
@@ -386,6 +447,8 @@ static void receiveCalls() {
 			call = std::make_shared<Call::InterruptEnter>(guest, reinterpret_cast<dserver_rpc_call_interrupt_enter_t*>(header), std::move(request));
 		} else if (header->number == dserver_callnum_interrupt_exit) {
 			call = std::make_shared<Call::InterruptExit>(guest, reinterpret_cast<dserver_rpc_call_interrupt_exit_t*>(header), std::move(request));
+		} else if (header->number == dserver_callnum_interrupt_suspend) {
+			call = std::make_shared<Call::InterruptSuspend>(guest, reinterpret_cast<dserver_rpc_call_interrupt_suspend_t*>(header), std::move(request));
 		} else {
 			call = std::make_shared<TrapCall>(guest, request.address(), header);
 		}
@@ -471,6 +534,16 @@ extern "C" void model_server_park_next_exit(void) {
 	model_server_settle();
 	std::unique_lock lock(guest->_rwlock);
 	guest->parkNextExit = true;
+}
+
+extern "C" void model_server_answer_trap_in_suspend(void) {
+	std::unique_lock lock(modelMutex);
+	answerTrapInSuspend = true;
+}
+
+extern "C" void model_server_leak_trap_in_suspend(void) {
+	std::unique_lock lock(modelMutex);
+	leakTrapInSuspend = true;
 }
 
 extern "C" int model_server_wait_parked(void) {

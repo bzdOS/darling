@@ -28,6 +28,11 @@ block() { awk "/START_$1/ { take = 1 } take { print } take && /END_$1/ { exit }"
 awk '/header->number == dserver_callnum_push_reply/ { take = 1; next } /finally, let.s construct the call class/ { exit } take' \
 	"$SERVER/src/call.cpp" > "$T/push_branch.inc"
 function_of 'void DarlingServer::Call::InterruptExit::processCall(' "$SERVER/src/call.cpp" > "$T/interrupt_exit_process.inc"
+# the tail of a signal handler, shared by interrupt_exit and interrupt_suspend
+function_of 'void DarlingServer::Call::closeInterruptLevel(' "$SERVER/src/call.cpp" > "$T/close_level.inc"
+function_of 'void DarlingServer::Call::InterruptSuspend::processCall(' "$SERVER/src/call.cpp" > "$T/interrupt_suspend_process.inc"
+# a server from before the call refuses it, and the cases for it fail
+[ -s "$T/interrupt_suspend_process.inc" ] || echo 'void DarlingServer::Call::InterruptSuspend::processCall() { sendBasicReply(-ENOSYS); }' > "$T/interrupt_suspend_process.inc"
 function_of 'void DarlingServer::Thread::pushCallReply(' "$SERVER/src/thread.cpp" > "$T/push_call_reply.inc"
 function_of 'DarlingServer::Thread::InterruptContext* DarlingServer::Thread::_interruptedRecordLocked(' "$SERVER/src/thread.cpp" > "$T/record.inc"
 { block COUNT_WAITING_INTERRUPT_ENTER "$SERVER/src/thread.cpp"; block OPEN_UNANSWERED_EXIT "$SERVER/src/thread.cpp"; } > "$T/pending_call.inc"
@@ -44,7 +49,9 @@ block PUSH_REPLY_BYTES "$HOOKS" > "$T/push_reply_bytes.inc"
 [ -s "$T/push_reply_bytes.inc" ] || echo 'dserver_rpc_hooks_iovec_t call_data[1] = { { .iov_base = &call, .iov_len = sizeof(call) } };' > "$T/push_reply_bytes.inc"
 awk '/^\tclass Call::InterruptExit:/ { take = 1 } take { line = $0; sub(/ *\\$/, "", line); print line } take && /^\t}; \\$/ { exit }' \
 	"$T/rpc.internal.h" > "$T/interrupt_exit.inc"
-for part in push_branch interrupt_exit interrupt_exit_process push_call_reply; do
+awk '/^\tclass Call::InterruptSuspend:/ { take = 1 } take { line = $0; sub(/ *\\$/, "", line); print line } take && /^\t}; \\$/ { exit }' \
+	"$T/rpc.internal.h" > "$T/interrupt_suspend.inc"
+for part in push_branch interrupt_exit interrupt_exit_process interrupt_suspend push_call_reply; do
 	[ -s "$T/$part.inc" ] || exit 2
 done
 ${CC:-clang} -O1 -I"$T" -I"$S/include" -c -o "$T/model-client.o" "$D/build-freebsd/rpc-reply-model-check.c" || exit 2

@@ -1,7 +1,8 @@
 // Host check of who gets which reply when signal handlers nest: the generated client wrappers against a model
 // of the server (rpc-reply-model-server.cpp) that routes replies with the server's own code. A signal is a
-// frame, interrupt_enter and interrupt_exit, run from inside the receive hook of the call it interrupts; a
-// handler which leaves by longjmp sends no interrupt_exit. Every call of every frame which is still there has to
+// frame, interrupt_enter and interrupt_exit (or interrupt_suspend alone for a signal which only stops the
+// thread), run from inside the receive hook of the call it interrupts; a handler which leaves by longjmp sends
+// no interrupt_exit. Every call of every frame which is still there has to
 // come back with its own reply, and the server keeps no record of a frame which is gone.
 // Built and run by rpc-own-reply-check.sh.
 #include <errno.h>
@@ -104,7 +105,7 @@ static long int dserver_rpc_hooks_receive_message(int socket, struct msghdr* mes
 	if (wait_parked) {
 		wait_parked = 0;
 		if (!model_server_wait_parked()) {
-			failed("interrupt_exit did not park");
+			failed("the server did not park");
 		}
 	}
 	if (n < RECEIVES_MAX && signal_at[n]) {
@@ -231,7 +232,21 @@ static void (*handler)(int n);
 // set by a handler which leaves by longjmp: its frame sends no interrupt_exit
 static jmp_buf* leave_to;
 
+// a signal which only stops the thread
+#define SUSPEND_FRAME (-1)
+// whether its reply is read while the server still holds the thread
+static int suspend_overlaps;
+
 static void frame(int n) {
+	if (n == SUSPEND_FRAME) {
+		if (suspend_overlaps) {
+			settle = 0;
+			wait_parked = 1;
+		}
+		answered(n, "interrupt_suspend", dserver_rpc_interrupt_suspend(0, 0));
+		return;
+	}
+
 	const int outer = depth;
 	const uint64_t at = frame_address(++depth);
 
@@ -487,6 +502,58 @@ static void deeper_than_any_signal_stack(void) {
 	leave(0, ORDINARY_STACK);
 }
 
+static void suspend_over_answered_call(void) {
+	signal_at[1] = SUSPEND_FRAME;
+	trap(0);
+	pushed_once();
+}
+
+static void suspend_over_enter(void) {
+	signal_at[1] = 1;
+	signal_at[2] = SUSPEND_FRAME;
+	trap(0);
+}
+
+static void suspend_over_exit(void) {
+	signal_at[1] = 1;
+	signal_at[4] = SUSPEND_FRAME;
+	trap(0);
+}
+
+static void suspend_answered_while_held(void) {
+	model_server_hold_trap();
+	model_server_answer_trap_in_suspend();
+	signal_at[1] = SUSPEND_FRAME;
+	trap(0);
+}
+
+static void suspend_foreign_then_own_held(void) {
+	model_server_hold_trap();
+	model_server_park_next_exit();
+	model_server_leak_trap_in_suspend();
+	suspend_overlaps = 1;
+	signal_at[1] = SUSPEND_FRAME;
+	trap(0);
+	pushed_once();
+	if (!model_server_parked_until_push()) {
+		failed("the push did not overlap the parked interrupt_suspend");
+	}
+}
+
+static void suspend_in_handler(int n) {
+	(void)n;
+	model_server_hold_trap();
+	model_server_leak_trap_in_suspend();
+	signal_at[receives + 1] = SUSPEND_FRAME;
+	trap(1);
+}
+
+static void suspend_foreign_then_own_nested(void) {
+	handler = suspend_in_handler;
+	frame(1);
+	pushed_once();
+}
+
 static void push_without_level(void) {
 	dserver_rpc_reply_thread_self_trap_t reply, back;
 	struct iovec data = { &reply, sizeof(reply) };
@@ -516,6 +583,12 @@ static const struct {
 	{ "interrupt_exit: foreign reply then own, pushed back while the exit is parked", foreign_then_own_parked },
 	{ "interrupt_exit: foreign reply then own, inside an outer handler's call", foreign_then_own_nested },
 	{ "a reply pushed with no level open comes back", push_without_level },
+	{ "interrupt_suspend over an answered call", suspend_over_answered_call },
+	{ "interrupt_suspend over the handler's interrupt_enter", suspend_over_enter },
+	{ "interrupt_suspend over the handler's interrupt_exit", suspend_over_exit },
+	{ "interrupt_suspend: the interrupted call is answered while the thread is held", suspend_answered_while_held },
+	{ "interrupt_suspend: foreign reply then own, pushed back while the thread is held", suspend_foreign_then_own_held },
+	{ "interrupt_suspend: foreign reply then own, inside an outer handler's call", suspend_foreign_then_own_nested },
 	{ "nested handler leaves by longjmp: the call under the outer one gets its reply", nested_handler_jumps_out },
 	{ "nested handler leaves by longjmp over a call: that reply goes to no later call", nested_handler_jumps_over_a_call },
 	{ "2000 handlers leave by longjmp from the top level: the records do not grow", jumps_from_the_top },
