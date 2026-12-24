@@ -12,6 +12,9 @@
 # The build records itself (guest-images.sh, row build:dserver/mldr-real/mldr of guest-image-list.txt), so
 # guest-images.sh --check fails once a source changes. A new source directory needs a place in that row.
 set -e
+# nothing of this build is root's (tree-owner.sh)
+. "$(dirname "$0")/tree-owner.sh"
+use_tree_owner "$0" "$@"
 # Slot builds and the canon share one install lock (.install-canon.lock); the
 # helper resolves the canon's path from the committed canonical build root.
 . "$(dirname "$0")/install-under-canon-lock.sh"
@@ -24,8 +27,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 # No default for DARLING_BUILD_DIR (see above): refuse to guess an install directory.
 : "${DARLING_BUILD_DIR:?set DARLING_BUILD_DIR to the build directory the runs read (e.g. the one holding dserver/mldr-real)}"
 BUILD="${DARLING_BUILD_DIR}/dserver"
-# Build in /tmp so the freebsd user doesn't need write access to the build dir.
-# The resulting binary is then installed to the canonical path with root privileges.
+# Built in /tmp, then installed by install_canon_locked, which takes root only where this user may not write.
 MLDR_TMP_BUILD="${TMPDIR:-/tmp}/mldr-build-$$"
 MLDR_REAL_BUILD="${BUILD}/mldr-real"
 SRC="${DARLING_SRC_DIR:-${SCRIPT_DIR}}/src"

@@ -37,6 +37,7 @@ mkdir -p "$A/src/build-freebsd" "$A/src/tests" "$A/bin" "$A/build/real-macho" \
 # the script sets its own PATH: the stand-in tools go in front of it
 sed "s|^export PATH=\"|export PATH=\"$A/bin:|" "$HERE/build-all.sh" >"$A/src/build-freebsd/build-all.sh"
 grep -qF "export PATH=\"$A/bin:" "$A/src/build-freebsd/build-all.sh" || bad "build-all.sh: no PATH line to prepend to"
+cp "$HERE/tree-owner.sh" "$A/src/build-freebsd/"
 tool "$A/bin/sudo" 'exec env "$@"'
 for t in cc clang ld64.lld; do
 	tool "$A/bin/$t" 'while [ $# -gt 1 ]; do [ "$1" != -o ] || : >"$2"; shift; done'
@@ -170,7 +171,7 @@ covered "$C/src/inc/x.h" "$C/src/other/y.h"
 # script says where it is.
 S=$T/scratch
 mkdir -p "$S/src/build-freebsd" "$S/src/tests" "$S/bin" "$S/overlay/usr/lib" "$S/build"
-cp "$HERE/build-mldr-only.sh" "$HERE/install-under-canon-lock.sh" "$S/src/build-freebsd/"
+cp "$HERE/build-mldr-only.sh" "$HERE/install-under-canon-lock.sh" "$HERE/tree-owner.sh" "$S/src/build-freebsd/"
 echo 'exit 0' >"$S/src/build-freebsd/guest-images.sh"
 # build-crash-probe.sh sets its own PATH: the stand-in tools go in front of it
 sed "s|^PATH=\"|PATH=\"$S/bin:|" "$HERE/build-crash-probe.sh" >"$S/src/build-freebsd/build-crash-probe.sh"

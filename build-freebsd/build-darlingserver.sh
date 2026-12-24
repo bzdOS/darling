@@ -8,6 +8,9 @@
 #   DARLING_SRC_DIR    — root of this repository  (default: directory of this script/..)
 
 set -eu
+# nothing of this build is root's (tree-owner.sh)
+. "$(dirname "$0")/tree-owner.sh"
+use_tree_owner "$0" "$@"
 # Slot builds and the canon share one install lock (.install-canon.lock); the
 # helper resolves the canon's path from the committed canonical build root.
 . "$(dirname "$0")/install-under-canon-lock.sh"
@@ -44,7 +47,7 @@ SCRATCH="${BUILD}/dserver-build"
 SRC_ROOT="$(cd "${DARLING_SRC_DIR:-${SCRIPT_DIR}}" && pwd -P)"
 for d in "${BUILD}" "${SCRATCH}"; do
     if [ -e "$d" ] && [ ! -w "$d" ]; then
-        echo "ERROR: $d exists and is not writable by $(id -un); run under sudo" >&2
+        echo "ERROR: $d exists and is not writable by $(id -un), its owner is $(tree_owner "$d")" >&2
         exit 1
     fi
 done

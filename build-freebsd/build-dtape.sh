@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build duct-tape (XNU Mach IPC) for FreeBSD 15.1.
 # Usage:
-#   su -m root -c 'sh build-freebsd/build-dtape.sh 2>&1 | tee /tmp/dtape-build.log'
+#   sh build-freebsd/build-dtape.sh 2>&1 | tee /tmp/dtape-build.log
 #
 # Steps:
 #   1. Build mig (Mach Interface Generator) from bootstrap_cmds
@@ -14,6 +14,9 @@
 #   DARLING_BUILD_DIR  — where build artefacts go (required, no default: darling.toml [env])
 #   DARLING_SRC_DIR    — root of this repository  (default: directory of this script/..)
 set -e
+# nothing of this build is root's (tree-owner.sh)
+. "$(dirname "$0")/tree-owner.sh"
+use_tree_owner "$0" "$@"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 ROOT="${DARLING_SRC_DIR:-${SCRIPT_DIR}}/src"

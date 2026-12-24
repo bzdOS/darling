@@ -172,7 +172,7 @@ class GuestImages(unittest.TestCase):
     def mldr_tree(self):
         """The mldr row of this tree and the script it names, compiled by a stand-in make."""
         self.real_rows("build:dserver/")
-        for name in ("build-mldr-only.sh", "install-under-canon-lock.sh"):
+        for name in ("build-mldr-only.sh", "install-under-canon-lock.sh", "tree-owner.sh"):
             shutil.copy(os.path.join(HERE, name), self.src + "/build-freebsd")
         self.generator("# rules one\n")
         self.put(self.src + "/src/startup/mldr/mldr.c", "mldr one\n")
@@ -182,7 +182,7 @@ class GuestImages(unittest.TestCase):
         self.put(self.bd + "/" + MLDR, "old mldr\n", 0o755)
 
     def build_mldr(self, rc=0):
-        """As build-all.sh calls it: no overlay and no source directory in the environment."""
+        """With no overlay and no source directory in the environment, as a run by hand."""
         env = self.environ()
         del env["DARLING_SRC_DIR"], env["DARLING_OVERLAY"]
         r = subprocess.run(["sh", self.src + "/build-freebsd/build-mldr-only.sh"],

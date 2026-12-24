@@ -7,10 +7,16 @@
 # Flags: set CFDBG=1 MLDRTACE=1 etc as env vars (forwarded to smoke).
 set -e
 set -o pipefail
+# START_BUILD_TREE_OWNER
+# Contract: nothing of this build is root's. A run under sudo goes on as the owner of the tree, and a run
+# that leaves root's files ends red, on every way out (tree-owner.sh, the trap below).
+. "$(dirname "$0")/tree-owner.sh"
+use_tree_owner "$0" "$@"
+# END_BUILD_TREE_OWNER
 # START_BUILD_FAIL_LINE
 # Contract: a build that stops says so in one line that names the step; the line is the last one of the output.
 STEP=setup
-trap '_rc=$?; [ "$_rc" = 0 ] || echo "BUILD-FAIL build-all: step=\"$STEP\" rc=$_rc"' EXIT
+trap '_rc=$?; check_tree_owner || [ "$_rc" != 0 ] || { STEP="tree owner"; _rc=1; }; [ "$_rc" = 0 ] || echo "BUILD-FAIL build-all: step=\"$STEP\" rc=$_rc"; exit "$_rc"' EXIT
 # END_BUILD_FAIL_LINE
 # submodule trees = recorded commits + patches/series (a tree already in that state is not touched)
 python3 "$(dirname "$0")/submodule-sync.py" || exit 1
@@ -57,10 +63,9 @@ brief() {
 # END_STEP_OUTPUT
 
 # ── 2. mldr (macOS→FreeBSD open-flags translation, MLDRTACE, open_nocancel) ─
-# sudo resets the environment: the installed-libexec override must be passed
-# explicitly, or a slot build installs into the host prefix shared by all slots.
+# not under sudo: the install step takes root by itself, and only where this user may not write
 log "mldr"
-brief 2 sudo GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes}" ${DARLING_INSTALLED_LIBEXEC:+DARLING_INSTALLED_LIBEXEC="${DARLING_INSTALLED_LIBEXEC}"} DARLING_BUILD_DIR="${BD}" sh "${SRC}/build-freebsd/build-mldr-only.sh"
+brief 2 env GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes}" DARLING_BUILD_DIR="${BD}" DARLING_SRC_DIR="${SRC}" sh "${SRC}/build-freebsd/build-mldr-only.sh"
 echo "mldr OK"
 
 # START_BUILD_PREREQS
@@ -69,7 +74,7 @@ echo "mldr OK"
 # overlay when AppKitExtras.dylib is missing and DARLING_LOWER_OVERLAY is set.
 # ── 2b. duct-tape + darlingserver (build-darlingserver.sh builds libdtape.a itself) ──
 log "darlingserver"
-sudo ${DARLING_INSTALLED_LIBEXEC:+DARLING_INSTALLED_LIBEXEC="${DARLING_INSTALLED_LIBEXEC}"} DARLING_BUILD_DIR="${BD}" DARLING_SRC_DIR="${SRC}" sh "${SRC}/build-freebsd/build-darlingserver.sh"
+DARLING_BUILD_DIR="${BD}" DARLING_SRC_DIR="${SRC}" sh "${SRC}/build-freebsd/build-darlingserver.sh"
 echo "darlingserver OK"
 
 # ── 2c. sdk-flat (idempotent; required by bitmap/bootstrap probe scripts) ──

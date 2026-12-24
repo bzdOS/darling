@@ -12,6 +12,11 @@ if [ "$(id -u)" != "0" ]; then
 	exec sudo -n sh "$0" "$@"
 fi
 OUT=${1:?OUT_FILE}; WEND=$(( $(date +%s) + ${2:?DURATION_SEC} ))
+# START_OWN_REPORT
+# runs as root: the report stays with the owner of the directory it is written into
+. "$(dirname "$0")/tree-owner.sh"
+: >>"$OUT"; own_as_parent "$OUT"
+# END_OWN_REPORT
 i=0; live=0
 echo "PROVENANCE fdwatch6 start=$(date -u +%Y-%m-%dT%H:%M:%SZ) host=$(uname -n)" > "$OUT"
 while [ "$(date +%s)" -lt "$WEND" ]; do

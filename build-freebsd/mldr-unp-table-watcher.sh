@@ -42,6 +42,11 @@ if [ "$(id -u)" != "0" ]; then
 	exec sudo -n sh "$0" "$@"
 fi
 OUT=${1:?OUT_FILE}; DUR=${2:?DURATION_SEC}; RUNLOG=${3:-}
+# START_OWN_REPORT
+# runs as root: the report stays with the owner of the directory it is written into
+. "$(dirname "$0")/tree-owner.sh"
+: >>"$OUT"; own_as_parent "$OUT"
+# END_OWN_REPORT
 WEND=$(( $(date +%s) + DUR ))
 i=0
 live=0

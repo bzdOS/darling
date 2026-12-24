@@ -14,10 +14,13 @@ case "$L" in ''|*[!0-9]*) L=2097152 ;; esac
 [ "$L" -gt 2097152 ] && L=2097152
 case "$1" in
 run)
+	. "$(dirname "$0")/tree-owner.sh"
 	shift; mkdir -p "$CORE_DIR" || exit 1
 	# START_RUN_STAMP
 	# the run start, for prune's freshness check: a core older than it is from an earlier run
 	date +%s > "$CORE_DIR/.run-start" 2>/dev/null
+	# this half runs inside sudo: the directory and the stamp stay with the owner of the build directory
+	own_as_parent "$CORE_DIR" "$CORE_DIR/.run-start"
 	# END_RUN_STAMP
 	ulimit -c "$L" || exit 1
 	cd "$CORE_DIR" || exit 1
