@@ -1,0 +1,21 @@
+diff --git a/Onyx2D/O2ImageSource_PNG.m b/Onyx2D/O2ImageSource_PNG.m
+index 44c86e0..602198f 100644
+--- a/Onyx2D/O2ImageSource_PNG.m
++++ b/Onyx2D/O2ImageSource_PNG.m
+@@ -74,8 +74,15 @@ static void png_read_data(png_structp pngPtr, png_bytep data, png_size_t length)
+     //Our std::istream pointer.
+     png_data_t *a = (png_data_t *)png_get_io_ptr(pngPtr);
+     //Cast the pointer to std::istream* and read 'length' bytes into 'data'
++    /* START_PNG_READ_BOUNDS */
++    // a truncated or malformed picture asks for more than is left: libpng reports it instead of reading on
++    if (length > (png_size_t) a->len) {
++        png_error(pngPtr, "read past the end of the data");
++    }
+     memcpy(data, a->data, length);
+-	a->data += length;
++    a->data += length;
++    a->len -= length;
++    /* END_PNG_READ_BOUNDS */
+ }
+ 
+ // Load an unpacked image into outData - RGBA 8 bits/pixels

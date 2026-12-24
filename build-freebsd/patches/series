@@ -663,3 +663,5 @@ cocotron cocotron-wayland-forget-window.patch
 # cocotron-quartzcore-transaction-handlers.patch: commit handlers added from outside the framework were
 # missing right after it was loaded. Applies after cocotron-quartzcore-layer-lifetimes.patch.
 cocotron cocotron-quartzcore-transaction-handlers.patch
+# cocotron-onyx2d-png-read-bounds.patch: a truncated picture was read past its end.
+cocotron cocotron-onyx2d-png-read-bounds.patch
