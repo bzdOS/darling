@@ -115,12 +115,15 @@ static void pump(int tenths, const int *count)
 /* whether the window became the key and the main window: over the output, to where the compositor has put it */
 static int focus(id window)
 {
-	for (uint32_t x = 20; x < 1000; x += 60) {
-		move_pointer(x, 500);
-		pump(3, 0);
-		if (SEND(id)(app, S("keyWindow")) == window)
-			return SEND(id)(app, S("mainWindow")) == window;
-	}
+	/* the compositor puts the windows where it likes and need not stretch them: look at the whole screen in steps
+	   smaller than a window */
+	for (uint32_t y = 60; y < 1000; y += 160)
+		for (uint32_t x = 20; x < 1000; x += 120) {
+			move_pointer(x, y);
+			pump(3, 0);
+			if (SEND(id)(app, S("keyWindow")) == window)
+				return SEND(id)(app, S("mainWindow")) == window;
+		}
 	return 0;
 }
 
@@ -223,7 +226,8 @@ int main(void)
 	res("the-window-with-the-focus-is-key-and-main", focus(parent));
 	id platform = SEND(id)(parent, S("platformWindow"));
 
-	/* nothing is heard from the compositor between a call and what is looked at after it */
+	/* the event loop does not run between a call and what is looked at after it, but a call that hides a window hears
+	   the compositor: with its children gone it may give the miniaturized window the focus back at once */
 	SEND(void, signed char)(platform, S("_setActivated:"), 1);
 	SEND(void, signed char)(platform, S("_setCompositorMinimizes:"), 0);
 	record();
