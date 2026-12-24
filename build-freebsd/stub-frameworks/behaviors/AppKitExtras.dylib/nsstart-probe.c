@@ -201,36 +201,6 @@ static void probe_spawn(id self, unsigned long delay_s)
  * setContentView:/makeFirstResponder: in case the observer attaches later than
  * create. Main thread only: notification delivery is thread-bound and the window
  * is created on the main thread. */
-/* The synthetic create-time occlusion force and its content/makefirst repost helpers
- * were removed: they posted Visible=2 before the Chrome factory/registry was ready and
- * fed the degenerate 0xbe8b lookup. The real visibility transition is driven by the
- * Wayland backend map/configure lifecycle in wayland-events.c, which sets AppKit
- * visibility when the compositor actually maps the toplevel; AppKit posts
- * NSWindowDidChangeOcclusionStateNotification itself on every change of
- * -occlusionState. The in-binary CFT byte-patch was removed as well: it was a site mask,
- * measured ineffective (present in r46g201 with the same SIGBUS). */
-
-/* CHECK2 second-check patch (vis2 redo): the second CHECK site in CFT
- * (0x1e39ed0, decoded by the step-1 analysis commit) reads the state object
- * (getter 0xa65f70, global struct at image+0x101095e0) and compares
- * state+0x5c == 2 (occlusion-visible cache, filled by the vis1 fix):
- *   cmpl $0x2, 0x5c(%rax)        @ 0x1e39ef3
- *   movl $0xbe8b, %eax           @ 0x1e39ef7  (key when occlusion==2)
- *   movl $0x107,  %esi           @ 0x1e39efc  (key when not occluded)
- *   cmovel %eax, %esi            @ 0x1e39f01
- * then looks the key up in the global registry (ptr @ image+0x1006c3e8).
- * The 0x107 entry exists and survives; the 0xbe8b entry is never registered,
- * so the factory/insert path CHECK-fails (int3/ud2 chain @ 0x1e3a377) and the
- * swallowed trap chain falls through into the factory dispatch - SIGBUS
- * BUS_OBJERR rip=CFT+0x1e3a38c, GUEST-EXIT 0xa t=9s (vis1).
- *
- * The first vis2 attempt hand-inserted a node into that RB tree and corrupted
- * it (missing parent/color), crashing in rb_erase/fixup at CFT+0x3a15f. The
- * fix here is text-only and does not touch the tree: at each of the four
- * inlined copies of the select, NOP the cmovel so esi stays 0x107 even when
- * state+0x5c==2. The 0x107 entry is the known-good path the vis1 run already
- * survived. Four copies share the same byte pattern (constants at
- * 0x1e39ef7, 0x3ff5dfe, 0x8074a00, 0x81de86e in the CFT image). */
 static void my_create(id self, SEL cmd)
 {
     say("NSSTART-PROBE: _createPlatformWindowOnMainThread enter\n");
