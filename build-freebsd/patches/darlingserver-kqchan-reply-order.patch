@@ -1,0 +1,108 @@
+diff --git a/internal-include/darlingserver/kqchan.hpp b/internal-include/darlingserver/kqchan.hpp
+--- a/internal-include/darlingserver/kqchan.hpp
++++ b/internal-include/darlingserver/kqchan.hpp
+@@ -40,7 +40,8 @@
+ 		bool _canSend = false;
+ 		std::mutex _notificationMutex;
+ 		bool _canSendNotification = true;
+-		bool _deferNotification = false;
++		// requests whose reply has not been queued yet: a notification waits for the last of them
++		unsigned int _repliesOwed = 0;
+ 		std::optional<Message> _deferredNotification = std::nullopt;
+ 		std::mutex _sendingMutex;
+ 		uint64_t _notificationCount = 0;
+diff --git a/src/kqchan.cpp b/src/kqchan.cpp
+--- a/src/kqchan.cpp
++++ b/src/kqchan.cpp
+@@ -186,10 +186,10 @@
+ 	notification->header.pid = 0;
+ 	notification->header.tid = 0;
+ 
+-	if (_deferNotification) {
++	if (_repliesOwed > 0) {
+ 		_deferredNotification = std::move(msg);
+ 	} else {
+-		lock.unlock(); // the outbox has its own lock
++		// queued under the lock: a request handled after this finds it ahead of its reply, never behind
+ 		_outbox.push(std::move(msg));
+ 	}
+ };
+@@ -197,15 +197,17 @@
+ void DarlingServer::Kqchan::_sendDeferredNotification() {
+ 	std::unique_lock lock(_notificationMutex);
+ 
+-	_deferNotification = false;
++	// the next request may be in already, and a notification must not get ahead of its reply
++	if (--_repliesOwed > 0 || !_deferredNotification) {
++		return;
++	}
+ 
+-	if (_deferredNotification) {
+-		Message notification(std::move(*_deferredNotification));
+-		_deferredNotification = std::nullopt;
++	// the peer has not seen this one, whatever it has asked for since it was held back
++	_canSendNotification = false;
+ 
+-		lock.unlock(); // the outbox has its own lock
+-		_outbox.push(std::move(notification));
+-	}
++	Message notification(std::move(*_deferredNotification));
++	_deferredNotification = std::nullopt;
++	_outbox.push(std::move(notification));
+ };
+ 
+ void DarlingServer::Kqchan::logToStream(Log::Stream& stream) const {
+@@ -362,6 +364,7 @@
+ 		{
+ 			std::unique_lock lock(_notificationMutex);
+ 			_canSendNotification = true;
++			++_repliesOwed;
+ 		}
+ 
+ 		Message msg(sizeof(dserver_kqchan_reply_mach_port_modify_t), 0, _checkForEventsAsyncFactory());
+@@ -371,6 +374,7 @@
+ 		reply->header.code = -ESRCH;
+ 
+ 		_outbox.push(std::move(msg));
++		_sendDeferredNotification();
+ 		return;
+ 	}
+ // END_KQCHAN_MODIFY_UNKNOWN_THREAD
+@@ -383,7 +387,7 @@
+ 		// see MachPort::_read() for why we defer notifications
+ 		std::unique_lock lock(_notificationMutex);
+ 		_canSendNotification = true;
+-		_deferNotification = true;
++		++_repliesOwed;
+ 	}
+ 
+ 	auto self = shared_from_this();
+@@ -433,7 +437,9 @@
+ 		// a duplicate notification for an event that occurred right after this update
+ 		// but before we generate the reply; in that case, the client will simply try to read
+ 		// the duplicate event but we won't have anything and we'll tell it to drop the event.
+-		_deferNotification = true;
++		// replies are counted because the peer may send its next request as soon as it has
++		// a reply, before we get to release what was deferred for that reply.
++		++_repliesOwed;
+ 	}
+ 
+ 	auto maybeThread = threadRegistry().lookupEntryByNSID(nstid);
+@@ -608,7 +614,7 @@
+ 		// see MachPort::_modify()
+ 		std::unique_lock lock(_notificationMutex);
+ 		_canSendNotification = true;
+-		_deferNotification = true;
++		++_repliesOwed;
+ 	}
+ 
+ 	std::unique_lock lock(_mutex);
+@@ -648,7 +654,7 @@
+ 		_canSendNotification = true;
+ 
+ 		// see MachPort::_read() for why we defer notifications
+-		_deferNotification = true;
++		++_repliesOwed;
+ 	}
+ 
+ 	std::unique_lock lock(_mutex, std::defer_lock);

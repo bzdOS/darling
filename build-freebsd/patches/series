@@ -750,3 +750,5 @@ cocotron cocotron-appkit-animation-context.patch
 # cocotron-quartzcore-layer-animation-lifetime.patch: finished and detached animations stayed in their layers. Applies
 # after cocotron-quartzcore-animation-delegate.patch.
 cocotron cocotron-quartzcore-layer-animation-lifetime.patch
+# darlingserver-kqchan-reply-order.patch: a notification could overtake the reply of the next request.
+darlingserver darlingserver-kqchan-reply-order.patch
