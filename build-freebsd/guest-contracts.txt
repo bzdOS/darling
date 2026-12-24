@@ -89,3 +89,20 @@ stub-return-probe 60
 shm-residency-probe 60
 root-prefix-probe 60
 stub-verbose-probe 60
+kqueue-last-close-probe 60
+kqueue-changes-probe 60
+thread-suspend-wait-probe 120
+thread-state-running-probe 60
+thread-state-in-call-probe 60
+guest-handler-return-probe 90
+transaction-completion-probe 60
+catransaction-handlers-probe 60
+nscgcolor-probe 90
+bitmap-draw-probe 60
+bitmap-probe 60
+appkit-census-probe 60
+tz-probe 60
+libinfo-probe 60
+host-call-cost-probe 60
+thread-stacks-probe 120 full
+guest-workqueue-nothread-probe 120 full
