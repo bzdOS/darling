@@ -696,3 +696,5 @@ xnu xnu-emulation-pidpath-loader.patch
 xnu xnu-emulation-peer-pid.patch
 # calls for the signal queue of the loader
 xnu xnu-emulation-signal-watch.patch
+# EVFILT_SIGNAL watches the loader's signal queue
+libkqueue libkqueue-signal-watch.patch
