@@ -1,0 +1,108 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/linux_premigration/ext/sys/linux_time.h b/darling/src/libsystem_kernel/emulation/include/linux_premigration/ext/sys/linux_time.h
+--- a/darling/src/libsystem_kernel/emulation/include/linux_premigration/ext/sys/linux_time.h
++++ b/darling/src/libsystem_kernel/emulation/include/linux_premigration/ext/sys/linux_time.h
+@@ -16,6 +16,9 @@
+ 
+ extern int clock_gettime(int __clockid, struct timespec* __res);
+ 
++/* the same clocks with the raw call's result, 0 or -(Linux errno), and errno left alone */
++extern int __darling_host_clock_gettime(int __clockid, struct timespec* __res);
++
+ extern int clock_nanosleep(int __clockid, int __flags,
+ 		const struct timespec* __req, struct timespec* __rem);
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/clock_gettime.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/clock_gettime.c
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/clock_gettime.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/clock_gettime.c
+@@ -3,14 +3,29 @@
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ 
++#include <elfcalls.h>
++
+ extern long cerror(int __err);
++extern struct elf_calls* _elfcalls;
++
++/* START_HOST_CLOCK */
++/* The raw call's result, 0 or -(Linux errno). The loader reads the clock in this process, with no
++ * trap; where it offers no such call, and until dyld has its table, the system call is made. */
++int __darling_host_clock_gettime(int __clockid, struct timespec* __res)
++{
++	if (_elfcalls != NULL && _elfcalls->host_clock_gettime != NULL)
++		return _elfcalls->host_clock_gettime(__clockid, __res);
++
++	return LINUX_SYSCALL(__NR_clock_gettime, __clockid, __res);
++}
++/* END_HOST_CLOCK */
+ 
+ VISIBLE
+ int clock_gettime (int __clockid, struct timespec* __res)
+ {
+ 	int rv;
+ 
+-	rv = LINUX_SYSCALL(__NR_clock_gettime, __clockid, __res);
++	rv = __darling_host_clock_gettime(__clockid, __res);
+ 	if (rv < 0)
+ 	{
+ 		cerror(errno_linux_to_bsd(-rv));
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/thread_selfusage.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/thread_selfusage.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/thread_selfusage.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/thread_selfusage.c
+@@ -3,7 +3,6 @@
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/ext/sys/linux_time.h>
+-#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ 
+ #define LINUX_CLOCK_THREAD_CPUTIME_ID 3
+ 
+@@ -14,7 +13,7 @@ uint64_t sys_thread_selfusage(void)
+ 	struct timespec ts;
+ 	int ret;
+ 
+-	ret = LINUX_SYSCALL(__NR_clock_gettime, LINUX_CLOCK_THREAD_CPUTIME_ID, &ts);
++	ret = __darling_host_clock_gettime(LINUX_CLOCK_THREAD_CPUTIME_ID, &ts);
+ 	if (ret < 0)
+ 		return (long)errno_linux_to_bsd(ret);
+ 
+diff --git a/libsyscall/wrappers/__commpage_gettimeofday.c b/libsyscall/wrappers/__commpage_gettimeofday.c
+--- a/libsyscall/wrappers/__commpage_gettimeofday.c
++++ b/libsyscall/wrappers/__commpage_gettimeofday.c
+@@ -27,6 +27,14 @@
+ #include <os/overflow.h>
+ #include <kern/arithmetic_128.h>
+ 
++#ifdef DARLING
++#include <time.h>
++
++/* the emulation's in-process host clock: Linux clock ids, 0 or -(Linux errno) */
++extern int __darling_host_clock_gettime(int, struct timespec *);
++#define DARLING_LINUX_CLOCK_REALTIME 0
++#endif
++
+ int __commpage_gettimeofday(struct timeval *);
+ 
+ __attribute__((visibility("hidden")))
+@@ -86,6 +94,22 @@ __commpage_gettimeofday_internal(struct
+ 	} while (TimeStamp_tick != *gtod_TimeStamp_tick_p);
+ 
+ 	if (TimeStamp_tick == 0) {
++#ifdef DARLING
++		/* START_DARLING_WALL_CLOCK */
++		/* Darling publishes no time of day here. The host's wall clock is read in this process instead, so
++		 * that gettimeofday() costs no system call, as it costs none where the commpage is kept. */
++		struct timespec host;
++
++		if (tp != NULL && __darling_host_clock_gettime(DARLING_LINUX_CLOCK_REALTIME, &host) == 0) {
++			tp->tv_sec = host.tv_sec;
++			tp->tv_usec = (__darwin_suseconds_t)(host.tv_nsec / 1000);
++			if (tbr_out) {
++				*tbr_out = now;
++			}
++			return 0;
++		}
++		/* END_DARLING_WALL_CLOCK */
++#endif
+ 		return 1;
+ 	}
+ 

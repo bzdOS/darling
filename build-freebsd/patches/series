@@ -799,3 +799,6 @@ corefoundation corefoundation-diagnostics-to-stderr.patch
 # xnu-emulation-diagnostics-to-stderr.patch: xnu: __simple_printf and the work interval stubs write to standard error.
 # Applies after every earlier xnu patch.
 xnu xnu-emulation-diagnostics-to-stderr.patch
+# xnu-emulation-host-clock.patch: xnu: the clocks are read through the loader, not by a trapped system call.
+# Applies after every earlier xnu patch. Needs the host_clock_gettime entry of elfcalls.
+xnu xnu-emulation-host-clock.patch
