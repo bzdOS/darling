@@ -173,6 +173,7 @@ static void check_other(void)
 	check("no-signature-no-entitlements", refused(pid, OPS_ENTITLEMENTS, 64, EINVAL));
 	check("no-signature-no-identity", refused(pid, OPS_IDENTITY, 64, EINVAL));
 	check("no-signature-no-hash", refused(pid, OPS_CDHASH, 20, EINVAL));
+	check("no-such-operation-on-another", refused(pid, 0x7fff, 4, EINVAL));
 	kill(pid, SIGKILL);
 	waitpid(pid, &code, 0);
 	check("a-process-that-is-gone", refused(pid, OPS_STATUS, 4, ESRCH));

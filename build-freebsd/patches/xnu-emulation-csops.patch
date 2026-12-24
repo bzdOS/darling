@@ -46,9 +46,10 @@ new file mode 100644
 +
 +#endif // DARLING_EMULATION_CSOPS_SIGNATURE_H
 diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/csops.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/csops.c
+index f1ce3d30..c7af4174 100644
 --- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/csops.c
 +++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/csops.c
-@@ -1,38 +1,311 @@
+@@ -1,38 +1,320 @@
  #include <darling/emulation/xnu_syscall/bsd/impl/misc/csops.h>
  
 +#include <stdbool.h>
@@ -61,16 +62,6 @@ diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mis
 +#include <sys/stat.h>
  
  #include <darling/emulation/conversion/duct_errno.h>
--
--// TODO: actually implement this
--// this is just a dummy implementation for now that returns no actual data for any operation
--long sys_csops(int pid, unsigned int ops, void* useraddr, size_t usersize) {
--	int ret = 0;
--
--	switch (ops) {
--		case CS_OPS_STATUS: {
--			*(uint32_t*)useraddr = CS_VALID;
--		} break;
 +#include <darling/emulation/conversion/fcntl/open.h>
 +#include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
 +#include <darling/emulation/xnu_syscall/bsd/impl/misc/csops_signature.h>
@@ -81,13 +72,22 @@ diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mis
 +#include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
 +#include <darling/emulation/xnu_syscall/bsd/impl/unistd/geteuid.h>
 +#include <darling/emulation/xnu_syscall/bsd/impl/unistd/getpid.h>
-+
+ 
+-// TODO: actually implement this
+-// this is just a dummy implementation for now that returns no actual data for any operation
+-long sys_csops(int pid, unsigned int ops, void* useraddr, size_t usersize) {
+-	int ret = 0;
 +extern void* memcpy(void* dest, const void* src, __SIZE_TYPE__ len);
 +extern __SIZE_TYPE__ strlen(const char* s);
-+
+ 
+-	switch (ops) {
+-		case CS_OPS_STATUS: {
+-			*(uint32_t*)useraddr = CS_VALID;
+-		} break;
 +/* <sys/proc_info.h> has it for the kernel only */
 +#define PROC_INFO_CALL_PIDINFO 2
-+
+ 
+-		case CS_OPS_BLOB:
 +#define BLOB_HEADER_SIZE 8
 +
 +/* What XNU lets CS_OPS_SET_STATUS set. */
@@ -268,7 +268,10 @@ diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mis
 +		case CS_OPS_STATUS:
 +		case CS_OPS_CDHASH:
 +		case CS_OPS_PIDOFFSET:
-+		case CS_OPS_ENTITLEMENTS_BLOB:
+ 		case CS_OPS_ENTITLEMENTS_BLOB:
+-		case CS_OPS_IDENTITY: {
+-			memset(useraddr, 0, usersize);
+-		} break;
 +		case CS_OPS_IDENTITY:
 +		case CS_OPS_BLOB:
 +		case CS_OPS_TEAMID:
@@ -285,7 +288,11 @@ diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mis
 +		return -ESRCH;
 +	if (token && token->val[5] != (uint32_t) pid)
 +		return -ESRCH;
-+
+ 
+-		// all other operations are completely unsupported
+-		default: {
+-			ret = -ENOSYS;
+-		} break;
 +	switch (ops)
 +	{
 +		case CS_OPS_CLEARPLATFORM:
@@ -293,8 +300,8 @@ diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mis
 +		case CS_OPS_CLEAR_LV:
 +			/* for Apple's own programs, which carry an entitlement for it */
 +			return -EPERM;
-+	}
-+
+ 	}
+ 
 +	csops_program_open(pid, &program);
 +	flags = csops_flags(&program, forself);
 +
@@ -331,19 +338,9 @@ diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mis
 +			}
 +			break;
 +		}
- 
- 		case CS_OPS_BLOB:
- 		case CS_OPS_ENTITLEMENTS_BLOB:
--		case CS_OPS_IDENTITY: {
--			memset(useraddr, 0, usersize);
--		} break;
--
--		// all other operations are completely unsupported
--		default: {
--			ret = -ENOSYS;
--		} break;
--	}
--
++
++		case CS_OPS_BLOB:
++		case CS_OPS_ENTITLEMENTS_BLOB:
 +			if (!(flags & CS_VALID))
 +				ret = -EINVAL;
 +			else if (ops == CS_OPS_BLOB)
@@ -364,8 +361,17 @@ diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mis
 +						useraddr, usersize);
 +			break;
 +
-+		default:
++		case CS_OPS_MARKINVALID:
++		case CS_OPS_MARKHARD:
++		case CS_OPS_MARKKILL:
++		case CS_OPS_MARKRESTRICT:
++		case CS_OPS_SET_STATUS:
++		case CS_OPS_CLEARINSTALLER:
 +			ret = forself ? csops_change(pid, ops, flags, useraddr, usersize) : -ENOTSUP;
++			break;
++
++		default:
++			ret = -EINVAL;
 +			break;
 +	}
 +	csops_program_close(&program);
@@ -376,7 +382,6 @@ diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mis
 -long sys_csops_audittoken(int pid, unsigned int ops, void* useraddr, size_t usersize, audit_token_t* audit_token) {
 -	// just defer to the regular csops
 -	return sys_csops(pid, ops, useraddr, usersize);
--}
 +long sys_csops(int pid, unsigned int ops, void* useraddr, size_t usersize)
 +{
 +	return csops_internal(pid, ops, useraddr, usersize, NULL);
@@ -385,12 +390,13 @@ diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mis
 +long sys_csops_audittoken(int pid, unsigned int ops, void* useraddr, size_t usersize, audit_token_t* audit_token)
 +{
 +	return csops_internal(pid, ops, useraddr, usersize, audit_token);
-+}
+ }
 diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/csops_signature.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/csops_signature.c
 new file mode 100644
+index 00000000..d6ebc381
 --- /dev/null
 +++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/csops_signature.c
-@@ -0,0 +1,487 @@
+@@ -0,0 +1,555 @@
 +/* The code signature of a program, read from its file the way XNU reads it at exec: cs_validate_csblob and
 + * cs_validate_codedirectory in bsd/kern/ubc_subr.c. The page hashes and the certificate are not checked, since
 + * nothing here enforces them.
@@ -735,16 +741,18 @@ new file mode 100644
 +	return 0;
 +}
 +
-+/* SHA-1 and SHA-256 of FIPS 180-4. Both work on blocks of 64 bytes and end with the same padding. */
-+typedef void (*hash_block)(uint32_t* state, const uint8_t* block);
++/* SHA-1, SHA-256 and SHA-384 of FIPS 180-4. The words of the last one, and with them its blocks and the length at the
++ * end, are twice as long; the padding is the same. */
++typedef void (*hash_block)(void* state, const uint8_t* block);
 +
 +static uint32_t rotate_left(uint32_t value, unsigned int bits)
 +{
 +	return value << bits | value >> (32 - bits);
 +}
 +
-+static void sha1_block(uint32_t* state, const uint8_t* block)
++static void sha1_block(void* words, const uint8_t* block)
 +{
++	uint32_t* state = words;
 +	uint32_t w[80];
 +	uint32_t a = state[0], b = state[1], c = state[2], d = state[3], e = state[4];
 +
@@ -790,8 +798,9 @@ new file mode 100644
 +	state[4] += e;
 +}
 +
-+static void sha256_block(uint32_t* state, const uint8_t* block)
++static void sha256_block(void* words, const uint8_t* block)
 +{
++	uint32_t* state = words;
 +	static const uint32_t k[64] = {
 +		0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
 +		0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -831,50 +840,115 @@ new file mode 100644
 +		state[i] += s[i];
 +}
 +
-+static void hash_run(hash_block one, uint32_t* state, const uint8_t* data, size_t size)
++static uint64_t rotate_right_64(uint64_t value, unsigned int bits)
 +{
-+	uint8_t last[128] = {0};
-+	size_t whole = size & ~(size_t) 63;
++	return value >> bits | value << (64 - bits);
++}
++
++static void sha384_block(void* words, const uint8_t* block)
++{
++	static const uint64_t k[80] = {
++		0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
++		0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
++		0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
++		0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
++		0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
++		0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
++		0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
++		0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
++		0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
++		0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
++		0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
++		0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
++		0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
++		0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
++		0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
++		0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
++		0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
++		0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
++		0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
++		0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
++	};
++	uint64_t* state = words;
++	uint64_t w[80], s[8];
++
++	for (int i = 0; i < 16; i++)
++		w[i] = load_be64(block + i * 8);
++	for (int i = 16; i < 80; i++)
++	{
++		uint64_t s0 = rotate_right_64(w[i - 15], 1) ^ rotate_right_64(w[i - 15], 8) ^ (w[i - 15] >> 7);
++		uint64_t s1 = rotate_right_64(w[i - 2], 19) ^ rotate_right_64(w[i - 2], 61) ^ (w[i - 2] >> 6);
++
++		w[i] = w[i - 16] + s0 + w[i - 7] + s1;
++	}
++	for (int i = 0; i < 8; i++)
++		s[i] = state[i];
++	for (int i = 0; i < 80; i++)
++	{
++		uint64_t s1 = rotate_right_64(s[4], 14) ^ rotate_right_64(s[4], 18) ^ rotate_right_64(s[4], 41);
++		uint64_t s0 = rotate_right_64(s[0], 28) ^ rotate_right_64(s[0], 34) ^ rotate_right_64(s[0], 39);
++		uint64_t t1 = s[7] + s1 + ((s[4] & s[5]) ^ (~s[4] & s[6])) + k[i] + w[i];
++		uint64_t t2 = s0 + ((s[0] & s[1]) ^ (s[0] & s[2]) ^ (s[1] & s[2]));
++
++		for (int j = 7; j > 0; j--)
++			s[j] = s[j - 1];
++		s[4] += t1;
++		s[0] = t1 + t2;
++	}
++	for (int i = 0; i < 8; i++)
++		state[i] += s[i];
++}
++
++/* block: the size of one, 64 or 128 bytes; the length takes the last eighth of it */
++static void hash_run(hash_block one, void* state, size_t block, const uint8_t* data, size_t size)
++{
++	uint8_t last[256] = {0};
++	size_t whole = size - size % block;
 +	size_t rest = size - whole;
-+	size_t padded = rest < 56 ? 64 : 128;
++	size_t padded = rest < block - block / 8 ? block : 2 * block;
 +	uint64_t bits = (uint64_t) size * 8;
 +
-+	for (size_t i = 0; i < whole; i += 64)
++	for (size_t i = 0; i < whole; i += block)
 +		one(state, data + i);
 +	for (size_t i = 0; i < rest; i++)
 +		last[i] = data[whole + i];
 +	last[rest] = 0x80;
 +	for (int i = 0; i < 8; i++)
 +		last[padded - 1 - i] = (uint8_t) (bits >> (i * 8));
-+	for (size_t i = 0; i < padded; i += 64)
++	for (size_t i = 0; i < padded; i += block)
 +		one(state, last + i);
 +}
 +
++/* what the kernel calls the hash of a directory is the first 20 bytes of it, whichever hash it is */
 +int csops_signature_hash(const struct csops_signature* signature, uint8_t out[20])
 +{
-+	static const uint32_t sha1_start[5] = {0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0};
-+	static const uint32_t sha256_start[8] = {
++	uint32_t sha1[5] = {0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0};
++	uint32_t sha256[8] = {
 +		0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 +	};
-+	uint32_t state[8] = {0};
++	uint64_t sha384[8] = {
++		0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939,
++		0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4,
++	};
 +
 +	switch (signature->hash_type)
 +	{
 +		case HASH_SHA1:
-+			for (int i = 0; i < 5; i++)
-+				state[i] = sha1_start[i];
-+			hash_run(sha1_block, state, signature->directory, signature->directory_size);
-+			break;
++			hash_run(sha1_block, sha1, 64, signature->directory, signature->directory_size);
++			for (int i = 0; i < 20; i++)
++				out[i] = (uint8_t) (sha1[i / 4] >> (24 - i % 4 * 8));
++			return 0;
 +		case HASH_SHA256:
 +		case HASH_SHA256_TRUNCATED:
-+			for (int i = 0; i < 8; i++)
-+				state[i] = sha256_start[i];
-+			hash_run(sha256_block, state, signature->directory, signature->directory_size);
-+			break;
-+		default:
-+			return -1;
++			hash_run(sha256_block, sha256, 64, signature->directory, signature->directory_size);
++			for (int i = 0; i < 20; i++)
++				out[i] = (uint8_t) (sha256[i / 4] >> (24 - i % 4 * 8));
++			return 0;
++		case HASH_SHA384:
++			hash_run(sha384_block, sha384, 128, signature->directory, signature->directory_size);
++			for (int i = 0; i < 20; i++)
++				out[i] = (uint8_t) (sha384[i / 8] >> (56 - i % 8 * 8));
++			return 0;
 +	}
-+	for (int i = 0; i < 20; i++)
-+		out[i] = (uint8_t) (state[i / 4] >> (24 - i % 4 * 8));
-+	return 0;
++	return -1;
 +}
