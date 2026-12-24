@@ -3,6 +3,7 @@
 #include <CoreFoundation/CFData.h>
 #include <os/lock.h>
 #import <AppKit/NSDisplay.h>
+#include <stdio.h>
 
 static os_unfair_lock g_keyboardLock = OS_UNFAIR_LOCK_INIT;
 static int g_lastKeyboardLayoutId = -1;
@@ -80,7 +81,7 @@ void* TISGetInputSourceProperty(TISInputSourceRef inputSourceRef, CFStringRef ke
 TISInputSourceRef TISCopyCurrentASCIICapableKeyboardLayoutInputSource(void)
 {
     if (verbose) {
-        puts("STUB: TISCopyCurrentASCIICapableKeyboardLayoutInputSource");
+        fputs("STUB: TISCopyCurrentASCIICapableKeyboardLayoutInputSource\n", stderr);
     }
 
     return NULL;

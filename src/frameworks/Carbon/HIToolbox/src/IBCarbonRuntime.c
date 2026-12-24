@@ -13,7 +13,7 @@ static void initme(void) {
 OSStatus CreateMenuBarFromNib(IBNibRef inNibRef, CFStringRef inName, Handle *outMenuBar)
 {
     if (verbose) {
-        puts("STUB: CreateMenuBarFromNib");
+        fputs("STUB: CreateMenuBarFromNib\n", stderr);
     }
 
 	return noErr;
@@ -21,7 +21,7 @@ OSStatus CreateMenuBarFromNib(IBNibRef inNibRef, CFStringRef inName, Handle *out
 OSStatus CreateMenuFromNib(IBNibRef inNibRef, CFStringRef inName, MenuRef *outMenuRef)
 {
     if (verbose) {
-        puts("STUB: CreateMenuFromNib");
+        fputs("STUB: CreateMenuFromNib\n", stderr);
     }
 
 	return noErr;
@@ -29,7 +29,7 @@ OSStatus CreateMenuFromNib(IBNibRef inNibRef, CFStringRef inName, MenuRef *outMe
 OSStatus CreateNibReference(CFStringRef inNibName, IBNibRef *outNibRef)
 {
     if (verbose) {
-        puts("STUB: CreateNibReference");
+        fputs("STUB: CreateNibReference\n", stderr);
     }
 
 	return noErr;
@@ -37,7 +37,7 @@ OSStatus CreateNibReference(CFStringRef inNibName, IBNibRef *outNibRef)
 OSStatus CreateNibReferenceWithCFBundle(CFBundleRef inBundle, CFStringRef inNibName, IBNibRef *outNibRef)
 {
     if (verbose) {
-        puts("STUB: CreateNibReferenceWithCFBundle");
+        fputs("STUB: CreateNibReferenceWithCFBundle\n", stderr);
     }
 
 	return noErr;
@@ -45,7 +45,7 @@ OSStatus CreateNibReferenceWithCFBundle(CFBundleRef inBundle, CFStringRef inNibN
 OSStatus CreateWindowFromNib(IBNibRef inNibRef, CFStringRef inName, WindowRef *outWindow)
 {
     if (verbose) {
-        puts("STUB: CreateWindowFromNib");
+        fputs("STUB: CreateWindowFromNib\n", stderr);
     }
 
 	return noErr;
@@ -54,14 +54,14 @@ OSStatus CreateWindowFromNib(IBNibRef inNibRef, CFStringRef inName, WindowRef *o
 void DisposeNibReference(IBNibRef inNibRef)
 {
     if (verbose) {
-        puts("STUB: DisposeNibReference");
+        fputs("STUB: DisposeNibReference\n", stderr);
     }
 }
 
 OSStatus SetMenuBarFromNib(IBNibRef inNibRef, CFStringRef inName)
 {
     if (verbose) {
-        puts("STUB: SetMenuBarFromNib");
+        fputs("STUB: SetMenuBarFromNib\n", stderr);
     }
 
 	return noErr;

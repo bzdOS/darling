@@ -1,6 +1,7 @@
 #include <ServiceManagement/ServiceManagement.h>
+#include <stdio.h>
 
-#define STUB() (printf("STUB CALLED: %s:%i\n\t\t%s\n", __FILE__, __LINE__, __PRETTY_FUNCTION__))
+#define STUB() (fprintf(stderr, "STUB CALLED: %s:%i\n\t\t%s\n", __FILE__, __LINE__, __PRETTY_FUNCTION__))
 
 const CFStringRef kSMDomainSystemLaunchd = CFSTR("kSMDomainSystemLaunchd");
 

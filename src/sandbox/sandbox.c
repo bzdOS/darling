@@ -68,7 +68,7 @@ int sandbox_check(pid_t pid, const char *operation, enum sandbox_filter_type typ
 
 int sandbox_note(const char *note)
 {
-	printf("%s\n", note);
+	fprintf(stderr, "%s\n", note);
 	return 0;
 }
 

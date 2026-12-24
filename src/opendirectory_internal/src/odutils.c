@@ -1,4 +1,5 @@
 #import <opendirectory/odutils.h>
+#include <stdio.h>
 
 #warning "TODO: Figure out real values"
 const int eODCustomCallConfigureGetAuthRef = 0;
@@ -12,16 +13,16 @@ const int eODCustomCallSearchSetPolicyCustom = 5;
 const uuid_t kODNullUUID = {0};
 
 void *schema_get_value_at_index(CFArrayRef value, int index) {
-    puts("STUB: schema_get_value_at_index called");
+    fputs("STUB: schema_get_value_at_index called\n", stderr);
     return NULL;
 }
 
 void schema_deconstruct_result(CFDictionaryRef dict, CFStringRef *function_name, CFArrayRef *response) {
-    puts("STUB: schema_deconstruct_result");
+    fputs("STUB: schema_deconstruct_result\n", stderr);
 }
 
 CFDictionaryRef schema_construct_requestv(CFStringRef function_name, CFIndex total_params, va_list ap) {
-    puts("STUB: schema_construct_requestv");
+    fputs("STUB: schema_construct_requestv\n", stderr);
     return NULL;
 }
 

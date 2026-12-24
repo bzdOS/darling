@@ -1,5 +1,6 @@
 #import <ImageIO/CGImageSource.h>
 #import <Onyx2D/O2ImageSource.h>
+#include <stdio.h>
 
 const CFStringRef kCGImageSourceCreateThumbnailFromImageAlways = CFSTR("kCGImageSourceCreateThumbnailFromImageAlways");
 const CFStringRef kCGImageSourceCreateThumbnailFromImageIfAbsent = CFSTR("kCGImageSourceCreateThumbnailFromImageIfAbsent");
@@ -38,6 +39,6 @@ CFStringRef CGImageSourceGetType(CGImageSourceRef self)
 
 CGImageSourceRef CGImageSourceCreateWithDataProvider(CGDataProviderRef provider, CFDictionaryRef options)
 {
-    printf("STUB %s\n", __PRETTY_FUNCTION__);
+    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
     return nil;
 }

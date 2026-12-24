@@ -47,7 +47,7 @@ extern FSEventStreamRef FSEventStreamCreateRelativeToDevice(
 		CFTimeInterval latency,
 		FSEventStreamCreateFlags flags)
 {
-	printf("STUB %s\n", __PRETTY_FUNCTION__);
+	fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
     return nil;
 }
 

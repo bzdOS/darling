@@ -1008,7 +1008,7 @@ double pow(double x, double y) {
         if (EXPECT_FALSE(absuyhi >= 0x43400000U)) { // |y| >= 0x1p53 implies y is an even int
             yisint = 1;
 #if DEBUG
-            printf("Guaranteed int: %d (%x >= %x), odd: %d\n", yisint, absuyhi, 0x43400000U, yisodd);
+            fprintf(stderr, "Guaranteed int: %d (%x >= %x), odd: %d\n", yisint, absuyhi, 0x43400000U, yisodd);
 #endif
         } else if (EXPECT_TRUE(absuyhi < 0x40000000U)) { // |y| < 2.0: for our purposes -1, 0, 1 are special ops and not integers ;->
             yisint = yisodd = (y == -1.0);
@@ -1026,11 +1026,11 @@ double pow(double x, double y) {
             yisint = (0xff == anyFractionBit);
             yisodd = (yisint && (0xff != anyOnesBit));
 #if DEBUG
-            printf("int: %d (%d), odd: %d (%d) %vllx %vllx %vllx\n", yisint, anyFractionBit, yisodd, anyOnesBit, fractionalBits, fractUnMask, onesBit);
+            fprintf(stderr, "int: %d (%d), odd: %d (%d) %vllx %vllx %vllx\n", yisint, anyFractionBit, yisodd, anyOnesBit, fractionalBits, fractUnMask, onesBit);
 #endif
         }
 #if DEBUG
-            printf("y hi: %a %x int: %d, odd: %d\n",y,absuyhi, yisint, yisodd);
+            fprintf(stderr, "y hi: %a %x int: %d, odd: %d\n",y,absuyhi, yisint, yisodd);
 #endif
  
         // Handle most edge cases
@@ -1424,8 +1424,8 @@ So |r^n - r'^n| < n 2**-30 r^n-1 < n 2**-(30+7*(n-1))
     const double zf = thi + thi*tlom1; 
     const double z = scale1 * (scale2 * zf); // todo add Steves underflow trick
 #if DEBUG
-    printf("fyl2x: \t%a*lg(%a) = \t%La --> \n",y,absx,lw);
-    printf("%La + %La (= %a[%d] + %a) --> %a * %a * %a (%a + 1)) = %La\n",wn,lwf,d1,b1,d2,scale1,scale2,thi,tlom1,z);
+    fprintf(stderr, "fyl2x: \t%a*lg(%a) = \t%La --> \n",y,absx,lw);
+    fprintf(stderr, "%La + %La (= %a[%d] + %a) --> %a * %a * %a (%a + 1)) = %La\n",wn,lwf,d1,b1,d2,scale1,scale2,thi,tlom1,z);
 #endif
 
     return z;

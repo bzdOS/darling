@@ -312,20 +312,20 @@ OSStatus LSGetApplicationForURL(CFURLRef inURL, LSRolesMask inRoleMask, FSRef *o
 
 CFArrayRef LSCopyAllHandlersForURLScheme(CFStringRef inURLScheme)
 {
-	puts("LSCopyAllHandlersForURLScheme STUB");
+	fputs("LSCopyAllHandlersForURLScheme STUB\n", stderr);
 	// NULL is a safe assumption to fall back on in the stub, since it means none were found.
 	return NULL;
 }
 
 CFArrayRef LSCopyAllRoleHandlersForContentType(CFStringRef inContentType, LSRolesMask inRole)
 {
-	puts("LSCopyAllRoleHandlersForContentType STUB");
+	fputs("LSCopyAllRoleHandlersForContentType STUB\n", stderr);
 	// NULL is a safe assumption to fall back on in the stub, since it means none were found.
 	return NULL;
 }
 
 CFStringRef LSCopyDefaultHandlerForURLScheme(CFStringRef inURLScheme)
 {
-	puts("LSCopyDefaultHandlerForURLScheme STUB");
+	fputs("LSCopyDefaultHandlerForURLScheme STUB\n", stderr);
 	return NULL; // (could also return "" I guess)
 }

@@ -31,7 +31,7 @@ LSOpenURLsWithRole(
   ProcessSerialNumber * outPSNs,
   CFIndex inMaxPSNCount)
 {
-	puts("LSOpenURLsWithRole STUB");
+	fputs("LSOpenURLsWithRole STUB\n", stderr);
 	return unimpErr;
 }
 

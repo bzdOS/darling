@@ -34,7 +34,7 @@ __attribute__((constructor)) static void initme(void) {
 OSStatus LSRegisterURL(CFURLRef inURL, Boolean inUpdate)
 {
 	if (verbose)
-		printf("STUB: LSRegisterURL\n");
+		fprintf(stderr, "STUB: LSRegisterURL\n");
 	return 0;
 }
 
@@ -70,7 +70,7 @@ OSStatus LSOpenFromURLSpec(const LSLaunchURLSpec *inLaunchSpec, CFURLRef *outLau
 			}
 			else
 			{
-				printf("TODO: forward to xdg-open\n");
+				fprintf(stderr, "TODO: forward to xdg-open\n");
 				ret = 1;
 			}
 
@@ -79,7 +79,7 @@ OSStatus LSOpenFromURLSpec(const LSLaunchURLSpec *inLaunchSpec, CFURLRef *outLau
 		}
 		else
 		{
-			printf("We can't handle this scheme yet\n");
+			fprintf(stderr, "We can't handle this scheme yet\n");
 			ret = kLSApplicationNotFoundErr;
 		}
 		CFRelease(scheme);
@@ -125,7 +125,7 @@ OSStatus _LSLaunchApplication(CFURLRef appPath)
 		pid = spawn_via_launchd(name, (const char *const *)argv, NULL);
 		if (pid < 0)
 		{
-			printf("%s: Failed to spawn via launchd\n", exec);
+			fprintf(stderr, "%s: Failed to spawn via launchd\n", exec);
 			return 1;
 		}
 		free(name);
@@ -156,7 +156,7 @@ static void get_main_executable_info(CFURLRef appURL, CFStringRef *exec, CFStrin
 
 	if (!CFReadStreamOpen(rs))
 	{
-		printf("Failed to read Info.plist\n");
+		fprintf(stderr, "Failed to read Info.plist\n");
 		goto err_pre_info;
 	}
 
@@ -164,7 +164,7 @@ static void get_main_executable_info(CFURLRef appURL, CFStringRef *exec, CFStrin
 
 	if (CFGetTypeID(info_plist) != CFDictionaryGetTypeID())
 	{
-		printf("Root object of Info.plist not CFDictionaryRef!\n");
+		fprintf(stderr, "Root object of Info.plist not CFDictionaryRef!\n");
 		goto err;
 	}
 

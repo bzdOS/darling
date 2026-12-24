@@ -18,83 +18,84 @@
 */
 
 #import <UIFoundation/UINibDecoder.h>
+#include <stdio.h>
 
 @implementation UINibDecoder
 
 - (instancetype) initForReadingWithData: (NSData *) data
 {
-    printf("STUB %s\n", __PRETTY_FUNCTION__);
+    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
     return self;
 }
 
 - (BOOL) containsValueForKey: (NSString *) key
 {
-    printf("STUB %s\n", __PRETTY_FUNCTION__);
+    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
     return NO;
 }
 
 - (void) decodeValueOfObjCType: (const char *) type at: (void *) data
 {
-    printf("STUB %s\n", __PRETTY_FUNCTION__);
+    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
 }
 
 - (NSData *) decodeDataObject
 {
-    printf("STUB %s\n", __PRETTY_FUNCTION__);
+    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
     return nil;
 }
 
 - (id) decodeObjectForKey: (NSString *) key
 {
-    printf("STUB %s\n", __PRETTY_FUNCTION__);
+    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
     return nil;
 }
 
 - (BOOL) decodeBoolForKey: (NSString *) key
 {
-    printf("STUB %s\n", __PRETTY_FUNCTION__);
+    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
     return NO;
 }
 
 - (int) decodeIntForKey:(NSString *) key
 {
-    printf("STUB %s\n", __PRETTY_FUNCTION__);
+    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
     return 0;
 }
 
 - (int32_t) decodeInt32ForKey:(NSString *) key
 {
-    printf("STUB %s\n", __PRETTY_FUNCTION__);
+    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
     return 0;
 }
 
 - (int64_t) decodeInt64ForKey:(NSString *) key
 {
-    printf("STUB %s\n", __PRETTY_FUNCTION__);
+    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
     return 0;
 }
 
 - (float) decodeFloatForKey:(NSString *) key
 {
-    printf("STUB %s\n", __PRETTY_FUNCTION__);
+    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
     return 0.0f;
 }
 
 - (double) decodeDoubleForKey:(NSString *) key
 {
-    printf("STUB %s\n", __PRETTY_FUNCTION__);
+    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
     return 0.0;
 }
 
 - (const uint8_t *) decodeBytesForKey: (NSString *) key returnedLength: (NSUInteger *) len
 {
-    printf("STUB %s\n", __PRETTY_FUNCTION__);
+    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
     return NULL;
 }
 
 - (NSInteger) versionForClassName: (NSString *) className
 {
-    printf("STUB %s\n", __PRETTY_FUNCTION__);
+    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
     return 0;
 }
 
