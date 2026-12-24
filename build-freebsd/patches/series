@@ -884,3 +884,5 @@ xnu xnu-emulation-setexec-commit.patch
 # took the extended model XNU does not give them, and the brand string kept its padding. Checked by host-facts-probe.
 # Applies after xnu-emulation-sysctl-machdep-cpu.patch.
 xnu xnu-emulation-cpu-identity.patch
+# darlingserver-send-timeout-trace.patch: diagnostic only, with DSERVER_DIAG_RING names the port a send gave up on (receiver, queue count and limit, port sets watching it) and the destination port of every message.
+darlingserver darlingserver-send-timeout-trace.patch

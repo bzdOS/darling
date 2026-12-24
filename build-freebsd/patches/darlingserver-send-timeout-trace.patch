@@ -1,0 +1,98 @@
+diff --git a/duct-tape/src/misc.c b/duct-tape/src/misc.c
+--- a/duct-tape/src/misc.c
++++ b/duct-tape/src/misc.c
+@@ -84,12 +84,47 @@
+ 	}
+ };
+ 
++/* START_SEND_TIMEOUT_TRACE */
++extern boolean_t dtape_ipc_diag; // init.c
++
++static int dtape_count_set(void* context, struct waitq* waitq, struct waitq_set* wqset) {
++	++*(unsigned int*)context;
++	return WQ_ITERATE_CONTINUE;
++};
++
++// a send that gives up on a full port leaves no other trace. Whether anything is still queued there and how many sets
++// watch the port tell a receiver that lags from one that never comes.
++// Takes the message queue of the port locked and returns with it unlocked.
++void dtape_send_trace_refused(ipc_mqueue_t mqueue) {
++	ipc_port_t port = ip_from_mq(mqueue);
++	unsigned int count = mqueue->imq_msgcount;
++	unsigned int limit = mqueue->imq_qlimit;
++	int queued = !ipc_kmsg_queue_empty(&mqueue->imq_messages);
++	unsigned int sets = 0;
++
++	waitq_iterate_sets(&mqueue->imq_wait_queue, &sets, dtape_count_set);
++	imq_unlock(mqueue);
++
++	// takes the port lock, so only after the queue is unlocked
++	dtape_log_info("send timed out on port %p pid %d msgcount %u/%u queued %d sets %u",
++		port, ipc_port_get_receiver_task(port, NULL), count, limit, queued, sets);
++};
++/* END_SEND_TIMEOUT_TRACE */
++
+ void (ipc_kmsg_trace_send)(ipc_kmsg_t kmsg, mach_msg_option_t option) {
+ 	pid_t dest_pid = -1;
+ 	ipc_port_t dest = kmsg->ikm_header->msgh_remote_port;
+ 
+ 	dest_pid = ipc_port_get_receiver_task(dest, NULL);
+ 
++	/* START_SEND_TIMEOUT_TRACE */
++	// the port address pairs a message with a later refusal
++	if (dtape_ipc_diag) {
++		dtape_log_debug("sending kmsg %p to pid %d port %p", kmsg, dest_pid, dest);
++		return;
++	}
++	/* END_SEND_TIMEOUT_TRACE */
++
+ 	dtape_log_debug("sending kmsg %p to pid %d", kmsg, dest_pid);
+ };
+ 
+diff --git a/duct-tape/xnu/osfmk/ipc/ipc_mqueue.c b/duct-tape/xnu/osfmk/ipc/ipc_mqueue.c
+--- a/duct-tape/xnu/osfmk/ipc/ipc_mqueue.c
++++ b/duct-tape/xnu/osfmk/ipc/ipc_mqueue.c
+@@ -101,6 +101,13 @@
+ 
+ #include <sys/event.h>
+ 
++#ifdef __DARLING__
++/* START_SEND_TIMEOUT_TRACE */
++extern boolean_t dtape_ipc_diag; // duct-tape/src/init.c
++extern void dtape_send_trace_refused(ipc_mqueue_t mqueue); // duct-tape/src/misc.c
++/* END_SEND_TIMEOUT_TRACE */
++#endif // __DARLING__
++
+ extern char     *proc_name_address(void *p);
+ 
+ int ipc_mqueue_full;            /* address is event for queue space */
+@@ -553,6 +560,14 @@
+ 		 * We have to wait for space to be granted to us.
+ 		 */
+ 		if ((option & MACH_SEND_TIMEOUT) && (send_timeout == 0)) {
++#ifdef __DARLING__
++			/* START_SEND_TIMEOUT_TRACE */
++			if (dtape_ipc_diag) {
++				dtape_send_trace_refused(mqueue); // unlocks
++				return MACH_SEND_TIMED_OUT;
++			}
++			/* END_SEND_TIMEOUT_TRACE */
++#endif // __DARLING__
+ 			imq_unlock(mqueue);
+ 			return MACH_SEND_TIMED_OUT;
+ 		}
+@@ -612,6 +627,14 @@
+ 
+ 		case THREAD_TIMED_OUT:
+ 			assert(option & MACH_SEND_TIMEOUT);
++#ifdef __DARLING__
++			/* START_SEND_TIMEOUT_TRACE */
++			if (dtape_ipc_diag) {
++				imq_lock(mqueue);
++				dtape_send_trace_refused(mqueue); // unlocks
++			}
++			/* END_SEND_TIMEOUT_TRACE */
++#endif // __DARLING__
+ 			return MACH_SEND_TIMED_OUT;
+ 
+ 		case THREAD_INTERRUPTED:
