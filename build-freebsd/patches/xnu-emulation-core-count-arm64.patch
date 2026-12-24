@@ -1,0 +1,72 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_machdep.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_machdep.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_machdep.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_machdep.c
+@@ -9,6 +9,12 @@
+ #include <darling/emulation/xnu_syscall/bsd/helper/misc/readline.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
+ 
++#include <mach/host_info.h>
++#include <mach/mach_init.h>
++
++extern kern_return_t mach_port_deallocate(ipc_space_t task, mach_port_name_t name);
++extern kern_return_t host_info(mach_port_name_t host, int itype, void* hinfo, mach_msg_type_number_t* count);
++
+ #if defined(__aarch64__) || defined(__arm64__)
+ // ARM64: provide stub sysctl tables (no CPUID on ARM)
+ 
+@@ -44,40 +50,11 @@
+ 	{ .oid = -1 }
+ };
+ 
+-sysctl_handler(handle_core_count)
+-{
+-	int fd = sys_open("/proc/cpuinfo", LINUX_O_RDONLY, 0);
+-	if (fd < 0) {
+-		copyout_string("1", (char*)old, oldlen);
+-		return 0;
+-	}
+-	int count = 0;
+-	char line[256];
+-	struct simple_readline_buf rbuf;
+-	__simple_readline_init(&rbuf);
+-	while (__simple_readline(fd, &rbuf, line, sizeof(line))) {
+-		if (strncmp(line, "processor", 9) == 0)
+-			count++;
+-	}
+-	sys_close(fd);
+-	if (count == 0) count = 1;
+-	char tmp[64];
+-	__simple_sprintf(tmp, "%d", count);
+-	copyout_string(tmp, (char*)old, oldlen);
+-	return 0;
+-}
+-
+ #else /* x86 */
+ 
+ extern char *strncpy(char *dest, const char *src, __SIZE_TYPE__ n);
+ extern int strncmp(const char* str1, const char* str2, __SIZE_TYPE__ n);;
+ 
+-#include <mach/host_info.h>
+-#include <mach/mach_init.h>
+-
+-extern kern_return_t mach_port_deallocate(ipc_space_t task, mach_port_name_t name);
+-extern kern_return_t host_info(mach_port_name_t host, int itype, void* hinfo, mach_msg_type_number_t* count);
+-
+ enum {
+ 	_MACHDEP_CPU = 1000,
+ };
+@@ -346,6 +323,8 @@
+     return 0;
+ }
+ 
++#endif /* __aarch64__ || __arm64__ */
++
+ /* START_CPU_CORE_COUNT */
+ // TODO: i doubt core count is ever going to change.
+ //       this is something that could be cached if we had some way of doing something only once in libsystem_kernel (i.e. a simple version of dispatch_once).
+@@ -365,5 +344,3 @@
+ 	return 0;
+ }
+ /* END_CPU_CORE_COUNT */
+-
+-#endif /* __aarch64__ || __arm64__ */

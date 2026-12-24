@@ -645,3 +645,5 @@ xnu xnu-emulation-sysctl-machdep-cpu.patch
 darlingserver darlingserver-region-residency.patch
 # ru_maxrss in the host's kilobytes, vm page counts and kern.maxproc made up, machdep.cpu words missing
 xnu xnu-emulation-host-units.patch
+# arm64 counts its cores as x86 does
+xnu xnu-emulation-core-count-arm64.patch
