@@ -87,3 +87,4 @@ ulock-race-trace-probe 60 ULOCK_RT_MODE=real
 kqueue-udata-probe 60
 stub-return-probe 60
 shm-residency-probe 60
+root-prefix-probe 60
