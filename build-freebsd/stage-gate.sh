@@ -612,6 +612,7 @@ host_checks "RPC-REPLY rpc-own-reply-check.sh" "SHARED-MEMORY shared-memory-self
 	"SEND-QUEUE message-selftest/run.sh" "EVENT-LOOP monitor-selftest/run.sh" "BUILD-INPUTS test-build-inputs.sh" \
 	"CPU-TIMES cpu-times-check.sh" "TREE-OWNER tree-owner-test.sh" "FIXED-TMP-NAMES fixed-tmp-names-check.sh" \
 	"MEDIA-WORDS media-words-check.sh" "CSOPS-SIGNATURE csops-signature-test.sh" \
+	"QUIET-START ../tests/host/mldr-quiet-start-test.sh" \
 	"ABSTRACT-METHODS abstract-methods-check.sh" \
 	"SELFTESTS selftests-run.sh"
 # END_SERVER_HOST_CHECKS
