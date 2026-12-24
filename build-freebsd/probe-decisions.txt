@@ -45,6 +45,7 @@ appkit-window-notes-probe manual needs a Wayland compositor
 composite-only-probe manual needs a Wayland compositor
 window-query-quiet-probe manual needs a Wayland compositor
 window-resize-animation-probe manual needs a Wayland compositor
+window-size-limits-probe manual needs a Wayland compositor
 window-occlusion-probe manual needs a Wayland compositor
 rtsig-constant-probe manual a host program, not a guest one
 s2c-late-reply-probe manual declares PROBE-ENV and PROBE-EVIDENCE, which a list row refuses
