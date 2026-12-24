@@ -1,0 +1,14 @@
+diff --git a/src/thread.cpp b/src/thread.cpp
+index ebab45a..82bbdf5 100644
+--- a/src/thread.cpp
++++ b/src/thread.cpp
+@@ -573,7 +573,8 @@ void DarlingServer::Thread::_sendSavedReplyLocked(Message&& reply) {
+ 	if (_deferReplyForS2C) {
+ 		// replies are held back until the S2C call is over: this one must stay behind them
+ 		_deferredReplies.push_back(std::move(reply));
+-	} else {
++	} else if (!_dead) {
++		// as in pushCallReply: nobody of a dead thread reads it, and a new thread can bind its address
+ 		Server::sharedInstance().sendMessage(std::move(reply));
+ 	}
+ };

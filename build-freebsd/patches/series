@@ -848,3 +848,5 @@ darlingserver darlingserver-suspend-frame.patch
 xnu xnu-emulation-suspend-frame.patch
 # interrupt_suspend closes its level when a handler nested into its wait holds another one above
 darlingserver darlingserver-suspend-covered.patch
+# no saved reply is sent for a dead thread
+darlingserver darlingserver-dead-saved-reply.patch
