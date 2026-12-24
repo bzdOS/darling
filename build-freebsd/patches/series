@@ -733,3 +733,5 @@ cocotron cocotron-appkit-occlusion-state.patch
 cocotron cocotron-quartzcore-completion-block.patch
 # cocotron-wayland-frame-pacing.patch: the scheduled display pass did not wait for the compositor's frame callback.
 cocotron cocotron-wayland-frame-pacing.patch
+# cocotron-wayland-release-nowait.patch: -flushBuffer waited without limit for a wl_buffer.release.
+cocotron cocotron-wayland-release-nowait.patch

@@ -1,0 +1,434 @@
+diff --git a/AppKit/Wayland.backend/WaylandDisplay.h b/AppKit/Wayland.backend/WaylandDisplay.h
+index b37aa11..eec0d8e 100644
+--- a/AppKit/Wayland.backend/WaylandDisplay.h
++++ b/AppKit/Wayland.backend/WaylandDisplay.h
+@@ -132,6 +132,11 @@ struct wp_cursor_shape_device_v1;
+      */
+     NSMutableDictionary *_windowsBySurface;
+ 
++    /* START_WAYLAND_BUFFER_RELEASE */
++    /* wl_buffer.release has a queue of its own: a flush takes the releases in without running any other listener */
++    struct wl_event_queue *_bufferQueue;
++    /* END_WAYLAND_BUFFER_RELEASE */
++
+     /* START_WAYLAND_FOCUS */
+     /* the window AppKit was last told has the keyboard; not retained, cleared with its surface */
+     WaylandWindow *_activeWindow;
+@@ -210,6 +215,15 @@ struct wp_cursor_shape_device_v1;
+ /// sideEffects: may invoke buffer-release / configure / input listeners synchronously
+ - (void) _dispatchPendingWaylandEvents;
+ 
++/* START_WAYLAND_BUFFER_RELEASE */
++/// purpose: put the release events of a new wl_buffer on the queue of their own.
++- (void) queueReleasesOfBuffer: (struct wl_buffer *) buffer;
++
++/// purpose: deliver the releases the compositor has sent, without waiting for any.
++/// sideEffects: reads the socket if it has something; runs release listeners only
++- (void) takeBufferReleases;
++/* END_WAYLAND_BUFFER_RELEASE */
++
+ /* START_WAYLAND_RUNLOOP */
+ /// purpose: make a wait in -nextEventMatchingMask:... return, for what was recorded
+ ///          outside of it (an event posted from another thread, a listener run by
+diff --git a/AppKit/Wayland.backend/WaylandDisplay.m b/AppKit/Wayland.backend/WaylandDisplay.m
+index 4577472..4181154 100644
+--- a/AppKit/Wayland.backend/WaylandDisplay.m
++++ b/AppKit/Wayland.backend/WaylandDisplay.m
+@@ -505,6 +505,9 @@ static void _wayland_before_waiting(CFRunLoopObserverRef observer,
+                                     CFRunLoopActivity activity, void *info) {
+     WaylandDisplay *self = (WaylandDisplay *) info;
+ 
++    /* START_WAYLAND_BUFFER_RELEASE */
++    wl_display_dispatch_queue_pending(self->_display, self->_bufferQueue);
++    /* END_WAYLAND_BUFFER_RELEASE */
+     /* events a blocking roundtrip has read already: the socket will not announce them */
+     if (wl_display_dispatch_pending(self->_display) > 0)
+         [self wakeEventLoop];
+@@ -533,6 +536,15 @@ static void _wayland_before_waiting(CFRunLoopObserverRef observer,
+             return nil;
+         }
+ 
++        /* START_WAYLAND_BUFFER_RELEASE */
++        _bufferQueue = wl_display_create_queue(_display);
++        if (_bufferQueue == NULL) {
++            NSLog(@"WaylandDisplay: wl_display_create_queue failed");
++            [self release];
++            return nil;
++        }
++        /* END_WAYLAND_BUFFER_RELEASE */
++
+         _outputScale = 1;
+         _windowsBySurface = [NSMutableDictionary new];
+ 
+@@ -663,6 +675,10 @@ static void _wayland_before_waiting(CFRunLoopObserverRef observer,
+         wl_compositor_destroy(_compositor);
+     if (_registry != NULL)
+         wl_registry_destroy(_registry);
++    /* START_WAYLAND_BUFFER_RELEASE */
++    if (_bufferQueue != NULL)
++        wl_event_queue_destroy(_bufferQueue);
++    /* END_WAYLAND_BUFFER_RELEASE */
+     if (_display != NULL)
+         wl_display_disconnect(_display);
+ 
+@@ -1013,22 +1029,51 @@ static void _wayland_before_waiting(CFRunLoopObserverRef observer,
+     (void) doGrab;
+ }
+ 
++/* START_WAYLAND_BUFFER_RELEASE */
++/* Moves what the compositor has sent from the socket into the event queues and delivers the buffer releases. Never
++ * waits. 1 if the socket was read, 0 if it had nothing, -1 if the connection is broken. */
++- (int) _readEvents {
++    struct pollfd readable = { .fd = wl_display_get_fd(_display), .events = POLLIN };
++    int result = 0;
++
++    /* a read is prepared only while the queue is empty */
++    while (wl_display_prepare_read_queue(_display, _bufferQueue) != 0) {
++        if (wl_display_dispatch_queue_pending(_display, _bufferQueue) < 0)
++            return -1;
++    }
++    if (poll(&readable, 1, 0) > 0)
++        result = wl_display_read_events(_display) < 0 ? -1 : 1;
++    else
++        wl_display_cancel_read(_display);
++    if (result >= 0 && wl_display_dispatch_queue_pending(_display, _bufferQueue) < 0)
++        result = -1;
++    return result;
++}
++
++- (void) queueReleasesOfBuffer: (struct wl_buffer *) buffer {
++    wl_proxy_set_queue((struct wl_proxy *) buffer, _bufferQueue);
++}
++
++- (void) takeBufferReleases {
++    /* what was read for the other listeners no longer shows on the socket: the run loop has to be told */
++    if ([self _readEvents] > 0)
++        [self wakeEventLoop];
++}
++/* END_WAYLAND_BUFFER_RELEASE */
++
+ - (void) _dispatchPendingWaylandEvents {
+     if (_display == NULL)
+         return;
+-    int result = wl_display_dispatch_pending(_display);
++    /* START_WAYLAND_RUNLOOP */
++    int result = [self _readEvents];
++    if (result >= 0)
++        result = wl_display_dispatch_pending(_display);
++    /* the listeners only record, and a caller may be a timer, which does not end the event wait */
++    if (result > 0)
++        [self wakeEventLoop];
+     if (wl_display_flush(_display) < 0 && errno != EAGAIN) {
+         NSLog(@"WaylandDisplay: wl_display_flush failed: %s", strerror(errno));
+     }
+-
+-    /* START_WAYLAND_RUNLOOP */
+-    struct pollfd pfd;
+-    pfd.fd = wl_display_get_fd(_display);
+-    pfd.events = POLLIN;
+-    pfd.revents = 0;
+-    /* wl_display_dispatch blocks when there is nothing to read; the wayland shim exports no prepare_read */
+-    if (result >= 0 && poll(&pfd, 1, 0) > 0)
+-        result = wl_display_dispatch(_display);
+     /* a broken connection stays readable for ever */
+     if (result < 0 && _waylandSocket != NULL) {
+         CFSocketInvalidate(_waylandSocket);
+diff --git a/AppKit/Wayland.backend/WaylandWindow.h b/AppKit/Wayland.backend/WaylandWindow.h
+index fed77a4..5b05d74 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.h
++++ b/AppKit/Wayland.backend/WaylandWindow.h
+@@ -99,6 +99,10 @@ int _wayland_window_create_shm_fd(size_t size);
+     BOOL _hasShadow;
+     BOOL _mapped; // a buffer is attached
+ 
++    /* START_WAYLAND_BUFFER_RELEASE */
++    BOOL _presentPending; // the last frame found both buffers held: the next release presents it
++    /* END_WAYLAND_BUFFER_RELEASE */
++
+     // START_WAYLAND_FRAME_STATE
+     struct wl_callback *_frameCallback; // the frame asked for and not answered yet
+     uint64_t _frameAskedAt;             // mach_absolute_time of that request
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index 1c574fe..13c18d4 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -36,7 +36,6 @@
+ #import <fcntl.h>
+ #import <mach/mach_time.h>
+ #import <math.h>
+-#import <poll.h>
+ #import <stdio.h>
+ #import <string.h>
+ #import <sys/mman.h>
+@@ -89,24 +88,6 @@ int _wayland_window_create_shm_fd(size_t size) {
+     return fd;
+ }
+ 
+-/* ==========================================================================
+- * Per-buffer wl_buffer.release listener
+- *
+- * listener `data` is `&_buffers[i]` (a WaylandShmBuffer*, not the window),
+- * so this stays correct even if a window is deallocated mid-flight without
+- * needing a back-pointer dance.
+- * ========================================================================== */
+-
+-static void _wayland_buffer_release(void *data, struct wl_buffer *wlBuffer) {
+-    (void) wlBuffer;
+-    WaylandShmBuffer *buf = (WaylandShmBuffer *) data;
+-    buf->busy = NO;
+-}
+-
+-static const struct wl_buffer_listener _wayland_buffer_listener = {
+-    .release = _wayland_buffer_release,
+-};
+-
+ /* Private helpers, declared up front so the C listener callbacks below
+  * (which run outside the @implementation block and are wired up before
+  * the methods they call are textually defined) type-check cleanly. */
+@@ -126,14 +107,28 @@ static const struct wl_buffer_listener _wayland_buffer_listener = {
+                  height: (int32_t) height;
+ - (WaylandShmBuffer *) _acquireBackBufferForWidth: (int32_t) width
+                                             height: (int32_t) height;
++/* START_WAYLAND_BUFFER_RELEASE */
++- (void) _bufferReleased: (struct wl_buffer *) wlBuffer;
++/* END_WAYLAND_BUFFER_RELEASE */
+ - (void) _requestFrame;
+ - (void) _frameDone;
+ - (void) _scheduleFrameStep;
+ - (void) _armFrameTimer: (NSTimeInterval) delay;
+-- (void) _readFrameEvents;
+ - (void) _forgetFrame;
+ @end
+ 
++/* START_WAYLAND_BUFFER_RELEASE */
++/* The listener `data` is the window: -invalidate destroys its buffers, and libwayland drops the events of a destroyed
++ * proxy. Releases are on a queue of their own, see -[WaylandDisplay takeBufferReleases]. */
++static void _wayland_buffer_release(void *data, struct wl_buffer *wlBuffer) {
++    [(WaylandWindow *) data _bufferReleased: wlBuffer];
++}
++
++static const struct wl_buffer_listener _wayland_buffer_listener = {
++    .release = _wayland_buffer_release,
++};
++/* END_WAYLAND_BUFFER_RELEASE */
++
+ // START_WAYLAND_FRAME_PACING
+ /* How long a frame is waited for. A compositor sends no done for a surface it does not repaint (hidden,
+  * minimized), and a window that waited for it would never draw again: there it draws once per this time. */
+@@ -639,7 +634,10 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+         return NO;
+     }
+ 
+-    wl_buffer_add_listener(wlBuffer, &_wayland_buffer_listener, buf);
++    /* START_WAYLAND_BUFFER_RELEASE */
++    [_waylandDisplay queueReleasesOfBuffer: wlBuffer];
++    wl_buffer_add_listener(wlBuffer, &_wayland_buffer_listener, self);
++    /* END_WAYLAND_BUFFER_RELEASE */
+ 
+     buf->wlBuffer = wlBuffer;
+     buf->shmData = data;
+@@ -657,16 +655,12 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+ {
+     /*
+      * purpose: hand back a non-busy WaylandShmBuffer sized width x height,
+-     *          resizing/allocating and blocking on the compositor's
+-     *          wl_buffer.release as a last resort if every buffer we own
+-     *          is currently attached and unreleased.
++     *          resizing/allocating it if need be.
+      * input: width/height in pixels (the current O2Surface size)
+-     * output: pointer into _buffers[] (never NULL — errors are fatal to
+-     *         the flush and reported via NSLog, matching -flushBuffer's
+-     *         "don't pretend it worked" requirement) or NULL on
+-     *         unrecoverable allocation failure
+-     * sideEffects: may block on wl_display_dispatch() waiting for a
+-     *              release event; may reallocate a buffer's shm pool
++     * output: pointer into _buffers[], or NULL when the compositor holds
++     *         every buffer or the allocation failed
++     * sideEffects: reads the socket without waiting; may reallocate a
++     *              buffer's shm pool
+      */
+     /* Prefer an already-correctly-sized, non-busy buffer so we don't
+      * reallocate every single frame at a stable size. */
+@@ -686,36 +680,35 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+                            : NULL;
+     }
+ 
+-    /* Every buffer is still held by the compositor (we're presenting
+-     * faster than it's releasing frames, or it's simply not pumping
+-     * events). Block until one comes back rather than growing an
+-     * unbounded number of buffers — bounded by WAYLAND_WINDOW_BUFFER_COUNT
+-     * by design (see the header's double-buffering doc comment). This can
+-     * hang if the compositor never releases a buffer (e.g. a hidden/
+-     * minimized surface some compositors stop processing frame callbacks
+-     * for); no timeout is implemented — TODO for production hardening.
+-     */
+-    struct wl_display *wlDisplay = [_waylandDisplay waylandDisplay];
+-    while (YES) {
+-        for (int i = 0; i < WAYLAND_WINDOW_BUFFER_COUNT; i++) {
+-            WaylandShmBuffer *buf = &_buffers[i];
+-            if (!buf->busy)
+-                return [self _resizeBuffer: buf width: width height: height]
+-                               ? buf
+-                               : NULL;
+-        }
+-        if (wl_display_dispatch(wlDisplay) < 0) {
+-            NSLog(@"WaylandWindow: wl_display_dispatch failed while waiting "
+-                  @"for a free buffer: %s",
+-                  strerror(errno));
+-            return NULL;
+-        }
+-        /* START_WAYLAND_RUNLOOP */
+-        [_waylandDisplay wakeEventLoop];
+-        /* END_WAYLAND_RUNLOOP */
++    /* START_WAYLAND_BUFFER_RELEASE */
++    /* The compositor holds every buffer. The releases it has sent are taken in and none is waited for: it may
++     * send none for a long time, and this is a thread the application runs on. */
++    [_waylandDisplay takeBufferReleases];
++    for (int i = 0; i < WAYLAND_WINDOW_BUFFER_COUNT; i++) {
++        WaylandShmBuffer *buf = &_buffers[i];
++        if (!buf->busy)
++            return [self _resizeBuffer: buf width: width height: height]
++                           ? buf
++                           : NULL;
+     }
++    return NULL;
++    /* END_WAYLAND_BUFFER_RELEASE */
+ }
+ 
++/* START_WAYLAND_BUFFER_RELEASE */
++- (void) _bufferReleased: (struct wl_buffer *) wlBuffer {
++    for (int i = 0; i < WAYLAND_WINDOW_BUFFER_COUNT; i++)
++        if (_buffers[i].wlBuffer == wlBuffer)
++            _buffers[i].busy = NO;
++    if (!_presentPending)
++        return;
++    [self _presentFrame];
++    // the passes held meanwhile run now, whether or not there was still a frame to put on the surface
++    if (!_presentPending)
++        [self _scheduleFrameStep];
++}
++/* END_WAYLAND_BUFFER_RELEASE */
++
+ - (void) flushBuffer {
+     /*
+      * purpose: this is the seam docs/SPEC-appkit-display-backend.md §3
+@@ -725,10 +718,10 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+      *          (X11Window.m:617-644) with a direct shm attach/commit.
+      * input: none (reads _context's surface)
+      * output: none
+-     * sideEffects: flushes pending Onyx2D draw ops; may block briefly
+-     *              waiting for a wl_buffer.release (see
+-     *              -_acquireBackBufferForWidth:height:); issues
+-     *              wl_surface_attach/damage_buffer/commit + a flush
++     * sideEffects: flushes pending Onyx2D draw ops; issues
++     *              wl_surface_attach/damage_buffer/commit + a flush, at
++     *              once or, while the compositor holds every buffer, from
++     *              the release of one
+      */
+     if (_context == nil) {
+         if (getenv("DARLING_FRAME_TRACE") != NULL)
+@@ -745,6 +738,9 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+ 
+ /* Puts the frame the context holds on the surface, when the surface can take one. */
+ - (void) _presentFrame {
++    /* START_WAYLAND_BUFFER_RELEASE */
++    _presentPending = NO;
++    /* END_WAYLAND_BUFFER_RELEASE */
+     if (_context == nil || !_hasFrame || ![self _mayAttachBuffer])
+         return;
+     /* END_WAYLAND_SURFACE_STATE */
+@@ -757,18 +753,19 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+ 
+     WaylandShmBuffer *buf = [self _acquireBackBufferForWidth: width
+                                                         height: height];
++    /* START_WAYLAND_BUFFER_RELEASE */
+     if (buf == NULL) {
+-        NSLog(@"WaylandWindow: flushBuffer: no buffer available, frame dropped");
++        // only a release leads back here, and none is due while a buffer is free: after a failed
++        // allocation the frame is dropped and the next display pass tries again
++        for (int i = 0; i < WAYLAND_WINDOW_BUFFER_COUNT; i++)
++            if (!_buffers[i].busy)
++                return;
++        _presentPending = YES; // -_bufferReleased: comes back here
++        if (getenv("DARLING_FRAME_TRACE") != NULL)
++            NSLog(@"FRAME-TRACE buffers-held window %p", self);
+         return;
+     }
+-
+-    /* START_WAYLAND_SURFACE_STATE */
+-    /* The wait for a free buffer dispatches events, which can order the window out, tear it down or
+-     * resize it. */
+-    if (_context == nil || !_hasFrame || ![self _mayAttachBuffer])
+-        return;
+-    surface = [_context surface];
+-    /* END_WAYLAND_SURFACE_STATE */
++    /* END_WAYLAND_BUFFER_RELEASE */
+ 
+     unsigned char *srcBytes = (unsigned char *) O2SurfaceGetPixelBytes(surface);
+     size_t srcBytesPerRow = O2SurfaceGetBytesPerRow(surface);
+@@ -843,10 +840,12 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+     [self _scheduleFrameStep];
+ }
+ 
+-// Whether the compositor still has to take the last frame. Past the limit it is not waited for.
++// Whether the compositor still has to take the last frame. Past the limit it is not waited for, unless it also holds
++// every buffer: then there is nowhere to put a new frame, and the release of one runs the pass.
+ - (BOOL) isAwaitingFrame {
+-    return _frameCallback != NULL &&
+-           _wayland_seconds_since(_frameAskedAt) < WAYLAND_FRAME_LIMIT;
++    return _presentPending ||
++           (_frameCallback != NULL &&
++            _wayland_seconds_since(_frameAskedAt) < WAYLAND_FRAME_LIMIT);
+ }
+ 
+ - (void) _frameDone {
+@@ -889,30 +888,27 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+     _frameTimer = nil;
+ 
+     if (_frameCallback != NULL) {
+-        [self _readFrameEvents];
++        [_waylandDisplay _dispatchPendingWaylandEvents];
+         if (_frameCallback == NULL)
+             return; // -_frameDone has scheduled the next step
+         if ([self isAwaitingFrame]) {
+-            [self _armFrameTimer: WAYLAND_FRAME_POLL];
++            /* START_WAYLAND_BUFFER_RELEASE */
++            // a compositor that keeps the buffers for longer than that is looked at once per the limit
++            [self _armFrameTimer: _wayland_seconds_since(_frameAskedAt) < WAYLAND_FRAME_LIMIT ? WAYLAND_FRAME_POLL
++                                                                                           : WAYLAND_FRAME_LIMIT];
++            /* END_WAYLAND_BUFFER_RELEASE */
+             return;
+         }
+         if (getenv("DARLING_FRAME_TRACE") != NULL)
+             NSLog(@"FRAME-TRACE frame-limit window %p", self);
+     }
++    /* START_WAYLAND_BUFFER_RELEASE */
++    if (_presentPending)
++        return; // the release that presents the held frame runs the pass
++    /* END_WAYLAND_BUFFER_RELEASE */
+     [_delegate platformWindowFrameReady: self];
+ }
+ 
+-- (void) _readFrameEvents {
+-    struct wl_display *display = [_waylandDisplay waylandDisplay];
+-    struct pollfd readable = { .fd = wl_display_get_fd(display),
+-                               .events = POLLIN };
+-
+-    wl_display_dispatch_pending(display);
+-    wl_display_flush(display);
+-    if (poll(&readable, 1, 0) > 0)
+-        wl_display_dispatch(display);
+-}
+-
+ - (void) _forgetFrame {
+     if (_frameCallback != NULL) {
+         wl_callback_destroy(_frameCallback);
+@@ -920,6 +916,8 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+     }
+     [_frameTimer invalidate];
+     _frameTimer = nil;
++    // a window that is hidden or torn down holds no pass
++    _presentPending = NO;
+ }
+ // END_WAYLAND_FRAME_METHODS
+ 
