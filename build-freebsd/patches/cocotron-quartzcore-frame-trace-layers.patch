@@ -1,0 +1,104 @@
+diff --git a/QuartzCore/CALayer.m b/QuartzCore/CALayer.m
+--- a/QuartzCore/CALayer.m
++++ b/QuartzCore/CALayer.m
+@@ -4,6 +4,7 @@
+ #import <Foundation/NSObjCRuntime.h>
+ #import <objc/runtime.h>
+ #include <stdlib.h>
++#include <string.h>
+ #import <QuartzCore/CAAnimation.h>
+ #import <QuartzCore/CALayer.h>
+ #import <QuartzCore/CALayerContext.h>
+@@ -243,6 +244,43 @@
+           contents != nil ? object_getClassName(contents) : "nil", width,
+           height, surface);
+ }
++
++// The pixel in the middle of a bitmap the layers are drawn into, as stored; 0 when the context has no bitmap.
++static uint32_t middlePixel(CGContextRef context) {
++    if (![(id) context isKindOfClass: NSClassFromString(@"O2BitmapContext")] ||
++        CGBitmapContextGetBitsPerPixel(context) != 32)
++        return 0;
++
++    const uint8_t *bytes = CGBitmapContextGetData(context);
++    uint32_t pixel;
++
++    if (bytes == NULL)
++        return 0;
++    memcpy(&pixel,
++           bytes + CGBitmapContextGetHeight(context) / 2 *
++                           CGBitmapContextGetBytesPerRow(context) +
++                   CGBitmapContextGetWidth(context) / 2 * 4,
++           sizeof(pixel));
++    return pixel;
++}
++
++// Who covers what: the pixel in the middle of the window before a layer, after its background and after its contents.
++static void traceLayer(CALayer *layer, CGContextRef context, uint32_t before,
++                       uint32_t background, CGFloat alpha)
++{
++    CGRect bounds = [layer bounds];
++    CGPoint corner = CGContextConvertPointToDeviceSpace(context, bounds.origin);
++    CGColorRef color = [layer backgroundColor];
++    id contents = [layer contents];
++
++    NSLog(@"FRAME-TRACE layer %p class %s in %p size %gx%g at %g,%g alpha %g "
++          @"background %d alpha %g contents %s pixel %08x %08x %08x",
++          layer, object_getClassName(layer), [layer superlayer],
++          bounds.size.width, bounds.size.height, corner.x, corner.y, alpha,
++          color != NULL, color != NULL ? CGColorGetAlpha(color) : 0,
++          contents != nil ? object_getClassName(contents) : "nil", before,
++          background, middlePixel(context));
++}
+ // END_CALAYER_FRAME_TRACE
+ 
+ // The 2D affine part of a layer transform.
+@@ -556,6 +594,12 @@
+ }
+ 
+ - (void) setBackgroundColor: (CGColorRef) value {
++    // START_CALAYER_FRAME_TRACE
++    if (getenv("DARLING_FRAME_TRACE") != NULL)
++        NSLog(@"FRAME-TRACE background layer %p class %s color %p alpha %g",
++              self, object_getClassName(self), value,
++              value != NULL ? CGColorGetAlpha(value) : 0);
++    // END_CALAYER_FRAME_TRACE
+     if (value == _backgroundColor)
+         return;
+ 
+@@ -953,6 +997,11 @@
+ 
+     [self displayIfNeeded];
+ 
++    // START_CALAYER_FRAME_TRACE
++    BOOL traced = getenv("DARLING_FRAME_TRACE") != NULL;
++    uint32_t before = traced ? middlePixel(context) : 0, background = 0;
++    // END_CALAYER_FRAME_TRACE
++
+     CGContextSaveGState(context);
+     if (_masksToBounds)
+         CGContextClipToRect(context, _bounds);
+@@ -966,6 +1015,11 @@
+         CGContextRestoreGState(context);
+     }
+ 
++    // START_CALAYER_FRAME_TRACE
++    if (traced)
++        background = middlePixel(context);
++    // END_CALAYER_FRAME_TRACE
++
+     CGContextSaveGState(context);
+     if (_contents == nil)
+         [self _drawIntoFrame: context];
+@@ -989,6 +1043,11 @@
+     }
+     CGContextRestoreGState(context);
+ 
++    // START_CALAYER_FRAME_TRACE
++    if (traced)
++        traceLayer(self, context, before, background, alpha);
++    // END_CALAYER_FRAME_TRACE
++
+     for (CALayer *child in _sublayers) {
+         CGContextSaveGState(context);
+         [child _applyGeometryInContext: context superlayer: self];
