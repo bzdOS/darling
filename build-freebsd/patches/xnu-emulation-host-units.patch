@@ -1,0 +1,254 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/getrusage.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/getrusage.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/getrusage.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/getrusage.c
+@@ -1,5 +1,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/getrusage.h>
+ 
++#include <sys/resource.h>
++
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+@@ -11,6 +13,10 @@ long sys_getrusage(int who, void* rusage
+ 	ret = LINUX_SYSCALL(__NR_getrusage, who, rusage);
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);
++	/* START_RUSAGE_MAXRSS: the host counts the resident set in kilobytes, Darwin in bytes */
++	else
++		((struct rusage*)rusage)->ru_maxrss *= 1024;
++	/* END_RUSAGE_MAXRSS */
+ 
+ 	return ret;
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/wait4.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/wait4.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/wait4.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/wait4.c
+@@ -1,6 +1,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/process/wait4.h>
+ 
+ #include <sys/signal.h>
++#include <sys/resource.h>
+ #include <stddef.h>
+ 
+ #include <darling/emulation/common/base.h>
+@@ -37,6 +38,11 @@ restart:
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
++	/* START_WAIT_MAXRSS: written only for a child that was reported; kilobytes from the host, bytes on Darwin */
++	if (ret > 0 && rusage != NULL)
++		((struct rusage*)rusage)->ru_maxrss *= 1024;
++	/* END_WAIT_MAXRSS */
++
+ 	if ((*status & 0x7f) != 0x7f) // process terminated
+ 	{
+ 		int signum;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_vm.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_vm.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_vm.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_vm.c
+@@ -104,42 +104,40 @@ out:
+ 	return status;
+ };
+ 
++/* START_VM_PAGE_COUNTS: success only with the number written */
+ static sysctl_handler(handle_page_purgeable_count) {
+-	if (old && oldlen && *oldlen >= sizeof(uint32_t)) {
+-		// pretend we have nothing purgeable
+-		*(uint32_t*)old = 0;
+-	}
+-	if (oldlen) {
+-		*oldlen = sizeof(uint32_t);
+-	}
++	if (!oldlen)
++		return 0;
++	sysctl_handle_size(sizeof(uint32_t));
++	// nothing is purgeable here
++	*(uint32_t*)old = 0;
+ 	return 0;
+ };
+ 
+ static sysctl_handler(handle_page_pageable_internal_count) {
+ 	struct meminfo meminfo;
+-	uint32_t result = 0;
+-
+-	if (read_meminfo(&meminfo) == 0) {
+-		uint64_t actual_used_kib;
++	uint32_t result;
++	uint64_t actual_used_kib;
+ 
+-		if (meminfo.available > 0) {
+-			actual_used_kib = meminfo.total - meminfo.available;
+-		} else {
+-			// see https://stackoverflow.com/a/41251290/6620880
+-			uint64_t used_kib = meminfo.total - meminfo.free;
+-			uint64_t cached_kib = meminfo.cached + meminfo.slab_reclaimable - meminfo.shmem;
+-			actual_used_kib = used_kib - (meminfo.buffers + cached_kib);
+-		}
+-
+-		result = (actual_used_kib * 1024) / native_sysconf(LINUX_SC_PAGESIZE);
++	// a host that does not describe its memory this way gives no such count, and zero would be taken for one
++	if (read_meminfo(&meminfo) != 0)
++		return -ENOENT;
++
++	if (meminfo.available > 0) {
++		actual_used_kib = meminfo.total - meminfo.available;
++	} else {
++		// see https://stackoverflow.com/a/41251290/6620880
++		uint64_t used_kib = meminfo.total - meminfo.free;
++		uint64_t cached_kib = meminfo.cached + meminfo.slab_reclaimable - meminfo.shmem;
++		actual_used_kib = used_kib - (meminfo.buffers + cached_kib);
+ 	}
+ 
+-	if (old && oldlen && *oldlen >= sizeof(uint32_t)) {
+-		*(uint32_t*)old = result;
+-	}
+-	if (oldlen) {
+-		*oldlen = sizeof(uint32_t);
+-	}
++	result = (actual_used_kib * 1024) / native_sysconf(LINUX_SC_PAGESIZE);
+ 
++	if (!oldlen)
++		return 0;
++	sysctl_handle_size(sizeof(uint32_t));
++	*(uint32_t*)old = result;
+ 	return 0;
+ };
++/* END_VM_PAGE_COUNTS */
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
+@@ -249,11 +249,13 @@ sysctl_handler(handle_domainname)
+ 	return rv;
+ }
+ 
++/* START_MAXPROC */
+ sysctl_handler(handle_maxproc)
+ {
+ 	char buf[16];
++	struct xnu_rlimit lim;
+ 	int fd;
+-	int value = 1024;
++	int value = 0;
+ 	int* ovalue = (int*) old;
+ 	
+ 	if (!oldlen)
+@@ -272,11 +274,23 @@ sysctl_handler(handle_maxproc)
+ 			value = __simple_atoi(buf, NULL);
+ 		}
+ 	}
++
++	// a host without that file: what the guest can ask the host is how many processes this user may have
++	if (value <= 0)
++	{
++		int r = sys_getrlimit(BSD_RLIMIT_NPROC, &lim);
++		if (r < 0)
++			return r;
++		if (lim.rlim_max > 0x7fffffff) // no limit: there is no number to give
++			return -ENOENT;
++		value = lim.rlim_max;
++	}
+ 	
+ 	*ovalue = value;
+ 	
+ 	return 0;
+ }
++/* END_MAXPROC */
+ 
+ sysctl_handler(handle_netboot)
+ {
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_machdep.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_machdep.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_machdep.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_machdep.c
+@@ -91,6 +91,10 @@ enum {
+ 	_CPU_BRAND_STRING,
+ 	_CPU_FEATURES,
+ 	_CPU_CORE_COUNT,
++	_CPU_SIGNATURE,
++	_CPU_FEATURE_BITS,
++	_CPU_EXTFEATURE_BITS,
++	_CPU_LEAF7_FEATURE_BITS,
+ };
+ 
+ static sysctl_handler(handle_vendor);
+@@ -101,6 +105,10 @@ static sysctl_handler(handle_stepping);
+ static sysctl_handler(handle_brand_string);
+ static sysctl_handler(handle_features);
+ static sysctl_handler(handle_core_count);
++static sysctl_handler(handle_signature);
++static sysctl_handler(handle_feature_bits);
++static sysctl_handler(handle_extfeature_bits);
++static sysctl_handler(handle_leaf7_feature_bits);
+ 
+ const struct known_sysctl sysctls_machdep_cpu[] = {
+     { .oid = _CPU_MAX_BASIC, .type = CTLTYPE_INT, .exttype = "I", .name = "max_basic", .handler = handle_max_basic },
+@@ -111,6 +119,10 @@ const struct known_sysctl sysctls_machde
+ 		{ .oid = _CPU_BRAND_STRING, .type = CTLTYPE_STRING, .exttype = "S", .name = "brand_string", .handler = handle_brand_string },
+ 		{ .oid = _CPU_FEATURES, .type = CTLTYPE_STRING, .exttype = "S", .name = "features", .handler = handle_features },
+ 		{ .oid = _CPU_CORE_COUNT, .type = CTLTYPE_INT, .exttype = "I", .name = "core_count", .handler = handle_core_count },
++	{ .oid = _CPU_SIGNATURE, .type = CTLTYPE_INT, .exttype = "I", .name = "signature", .handler = handle_signature },
++	{ .oid = _CPU_FEATURE_BITS, .type = CTLTYPE_QUAD, .exttype = "QU", .name = "feature_bits", .handler = handle_feature_bits },
++	{ .oid = _CPU_EXTFEATURE_BITS, .type = CTLTYPE_QUAD, .exttype = "QU", .name = "extfeature_bits", .handler = handle_extfeature_bits },
++	{ .oid = _CPU_LEAF7_FEATURE_BITS, .type = CTLTYPE_QUAD, .exttype = "QU", .name = "leaf7_feature_bits", .handler = handle_leaf7_feature_bits },
+ 	{ .oid = -1 }
+ };
+ 
+@@ -182,6 +194,59 @@ static unsigned int cpuid_signature(void
+ }
+ /* END_CPUID_SIGNATURE */
+ 
++/* START_CPUID_FEATURE_BITS: the words XNU puts together for these names, high register first */
++static void cpuid_leaf(unsigned int leaf, unsigned int regs[4])
++{
++	__asm__ ("cpuid" : "=a" (regs[0]), "=b" (regs[1]), "=c" (regs[2]), "=d" (regs[3]) : "0" (leaf), "2" (0));
++}
++
++sysctl_handler(handle_signature)
++{
++	sysctl_handle_size(sizeof(int));
++	*(int*) old = cpuid_signature();
++	return 0;
++}
++
++sysctl_handler(handle_feature_bits)
++{
++	unsigned int regs[4];
++
++	cpuid_leaf(1, regs);
++
++	sysctl_handle_size(sizeof(unsigned long long));
++	*(unsigned long long*) old = ((unsigned long long) regs[2] << 32) | regs[3];
++	return 0;
++}
++
++sysctl_handler(handle_extfeature_bits)
++{
++	unsigned int regs[4];
++
++	cpuid_leaf(0x80000000, regs);
++	if (regs[0] < 0x80000001)
++		return -ENOENT;
++	cpuid_leaf(0x80000001, regs);
++
++	sysctl_handle_size(sizeof(unsigned long long));
++	*(unsigned long long*) old = ((unsigned long long) regs[2] << 32) | regs[3];
++	return 0;
++}
++
++sysctl_handler(handle_leaf7_feature_bits)
++{
++	unsigned int regs[4];
++
++	cpuid_leaf(0, regs);
++	if (regs[0] < 7)
++		return -ENOENT;
++	cpuid_leaf(7, regs);
++
++	sysctl_handle_size(sizeof(unsigned long long));
++	*(unsigned long long*) old = ((unsigned long long) regs[2] << 32) | regs[1];
++	return 0;
++}
++/* END_CPUID_FEATURE_BITS */
++
+ sysctl_handler(handle_family)
+ {
+ 	unsigned int signature = cpuid_signature();

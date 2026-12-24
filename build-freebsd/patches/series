@@ -643,3 +643,5 @@ xnu xnu-emulation-left-frame-zero.patch
 xnu xnu-emulation-sysctl-machdep-cpu.patch
 # mach_vm_region(TOP_INFO) was refused and the full region information counted no resident pages
 darlingserver darlingserver-region-residency.patch
+# ru_maxrss in the host's kilobytes, vm page counts and kern.maxproc made up, machdep.cpu words missing
+xnu xnu-emulation-host-units.patch
