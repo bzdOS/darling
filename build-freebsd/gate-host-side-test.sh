@@ -12,13 +12,13 @@ for p in SERVER_HOST_CHECKS NOKILL STAGED_DRIFT; do
 	[ -s "$T/$p.sh" ] || bad "no section $p"
 done
 
-# --- 1. host checks: stand-ins that pass only when all six are running at once
+# --- 1. host checks: stand-ins that pass only when all seven are running at once
 mkdir -p "$T/h/shared-memory-selftest" "$T/h/message-selftest" "$T/h/monitor-selftest" "$T/tmp"
 stand_in() { # script name seconds-after-the-meeting
 	cat >"$T/h/$1" <<STUB
 touch "$T/met/$2"
 n=0
-while [ \$(ls "$T/met" | wc -l) -lt 6 ]; do n=\$((n+1)); [ \$n -gt 100 ] && { echo "$2 ran alone"; exit 7; }; sleep 0.1; done
+while [ \$(ls "$T/met" | wc -l) -lt 7 ]; do n=\$((n+1)); [ \$n -gt 100 ] && { echo "$2 ran alone"; exit 7; }; sleep 0.1; done
 sleep $3
 echo "output of $2"
 [ -f "$T/how/$2" ] && . "$T/how/$2"
@@ -31,6 +31,7 @@ stand_in message-selftest/run.sh SEND-QUEUE 0.2
 stand_in monitor-selftest/run.sh EVENT-LOOP 0.1
 stand_in test-build-inputs.sh BUILD-INPUTS 0
 stand_in cpu-times-check.sh CPU-TIMES 0
+stand_in tree-owner-test.sh TREE-OWNER 0
 checks() { # -> $T/out, stage_fail calls counted in it
 	rm -rf "$T/met"; mkdir -p "$T/met" "$T/how"
 	(
@@ -43,7 +44,8 @@ checks() { # -> $T/out, stage_fail calls counted in it
 	) >"$T/out" 2>&1
 	rm -rf "$T/how"
 }
-printf '%s\n' "RPC-REPLY pass" "SHARED-MEMORY pass" "SEND-QUEUE pass" "EVENT-LOOP pass" "BUILD-INPUTS pass" "CPU-TIMES pass" >"$T/want"
+printf '%s\n' "RPC-REPLY pass" "SHARED-MEMORY pass" "SEND-QUEUE pass" "EVENT-LOOP pass" "BUILD-INPUTS pass" "CPU-TIMES pass" "TREE-OWNER pass" \
+	>"$T/want"
 checks
 cmp -s "$T/want" "$T/out" || bad "all pass: $(tr '\n' '|' <"$T/out")"
 
@@ -56,9 +58,9 @@ printf '%s\n' "RPC-REPLY pass" \
 	"SHARED-MEMORY FAIL rc=3" "output of SHARED-MEMORY" "STAGECHK FAIL shared-memory=FAIL" \
 	"SEND-QUEUE FAIL rc=137" "output of SEND-QUEUE" "STAGECHK FAIL send-queue=FAIL" \
 	"EVENT-LOOP FAIL rc=none" "output of EVENT-LOOP" "STAGECHK FAIL event-loop=FAIL" \
-	"BUILD-INPUTS pass" "CPU-TIMES pass" "STAGE-FAIL" >"$T/want"
+	"BUILD-INPUTS pass" "CPU-TIMES pass" "TREE-OWNER pass" "STAGE-FAIL" >"$T/want"
 # the shell may report the killed process on stderr: compare the lines of the contract only
-grep -E '^(RPC-REPLY|SHARED-MEMORY|SEND-QUEUE|EVENT-LOOP|BUILD-INPUTS|CPU-TIMES|STAGECHK|STAGE-FAIL|output of)' "$T/out" >"$T/got"
+grep -E '^(RPC-REPLY|SHARED-MEMORY|SEND-QUEUE|EVENT-LOOP|BUILD-INPUTS|CPU-TIMES|TREE-OWNER|STAGECHK|STAGE-FAIL|output of)' "$T/out" >"$T/got"
 cmp -s "$T/want" "$T/got" || bad "failures: $(tr '\n' '|' <"$T/out")"
 [ -z "$(ls "$T/tmp")" ] || bad "the host checks left files: $(ls "$T/tmp")"
 
