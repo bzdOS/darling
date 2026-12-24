@@ -80,7 +80,8 @@ static void named_entry(void)
 	check("entry-map", kr == KERN_SUCCESS, kr, KERN_SUCCESS);
 	if (kr != KERN_SUCCESS)
 		return;
-	// half of it only: the answer must be the pages in memory, not the size of the mapping
+	// half of it only: the answer must be the pages in memory, not the size of the mapping. A first touch of anonymous
+	// memory brings in that page alone, so the count is exact
 	memset((void *)(uintptr_t)at, 1, size / 2);
 
 	found = at;
@@ -88,10 +89,11 @@ static void named_entry(void)
 	kr = mach_vm_region(mach_task_self(), &found, &length, VM_REGION_TOP_INFO, (vm_region_info_t)&top, &count, &object);
 	check("entry-region-top", kr == KERN_SUCCESS && found <= at, kr, KERN_SUCCESS);
 	resident = (long long)top.private_pages_resident + top.shared_pages_resident;
-	check("entry-region-resident", kr == KERN_SUCCESS && resident >= PAGES / 2 && resident <= PAGES, resident,
-		PAGES / 2);
+	check("entry-region-resident", kr == KERN_SUCCESS && resident == PAGES / 2, resident, PAGES / 2);
 	n = in_core((const char *)(uintptr_t)at, PAGES / 2);
 	check("entry-mincore", n == PAGES / 2, n, PAGES / 2);
+	n = in_core((const char *)(uintptr_t)at + size / 2, PAGES / 2);
+	check("entry-mincore-untouched", n == 0, n, 0);
 
 	r = madvise((void *)(uintptr_t)at, size, MADV_FREE_REUSABLE);
 	check("entry-reusable", r == 0, r == 0 ? 0 : errno, 0);
