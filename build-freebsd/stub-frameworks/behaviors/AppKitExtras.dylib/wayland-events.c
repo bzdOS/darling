@@ -78,6 +78,11 @@ static void apply_pending(void)
     del = *(id *)((char *)win + wdelegate_off);
     if (!del)
         return;
+    /* START_WAYLAND_ORDERED_OUT */
+    /* A configure can arrive after AppKit ordered the window out: making it visible would bring it back. */
+    if (((signed char (*)(id, SEL))objc_msgSend)(win, S("isOrderedOut")))
+        return;
+    /* END_WAYLAND_ORDERED_OUT */
     /* START_OCCLUSION_REAL_LIFECYCLE
      * Contract: pending_win is set only by the xdg_toplevel configure listener on a real
      * compositor map/configure with w,h>0, and apply_pending runs outside libwayland after
