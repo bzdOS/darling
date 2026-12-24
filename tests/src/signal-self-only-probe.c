@@ -35,6 +35,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,7 +57,7 @@ extern void abort_with_payload(unsigned int reason_namespace, unsigned long long
 	unsigned int payload_size, const char* reason_string, unsigned long long reason_flags);
 
 /* what a victim exits with when the signal did not do what it should have */
-enum { SURVIVED = 20, NOT_SENT = 21, NO_THREAD = 22, NOT_HANDLED = 23, BAD_FAULT = 24 };
+enum { SURVIVED = 20, NOT_SENT = 21, NO_THREAD = 22, NOT_HANDLED = 23, BAD_FAULT = 24, BAD_FAULT_STATE = 25 };
 
 static void say(const char* format, ...) __attribute__((format(printf, 1, 2)));
 
@@ -332,10 +333,16 @@ static void handle_fault(int number, void (*handler)(int, siginfo_t*, void*)) {
 }
 
 static void mend_page(int number, siginfo_t* info, void* context) {
-	(void)context;
+	const ucontext_t* interrupted = context;
+
 	count_call(number);
 	if ((char*)info->si_addr < fault_page || (char*)info->si_addr >= fault_page + fault_page_size) {
 		_exit(BAD_FAULT);
+	}
+	/* a page fault, on a write, at the address the siginfo names */
+	if (interrupted->uc_mcontext->__es.__trapno != 14 || !(interrupted->uc_mcontext->__es.__err & 2)
+			|| interrupted->uc_mcontext->__es.__faultvaddr != (uintptr_t)info->si_addr) {
+		_exit(BAD_FAULT_STATE);
 	}
 	if (mprotect(fault_page, fault_page_size, PROT_READ | PROT_WRITE) != 0) {
 		_exit(NOT_SENT);
