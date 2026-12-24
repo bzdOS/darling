@@ -243,7 +243,8 @@ static void frame(int n) {
 			settle = 0;
 			wait_parked = 1;
 		}
-		answered(n, "interrupt_suspend", dserver_rpc_interrupt_suspend(0, 0));
+		answered(n, "interrupt_suspend",
+			dserver_rpc_interrupt_suspend(0, 0, frame_address(depth + 1), SIGNAL_STACK, SIGNAL_STACK_SIZE));
 		return;
 	}
 

@@ -344,7 +344,8 @@ void Thread::makeCallActive(std::shared_ptr<Call> call) {
 	const bool suspend = call->number() == Call::Number::InterruptSuspend;
 	if (suspend || call->number() == Call::Number::InterruptEnter) {
 		if (suspend) {
-			_openInterruptRecordLocked(0, 0, 0);
+			const auto& frame = static_cast<Call::InterruptSuspend*>(call.get())->body();
+			_openInterruptRecordLocked(frame.frame, frame.stack_base, frame.stack_size);
 		} else {
 			const auto& frame = static_cast<Call::InterruptEnter*>(call.get())->body();
 			_openInterruptRecordLocked(frame.frame, frame.stack_base, frame.stack_size);
