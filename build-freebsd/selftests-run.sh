@@ -139,7 +139,7 @@ run_gates() {
 		    -u STAGED_OVERLAY -u OVERLAY -u BUILD -u STAGE_GATE_KEEP_STAGED -u PROBE_ENV \
 		    TMPDIR="$td" DARLING_BUILD_DIR="$td/build" SELFTESTS_BUILD_DIR="${DARLING_BUILD_DIR:-}" \
 		    DARLING_SRC_DIR="${DARLING_SRC_DIR:-$_bf/..}" \
-		    timeout -k 5 "$secs" "$interp" "$_bf/$name" >"$td/out.log" 2>&1
+		    timeout -k 5 "$secs" "$interp" "$_bf/$name" </dev/null >"$td/out.log" 2>&1
 		  echo $? >"$td/rc" ) &
 		printf '%s %s\n' "$td" "$name" >> "$_tmp/entries"
 	done < "$_tmp/rows"
