@@ -13,6 +13,12 @@
  *   numbers: dup2() onto itself and a dup2() which fails keep the watch of the target.
  *   errors: ESRCH for a process which is not there, EMFILE from a full descriptor table; a queue closed under a
  *   wait wakes it also when the table is full.
+ *   vnode rest: only the notes of what happened, close of another descriptor, all records of one read, a directory
+ *   written, EV_DISPATCH after a file is unlinked, and NOTE_DELETE alone.
+ *   proc rest: NOTE_TRACK is refused for a live process and for one that is not there; NOTE_EXIT alone is accepted.
+ *   timers rest: more than thirty-two timers each deliver their count.
+ *   delete rest: disable then delete of a read knote at the end of a file; a socket read knote after EV_DISPATCH;
+ *   a disabled EVFILT_USER knote.
  * INTERFACE: no arguments. One line per check, then one verdict line, exit 0 or 3:
  *   PROBE-OK kqueue-changes: all checks
  *   PROBE-FAIL kqueue-changes: <n> checks failed
@@ -374,6 +380,278 @@ static void* wait_forever(void* argument) {
 	return NULL;
 }
 
+
+/* START_VNODE_REST */
+static void vnode_rest(void) {
+	char path[] = "/tmp/kqueue-vrest-XXXXXX";
+	struct kevent event;
+	int file, other, kq, n;
+
+	file = mkstemp(path);
+	if (file < 0) {
+		broken("mkstemp");
+	}
+	kq = new_queue();
+	if (change(kq, file, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_DELETE | NOTE_WRITE, 0, NULL) != 0) {
+		say("kqueue-changes: skip vnode-rest: the file cannot be watched (%d)\n", errno);
+		close(kq);
+		close(file);
+		unlink(path);
+		return;
+	}
+	if (write(file, "x", 1) != 1) {
+		broken("write");
+	}
+	n = wait_one(kq, &event, 1000);
+	check(n == 1 && (event.fflags & NOTE_WRITE) && !(event.fflags & NOTE_DELETE),
+		"vnode-rest: a write is reported as NOTE_WRITE only", n == 1 ? (long)event.fflags : -1);
+
+	other = open(path, O_RDONLY);
+	if (other < 0) {
+		broken("open");
+	}
+	close(other);
+	if (write(file, "y", 1) != 1) {
+		broken("write");
+	}
+	n = wait_one(kq, &event, 1000);
+	check(n == 1 && (event.fflags & NOTE_WRITE),
+		"vnode-rest: close of another descriptor does not end the watch", n);
+	n = change(kq, file, EVFILT_VNODE, EV_DELETE, 0, 0, NULL);
+	check(n == 0, "vnode-rest: the knote can still be deleted after that close", n == 0 ? 0 : errno);
+	close(kq);
+
+	/* all records of one read: write then rename, both must be seen */
+	{
+		char path2[] = "/tmp/kqueue-vrest2-XXXXXX";
+		char path3[] = "/tmp/kqueue-vrest2r-XXXXXX";
+		int fd = mkstemp(path2);
+		int kq2, i;
+		unsigned int got = 0;
+
+		if (fd < 0) {
+			broken("mkstemp");
+		}
+		{
+			int t = mkstemp(path3);
+			if (t < 0) broken("mkstemp");
+			close(t);
+			unlink(path3);
+		}
+		kq2 = new_queue();
+		if (change(kq2, fd, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_WRITE | NOTE_RENAME, 0, NULL) != 0) {
+			say("kqueue-changes: skip vnode-rest rename: cannot watch (%d)\n", errno);
+			close(kq2);
+			close(fd);
+			unlink(path2);
+		} else {
+			if (write(fd, "z", 1) != 1) broken("write");
+			if (rename(path2, path3) != 0) broken("rename");
+			for (i = 0; i < 3; ++i) {
+				struct kevent ev2;
+				int m = wait_one(kq2, &ev2, 1000);
+				if (m == 1) got |= ev2.fflags;
+				else break;
+			}
+			check((got & NOTE_WRITE) && (got & NOTE_RENAME),
+				"vnode-rest: write then rename are both reported", (long)got);
+			close(kq2);
+			close(fd);
+			unlink(path3);
+		}
+	}
+
+	/* directory: creating an entry reports NOTE_WRITE */
+	{
+		char dir[] = "/tmp/kqueue-vdir-XXXXXX";
+		char *d = mkdtemp(dir);
+		int dfd, kq3, n3;
+		struct kevent ev3;
+		char name[128];
+
+		if (d == NULL) broken("mkdtemp");
+		dfd = open(d, O_RDONLY);
+		if (dfd < 0) broken("open dir");
+		kq3 = new_queue();
+		n3 = change(kq3, dfd, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_WRITE, 0, NULL);
+		if (n3 != 0) {
+			say("kqueue-changes: skip vnode-rest dir: cannot watch (%d)\n", errno);
+		} else {
+			snprintf(name, sizeof(name), "%s/f", d);
+			int f = open(name, O_CREAT | O_WRONLY, 0600);
+			if (f < 0) broken("create");
+			close(f);
+			n3 = wait_one(kq3, &ev3, 1000);
+			check(n3 == 1 && (ev3.fflags & NOTE_WRITE),
+				"vnode-rest: creating an entry in a directory reports NOTE_WRITE", n3 == 1 ? (long)ev3.fflags : -1);
+			unlink(name);
+		}
+		close(kq3);
+		close(dfd);
+		rmdir(d);
+	}
+
+	/* EV_DISPATCH: disable keeps the watch, EV_ENABLE delivers what happened while disabled */
+	{
+		char p4[] = "/tmp/kqueue-vdisp-XXXXXX";
+		int fd4 = mkstemp(p4);
+		int kq4, n4;
+		struct kevent ev4;
+		if (fd4 < 0) broken("mkstemp");
+		kq4 = new_queue();
+		if (change(kq4, fd4, EVFILT_VNODE, EV_ADD | EV_CLEAR | EV_DISPATCH, NOTE_WRITE, 0, NULL) != 0) {
+			say("kqueue-changes: skip vnode-rest dispatch: cannot watch (%d)\n", errno);
+		} else {
+			if (write(fd4, "a", 1) != 1) broken("write");
+			n4 = wait_one(kq4, &ev4, 1000);
+			check(n4 == 1 && (ev4.fflags & NOTE_WRITE), "vnode-rest: dispatch delivered once", n4);
+			if (write(fd4, "b", 1) != 1) broken("write");
+			/* while disabled (after dispatch) the event should not be delivered */
+			n4 = wait_one(kq4, &ev4, 200);
+			check(n4 == 0, "vnode-rest: dispatch leaves the knote disabled", n4);
+			change(kq4, fd4, EVFILT_VNODE, EV_ENABLE | EV_DISPATCH | EV_CLEAR, NOTE_WRITE, 0, NULL);
+			n4 = wait_one(kq4, &ev4, 1000);
+			check(n4 == 1 && (ev4.fflags & NOTE_WRITE),
+				"vnode-rest: EV_ENABLE delivers what happened while disabled", n4);
+		}
+		close(kq4);
+		close(fd4);
+		unlink(p4);
+	}
+
+	/* NOTE_DELETE: reported, knote stays (not oneshot), can be deleted */
+	{
+		char p5[] = "/tmp/kqueue-vdel-XXXXXX";
+		int fd5 = mkstemp(p5);
+		int kq5, n5;
+		struct kevent ev5;
+		if (fd5 < 0) broken("mkstemp");
+		kq5 = new_queue();
+		if (change(kq5, fd5, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_DELETE, 0, NULL) != 0) {
+			say("kqueue-changes: skip vnode-rest delete: cannot watch (%d)\n", errno);
+			close(kq5);
+			close(fd5);
+			unlink(p5);
+		} else {
+			if (unlink(p5) != 0) broken("unlink");
+			n5 = wait_one(kq5, &ev5, 1000);
+			check(n5 == 1 && (ev5.fflags & NOTE_DELETE) && !(ev5.flags & EV_ONESHOT),
+				"vnode-rest: NOTE_DELETE is reported and the knote stays", n5 == 1 ? (long)ev5.flags : -1);
+			n5 = change(kq5, fd5, EVFILT_VNODE, EV_DELETE, 0, 0, NULL);
+			check(n5 == 0, "vnode-rest: the knote can be deleted after NOTE_DELETE", n5 == 0 ? 0 : errno);
+			close(kq5);
+			close(fd5);
+		}
+	}
+
+	close(file);
+	unlink(path);
+}
+/* END_VNODE_REST */
+
+/* START_PROC_REST */
+static void proc_rest(void) {
+	struct kevent event;
+	int kq = new_queue();
+	int n;
+
+	n = change(kq, getpid(), EVFILT_PROC, EV_ADD, NOTE_EXIT | NOTE_TRACK, 0, NULL);
+	check(n == -1 && errno == ENOTSUP, "proc-rest: NOTE_TRACK is refused for a live process", n == -1 ? errno : 0);
+
+	n = change(kq, 0x7ffffff0, EVFILT_PROC, EV_ADD, NOTE_EXIT | NOTE_TRACK, 0, NULL);
+	check(n == -1 && errno == ENOTSUP, "proc-rest: NOTE_TRACK is refused when the process is not there", n == -1 ? errno : 0);
+
+	n = change(kq, getpid(), EVFILT_PROC, EV_ADD, NOTE_EXIT, 0, NULL);
+	check(n == 0, "proc-rest: NOTE_EXIT alone is accepted", n == 0 ? 0 : errno);
+	(void)change(kq, getpid(), EVFILT_PROC, EV_DELETE, 0, 0, NULL);
+	close(kq);
+}
+/* END_PROC_REST */
+
+/* START_TIMERS_MANY */
+static void timers_many(void) {
+	struct kevent changes[40];
+	struct kevent events[40];
+	struct timespec timeout = { 1, 0 };
+	int kq = new_queue();
+	int i, n, got = 0;
+
+	for (i = 0; i < 40; ++i) {
+		EV_SET(&changes[i], 100 + i, EVFILT_TIMER, EV_ADD | EV_ENABLE, 0, 10, NULL);
+	}
+	n = kevent(kq, changes, 40, NULL, 0, NULL);
+	check(n == 0, "timers-many: 40 timers can be added", n == 0 ? 0 : errno);
+	usleep(120000);
+	n = kevent(kq, NULL, 0, events, 40, &timeout);
+	check(n > 0, "timers-many: events arrived", n);
+	for (i = 0; i < n; ++i) {
+		if (events[i].filter == EVFILT_TIMER && events[i].data >= 2)
+			got++;
+	}
+	check(got >= 33, "timers-many: timers past the 32nd fire more than once (count delivered)", got);
+	for (i = 0; i < 40; ++i) {
+		(void)change(kq, 100 + i, EVFILT_TIMER, EV_DELETE, 0, 0, NULL);
+	}
+	close(kq);
+}
+/* END_TIMERS_MANY */
+
+/* START_DELETE_REST */
+static void delete_rest(void) {
+	struct kevent event;
+	int kq = new_queue();
+	int n;
+
+	/* regular file at end: disable then delete must succeed */
+	{
+		char p[] = "/tmp/kqueue-delrest-XXXXXX";
+		int fd = mkstemp(p);
+		if (fd < 0) broken("mkstemp");
+		unlink(p);
+		n = change(kq, fd, EVFILT_READ, EV_ADD, 0, 0, NULL);
+		check(n == 0, "delete-rest: read knote on a regular file at end added", n == 0 ? 0 : errno);
+		/* drain the ready event so copyout path is exercised */
+		(void)wait_one(kq, &event, 200);
+		n = change(kq, fd, EVFILT_READ, EV_DISABLE, 0, 0, NULL);
+		check(n == 0, "delete-rest: disable of a regular-file read knote succeeds", n == 0 ? 0 : errno);
+		n = change(kq, fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+		check(n == 0, "delete-rest: delete after disable of a regular-file read knote succeeds", n == 0 ? 0 : errno);
+		close(fd);
+	}
+
+	/* socket EV_DISPATCH: after firing, disable/enable/delete succeed */
+	{
+		int ends[2];
+		if (socketpair(AF_UNIX, SOCK_STREAM, 0, ends) != 0) broken("socketpair");
+		n = change(kq, ends[0], EVFILT_READ, EV_ADD | EV_DISPATCH, 0, 0, NULL);
+		check(n == 0, "delete-rest: EV_DISPATCH read knote added", n == 0 ? 0 : errno);
+		if (write(ends[1], "x", 1) != 1) broken("write");
+		n = wait_one(kq, &event, 500);
+		check(n == 1, "delete-rest: EV_DISPATCH read knote fired", n);
+		n = change(kq, ends[0], EVFILT_READ, EV_DISABLE, 0, 0, NULL);
+		check(n == 0, "delete-rest: disable after EV_DISPATCH succeeds", n == 0 ? 0 : errno);
+		n = change(kq, ends[0], EVFILT_READ, EV_ENABLE, 0, 0, NULL);
+		check(n == 0, "delete-rest: enable after EV_DISPATCH succeeds", n == 0 ? 0 : errno);
+		n = change(kq, ends[0], EVFILT_READ, EV_DELETE, 0, 0, NULL);
+		check(n == 0, "delete-rest: delete after EV_DISPATCH succeeds", n == 0 ? 0 : errno);
+		close(ends[0]);
+		close(ends[1]);
+	}
+
+	/* disabled EVFILT_USER delete succeeds */
+	{
+		n = change(kq, 77, EVFILT_USER, EV_ADD, 0, 0, NULL);
+		check(n == 0, "delete-rest: EVFILT_USER added", n == 0 ? 0 : errno);
+		n = change(kq, 77, EVFILT_USER, EV_DISABLE, 0, 0, NULL);
+		check(n == 0, "delete-rest: EVFILT_USER disabled", n == 0 ? 0 : errno);
+		n = change(kq, 77, EVFILT_USER, EV_DELETE, 0, 0, NULL);
+		check(n == 0, "delete-rest: disabled EVFILT_USER can be deleted", n == 0 ? 0 : errno);
+	}
+
+	close(kq);
+}
+/* END_DELETE_REST */
+
 static void errors(void) {
 	static int held[1024];
 	static struct waiter waiter;
@@ -444,6 +722,10 @@ int main(void) {
 	vnode();
 	numbers();
 	errors();
+	vnode_rest();
+	proc_rest();
+	timers_many();
+	delete_rest();
 
 	if (failures != 0) {
 		say("PROBE-FAIL kqueue-changes: %d checks failed\n", failures);
