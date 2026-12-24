@@ -903,3 +903,5 @@ darlingserver darlingserver-cpu-time-split.patch
 xnu xnu-emulation-cpu-time-split.patch
 # darlingserver-mldr-path-length.patch: the length in the answer to mldr_path was that of the guest root.
 darlingserver darlingserver-mldr-path-length.patch
+# xnu-emulation-root-prefix.patch: a directory next to the guest root whose name begins like the root's was taken for a part of it.
+xnu xnu-emulation-root-prefix.patch

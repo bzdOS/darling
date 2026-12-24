@@ -1,0 +1,93 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/vchroot_userspace.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/vchroot_userspace.c
+index 8d36377..96792cf 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/vchroot_userspace.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/vchroot_userspace.c
+@@ -74,6 +74,14 @@ extern int memcmp(const void* dest, const void* src, __SIZE_TYPE__ n);
+ 
+ static bool next_component(const char* from, const char** end);
+ 
++// A host path is the guest's own when it is the root or lies under it. The name has to end where the root's does:
++// a directory next to the root may be called "<root>-old".
++static bool path_in_root(const char* path, int path_len, const char* root, int root_len)
++{
++	return path_len >= root_len && strncmp(path, root, root_len) == 0
++		&& (path[root_len] == '/' || path[root_len] == '\0');
++}
++
+ static char prefix_path[4096] = {0}; // MUST NOT end with '/'
+ static int prefix_path_len = -1;
+ 
+@@ -178,6 +186,10 @@ static void init_vchroot_path(void)
+ 	if (code < 0) {
+ 		__simple_abort_note("vchroot_path", code);
+ 	}
++	// the answer is the length of the whole path, however much of it has fitted
++	if (tmp_len >= sizeof(prefix_path)) {
++		__simple_abort_note("vchroot_path", -LINUX_ENAMETOOLONG);
++	}
+ 
+ 	prefix_path_len = (int)tmp_len;
+ 
+@@ -243,7 +255,7 @@ int vchroot_expand(struct vchroot_expand_args* args)
+ 		}
+ 
+ 		// Are we outside the vchrooted area already?
+-		if (ctxt.current_path_len < ctxt.current_root_len || strncmp(ctxt.current_path, ctxt.current_root, ctxt.current_root_len) != 0)
++		if (!path_in_root(ctxt.current_path, ctxt.current_path_len, ctxt.current_root, ctxt.current_root_len))
+ 		{
+ 			ctxt.current_root = "";
+ 			ctxt.current_root_len = 0;
+@@ -516,9 +528,10 @@ int vchroot_fdpath(struct vchroot_fdpath_args* args)
+ 
+ 	link[rv] = '\0';
+ 
+-	if (rv >= prefix_path_len && strncmp(link, prefix_path, prefix_path_len) == 0)
++	if (path_in_root(link, rv, prefix_path, prefix_path_len))
+ 	{
+-		if (args->maxlen-1 < rv - prefix_path_len)
++		// the root itself is "/": two bytes with the terminator
++		if (args->maxlen < 2 || args->maxlen - 1 < rv - prefix_path_len)
+ 			return -LINUX_ENAMETOOLONG;
+ 		strcpy(args->path, link + prefix_path_len);
+ 
+@@ -549,9 +562,11 @@ int vchroot_unexpand(struct vchroot_unexpand_args* args)
+ 		init_vchroot_path();
+ #endif
+ 
+-	if (memcmp(args->path, prefix_path, prefix_path_len) == 0)
++	const int path_len = strlen(args->path);
++
++	if (path_in_root(args->path, path_len, prefix_path, prefix_path_len))
+ 	{
+-		int bytes = strlen(args->path + prefix_path_len) + 1;
++		int bytes = path_len - prefix_path_len + 1;
+ 		memmove(args->path, args->path + prefix_path_len, bytes);
+ 
+ 		if (args->path[0] == '\0')
+@@ -559,7 +574,10 @@ int vchroot_unexpand(struct vchroot_unexpand_args* args)
+ 	}
+ 	else
+ 	{
+-		int bytes = strlen(args->path) + 1;
++		int bytes = path_len + 1;
++
++		if (sizeof(EXIT_PATH) - 1 + bytes > sizeof(args->path))
++			return -LINUX_ENAMETOOLONG;
+ 		memmove(args->path + sizeof(EXIT_PATH) - 1, args->path, bytes);
+ 		memcpy(args->path, EXIT_PATH, sizeof(EXIT_PATH) - 1);
+ 	}
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/execve.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/execve.c
+index 6bda3ea..6fbd4a1 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/execve.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/execve.c
+@@ -79,6 +79,10 @@ long sys_execve_sigdefault(const char* fname, const char** argvp, const char** e
+ 	if (ret < 0) {
+ 		return errno_linux_to_bsd(ret);
+ 	}
++	// the answer is the length of the whole path, however much of it has fitted
++	if (mldr_path_length >= sizeof(mldr_path)) {
++		return -ENAMETOOLONG;
++	}
+ 
+ 	vc.flags = VCHROOT_FOLLOW;
+ 	vc.dfd = get_perthread_wd();
