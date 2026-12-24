@@ -280,13 +280,14 @@ PROV_LIBEXEC=${DARLING_INSTALLED_LIBEXEC:-/usr/local/libexec/darling/usr/libexec
 	prov_libsystem libSystem.B usr/lib/libSystem.B.dylib "$DARLING_BUILD_DIR/src/external/libsystem/libSystem.B.dylib"
 	prov_libsystem libsystem_c usr/lib/system/libsystem_c.dylib "$DARLING_BUILD_DIR/src/external/libc/libsystem_c.dylib"
 	# END_PROV_LIBSYSTEM
-	# Build-time gate result: every stability-dylib in overlay must have compat/current ≥ Chrome's gate.
-	# First patch any found at 0.0.0; then verify none remain. This records both outcomes in the log.
-	_GUARD_PATCHER="$DARLING_SRC_DIR/build-freebsd/patch-overlay-dylibs.py"
-	if [ -f "$_GUARD_PATCHER" ] && [ -d "$DARLING_OVERLAY" ]; then
-		python3 "$_GUARD_PATCHER" "$DARLING_OVERLAY" 2>&1 | tail -1
+	# Build-time gate result: every stability-dylib in overlay must have compat/current ≥ Chrome's gate. A build links
+	# its library with a version; the run changes nothing, or the image would no longer be the recorded build.
+	_GUARD_ZERO="$DARLING_SRC_DIR/build-freebsd/patch-overlay-dylibs.py"
+	if [ -f "$_GUARD_ZERO" ] && [ -d "$DARLING_OVERLAY" ]; then
+		python3 "$_GUARD_ZERO" --list "$DARLING_OVERLAY" 2>&1 |
+			while read -r _zero; do echo "GUARD-FAIL dylib version 0.0.0: ${_zero#"$DARLING_OVERLAY"/}"; done
 	else
-		echo "PROVENANCE GUARD WARNING: patcher $_GUARD_PATCHER or overlay $DARLING_OVERLAY not found"
+		echo "PROVENANCE GUARD WARNING: $_GUARD_ZERO or overlay $DARLING_OVERLAY not found"
 	fi
 	_GUARD_VERS="$DARLING_SRC_DIR/build-freebsd/check-overlay-dylib-versions.py"
 	if [ -f "$_GUARD_VERS" ] && [ -d "$DARLING_OVERLAY" ]; then

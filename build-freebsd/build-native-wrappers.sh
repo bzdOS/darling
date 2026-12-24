@@ -376,6 +376,7 @@ EOF
 	out="${NATIVE_OUT}/${dylib_name}"
 	if ! ld64.lld ${LD_FLAGS} -dylib \
 		-install_name "/usr/lib/native/${dylib_name}" \
+		-compatibility_version 65535.255.255 -current_version 65535.255.255 \
 		-o "${out}" \
 		"${obj}" "${STAGED_OVERLAY}/usr/lib/libSystem.B.dylib"; then
 		echo "FATAL: ld64.lld failed to link ${dylib_name}." >&2
