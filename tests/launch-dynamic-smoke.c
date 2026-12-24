@@ -594,7 +594,9 @@ static void report_dserver_end(pid_t dserver_pid, int st, int known, int asked) 
     if (!known) {
         fprintf(stderr, "[launch] DSERVER-EXIT pid=%d status unknown\n", (int)dserver_pid);
     } else if (WIFSIGNALED(st)) {
-        int stop = WTERMSIG(st) == SIGTERM || WTERMSIG(st) == SIGKILL;
+        /* INT and HUP reach the server with the order when a whole run is stopped by them */
+        int stop = WTERMSIG(st) == SIGTERM || WTERMSIG(st) == SIGKILL ||
+                   (g_server_end_ordered && (WTERMSIG(st) == SIGINT || WTERMSIG(st) == SIGHUP));
         if (stop && (asked & DSERVER_ASKED_SIGNAL))
             fprintf(stderr, "[launch] DSERVER-EXIT pid=%d signal=%d\n", (int)dserver_pid, WTERMSIG(st));
         else
