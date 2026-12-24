@@ -3757,6 +3757,8 @@ mldr_darling_iflist(long family, long ifindex, char *old, size_t *oldlen)
         return old != NULL ? -EFAULT : 0;
     if (mldr_copyin(&capacity, oldlen, sizeof(capacity)) != 0)
         return -EFAULT;
+    if (old == NULL)
+        capacity = 0; /* a question about the size: the length may hold anything */
 
     /* the host's list goes into pages of its own: its size has no bound and this is the trap stack */
     for (int tries = 0; ; tries++) {

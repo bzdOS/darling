@@ -73,6 +73,7 @@ wait-timer-probe 60
 nextstep-frame-probe 60
 vmregion-probe 60
 getifaddrs-probe 60
+interface-list-probe 60
 kqueue-close-probe 60
 notify-probe 60 DYLD_INSERT_LIBRARIES=/usr/lib/darling-bootstrap.dylib
 bootstrap-probe 60 DYLD_INSERT_LIBRARIES=/usr/lib/darling-bootstrap.dylib
