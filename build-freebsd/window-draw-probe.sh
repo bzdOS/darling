@@ -5,6 +5,10 @@
 # pixel colour at the centre of the window buffer (view origin + 200,150). Needs DARLING_SRC_DIR DARLING_OVERLAY DARLING_BUILD_DIR. Env: WAIT (default 60),
 # SNAP (default 12; above 30, with WAIT above it, the delayed visibility series reaches t+30s), WD_MODE=plain|alert (default both: red NSWindow, then modal NSAlert panel, white at 20,20), WL_DEBUG=1 (WAYLAND_DEBUG=1 in the guest).
 # Output: WINDOW-DRAW-VERDICT pass|fail mapped=<y|n> color=<rgb> expected=255,0,0 ; rc 0 on pass.
+# Gate mode (--gate [list-file]): one headless sway for the named window probes; each probe is
+# built and run by guest-probe.sh (locks/build/verdict/server-crash/stale-image checks stay there).
+# A probe with no verdict, or rc!=0, marks the gate red but does not stop the rest.
+# One summary line: WINDOW-GATE-VERDICT pass|FAIL ok=N fail=M ... ; rc 0 on pass.
 V=WINDOW-DRAW-VERDICT; EXP=255,0,0; MODE=${WD_MODE:-plain}
 [ "$MODE" = alert ] && EXP=255,255,255
 fail() { echo "$V fail mode=$MODE mapped=${2:-n} color=${3:-none} expected=$EXP [$1]"; exit 1; }
@@ -13,6 +17,104 @@ SRC=$DARLING_SRC_DIR; BD=$DARLING_BUILD_DIR; OD=$DARLING_OVERLAY
 case ${WL_DEBUG:-} in 0*|[Nn][Oo]|[Oo][Ff][Ff]|[Ff][Aa][Ll][Ss][Ee]) WL_DEBUG= ;; esac
 [ -n "$SRC" ] && [ -n "$BD" ] && [ -n "$OD" ] || fail "env not set"
 export PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
+# START_WINDOW_GATE
+# window gate probes: animation-delegate-probe display-mode-probe frame-pacing-probe tracking-area-probe wayland-event-wake-probe window-occlusion-probe appkit-window-notes-probe window-resize-animation-probe composite-only-probe window-query-quiet-probe window-size-limits-probe
+if [ "${1:-}" = "--gate" ]; then
+	GV=WINDOW-GATE-VERDICT
+	GUEST_PROBE="${WINDOW_GATE_GUEST_PROBE:-$SRC/build-freebsd/guest-probe.sh}"
+	gate_read_list() { # file
+		awk '/^[[:space:]]*(#|$)/{next}{print $1, ($2 ? $2 : 120)}' "$1"
+	}
+	window_gate_run() { # list-file probe-cmd...
+		_list=$1; shift
+		_ok=0; _fail=0; _bad=""
+		while read -r _p _sec; do
+			[ -n "$_p" ] || continue
+			_out=$("$@" "$_p" "${_sec:-120}" 2>&1 </dev/null); _rc=$?
+			_line=$(printf '%s\n' "$_out" | grep -a '^PROBE-OK\|^PROBE-FAIL\|^PROBE-RAN \|^PROBE-UNTESTED' | tail -1)
+			case "$_line" in
+			PROBE-OK*) _verdict=pass ;;
+			PROBE-FAIL*|PROBE-RAN*|PROBE-UNTESTED*) _verdict=fail ;;
+			*) _verdict=no-verdict ;;
+			esac
+			# rc!=0 is red even if a verdict line says OK
+			if [ "$_rc" -ne 0 ] && [ "$_verdict" = pass ]; then _verdict=fail; fi
+			case "$_verdict" in
+			pass) _ok=$((_ok+1)); echo "$GV item $_p pass" ;;
+			fail) _fail=$((_fail+1)); _bad="$_bad ${_p}:fail"; echo "$GV item $_p FAIL" ;;
+			*) _fail=$((_fail+1)); _bad="$_bad ${_p}:no-verdict"; echo "$GV item $_p FAIL no-verdict" ;;
+			esac
+		done < "$_list"
+		if [ "$_fail" -eq 0 ]; then echo "$GV pass ok=$_ok fail=0"; return 0; fi
+		echo "$GV FAIL ok=$_ok fail=$_fail bad=$_bad"; return 1
+	}
+	# selftest: pure function/flow check, no sway, no slot dirs, before locks
+	if [ "${WINDOW_GATE_SELFTEST:-}" = 1 ]; then
+		_t=$(mktemp -d "${TMPDIR:-/tmp}/wg-selftest.XXXXXX") || { echo "$GV FAIL selftest-mktemp"; exit 1; }
+		cat > "$_t/list.txt" <<'L'
+good-probe 10
+bad-probe 10
+empty-probe 10
+rc-probe 10
+L
+		cat > "$_t/fake-probe.sh" <<'F'
+#!/bin/sh
+case "$1" in
+  good-probe) echo "PROBE-OK good-probe: ok"; exit 0 ;;
+  bad-probe) echo "PROBE-FAIL bad-probe: boom"; exit 1 ;;
+  empty-probe) echo "something else"; exit 0 ;;
+  rc-probe) echo "PROBE-OK rc-probe: says ok"; exit 7 ;;
+  *) echo "PROBE-FAIL $1: unknown"; exit 1 ;;
+esac
+F
+		chmod +x "$_t/fake-probe.sh"
+		_o=$(window_gate_run "$_t/list.txt" sh "$_t/fake-probe.sh" 2>&1); _rc=$?
+		rm -rf "$_t"
+		echo "$_o" | grep -q "^$GV item good-probe pass$" && \
+		echo "$_o" | grep -q "^$GV item bad-probe FAIL$" && \
+		echo "$_o" | grep -q "^$GV item empty-probe FAIL no-verdict$" && \
+		echo "$_o" | grep -q "^$GV item rc-probe FAIL$" && \
+		echo "$_o" | grep -q "^$GV FAIL ok=1 fail=3 " && [ "$_rc" -ne 0 ] || {
+			echo "$GV SELFTEST FAIL"
+			echo "$_o"
+			exit 1
+		}
+		echo "$GV SELFTEST pass no-verdict=red rc-nonzero=red"
+		exit 0
+	fi
+	shift
+	GATE_LIST=${1:-$SRC/build-freebsd/window-probes.txt}
+	[ -f "$GATE_LIST" ] || { echo "$GV FAIL no list: $GATE_LIST"; exit 1; }
+	_list=$(mktemp "${TMPDIR:-/tmp}/wg-list.XXXXXX") || { echo "$GV FAIL mktemp list"; exit 1; }
+	gate_read_list "$GATE_LIST" > "$_list"
+	[ -s "$_list" ] || { rm -f "$_list"; echo "$GV FAIL empty list: $GATE_LIST"; exit 1; }
+	# own run lock (guest-probe.sh also takes locks; this keeps the whole gate serialized)
+	if [ -z "$DARLING_LOCK_HELD" ]; then
+		rm -f "$_list"; DARLING_LOCK_HELD=1 exec lockf -t 0 "$BD/.darling-run.lock" sh "$0" --gate "$GATE_LIST"
+	fi
+	RUN=$(mktemp -d /tmp/wg-probe-run.XXXXXX) || { rm -f "$_list"; echo "$GV FAIL mktemp rundir"; exit 1; }
+	XR=$RUN/xdg; mkdir -p "$XR" && chmod 700 "$XR"
+	SWAYPID=
+	cleanup_gate() {
+		[ -n "$SWAYPID" ] && kill "$SWAYPID" 2>/dev/null
+		[ -n "$SWAYPID" ] && sleep 1 && kill -9 "$SWAYPID" 2>/dev/null
+		rm -rf "$RUN"; rm -f "$_list"
+	}
+	trap cleanup_gate EXIT INT TERM HUP
+	XDG_RUNTIME_DIR=$XR WAYLAND_DISPLAY=wayland-wg WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman \
+		sway --unsupported-gpu > "$RUN/sway.log" 2>&1 &
+	SWAYPID=$!
+	i=0; while [ ! -S "$XR/wayland-1" ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
+	WD=$(ls "$XR" | grep -E "^wayland-[0-9]+$" | head -1)
+	[ -n "$WD" ] || { echo "$GV FAIL sway did not start"; exit 1; }
+	# probe runs inherit the compositor socket; guest-probe.sh handles build/launch/verdict/crash/stale images
+	window_gate_run "$_list" env PROBE_ENV="XDG_RUNTIME_DIR=$XR WAYLAND_DISPLAY=$WD DARLING_GUEST_EXPOSE=$XR" sh "$GUEST_PROBE"
+	_rc=$?
+	[ "$_rc" -eq 0 ] || exit "$_rc"
+	# a passing run must have printed the summary line
+	exit 0
+fi
+# END_WINDOW_GATE
 if [ -z "$DARLING_LOCK_HELD" ]; then
 	DARLING_LOCK_HELD=1 lockf -t 0 "$BD/.darling-run.lock" sh "$0" "$@"; rc=$?
 	[ $rc -eq 75 ] && fail "lock busy"; exit $rc

@@ -498,6 +498,11 @@ if [ "${STAGE_GATE_WINDOW_RUN:-0}" = 1 ]; then
 	# one line per window (plain, modal alert): both must pass
 	[ "$(echo "$wdv" | grep -c "^WINDOW-DRAW-VERDICT pass")" = 2 ] && ! echo "$wdv" | grep -q "verdict fail\|VERDICT fail" || { echo "STAGECHK FAIL window=FAIL"; stage_fail; }
 fi
+# STAGE_GATE_WINDOW_GATE_RUN=1 runs the window probe gate (one headless sway, many window probes; off by default).
+if [ "${STAGE_GATE_WINDOW_GATE_RUN:-0}" = 1 ]; then
+	wgv=$(DARLING_SRC_DIR="$SRCD" sh "$HERE/window-draw-probe.sh" --gate 2>&1 | grep -a "^WINDOW-GATE-VERDICT"); echo "$wgv"
+	echo "$wgv" | grep -q "^WINDOW-GATE-VERDICT pass " || { echo "STAGECHK FAIL window-gate=FAIL"; stage_fail; }
+fi
 # LAYER-DRAW: layer output as a browser's software path uses it, in an own headless sway (LAYER-DRAW-VERDICT, about
 # 20 s): the pixels of the drawn layer tree and, inside the guest, the CA names taken from QuartzCoreExtras, layer
 # context detaching, transaction groups and the IOSurface use count.

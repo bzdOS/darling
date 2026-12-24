@@ -36,17 +36,17 @@ osversion-probe script build-osversion-probe.sh
 unwind-probe script build-unwind-probe.sh
 
 # the list cannot run them
-animation-delegate-probe manual needs a Wayland compositor
-display-mode-probe manual needs a Wayland compositor
-frame-pacing-probe manual needs a Wayland compositor
-tracking-area-probe manual needs a Wayland compositor
-wayland-event-wake-probe manual needs a Wayland compositor
-appkit-window-notes-probe manual needs a Wayland compositor
-composite-only-probe manual needs a Wayland compositor
-window-query-quiet-probe manual needs a Wayland compositor
-window-resize-animation-probe manual needs a Wayland compositor
-window-size-limits-probe manual needs a Wayland compositor
-window-occlusion-probe manual needs a Wayland compositor
+animation-delegate-probe script window-draw-probe.sh
+display-mode-probe script window-draw-probe.sh
+frame-pacing-probe script window-draw-probe.sh
+tracking-area-probe script window-draw-probe.sh
+wayland-event-wake-probe script window-draw-probe.sh
+appkit-window-notes-probe script window-draw-probe.sh
+composite-only-probe script window-draw-probe.sh
+window-query-quiet-probe script window-draw-probe.sh
+window-resize-animation-probe script window-draw-probe.sh
+window-size-limits-probe script window-draw-probe.sh
+window-occlusion-probe script window-draw-probe.sh
 rtsig-constant-probe manual a host program, not a guest one
 s2c-late-reply-probe manual declares PROBE-ENV and PROBE-EVIDENCE, which a list row refuses
 s2c-nested-interrupt-probe manual declares PROBE-ENV and PROBE-EVIDENCE, which a list row refuses

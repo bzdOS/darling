@@ -1,0 +1,12 @@
+# window probes (need a Wayland compositor) - <probe> <seconds>
+animation-delegate-probe 120
+display-mode-probe 120
+frame-pacing-probe 120
+tracking-area-probe 120
+wayland-event-wake-probe 120
+window-occlusion-probe 120
+appkit-window-notes-probe 120
+window-resize-animation-probe 120
+composite-only-probe 120
+window-query-quiet-probe 120
+window-size-limits-probe 120
