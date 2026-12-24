@@ -145,6 +145,7 @@
 #include "../../include/darling/env_switch.h"
 #include "elfcalls/dthreads.h"    /* dthread stack list for the FATAL anon-owner line */
 #include "crash_dump.h"           /* guarded reads for the diagnostics of the trap and of the crash handler */
+#include "guest_copy.h"           /* copyin/copyout with fault recovery for guest pointers */
 #include "elfcalls/elfcalls.h"    /* elfcalls_cut_short_by_server */
 #include <poll.h>                 /* mldr_finish_connect */
 #include <darlingserver/rpc.h>
@@ -655,36 +656,40 @@ struct mldr_linux_sigaltstack {
 static long
 mldr_linux_sigaltstack(const void *ssp, void *ossp)
 {
-    const struct mldr_linux_sigaltstack *ss = ssp;
-    struct mldr_linux_sigaltstack *oss = ossp;
+    struct mldr_linux_sigaltstack in, out;
+    const struct mldr_linux_sigaltstack *ss = ssp != NULL ? &in : NULL;
     struct mldr_sigstk_hdr *h = mldr_cur_hdr();
     if (h == NULL)
         return -ENOMEM;
+    if (ssp != NULL && mldr_copyin(&in, ssp, sizeof(in)) != 0)
+        return -EFAULT;
     uintptr_t grsp = h->trap_guest_rsp;
     int on = h->g_sp != 0 && grsp >= h->g_sp && grsp < h->g_sp + h->g_size;
 
-    if (oss != NULL) {
-        oss->ss_sp = (void *)h->g_sp;
-        oss->ss_size = h->g_size;
+    if (ossp != NULL) {
+        out.ss_sp = (void *)h->g_sp;
+        out.ss_size = h->g_size;
         /* START_SIGALTSTACK_XLATE
          * contract: the flag pairs come from the const-schema table
          * mldr_xlate_sigaltstack (one schema, const-schema.toml);
          * LINUX_SS_ONSTACK mirrors `on`, LINUX_SS_DISABLE mirrors an unset or
          * disabled guest stack. */
-        oss->ss_flags = 0;
+        out.ss_flags = 0;
         for (size_t oi = 0; oi < sizeof(mldr_xlate_sigaltstack) / sizeof(mldr_xlate_sigaltstack[0]); oi++) {
             const mldr_const_xlate_entry *oe = &mldr_xlate_sigaltstack[oi];
             long guest_flag = mldr_xlate_src_value(oe);
             long host_flag = mldr_xlate_dst_value(oe);
             if (guest_flag == LINUX_SS_ONSTACK) {
                 if (on)
-                    oss->ss_flags |= (int)guest_flag;
+                    out.ss_flags |= (int)guest_flag;
             } else if (guest_flag == LINUX_SS_DISABLE) {
                 if (h->g_sp == 0 || (h->g_flags & host_flag))
-                    oss->ss_flags |= (int)guest_flag;
+                    out.ss_flags |= (int)guest_flag;
             }
         }
         /* END_SIGALTSTACK_XLATE */
+        if (mldr_copyout(ossp, &out, sizeof(out)) != 0)
+            return -EFAULT;
     }
     if (ss != NULL) {
         /* START_SIGALTSTACK_IN_XLATE
@@ -1187,7 +1192,8 @@ static long mldr_socket_type_linux_to_freebsd(long linux_type)
  * refuses it), or a negative host errno. */
 static long mldr_sockaddr_linux_to_freebsd(const void *in, socklen_t len, struct sockaddr_storage *out)
 {
-    const unsigned char *src = (const unsigned char *)in;
+    unsigned char local[sizeof(struct sockaddr_storage)];
+    const unsigned char *src = local;
     struct sockaddr_un *un = (struct sockaddr_un *)out;
     size_t path_len;
     unsigned fam;
@@ -1196,6 +1202,8 @@ static long mldr_sockaddr_linux_to_freebsd(const void *in, socklen_t len, struct
         return 0;
     if (len > sizeof(*out))
         return -EINVAL;
+    if (mldr_copyin(local, in, len) != 0)
+        return -EFAULT;
     fam = src[0] | ((unsigned)src[1] << 8);
     if (fam == 1 /* AF_UNIX */ || (src[0] == 0 && src[1] == AF_UNIX)) {
         /* the host sun_path is shorter than the Linux one; a path that does not fit must not become another path */
@@ -2063,13 +2071,16 @@ static long
 mldr_macos_sigprocmask(mcontext_t *mc, int how, const uint32_t *mac_set, uint32_t *mac_oldset)
 {
     sigset_t nset, oset, expressible;
+    uint32_t in = 0, out = 0;
 
+    if (mac_set != NULL && mldr_copyin(&in, mac_set, sizeof(in)) != 0)
+        return -EFAULT;
     sigemptyset(&nset);
     sigemptyset(&oset);
     sigemptyset(&expressible);
     for (int signo = 1; signo <= 31; signo++) {
         sigaddset(&expressible, signo);
-        if (mac_set != NULL && (*mac_set & (1U << (signo - 1))) != 0)
+        if (mac_set != NULL && (in & (1U << (signo - 1))) != 0)
             sigaddset(&nset, signo);
     }
     long r = mldr_guest_sigprocmask(mc, how, mac_set != NULL ? &nset : NULL,
@@ -2077,12 +2088,12 @@ mldr_macos_sigprocmask(mcontext_t *mc, int how, const uint32_t *mac_set, uint32_
     if (r < 0)
         return r;
     if (mac_oldset != NULL) {
-        uint32_t bits = 0;
         for (int signo = 1; signo <= 31; signo++) {
             if (sigismember(&oset, signo))
-                bits |= 1U << (signo - 1);
+                out |= 1U << (signo - 1);
         }
-        *mac_oldset = bits;
+        if (mldr_copyout(mac_oldset, &out, sizeof(out)) != 0)
+            return -EFAULT;
     }
     return 0;
 }
@@ -2140,8 +2151,15 @@ dispatch_macos_bsd_syscall_once(unsigned int macos_nr,
          * a bad one returns -EFAULT and nothing here runs. */
         long r = freebsd_raw_syscall(SYS_wait4, a1, a2,
                                      mldr_wait_options_to_freebsd(a3, 0), a4, 0, 0);
-        if (r > 0 && a2 != 0)
-            *(int *)a2 = mldr_wait_status_to_darwin(*(int *)a2);
+        if (r > 0 && a2 != 0) {
+            int status;
+
+            if (mldr_copyin(&status, (const void *)a2, sizeof(status)) != 0)
+                return -EFAULT;
+            status = mldr_wait_status_to_darwin(status);
+            if (mldr_copyout((void *)a2, &status, sizeof(status)) != 0)
+                return -EFAULT;
+        }
         return r;
     }
 
@@ -2266,9 +2284,12 @@ dispatch_macos_bsd_syscall_once(unsigned int macos_nr,
             r = freebsd_raw_syscall(SYS_gettimeofday, 0, a3, 0, 0, 0, 0);
         if (r == 0 && a3 != 0) {
             struct timespec ts;
+            uint64_t ns;
 
             clock_gettime(CLOCK_MONOTONIC, &ts);
-            *(uint64_t *)a3 = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+            ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+            if (mldr_copyout((void *)a3, &ns, sizeof(ns)) != 0)
+                return -EFAULT;
         }
         return r;
     }
@@ -2500,26 +2521,29 @@ struct linux_stat {
  * output:   *out is overwritten with the Linux-layout equivalent.
  * sideEffects: none.
  */
-static void
-translate_native_stat_to_linux(const struct stat *nst, struct linux_stat *out)
+static int
+translate_native_stat_to_linux(const struct stat *nst, void *guest)
 {
-    memset(out, 0, sizeof(*out));
-    out->l_st_dev     = (unsigned long)nst->st_dev;
-    out->l_st_ino     = (unsigned long)nst->st_ino;
-    out->l_st_nlink   = (unsigned long)nst->st_nlink;
-    out->l_st_mode    = (unsigned int)nst->st_mode;
-    out->l_st_uid     = (unsigned int)nst->st_uid;
-    out->l_st_gid     = (unsigned int)nst->st_gid;
-    out->l_st_rdev    = (unsigned long)nst->st_rdev;
-    out->l_st_size    = (long)nst->st_size;
-    out->l_st_blksize = (long)nst->st_blksize;
-    out->l_st_blocks  = (long)nst->st_blocks;
-    out->l_st_atime      = (unsigned long)nst->st_atim.tv_sec;
-    out->l_st_atime_nsec = (unsigned long)nst->st_atim.tv_nsec;
-    out->l_st_mtime      = (unsigned long)nst->st_mtim.tv_sec;
-    out->l_st_mtime_nsec = (unsigned long)nst->st_mtim.tv_nsec;
-    out->l_st_ctime      = (unsigned long)nst->st_ctim.tv_sec;
-    out->l_st_ctime_nsec = (unsigned long)nst->st_ctim.tv_nsec;
+    struct linux_stat out;
+
+    memset(&out, 0, sizeof(out));
+    out.l_st_dev     = (unsigned long)nst->st_dev;
+    out.l_st_ino     = (unsigned long)nst->st_ino;
+    out.l_st_nlink   = (unsigned long)nst->st_nlink;
+    out.l_st_mode    = (unsigned int)nst->st_mode;
+    out.l_st_uid     = (unsigned int)nst->st_uid;
+    out.l_st_gid     = (unsigned int)nst->st_gid;
+    out.l_st_rdev    = (unsigned long)nst->st_rdev;
+    out.l_st_size    = (long)nst->st_size;
+    out.l_st_blksize = (long)nst->st_blksize;
+    out.l_st_blocks  = (long)nst->st_blocks;
+    out.l_st_atime      = (unsigned long)nst->st_atim.tv_sec;
+    out.l_st_atime_nsec = (unsigned long)nst->st_atim.tv_nsec;
+    out.l_st_mtime      = (unsigned long)nst->st_mtim.tv_sec;
+    out.l_st_mtime_nsec = (unsigned long)nst->st_mtim.tv_nsec;
+    out.l_st_ctime      = (unsigned long)nst->st_ctim.tv_sec;
+    out.l_st_ctime_nsec = (unsigned long)nst->st_ctim.tv_nsec;
+    return mldr_copyout(guest, &out, sizeof(out));
 }
 
 /* ── Linux-ABI syscall dispatcher (x86-64 only, #198) ─────────────────────── */
@@ -2648,7 +2672,8 @@ mldr_timerfd_read(int fd, void *buf, size_t len)
     if (count == 0)
         count = 1;
 
-    memcpy(buf, &count, sizeof(count));
+    if (mldr_copyout(buf, &count, sizeof(count)) != 0)
+        return -EFAULT;
     return (long)sizeof(count);
 }
 
@@ -3431,8 +3456,7 @@ mldr_linux_sysinfo(void *out)
     }
 
     si.mem_unit = 1;
-    memcpy(out, &si, sizeof(si));
-    return 0;
+    return mldr_copyout(out, &si, sizeof(si)) == 0 ? 0 : -EFAULT;
 }
 
 /*
@@ -3515,8 +3539,9 @@ mldr_darling_mounts(long op, long target, struct mldr_darwin_statfs64 *out, long
             target, (long)&one, 0, 0, 0, 0);
         if (r < 0)
             return r;
-        mldr_darwin_statfs(&one, out);
-        return 0;
+        struct mldr_darwin_statfs64 entry;
+        mldr_darwin_statfs(&one, &entry);
+        return mldr_copyout(out, &entry, sizeof(entry)) == 0 ? 0 : -EFAULT;
     }
     if (op != DARLING_MOUNTS_ALL)
         return -EINVAL;
@@ -3533,10 +3558,19 @@ mldr_darling_mounts(long op, long target, struct mldr_darwin_statfs64 *out, long
     if (all < 0)
         return all;
     long n = freebsd_raw_syscall(SYS_getfsstat, all, (long)bytes, MNT_NOWAIT, 0, 0, 0);
-    for (long i = 0; i < n; i++)
-        mldr_darwin_statfs((const struct statfs *)all + i, out + i);
+    long written = 0;
+    for (long i = 0; i < n; i++) {
+        struct mldr_darwin_statfs64 entry;
+
+        mldr_darwin_statfs((const struct statfs *)all + i, &entry);
+        if (mldr_copyout(out + i, &entry, sizeof(entry)) != 0) {
+            written = -EFAULT;
+            break;
+        }
+        written = i + 1;
+    }
     freebsd_raw_syscall(SYS_munmap, all, (long)bytes, 0, 0, 0, 0);
-    return n;
+    return written < 0 ? written : n;
 }
 /* END_MLDR_DARLING_MOUNTS */
 
@@ -3721,7 +3755,8 @@ mldr_darling_iflist(long family, long ifindex, char *old, size_t *oldlen)
 
     if (oldlen == NULL)
         return old != NULL ? -EFAULT : 0;
-    capacity = old != NULL ? *oldlen : 0;
+    if (mldr_copyin(&capacity, oldlen, sizeof(capacity)) != 0)
+        return -EFAULT;
 
     /* the host's list goes into pages of its own: its size has no bound and this is the trap stack */
     for (int tries = 0; ; tries++) {
@@ -3754,7 +3789,10 @@ mldr_darling_iflist(long family, long ifindex, char *old, size_t *oldlen)
             n = mldr_darwin_ifaddr((const struct ifa_msghdrl *)p, record.bytes);
         /* total only grows: after the first record that does not fit none is written */
         if (n != 0 && total + n <= capacity) {
-            memcpy(old + total, record.bytes, n);
+            if (mldr_copyout(old + total, record.bytes, n) != 0) {
+                freebsd_raw_syscall(SYS_munmap, table, (long)mapped, 0, 0, 0, 0);
+                return -EFAULT;
+            }
             copied = total + n;
         }
         total += n;
@@ -3762,12 +3800,14 @@ mldr_darling_iflist(long family, long ifindex, char *old, size_t *oldlen)
     }
     freebsd_raw_syscall(SYS_munmap, table, (long)mapped, 0, 0, 0, 0);
 
-    if (old != NULL && total > capacity) {
-        *oldlen = copied;
-        return -ENOMEM;
+    {
+        int over = (old != NULL && total > capacity);
+        size_t cap_out = over ? copied : total;
+
+        if (mldr_copyout(oldlen, &cap_out, sizeof(cap_out)) != 0)
+            return -EFAULT;
+        return over ? -ENOMEM : 0;
     }
-    *oldlen = total;
-    return 0;
 }
 /* END_MLDR_DARLING_IFLIST */
 
@@ -3824,15 +3864,13 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         struct stat nst;
         long r = freebsd_raw_syscall(SYS_fstatat, AT_FDCWD, a1, (long)&nst, 0, 0, 0);
         if (r < 0) return r;
-        translate_native_stat_to_linux(&nst, (struct linux_stat *)a2);
-        return r;
+        return translate_native_stat_to_linux(&nst, (void *)a2);
     }
     case LINUX_SYS_fstat: {
         struct stat nst;
         long r = freebsd_raw_syscall(SYS_fstat, a1, (long)&nst, 0, 0, 0, 0);
         if (r < 0) return r;
-        translate_native_stat_to_linux(&nst, (struct linux_stat *)a2);
-        return r;
+        return translate_native_stat_to_linux(&nst, (void *)a2);
     }
     case LINUX_SYS_lstat: {
         /* Same as LINUX_SYS_stat but AT_SYMLINK_NOFOLLOW (don't follow the
@@ -3842,8 +3880,7 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         long r = freebsd_raw_syscall(SYS_fstatat, AT_FDCWD, a1, (long)&nst,
                                      AT_SYMLINK_NOFOLLOW, 0, 0);
         if (r < 0) return r;
-        translate_native_stat_to_linux(&nst, (struct linux_stat *)a2);
-        return r;
+        return translate_native_stat_to_linux(&nst, (void *)a2);
     }
     case LINUX_SYS_newfstatat: {
         /* newfstatat(dirfd, path, buf, flags) — modern glibc/musl route
@@ -3858,8 +3895,7 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         long r = freebsd_raw_syscall(SYS_fstatat, a1, a2, (long)&nst,
                                      freebsd_flags, 0, 0);
         if (r < 0) return r;
-        translate_native_stat_to_linux(&nst, (struct linux_stat *)a3);
-        return r;
+        return translate_native_stat_to_linux(&nst, (void *)a3);
     }
     case LINUX_SYS_lseek:
         return freebsd_raw_syscall(SYS_lseek, a1, a2, a3, 0, 0, 0);
@@ -3890,9 +3926,11 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             return -EINVAL;
         long ret = freebsd_raw_syscall(SYS_clock_gettime, clockid, a2, 0, 0, 0, 0);
         if (ret == 0 && clockid == CLOCK_REALTIME) {
-            const struct timespec *wall = (const struct timespec *)a2;
+            struct timespec wall;
 
-            mldr_host_boottime_follow((int64_t)wall->tv_sec * 1000000 + wall->tv_nsec / 1000);
+            if (mldr_copyin(&wall, (const void *)a2, sizeof(wall)) != 0)
+                return -EFAULT;
+            mldr_host_boottime_follow((int64_t)wall.tv_sec * 1000000 + wall.tv_nsec / 1000);
         }
         return ret;
     }
@@ -3904,9 +3942,11 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          * B-tree/journal operations with this rather than clock_gettime. */
         long ret = freebsd_raw_syscall(SYS_gettimeofday, a1, a2, 0, 0, 0, 0);
         if (ret == 0 && a1 != 0) {
-            const struct timeval *tv = (const struct timeval *)a1;
+            struct timeval tv;
 
-            mldr_host_boottime_follow((int64_t)tv->tv_sec * 1000000 + tv->tv_usec);
+            if (mldr_copyin(&tv, (const void *)a1, sizeof(tv)) != 0)
+                return -EFAULT;
+            mldr_host_boottime_follow((int64_t)tv.tv_sec * 1000000 + tv.tv_usec);
         }
         return ret;
     }
@@ -4011,8 +4051,16 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
     case LINUX_SYS_sendmsg: {
         struct msghdr host_msg, *mh = &host_msg;
         struct sockaddr_storage host_name;
+        struct mldr_linux_msghdr gh;
+        /* 4096 covers the largest permitted SCM_RIGHTS message (Linux SCM_MAX_FD
+         * = 253 descriptors: CMSG_SPACE(253 * 4) = 1028 bytes) and is far below
+         * SIGSYS_ALTSTACK_SIZE = 128 KiB of trap stack. */
+        unsigned char ctl[4096];
+        size_t ctllen = 0;
 
-        mldr_msghdr_to_host((const struct mldr_linux_msghdr *)a2, mh);
+        if (mldr_copyin(&gh, (const void *)a2, sizeof(gh)) != 0)
+            return -EFAULT;
+        mldr_msghdr_to_host(&gh, mh);
         if (mh->msg_name != NULL && mh->msg_namelen != 0) {
             long nl = mldr_sockaddr_linux_to_freebsd(mh->msg_name, mh->msg_namelen, &host_name);
             if (nl < 0)
@@ -4027,54 +4075,71 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             mh->msg_namelen = 0;
         }
 
-        if (mldr_trap_log_enabled && mh->msg_iov != NULL && mh->msg_iovlen >= 1 &&
-            mh->msg_iov[0].iov_len >= 16) {
-            /* RPC diagnostic: the 16-byte header of a darlingserver call is
-             * {callnum, pid, tid, arch}; print which call this is. */
-            const int *hd = (const int *)mh->msg_iov[0].iov_base;
-            {
-                struct mldr_tlb t; t.n = 0;
-                mldr_tlb_s(&t, "[traplog] sendmsg fd="); mldr_tlb_d(&t, (long)a1);
-                mldr_tlb_s(&t, " callnum="); mldr_tlb_d(&t, hd[0]);
-                mldr_tlb_s(&t, " pid="); mldr_tlb_d(&t, hd[1]);
-                mldr_tlb_s(&t, " tid="); mldr_tlb_d(&t, hd[2]);
-                mldr_tlb_s(&t, " len="); mldr_tlb_d(&t, (long)mh->msg_iov[0].iov_len);
-                mldr_tlb_emit(&t);
-            }
-            if (hd[0] == 4 && mh->msg_iov[0].iov_len >= 32) {
-                /* kprintf: show the text (step 57) */
-                const uint64_t *kb = (const uint64_t *)((const char *)mh->msg_iov[0].iov_base + 16);
-                uint64_t kw = 0;
-                if (mldr_dump_read_guarded((uintptr_t)kb[0], &kw)) {
-                    int kl = kb[1] > 100 ? 100 : (int)kb[1];
+        if (mldr_trap_log_enabled && mh->msg_iov != NULL && mh->msg_iovlen >= 1) {
+            struct iovec iov;
+            int hd[3];
+
+            if (mldr_copyin(&iov, mh->msg_iov, sizeof(iov)) != 0)
+                return -EFAULT;
+            if (iov.iov_len >= 16) {
+                /* RPC diagnostic: the 16-byte header of a darlingserver call is
+                 * {callnum, pid, tid, arch}; print which call this is. */
+                if (mldr_copyin(hd, iov.iov_base, sizeof(hd)) != 0)
+                    return -EFAULT;
+                {
                     struct mldr_tlb t; t.n = 0;
-                    mldr_tlb_s(&t, "[traplog] kprintf-text tid="); mldr_tlb_d(&t, hd[2]);
-                    mldr_tlb_s(&t, " \"");
-                    mldr_tlb_mem(&t, (const char *)kb[0], kl);
-                    mldr_tlb_s(&t, "\"");
+                    mldr_tlb_s(&t, "[traplog] sendmsg fd="); mldr_tlb_d(&t, (long)a1);
+                    mldr_tlb_s(&t, " callnum="); mldr_tlb_d(&t, hd[0]);
+                    mldr_tlb_s(&t, " pid="); mldr_tlb_d(&t, hd[1]);
+                    mldr_tlb_s(&t, " tid="); mldr_tlb_d(&t, hd[2]);
+                    mldr_tlb_s(&t, " len="); mldr_tlb_d(&t, (long)iov.iov_len);
                     mldr_tlb_emit(&t);
+                }
+                if (hd[0] == 4 && iov.iov_len >= 32) {
+                    /* kprintf: show the text (step 57) */
+                    uint64_t kb[2] = { 0, 0 };
+                    uint64_t kw = 0;
+
+                    if (mldr_copyin(kb, (const char *)iov.iov_base + 16, sizeof(kb)) == 0 &&
+                        mldr_dump_read_guarded((uintptr_t)kb[0], &kw)) {
+                        int kl = kb[1] > 100 ? 100 : (int)kb[1];
+                        struct mldr_tlb t; t.n = 0;
+                        mldr_tlb_s(&t, "[traplog] kprintf-text tid="); mldr_tlb_d(&t, hd[2]);
+                        mldr_tlb_s(&t, " \"");
+                        mldr_tlb_mem(&t, (const char *)kb[0], kl);
+                        mldr_tlb_s(&t, "\"");
+                        mldr_tlb_emit(&t);
+                    }
                 }
             }
         }
-        mldr_cmsg_convert(mh->msg_control, (size_t)mh->msg_controllen, 1);
-        long r = freebsd_raw_syscall(SYS_sendmsg, a1, (long)mh,
+        if (mh->msg_control != NULL && mh->msg_controllen > 0) {
+            ctllen = (size_t)mh->msg_controllen;
+            if (ctllen > sizeof(ctl))
+                return -ENOBUFS;
+            if (mldr_copyin(ctl, mh->msg_control, ctllen) != 0)
+                return -EFAULT;
+            mldr_cmsg_convert(ctl, ctllen, 1);
+            mh->msg_control = ctl;
+            mh->msg_controllen = (socklen_t)ctllen;
+        }
+        return freebsd_raw_syscall(SYS_sendmsg, a1, (long)mh,
             mldr_linux_msg_flags_to_bsd((int)a3), 0, 0, 0);
-        /* sendmsg leaves the control buffer as it was; put the guest's layout back */
-        mldr_cmsg_convert(mh->msg_control, (size_t)mh->msg_controllen, 0);
-        return r;
     }
     case LINUX_SYS_recvmsg: {
-        struct mldr_linux_msghdr *gh = (struct mldr_linux_msghdr *)a2;
+        struct mldr_linux_msghdr gh;
         struct msghdr host_msg, *mh = &host_msg;
         union mldr_host_sockaddr host_name;
 
+        if (mldr_copyin(&gh, (const void *)a2, sizeof(gh)) != 0)
+            return -EFAULT;
         /* the address is received into our own buffer and converted: the host layout differs */
-        if (gh->msg_name != NULL && (int)gh->msg_namelen < 0)
+        if (gh.msg_name != NULL && (int)gh.msg_namelen < 0)
             return -EINVAL;
-        mldr_msghdr_to_host(gh, mh);
+        mldr_msghdr_to_host(&gh, mh);
         mh->msg_name = NULL;
         mh->msg_namelen = 0;
-        if (gh->msg_name != NULL) {
+        if (gh.msg_name != NULL) {
             memset(&host_name, 0, sizeof(host_name));
             mh->msg_name = &host_name;
             mh->msg_namelen = sizeof(host_name.ss);
@@ -4105,7 +4170,11 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             mldr_linux_msg_flags_to_bsd((int)a3), 0, 0, 0);
         if (mldr_trap_log_enabled) {
             if (r >= 8 && mh->msg_iov != NULL && mh->msg_iovlen >= 1) {
-                const int *hd = (const int *)mh->msg_iov[0].iov_base;
+                struct iovec iov;
+                int hd[2] = { 0, 0 };
+
+                if (mldr_copyin(&iov, mh->msg_iov, sizeof(iov)) == 0)
+                    mldr_copyin(hd, iov.iov_base, sizeof(hd));
                 struct mldr_tlb t; t.n = 0;
                 mldr_tlb_s(&t, "[traplog] recvmsg-leave fd="); mldr_tlb_d(&t, (long)a1);
                 mldr_tlb_s(&t, " ret="); mldr_tlb_d(&t, r);
@@ -4173,7 +4242,23 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
                     }
                     outlen = kept;
                 }
-                memcpy(orig_ctl, big_ctl, outlen);
+                if (mldr_copyout(orig_ctl, big_ctl, outlen) != 0) {
+                    /* The descriptors were received from the peer but are not delivered; close
+                     * them, as linux_accept closes the accepted fd when its address copy fails. */
+                    size_t co = 0;
+                    while (co + 16 <= outlen) {
+                        uint64_t clen = *(uint64_t *)(big_ctl + co);
+                        if (clen < 16 || co + clen > outlen)
+                            break;
+                        size_t nfds = (clen - 16) / sizeof(int);
+                        for (size_t k = 0; k < nfds; k++)
+                            freebsd_raw_syscall(SYS_close,
+                                *(int *)(big_ctl + co + 16 + k * sizeof(int)),
+                                0, 0, 0, 0, 0);
+                        co += (clen + 7) & ~(size_t)7;
+                    }
+                    return -EFAULT;
+                }
                 mh->msg_controllen = (socklen_t)outlen;
                 if (mldr_trap_log_enabled && outlen >= 20) {
                     TRAPLOG("[traplog] recvmsg-cmsg controllen=%zu len=%llu level=%d type=%d fd0=%d\n",
@@ -4194,13 +4279,17 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             if (nf & 0x10) lf |= 0x20;
             if (nf & 0x20) lf |= 0x08;
             if (ctrunc)    lf |= 0x08;
-            gh->msg_flags = lf;
-            gh->msg_controllen = (orig_ctl != NULL && orig_ctllen > 0) ? mh->msg_controllen : 0;
-            if (gh->msg_name != NULL) {
-                int name_len = (int)gh->msg_namelen;
-                mldr_sockaddr_to_guest(&host_name, mh->msg_namelen, gh->msg_name, &name_len);
-                gh->msg_namelen = (uint32_t)name_len;
+            gh.msg_flags = lf;
+            gh.msg_controllen = (orig_ctl != NULL && orig_ctllen > 0) ? mh->msg_controllen : 0;
+            if (gh.msg_name != NULL) {
+                int name_len = (int)gh.msg_namelen;
+
+                if (mldr_sockaddr_to_guest(&host_name, mh->msg_namelen, gh.msg_name, &name_len) != 0)
+                    return -EFAULT;
+                gh.msg_namelen = (uint32_t)name_len;
             }
+            if (mldr_copyout((void *)a2, &gh, sizeof(gh)) != 0)
+                return -EFAULT;
         }
 
         return r;
@@ -4269,24 +4358,26 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         int epfd = (int)a1;
         int op = (int)a2;
         int fd = (int)a3;
-        struct linux_epoll_event *ev = (struct linux_epoll_event *)a4;
+        struct linux_epoll_event ev;
 
         if (op == (int)mldr_epoll_op_bit("LINUX_EPOLL_CTL_DEL"))
             return mldr_epoll_drop(epfd, fd);
 
-        if (ev == NULL)
+        if (a4 == 0)
+            return -EFAULT;
+        if (mldr_copyin(&ev, (const void *)a4, sizeof(ev)) != 0)
             return -EFAULT;
 
-        uint32_t want = ev->events & mldr_epoll_bits();
+        uint32_t want = ev.events & mldr_epoll_bits();
         int extra = (int)mldr_epoll_extra(want);
         uint32_t marks = (want & mldr_epoll_bit("LINUX_EPOLLRDHUP")) ? MLDR_EPOLL_RDHUP : 0;
         long r = 0;
 
         mldr_epoll_drop(epfd, fd);
         if (mldr_epoll_filter_set(want, "EVFILT_READ"))
-            r = mldr_epoll_add(epfd, fd, EVFILT_READ, extra, ev->data, marks);
+            r = mldr_epoll_add(epfd, fd, EVFILT_READ, extra, ev.data, marks);
         if (r >= 0 && mldr_epoll_filter_set(want, "EVFILT_WRITE")) {
-            r = mldr_epoll_add(epfd, fd, EVFILT_WRITE, extra, ev->data, marks);
+            r = mldr_epoll_add(epfd, fd, EVFILT_WRITE, extra, ev.data, marks);
             if (r == -EPIPE) {
                 /* Write end of a pipe whose reader is gone: FreeBSD refuses
                  * EVFILT_WRITE with EPIPE, Linux registers it and reports
@@ -4295,7 +4386,7 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
                  * EBADF). EVFILT_READ on that end fires at once with EV_EOF;
                  * epoll_wait reports it as EPOLLOUT|EPOLLERR. */
                 mldr_epoll_drop(epfd, fd);
-                r = mldr_epoll_add(epfd, fd, EVFILT_READ, 0, ev->data, MLDR_EPOLL_DEADPIPE);
+                r = mldr_epoll_add(epfd, fd, EVFILT_READ, 0, ev.data, MLDR_EPOLL_DEADPIPE);
             }
         }
         if (r < 0) {
@@ -4327,7 +4418,7 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         const uint32_t lin_hup   = mldr_epoll_dst("EV_EOF");
 
         int epfd = (int)a1;
-        struct linux_epoll_event *out = (struct linux_epoll_event *)a2;
+        void *out = (void *)a2;
         int maxevents = (int)a3;
         int timeout_ms = (int)a4;
 
@@ -4412,8 +4503,13 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             if (kev[i].flags & EV_ERROR)
                 events |= lin_err;
 
-            out[i].events = events;
-            out[i].data   = (uint64_t)(uintptr_t)kev[i].udata;
+            struct linux_epoll_event e = {
+                .events = events,
+                .data = (uint64_t)(uintptr_t)kev[i].udata
+            };
+
+            if (mldr_copyout((char *)out + i * sizeof(e), &e, sizeof(e)) != 0)
+                return -EFAULT;
         }
 
         return n;
@@ -4503,7 +4599,8 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             int64_t  f_spare[4];
         };
 
-        struct linux_statfs *out = (struct linux_statfs *)a2;
+        void *out = (void *)a2;
+        struct linux_statfs ls;
         if (out == NULL)
             return -EFAULT;
 
@@ -4514,25 +4611,25 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         if (r < 0)
             return r;
 
-        memset(out, 0, sizeof(*out));
+        memset(&ls, 0, sizeof(ls));
         /* f_type is a filesystem magic number on Linux and a small enum on
          * FreeBSD; there is no meaningful mapping, and callers here use it
          * only to special-case particular filesystems. Passing FreeBSD's
          * value through is more honest than inventing a Linux magic. */
-        out->f_type    = (int64_t)nsb.f_type;
-        out->f_bsize   = (int64_t)nsb.f_bsize;
-        out->f_blocks  = nsb.f_blocks;
-        out->f_bfree   = nsb.f_bfree;
-        out->f_bavail  = (uint64_t)nsb.f_bavail;
-        out->f_files   = nsb.f_files;
-        out->f_ffree   = (uint64_t)nsb.f_ffree;
-        out->f_fsid[0] = nsb.f_fsid.val[0];
-        out->f_fsid[1] = nsb.f_fsid.val[1];
-        out->f_namelen = (int64_t)nsb.f_namemax;
-        out->f_frsize  = (int64_t)nsb.f_bsize;
+        ls.f_type    = (int64_t)nsb.f_type;
+        ls.f_bsize   = (int64_t)nsb.f_bsize;
+        ls.f_blocks  = nsb.f_blocks;
+        ls.f_bfree   = nsb.f_bfree;
+        ls.f_bavail  = (uint64_t)nsb.f_bavail;
+        ls.f_files   = nsb.f_files;
+        ls.f_ffree   = (uint64_t)nsb.f_ffree;
+        ls.f_fsid[0] = nsb.f_fsid.val[0];
+        ls.f_fsid[1] = nsb.f_fsid.val[1];
+        ls.f_namelen = (int64_t)nsb.f_namemax;
+        ls.f_frsize  = (int64_t)nsb.f_bsize;
         /* f_flags mount-flag bits differ between the two OSes; leaving it
          * zero says "no special flags" rather than asserting the wrong ones. */
-        return 0;
+        return mldr_copyout(out, &ls, sizeof(ls)) == 0 ? 0 : -EFAULT;
     }
     case LINUX_SYS_timerfd_create:
         /*
@@ -4573,24 +4670,29 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
 
         int fd = (int)a1;
         int flags = (int)a2;
-        const struct linux_itimerspec *nv = (const struct linux_itimerspec *)a3;
-        struct linux_itimerspec *ov = (struct linux_itimerspec *)a4;
+        struct linux_itimerspec nv, zero;
+        void *ov = (void *)a4;
 
         if (!mldr_is_timerfd(fd))
             return -EINVAL;
-        if (nv == NULL)
+        if (a3 == 0)
+            return -EFAULT;
+        if (mldr_copyin(&nv, (const void *)a3, sizeof(nv)) != 0)
             return -EFAULT;
 
         /* Reporting the previous setting would need per-fd bookkeeping this
          * shim does not keep; zero it rather than hand back a stale stack
          * value, and document that old_value always reads as disarmed. */
-        if (ov != NULL)
-            memset(ov, 0, sizeof(*ov));
+        if (ov != NULL) {
+            memset(&zero, 0, sizeof(zero));
+            if (mldr_copyout(ov, &zero, sizeof(zero)) != 0)
+                return -EFAULT;
+        }
 
         struct kevent kev;
 
         /* it_value == 0 disarms the timer, in Linux and here alike. */
-        if (nv->it_value.tv_sec == 0 && nv->it_value.tv_nsec == 0) {
+        if (nv.it_value.tv_sec == 0 && nv.it_value.tv_nsec == 0) {
             EV_SET(&kev, 1, EVFILT_TIMER, EV_DELETE, 0, 0, NULL);
             long r = freebsd_raw_syscall(SYS_kevent, fd, (long)&kev, 1,
                                          0, 0, 0);
@@ -4599,8 +4701,8 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             return r == -ENOENT ? 0 : r;
         }
 
-        int64_t first_ns = (int64_t)nv->it_value.tv_sec * 1000000000LL
-                         + (int64_t)nv->it_value.tv_nsec;
+        int64_t first_ns = (int64_t)nv.it_value.tv_sec * 1000000000LL
+                         + (int64_t)nv.it_value.tv_nsec;
 
         if (flags & LINUX_TFD_TIMER_ABSTIME) {
             /* This sys/event.h has no NOTE_ABSTIME, so an absolute deadline
@@ -4624,8 +4726,8 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         if (first_ns < 1)
             first_ns = 1;
 
-        int64_t interval_ns = (int64_t)nv->it_interval.tv_sec * 1000000000LL
-                            + (int64_t)nv->it_interval.tv_nsec;
+        int64_t interval_ns = (int64_t)nv.it_interval.tv_sec * 1000000000LL
+                            + (int64_t)nv.it_interval.tv_nsec;
 
         if (interval_ns > 0) {
             /*
@@ -4700,17 +4802,19 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         long host_op = mldr_futex_host_op(futex_op);
 
         if (futex_op == lin_wait || futex_op == lin_wait_bitset) {
-            const struct timespec *lin_ts = (const struct timespec *)a4;
+            struct timespec lts;
             struct _umtx_time ut;
             long ut_size = 0;
             void *ut_ptr = NULL;
 
-            if (lin_ts != NULL) {
+            if (a4 != 0) {
+                if (mldr_copyin(&lts, (const void *)a4, sizeof(lts)) != 0)
+                    return -EFAULT;
                 /* Plain FUTEX_WAIT's timeout is relative; FUTEX_WAIT_BITSET's
                  * is absolute. UMTX_ABSTIME carries exactly that distinction,
                  * and getting it backwards would turn a short sleep into one
                  * that either never expires or expires immediately. */
-                ut._timeout = *lin_ts;
+                ut._timeout = lts;
                 ut._flags   = (futex_op == lin_wait_bitset)
                               ? UMTX_ABSTIME : 0;
                 ut._clockid = want_realtime ? CLOCK_REALTIME : CLOCK_MONOTONIC;
@@ -4768,7 +4872,11 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          * is upstream of the trap (overlay fixup / vchroot_expand /
          * per-thread wd), clean bytes mean it is at or below the host
          * call. */
-        const unsigned char *sb = (const unsigned char *)(long)a2;
+        unsigned char sb[4] = { 0, 0, 0, 0 };
+        size_t sbn = (long)a3 > 0 ? ((long)a3 < 4 ? (size_t)a3 : 4) : 0;
+
+        if (a2 != 0 && sbn != 0)
+            mldr_copyin(sb, (const void *)a2, sbn);
         TRAPLOG(
                 "[gsw-bisect] connect fd=%ld len=%ld bytes=%02x %02x %02x %02x\n",
                 (long)a1, (long)a3,
@@ -4794,7 +4902,11 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          * at the host is attributed: the overlay's fixup looks clean on
          * paper (linux_family = 2 for AF_INET), so a run must show what
          * actually arrives. */
-        const unsigned char *sb = (const unsigned char *)(long)a2;
+        unsigned char sb[4] = { 0, 0, 0, 0 };
+        size_t sbn = (long)a3 > 0 ? ((long)a3 < 4 ? (size_t)a3 : 4) : 0;
+
+        if (a2 != 0 && sbn != 0)
+            mldr_copyin(sb, (const void *)a2, sbn);
         TRAPLOG(
                 "[gsw-bisect] bind fd=%ld len=%ld bytes=%02x %02x %02x %02x\n",
                 (long)a1, (long)a3,
@@ -4883,10 +4995,12 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             if (getrlimit(freebsd_resource, &rl) < 0) {
                 return -errno;
             }
-            memcpy((void *)a4, &rl, sizeof(rl));
+            if (mldr_copyout((void *)a4, &rl, sizeof(rl)) != 0)
+                return -EFAULT;
         }
         if (a3 != 0) {
-            memcpy(&rl, (const void *)a3, sizeof(rl));
+            if (mldr_copyin(&rl, (const void *)a3, sizeof(rl)) != 0)
+                return -EFAULT;
             if (setrlimit(freebsd_resource, &rl) < 0) {
                 return -errno;
             }
@@ -4924,7 +5038,8 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         if (r <= 0)
             return r;
 
-        uint8_t *out = (uint8_t *)a2;
+        void *out = (void *)a2;
+        uint8_t e[512];
         size_t in_off = 0, out_off = 0;
         /* getdirentries packs variable-length records (d_reclen), so the
          * last records of a buffer are shorter than sizeof(struct dirent);
@@ -4938,18 +5053,23 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
                 break;
             size_t namelen = nd->d_namlen;
             size_t reclen = (19 + namelen + 1 + 7) & ~(size_t)7;
+            if (reclen > sizeof(e))
+                return -EINVAL;
             if (out_off + reclen > (size_t)a3)
                 break;
-            uint8_t *e = out + out_off;
             uint64_t d_ino = nd->d_fileno;
             int64_t  d_off = nd->d_off;
             uint16_t d_rec = (uint16_t)reclen;
+
+            memset(e, 0, reclen);
             memcpy(e +  0, &d_ino, sizeof(d_ino));
             memcpy(e +  8, &d_off, sizeof(d_off));
             memcpy(e + 16, &d_rec, sizeof(d_rec));
             e[18] = nd->d_type;
             memcpy(e + 19, nd->d_name, namelen);
             e[19 + namelen] = '\0';
+            if (mldr_copyout((uint8_t *)out + out_off, e, reclen) != 0)
+                return -EFAULT;
             out_off += reclen;
             in_off  += nd->d_reclen;
         }
@@ -4964,10 +5084,14 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          * callers use it only as a sharding/affinity hint, so reporting CPU 0
          * / NUMA node 0 is always a correct (if pessimal) answer. The third
          * argument has been ignored by Linux itself since 2.6.24. */
-        if (a1 != 0)
-            *(unsigned int *)a1 = 0;
-        if (a2 != 0)
-            *(unsigned int *)a2 = 0;
+        {
+            unsigned int zero = 0;
+
+            if (a1 != 0 && mldr_copyout((void *)a1, &zero, sizeof(zero)) != 0)
+                return -EFAULT;
+            if (a2 != 0 && mldr_copyout((void *)a2, &zero, sizeof(zero)) != 0)
+                return -EFAULT;
+        }
         return 0;
     case LINUX_SYS_sched_yield:
         /* Linux sched_yield() == FreeBSD sched_yield(2) (syscall 331). */
@@ -4980,10 +5104,10 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          * struct utsname has different field widths, so fill the Linux layout
          * directly. The guest is a Mach-O program that sees Linux only through
          * this bridge, so the strings only need to be plausible and stable. */
-        char *u = (char *)a1;
-        if (u == NULL)
+        char u[6 * 65];
+        if (a1 == 0)
             return -EFAULT;
-        memset(u, 0, 6 * 65);
+        memset(u, 0, sizeof(u));
         strcpy(u + 0 * 65, "Linux");
         char host[64] = "";
         if (gethostname(host, sizeof(host) - 1) == 0)
@@ -4997,7 +5121,7 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         strcpy(u + 4 * 65, "aarch64");
 #endif
         strcpy(u + 5 * 65, "(none)");
-        return 0;
+        return mldr_copyout((void *)a1, u, sizeof(u)) == 0 ? 0 : -EFAULT;
     }
     case LINUX_SYS_prctl: {
         /* Minimal prctl(2). The option is logged under DARLING_TRAP_LOG so
@@ -5024,14 +5148,23 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         case DARLING_PR_PROC:
             return mldr_darling_proc(a2, (int)a3, (uint64_t)a4, (void *)a5, a6);
         case 2:  /* PR_GET_PDEATHSIG: int *arg2 */
-            if (a2 != 0) *(int *)a2 = 0;
+            if (a2 != 0) {
+                int zero = 0;
+
+                if (mldr_copyout((void *)a2, &zero, sizeof(zero)) != 0)
+                    return -EFAULT;
+            }
             return 0;
         case 3:  /* PR_GET_DUMPABLE */
             return 1;
         case 16: /* PR_GET_NAME: char[16] at arg2 */
             if (a2 == 0) return -EFAULT;
-            memset((void *)a2, 0, 16);
-            strcpy((char *)a2, "darling");
+            {
+                char name[16] = "darling";
+
+                if (mldr_copyout((void *)a2, name, sizeof(name)) != 0)
+                    return -EFAULT;
+            }
             return 0;
         case 30: /* PR_GET_TIMERSLACK */
             return 50000;
@@ -5054,8 +5187,15 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          * and Linux signal numbering. */
         long r = freebsd_raw_syscall(SYS_wait4, a1, a2,
                                      mldr_wait_options_to_freebsd(a3, 1), a4, 0, 0);
-        if (r > 0 && a2 != 0)
-            *(int *)a2 = mldr_wait_status_to_linux(*(int *)a2);
+        if (r > 0 && a2 != 0) {
+            int status;
+
+            if (mldr_copyin(&status, (const void *)a2, sizeof(status)) != 0)
+                return -EFAULT;
+            status = mldr_wait_status_to_linux(status);
+            if (mldr_copyout((void *)a2, &status, sizeof(status)) != 0)
+                return -EFAULT;
+        }
         return r;
     }
     case LINUX_SYS_tgkill:
@@ -5129,7 +5269,11 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
                 return freebsd_raw_syscall(SYS_thr_kill2, a1, a3, host_sig, 0, 0, 0);
             return freebsd_raw_syscall(SYS_kill, a1, host_sig, 0, 0, 0, 0);
         }
-    case LINUX_SYS_rt_sigaction:
+    case LINUX_SYS_rt_sigaction: {
+        void *newh = NULL;
+
+        if (a2 != 0)
+            mldr_copyin(&newh, (const void *)a2, sizeof(newh));
         /* Was a passthrough, which cannot work: the two struct sigaction
          * layouts differ (Linux carries sa_restorer and an 8-byte mask,
          * FreeBSD has no restorer and a 16-byte mask), no sa_flags bit value
@@ -5142,7 +5286,6 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          * the caller, so the last owner of the SIGTRAP disposition before
          * the death is on record. */
         if ((int)a1 == 5 /* LINUX_SIGTRAP */) {
-            void *newh = (a2 != NULL) ? *(void **)a2 : (void *)0;
             char cb[256];
             long atid = 0;
             freebsd_raw_syscall(SYS_thr_self, (long)&atid, 0, 0, 0, 0, 0);
@@ -5153,7 +5296,6 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
                 atid, cb, mldr_sat_sigtrap_disposition(), newh);
         }
         {
-            void *newh = (a2 != NULL) ? *(void **)a2 : (void *)0;
             long rr = mldr_sys_rt_sigaction((int)a1, (const void *)a2,
                                             (void *)a3, (size_t)a4);
             /* START_TRACEE_STOP_ARRIVES */
@@ -5177,6 +5319,7 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             }
             return rr;
         }
+    }
     case LINUX_SYS_rt_sigprocmask: {
         /*
          * Passing this through was wrong in two ways at once, and the
@@ -5208,9 +5351,13 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          * per signal rather than copied as a word.
          */
         int linux_how = (int)a1;
-        const uint64_t *lin_set = (const uint64_t *)a2;
-        uint64_t *lin_oldset = (uint64_t *)a3;
+        uint64_t in_set = 0;
+        const uint64_t *lin_set = (a2 != 0) ? &in_set : NULL;
+        void *lin_oldset = (void *)a3;
         int freebsd_how;
+
+        if (lin_set != NULL && mldr_copyin(&in_set, (const void *)a2, sizeof(in_set)) != 0)
+            return -EFAULT;
 
         /* START_SIGPROCMASK_HOW_XLATE */
         {
@@ -5263,7 +5410,8 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
                 if (native > 0 && sigismember(&oset, native))
                     bits |= 1ULL << (linux_signo - 1);
             }
-            *lin_oldset = bits;
+            if (mldr_copyout(lin_oldset, &bits, sizeof(bits)) != 0)
+                return -EFAULT;
         }
 
         return 0;
@@ -5309,14 +5457,16 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             mc->mc_fsbase = a2;
             return 0;
         } else if (a1 == LINUX_ARCH_GET_FS) {
-            *(long *)a2 = mc->mc_fsbase;
-            return 0;
+            long base = (long)mc->mc_fsbase;
+
+            return mldr_copyout((void *)a2, &base, sizeof(base)) == 0 ? 0 : -EFAULT;
         } else if (a1 == LINUX_ARCH_SET_GS) {
             mc->mc_gsbase = a2;
             return 0;
         } else if (a1 == LINUX_ARCH_GET_GS) {
-            *(long *)a2 = mc->mc_gsbase;
-            return 0;
+            long base = (long)mc->mc_gsbase;
+
+            return mldr_copyout((void *)a2, &base, sizeof(base)) == 0 ? 0 : -EFAULT;
         }
         TRAPLOG(
             "[darling-mldr] arch_prctl: unhandled op 0x%lx — ENOSYS\n", a1);
@@ -5570,12 +5720,14 @@ mldr_linux_fcntl(long fd, long cmd, long arg, mcontext_t *mc)
     case F_SETLKW: {
         /* Linux x86-64 struct flock: short type @0, short whence @2, off_t start @8, off_t len @16, int pid @24;
          * type RDLCK/WRLCK/UNLCK = 0/1/2 (host 1/3/2). */
-        unsigned char *lf = (unsigned char *)arg;
+        unsigned char lf[32];
         struct flock hf;
         long r;
         short lt;
 
-        if (lf == NULL)
+        if (arg == 0)
+            return -EFAULT;
+        if (mldr_copyin(lf, (const void *)arg, sizeof(lf)) != 0)
             return -EFAULT;
         /* START_FCNTL_GETLK_PROBE */
         /* FCNTL-GETLK-PROBE: who reaches the GETLK writeback path, and what the
@@ -5666,6 +5818,8 @@ mldr_linux_fcntl(long fd, long cmd, long arg, mcontext_t *mc)
             *(long *)(lf + 8) = hf.l_start;
             *(long *)(lf + 16) = hf.l_len;
             *(int *)(lf + 24) = hf.l_pid;
+            if (mldr_copyout((void *)arg, lf, sizeof(lf)) != 0)
+                return -EFAULT;
         }
         return r;
     }
@@ -5713,14 +5867,14 @@ mldr_wait_begin(struct mldr_wait *w, const long *a)
         if (w->total_ns <= 0)
             w->form = MLDR_TIME_NONE;
     } else if (w->form != MLDR_TIME_NONE) {
-        const long *p = (const long *)a[w->arg];
+        long pair[2];
         long sec, frac;
 
-        if (p == NULL || !mldr_readable8(p) || !mldr_readable8(p + 1)) {
+        if (a[w->arg] == 0 || mldr_copyin(pair, (const void *)a[w->arg], sizeof(pair)) != 0) {
             w->form = MLDR_TIME_NONE;
         } else {
-            sec = p[0];
-            frac = w->form == MLDR_TIME_DARWIN ? (long)(int32_t)p[1] : p[1];
+            sec = pair[0];
+            frac = w->form == MLDR_TIME_DARWIN ? (long)(int32_t)pair[1] : pair[1];
             /* a negative value is refused before any sleep; past 30 years is for ever */
             if (sec < 0 || frac < 0 || sec >= MLDR_NS_PER_SEC || frac >= MLDR_NS_PER_SEC * 1000)
                 w->form = MLDR_TIME_NONE;
@@ -7512,6 +7666,13 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
 {
     ucontext_t *uctx = (ucontext_t *)uctx_void;
     mcontext_t *mc   = &uctx->uc_mcontext;
+
+    /* START_GUEST_COPY_RECOVERY */
+    /* A fault on the guest copy instruction becomes EFAULT for the calling trap;
+     * the guest's own handler never sees it, and nothing else is printed. */
+    if ((signo == SIGSEGV || signo == SIGBUS) && mldr_guest_copy_recover(uctx))
+        return;
+    /* END_GUEST_COPY_RECOVERY */
 
     /* START_SENT_IGNORED */
     /* XNU discards a sent signal which is ignored: nothing has failed and nothing is to

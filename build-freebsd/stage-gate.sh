@@ -612,6 +612,11 @@ host_checks "RPC-REPLY rpc-own-reply-check.sh" "SHARED-MEMORY shared-memory-self
 	"SEND-QUEUE message-selftest/run.sh" "EVENT-LOOP monitor-selftest/run.sh" "BUILD-INPUTS test-build-inputs.sh" \
 	"CPU-TIMES cpu-times-check.sh" "TREE-OWNER tree-owner-test.sh" "FIXED-TMP-NAMES fixed-tmp-names-check.sh"
 # END_SERVER_HOST_CHECKS
+# START_GUEST_COPY_CHECK
+# Host check of mldr's guest copy primitive and its fault recovery (guest-copy-test.sh):
+# no guest, no overlay, one line GUEST-COPY-TEST pass|fail; a failure fails the gate.
+[ "${STAGE_GATE_GUEST_COPY_RUN:-1}" = 1 ] && { _gc=$(sh "$HERE/guest-copy-test.sh" 2>&1 | grep -a '^GUEST-COPY-TEST' | tail -1); echo "${_gc:-GUEST-COPY-TEST fail no-verdict}"; case "$_gc" in "GUEST-COPY-TEST pass"*) ;; *) echo "STAGECHK FAIL guest-copy=FAIL"; stage_fail;; esac; }
+# END_GUEST_COPY_CHECK
 # One tree, one final build, nothing grows: keep-one-check.sh --clean-sockets first removes stale mldr sockets (dead pid, unheld, >5 min; line KEEP-ONE sockets ...), the check itself is read-only.
 # keepone is reported as exactly three outcomes (decision 22.11 19:14; the gate never applies, only --clean-sockets):
 #   pass             KEEP-ONE verdict=pass.

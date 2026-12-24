@@ -837,8 +837,10 @@ mldr_proc_args(int pid, void *buffer, long size)
     return r;
 }
 
+#include "guest_copy.h"
+
 static long
-mldr_darling_proc(long what, int pid, uint64_t arg, void *buffer, long size)
+mldr_darling_proc_host(long what, int pid, uint64_t arg, void *buffer, long size)
 {
     if (what == DARLING_PROC_PROBE)
         return 0;
@@ -932,6 +934,40 @@ mldr_darling_proc(long what, int pid, uint64_t arg, void *buffer, long size)
         break;
     }
     return r < 0 ? r : need;
+}
+
+static long
+mldr_darling_proc(long what, int pid, uint64_t arg, void *buffer, long size)
+{
+    if (buffer == NULL || size <= 0)
+        return mldr_darling_proc_host(what, pid, arg, buffer, size);
+    size_t room = (size_t)size > (8u << 20) ? (8u << 20) : (size_t)size;
+    long map = mldr_proc_map(room);
+
+    if (map < 0)
+        return map;
+    long r = mldr_darling_proc_host(what, pid, arg, (void *)map, (long)room);
+
+    /* The host return is overloaded: a byte count for the calls that fill the buffer, a record
+     * count for PIDS, a descriptor for SIGWATCH, or a negative errno. Copy the bytes the call
+     * actually wrote; SIGWATCH returns its kqueue descriptor and fills no buffer. */
+    size_t copy_len = 0;
+    if (r > 0) {
+        if (what == DARLING_PROC_PIDS) {
+            /* mldr_proc_pids returns the number of records, not bytes */
+            copy_len = (size_t)r * sizeof(struct mldr_proc_id);
+            if (copy_len > room)
+                copy_len = room;
+        } else if (what != DARLING_PROC_SIGWATCH) {
+            copy_len = (size_t)r;
+        }
+    }
+
+    if (copy_len > 0 && copy_len <= room &&
+        mldr_copyout(buffer, (const void *)map, copy_len) != 0)
+        r = -EFAULT;
+    mldr_proc_unmap((const void *)map, room);
+    return r;
 }
 
 /* PR_SET_NAME: the name THREADINFO reports */

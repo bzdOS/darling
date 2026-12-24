@@ -20,6 +20,7 @@
 #include "linux_siginfo.h"
 #include "linux_ucontext.h"
 #include "trap_log.h"
+#include "guest_copy.h"
 
 #include <signal.h>
 #include <sys/syscall.h>
@@ -785,10 +786,14 @@ mldr_sys_rt_sigaction(int linux_signo, const void *act, void *oldact,
     if (slot < 0)
         return -EINVAL;
 
+    struct linux_sigaction_wire in, out;
     const struct linux_sigaction_wire *wire_act =
-        (const struct linux_sigaction_wire *)act;
+        (act != NULL) ? &in : NULL;
     struct linux_sigaction_wire *wire_old =
-        (struct linux_sigaction_wire *)oldact;
+        (oldact != NULL) ? &out : NULL;
+
+    if (act != NULL && mldr_copyin(&in, act, sizeof(in)) != 0)
+        return -EFAULT;
 
     /* START_INHERITED_HOLD */
     /* The first to put a handler over a signal the image was born ignoring is
@@ -831,7 +836,7 @@ mldr_sys_rt_sigaction(int linux_signo, const void *act, void *oldact,
             ent->wire = *wire_act;
             ent->valid = true;
         }
-        return 0;
+        return (oldact != NULL) ? mldr_copyout(oldact, &out, sizeof(out)) == 0 ? 0 : -EFAULT : 0;
     }
 
     struct sigaction native_new, native_old;
@@ -916,6 +921,8 @@ mldr_sys_rt_sigaction(int linux_signo, const void *act, void *oldact,
          * no restorer to speak of on the Linux side either). */
         struct sat_registry_entry *ent = &sat_registry[slot];
         wire_old->sa_restorer = ent->valid ? ent->wire.sa_restorer : NULL;
+        if (mldr_copyout(oldact, &out, sizeof(out)) != 0)
+            return -EFAULT;
     }
 
     return 0;

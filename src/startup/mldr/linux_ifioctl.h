@@ -14,6 +14,8 @@
 #ifndef LINUX_IFIOCTL_H
 #define LINUX_IFIOCTL_H
 
+#include "guest_copy.h"
+
 /* START_IF_IOCTL_XLATE
  * contract: every Linux and host interface-ioctl number, the ifreq size and
  * AF_INET come from the const-schema table mldr_xlate_if_ioctl (one schema,
@@ -68,35 +70,49 @@ static void lif_sockaddr_to_linux(unsigned char *dst /* 16 bytes */, const unsig
 
 static long linux_if_ioctl(long fd, unsigned long cmd, long arg)
 {
-    unsigned char *lreq = (unsigned char *)arg;
+    unsigned char lreq[40];
     unsigned long hcmd = lif_host_cmd(cmd);
     int ifreq_size = (int)lif_value("LIF_IFREQ_SIZE");
     int af_inet = (int)lif_value("LIF_AF_INET");
 
     if (hcmd == lif_value("LIF_H_SIOCGIFCONF")) {
-        struct { int len; int pad; unsigned char *buf; } *lc = (void *)arg;
+        struct { int len; int pad; unsigned char *buf; } lc;
         char hbuf[4096];
+        unsigned char obuf[4096];
         struct lif_host_ifconf hc = { (int)sizeof(hbuf), 0, hbuf };
-        long r = freebsd_raw_syscall(SYS_ioctl, fd, hcmd, (long)&hc, 0, 0, 0);
+        long r;
+
+        if (mldr_copyin(&lc, (const void *)arg, sizeof(lc)) != 0)
+            return -EFAULT;
+        r = freebsd_raw_syscall(SYS_ioctl, fd, hcmd, (long)&hc, 0, 0, 0);
         if (r < 0)
             return r;
         int off = 0, out = 0;
         while (off + (int)sizeof(struct lif_host_ifreq) <= hc.len) {
             struct lif_host_ifreq *h = (struct lif_host_ifreq *)(hbuf + off);
             int salen = h->sa_len > 16 ? h->sa_len : 16;
+
             off += 16 + salen;
             if (h->sa_family != af_inet)
                 continue;
-            if (out + ifreq_size > lc->len)
+            if (out + ifreq_size > lc.len || out + ifreq_size > (int)sizeof(obuf))
                 break;
-            lif_zero(lc->buf + out, ifreq_size);
-            lif_copy(lc->buf + out, h->name, 16);
-            lif_sockaddr_to_linux(lc->buf + out + 16, &h->sa_family, h->sa_data);
+            lif_zero(obuf + out, ifreq_size);
+            lif_copy(obuf + out, h->name, 16);
+            lif_sockaddr_to_linux(obuf + out + 16, &h->sa_family, h->sa_data);
             out += ifreq_size;
         }
-        lc->len = out;
+        if (out > 0 && mldr_copyout(lc.buf, obuf, (size_t)out) != 0)
+            return -EFAULT;
+        lc.len = out;
+        if (mldr_copyout((void *)arg, &lc, sizeof(lc)) != 0)
+            return -EFAULT;
         return 0;
     }
+    if (arg == 0)
+        return -EFAULT;
+    if (mldr_copyin(lreq, (const void *)arg, sizeof(lreq)) != 0)
+        return -EFAULT;
     struct lif_host_ifreq h;
     lif_zero(&h, sizeof h);
     lif_copy(h.name, lreq, 16);
@@ -106,7 +122,7 @@ static long linux_if_ioctl(long fd, unsigned long cmd, long arg)
             return r;
         lif_zero(lreq + 16, 24);
         lreq[16] = h.sa_len; lreq[17] = h.sa_family; /* ifr_flags (short, host) */
-        return 0;
+        return mldr_copyout((void *)arg, lreq, sizeof(lreq)) == 0 ? 0 : -EFAULT;
     }
     if (hcmd == lif_value("LIF_H_SIOCGHWADDR")) {
         long r = freebsd_raw_syscall(SYS_ioctl, fd, hcmd, (long)&h, 0, 0, 0);
@@ -114,7 +130,7 @@ static long linux_if_ioctl(long fd, unsigned long cmd, long arg)
         lreq[16] = 1; /* ARPHRD_ETHER */
         if (r >= 0)
             lif_copy(lreq + 18, h.sa_data, 6);
-        return 0; /* an interface without a link address (loopback) reports zeros */
+        return mldr_copyout((void *)arg, lreq, sizeof(lreq)) == 0 ? 0 : -EFAULT;
     }
     unsigned long hcmd_addr = lif_value("LIF_H_SIOCGIFADDR");
     unsigned long hcmd_netmask = lif_value("LIF_H_SIOCGIFNETMASK");
@@ -125,13 +141,13 @@ static long linux_if_ioctl(long fd, unsigned long cmd, long arg)
         if (hcmd == hcmd_brdaddr) { /* no broadcast address (loopback, point to point) */
             lif_zero(lreq + 16, 24);
             lreq[16] = af_inet;
-            return 0;
-        }
-        return r;
+        } else
+            return r;
+    } else {
+        lif_zero(lreq + 16, 24);
+        lif_sockaddr_to_linux(lreq + 16, &h.sa_family, h.sa_data);
     }
-    lif_zero(lreq + 16, 24);
-    lif_sockaddr_to_linux(lreq + 16, &h.sa_family, h.sa_data);
-    return 0;
+    return mldr_copyout((void *)arg, lreq, sizeof(lreq)) == 0 ? 0 : -EFAULT;
 }
 /* END_IF_IOCTL_XLATE */
 #endif

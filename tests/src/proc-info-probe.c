@@ -7,6 +7,7 @@
  *   zombie  an exited child stays listed until it is waited for, then nothing answers for it
  *
  * Output: PIPROBE-F lines for checks which failed, then  PROBE-OK proc-info-probe ...  or  PROBE-FAIL ...  */
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libproc.h>
@@ -318,6 +319,62 @@ static void check_invisible(pid_t pid)
 }
 /* END_SYSCTL */
 
+/* START_PIDS_LIST */
+#define DARLING_PR_PROC   0x44505243
+#define DARLING_PROC_PIDS 0x101
+#define LINUX_SYS_prctl   157
+
+/* matches the loader's struct mldr_proc_id / darling_proc_id layout: five int32 */
+struct pids_id {
+	int32_t pid, ppid, pgid, sid, zombie;
+};
+
+/* DARLING_PROC_PIDS lists every process of this uid as pids_id records. The no-buffer call only
+ * counts them; a zeroed buffer larger than the count makes a short copy visible as zero records. */
+static void check_pids_list(pid_t self_pid, pid_t child_pid)
+{
+	/* the loader translates only the raw call of libsystem_kernel, not a syscall instruction of this file */
+	int (*linux_call)(int, long, long, long, long, long, long);
+	*(void **)&linux_call = dlsym(RTLD_DEFAULT, "__linux_syscall");
+	CHECK("pids-raw-call", linux_call != NULL);
+	if (linux_call == NULL)
+		return;
+
+	long n = linux_call(LINUX_SYS_prctl, DARLING_PR_PROC, DARLING_PROC_PIDS,
+	    0, 0, 0, 0);
+	CHECK("pids-count", n > 0);
+	if (n <= 0)
+		return;
+
+	long cap = n + 64;
+	struct pids_id *ids = calloc((size_t)cap, sizeof(*ids));
+	CHECK("pids-alloc", ids != NULL);
+	if (ids == NULL)
+		return;
+
+	long r = linux_call(LINUX_SYS_prctl, DARLING_PR_PROC, DARLING_PROC_PIDS,
+	    0, 0, (long)ids, cap * (long)sizeof(*ids));
+	CHECK("pids-return", r > 0 && r <= cap);
+
+	long got = r > 0 ? r : 0;
+	int zero = 0, have_self = 0, have_child = 0;
+	for (long i = 0; i < got; i++) {
+		if (ids[i].pid == 0)
+			zero++;
+		if (ids[i].pid == self_pid)
+			have_self = 1;
+		if (ids[i].pid == child_pid)
+			have_child = 1;
+	}
+	printf("PIPROBE-T pids-list count=%ld zero=%d self=%d child=%d\n",
+	    got, zero, have_self, have_child);
+	CHECK("pids-records-nonzero", zero == 0);
+	CHECK("pids-has-self", have_self);
+	CHECK("pids-has-child", have_child);
+	free(ids);
+}
+/* END_PIDS_LIST */
+
 int main(int argc, char **argv)
 {
 	char exe[MAXPATHLEN];
@@ -395,6 +452,7 @@ int main(int argc, char **argv)
 	check_list("list-all", KERN_PROC_ALL, 0, wanted, 2, unwanted, 2);
 	check_list("list-uid", KERN_PROC_UID, getuid(), wanted, 2, unwanted, 2);
 	check_list("list-pgrp", KERN_PROC_PGRP, getpgrp(), wanted, 2, unwanted, 2);
+	check_pids_list(self.pid, child);
 	check_invisible(1);
 	check_invisible(outsider);
 	/* END_RUN */

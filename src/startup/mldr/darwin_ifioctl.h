@@ -20,6 +20,7 @@
 #include <net/if_var.h>
 #include <netinet/in.h>
 #include <netinet6/in6_var.h>
+#include "guest_copy.h"
 
 /* START_DARWIN_IN6_LAYOUT
  * contract: what the translation below relies on. Darwin's struct ifreq and struct in6_ifreq have the host's
@@ -56,9 +57,12 @@ dif_calendar_time(time_t t, time_t boot)
  *          success.
  */
 static long
-dif_in6_query(long fd, uint32_t cmd, struct in6_ifreq *guest)
+dif_in6_query(long fd, uint32_t cmd, void *guest)
 {
-    struct in6_ifreq req = *guest;
+    struct in6_ifreq req;
+
+    if (mldr_copyin(&req, guest, sizeof(req)) != 0)
+        return -EFAULT;
 
     if (req.ifr_ifru.ifru_addr.sin6_family == DARLING_AF_INET6)
         req.ifr_ifru.ifru_addr.sin6_family = AF_INET6;
@@ -80,26 +84,30 @@ dif_in6_query(long fd, uint32_t cmd, struct in6_ifreq *guest)
         /* the address, destination or prefix mask the host answered with */
         req.ifr_ifru.ifru_addr.sin6_family = DARLING_AF_INET6;
     }
-    *guest = req;
-    return 0;
+    return mldr_copyout(guest, &req, sizeof(req)) == 0 ? 0 : -EFAULT;
 }
 /* END_DIF_IN6_QUERY */
 
 /* purpose: the per-interface IPv6 counters, each in Darwin's place. The ones the host does not keep read 0. */
 static long
-dif_in6_ifstat(long fd, uint32_t cmd, struct in6_ifreq *guest)
+dif_in6_ifstat(long fd, uint32_t cmd, void *guest)
 {
-    long r = freebsd_raw_syscall(SYS_ioctl, fd, (long)cmd, (long)guest, 0, 0, 0);
+    struct in6_ifreq req;
+    long r;
+
+    if (mldr_copyin(&req, guest, sizeof(req)) != 0)
+        return -EFAULT;
+    r = freebsd_raw_syscall(SYS_ioctl, fd, (long)cmd, (long)&req, 0, 0, 0);
     if (r < 0)
         return r;
 
-    uint64_t *counter = (uint64_t *)(void *)&guest->ifr_ifru;
+    uint64_t *counter = (uint64_t *)(void *)&req.ifr_ifru;
     for (int i = HOST_IN6_IFSTAT_COUNTERS; i > DARWIN_IN6_IFSTAT_ATMFRAG; i--)
         counter[i] = counter[i - 1];
     counter[DARWIN_IN6_IFSTAT_ATMFRAG] = 0;
     for (int i = HOST_IN6_IFSTAT_COUNTERS + 1; i < DARWIN_IN6_IFSTAT_COUNTERS; i++)
         counter[i] = 0;
-    return 0;
+    return mldr_copyout(guest, &req, sizeof(req)) == 0 ? 0 : -EFAULT;
 }
 
 /* START_MLDR_DARWIN_IF_IOCTL
@@ -115,10 +123,10 @@ mldr_darwin_if_ioctl(long fd, uint32_t cmd, long arg, long *result)
     case (uint32_t)SIOCGIFNETMASK_IN6:
     case (uint32_t)SIOCGIFAFLAG_IN6:
     case (uint32_t)SIOCGIFALIFETIME_IN6:
-        *result = dif_in6_query(fd, cmd, (struct in6_ifreq *)arg);
+        *result = dif_in6_query(fd, cmd, (void *)arg);
         return 1;
     case (uint32_t)SIOCGIFSTAT_IN6:
-        *result = dif_in6_ifstat(fd, cmd, (struct in6_ifreq *)arg);
+        *result = dif_in6_ifstat(fd, cmd, (void *)arg);
         return 1;
     /* Darwin's command -> what the host does under the same number. Nothing on the host answers the Darwin one. */
     case (uint32_t)_IOWR('i', 38, struct ifreq):  /* SIOCAUTOADDR     -> SIOCGIFMAC */

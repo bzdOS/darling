@@ -79,17 +79,7 @@
 #define LINUX_SYS_inotify_init1     294
 
 /* START_GUEST_SIGSET */
-/* Non-zero if the 8 bytes at p can be read. sigprocmask copies 16 bytes in before it rejects
- * how = 0, so it answers without side effects. */
-static int
-mldr_readable8(const void *p)
-{
-    uintptr_t a = (uintptr_t)p;
-
-    if ((a & 0xfff) > 0xff0 && (a & 0xfff) <= 0xff8)
-        a = (a & ~(uintptr_t)0xfff) + 0xff0;
-    return freebsd_raw_syscall(SYS_sigprocmask, 0, (long)a, 0, 0, 0, 0) != -EFAULT;
-}
+#include "guest_copy.h"
 
 static void
 mldr_sigset_to_host(uint64_t bits, sigset_t *host)
@@ -161,17 +151,18 @@ linux_pselect6(long nfds, long rd, long wr, long ex, long ts, const uint64_t *da
 {
     const uint64_t *ss = NULL;
     sigset_t mask;
+    uint64_t pair[2], bits;
 
     if (data != NULL) {
-        if (!mldr_readable8(data) || !mldr_readable8(data + 1))
+        if (mldr_copyin(pair, data, sizeof(pair)) != 0)
             return -EFAULT;
-        ss = (const uint64_t *)(uintptr_t)data[0];
+        ss = (const uint64_t *)(uintptr_t)pair[0];
         if (ss != NULL) {
-            if (data[1] != sizeof(*ss))
+            if (pair[1] != sizeof(bits))
                 return -EINVAL;
-            if (!mldr_readable8(ss))
+            if (mldr_copyin(&bits, ss, sizeof(bits)) != 0)
                 return -EFAULT;
-            mldr_guest_wait_mask(*ss, &mask);
+            mldr_guest_wait_mask(bits, &mask);
         }
     }
     return freebsd_raw_syscall(SYS_pselect, nfds, rd, wr, ex, ts, ss != NULL ? (long)&mask : 0);
@@ -181,11 +172,14 @@ static long
 linux_ppoll(long fds, long nfds, long ts, const uint64_t *set, size_t size)
 {
     sigset_t mask;
+    uint64_t bits;
 
     if (set != NULL) {
-        if (size != sizeof(*set))
+        if (size != sizeof(bits))
             return -EINVAL;
-        mldr_guest_wait_mask(*set, &mask);
+        if (mldr_copyin(&bits, set, sizeof(bits)) != 0)
+            return -EFAULT;
+        mldr_guest_wait_mask(bits, &mask);
     }
     return freebsd_raw_syscall(SYS_ppoll, fds, nfds, ts, set != NULL ? (long)&mask : 0, 0, 0);
 }
@@ -207,12 +201,15 @@ static long
 linux_rt_sigsuspend(const uint64_t *set, size_t size)
 {
     sigset_t mask;
+    uint64_t bits;
 
-    if (size != sizeof(*set))
+    if (size != sizeof(bits))
         return -EINVAL;
     if (set == NULL)
         return -EFAULT;
-    mldr_guest_wait_mask(*set, &mask);
+    if (mldr_copyin(&bits, set, sizeof(bits)) != 0)
+        return -EFAULT;
+    mldr_guest_wait_mask(bits, &mask);
     return freebsd_raw_syscall(SYS_sigsuspend, (long)&mask, 0, 0, 0, 0, 0);
 }
 
@@ -222,14 +219,18 @@ linux_rt_sigtimedwait(const uint64_t *set, struct linux_siginfo_compat *info, lo
 {
     sigset_t host;
     siginfo_t si;
+    struct linux_siginfo_compat li;
+    uint64_t bits;
     long r;
     int guest;
 
-    if (size != sizeof(*set))
+    if (size != sizeof(bits))
         return -EINVAL;
     if (set == NULL)
         return -EFAULT;
-    mldr_sigset_to_host(*set, &host);
+    if (mldr_copyin(&bits, set, sizeof(bits)) != 0)
+        return -EFAULT;
+    mldr_sigset_to_host(bits, &host);
     sigdelset(&host, SIGILL);
     sigdelset(&host, SIGSYS);
     memset(&si, 0, sizeof(si));
@@ -240,7 +241,9 @@ linux_rt_sigtimedwait(const uint64_t *set, struct linux_siginfo_compat *info, lo
     if (guest < 0)
         guest = (int)r;
     if (info != NULL) {
-        mldr_siginfo_freebsd_to_linux(&si, guest, info);
+        mldr_siginfo_freebsd_to_linux(&si, guest, &li);
+        if (mldr_copyout(info, &li, sizeof(li)) != 0)
+            return -EFAULT;
     }
     return guest;
 }
@@ -252,7 +255,7 @@ linux_rt_sigpending(uint64_t *set, size_t size)
     uint64_t bits;
     long r;
 
-    if (size > sizeof(*set))
+    if (size > sizeof(bits))
         return -EINVAL;
     if (set == NULL)
         return -EFAULT;
@@ -261,7 +264,8 @@ linux_rt_sigpending(uint64_t *set, size_t size)
     if (r < 0)
         return r;
     bits = mldr_sigset_to_guest(&host);
-    memcpy(set, &bits, size);
+    if (mldr_copyout(set, &bits, size) != 0)
+        return -EFAULT;
     return 0;
 }
 
@@ -272,6 +276,7 @@ linux_waitid(int idtype, long id, struct linux_siginfo_compat *info, long option
 {
     int host = 0, type;
     siginfo_t si;
+    struct linux_siginfo_compat li;
     long r;
 
     if ((options & ~(long)(1 | 2 | 4 | 8 | 0x1000000)) != 0 || (options & (2 | 4 | 8)) == 0)
@@ -308,9 +313,11 @@ linux_waitid(int idtype, long id, struct linux_siginfo_compat *info, long option
     if (r < 0)
         return r;
     if (info != NULL) {
-        memset(info, 0, sizeof(*info));
+        memset(&li, 0, sizeof(li));
         if (r > 0)
-            mldr_siginfo_freebsd_to_linux(&si, bsdos_signo_host_to_guest(SIGCHLD), info);
+            mldr_siginfo_freebsd_to_linux(&si, bsdos_signo_host_to_guest(SIGCHLD), &li);
+        if (mldr_copyout(info, &li, sizeof(li)) != 0)
+            return -EFAULT;
     }
     return 0;
 }
@@ -373,30 +380,38 @@ union mldr_host_sockaddr {
 
 /* A host address into a guest buffer as Linux does it: converted in a buffer of our own, no more than the caller
  * asked for is written, the full length is reported. */
-static void
+static int
 mldr_sockaddr_to_guest(union mldr_host_sockaddr *k, socklen_t klen, void *uaddr, int *ulen)
 {
-    socklen_t cap = (socklen_t)*ulen;
+    socklen_t cap;
 
+    if (mldr_copyin(&cap, ulen, sizeof(cap)) != 0)
+        return -EFAULT;
     if (klen > sizeof(k->ss))
         klen = sizeof(k->ss);
     klen = mldr_sockaddr_freebsd_to_linux(k->b, klen);
     if (cap > klen)
         cap = klen;
     if (cap != 0 && uaddr != NULL)
-        memcpy(uaddr, k->b, cap);
-    *ulen = (int)klen;
+        if (mldr_copyout(uaddr, k->b, cap) != 0)
+            return -EFAULT;
+    cap = klen;
+    return mldr_copyout(ulen, &cap, sizeof(cap));
 }
 
 /* what Linux asks of an address buffer, checked before the host call takes a connection or a datagram */
 static long
 mldr_sockaddr_check(const void *uaddr, const int *ulen)
 {
+    int cap;
+
     if (ulen == NULL)
         return -EFAULT;
-    if (*ulen < 0)
+    if (mldr_copyin(&cap, ulen, sizeof(cap)) != 0)
+        return -EFAULT;
+    if (cap < 0)
         return -EINVAL;
-    if (*ulen != 0 && uaddr == NULL)
+    if (cap != 0 && uaddr == NULL)
         return -EFAULT;
     return 0;
 }
@@ -415,8 +430,7 @@ linux_getname(long nr, long fd, void *uaddr, int *ulen)
     r = freebsd_raw_syscall(nr, fd, (long)&k, (long)&klen, 0, 0, 0);
     if (r < 0)
         return r;
-    mldr_sockaddr_to_guest(&k, klen, uaddr, ulen);
-    return 0;
+    return mldr_sockaddr_to_guest(&k, klen, uaddr, ulen);
 }
 
 static long
@@ -434,8 +448,12 @@ linux_accept(long fd, void *uaddr, int *ulen)
         return r;
     memset(&k, 0, sizeof(k));
     r = freebsd_raw_syscall(SYS_accept, fd, (long)&k, (long)&klen, 0, 0, 0);
-    if (r >= 0)
-        mldr_sockaddr_to_guest(&k, klen, uaddr, ulen);
+    if (r < 0)
+        return r;
+    if (mldr_sockaddr_to_guest(&k, klen, uaddr, ulen) != 0) {
+        close((int)r);
+        return -EFAULT;
+    }
     return r;
 }
 
@@ -454,8 +472,10 @@ linux_recvfrom(long fd, long buf, long len, long flags, void *uaddr, int *ulen)
         return r;
     memset(&k, 0, sizeof(k));
     r = freebsd_raw_syscall(SYS_recvfrom, fd, buf, len, flags, (long)&k, (long)&klen);
-    if (r >= 0)
-        mldr_sockaddr_to_guest(&k, klen, uaddr, ulen);
+    if (r < 0)
+        return r;
+    if (mldr_sockaddr_to_guest(&k, klen, uaddr, ulen) != 0)
+        return -EFAULT;
     return r;
 }
 
@@ -521,7 +541,7 @@ linux_peercred(long fd, void *val, socklen_t *len)
     struct { int32_t pid; uint32_t uid, gid; } cred;
     union mldr_host_sockaddr name;
     struct xucred xu;
-    socklen_t namelen = sizeof(name.ss), xulen = sizeof(xu);
+    socklen_t namelen = sizeof(name.ss), xulen = sizeof(xu), cap;
     long r;
 
     memset(&name, 0, sizeof(name));
@@ -535,13 +555,16 @@ linux_peercred(long fd, void *val, socklen_t *len)
         return r;
     if (val == NULL || len == NULL)
         return -EFAULT;
+    if (mldr_copyin(&cap, len, sizeof(cap)) != 0)
+        return -EFAULT;
     cred.pid = xu.cr_pid;
     cred.uid = xu.cr_uid;
     cred.gid = xu.cr_groups[0];
-    if (*len > sizeof(cred))
-        *len = sizeof(cred);
-    memcpy(val, &cred, *len);
-    return 0;
+    if (cap > sizeof(cred))
+        cap = sizeof(cred);
+    if (mldr_copyout(val, &cred, cap) != 0)
+        return -EFAULT;
+    return mldr_copyout(len, &cap, sizeof(cap));
 }
 
 static long
@@ -555,9 +578,22 @@ linux_getsockopt(long fd, long level, long opt, long val, long len)
     if (r < 0)
         return r;
     r = freebsd_raw_syscall(SYS_getsockopt, fd, level, opt, val, len, 0);
-    if (r >= 0 && level == SOL_SOCKET && opt == SO_ERROR && val != 0 && len != 0
-        && *(const socklen_t *)len >= sizeof(int) && *(const int *)val > 0)
-        *(int *)val = bsdos_errno_host_to_guest(*(const int *)val);
+    if (r >= 0 && level == SOL_SOCKET && opt == SO_ERROR && val != 0 && len != 0) {
+        socklen_t cap;
+        int err;
+
+        if (mldr_copyin(&cap, (const void *)len, sizeof(cap)) != 0)
+            return -EFAULT;
+        if (cap >= sizeof(err)) {
+            if (mldr_copyin(&err, (const void *)val, sizeof(err)) != 0)
+                return -EFAULT;
+            if (err > 0) {
+                err = bsdos_errno_host_to_guest(err);
+                if (mldr_copyout((void *)val, &err, sizeof(err)) != 0)
+                    return -EFAULT;
+            }
+        }
+    }
     return r;
 }
 /* END_SOCKET_CALLS */
@@ -568,14 +604,25 @@ linux_getsockopt(long fd, long level, long opt, long val, long len)
 static long
 linux_mincore(long addr, size_t len, unsigned char *vec)
 {
+    size_t pages = (len + 4095) / 4096, off = 0;
+    unsigned char chunk[1024];
     long r;
 
     if ((addr & 4095) != 0)
         return -EINVAL;
     r = freebsd_raw_syscall(SYS_mincore, addr, (long)len, (long)vec, 0, 0, 0);
     if (r == 0) {
-        for (size_t i = 0; i < (len + 4095) / 4096; i++)
-            vec[i] &= 1;
+        while (off < pages) {
+            size_t n = pages - off < sizeof(chunk) ? pages - off : sizeof(chunk);
+
+            if (mldr_copyin(chunk, vec + off, n) != 0)
+                return -EFAULT;
+            for (size_t i = 0; i < n; i++)
+                chunk[i] &= 1;
+            if (mldr_copyout(vec + off, chunk, n) != 0)
+                return -EFAULT;
+            off += n;
+        }
     }
     return r;
 }
@@ -679,8 +726,10 @@ linux_self_link(const char *path, char *buf, long size, long *result)
         length = strlen(target);
         if (length > (size_t)size)
             length = (size_t)size;
-        memcpy(buf, target, length);
-        r = (long)length;
+        if (mldr_copyout(buf, target, length) != 0)
+            r = -EFAULT;
+        else
+            r = (long)length;
     }
     *result = r;
     return true;
@@ -717,8 +766,9 @@ linux_utimensat(long dfd, long path, const struct timespec *uts, long flags)
     if ((flags & ~0x100L /* Linux AT_SYMLINK_NOFOLLOW */) != 0)
         return -EINVAL;
     if (uts != NULL) {
+        if (mldr_copyin(ts, uts, sizeof(ts)) != 0)
+            return -EFAULT;
         for (int i = 0; i < 2; i++) {
-            ts[i] = uts[i];
             if (ts[i].tv_nsec == (1L << 30) - 1)
                 ts[i].tv_nsec = UTIME_NOW;
             else if (ts[i].tv_nsec == (1L << 30) - 2)
@@ -784,12 +834,22 @@ linux_listxattr(long nr, long target, char *list, size_t size)
         return -ERANGE;
     got = freebsd_raw_syscall(nr, target, EXTATTR_NAMESPACE_USER, (long)list, (long)size, 0, 0);
     while (off < got) {
-        long n = (unsigned char)list[off];
+        unsigned char n;
+        char name[256];
+        char zero = '\0';
 
+        if (mldr_copyin(&n, list + off, 1) != 0)
+            return -EFAULT;
         if (off + 1 + n > got)
             return -ERANGE;
-        memmove(list + off, list + off + 1, (size_t)n);
-        list[off + n] = '\0';
+        if (n != 0) {
+            if (mldr_copyin(name, list + off + 1, n) != 0)
+                return -EFAULT;
+            if (mldr_copyout(list + off, name, n) != 0)
+                return -EFAULT;
+        }
+        if (mldr_copyout(list + off + n, &zero, 1) != 0)
+            return -EFAULT;
         off += n + 1;
     }
     return got;
