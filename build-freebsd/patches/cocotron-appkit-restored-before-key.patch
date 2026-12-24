@@ -1,0 +1,17 @@
+diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -2667,9 +2667,12 @@
+ }
+ 
+ - (void) makeKeyAndOrderFront: (id) sender {
+-    if ([self isMiniaturized]) {
++    // START_NSWINDOW_MINIATURIZE_NOTES
++    // the window system may have shown it again already, with nobody told: that comes before key and main
++    if ([self isMiniaturized] || _announcedMiniaturized) {
+         [self deminiaturize: sender];
+     }
++    // END_NSWINDOW_MINIATURIZE_NOTES
+ 
+     // Order window before making it key, per docs and behavior/
+ 

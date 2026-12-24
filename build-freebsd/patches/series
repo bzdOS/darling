@@ -983,3 +983,6 @@ xnu xnu-emulation-csops.patch
 # xnu-emulation-spawn-new-program.patch: posix_spawn returns when the child is the new program; the path and the
 # signature of the child could be those of the caller for a moment. Checked by proc-info-probe and csops-signature-probe.
 xnu xnu-emulation-spawn-new-program.patch
+# cocotron-appkit-restored-before-key.patch: a miniaturized window that the compositor showed again meanwhile is said to be
+# restored before it becomes key and main. Checked by appkit-window-notes-probe.
+cocotron cocotron-appkit-restored-before-key.patch
