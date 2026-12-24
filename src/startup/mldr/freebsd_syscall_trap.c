@@ -404,16 +404,76 @@ struct mldr_sigstk_hdr {
     volatile uint32_t sig_server;  /* the server's stop and call requests delivered to it */
 };
 
+#define MLDR_SIGSTK_TOTAL    (2 * MLDR_SIGSTK_PAGE + SIGSYS_ALTSTACK_SIZE)
+
 static struct mldr_sigstk_hdr *
 mldr_cur_hdr(void)
 {
     stack_t cur;
-    if (sigaltstack(NULL, &cur) < 0 || cur.ss_sp == NULL)
+    /* after SS_DISABLE FreeBSD still reports the old ss_sp, and what was there is unmapped */
+    if (sigaltstack(NULL, &cur) < 0 || cur.ss_sp == NULL || (cur.ss_flags & SS_DISABLE))
         return NULL;
     struct mldr_sigstk_hdr *h =
         (struct mldr_sigstk_hdr *)((char *)cur.ss_sp - MLDR_SIGSTK_PAGE);
     return h->magic == MLDR_SIGSTK_MAGIC ? h : NULL;
 }
+
+/* START_MLDR_SIGSTK_LIFETIME */
+/* The signal stacks that are mapped, for a fork child: it gets a copy of every one and has a single thread.
+ * A stack that finds no free entry, or that is mapped or released while another thread forks, stays in the
+ * child; an entry never names memory that is not a signal stack. More entries than a process has threads. */
+#define MLDR_SIGSTK_SLOTS 4096
+static uintptr_t mldr_sigstk_regions[MLDR_SIGSTK_SLOTS];
+
+static void
+mldr_sigstk_note(uintptr_t was, uintptr_t now)
+{
+    for (size_t i = 0; i < MLDR_SIGSTK_SLOTS; i++) {
+        uintptr_t expected = was;
+        if (__atomic_compare_exchange_n(&mldr_sigstk_regions[i], &expected, now, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            return;
+    }
+}
+
+/* contract:
+ *   in:  the calling thread is ending: it runs on another stack and has every signal blocked for good
+ *   out: its signal stack is deregistered and unmapped
+ *   why: a thread cannot unmap the stack it stands on, and no signal may arrive in between */
+void
+mldr_release_thread_signal_stack(void)
+{
+    struct mldr_sigstk_hdr *h = mldr_cur_hdr();
+    if (h == NULL)
+        return;
+
+    stack_t off = { .ss_flags = SS_DISABLE };
+    if (sigaltstack(&off, NULL) != 0)
+        return;                 /* still on it: keep it */
+
+    char *region = (char *)h - MLDR_SIGSTK_PAGE;
+    mldr_sigstk_note((uintptr_t)region, 0);
+    munmap(region, MLDR_SIGSTK_TOTAL);
+}
+
+/* In a fork child, on the thread that forked: unmaps the stacks of the threads that were not copied. */
+static void
+mldr_sigstk_fork_child(void)
+{
+    struct mldr_sigstk_hdr *h = mldr_cur_hdr();
+    if (h == NULL)
+        return;
+
+    uintptr_t own = (uintptr_t)h - MLDR_SIGSTK_PAGE;
+    for (size_t i = 0; i < MLDR_SIGSTK_SLOTS; i++) {
+        uintptr_t region = mldr_sigstk_regions[i];
+        if (region != 0 && region != own) {
+            munmap((void *)region, MLDR_SIGSTK_TOTAL);
+            mldr_sigstk_regions[i] = 0;
+        }
+    }
+}
+/* END_MLDR_SIGSTK_LIFETIME */
 
 /* START_MLDR_SIGNAL_COUNTS */
 void
@@ -1496,8 +1556,10 @@ mldr_host_fork(void)
     pid_t parent_pid = getpid();
     pid_t p = fork();
 
-    if (p == 0)
+    if (p == 0) {
         g_mldr_guest_ppid = parent_pid;
+        mldr_sigstk_fork_child();
+    }
     return p < 0 ? -(long)errno : (long)p;
 }
 
@@ -7678,13 +7740,13 @@ sigill_handler(int signo, siginfo_t *info, void *uctx_void)
  *           guest thread — the very context this has to work in.
  * input:    none.
  * output:   0 on success, -1 on failure (already reported to stderr).
- * sideEffects: maps SIGSYS_ALTSTACK_SIZE bytes that live as long as the thread
- *           does, and registers them as the thread's alternate signal stack.
+ * sideEffects: maps MLDR_SIGSTK_TOTAL bytes, which mldr_release_thread_signal_stack()
+ *           gives back when the thread ends, and registers the signal stack in them.
  */
 int
 mldr_setup_thread_signal_stack(void)
 {
-    size_t total = 2 * MLDR_SIGSTK_PAGE + SIGSYS_ALTSTACK_SIZE;
+    size_t total = MLDR_SIGSTK_TOTAL;
     char *region = mmap(NULL, total, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANON, -1, 0);
 
@@ -7722,6 +7784,7 @@ mldr_setup_thread_signal_stack(void)
         munmap(region, total);
         return -1;
     }
+    mldr_sigstk_note(0, (uintptr_t)region);
 
     if (mldr_trap_log_enabled)
         mldr_tlog("altstack OK", (long)h->base, 0);

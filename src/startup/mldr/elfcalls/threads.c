@@ -48,6 +48,7 @@ extern void __mldr_close_rpc_socket(int socket);
 // The point of this file is build macOS threads on top of native libc's threads,
 // otherwise it would not be possible to make native calls from these threads.
 
+// _setjmp/_longjmp: longjmp() of FreeBSD restores the signal mask, which the way out of a thread must not do
 static __thread jmp_buf t_jmpbuf;
 static __thread void* t_freeaddr;
 static __thread size_t t_freesize;
@@ -275,9 +276,13 @@ static void* darling_thread_entry(void* p)
 
 	in_args->pth = NULL;
 
-	if (setjmp(t_jmpbuf))
+	if (_setjmp(t_jmpbuf))
 	{
 		// Terminate the Linux thread
+#ifdef DARLING_FREEBSD
+		// back on the native stack with every signal blocked: the signal stack can go
+		mldr_release_thread_signal_stack();
+#endif
 		munmap(t_freeaddr, t_freesize);
 		pthread_detach(pthread_self());
 		return NULL;
@@ -397,6 +402,18 @@ MLDR_GUEST_ENTRY int __darling_thread_terminate(void* stackaddr,
 		}
 	}
 
+#ifdef DARLING_FREEBSD
+	/* START_TERMINATE_SIGNALS */
+	// XNU delivers nothing to a terminating thread. This one has no server side any more and is about to lose its
+	// socket and its stacks, so the mask is never restored. The main thread only parks below and keeps its own
+	if (!__darling_is_main_thread()) {
+		sigset_t all;
+		sigfillset(&all);
+		pthread_sigmask(SIG_BLOCK, &all, NULL);
+	}
+	/* END_TERMINATE_SIGNALS */
+#endif
+
 	// close the RPC FD (if necessary)
 	// it should already have been unguarded by our caller
 	if (t_server_socket != -1) {
@@ -418,7 +435,7 @@ MLDR_GUEST_ENTRY int __darling_thread_terminate(void* stackaddr,
 	t_freeaddr = stackaddr;
 	t_freesize = freesize;
 
-	longjmp(t_jmpbuf, 1);
+	_longjmp(t_jmpbuf, 1);
 
 	__builtin_unreachable();
 }

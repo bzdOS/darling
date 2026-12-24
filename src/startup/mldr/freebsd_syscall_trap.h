@@ -50,6 +50,8 @@ void setup_macos_syscall_trap(void);
  * sideEffects: Maps a per-thread stack and registers it via sigaltstack().
  */
 int mldr_setup_thread_signal_stack(void);
+/* Unmaps that stack for a thread that is ending; it must run on another stack with every signal blocked */
+void mldr_release_thread_signal_stack(void);
 
 /*
  * purpose:   Count a signal about to reach a guest handler on the calling thread, the server's
