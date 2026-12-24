@@ -3,7 +3,7 @@
  * compositor that never answers does not stop the window, one that keeps both buffers neither blocks the program
  * nor loses the frame, and a buffer that cannot be allocated costs one frame and not the ones after it. A request of
  * the compositor to close a window reaches the delegate from the event loop, and not at all once the window is off
- * screen.
+ * screen. A window asked to miniaturize that the compositor goes on showing is not reported hidden.
  * Needs a Wayland compositor: WAYLAND_DISPLAY and XDG_RUNTIME_DIR. The only link dependency is libSystem;
  * everything else is loaded at run time.
  * Prints "FRAME-PACING <case> ok|FAIL (...)" and then "PROBE-OK frame-pacing: N cases" or
@@ -402,6 +402,23 @@ int main(void)
 	snprintf(detail, sizeof detail, "asked %d times inside the listener, %d after the event loop", at_once,
 			asked_to_close);
 	res("close-is-asked-from-the-event-loop", at_once == 0 && asked_to_close == 1, detail);
+
+	/* whether the window left the screen is told by its frames: a hidden one gets no done and draws once a second */
+	SEND(void, id)(window[0], S("miniaturize:"), 0);
+	redraw_itself(0, 1);
+	pump(0.5);
+	before = draws[0];
+	pump(1.5);
+	int shown = draws[0] - before >= (int)(rate / 4);
+	unsigned long visible = SEND(unsigned long)(window[0], S("occlusionState")) & 2;
+	signed char miniaturized = SEND(signed char)(window[0], S("isMiniaturized"));
+	snprintf(detail, sizeof detail, "%d draws in 1.5 s, visible bit %lu, miniaturized %d", draws[0] - before, visible,
+			miniaturized);
+	res("miniaturize-answers-as-the-screen-does", shown ? visible && !miniaturized : !visible && miniaturized,
+			detail);
+	redraw_itself(0, 0);
+	SEND(void, id)(window[0], S("deminiaturize:"), 0);
+	pump(0.3);
 
 	SEND(void, id)(window[0], S("orderOut:"), 0);
 	pump(0.2);
