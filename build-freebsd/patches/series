@@ -821,3 +821,5 @@ xnu xnu-emulation-fp-state.patch
 darlingserver darlingserver-interrupt-suspend.patch
 # the stop of thread_suspend is one call
 xnu xnu-emulation-interrupt-suspend.patch
+# darlingserver-log-switches-off-at-zero.patch: DARLING_TRAP_LOG=0, which the launcher passes by default, turned the server's per-signal lines on; the server now reads the log switches as the loader does
+darlingserver darlingserver-log-switches-off-at-zero.patch

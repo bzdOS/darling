@@ -1,0 +1,93 @@
+diff --git a/internal-include/darlingserver/logging.hpp b/internal-include/darlingserver/logging.hpp
+--- a/internal-include/darlingserver/logging.hpp
++++ b/internal-include/darlingserver/logging.hpp
+@@ -24,11 +24,20 @@
+ #include <string>
+ #include <sstream>
+ #include <memory>
++#include <stdlib.h>
+ 
+ namespace DarlingServer {
+ 	class Thread;
+ 	class Process;
+ 
++	/* START_ENV_SWITCH */
++	// a diagnostic switch is on when it is set, not empty and not "0", as the loader reads it: a launcher passes 0 for off
++	inline bool envSwitchOn(const char* name) {
++		const char* value = getenv(name);
++		return value && value[0] != '\0' && value[0] != '0';
++	}
++	/* END_ENV_SWITCH */
++
+ 	class Log {
+ 	private:
+ 		std::string _category;
+diff --git a/src/call.cpp b/src/call.cpp
+--- a/src/call.cpp
++++ b/src/call.cpp
+@@ -33,7 +33,7 @@
+ 
+ // diagnostic (DARLING_RPC_LOG=1): one line per received call, per queued reply and per send attempt
+ static bool dserverRpcLogOn() {
+-	static const bool on = getenv("DARLING_RPC_LOG") != nullptr;
++	static const bool on = DarlingServer::envSwitchOn("DARLING_RPC_LOG");
+ 	return on;
+ }
+ static unsigned long dserverRpcMs() {
+@@ -728,7 +728,8 @@
+ 	int code = 0;
+ 
+ 	if (auto targetThread = Thread::threadForPort(_body.thread_port)) {
+-		if (getenv("DARLING_TRAP_LOG")) {
++		/* START_ENV_SWITCH */
++		if (envSwitchOn("DARLING_TRAP_LOG")) {
+ 			// diagnostic: a guest pthread_kill is a passthrough -- name the guest thread that issued it,
+ 			// because the host kernel records darlingserver's own pid as si_pid when we tgkill on its behalf
+ 			int callerPid = -1, callerTid = -1;
+@@ -739,6 +740,7 @@
+ 			fprintf(stderr, "[dserver-pthreadkill] caller_pid=%d caller_tid=%d target_tid=%d signal=%d\n", callerPid, callerTid, (int)targetThread->id(), (int)_body.signal);
+ 			fflush(stderr);
+ 		}
++		/* END_ENV_SWITCH */
+ 		try {
+ 			// the guest names the signal in Linux numbering (SIGUSR1 is 10 there, SIGBUS on a FreeBSD host);
+ 			// Thread::sendSignal hands it straight to the host kernel
+diff --git a/src/message.cpp b/src/message.cpp
+--- a/src/message.cpp
++++ b/src/message.cpp
+@@ -19,6 +19,7 @@
+ 
+ #include <darlingserver/message.hpp>
+ #include <darlingserver/thread.hpp>
++#include <darlingserver/logging.hpp>
+ #include <darlingserver/rpc.h>
+ #include <darlingserver/rpc-supplement.h>
+ #include <unistd.h>
+@@ -34,7 +35,7 @@
+ 
+ // diagnostic (DARLING_RPC_LOG=1): one line per received call, per queued reply and per send attempt
+ static bool dserverRpcLogOn() {
+-	static const bool on = getenv("DARLING_RPC_LOG") != nullptr;
++	static const bool on = DarlingServer::envSwitchOn("DARLING_RPC_LOG");
+ 	return on;
+ }
+ static unsigned long dserverRpcMs() {
+diff --git a/src/thread.cpp b/src/thread.cpp
+--- a/src/thread.cpp
++++ b/src/thread.cpp
+@@ -2182,12 +2182,14 @@
+ 	if (isDead()) {
+ 		return;
+ 	}
+-	if (getenv("DARLING_TRAP_LOG")) {
++	/* START_ENV_SWITCH */
++	if (envSwitchOn("DARLING_TRAP_LOG")) {
+ 		// diagnostic: who sends which signal to which guest thread
+ 		fprintf(stderr, "[dserver-sendsignal] pid=%d tid=%d signal=%d ret=%p\n", _process ? (int)_process->id() : -1, (int)id(), signal, __builtin_return_address(0));
+ 		Dl_info di; if (dladdr(__builtin_return_address(0), &di)) { fprintf(stderr, "[dserver-sendsignal] ret offset=0x%lx sym=%s\n", (unsigned long)((char*)__builtin_return_address(0) - (char*)di.dli_fbase), di.dli_sname ? di.dli_sname : "?"); }
+ 		fflush(stderr);
+ 	}
++	/* END_ENV_SWITCH */
+ 	if (_process) {
+ 		if (syscall(SYS_tgkill, _process->id(), id(), signal) < 0) {
+ 			int code = errno;
