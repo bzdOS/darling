@@ -5,6 +5,7 @@
 # DEPENDENCIES: git, python3, sh, md5. Run: python3 build-freebsd/test-framework-rebuild-guard.py
 # END_AI_HEADER
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -173,6 +174,42 @@ class Guard(unittest.TestCase):
             self.put(path, "second\n")
             self.assertIn("darling-extras.dylib:source-changed", self.guard("--rebuild"))
             self.assertEqual(self.runs(), n)
+
+    def test_a_row_names_what_its_sources_run_and_load(self):
+        """A script that a source runs, a module or a list that it imports or opens beside itself changes what the row
+        builds, as the source does: a row without it keeps a stale image."""
+        loads = {
+            ".sh": r"""(?:\bsh|\bpython3|^[ \t]*\.)[ \t]+(?:-\w+[ \t]+)*"(?:\$\{?SRC\}?/build-freebsd|\$\{?HERE\}?|"""
+                   r"""\$\(dirname "\$0"\))/([\w.-]+\.(?:sh|py))\"""",
+            ".py": r"""^\s*(?:from|import)\s+(\w+)|\bjoin\([^\n]*,\s*["']([\w.-]+\.(?:py|txt))["']\)""",
+        }
+        # two judge whether an image is stale; the third brings a submodule to the state a row names as submodule:
+        not_inputs = {"guest-images.sh", "framework-rebuild-guard.sh", "submodule-sync.py"}
+        # its stand-in pass re-makes two images of the generator row, which names the generator
+        other_row = {("build-foundation-only.sh", "rebuild-stub-data.py")}
+        with open(os.path.join(HERE, "framework-stage-list.txt")) as f:
+            rows = [r.split("|") for r in f.read().splitlines() if r.count("|") == 2 and not r.startswith("#")]
+        missing = []
+        for images, sources, _command in rows:
+            named = set(sources.split())
+            todo = [s[len("build-freebsd/"):] for s in named if re.match(r"build-freebsd/[^/]+\.(sh|py)$", s)]
+            loaded = set(todo)
+            while todo:
+                script = todo.pop()
+                kind = os.path.splitext(script)[1]
+                with open(os.path.join(HERE, script)) as f:
+                    body = "\n".join(l for l in f.read().split("\n") if not l.lstrip().startswith("#"))
+                for found in re.findall(loads[kind], body, re.M):
+                    name = found if kind == ".sh" else found[1] or found[0] + ".py"
+                    if (script, name) in other_row or name in loaded | not_inputs:
+                        continue
+                    if os.path.isfile(os.path.join(HERE, name)):
+                        loaded.add(name)
+                        if name.endswith((".sh", ".py")):
+                            todo.append(name)
+            missing += [(images.split()[0].rsplit("/", 1)[-1], n) for n in sorted(loaded)
+                        if "build-freebsd/" + n not in named]
+        self.assertEqual(missing, [])
 
 
 if __name__ == "__main__":
