@@ -1,0 +1,58 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c
+@@ -13,14 +13,17 @@
+ 
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/xnu_syscall/mach/impl/mach_traps.h>
+-#include <darling/emulation/linux_premigration/ext/mremap.h>
+ #include <darling/emulation/common/simple.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++#include <darling/emulation/conversion/mman/duct_mman.h>
+ #include <darling/emulation/conversion/duct_errno.h>
+ #include <darling/emulation/other/mach/lkm.h>
+ 
+ #include <darlingserver/rpc.h>
+ 
++/* Linux 4.17 and later: MAP_FIXED that fails where something is mapped */
++#define LINUX_MAP_FIXED_NOREPLACE 0x100000
++
+ #define UNIMPLEMENTED_TRAP() { char msg[] = "Called unimplemented Mach trap: "; write(2, msg, sizeof(msg)-1); write(2, __FUNCTION__, sizeof(__FUNCTION__)-1); write(2, "\n", 1); }
+ 
+ // A negative result from a dserver RPC stub is a transport failure: the RPC could
+@@ -425,9 +428,32 @@
+ 
+ 	if (!(flags & VM_FLAGS_ANYWHERE))
+ 		posix_flags |= MAP_FIXED;
+-	if ((flags >> 24) == VM_MEMORY_REALLOC)
+-		addr = (void*)__linux_mremap(((char*)*address) - 0x1000, 0x1000, 0x1000 + size, 0, NULL);
+-	else {
++	if (!(flags & (VM_FLAGS_ANYWHERE | VM_FLAGS_OVERWRITE))) {
++		/* START_MAP_FIXED_FREE: without VM_FLAGS_OVERWRITE a fixed address is taken only while nothing is mapped
++		 * there, MAP_FIXED of the host would put the new pages over what is */
++		mach_vm_offset_t wanted = *address & ~(mach_vm_offset_t)0xfff;
++		long got;
++
++		if (mask && (wanted & mask) != 0)
++			return KERN_NO_SPACE;
++
++#ifdef __NR_mmap2
++		got = LINUX_SYSCALL6(__NR_mmap2, (long)wanted, size, prot, LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS | LINUX_MAP_FIXED_NOREPLACE, -1, 0);
++#else
++		got = LINUX_SYSCALL6(__NR_mmap, (long)wanted, size, prot, LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS | LINUX_MAP_FIXED_NOREPLACE, -1, 0);
++#endif
++		if ((unsigned long)got > (unsigned long)-4096)
++			return KERN_NO_SPACE;
++		if ((unsigned long)got != (unsigned long)wanted) {
++			/* a host that does not know the flag took the address for a hint */
++			munmap((void*)got, size);
++			return KERN_NO_SPACE;
++		}
++
++		*address = wanted;
++		return KERN_SUCCESS;
++		/* END_MAP_FIXED_FREE */
++	} else {
+ #if defined(__aarch64__) || defined(__arm64__)
+ 		// libobjc's class_data_bits_t stores class_rw_t* using FAST_DATA_MASK
+ 		// (0x00007ffffffffff8 — 47 bits). Linux ARM64 user space is up to 48-bit,
