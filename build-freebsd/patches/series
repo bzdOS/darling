@@ -692,3 +692,5 @@ libkqueue libkqueue-close-releases-knotes.patch
 xnu xnu-emulation-procargs-short-buffer.patch
 # proc_pidpath takes the path from the loader
 xnu xnu-emulation-pidpath-loader.patch
+# LOCAL_PEERPID asks the loader for the holder of the peer
+xnu xnu-emulation-peer-pid.patch

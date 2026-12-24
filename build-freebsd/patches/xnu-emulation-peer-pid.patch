@@ -1,0 +1,68 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h
+@@ -12,6 +12,7 @@
+ #define DARLING_PROC_KINFO 0x100  // struct kinfo_proc
+ #define DARLING_PROC_PIDS  0x101  // struct darling_proc_id of every host process of this user
+ #define DARLING_PROC_ARGS  0x102  // struct darling_proc_args and the strings behind it
++#define DARLING_PROC_PEERPID 0x103 // int32 pid at the other end of the local socket `arg`; no `pid`
+ 
+ struct darling_proc_id {
+ 	int32_t pid, ppid, pgid, sid, zombie;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/getsockopt.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/getsockopt.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/getsockopt.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/getsockopt.c
+@@ -9,6 +9,7 @@
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/conversion/network/getsockopt.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++#include <darling/emulation/xnu_syscall/bsd/helper/misc/sysctl_proc.h>
+ #include <darling/emulation/xnu_syscall/bsd/helper/network/duct.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/time/gettimeofday.h>
+ 
+@@ -51,26 +52,37 @@
+ 		return sockopt_give(&cred, sizeof(cred), optval, optlen);
+ 	}
+ 
+-	// SOL_LOCAL and IPPROTO_IP are both level 0, so LOCAL_PEERPID has the number
+-	// of IP_HDRINCL: the host says whether there is a local peer to name
+-	if (level == XNU_IPPROTO_IP && optname == LOCAL_PEERPID)
++	// SOL_LOCAL and IPPROTO_IP are both level 0, so LOCAL_PEERPID and
++	// LOCAL_PEEREPID have the numbers of IP options: the host says whether there
++	// is a local peer to name
++	if (level == XNU_IPPROTO_IP && (optname == LOCAL_PEERPID || optname == LOCAL_PEEREPID))
+ 	{
+ 		struct { int pid; unsigned int uid, gid; } peer;
+ 		int peer_len = sizeof(peer);
+ 
++		/* START_PEERPID_SOURCE */
++		// XNU names the process at the other end of any connected local socket.
++		// SO_PEERCRED knows only who connected a stream; the loader of a foreign
++		// host looks for the holder of the peer
++		if (darling_proc_loader())
++			ret = darling_proc_call(DARLING_PROC_PEERPID, 0, fd, &peer.pid, sizeof(peer.pid));
++		else
++		/* END_PEERPID_SOURCE */
++		{
+ #ifdef __NR_socketcall
+-		ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_GETSOCKOPT,
+-				((long[6]) { fd, LINUX_SOL_SOCKET, LINUX_SO_PEERCRED, &peer, &peer_len, 0 }));
++			ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_GETSOCKOPT,
++					((long[6]) { fd, LINUX_SOL_SOCKET, LINUX_SO_PEERCRED, &peer, &peer_len, 0 }));
+ #else
+-		ret = LINUX_SYSCALL(__NR_getsockopt, fd, LINUX_SOL_SOCKET, LINUX_SO_PEERCRED,
+-				&peer, &peer_len);
++			ret = LINUX_SYSCALL(__NR_getsockopt, fd, LINUX_SOL_SOCKET, LINUX_SO_PEERCRED,
++					&peer, &peer_len);
+ #endif
++		}
+ 		if (ret >= 0)
+ 			return sockopt_give(&peer.pid, sizeof(peer.pid), optval, optlen);
+ 		ret = errno_linux_to_bsd(ret);
+ 		if (ret != -ENOPROTOOPT)
+ 			return ret;
+-		// not a local socket: go on as IP_HDRINCL
++		// not a local socket: go on as the IP option
+ 	}
+ 
+ 	ret = sockopt_bsd_to_linux(&linux_level, &linux_optname, NULL, optval);
