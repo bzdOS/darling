@@ -735,3 +735,5 @@ cocotron cocotron-quartzcore-completion-block.patch
 cocotron cocotron-wayland-frame-pacing.patch
 # cocotron-wayland-release-nowait.patch: -flushBuffer waited without limit for a wl_buffer.release.
 cocotron cocotron-wayland-release-nowait.patch
+# cocotron-wayland-close-deferred.patch: xdg_toplevel.close ran -performClose: from inside a display dispatch.
+cocotron cocotron-wayland-close-deferred.patch

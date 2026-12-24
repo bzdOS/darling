@@ -1,0 +1,109 @@
+diff --git a/AppKit/Wayland.backend/WaylandDisplay.m b/AppKit/Wayland.backend/WaylandDisplay.m
+index 4181154..546d91a 100644
+--- a/AppKit/Wayland.backend/WaylandDisplay.m
++++ b/AppKit/Wayland.backend/WaylandDisplay.m
+@@ -1083,8 +1083,9 @@ static void _wayland_before_waiting(CFRunLoopObserverRef observer,
+ }
+ 
+ /* START_WAYLAND_FOCUS */
+-/* Tells AppKit what the listeners recorded: which window has the keyboard, then where the pointer is. From the event
+- * loop only, because this runs application code. YES if a window was told anything. */
++/* Tells AppKit what the listeners recorded: which window has the keyboard, then where the pointer is, then which window
++ * it is asked to close. From the event loop only, because this runs application code. YES if a window was told
++ * anything. */
+ - (BOOL) _deliverWindowState {
+     BOOL delivered = NO;
+     WaylandWindow *focused = _keyboardFocusSurface != NULL
+@@ -1101,7 +1102,15 @@ static void _wayland_before_waiting(CFRunLoopObserverRef observer,
+         [_input pointerStateChanged];
+         delivered = YES;
+     }
+-    return [_input deliverPointerState] || delivered;
++    delivered = [_input deliverPointerState] || delivered;
++    /* START_WAYLAND_CLOSE */
++    /* one request a call: closing a window changes the windows of the display, and the caller comes back */
++    for (WaylandWindow *window in [_windowsBySurface allValues]) {
++        if ([window deliverCloseRequest])
++            return YES;
++    }
++    /* END_WAYLAND_CLOSE */
++    return delivered;
+ }
+ /* END_WAYLAND_FOCUS */
+ 
+diff --git a/AppKit/Wayland.backend/WaylandWindow.h b/AppKit/Wayland.backend/WaylandWindow.h
+index 5b05d74..c5062c9 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.h
++++ b/AppKit/Wayland.backend/WaylandWindow.h
+@@ -103,6 +103,10 @@ int _wayland_window_create_shm_fd(size_t size);
+     BOOL _presentPending; // the last frame found both buffers held: the next release presents it
+     /* END_WAYLAND_BUFFER_RELEASE */
+ 
++    /* START_WAYLAND_CLOSE */
++    BOOL _closePending; // xdg_toplevel.close came and is not delivered yet
++    /* END_WAYLAND_CLOSE */
++
+     // START_WAYLAND_FRAME_STATE
+     struct wl_callback *_frameCallback; // the frame asked for and not answered yet
+     uint64_t _frameAskedAt;             // mach_absolute_time of that request
+@@ -130,4 +134,11 @@ int _wayland_window_create_shm_fd(size_t size);
+ - (void) compositorShowsWindow;
+ /* END_WAYLAND_DEMINIATURIZE */
+ 
++/* START_WAYLAND_CLOSE */
++/* The compositor's request to close the window: the first records it, the second asks the delegate and answers
++ * whether there was one to ask. */
++- (void) compositorAsksToClose;
++- (BOOL) deliverCloseRequest;
++/* END_WAYLAND_CLOSE */
++
+ @end
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index 13c18d4..f885d96 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -199,12 +199,9 @@ static void _wayland_xdg_toplevel_configure(void *data,
+ static void _wayland_xdg_toplevel_close(void *data,
+                                          struct xdg_toplevel *toplevel) {
+     (void) toplevel;
+-    WaylandWindow *self = (WaylandWindow *) data;
+-    /* Route through the normal delegate close path rather than exit(0)
+-     * (unlike ipa-runtime/UIKit/src/UIWindow.m:175, which is a single-window
+-     * demo app) — AppKit has its own idea of whether closing this window
+-     * should end the app. */
+-    [[self delegate] performClose: nil];
++    /* START_WAYLAND_CLOSE */
++    [(WaylandWindow *) data compositorAsksToClose];
++    /* END_WAYLAND_CLOSE */
+ }
+ 
+ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+@@ -1002,6 +999,28 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+ }
+ /* END_WAYLAND_MINIATURIZED */
+ 
++/* START_WAYLAND_CLOSE */
++/* A listener runs inside a dispatch of the display, also the one -hideWindow makes, and closing a window runs the
++ * application: the request is only recorded there, and -[WaylandDisplay _deliverWindowState] delivers it. */
++- (void) compositorAsksToClose {
++    _closePending = YES;
++    [_waylandDisplay wakeEventLoop];
++}
++
++/* Through the delegate close path, as AppKit has its own idea of whether closing this window should end the
++ * application. */
++- (BOOL) deliverCloseRequest {
++    if (!_closePending)
++        return NO;
++    _closePending = NO; // before the delegate runs: it may run a modal loop, which comes here again
++    if (_orderedOut)
++        return NO; // off screen by now, there is nothing left that the request was about
++    [[self retain] autorelease];
++    [[self delegate] performClose: nil];
++    return YES;
++}
++/* END_WAYLAND_CLOSE */
++
+ /* START_WAYLAND_DEMINIATURIZE */
+ - (void) compositorShowsWindow {
+     if (!_minimized)
