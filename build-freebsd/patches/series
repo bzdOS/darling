@@ -657,3 +657,6 @@ cocotron cocotron-layer-walk-snapshot.patch
 # cocotron-wayland-deminiaturize.patch: a window that stayed on screen counted as miniaturized for good.
 # Applies after cocotron-wayland-window-remap.patch.
 cocotron cocotron-wayland-deminiaturize.patch
+# cocotron-wayland-forget-window.patch: a destroyed window stayed the target of pointer input.
+# Applies after cocotron-wayland-deminiaturize.patch.
+cocotron cocotron-wayland-forget-window.patch

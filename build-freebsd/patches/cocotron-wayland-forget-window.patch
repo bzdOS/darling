@@ -1,0 +1,62 @@
+Wayland: forget a window that is destroyed while it holds input focus
+
+The input translator keeps plain pointers to the window under the pointer and to the window of the
+last motion, and the display keeps the surface with keyboard focus. Destroying a window sends no
+leave event that could still be matched to it, so a menu closed under the cursor left a pointer to
+freed memory, used by the next button, motion or scroll event. Leaving the surface map now clears
+all of them.
+
+diff --git a/AppKit/Wayland.backend/WaylandDisplay.m b/AppKit/Wayland.backend/WaylandDisplay.m
+index b959490..9a10305 100644
+--- a/AppKit/Wayland.backend/WaylandDisplay.m
++++ b/AppKit/Wayland.backend/WaylandDisplay.m
+@@ -568,6 +568,12 @@ static const struct wl_seat_listener _wayland_seat_listener = {
+     if (window != nil) {
+         [_windowsBySurface setObject: window forKey: key];
+     } else {
++        /* START_WAYLAND_FORGET_WINDOW */
++        /* leaving the map is the end of the window; no pointer leave has to arrive for a surface destroyed here */
++        [_input waylandForgetWindow: [_windowsBySurface objectForKey: key]];
++        if (_keyboardFocusSurface == surface)
++            _keyboardFocusSurface = NULL;
++        /* END_WAYLAND_FORGET_WINDOW */
+         [_windowsBySurface removeObjectForKey: key];
+     }
+ }
+diff --git a/AppKit/Wayland.backend/WaylandInput.h b/AppKit/Wayland.backend/WaylandInput.h
+index ea3cbb5..a9a2f07 100644
+--- a/AppKit/Wayland.backend/WaylandInput.h
++++ b/AppKit/Wayland.backend/WaylandInput.h
+@@ -304,6 +304,11 @@ struct wl_surface;
+  */
+ - (NSEventModifierFlags) currentModifierFlags;
+ 
++/* START_WAYLAND_FORGET_WINDOW */
++/* purpose: drop the plain pointers to a window that is going away. */
++- (void) waylandForgetWindow: (WaylandWindow *) window;
++/* END_WAYLAND_FORGET_WINDOW */
++
+ @end
+ 
+ #endif /* _WAYLANDINPUT_H */
+diff --git a/AppKit/Wayland.backend/WaylandInput.m b/AppKit/Wayland.backend/WaylandInput.m
+index db057a1..02fe8d6 100644
+--- a/AppKit/Wayland.backend/WaylandInput.m
++++ b/AppKit/Wayland.backend/WaylandInput.m
+@@ -378,6 +378,16 @@
+ 
+ #pragma mark - pointer
+ 
++/* START_WAYLAND_FORGET_WINDOW */
++/* The two targets are not retained: a menu closed under the cursor is freed while the pointer is still "in" it. */
++- (void) waylandForgetWindow: (WaylandWindow *) window {
++    if (_currentPointerTarget == window)
++        _currentPointerTarget = nil;
++    if (_lastMotionTarget == window)
++        _lastMotionTarget = nil;
++}
++/* END_WAYLAND_FORGET_WINDOW */
++
+ - (void) waylandPointerEnter: (struct wl_surface *) surface
+                     surfaceX: (double) surfaceX
+                     surfaceY: (double) surfaceY {
