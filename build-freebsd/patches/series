@@ -776,3 +776,4 @@ libkqueue libkqueue-close-knotes.patch
 # xnu-emulation-spawn-close-knotes.patch: the close file action of posix_spawn drops kqueue watches.
 xnu xnu-emulation-spawn-close-knotes.patch
 libkqueue libkqueue-user-trigger.patch
+libkqueue libkqueue-change-updates.patch

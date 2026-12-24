@@ -1,0 +1,151 @@
+diff --git a/src/common/kevent.c b/src/common/kevent.c
+--- a/src/common/kevent.c
++++ b/src/common/kevent.c
+@@ -176,18 +176,29 @@ kevent_copyin_one(struct kqueue *kq, const struct kevent64_s *src)
+     if ((src->flags & EV_DELETE) || ((kn->kn_flags & KNFL_DEFER_DELETE) && (src->flags & EV_ENABLE))) {
+         rv = knote_delete(filt, kn);
+         dbg_printf("knote_delete returned %d", rv);
+-    } else if (src->flags & EV_DISABLE) {
+-        kn->kev.flags |= EV_DISABLE;
+-        rv = filt->kn_disable(filt, kn);
+-        dbg_printf("kn_disable returned %d", rv);
+-    } else if (src->flags & EV_ENABLE) {
+-        kn->kev.flags &= ~EV_DISABLE;
+-        rv = filt->kn_enable(filt, kn);
+-        dbg_printf("kn_enable returned %d", rv);
+-    } else if (src->flags & EV_ADD || src->flags == 0 || src->flags & EV_RECEIPT) {
+-        kn->kev.udata = src->udata;
+-        rv = filt->kn_modify(filt, kn, src);
+-        dbg_printf("kn_modify returned %d", rv);
++    } else {
++        /* START_KEVENT_TOUCH */
++        // One change may carry new values together with EV_DISABLE or EV_ENABLE, and XNU applies all of it:
++        // a libdispatch timer is re-armed by EV_ADD | EV_ENABLE with a new deadline.
++        int update = (src->flags & EV_ADD) || !(src->flags & (EV_ENABLE | EV_DISABLE))
++            || (src->filter == EVFILT_USER && (src->fflags & NOTE_TRIGGER));
++
++        if ((src->flags & EV_DISABLE) && !(kn->kev.flags & EV_DISABLE)) {
++            kn->kev.flags |= EV_DISABLE;
++            rv = filt->kn_disable(filt, kn);
++            dbg_printf("kn_disable returned %d", rv);
++        }
++        if (rv == 0 && update) {
++            kn->kev.udata = src->udata;
++            rv = filt->kn_modify(filt, kn, src);
++            dbg_printf("kn_modify returned %d", rv);
++        }
++        if (rv == 0 && (src->flags & EV_ENABLE)) {
++            kn->kev.flags &= ~EV_DISABLE;
++            rv = filt->kn_enable(filt, kn);
++            dbg_printf("kn_enable returned %d", rv);
++        }
++        /* END_KEVENT_TOUCH */
+     }
+ 
+     return (rv);
+diff --git a/src/linux/read.c b/src/linux/read.c
+--- a/src/linux/read.c
++++ b/src/linux/read.c
+@@ -219,6 +219,12 @@ evfilt_read_knote_modify(struct filter *filt, struct knote *kn,
+     if (kn->kev.flags & EV_CLEAR)
+         kn->data.events |= EPOLLET;
+ 
++    /* START_READ_DISABLED */
++    // EV_ENABLE registers a disabled knote; EPOLL_CTL_MOD here would deliver it
++    if (kn->kev.flags & EV_DISABLE)
++        return (0);
++    /* END_READ_DISABLED */
++
+     memset(&ev, 0, sizeof(ev));
+     ev.events = kn->data.events;
+     ev.data.ptr = kn;
+diff --git a/src/linux/signal.c b/src/linux/signal.c
+--- a/src/linux/signal.c
++++ b/src/linux/signal.c
+@@ -263,6 +263,10 @@ evfilt_signal_knote_enable(struct filter *filt, struct knote *kn)
+     if (host_queue > 0)
+         return signal_host_queue_ctl(filt, EPOLL_CTL_ADD, kn);
+     /* END_SIGNAL_HOST_ENABLE */
++    /* START_SIGNAL_ENABLE */
++    if (kn->kdata.kn_signalfd >= 0)
++        return (0);
++    /* END_SIGNAL_ENABLE */
+     return evfilt_signal_knote_create(filt, kn);
+ }
+ 
+diff --git a/src/linux/timer.c b/src/linux/timer.c
+--- a/src/linux/timer.c
++++ b/src/linux/timer.c
+@@ -235,13 +235,18 @@ evfilt_timer_knote_modify(struct filter *filt, struct knote *kn,
+     struct itimerspec ts;
+     int tfd = kn->data.pfd;
+ 
++    /* START_TIMER_TOUCH */
++    // the flags of creation stay, as in XNU; a disabled timer is armed by EV_ENABLE
+     kn->kev.data = kev->data;
+-    kn->kev.flags = kev->flags;
+     kn->kev.fflags = kev->fflags;
+ 
+     if (!kn->kev.data)
+         kn->kev.data = 1;
+ 
++    if (kn->kev.flags & EV_DISABLE)
++        return (0);
++    /* END_TIMER_TOUCH */
++
+     convert_to_itimerspec(&ts, kn->kev.data, kn->kev.flags & EV_ONESHOT, kn->kev.fflags);
+     if (timerfd_settime(tfd, 0, &ts, NULL) < 0) {
+         dbg_printf("timerfd_settime(2): %s", strerror(errno));
+diff --git a/src/linux/vnode.c b/src/linux/vnode.c
+--- a/src/linux/vnode.c
++++ b/src/linux/vnode.c
+@@ -251,10 +251,17 @@ int
+ evfilt_vnode_knote_modify(struct filter *filt, struct knote *kn, 
+         const struct kevent64_s *kev)
+ {
+-    (void)filt;
+-    (void)kn;
+-    (void)kev;
+-    return (-1); /* FIXME - STUB */
++    /* START_VNODE_TOUCH */
++    // the watch is made again only for other notes: a new one has none of the events the old one holds
++    if (kn->kev.fflags == kev->fflags)
++        return (0);
++    kn->kev.fflags = kev->fflags;
++    if (kn->kev.flags & EV_DISABLE)
++        return (0);
++    if (delete_watch(filt, kn) < 0)
++        return (-1);
++    return add_watch(filt, kn);
++    /* END_VNODE_TOUCH */
+ }
+ 
+ int
+@@ -266,7 +273,11 @@ evfilt_vnode_knote_delete(struct filter *filt, struct knote *kn)
+ int
+ evfilt_vnode_knote_enable(struct filter *filt, struct knote *kn)
+ {
++    /* START_VNODE_ENABLE */
++    if (kn->kdata.kn_inotifyfd >= 0)
++        return (0);
+     return add_watch(filt, kn);
++    /* END_VNODE_ENABLE */
+ }
+ 
+ int
+diff --git a/src/linux/write.c b/src/linux/write.c
+--- a/src/linux/write.c
++++ b/src/linux/write.c
+@@ -119,6 +119,12 @@ evfilt_socket_knote_modify(struct filter *filt, struct knote *kn,
+         kn->data.events |= EPOLLET;
+ 	kn->kn_epollfd = filter_epfd(filt);
+ 
++    /* START_WRITE_DISABLED */
++    // EV_ENABLE registers a disabled knote; EPOLL_CTL_MOD here would deliver it
++    if (kn->kev.flags & EV_DISABLE)
++        return (0);
++    /* END_WRITE_DISABLED */
++
+     memset(&ev, 0, sizeof(ev));
+     ev.events = kn->data.events;
+     ev.data.ptr = kn;
