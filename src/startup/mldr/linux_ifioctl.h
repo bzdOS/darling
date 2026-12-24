@@ -1,8 +1,8 @@
 /*
- * linux_ifioctl.h - the Linux interface ioctls that the guest sysctl(NET_RT_IFLIST) emulation
- * (libsystem_kernel sysctl_net.c: SIOCGIFCONF, SIOCGIFHWADDR, SIOCGIFNETMASK, SIOCGIFBRDADDR) issues,
- * translated to the host (FreeBSD) interface ioctls on the same socket. Without them the host answered ENOTTY,
- * sysctl(NET_RT_IFLIST) failed and getifaddrs() returned -1 (Chrome: "getifaddrs: Inappropriate ioctl for device").
+ * linux_ifioctl.h - the Linux interface ioctls (SIOCGIFCONF, SIOCGIFHWADDR, SIOCGIFNETMASK, SIOCGIFBRDADDR)
+ * that a guest library built before DARLING_PR_IFLIST issues for sysctl(NET_RT_IFLIST), translated to the host
+ * (FreeBSD) interface ioctls on the same socket. Without them the host answered ENOTTY, sysctl(NET_RT_IFLIST)
+ * failed and getifaddrs() returned -1 (Chrome: "getifaddrs: Inappropriate ioctl for device").
  *
  * Included by freebsd_syscall_trap.c after freebsd_raw_syscall(). Everything runs inside the syscall trap: only raw
  * host syscalls and stack buffers, no malloc and no stdio. Errors are host errnos as -errno (the trap translates).

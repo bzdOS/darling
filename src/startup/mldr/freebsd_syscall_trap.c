@@ -1332,7 +1332,7 @@ mldr_wait_options_to_freebsd(long guest_options, int guest_is_linux)
     /* END_WAIT_OPTION_XLATE */
 }
 
-#include "linux_ifioctl.h" /* Linux SIOCGIF* -> host ifreq ioctls (sysctl NET_RT_IFLIST); needs freebsd_raw_syscall */
+#include "linux_ifioctl.h" /* Linux SIOCGIF* -> host ifreq ioctls; needs freebsd_raw_syscall */
 
 /* START_EPOLL_KNOTES
  * An epoll registration is nothing but the knotes of the descriptor on the kqueue: close() and EPOLL_CTL_DEL take
@@ -3254,6 +3254,237 @@ mldr_darling_mounts(long op, long target, struct mldr_darwin_statfs64 *out, long
 }
 /* END_MLDR_DARLING_MOUNTS */
 
+/* START_MLDR_DARLING_IFLIST */
+/*
+ * The guest's interface list, sysctl {CTL_NET, PF_ROUTE, 0, family, NET_RT_IFLIST, ifindex}, which getifaddrs and
+ * if_nametoindex read. Linux SIOCGIF* ioctls cannot give it: no IPv6 addresses, one call per field, no single
+ * snapshot. A private prctl option takes the host's own list, with its real indexes and flags, and rewrites it in
+ * Darwin's layout. A short buffer gets the whole records that fit and ENOMEM, as from XNU.
+ */
+#include <net/if.h>
+#include <net/if_dl.h>
+#include <net/route.h>
+
+#define DARLING_PR_IFLIST      0x4449464c /* "DIFL", the guest library has the same value */
+#define DARLING_AF_LINK        18
+#define DARLING_AF_INET6       30
+#define DARLING_RTM_VERSION    5
+#define DARLING_RTM_NEWADDR    0xc
+#define DARLING_RTM_IFINFO     0xe
+#define DARLING_RTA_NETMASK    0x4
+#define DARLING_RTA_IFP        0x10
+#define DARLING_RTA_IFA        0x20
+#define DARLING_RTA_BRD        0x80
+#define DARLING_IFA_ROUTE      0x1
+/* interface flags: the low 16 bits are the same, but for 0x20 (NOTRAILERS there, NEEDSEPOCH here) */
+#define DARLING_IFF_SHARED     (0xffff & ~0x20)
+
+struct mldr_darwin_if_data {
+    uint8_t  ifi_type, ifi_typelen, ifi_physical, ifi_addrlen, ifi_hdrlen, ifi_recvquota, ifi_xmitquota, ifi_unused1;
+    uint32_t ifi_mtu, ifi_metric, ifi_baudrate, ifi_ipackets, ifi_ierrors, ifi_opackets, ifi_oerrors;
+    uint32_t ifi_collisions, ifi_ibytes, ifi_obytes, ifi_imcasts, ifi_omcasts, ifi_iqdrops, ifi_noproto;
+    uint32_t ifi_recvtiming, ifi_xmittiming;
+    int32_t  ifi_lastchange_sec, ifi_lastchange_usec;
+    uint32_t ifi_unused2, ifi_hwassist, ifi_reserved1, ifi_reserved2;
+};
+
+struct mldr_darwin_if_msghdr {
+    uint16_t ifm_msglen;
+    uint8_t  ifm_version, ifm_type;
+    int32_t  ifm_addrs, ifm_flags;
+    uint16_t ifm_index;
+    struct mldr_darwin_if_data ifm_data;
+};
+_Static_assert(sizeof(struct mldr_darwin_if_msghdr) == 112, "Darwin if_msghdr layout");
+
+struct mldr_darwin_ifa_msghdr {
+    uint16_t ifam_msglen;
+    uint8_t  ifam_version, ifam_type;
+    int32_t  ifam_addrs, ifam_flags;
+    uint16_t ifam_index;
+    int32_t  ifam_metric;
+};
+_Static_assert(sizeof(struct mldr_darwin_ifa_msghdr) == 20, "Darwin ifa_msghdr layout");
+
+/* the largest record: an if_msghdr and a link address whose length is a byte */
+#define MLDR_IFLIST_RECORD_MAX (sizeof(struct mldr_darwin_if_msghdr) + 256)
+
+/* the sockaddr of kind which (RTAX_*) among those that follow a routing message header, or NULL */
+static const struct sockaddr *
+mldr_route_sockaddr(const char *p, int addrs, int which)
+{
+    if (!(addrs & (1 << which)))
+        return NULL;
+    for (int i = 0; i < which; i++)
+        if (addrs & (1 << i))
+            p += SA_SIZE((const struct sockaddr *)p);
+    return (const struct sockaddr *)p;
+}
+
+/* One interface: the header and its link address (name and MAC). Returns the record's length. */
+static size_t
+mldr_darwin_ifinfo(const struct if_msghdrl *in, unsigned char *out)
+{
+    const struct sockaddr_dl *sdl = (const struct sockaddr_dl *)
+        mldr_route_sockaddr((const char *)in + in->ifm_len, in->ifm_addrs, RTAX_IFP);
+    const struct if_data *d = (const struct if_data *)((const char *)in + in->ifm_data_off);
+    struct mldr_darwin_if_msghdr *ifm = (struct mldr_darwin_if_msghdr *)out;
+    unsigned char *dl = out + sizeof(*ifm);
+    size_t head = offsetof(struct sockaddr_dl, sdl_data), used = 0, len, total;
+
+    if (sdl != NULL && sdl->sdl_len >= head) {
+        used = (size_t)sdl->sdl_nlen + sdl->sdl_alen;
+        if (used > sdl->sdl_len - head)
+            used = sdl->sdl_len - head;
+    }
+    /* Darwin's sockaddr_dl is at least 20 bytes long, records are padded to 4 */
+    len = head + used < 20 ? 20 : head + used;
+    total = sizeof(*ifm) + ((len + 3) & ~(size_t)3);
+
+    memset(out, 0, total);
+    ifm->ifm_msglen = (uint16_t)total;
+    ifm->ifm_version = DARLING_RTM_VERSION;
+    ifm->ifm_type = DARLING_RTM_IFINFO;
+    ifm->ifm_addrs = DARLING_RTA_IFP;
+    ifm->ifm_flags = in->ifm_flags & DARLING_IFF_SHARED;
+    ifm->ifm_index = in->ifm_index;
+
+    ifm->ifm_data.ifi_type = d->ifi_type;
+    ifm->ifm_data.ifi_physical = d->ifi_physical;
+    ifm->ifm_data.ifi_addrlen = d->ifi_addrlen;
+    ifm->ifm_data.ifi_hdrlen = d->ifi_hdrlen;
+    ifm->ifm_data.ifi_mtu = d->ifi_mtu;
+    ifm->ifm_data.ifi_metric = d->ifi_metric;
+    ifm->ifm_data.ifi_baudrate = d->ifi_baudrate > UINT32_MAX ? UINT32_MAX : (uint32_t)d->ifi_baudrate;
+    /* Darwin's counters here are 32 bits wide and wrap */
+    ifm->ifm_data.ifi_ipackets = (uint32_t)d->ifi_ipackets;
+    ifm->ifm_data.ifi_ierrors = (uint32_t)d->ifi_ierrors;
+    ifm->ifm_data.ifi_opackets = (uint32_t)d->ifi_opackets;
+    ifm->ifm_data.ifi_oerrors = (uint32_t)d->ifi_oerrors;
+    ifm->ifm_data.ifi_collisions = (uint32_t)d->ifi_collisions;
+    ifm->ifm_data.ifi_ibytes = (uint32_t)d->ifi_ibytes;
+    ifm->ifm_data.ifi_obytes = (uint32_t)d->ifi_obytes;
+    ifm->ifm_data.ifi_imcasts = (uint32_t)d->ifi_imcasts;
+    ifm->ifm_data.ifi_omcasts = (uint32_t)d->ifi_omcasts;
+    ifm->ifm_data.ifi_iqdrops = (uint32_t)d->ifi_iqdrops;
+    ifm->ifm_data.ifi_noproto = (uint32_t)d->ifi_noproto;
+    ifm->ifm_data.ifi_lastchange_sec = (int32_t)d->ifi_lastchange.tv_sec;
+    ifm->ifm_data.ifi_lastchange_usec = (int32_t)d->ifi_lastchange.tv_usec;
+
+    dl[0] = (unsigned char)len;
+    dl[1] = DARLING_AF_LINK;
+    memcpy(dl + 2, &in->ifm_index, sizeof(in->ifm_index));
+    if (used != 0) {
+        dl[4] = sdl->sdl_type;
+        dl[5] = sdl->sdl_nlen;
+        dl[6] = sdl->sdl_alen;
+        memcpy(dl + head, sdl->sdl_data, used);
+    }
+    return total;
+}
+
+/* One IPv4 or IPv6 address of the interface listed before it. Returns the record's length, 0 for other families. */
+static size_t
+mldr_darwin_ifaddr(const struct ifa_msghdrl *in, unsigned char *out)
+{
+    /* in the order of their bits, which is the order they are read in */
+    static const int which[3] = { RTAX_NETMASK, RTAX_IFA, RTAX_BRD };
+    static const int bit[3] = { DARLING_RTA_NETMASK, DARLING_RTA_IFA, DARLING_RTA_BRD };
+    struct mldr_darwin_ifa_msghdr *ifam = (struct mldr_darwin_ifa_msghdr *)out;
+    const char *sas = (const char *)in + in->ifam_len;
+    const struct sockaddr *addr = mldr_route_sockaddr(sas, in->ifam_addrs, RTAX_IFA);
+    size_t salen, total = sizeof(*ifam);
+
+    if (addr == NULL || (addr->sa_family != AF_INET && addr->sa_family != AF_INET6))
+        return 0;
+    salen = addr->sa_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
+    memset(out, 0, sizeof(*ifam));
+    for (int k = 0; k < 3; k++) {
+        const struct sockaddr *sa = mldr_route_sockaddr(sas, in->ifam_addrs, which[k]);
+        if (sa == NULL || (which[k] == RTAX_BRD && sa->sa_len == 0))
+            continue;
+        /* a mask may have its zeros cut off or no family: full size, the family of its address */
+        memset(out + total, 0, salen);
+        memcpy(out + total, sa, sa->sa_len < salen ? sa->sa_len : salen);
+        out[total] = (unsigned char)salen;
+        out[total + 1] = addr->sa_family == AF_INET6 ? DARLING_AF_INET6 : AF_INET;
+        ifam->ifam_addrs |= bit[k];
+        total += salen;
+    }
+    ifam->ifam_msglen = (uint16_t)total;
+    ifam->ifam_version = DARLING_RTM_VERSION;
+    ifam->ifam_type = DARLING_RTM_NEWADDR;
+    ifam->ifam_flags = in->ifam_flags & DARLING_IFA_ROUTE;
+    ifam->ifam_index = in->ifam_index;
+    ifam->ifam_metric = in->ifam_metric;
+    return total;
+}
+
+/* 0 and the list's length in *oldlen; with a buffer too short, the length of what was written and -ENOMEM. */
+static long
+mldr_darling_iflist(long family, long ifindex, char *old, size_t *oldlen)
+{
+    int mib[6] = { CTL_NET, PF_ROUTE, 0, family == DARLING_AF_INET6 ? AF_INET6 : (int)family,
+        NET_RT_IFLISTL, (int)ifindex };
+    union {
+        unsigned char bytes[MLDR_IFLIST_RECORD_MAX];
+        struct mldr_darwin_if_msghdr align;
+    } record;
+    size_t size = 0, mapped = 0, total = 0, copied = 0, capacity;
+    long table = 0, r;
+
+    if (oldlen == NULL)
+        return old != NULL ? -EFAULT : 0;
+    capacity = old != NULL ? *oldlen : 0;
+
+    /* the host's list goes into pages of its own: its size has no bound and this is the trap stack */
+    for (int tries = 0; ; tries++) {
+        r = freebsd_raw_syscall(SYS___sysctl, (long)mib, 6, 0, (long)&size, 0, 0);
+        if (r < 0)
+            return r;
+        mapped = size + 4096; /* room for what is added in between */
+        table = freebsd_raw_syscall(SYS_mmap, 0, (long)mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (table < 0)
+            return table;
+        size = mapped;
+        r = freebsd_raw_syscall(SYS___sysctl, (long)mib, 6, table, (long)&size, 0, 0);
+        if (r >= 0)
+            break;
+        freebsd_raw_syscall(SYS_munmap, table, (long)mapped, 0, 0, 0, 0);
+        if (r != -ENOMEM || tries == 4)
+            return r;
+    }
+
+    const char *p = (const char *)table, *end = p + size;
+    while (p < end) {
+        const struct if_msghdrl *m = (const struct if_msghdrl *)p;
+        size_t n = 0;
+
+        if (m->ifm_msglen == 0 || m->ifm_msglen > end - p)
+            break;
+        if (m->ifm_type == RTM_IFINFO)
+            n = mldr_darwin_ifinfo(m, record.bytes);
+        else if (m->ifm_type == RTM_NEWADDR)
+            n = mldr_darwin_ifaddr((const struct ifa_msghdrl *)p, record.bytes);
+        /* total only grows: after the first record that does not fit none is written */
+        if (n != 0 && total + n <= capacity) {
+            memcpy(old + total, record.bytes, n);
+            copied = total + n;
+        }
+        total += n;
+        p += m->ifm_msglen;
+    }
+    freebsd_raw_syscall(SYS_munmap, table, (long)mapped, 0, 0, 0, 0);
+
+    if (old != NULL && total > capacity) {
+        *oldlen = copied;
+        return -ENOMEM;
+    }
+    *oldlen = total;
+    return 0;
+}
+/* END_MLDR_DARLING_IFLIST */
+
 /* START_MLDR_DARLING_PROC_INCLUDE */
 #include "darling_procinfo.h" /* needs freebsd_raw_syscall */
 /* END_MLDR_DARLING_PROC_INCLUDE */
@@ -3456,9 +3687,10 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
     case LINUX_SYS_munmap:
         return freebsd_raw_syscall(SYS_munmap, a1, a2, 0, 0, 0, 0);
     case LINUX_SYS_ioctl:
-        /* The guest's NET_RT_IFLIST emulation asks with Linux SIOCGIF* ioctls;
-         * the interface ones have to be translated to the host's ifreq ioctls
-         * (see linux_ifioctl.h), linux_fd_ioctl has the rest. */
+        /* Linux's SIOCGIF* numbers, which guest libraries built before
+         * DARLING_PR_IFLIST use for their interface list, are translated to the
+         * host's ifreq ioctls (see linux_ifioctl.h), linux_fd_ioctl has the
+         * rest. */
         if (lif_is_linux_if_ioctl((unsigned long)a2))
             return linux_if_ioctl(a1, (unsigned long)a2, a3);
         return linux_fd_ioctl(a1, (unsigned long)a2, a3);
@@ -4513,6 +4745,8 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             return mldr_proc_set_thread_name((const char *)a2);
         case DARLING_PR_MOUNTS:
             return mldr_darling_mounts(a2, a3, (struct mldr_darwin_statfs64 *)a4, a5);
+        case DARLING_PR_IFLIST:
+            return mldr_darling_iflist(a2, a3, (char *)a4, (size_t *)a5);
         case DARLING_PR_PROC:
             return mldr_darling_proc(a2, (int)a3, (uint64_t)a4, (void *)a5, a6);
         case 2:  /* PR_GET_PDEATHSIG: int *arg2 */
