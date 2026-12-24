@@ -584,6 +584,29 @@ static void report_dserver_end(pid_t dserver_pid, int st, int known) {
 }
 /* END_REPORT_DSERVER_END */
 
+/* START_GUEST_WAIT */
+/*
+ * purpose:  Wait for the guest, and name the end of the server when it happens. A guest on a dead server may never
+ *           return, and whoever then stops this launcher would get no word of the crash.
+ * input:    guest — the guest child; dserver_pid — the server child, set to -1 once it has been reaped here
+ * output:   the wait status of the guest
+ */
+static int wait_for_guest(pid_t guest, pid_t *dserver_pid) {
+    for (;;) {
+        int st = 0;
+        pid_t r = waitpid(-1, &st, 0);
+        if (r == guest)
+            return st;
+        if (r > 0 && r == *dserver_pid) {
+            report_dserver_end(r, st, 1);
+            *dserver_pid = -1;
+        } else if (r < 0 && errno != EINTR) {
+            return 0;
+        }
+    }
+}
+/* END_GUEST_WAIT */
+
 /*
  * purpose:  Stop this launcher's own darlingserver after the guest is gone.
  * input:    dserver_pid — the server child forked by this launcher;
@@ -1638,12 +1661,13 @@ fprintf(stderr, "[launch] STAGE-STEP pre-dserver t=%lds\n", (long)(time(NULL) - 
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
 
-    int gst = 0;
-    while (waitpid(guest, &gst, 0) < 0 && errno == EINTR)
-        ;
+    int gst = wait_for_guest(guest, &dserver_pid);
     fprintf(stderr, "[launch] GUEST-EXIT pid=%d status=0x%x t=%lds\n",
             (int)guest, gst, (long)(time(NULL) - launch_t0));
-    stop_dserver(dserver_pid, lifetime[1]);
+    if (dserver_pid > 0)
+        stop_dserver(dserver_pid, lifetime[1]);
+    else
+        close(lifetime[1]);
 
     if (WIFSIGNALED(gst)) {
         /* Same wait status for the caller as the exec'd guest gave before;

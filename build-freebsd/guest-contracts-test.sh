@@ -320,6 +320,41 @@ else
 	cat "$T/cc.log" >&2; ck extra-block-builds 1
 fi
 
+# the launcher's wait for the guest, cut out and built for the host: a server that ends first is named first
+{
+	printf '#include <errno.h>\n#include <signal.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <sys/wait.h>\n#include <unistd.h>\n'
+	sed -n '/\/\* START_REPORT_DSERVER_END/,/\/\* END_REPORT_DSERVER_END/p' "$SMOKE"
+	sed -n '/\/\* START_GUEST_WAIT/,/\/\* END_GUEST_WAIT/p' "$SMOKE"
+	cat <<'EOT'
+int main(void) {
+	pid_t dead = fork();
+	if (dead == 0) abort();
+	pid_t guest = fork();
+	if (guest == 0) { sleep(1); fputs("guest-end\n", stderr); _exit(3); }
+	pid_t s = dead;
+	int st = wait_for_guest(guest, &s);
+	fprintf(stderr, "guest=%d reaped=%d\n", WEXITSTATUS(st), s == -1);
+	pid_t alive = fork();
+	if (alive == 0) { pause(); _exit(0); }
+	guest = fork();
+	if (guest == 0) _exit(5);
+	s = alive;
+	st = wait_for_guest(guest, &s);
+	fprintf(stderr, "guest=%d left=%d\n", WEXITSTATUS(st), s == alive);
+	kill(alive, SIGKILL);
+	waitpid(alive, &st, 0);
+	return 0;
+}
+EOT
+} >"$T/wait.c"
+if "${CC:-cc}" -o "$T/wait" "$T/wait.c" 2>"$T/cc.log"; then
+	"$T/wait" >"$T/out" 2>&1
+	[ "$(sed 's/pid=[0-9]*/pid=N/; s/ core$//' "$T/out" | tr '\n' ';')" = \
+		"[launch] DSERVER-CRASH pid=N signal=6;guest-end;guest=3 reaped=1;guest=5 left=1;" ]; ck server-end-named-at-once $?
+else
+	cat "$T/cc.log" >&2; ck guest-wait-builds 1
+fi
+
 if [ -z "$tfail" ]; then echo "GUEST-CONTRACTS-TEST pass"; exit 0; fi
 echo "GUEST-CONTRACTS-TEST fail$tfail"
 exit 1
