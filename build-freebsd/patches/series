@@ -710,3 +710,7 @@ xnu xnu-emulation-received-cloexec.patch
 # actions, and a failed SETEXEC kept them. Applies after xnu-emulation-received-cloexec.patch. Checked by
 # spawn-file-actions-probe.
 xnu xnu-emulation-spawn-attribute-order.patch
+# xnu-emulation-spawn-restricted-attributes.patch: posix_spawn took persona, credential, coalition and process type
+# requests and dropped them in silence. Applies after xnu-emulation-spawn-attribute-order.patch. Checked by
+# spawn-file-actions-probe.
+xnu xnu-emulation-spawn-restricted-attributes.patch

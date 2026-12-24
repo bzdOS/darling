@@ -1,0 +1,232 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/conversion/process/posix_spawn.h b/darling/src/libsystem_kernel/emulation/include/conversion/process/posix_spawn.h
+index 48526f0..d6c9134 100644
+--- a/darling/src/libsystem_kernel/emulation/include/conversion/process/posix_spawn.h
++++ b/darling/src/libsystem_kernel/emulation/include/conversion/process/posix_spawn.h
+@@ -3,6 +3,7 @@
+ 
+ #include <sys/types.h>
+ #include <limits.h>
++#include <stdint.h>
+ #include <mach/mach_port.h>
+ 
+ typedef enum {
+@@ -24,9 +25,67 @@ struct xnu__posix_spawnattr
+ 	int psa_binprefs[4];
+ 	int psa_pcontrol;
+ 	int psa_apptype;
+-	/* more fields that we don't support anyway */
++	uint64_t psa_cpumonitor_percent;
++	uint64_t psa_cpumonitor_interval;
++	uint64_t psa_reserved;
++	short psa_jetsam_flags;
++	int psa_priority;
++	int psa_memlimit_active;
++	int psa_memlimit_inactive;
++	uint64_t psa_qos_clamp;
++	int psa_darwin_role;
++	int psa_thread_limit;
++	uint64_t psa_max_addr;
++	/* the fields that follow are not read */
+ };
+ typedef struct xnu__posix_spawnattr* xnu_posix_spawnattr_t;
++_Static_assert(__builtin_offsetof(struct xnu__posix_spawnattr, psa_max_addr) == 96, "layout of libsyscall's attributes");
++
++/* START_SPAWN_CREDENTIALS */
++#define XNU_PROC_TYPE_MASK 0x0F00
++#define XNU_PROC_TYPE_DRIVER 0x0700
++
++#define XNU_NGROUPS 16
++#define XNU_POSIX_CRED_UID 0x00010000
++#define XNU_POSIX_CRED_GID 0x00020000
++#define XNU_POSIX_CRED_GROUPS 0x00040000
++#define XNU_POSIX_CRED_LOGIN 0x00080000
++
++struct xnu__posix_spawn_posix_cred_info
++{
++	unsigned int pspci_flags;
++	unsigned int pspci_uid;
++	unsigned int pspci_gid;
++	unsigned int pspci_ngroups;
++	unsigned int pspci_groups[XNU_NGROUPS];
++	unsigned int pspci_gmuid;
++	char pspci_login[256];
++};
++
++struct xnu__posix_spawn_persona_info
++{
++	unsigned int pspi_id;
++	unsigned int pspi_flags;
++	unsigned int pspi_uid;
++	unsigned int pspi_gid;
++	unsigned int pspi_ngroups;
++	unsigned int pspi_groups[XNU_NGROUPS];
++	unsigned int pspi_gmuid;
++};
++
++struct xnu__posix_spawn_coalition_info
++{
++	struct {
++		uint64_t psci_id;
++		uint32_t psci_role;
++		uint32_t psci_reserved1;
++		uint64_t psci_reserved2;
++	} psci_info[2];
++};
++_Static_assert(sizeof(struct xnu__posix_spawn_posix_cred_info) == 340, "layout of libsyscall's credentials");
++_Static_assert(sizeof(struct xnu__posix_spawn_persona_info) == 88, "layout of libsyscall's persona");
++_Static_assert(sizeof(struct xnu__posix_spawn_coalition_info) == 48, "layout of libsyscall's coalitions");
++/* END_SPAWN_CREDENTIALS */
+ 
+ struct xnu__psfa_action
+ {
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/process/posix_spawn.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/process/posix_spawn.h
+index e594e65..58198cf 100644
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/process/posix_spawn.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/process/posix_spawn.h
+@@ -12,6 +12,14 @@ struct _posix_spawn_args_desc
+ 	const xnu_posix_spawn_file_actions_t factp;
+ 	unsigned long port_actions_size;
+ 	void* pactp;
++	unsigned long mac_extensions_size;
++	const void* mac_extensions;
++	unsigned long coal_info_size;
++	const struct xnu__posix_spawn_coalition_info* coal_info;
++	unsigned long persona_info_size;
++	const struct xnu__posix_spawn_persona_info* persona_info;
++	unsigned long posix_cred_info_size;
++	const struct xnu__posix_spawn_posix_cred_info* posix_cred_info;
+ };
+ 
+ long sys_posix_spawn(int* pid, const char* path, const struct _posix_spawn_args_desc* desc,
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
+index a868d3b..e82f852 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
+@@ -26,6 +26,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/getgid.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/setuid.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/setgid.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/unistd/getgroups.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/setpgid.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/setsid.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/fileport_makefd.h>
+@@ -115,6 +116,91 @@ static long spawn_make_way(const struct xnu__psfa_action* act, int* ours)
+ }
+ /* END_SPAWN_MAKE_WAY */
+ 
++/* START_SPAWN_REFUSAL */
++// What XNU refuses while it reads the attributes, before anything of the child exists. Zero when there is nothing
++// to refuse, the negative BSD error otherwise.
++static int spawn_refusal(const struct _posix_spawn_args_desc* desc)
++{
++	const struct xnu__posix_spawnattr* attr;
++
++	if (!desc)
++		return 0;
++	attr = desc->attrp;
++
++	// a persona is for holders of an entitlement, and nothing here grants entitlements
++	if (desc->persona_info_size != 0 && desc->persona_info)
++		return desc->persona_info_size != sizeof(*desc->persona_info) ? -ERANGE : -EPERM;
++
++	if (desc->posix_cred_info_size != 0 && desc->posix_cred_info)
++	{
++		const struct xnu__posix_spawn_posix_cred_info* cred = desc->posix_cred_info;
++
++		if (desc->posix_cred_info_size != sizeof(*cred))
++			return -ERANGE;
++		if (sys_getuid() != 0)
++			return -EPERM;
++		if ((cred->pspci_flags & XNU_POSIX_CRED_GROUPS) && cred->pspci_ngroups > XNU_NGROUPS)
++			return -EINVAL;
++		// there is no login name of a session to set
++		if (cred->pspci_flags & XNU_POSIX_CRED_LOGIN)
++			return -ENOTSUP;
++	}
++
++	if (!attr)
++		return 0;
++
++	// an entitlement again
++	if ((attr->psa_apptype & XNU_PROC_TYPE_MASK) == XNU_PROC_TYPE_DRIVER)
++		return -EPERM;
++
++	// XNU keeps the unprivileged out of named coalitions and wants a resource coalition among those that are named
++	if (!(attr->psa_flags & POSIX_SPAWN_SETEXEC) && desc->coal_info_size != 0 && desc->coal_info)
++	{
++		for (int i = 0; i < 2; i++)
++			if ((i + 1) * sizeof(desc->coal_info->psci_info[0]) <= desc->coal_info_size
++					&& desc->coal_info->psci_info[i].psci_id != 0)
++				return -EPERM;
++		return -EINVAL;
++	}
++	return 0;
++}
++/* END_SPAWN_REFUSAL */
++
++/* START_SPAWN_UNAPPLIED */
++// Policy and limits that XNU would put on the new process and that nothing here enforces. The launch goes on, as
++// every job of launchd carries some of them, but not without a word.
++static void spawn_report_unapplied(const struct xnu__posix_spawnattr* attr)
++{
++	if (!(attr->psa_apptype & XNU_PROC_TYPE_MASK) && !attr->psa_qos_clamp && !attr->psa_darwin_role
++			&& !attr->psa_pcontrol && !attr->psa_cpumonitor_percent && !attr->psa_jetsam_flags
++			&& !attr->psa_thread_limit && !attr->psa_max_addr)
++		return;
++
++	__simple_kprintf("posix_spawn: not applied: apptype=0x%x qos_clamp=%llu role=%d pcontrol=%d cpumonitor=%llu "
++			"jetsam=0x%x thread_limit=%d max_addr=0x%llx",
++			(unsigned int)attr->psa_apptype, (unsigned long long)attr->psa_qos_clamp, attr->psa_darwin_role,
++			attr->psa_pcontrol, (unsigned long long)attr->psa_cpumonitor_percent,
++			(unsigned int)(unsigned short)attr->psa_jetsam_flags, attr->psa_thread_limit,
++			(unsigned long long)attr->psa_max_addr);
++}
++/* END_SPAWN_UNAPPLIED */
++
++/* START_SPAWN_ADOPT_CREDENTIALS */
++// XNU's order: the user goes last, while the rest may still be changed
++static long spawn_adopt_credentials(const struct xnu__posix_spawn_posix_cred_info* cred)
++{
++	long ret = 0;
++
++	if (cred->pspci_flags & XNU_POSIX_CRED_GID)
++		ret = sys_setgid(cred->pspci_gid);
++	if (ret >= 0 && (cred->pspci_flags & XNU_POSIX_CRED_GROUPS))
++		ret = __setgroups(cred->pspci_ngroups, cred->pspci_groups);
++	if (ret >= 0 && (cred->pspci_flags & XNU_POSIX_CRED_UID))
++		ret = sys_setuid(cred->pspci_uid);
++	return ret;
++}
++/* END_SPAWN_ADOPT_CREDENTIALS */
++
+ long sys_posix_spawn(int* pid, const char* path, const struct _posix_spawn_args_desc* desc,
+ 		char** argvp, char** envp)
+ {
+@@ -126,6 +212,12 @@ long sys_posix_spawn(int* pid, const char* path, const struct _posix_spawn_args_
+ 	unsigned int old_sigmask = 0;
+ 	bool sigmask_replaced = false;
+ 
++	ret = spawn_refusal(desc);
++	if (ret < 0)
++		return ret;
++	if (desc && desc->attrp)
++		spawn_report_unapplied(desc->attrp);
++
+ 	if (fileport_count > 0)
+ 	{
+ 		fileports = (int*) __builtin_alloca(fileport_count * sizeof(int));
+@@ -349,6 +441,14 @@ no_fork:
+ 				sys_setgid(sys_getgid());
+ 				sys_setuid(sys_getuid());
+ 			}
++			if (desc->posix_cred_info_size != 0 && desc->posix_cred_info)
++			{
++				// XNU changes the credentials of a process it has just made, not of the caller of SETEXEC
++				ret = (desc->attrp->psa_flags & POSIX_SPAWN_SETEXEC) ? -ENOTSUP
++						: spawn_adopt_credentials(desc->posix_cred_info);
++				if (ret < 0)
++					goto fail;
++			}
+ 			if (desc->attrp->psa_flags & POSIX_SPAWN_SETPGROUP)
+ 			{
+ 				ret = sys_setpgid(0, desc->attrp->psa_pgroup);
