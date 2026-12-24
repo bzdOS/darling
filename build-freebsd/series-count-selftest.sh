@@ -42,3 +42,17 @@ out=$(DARLING_LOCK_HELD=1 DARLING_SRC_DIR="$HERE/.." DARLING_BUILD_DIR="$T2" CHR
 if [ $rc -eq 1 ] && printf '%s\n' "$out" | grep -q 'SERIES-ABORT reason=chrome-app' && grep -q 'SERIES-ABORT reason=chrome-app' "$T2/sum2/abortp.txt"; then
 	echo "SERIES-ABORT-SELFTEST pass rc=$rc reason=chrome-app summary written"
 else echo "SERIES-ABORT-SELFTEST FAIL rc=$rc out=$out"; exit 1; fi
+# CHROME_GPU_ARGS in chrome-sr-batch.sh: unset keeps --disable-gpu, set and empty drops it, a value replaces it
+gpu_args() (
+	unset CHROME_GPU_ARGS; CHROME_EXTRA_ARGS=--extra
+	[ $# -eq 0 ] || CHROME_GPU_ARGS=$1
+	eval "$(sed -n '/START_CHROME_ARGS/,/END_CHROME_ARGS/p' "$HERE/chrome-sr-batch.sh")"
+	printf '%s\n' $CHROME_ARGS | tr '\n' ' '
+)
+ga_unset=$(gpu_args); ga_empty=$(gpu_args ''); ga_set=$(gpu_args '--use-angle=swiftshader')
+ga_ok=1
+case " $ga_unset" in *" --disable-gpu "*" --extra file://"*) ;; *) ga_ok=0;; esac
+case " $ga_empty" in *disable-gpu*) ga_ok=0;; *" --user-data-dir=/wlprofile --no-first-run "*" --extra file://"*) ;; *) ga_ok=0;; esac
+case " $ga_set" in *disable-gpu*) ga_ok=0;; *" --use-angle=swiftshader --no-first-run "*) ;; *) ga_ok=0;; esac
+if [ "$ga_ok" = 1 ]; then echo "SERIES-GPU-ARGS-SELFTEST pass unset=disable-gpu empty=none set=replaced"
+else echo "SERIES-GPU-ARGS-SELFTEST FAIL unset=$ga_unset empty=$ga_empty set=$ga_set"; exit 1; fi

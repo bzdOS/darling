@@ -143,7 +143,11 @@ case " $CHROME_EXTRA_ARGS " in
 	STARTUP_TRACE=$XR/startup-trace.json
 	CHROME_EXTRA_ARGS="$CHROME_EXTRA_ARGS --trace-startup-format=json --trace-startup-file=/Volumes/SystemRoot$STARTUP_TRACE" ;;
 esac
-export CHROME_ARGS="--no-sandbox --user-data-dir=/wlprofile --disable-gpu --no-first-run --no-default-browser-check --disable-background-networking --disable-component-update --disable-sync --disable-breakpad --disable-crash-reporter ${CHROME_EXTRA_ARGS} file:///wlpage/page.html"
+# START_CHROME_ARGS
+# No GPU process unless CHROME_GPU_ARGS says otherwise: set and empty leaves the choice to Chrome, a value replaces the switch.
+: "${CHROME_GPU_ARGS=--disable-gpu}"
+export CHROME_ARGS="--no-sandbox --user-data-dir=/wlprofile ${CHROME_GPU_ARGS} --no-first-run --no-default-browser-check --disable-background-networking --disable-component-update --disable-sync --disable-breakpad --disable-crash-reporter ${CHROME_EXTRA_ARGS} file:///wlpage/page.html"
+# END_CHROME_ARGS
 export CHROME_LOG_PREFIX=chrome-sr
 . "$DARLING_SRC_DIR/build-freebsd/tmp-run-sweep.sh"
 valid=0; i=1
