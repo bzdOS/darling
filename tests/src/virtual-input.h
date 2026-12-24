@@ -3,12 +3,16 @@
  * keyboard on the seat. The devices are spoken to the compositor over a connection of the probe's own, through the
  * guest's libwayland-client: zwlr_virtual_pointer_v1 and zwp_virtual_keyboard_v1.
  * Include it after die() and need(); make_input_devices() before the first window. move_pointer() moves the pointer; the
- * window under it gets the keyboard focus, if the compositor has the focus follow the pointer (sway does). */
+ * window under it gets the keyboard focus, if the compositor has the focus follow the pointer (sway does).
+ * press_super_f() presses that chord: where sway has it bound to fullscreen, as in its default configuration and in the
+ * window gate, the window with the focus goes full screen or comes back from it. */
 #ifndef PROBE_VIRTUAL_INPUT_H
 #define PROBE_VIRTUAL_INPUT_H
 
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <dlfcn.h>
 
 struct wl_message { const char *name; const char *signature; const void **types; };
@@ -44,7 +48,7 @@ static uint32_t (*proxy_version)(void *proxy);
 static int (*roundtrip)(void *display);
 static int (*flush)(void *display);
 static void *registry_interface, *seat_interface;
-static void *wl, *wl_seat, *pointer_manager, *keyboard_manager, *virtual_pointer;
+static void *wl, *wl_seat, *pointer_manager, *keyboard_manager, *virtual_pointer, *virtual_keyboard;
 
 static void *bind_global(void *registry, uint32_t name, const void *interface, const char *interface_name)
 {
@@ -118,7 +122,7 @@ static void make_input_devices(void)
 	args[0].o = wl_seat;
 	args[1].n = 0;
 	virtual_pointer = marshal(pointer_manager, 0, &pointer_if, 1, 0, args);
-	marshal(keyboard_manager, 0, &keyboard_if, 1, 0, args);
+	virtual_keyboard = marshal(keyboard_manager, 0, &keyboard_if, 1, 0, args);
 	roundtrip(wl);
 }
 
@@ -135,6 +139,50 @@ static void move_pointer(uint32_t x, uint32_t y)
 	args[4].u = 1000;
 	marshal(virtual_pointer, 1, 0, 1, 0, args);
 	marshal(virtual_pointer, 4, 0, 1, 0, args);
+	flush(wl);
+}
+
+/* the numbers of the keys are those of the kernel, 8 less than in the keymap */
+#define KEY_NUMBER_F 33
+#define SUPER_IS_DOWN 0x40
+
+static const char super_f_keymap[] =
+	"xkb_keymap { xkb_keycodes { minimum = 8; maximum = 255; <LWIN> = 133; <AC04> = 41; };"
+	" xkb_types { include \"complete\" }; xkb_compatibility { include \"complete\" };"
+	" xkb_symbols { key <LWIN> { [ Super_L ] }; key <AC04> { [ f ] }; modifier_map Mod4 { <LWIN> }; }; };";
+
+static void keyboard_request(uint32_t opcode, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
+{
+	union wl_argument args[4];
+	args[0].u = a;
+	args[1].u = b;
+	args[2].u = c;
+	args[3].u = d;
+	marshal(virtual_keyboard, opcode, 0, 1, 0, args);
+}
+
+static void press_super_f(void)
+{
+	static int has_keymap;
+	if (!has_keymap) {
+		char path[] = "/tmp/probe-keymap.XXXXXX";
+		int file = mkstemp(path);
+		if (file < 0 || write(file, super_f_keymap, sizeof super_f_keymap) != (ssize_t)sizeof super_f_keymap)
+			die("no file for the keymap");
+		unlink(path);
+		union wl_argument args[3];
+		args[0].u = 1; /* a text of xkb version 1 */
+		args[1].h = file;
+		args[2].u = sizeof super_f_keymap;
+		marshal(virtual_keyboard, 0, 0, 1, 0, args);
+		roundtrip(wl);
+		close(file);
+		has_keymap = 1;
+	}
+	keyboard_request(2, SUPER_IS_DOWN, 0, 0, 0);
+	keyboard_request(1, input_time += 10, KEY_NUMBER_F, 1, 0);
+	keyboard_request(1, input_time += 10, KEY_NUMBER_F, 0, 0);
+	keyboard_request(2, 0, 0, 0, 0);
 	flush(wl);
 }
 

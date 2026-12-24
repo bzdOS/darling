@@ -46,6 +46,7 @@ composite-only-probe script window-draw-probe.sh
 field-editor-probe script window-draw-probe.sh
 own-window-activation-probe script window-draw-probe.sh
 window-coordinates-probe script window-draw-probe.sh
+window-compositor-size-probe script window-draw-probe.sh
 window-query-quiet-probe script window-draw-probe.sh
 window-resize-animation-probe script window-draw-probe.sh
 window-size-limits-probe script window-draw-probe.sh

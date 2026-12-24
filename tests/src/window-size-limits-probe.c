@@ -148,6 +148,8 @@ int main(void)
 	set("setMinSize:", 0, 0);
 	expect("no-limits", 0, 0, 0, 0);
 
+	/* the compositor may have given the window another size, as one that tiles does */
+	set("setContentSize:", 400, 300);
 	SEND(void, unsigned long)(window, S("setStyleMask:"), 1 | 2 | 4);
 	Size fixed = frame_of(400, 300);
 	expect("made-fixed", fixed.w, fixed.h, fixed.w, fixed.h);

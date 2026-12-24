@@ -13,3 +13,4 @@ window-size-limits-probe 120
 field-editor-probe 120
 own-window-activation-probe 120
 window-coordinates-probe 120
+window-compositor-size-probe 120
