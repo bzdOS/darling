@@ -42,8 +42,13 @@ __asm__(
 #define CM "/System/Library/Frameworks/CoreMedia.framework/Versions/A/CoreMedia"
 #define MA "/System/Library/Frameworks/MediaAccessibility.framework/Versions/A/MediaAccessibility"
 #define ACC "/System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate"
+#define CV "/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo"
+#define QC "/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore"
 
-/* kind: d = double in xmm0, m = struct written through rdi, p = two integer registers, i = integer in rax, v = void */
+/* kind: d = double in xmm0, m = struct written through rdi, t = translation matrix written through rdi,
+ * p = two integer registers (value: what rdx holds, rax is zero), i = integer in rax, v = void.
+ * A name that a real framework exports is left out of the injected images, so it is asked of that framework: with no
+ * buffer the clean rect is empty and the refresh period of no display link is kCVIndefiniteTime. */
 static const struct { char kind; const char *image, *name; double value; unsigned size; } cases[] = {
     {'d', CGX, "CGEventSourceSecondsSinceLastEventType", 0.0, 0},
     {'d', EXTRAS, "CGDisplayRotation", 0.0, 0},
@@ -53,9 +58,9 @@ static const struct { char kind; const char *image, *name; double value; unsigne
     {'m', CM, "CMTimeMake", 0, 24},
     {'m', CM, "CMSampleBufferGetPresentationTimeStamp", 0, 24},
     {'m', EXTRAS, "CMTimeMake", 0, 24},
-    {'m', EXTRAS, "CVImageBufferGetCleanRect", 0, 32},
-    {'m', EXTRAS, "CATransform3DMakeTranslation", 0, 128},
-    {'p', EXTRAS, "CVDisplayLinkGetNominalOutputVideoRefreshPeriod", 0, 0},
+    {'m', CV, "CVImageBufferGetCleanRect", 0, 32},
+    {'t', QC, "CATransform3DMakeTranslation", 0, 128},
+    {'p', CV, "CVDisplayLinkGetNominalOutputVideoRefreshPeriod", 0x1p32, 0},
     {'i', EXTRAS, "AECreateAppleEvent", 0, 0},
     {'i', EXTRAS, "AECreateDesc", 0, 0},
     {'i', EXTRAS, "AEDisposeDesc", 0, 0},
@@ -91,6 +96,20 @@ static void check_buffer(const char *what, const char *where, const unsigned cha
     verdict(what, where, z == size && buf[size] == 0xAA && rax == buf, seen);
 }
 
+/* the matrix that moves by (2, 3, 4), the byte after it untouched, and rax must hand the buffer back */
+static void check_translation(const char *what, const char *where, void *fn)
+{
+    static const double want[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 2, 3, 4, 1};
+    unsigned char buf[192];
+    char seen[96];
+    memset(buf, 0xAA, sizeof buf);
+    void *rax = ((void *(*)(void *, double, double, double))fn)(buf, 2, 3, 4);
+    int same = !memcmp(buf, want, sizeof want);
+    snprintf(seen, sizeof seen, "matrix %s, next=%02x, rax %s", same ? "right" : "wrong", buf[sizeof want],
+             rax == buf ? "is the buffer" : "is not the buffer");
+    verdict(what, where, same && buf[sizeof want] == 0xAA && rax == buf, seen);
+}
+
 static void functions(void)
 {
     unsigned i;
@@ -106,6 +125,10 @@ static void functions(void)
             continue;
         }
         fflush(stdout);
+        if (cases[i].kind == 't') {
+            check_translation(cases[i].name, cases[i].image, fn);
+            continue;
+        }
         if (cases[i].kind == 'm') {
             memset(buf, 0xAA, sizeof buf);
             void *rax = ((void *(*)(void *, long, long))fn)(buf, 0, 0);
@@ -120,7 +143,7 @@ static void functions(void)
             verdict(cases[i].name, cases[i].image, got == cases[i].value, seen);
         } else if (cases[i].kind == 'p') {
             snprintf(seen, sizeof seen, "rax=%llx rdx=%llx", (unsigned long long)r.rax, (unsigned long long)r.rdx);
-            verdict(cases[i].name, cases[i].image, !r.rax && !r.rdx, seen);
+            verdict(cases[i].name, cases[i].image, !r.rax && r.rdx == (uint64_t)cases[i].value, seen);
         } else if (cases[i].kind == 'i') {
             snprintf(seen, sizeof seen, "rax=%llx", (unsigned long long)r.rax);
             verdict(cases[i].name, cases[i].image, !(uint32_t)r.rax, seen);
