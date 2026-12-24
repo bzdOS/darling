@@ -796,3 +796,6 @@ cocotron cocotron-diagnostics-to-stderr.patch
 foundation foundation-diagnostics-to-stderr.patch
 # corefoundation-diagnostics-to-stderr.patch: corefoundation: the same. Applies after every earlier corefoundation patch.
 corefoundation corefoundation-diagnostics-to-stderr.patch
+# xnu-emulation-diagnostics-to-stderr.patch: xnu: __simple_printf and the work interval stubs write to standard error.
+# Applies after every earlier xnu patch.
+xnu xnu-emulation-diagnostics-to-stderr.patch
