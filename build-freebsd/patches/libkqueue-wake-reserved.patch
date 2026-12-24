@@ -1,0 +1,58 @@
+diff --git a/src/linux/platform.c b/src/linux/platform.c
+--- a/src/linux/platform.c
++++ b/src/linux/platform.c
+@@ -63,7 +63,6 @@ linux_kqueue_init(struct kqueue *kq)
+     /* START_OWN_DESCRIPTOR */
+     // The guest's descriptors only name the queue: it may duplicate them, close them or put a file over
+     // them while the knotes and the waits are still there.
+-    kq->kq_wakefd = -1;
+     kq->kq_epfd = _dup_4libkqueue(kq->kq_id);
+     if (kq->kq_epfd < 0) {
+         errno = -kq->kq_epfd;
+@@ -73,7 +72,20 @@ linux_kqueue_init(struct kqueue *kq)
+     (void) _private_fd_4libkqueue(kq->kq_epfd);
+     /* END_OWN_DESCRIPTOR */
+ 
++    /* START_QUEUE_WAKE_RESERVE */
++    // taken now: the last close may come when the table is full, and a waiter must be woken all the same
++    kq->kq_wakefd = eventfd(1, EFD_CLOEXEC);
++    if (kq->kq_wakefd < 0) {
++        dbg_perror("eventfd");
++        __close_for_kqueue(kq->kq_epfd);
++        __close_for_kqueue(kq->kq_id);
++        return (-1);
++    }
++    (void) _private_fd_4libkqueue(kq->kq_wakefd);
++    /* END_QUEUE_WAKE_RESERVE */
++
+     if (filter_register_all(kq) < 0) {
++        __close_for_kqueue(kq->kq_wakefd);
+         __close_for_kqueue(kq->kq_epfd);
+         __close_for_kqueue(kq->kq_id);
+         return (-1);
+@@ -125,24 +137,12 @@ void
+ linux_kqueue_wake(struct kqueue *kq)
+ {
+     struct epoll_event ev;
+-    int fd;
+ 
+     /* readable from the start and never read: every wait returns, one which has not begun yet too */
+-    fd = eventfd(1, EFD_CLOEXEC);
+-    if (fd < 0) {
+-        dbg_perror("eventfd");
+-        return;
+-    }
+-    (void) _private_fd_4libkqueue(fd);
+-
+     memset(&ev, 0, sizeof(ev));
+     ev.events = EPOLLIN;
+-    if (epoll_ctl(kq->kq_epfd, EPOLL_CTL_ADD, fd, &ev) < 0) {
++    if (epoll_ctl(kq->kq_epfd, EPOLL_CTL_ADD, kq->kq_wakefd, &ev) < 0)
+         dbg_perror("epoll_ctl(2)");
+-        __close_for_kqueue(fd);
+-        return;
+-    }
+-    kq->kq_wakefd = fd;
+ }
+ /* END_QUEUE_WAKE */
+ 
