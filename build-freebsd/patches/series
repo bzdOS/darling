@@ -610,3 +610,7 @@ xnu xnu-emulation-guest-path-bound.patch
 # nice value with errno untouched; setpriority returned the Linux number. Both return long, and a negative nice value
 # is zero-extended on purpose. Applies after xnu-guest-syscall-wrapper-args.patch.
 xnu xnu-emulation-priority-result.patch
+# xnu-emulation-iflist-host.patch: the NET_RT_IFLIST sysctl was built from Linux interface ioctls, with no interface
+# flags, made-up indexes, room for five interfaces, IPv4 only and success for a buffer that was too short. getifaddrs
+# and if_nametoindex now get the host's list from the loader.
+xnu xnu-emulation-iflist-host.patch
