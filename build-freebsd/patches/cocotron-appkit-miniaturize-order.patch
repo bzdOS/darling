@@ -1,0 +1,211 @@
+diff --git a/AppKit/NSDrawer.subproj/NSDrawer.m b/AppKit/NSDrawer.subproj/NSDrawer.m
+index c943450..baa366c 100644
+--- a/AppKit/NSDrawer.subproj/NSDrawer.m
++++ b/AppKit/NSDrawer.subproj/NSDrawer.m
+@@ -557,6 +557,8 @@ NSString *const NSDrawerDidCloseNotification = @"NSDrawerDidCloseNotification";
+ }
+ 
+ - (void) parentWindowDidDeminiaturize: (NSWindow *) window {
++    if (_state == NSDrawerOpenState)
++        [self _resetWindowOrdering: nil];
+ }
+ 
+ - (void) parentWindowDidClose: (NSWindow *) window {
+diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
+index dee84d9..16fd7e7 100644
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -124,6 +124,13 @@ NSInteger NSBitsPerPixelFromDepth(NSWindowDepth depth) {
+ - (void) dirtyRect: (CGRect) rect;
+ @end
+ 
++// START_NSWINDOW_MINIATURIZE_NOTES
++// answered by a backend whose window system may refuse
++@interface CGWindow (NSWindowMiniaturize)
++- (BOOL) canMiniaturize;
++@end
++// END_NSWINDOW_MINIATURIZE_NOTES
++
+ @interface NSToolbar (NSToolbar_privateForWindow)
+ - (void) _setWindow: (NSWindow *) window;
+ - (NSView *) _view;
+@@ -139,6 +146,12 @@ NSInteger NSBitsPerPixelFromDepth(NSWindowDepth depth) {
+     NSWindowOcclusionState _postedOcclusionState;
+     BOOL _occlusionPostScheduled;
+     // END_NSWINDOW_OCCLUSION
++    // START_NSWINDOW_MINIATURIZE_NOTES
++    // a miniaturization was announced, and what the window was when it happened
++    BOOL _announcedMiniaturized;
++    BOOL _keyBeforeMiniaturize;
++    BOOL _mainBeforeMiniaturize;
++    // END_NSWINDOW_MINIATURIZE_NOTES
+ }
+ 
+ - (NSRect) zoomedFrame;
+@@ -1665,6 +1678,11 @@ static BOOL _allowsAutomaticWindowTabbing;
+     // a handler of the same event may have closed this child; ordering next to no window would show it again
+     if (_parentWindow == nil)
+         return;
++    // START_NSWINDOW_MINIATURIZE_NOTES
++    // it comes back with its parent, not by an activation edge that arrives before that
++    if ([_parentWindow isMiniaturized])
++        return;
++    // END_NSWINDOW_MINIATURIZE_NOTES
+     [self orderWindow: _childOrdering == NSWindowBelow ? NSWindowBelow : NSWindowAbove
+            relativeTo: [_parentWindow windowNumber]];
+ }
+@@ -1682,6 +1700,12 @@ static BOOL _allowsAutomaticWindowTabbing;
+     [self orderOut: nil];
+ }
+ 
++// START_NSWINDOW_MINIATURIZE_NOTES
++- (void) _parentWindowDidDeminiaturize: (NSWindow *) parent {
++    [self _orderAsChildWindow];
++}
++// END_NSWINDOW_MINIATURIZE_NOTES
++
+ - (void) _parentWindowDidChangeFrame: (NSWindow *) parent {
+ }
+ 
+@@ -2618,7 +2642,7 @@ static BOOL _allowsAutomaticWindowTabbing;
+ 
+ - (void) makeKeyAndOrderFront: (id) sender {
+     if ([self isMiniaturized]) {
+-        [_platformWindow deminiaturize];
++        [self deminiaturize: sender];
+     }
+ 
+     // Order window before making it key, per docs and behavior/
+@@ -2764,7 +2788,21 @@ static BOOL _allowsAutomaticWindowTabbing;
+ }
+ 
+ - (void) miniaturize: (id) sender {
++    // START_NSWINDOW_MINIATURIZE_NOTES
++    CGWindow *platform = [self platformWindow];
++
++    // what will not be done is not announced
++    if (![self isMiniaturized] &&
++        (![platform respondsToSelector: @selector(canMiniaturize)] ||
++         [platform canMiniaturize]))
++        [self postNotificationName: NSWindowWillMiniaturizeNotification];
++    // END_NSWINDOW_MINIATURIZE_NOTES
+     [[self platformWindow] miniaturize];
++    // START_NSWINDOW_MINIATURIZE_NOTES
++    // a platform may refuse, and not every backend reports what it was asked to do
++    if ([self isMiniaturized])
++        [self platformWindowMiniaturized: [self platformWindow]];
++    // END_NSWINDOW_MINIATURIZE_NOTES
+     // START_NSWINDOW_OCCLUSION
+     [self _occlusionStateMayHaveChanged];
+     // END_NSWINDOW_OCCLUSION
+@@ -2772,6 +2810,10 @@ static BOOL _allowsAutomaticWindowTabbing;
+ 
+ - (void) deminiaturize: (id) sender {
+     [[self platformWindow] deminiaturize];
++    // START_NSWINDOW_MINIATURIZE_NOTES
++    if (![self isMiniaturized])
++        [self platformWindowDeminiaturized: [self platformWindow]];
++    // END_NSWINDOW_MINIATURIZE_NOTES
+     // START_NSWINDOW_OCCLUSION
+     [self _occlusionStateMayHaveChanged];
+     // END_NSWINDOW_OCCLUSION
+@@ -3146,6 +3188,12 @@ static BOOL _allowsAutomaticWindowTabbing;
+ }
+ 
+ - (void) platformWindowDeminiaturized: (CGWindow *) window {
++    // START_NSWINDOW_MINIATURIZE_NOTES
++    // once for what was announced, and not for a window miniaturized again meanwhile
++    if (!_announcedMiniaturized || [self isMiniaturized])
++        return;
++    _announcedMiniaturized = NO;
++    // END_NSWINDOW_MINIATURIZE_NOTES
+     // START_NSWINDOW_OCCLUSION
+     [self _occlusionStateMayHaveChanged];
+     // END_NSWINDOW_OCCLUSION
+@@ -3155,10 +3203,31 @@ static BOOL _allowsAutomaticWindowTabbing;
+                                 relativeTo: [self windowNumber]];
+     }
+     [self postNotificationName: NSWindowDidDeminiaturizeNotification];
++    // START_NSWINDOW_MINIATURIZE_NOTES
++    // nothing comes back to a window that was closed, or that an observer put away again
++    if ([self isVisible] && ![self isMiniaturized]) {
++        // another window may have taken key or main meanwhile: it keeps them
++        if (_keyBeforeMiniaturize && [NSApp keyWindow] == nil)
++            [self becomeKeyWindow];
++        if (_mainBeforeMiniaturize && [NSApp mainWindow] == nil)
++            [self becomeMainWindow];
++        [[[_childWindows copy] autorelease]
++                makeObjectsPerformSelector: @selector(_parentWindowDidDeminiaturize:)
++                                withObject: self];
++        [_drawers makeObjectsPerformSelector:
++                          @selector(parentWindowDidDeminiaturize:)
++                                  withObject: self];
++    }
++    // END_NSWINDOW_MINIATURIZE_NOTES
+     [NSApp updateWindows];
+ }
+ 
+ - (void) platformWindowMiniaturized: (CGWindow *) window {
++    // START_NSWINDOW_MINIATURIZE_NOTES
++    if (_announcedMiniaturized)
++        return;
++    _announcedMiniaturized = YES;
++    // END_NSWINDOW_MINIATURIZE_NOTES
+     _isActive = NO;
+     // START_NSWINDOW_OCCLUSION
+     [self _occlusionStateMayHaveChanged];
+@@ -3169,15 +3238,21 @@ static BOOL _allowsAutomaticWindowTabbing;
+         [[_sheetContext sheet] orderWindow: NSWindowOut relativeTo: 0];
+     }
+ 
+-    [self postNotificationName: NSWindowDidMiniaturizeNotification];
+-
+-    if ([self isKeyWindow]) {
++    // START_NSWINDOW_MINIATURIZE_NOTES
++    // the window is neither key nor main by the time it is said to be miniaturized, and the
++    // application no longer names it when its delegate hears of that
++    _keyBeforeMiniaturize = [self isKeyWindow];
++    _mainBeforeMiniaturize = [self isMainWindow];
++    if (_keyBeforeMiniaturize) {
++        [NSApp _setKeyWindow: nil];
+         [self resignKeyWindow];
+     }
+-
+-    if ([self isMainWindow]) {
++    if (_mainBeforeMiniaturize) {
++        [NSApp _setMainWindow: nil];
+         [self resignMainWindow];
+     }
++    [self postNotificationName: NSWindowDidMiniaturizeNotification];
++    // END_NSWINDOW_MINIATURIZE_NOTES
+ 
+     [[[_childWindows copy] autorelease]
+             makeObjectsPerformSelector: @selector(_parentWindowDidMiniaturize:)
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index 31c1e17..0a82402 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -1039,6 +1039,10 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+ /* END_WAYLAND_MINIATURIZED */
+ 
+ /* START_WAYLAND_WM_CAPABILITIES */
++- (BOOL) canMiniaturize {
++    return !_cannotMinimize;
++}
++
+ - (void) _setCompositorMinimizes: (BOOL) minimizes {
+     _cannotMinimize = !minimizes;
+     if (_cannotMinimize)
+@@ -1077,6 +1081,12 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+     if ([_delegate respondsToSelector: @selector(_occlusionStateMayHaveChanged)])
+         [_delegate performSelector: @selector(_occlusionStateMayHaveChanged)];
+     // END_NSWINDOW_OCCLUSION
++    // what is posted runs the application: not from inside the dispatch that found this out
++    if ([_delegate respondsToSelector: @selector(platformWindowDeminiaturized:)])
++        [_delegate performSelectorOnMainThread:
++                           @selector(platformWindowDeminiaturized:)
++                                    withObject: self
++                                 waitUntilDone: NO];
+ }
+ 
+ /* Only the change counts: a compositor that ignores the minimize request leaves the window
