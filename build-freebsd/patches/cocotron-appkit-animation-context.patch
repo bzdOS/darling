@@ -1,0 +1,302 @@
+diff --git a/AppKit/NSAnimation/NSAnimationContext.h b/AppKit/NSAnimation/NSAnimationContext.h
+index 57312c2..ecd74c0 100644
+--- a/AppKit/NSAnimation/NSAnimationContext.h
++++ b/AppKit/NSAnimation/NSAnimationContext.h
+@@ -20,6 +20,8 @@
+ #import <Foundation/NSDate.h>
+ #import <Foundation/NSObject.h>
+ 
++@class CAMediaTimingFunction;
++
+ @interface NSAnimationContext : NSObject <NSCopying> {
+ }
+ 
+@@ -28,7 +30,17 @@
+ 
+ + (NSAnimationContext *) currentContext;
+ 
+++ (void) runAnimationGroup: (void (^)(NSAnimationContext *context)) changes
++         completionHandler: (void (^)(void)) completionHandler;
+++ (void) runAnimationGroup: (void (^)(NSAnimationContext *context)) changes;
++
+ - (void) setDuration: (NSTimeInterval) duration;
+ - (NSTimeInterval) duration;
++- (void) setTimingFunction: (CAMediaTimingFunction *) function;
++- (CAMediaTimingFunction *) timingFunction;
++- (void) setCompletionHandler: (void (^)(void)) handler;
++- (void (^)(void)) completionHandler;
++- (void) setAllowsImplicitAnimation: (BOOL) allows;
++- (BOOL) allowsImplicitAnimation;
+ 
+ @end
+\ No newline at end of file
+diff --git a/AppKit/NSAnimation/NSAnimationContext.m b/AppKit/NSAnimation/NSAnimationContext.m
+index abb3477..a9d7fe2 100644
+--- a/AppKit/NSAnimation/NSAnimationContext.m
++++ b/AppKit/NSAnimation/NSAnimationContext.m
+@@ -19,32 +19,254 @@
+  SOFTWARE. */
+ 
+ #import "NSAnimationContext.h"
+-#import <AppKit/NSRaise.h>
++#import <AppKit/NSAnimation.h>
++#import <AppKit/NSWindow.h>
++#import <Foundation/Foundation.h>
++#import <QuartzCore/CAAnimation.h>
++#import <QuartzCore/CATransaction.h>
++#import <objc/runtime.h>
++#include <dispatch/dispatch.h>
++
++// implemented in QuartzCore
++@protocol NSAnimationContextToken
++- (void) finish;
++@end
++
++@interface CATransaction (NSAnimationContext)
+++ (id<NSAnimationContextToken>) _tokenForNewAnimation: (CAAnimation *) animation;
++@end
++
++@interface CAAnimation (NSAnimationContext)
++- (CFTimeInterval) _secondsToEnd;
++@end
++
++// START_NSANIMATIONCONTEXT
++// The settings of a group live in the Core Animation transaction it is, so one context object answers for
++// whatever group is current on the calling thread.
++static NSString *const kAllowsImplicitAnimation =
++        @"NSAllowsImplicitAnimation";
+ 
+ @implementation NSAnimationContext
+ 
+ - (id) copyWithZone: (NSZone *) zone {
+-    return self;
++    return [self retain];
+ }
+ 
+ + (void) beginGrouping {
+-    NSUnimplementedMethod();
++    [CATransaction begin];
+ }
++
+ + (void) endGrouping {
+-    NSUnimplementedMethod();
++    [CATransaction commit];
+ }
+ 
+ + (NSAnimationContext *) currentContext {
+-    NSUnimplementedMethod();
+-    return nil;
++    static NSAnimationContext *context = nil;
++    static dispatch_once_t once;
++
++    dispatch_once(&once, ^{
++        context = [[NSAnimationContext alloc] init];
++    });
++    return context;
++}
++
+++ (void) runAnimationGroup: (void (^)(NSAnimationContext *context)) changes
++         completionHandler: (void (^)(void)) completionHandler
++{
++    [self beginGrouping];
++    @try {
++        // set before the changes: only what is animated after that is waited for
++        if (completionHandler != nil)
++            [CATransaction setCompletionBlock: completionHandler];
++        if (changes != nil)
++            changes([self currentContext]);
++    } @finally {
++        [self endGrouping];
++    }
++}
++
+++ (void) runAnimationGroup: (void (^)(NSAnimationContext *context)) changes {
++    [self runAnimationGroup: changes completionHandler: nil];
+ }
+ 
+ - (void) setDuration: (NSTimeInterval) duration {
+-    NSUnimplementedMethod();
++    [CATransaction setAnimationDuration: duration];
+ }
++
+ - (NSTimeInterval) duration {
+-    NSUnimplementedMethod();
+-    return 0;
++    return [CATransaction animationDuration];
++}
++
++- (void) setTimingFunction: (CAMediaTimingFunction *) function {
++    [CATransaction setAnimationTimingFunction: function];
++}
++
++- (CAMediaTimingFunction *) timingFunction {
++    return [CATransaction animationTimingFunction];
++}
++
++- (void) setCompletionHandler: (void (^)(void)) handler {
++    [CATransaction setCompletionBlock: handler];
++}
++
++- (void (^)(void)) completionHandler {
++    return [CATransaction completionBlock];
++}
++
++- (void) setAllowsImplicitAnimation: (BOOL) allows {
++    [CATransaction setValue: [NSNumber numberWithBool: allows]
++                     forKey: kAllowsImplicitAnimation];
++}
++
++- (BOOL) allowsImplicitAnimation {
++    return [[CATransaction valueForKey: kAllowsImplicitAnimation] boolValue];
++}
++
++@end
++// END_NSANIMATIONCONTEXT
++
++// START_NSWINDOW_ANIMATOR
++// The animator proxy of a window sets the value at once, nothing in between is drawn. The animation stands for
++// the time it would have taken: completion handlers and the animation delegate hear of the end then.
++static char kWindowAnimations, kWindowAnimationTokens;
++
++@interface NSWindow (NSAnimatablePropertyContainer) <
++        NSAnimatablePropertyContainer>
++@end
++
++// the animatable property a message changes, nil when it is not a setter
++static NSString *animatedKey(SEL selector) {
++    NSString *name = NSStringFromSelector(selector);
++    NSUInteger length = [name length];
++
++    if (length < 5 || ![name hasPrefix: @"set"] ||
++        [name rangeOfString: @":"].location != length - 1)
++        return nil;
++
++    return [[[name substringWithRange: NSMakeRange(3, 1)] lowercaseString]
++            stringByAppendingString:
++                    [name substringWithRange: NSMakeRange(4, length - 5)]];
++}
++
++static void startWindowAnimation(NSWindow *window, NSString *key) {
++    // a copy: the one the window holds may be given to the next change as well
++    CAAnimation *animation =
++            [[[window animationForKey: key] copy] autorelease];
++    // taken before the old one is finished, so that a handler the two share does not see a moment with none
++    id<NSAnimationContextToken> token =
++            animation != nil
++                    ? [CATransaction _tokenForNewAnimation: animation]
++                    : nil;
++    NSMutableDictionary *tokens =
++            objc_getAssociatedObject(window, &kWindowAnimationTokens);
++
++    [(id<NSAnimationContextToken>) [tokens objectForKey: key] finish];
++    [tokens removeObjectForKey: key];
++    if (token == nil)
++        return;
++
++    if (tokens == nil) {
++        tokens = [NSMutableDictionary dictionary];
++        objc_setAssociatedObject(window, &kWindowAnimationTokens, tokens,
++                                 OBJC_ASSOCIATION_RETAIN);
++    }
++    [tokens setObject: token forKey: key];
++
++    double seconds = [animation _secondsToEnd];
++
++    if (seconds >= 0)
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
++                                     (int64_t) ((seconds + 0.05) *
++                                                NSEC_PER_SEC)),
++                       dispatch_get_main_queue(), ^{
++                           [token finish];
++                       });
++}
++
++@interface _NSWindowAnimator : NSProxy {
++    NSWindow *_window;
++}
++- initWithWindow: (NSWindow *) window;
++@end
++
++@implementation _NSWindowAnimator
++
++- initWithWindow: (NSWindow *) window {
++    _window = [window retain];
++    return self;
++}
++
++- (void) dealloc {
++    [_window release];
++    [super dealloc];
++}
++
++- (NSMethodSignature *) methodSignatureForSelector: (SEL) selector {
++    return [_window methodSignatureForSelector: selector];
++}
++
++- (BOOL) respondsToSelector: (SEL) selector {
++    return [_window respondsToSelector: selector];
++}
++
++- (void) setAlphaValue: (CGFloat) value {
++    startWindowAnimation(_window, @"alphaValue");
++    [_window setAlphaValue: value];
++}
++
++- (void) setFrame: (NSRect) frame display: (BOOL) display {
++    startWindowAnimation(_window, @"frame");
++    [_window setFrame: frame display: display];
++}
++
++// not the window's own resize animation: the proxy sets the value at once
++- (void) setFrame: (NSRect) frame
++          display: (BOOL) display
++          animate: (BOOL) animate
++{
++    [self setFrame: frame display: display];
++}
++
++- (void) forwardInvocation: (NSInvocation *) invocation {
++    NSString *key = animatedKey([invocation selector]);
++
++    if (key != nil)
++        startWindowAnimation(_window, key);
++    [invocation invokeWithTarget: _window];
++}
++
++@end
++
++@implementation NSWindow (NSAnimatablePropertyContainer)
++
+++ defaultAnimationForKey: (NSString *) key {
++    if ([key isEqualToString: @"alphaValue"] ||
++        [key isEqualToString: @"frame"])
++        return [CABasicAnimation animationWithKeyPath: key];
++
++    return nil;
++}
++
++- animator {
++    return [[[_NSWindowAnimator alloc] initWithWindow: self] autorelease];
++}
++
++- (NSDictionary *) animations {
++    return objc_getAssociatedObject(self, &kWindowAnimations);
++}
++
++- (void) setAnimations: (NSDictionary *) dictionary {
++    objc_setAssociatedObject(self, &kWindowAnimations, dictionary,
++                             OBJC_ASSOCIATION_COPY);
++}
++
++- animationForKey: (NSString *) key {
++    id animation = [[self animations] objectForKey: key];
++
++    if (animation == nil)
++        animation = [[self class] defaultAnimationForKey: key];
++    return animation;
+ }
+ 
+-@end
+\ No newline at end of file
++@end
++// END_NSWINDOW_ANIMATOR
