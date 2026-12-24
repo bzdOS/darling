@@ -156,10 +156,11 @@ double MACaptionAppearanceGetForegroundOpacity(void)
     return 1.0;
 }
 
-void* MACaptionAppearanceGetRelativeCharacterSize(void)
+// a CGFloat comes back in xmm0: a pointer-typed NULL would leave it unset
+double MACaptionAppearanceGetRelativeCharacterSize(void)
 {
     if (verbose) puts("STUB: MACaptionAppearanceGetRelativeCharacterSize called");
-    return NULL;
+    return 1.0;
 }
 
 void* MACaptionAppearanceGetShowCaptions(void)
@@ -192,10 +193,10 @@ double MACaptionAppearanceGetWindowOpacity(void)
     return 1.0;
 }
 
-void* MACaptionAppearanceGetWindowRoundedCornerRadius(void)
+double MACaptionAppearanceGetWindowRoundedCornerRadius(void)
 {
     if (verbose) puts("STUB: MACaptionAppearanceGetWindowRoundedCornerRadius called");
-    return NULL;
+    return 0.0;
 }
 
 void* MACaptionAppearancePrefCopyActiveProfileID(void)

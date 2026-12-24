@@ -42,6 +42,11 @@ OUT="${1:-${BUILD}/suppl-stubs}"
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
 export PATH
 
+# START_STUB_RETURNS_GUARD
+# a stub typed wrong hands its caller garbage: refuse the sources before anything is built
+python3 "${SRC}/build-freebsd/check-stub-returns.py" --root "${SRC}"
+# END_STUB_RETURNS_GUARD
+
 mkdir -p "$OUT" "${BUILD}/stub-data"
 CFW="${OVERLAY}/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
 install_image() { cp "$1" "$2.new" && mv -f "$2.new" "$2"; }

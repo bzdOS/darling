@@ -1,0 +1,170 @@
+/* stub-return-probe: a stubbed function must leave a defined result for the type it returns.
+ * The return registers and the result buffer are filled with a known pattern before each call, so a stub that leaves
+ * them alone is seen. A symbol the installed image does not have is listed as absent. One verdict line:
+ * PROBE-OK checked=N absent=M, or PROBE-FAIL bad=K checked=N absent=M (the bad ones are printed above it). */
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+struct regs { uint64_t rax, rdx, xmm0, xmm1; };
+
+/* calls fn(0, 0) with 12345.0 in rax, rdx, xmm0 and xmm1 and stores what they hold after the return */
+extern void probe_regs(void *fn, struct regs *out);
+__asm__(
+    ".text\n"
+    ".globl _probe_regs\n"
+    "_probe_regs:\n"
+    "    pushq %rbp\n"
+    "    movq %rsp, %rbp\n"
+    "    pushq %rbx\n"
+    "    pushq %rsi\n"
+    "    movq %rdi, %rbx\n"
+    "    movabsq $0x40C81C8000000000, %rax\n"
+    "    movq %rax, %rdx\n"
+    "    movq %rax, %xmm0\n"
+    "    movq %rax, %xmm1\n"
+    "    xorl %edi, %edi\n"
+    "    xorl %esi, %esi\n"
+    "    call *%rbx\n"
+    "    popq %rcx\n"
+    "    movq %rax, 0(%rcx)\n"
+    "    movq %rdx, 8(%rcx)\n"
+    "    movq %xmm0, 16(%rcx)\n"
+    "    movq %xmm1, 24(%rcx)\n"
+    "    popq %rbx\n"
+    "    popq %rbp\n"
+    "    retq\n");
+
+#define EXTRAS "/usr/lib/darling-extras.dylib"
+#define CGX "/usr/lib/CoreGraphicsExtras.dylib"
+#define CM "/System/Library/Frameworks/CoreMedia.framework/Versions/A/CoreMedia"
+#define MA "/System/Library/Frameworks/MediaAccessibility.framework/Versions/A/MediaAccessibility"
+#define ACC "/System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate"
+
+/* kind: d = double in xmm0, m = struct written through rdi, p = two integer registers, i = integer in rax, v = void */
+static const struct { char kind; const char *image, *name; double value; unsigned size; } cases[] = {
+    {'d', CGX, "CGEventSourceSecondsSinceLastEventType", 0.0, 0},
+    {'d', EXTRAS, "CGDisplayRotation", 0.0, 0},
+    {'d', CM, "CMTimeGetSeconds", 0.0, 0},
+    {'d', MA, "MACaptionAppearanceGetRelativeCharacterSize", 1.0, 0},
+    {'d', MA, "MACaptionAppearanceGetWindowRoundedCornerRadius", 0.0, 0},
+    {'m', CM, "CMTimeMake", 0, 24},
+    {'m', CM, "CMSampleBufferGetPresentationTimeStamp", 0, 24},
+    {'m', EXTRAS, "CMTimeMake", 0, 24},
+    {'m', EXTRAS, "CVImageBufferGetCleanRect", 0, 32},
+    {'m', EXTRAS, "CATransform3DMakeTranslation", 0, 128},
+    {'p', EXTRAS, "CVDisplayLinkGetNominalOutputVideoRefreshPeriod", 0, 0},
+    {'i', EXTRAS, "AECreateAppleEvent", 0, 0},
+    {'i', EXTRAS, "AECreateDesc", 0, 0},
+    {'i', EXTRAS, "AEDisposeDesc", 0, 0},
+    {'i', EXTRAS, "AEGetParamDesc", 0, 0},
+    {'i', EXTRAS, "AEInstallEventHandler", 0, 0},
+    {'v', EXTRAS, "CMSetAttachment", 0, 0},
+    {'v', EXTRAS, "DADiskClaim", 0, 0},
+    {'v', ACC, "vDSP_vadd", 0, 0},
+    {'v', "/usr/lib/libsandbox.1.dylib", "sandbox_free_error", 0, 0},
+    {'v', "/usr/lib/IOKitExtras.dylib", "IONotificationPortDestroy", 0, 0},
+};
+
+static int checked, bad, absent;
+
+static void verdict(const char *what, const char *where, int ok, const char *seen)
+{
+    checked++;
+    if (!ok) {
+        bad++;
+        printf("stub-return BAD %s (%s): %s\n", what, where, seen);
+    }
+}
+
+/* the first size bytes must be zero, the next one untouched, and rax must hand the buffer back */
+static void check_buffer(const char *what, const char *where, const unsigned char *buf, unsigned size, const void *rax)
+{
+    char seen[96];
+    unsigned z = 0;
+    while (z < size && !buf[z])
+        z++;
+    snprintf(seen, sizeof seen, "zeroed=%u of %u, next=%02x, rax %s", z, size, buf[size],
+             rax == buf ? "is the buffer" : "is not the buffer");
+    verdict(what, where, z == size && buf[size] == 0xAA && rax == buf, seen);
+}
+
+static void functions(void)
+{
+    unsigned i;
+    for (i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        unsigned char buf[192];
+        struct regs r;
+        char seen[96];
+        void *h = dlopen(cases[i].image, RTLD_NOW);
+        void *fn = h ? dlsym(h, cases[i].name) : 0;
+        if (!fn) {
+            absent++;
+            printf("stub-return absent %s (%s)%s\n", cases[i].name, cases[i].image, h ? "" : ": image not loaded");
+            continue;
+        }
+        fflush(stdout);
+        if (cases[i].kind == 'm') {
+            memset(buf, 0xAA, sizeof buf);
+            void *rax = ((void *(*)(void *, long, long))fn)(buf, 0, 0);
+            check_buffer(cases[i].name, cases[i].image, buf, cases[i].size, rax);
+            continue;
+        }
+        probe_regs(fn, &r);
+        if (cases[i].kind == 'd') {
+            double got;
+            memcpy(&got, &r.xmm0, sizeof got);
+            snprintf(seen, sizeof seen, "xmm0=%g, want %g", got, cases[i].value);
+            verdict(cases[i].name, cases[i].image, got == cases[i].value, seen);
+        } else if (cases[i].kind == 'p') {
+            snprintf(seen, sizeof seen, "rax=%llx rdx=%llx", (unsigned long long)r.rax, (unsigned long long)r.rdx);
+            verdict(cases[i].name, cases[i].image, !r.rax && !r.rdx, seen);
+        } else if (cases[i].kind == 'i') {
+            snprintf(seen, sizeof seen, "rax=%llx", (unsigned long long)r.rax);
+            verdict(cases[i].name, cases[i].image, !(uint32_t)r.rax, seen);
+        } else {
+            verdict(cases[i].name, cases[i].image, 1, "returned");
+        }
+    }
+}
+
+/* a struct returning message the receiver does not implement goes to the forward handler of FoundationExtras */
+static void messages(void)
+{
+    static const struct { const char *sel; unsigned size; } sent[] = {
+        {"frame", 32}, {"visibleFrame", 32}, {"operatingSystemVersion", 24}, {"stubReturnProbeUnlisted", 16},
+    };
+    void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOW);
+    void *fx = dlopen("/usr/lib/FoundationExtras.dylib", RTLD_NOW);
+    if (!objc || !fx) {
+        absent++;
+        printf("stub-return absent struct messages: %s not loaded\n", objc ? "FoundationExtras" : "libobjc");
+        return;
+    }
+    void *(*get_class)(const char *) = (void *(*)(const char *))dlsym(objc, "objc_getClass");
+    void *(*sel_of)(const char *) = (void *(*)(const char *))dlsym(objc, "sel_registerName");
+    void *(*send)(void *, void *) = (void *(*)(void *, void *))dlsym(objc, "objc_msgSend");
+    void *(*send_stret)(void *, void *, void *) = (void *(*)(void *, void *, void *))dlsym(objc, "objc_msgSend_stret");
+    void *obj = send(send(get_class("NSObject"), sel_of("alloc")), sel_of("init"));
+    unsigned i;
+    for (i = 0; i < sizeof sent / sizeof sent[0]; i++) {
+        unsigned char buf[192];
+        memset(buf, 0xAA, sizeof buf);
+        fflush(stdout);
+        void *rax = send_stret(buf, obj, sel_of(sent[i].sel));
+        check_buffer(sent[i].sel, "NSObject message", buf, sent[i].size, rax);
+    }
+}
+
+int main(void)
+{
+    functions();
+    messages();
+    if (bad)
+        printf("PROBE-FAIL bad=%d checked=%d absent=%d\n", bad, checked, absent);
+    else
+        printf("PROBE-OK checked=%d absent=%d\n", checked, absent);
+    fflush(stdout);
+    return bad != 0;
+}

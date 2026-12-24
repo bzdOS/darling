@@ -5,6 +5,7 @@ emits stub dylibs (gen-cg-supl.py, rebuild-stub-data.py, build-extras-objc-class
 so the gate and the generators cannot disagree about a name.
 """
 import re
+import sys
 
 OBJC = re.compile(r"^_OBJC_(CLASS|METACLASS|IVAR|EHTYPE)_\$_")
 BLOCKS = re.compile(r"^_?_NSConcrete")
@@ -79,9 +80,9 @@ def is_objc_symbol(name):
 
 
 def is_known_data(name):
-    """Rules a and b of check-data-as-code.py."""
+    """Rules a and b of check-data-as-code.py, and the names the return type table lists as constants."""
     return bool(OBJC.match(name) or BLOCKS.match(name) or DATA_NAMES.match(name)
-                or name in LISTED or name in BEHAVIOR_DATA)
+                or name in LISTED or name in BEHAVIOR_DATA or return_types().get(name) == "data")
 
 
 def class_names(names):
@@ -382,6 +383,96 @@ def noreturn_stub_asm(name):
     unrelated code.
     """
     return [".text", ".globl " + name, ".p2align 4", name + ":", "    ud2", "1:  jmp 1b"]
+
+
+# Contract: the body of a stub follows the return type of the function, read from stub-return-types.txt; a name
+# without a line there stops the build. "xor eax, eax; ret" answers only a caller that reads eax: a double comes
+# back in xmm0, a long double in st0, and a struct over 16 bytes is written by the callee through rdi, so the
+# one-body stub handed every other caller whatever was in that register or memory before the call.
+# START_STUB_RETURN_TYPES
+RETURN_CLASS = re.compile(r"^(void|int|int2|fp|fp2|x87|data|mem:[1-9][0-9]*)$")
+# every return register: integer pair and the two SSE ones, so one body serves void, int, int2, fp and fp2
+ZERO_RETURN_REGISTERS = ("    xorl %eax, %eax", "    xorl %edx, %edx", "    xorps %xmm0, %xmm0",
+                         "    xorps %xmm1, %xmm1", "    retq")
+_RETURN_TYPES = {}
+
+
+def parse_return_types(text, where="stub-return-types.txt"):
+    """{symbol: class} of a table text; a line that cannot be read or a repeated symbol is refused"""
+    types = {}
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        p = line.split("\t")
+        if len(p) != 4 or not p[0].startswith("_") or not RETURN_CLASS.match(p[1]) or p[0] in types:
+            raise SystemExit("%s:%d: bad or repeated line: %r" % (where, n, line))
+        types[p[0]] = p[1]
+    return types
+
+
+def return_types():
+    if not _RETURN_TYPES:
+        import os
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stub-return-types.txt")
+        with open(path) as f:
+            _RETURN_TYPES.update(parse_return_types(f.read(), path))
+    return _RETURN_TYPES
+
+
+def require_typed(names, who):
+    """stop before anything is written when a name to be stubbed has no return type"""
+    types = return_types()
+    missing = sorted(n for n in names if not is_noreturn_stub(n) and types.get(n, "data") == "data")
+    if missing:
+        sys.exit("%s: FAIL no return type for %d stubbed function(s), add each to stub-return-types.txt: %s"
+                 % (who, len(missing), " ".join(missing)))
+
+
+def func_stub_asm(name):
+    """Assembly of one stubbed function: it answers 0 in whatever place its return type is read from."""
+    if is_noreturn_stub(name):
+        return noreturn_stub_asm(name)
+    require_typed([name], "func_stub_asm")
+    cls = return_types()[name]
+    head = [".text", ".globl " + name, ".p2align 4", name + ":"]
+    if cls.startswith("mem:"):
+        # rdi is the caller's buffer and comes back in rax; DF is clear by the calling convention
+        return head + ["    movq %rdi, %rdx", "    xorl %eax, %eax", "    movl $" + cls[4:] + ", %ecx",
+                       "    rep stosb", "    movq %rdx, %rax", "    retq"]
+    if cls == "x87":
+        return head + ["    fldz", "    retq"]
+    return head + list(ZERO_RETURN_REGISTERS)
+
+
+# Bodies that stubs built before the table carry: the old generator line, and a compiled `void f(void) {}`.
+_OLD_ZERO_EAX = ("xorl %eax, %eax", "retq")
+_OLD_EMPTY = (("pushq %rbp", "movq %rsp, %rbp", "popq %rbp", "retq"), ("retq",))
+_STUB_INSNS = frozenset([" ".join(i.split()) for i in ZERO_RETURN_REGISTERS] + [
+    "pushq %rbp", "movq %rsp, %rbp", "popq %rbp", "movq %rdi, %rdx", "movq %rdx, %rax",
+    "rep stosb %al, %es:(%rdi)", "fldz", "ud2"])
+
+
+def stub_body_is_stale(name, body):
+    """True when an installed generic stub (body: its instructions) leaves the caller's result unset"""
+    cls = return_types().get(name)
+    if is_noreturn_stub(name) or cls == "data":
+        return False
+    if tuple(body) == _OLD_ZERO_EAX:
+        return cls not in ("void", "int")
+    if tuple(body) in _OLD_EMPTY:
+        return cls != "void"
+    return False
+
+
+def is_stub_body(body):
+    """True when the instructions are those of a generated stub, not of an implementation"""
+    for i in body:
+        struct_size = i.startswith("movl $") and i.endswith(", %ecx")
+        trap_loop = i.startswith("jmp 0x")   # noreturn_stub_asm
+        if not (i in _STUB_INSNS or struct_size or trap_loop):
+            return False
+    return True
+# END_STUB_RETURN_TYPES
 
 
 # Contract: classes_m emits the seven root-class methods every stub class gets; a class

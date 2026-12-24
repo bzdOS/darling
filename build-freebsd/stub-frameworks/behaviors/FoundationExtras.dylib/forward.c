@@ -15,7 +15,9 @@
  *      stderr, so the list of missing API is read from a run's log. With OBJC_FWD_FATAL=1 in the
  *      environment it calls doesNotRecognizeSelector: instead (the stock behaviour).
  * forwardInvocation: is not run (no NSInvocation here); a class that relies on it gets the nil answer, as
- * it got garbage before. The struct-return handler hands the caller's return buffer back (RAX = RDI).
+ * it got garbage before. The struct-return handler (objc_msgSend_stret) zero fills the caller's buffer and hands it
+ * back (RAX = RDI): the size comes from the selector table below, and an unlisted selector gets its first 16 bytes
+ * zeroed (every C struct returned through memory is longer) and says so in the miss line.
  * It is installed from a constructor, after CoreFoundation's own initialiser (this image depends on it),
  * with objc_setForwardHandler. */
 #include "../objc-proto.h"
@@ -29,6 +31,7 @@ extern char *getenv(const char *);
 extern int snprintf(char *, unsigned long, const char *, ...);
 extern long write(int, const void *, unsigned long);
 extern unsigned long strlen(const char *);
+extern int strcmp(const char *, const char *);
 
 extern char ext_fwd_handler[] __asm__("_ext_fwd_handler");
 extern char ext_fwd_handler_stret[] __asm__("_ext_fwd_handler_stret");
@@ -85,8 +88,33 @@ __asm__(
     "    ret\n"
     ".p2align 4\n"
     "_ext_fwd_handler_stret:\n"
-    "    movq %rdi, %rax\n"
+    "    pushq %rbp\n"
+    "    movq %rsp, %rbp\n"
+    "    subq $16, %rsp\n"
+    "    movq %rdi, 0(%rsp)\n"
+    "    call _ext_fwd_zero_stret\n"      /* (buffer, self, sel) are already in rdi, rsi, rdx */
+    "    movq 0(%rsp), %rax\n"
+    "    leave\n"
     "    ret\n");
+
+/* START_STRET_SIZES */
+/* system selectors that answer a struct longer than 16 bytes, with its size: CGRect and NSEdgeInsets 32, CMTime and
+ * NSOperatingSystemVersion 24 */
+static const struct { const char *sel; unsigned size; } stret_sizes[] = {
+    {"frame", 32}, {"bounds", 32}, {"rect", 32}, {"visibleFrame", 32}, {"visibleRect", 32}, {"contentRect", 32},
+    {"contentLayoutRect", 32}, {"accessibilityFrame", 32}, {"safeAreaInsets", 32},
+    {"contentRectForFrameRect:", 32}, {"frameRectForContentRect:", 32}, {"frameRectForContentRect:styleMask:", 32},
+    {"constrainFrameRect:toScreen:", 32}, {"backingAlignedRect:options:", 32},
+    {"convertRect:fromView:", 32}, {"convertRect:toView:", 32}, {"convertRectFromScreen:", 32},
+    {"convertRectToScreen:", 32}, {"convertRectToBacking:", 32}, {"convertRectFromBacking:", 32},
+    {"firstRectForCharacterRange:actualRange:", 32},
+    {"operatingSystemVersion", 24}, {"currentTime", 24}, {"duration", 24},
+    /* the application's own selectors, sized by its method type encodings: CGRect, libc++ strings and vectors */
+    {"boundsInScreen", 32}, {"constrainFrameRectForMoveLoop:", 32}, {"flipRectToNSRect:", 32}, {"frameForRange:", 32},
+    {"rectInScreen:", 32}, {"bookmarkGUID", 24}, {"input", 24}, {"selectedText", 24}, {"stdStringForString:", 24},
+    {"getHeadersFromHttpResponse:", 24}, {"computeTextEdit", 56},
+};
+/* END_STRET_SIZES */
 
 #define SEEN_MAX 1024
 static struct { Class cls; SEL sel; } seen[SEEN_MAX];
@@ -108,6 +136,36 @@ static int first_time(Class cls, SEL sel)
     return 1;
 }
 
+/* one line per (class, selector) on stderr; OBJC_FWD_FATAL=1 asks for the stock doesNotRecognizeSelector: */
+static void report_miss(id self, Class cls, SEL sel, const char *note)
+{
+    if (first_time(cls, sel)) {
+        char buf[320];
+        int meta = class_isMetaClass(cls);
+        int n = snprintf(buf, sizeof buf, "OBJC-FWD-MISS %c[%s %s]%s\n", meta ? '+' : '-',
+                         meta ? class_getName(self) : class_getName(cls), sel_getName(sel), note);
+        if (n > 0)
+            write(2, buf, (unsigned long)(n < (int)sizeof buf ? n : (int)sizeof buf - 1));
+    }
+    {
+        const char *e = getenv("OBJC_FWD_FATAL");
+        if (e && e[0] == '1')
+            objc_msgSend(self, sel_registerName("doesNotRecognizeSelector:"), sel);
+    }
+}
+
+__attribute__((visibility("hidden"), used)) void ext_fwd_zero_stret(void *out, id self, SEL sel)
+{
+    const char *name = sel_getName(sel);
+    unsigned i, size = 0;
+    for (i = 0; i < sizeof stret_sizes / sizeof stret_sizes[0] && !size; i++)
+        if (!strcmp(name, stret_sizes[i].sel))
+            size = stret_sizes[i].size;
+    for (i = 0; i < (size ? size : 16); i++)
+        ((volatile unsigned char *)out)[i] = 0;
+    report_miss(self, object_getClass(self), sel, size ? " (struct)" : " (struct of unknown size)");
+}
+
 __attribute__((visibility("hidden"), used)) id ext_fwd_resolve(id self, SEL sel)
 {
     Class cls = object_getClass(self);
@@ -117,19 +175,7 @@ __attribute__((visibility("hidden"), used)) id ext_fwd_resolve(id self, SEL sel)
         if (t && t != self)
             return t;
     }
-    if (first_time(cls, sel)) {
-        char buf[320];
-        int meta = class_isMetaClass(cls);
-        int n = snprintf(buf, sizeof buf, "OBJC-FWD-MISS %c[%s %s]\n", meta ? '+' : '-',
-                         meta ? class_getName(self) : class_getName(cls), sel_getName(sel));
-        if (n > 0)
-            write(2, buf, (unsigned long)(n < (int)sizeof buf ? n : (int)sizeof buf - 1));
-    }
-    {
-        const char *e = getenv("OBJC_FWD_FATAL");
-        if (e && e[0] == '1')
-            objc_msgSend(self, sel_registerName("doesNotRecognizeSelector:"), sel);
-    }
+    report_miss(self, cls, sel, "");
     return 0;
 }
 

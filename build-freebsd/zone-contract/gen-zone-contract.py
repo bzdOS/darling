@@ -15,8 +15,14 @@ Usage: gen-zone-contract.py <nm-gU-dump> <out-dir>
 Writes: zone-contract.c (the real bodies + the zone object) and
 zone-stubs.s (the remaining exports), plus exports.txt.
 """
+import os
 import subprocess
 import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import stub_data_rules as R  # noqa: E402
+
+DATA_TYPES = ("D", "d", "B", "b", "S", "s", "C")
 
 
 def main():
@@ -42,6 +48,7 @@ def main():
         if name in real_text:
             continue
         stubs.append((t, name))
+    R.require_typed([n for t, n in stubs if t not in DATA_TYPES], "gen-zone-contract")
     with open(f"{out}/exports.txt", "w") as f:
         f.write("\n".join(n for _t, n in names) + "\n")
     with open(f"{out}/zone-stubs.s", "w") as f:
@@ -49,10 +56,10 @@ def main():
         for t, name in names:
             if name in real_text:
                 continue
-            if t in ("D", "d", "B", "b", "S", "s", "C"):
+            if t in DATA_TYPES:
                 f.write(f".data\n.globl {name}\n{name}:\n    .quad 0\n")
             else:
-                f.write(f".text\n.globl {name}\n{name}:\n    xorl %eax, %eax\n    ret\n")
+                f.write("\n".join(R.func_stub_asm(name)) + "\n")
     print(f"exports: {len(names)}; real bodies: {len(real_text & {n for _t, n in names})}; stubs: {len(stubs)}")
 
 

@@ -119,20 +119,19 @@ def main():
         if dupes_dropped:
             print(f"  {fn}: drop B-dupes (reexport from {os.path.basename(real)}): {' '.join(dupes_dropped)}")
         keep = kept
-        cpath = os.path.join(BUILD, fn + ".c")
         spath = os.path.join(BUILD, fn + ".s")
         mpath = os.path.join(BUILD, fn + ".m")
-        with open(cpath, "w") as f:
-            # data stays data (zero filled objects, see stub_data_rules), only code
-            # symbols become functions
-            for s in keep:
-                if kinds.get(s, "T") in ("T", "t") and not R.is_known_data(s):
-                    f.write(f"void {s[1:]}(void) {{}}\n")
+        # data stays data (zero filled objects, see stub_data_rules), only code symbols become
+        # functions, each with the body its return type needs
+        funcs = [s for s in keep if kinds.get(s, "T") in ("T", "t") and not R.is_known_data(s)]
+        R.require_typed(funcs, "build-extras-objc-classes: " + fn)
         with open(spath, "w") as f:
             f.write(".text\n")
             for s in keep:
-                if kinds.get(s, "T") not in ("T", "t") or R.is_known_data(s):
+                if s not in funcs:
                     f.write("\n".join(R.data_asm(s, strings=True)) + "\n")
+            for s in funcs:
+                f.write("\n".join(R.func_stub_asm(s)) + "\n")
         with open(mpath, "w") as f:
             # Root classes with their OWN real methods (not NSObject subclasses: a dylib
             # whose metaclass import is _OBJC_METACLASS_$_NSObject is refused at load).
@@ -141,7 +140,6 @@ def main():
         # (the class source above used to carry a stray, unclosed paren line here)
         objs = []
         for src, out, extra in ((spath, fn + ".s.o", []),
-                                (cpath, fn + ".c.o", []),
                                 (mpath, fn + ".m.o", ["-fobjc-runtime=macosx-10.12"])):
             op = os.path.join(BUILD, out)
             r = run(["clang", "-target", "x86_64-apple-macos10.12"] + extra + ["-c", src, "-o", op])

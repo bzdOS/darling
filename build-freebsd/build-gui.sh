@@ -60,6 +60,11 @@ SDK_FLAT="${BUILD}/sdk-flat"
 STAGED_OVERLAY="${BUILD}/staged-overlay"
 COCOTRON="${SRC}/src/external/cocotron"
 
+# START_STUB_RETURNS_GUARD
+# a stub typed wrong hands its caller garbage: refuse the sources before anything is built
+python3 "${SRC}/build-freebsd/check-stub-returns.py" --root "${SRC}"
+# END_STUB_RETURNS_GUARD
+
 # --- 0. Preflight: fail before touching anything if the basics aren't here. ---
 # (build-real-macho-tests.sh doesn't bother with this because clang/ld64.lld
 # not existing fails loudly and immediately anyway on the first invocation --
