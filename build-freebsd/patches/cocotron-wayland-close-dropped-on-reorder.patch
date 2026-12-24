@@ -1,0 +1,14 @@
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -353,6 +353,10 @@
+ }
+ 
+ - (void) _orderIn {
++    /* START_WAYLAND_CLOSE */
++    if (_orderedOut)
++        _closePending = NO; // asked of a window that has left the screen since
++    /* END_WAYLAND_CLOSE */
+     _orderedOut = NO;
+     if (_surface == NULL)
+         return;
