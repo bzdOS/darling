@@ -17,11 +17,14 @@
 #include <net/route.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet6/in6_var.h>
 #include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/sockio.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 
@@ -197,6 +200,76 @@ static void interfaces(unsigned int index)
 }
 /* END_PROBE_IFADDRS */
 
+/* START_PROBE_IN6_IOCTL */
+/* one IPv6 address query about an address getifaddrs listed, asked the way a program asks it; returns errno */
+static int in6_query(int s, unsigned long cmd, const char *name, const struct sockaddr *addr, struct in6_ifreq *req)
+{
+	memset(req, 0, sizeof *req);
+	strlcpy(req->ifr_name, name, sizeof req->ifr_name);
+	memcpy(&req->ifr_ifru.ifru_addr, addr, sizeof req->ifr_ifru.ifru_addr);
+	return ioctl(s, cmd, req) ? errno : 0;
+}
+
+/* The ioctls carry a sockaddr_in6, whose family Darwin and the host number differently. The flags printed are to
+ * be read next to the host's ifconfig; on lo0 it shows none. */
+static void in6_ioctls(void)
+{
+	struct ifaddrs *list = 0, *p;
+	int total = 0, answered = 0, local = 0, local_clean = 0, local_mask = 0, local_addr = 0, local_life = 0;
+	int s = socket(AF_INET6, SOCK_DGRAM, 0);
+	if (s < 0 || getifaddrs(&list)) {
+		res("ioctl-in6-setup", 0, strerror(errno));
+		return;
+	}
+	for (p = list; p; p = p->ifa_next) {
+		if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET6)
+			continue;
+		const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)p->ifa_addr;
+		struct in6_ifreq req;
+		char text[INET6_ADDRSTRLEN] = "?";
+		inet_ntop(AF_INET6, &a->sin6_addr, text, sizeof text);
+		int err = in6_query(s, SIOCGIFAFLAG_IN6, p->ifa_name, p->ifa_addr, &req);
+		int flags = err ? 0 : req.ifr_ifru.ifru_flags6;
+		printf("LIBINFO ifaflag6 %s %s errno=%d flags=0x%x\n", p->ifa_name, text, err, flags);
+		total++;
+		answered += !err;
+		if (strcmp(p->ifa_name, "lo0"))
+			continue;
+		local++;
+		local_clean += !err && !flags;
+		if (p->ifa_netmask && !in6_query(s, SIOCGIFNETMASK_IN6, p->ifa_name, p->ifa_addr, &req)) {
+			const struct sockaddr_in6 *m = (const struct sockaddr_in6 *)p->ifa_netmask;
+			local_mask += req.ifr_ifru.ifru_addr.sin6_family == AF_INET6 &&
+				!memcmp(&req.ifr_ifru.ifru_addr.sin6_addr, &m->sin6_addr, sizeof m->sin6_addr);
+		}
+		if (!in6_query(s, SIOCGIFADDR_IN6, p->ifa_name, p->ifa_addr, &req))
+			local_addr += req.ifr_ifru.ifru_addr.sin6_family == AF_INET6 &&
+				!memcmp(&req.ifr_ifru.ifru_addr.sin6_addr, &a->sin6_addr, sizeof a->sin6_addr);
+		if (!in6_query(s, SIOCGIFALIFETIME_IN6, p->ifa_name, p->ifa_addr, &req))
+			local_life += !req.ifr_ifru.ifru_lifetime.ia6t_expire &&
+				req.ifr_ifru.ifru_lifetime.ia6t_vltime == 0xffffffffu;
+	}
+	freeifaddrs(list);
+
+	char info[96];
+	snprintf(info, sizeof info, "answered=%d/%d", answered, total);
+	res("ioctl-aflag6", total && answered == total, info);
+	snprintf(info, sizeof info, "clean=%d/%d", local_clean, local);
+	res("ioctl-aflag6-lo0", local >= 2 && local_clean == local, info);
+	snprintf(info, sizeof info, "mask=%d addr=%d lifetime=%d of %d", local_mask, local_addr, local_life, local);
+	res("ioctl-in6-lo0", local && local_mask == local && local_addr == local && local_life == local, info);
+
+	/* Darwin's SIOCGIFCAP is the host's "take the interface back from a jail": refused, not passed on */
+	struct ifreq ifr;
+	memset(&ifr, 0, sizeof ifr);
+	strlcpy(ifr.ifr_name, "lo0", sizeof ifr.ifr_name);
+	int err = ioctl(s, SIOCGIFCAP, &ifr) ? errno : 0;
+	snprintf(info, sizeof info, "errno=%d", err);
+	res("ioctl-foreign-number", err == EOPNOTSUPP || err == ENOTSUP, info);
+	close(s);
+}
+/* END_PROBE_IN6_IOCTL */
+
 int main(void)
 {
 	from_libinfo("lib-getaddrinfo", (const void *)getaddrinfo);
@@ -229,6 +302,7 @@ int main(void)
 	res("if_nametoindex-lo0", index != 0, 0);
 	res("if_indextoname", index && if_indextoname(index, name) && !strcmp(name, "lo0"), name);
 	interfaces(index);
+	in6_ioctls();
 
 	res("getaddrinfo-numeric", resolve("127.0.0.1", AI_NUMERICHOST, "127.0.0.1"), 0);
 	res("getaddrinfo-localhost", resolve("localhost", 0, "127.0.0.1"), 0);
