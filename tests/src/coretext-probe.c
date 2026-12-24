@@ -14,6 +14,8 @@ extern unsigned long CFDictionaryGetTypeID(void), CFStringGetTypeID(void), CFArr
 extern CFIndex CFArrayGetCount(R);
 extern R CFDictionaryGetValue(R, R);
 extern R CFStringCreateWithCString(R, const char *, unsigned);
+extern long CFStringCompare(R, R, unsigned long);
+extern unsigned char CFCharacterSetIsCharacterMember(R, unsigned short);
 extern unsigned char CFNumberGetValue(R, long, void *);
 
 extern R CTFontCreateWithName(R, double, const void *);
@@ -59,6 +61,27 @@ static int isstr(R o) { return o && CFGetTypeID(o) == CFStringGetTypeID(); }
 static int isarr(R o) { return o && CFGetTypeID(o) == CFArrayGetTypeID(); }
 static int isnum(R o) { return o && CFGetTypeID(o) == CFNumberGetTypeID(); }
 #define OBJ(name, e) rep(name, (e) != 0)
+
+/* START_PROBE_MATCHING */
+/* A name that nothing installed carries matches nothing, and a font reports the names of the face that draws it: a
+ * page's @font-face local() and its font-family list fall through to the next entry only then. */
+static void matching(R font, R col)
+{
+	R none = CFStringCreateWithCString(0, "NoSuchFamilyAnywhere", 0x08000100);
+	R other = CTFontCreateWithName(none, 14.0, 0);
+	R asked = CTFontDescriptorCreateWithNameAndSize(none, 12.0);
+	R set = CTFontCopyCharacterSet(font);
+
+	rep("unknown-name-postscript", CFStringCompare(CTFontCopyPostScriptName(other), none, 1) != 0);
+	rep("unknown-name-full", CFStringCompare(CTFontCopyFullName(other), none, 1) != 0);
+	rep("unknown-family-none", !CTFontCollectionCreateMatchingFontDescriptorsForFamily(col, none, 0));
+	rep("unknown-descriptor-none", !CTFontDescriptorCreateMatchingFontDescriptor(asked, 0));
+	rep("unknown-descriptors-none", !CTFontDescriptorCreateMatchingFontDescriptors(asked, 0));
+	rep("own-family-found", isarr(CTFontCollectionCreateMatchingFontDescriptorsForFamily(col, CTFontCopyFamilyName(font), 0)));
+	rep("characterSet-has-A", set && CFCharacterSetIsCharacterMember(set, 'A'));
+	rep("characterSet-not-all", set && !CFCharacterSetIsCharacterMember(set, 0x0378 /* unassigned */));
+}
+/* END_PROBE_MATCHING */
 
 int main(void)
 {
@@ -120,6 +143,7 @@ int main(void)
 	rep("CollectionMatching", isarr(CTFontCollectionCreateMatchingFontDescriptors(col)) &&
 	    CFArrayGetCount(CTFontCollectionCreateMatchingFontDescriptors(col)) > 0);
 	rep("CollectionForFamily", isarr(CTFontCollectionCreateMatchingFontDescriptorsForFamily(col, name, 0)));
+	matching(font, col);
 	rep("ManagerFamilyNames", isarr(CTFontManagerCopyAvailableFontFamilyNames()) &&
 	    CFArrayGetCount(CTFontManagerCopyAvailableFontFamilyNames()) > 0);
 	printf("CORETEXT-VERDICT %s n=%d bad=[%s]\n", bad ? "FAIL" : "pass", n, names);
