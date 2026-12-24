@@ -694,3 +694,5 @@ xnu xnu-emulation-procargs-short-buffer.patch
 xnu xnu-emulation-pidpath-loader.patch
 # LOCAL_PEERPID asks the loader for the holder of the peer
 xnu xnu-emulation-peer-pid.patch
+# calls for the signal queue of the loader
+xnu xnu-emulation-signal-watch.patch

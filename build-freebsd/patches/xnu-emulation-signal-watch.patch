@@ -1,0 +1,76 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h
+@@ -13,6 +13,8 @@
+ #define DARLING_PROC_PIDS  0x101  // struct darling_proc_id of every host process of this user
+ #define DARLING_PROC_ARGS  0x102  // struct darling_proc_args and the strings behind it
+ #define DARLING_PROC_PEERPID 0x103 // int32 pid at the other end of the local socket `arg`; no `pid`
++#define DARLING_PROC_SIGWATCH 0x104 // a queue counting the sends of (Linux) signal `arg`: its descriptor; no `pid`
++#define DARLING_PROC_SIGCOUNT 0x105 // int32 sends since the last call, of the queue `arg`; no `pid`
+ 
+ struct darling_proc_id {
+ 	int32_t pid, ppid, pgid, sid, zombie;
+diff --git a/darling/src/libsystem_kernel/emulation/include/linux_premigration/ext/for-libkqueue.h b/darling/src/libsystem_kernel/emulation/include/linux_premigration/ext/for-libkqueue.h
+--- a/darling/src/libsystem_kernel/emulation/include/linux_premigration/ext/for-libkqueue.h
++++ b/darling/src/libsystem_kernel/emulation/include/linux_premigration/ext/for-libkqueue.h
+@@ -17,4 +17,10 @@
+ VISIBLE
+ int _private_fd_4libkqueue(int fd);
+ 
++VISIBLE
++int _signal_watch_open_4libkqueue(int signum);
++
++VISIBLE
++int _signal_watch_take_4libkqueue(int fd);
++
+ #endif // _DARLING_EMULATION_FOR_LIBKQUEUE_H_
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/for-libkqueue.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/for-libkqueue.c
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/for-libkqueue.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/for-libkqueue.c
+@@ -1,8 +1,13 @@
+ #include <darling/emulation/linux_premigration/ext/for-libkqueue.h>
++
++#include <stddef.h>
++#include <sys/errno.h>
+ 
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/conversion/fcntl/fcntl.h>
++#include <darling/emulation/conversion/signal/duct_signals.h>
++#include <darling/emulation/xnu_syscall/bsd/helper/misc/sysctl_proc.h>
+ 
+ #include <darlingserver/rpc.h>
+ 
+@@ -44,3 +49,32 @@
+ 	return ret;
+ };
+ /* END_PRIVATE_FD */
++
++/* START_SIGNAL_WATCH */
++// A queue of a foreign host which counts the sends of a signal as an XNU knote does. signalfd needs the signal
++// blocked and is not told of an ignored one. -ENOSYS where the host is Linux.
++int _signal_watch_open_4libkqueue(int signum) {
++	long ret;
++
++	if (!darling_proc_loader())
++		return -ENOSYS;
++
++	ret = darling_proc_call(DARLING_PROC_SIGWATCH, 0, signum_bsd_to_linux(signum), NULL, 0);
++	if (ret < 0)
++		ret = errno_linux_to_bsd(ret);
++
++	return ret;
++};
++
++// the sends since the last call
++int _signal_watch_take_4libkqueue(int fd) {
++	int count = 0;
++	long ret;
++
++	ret = darling_proc_call(DARLING_PROC_SIGCOUNT, 0, fd, &count, sizeof(count));
++	if (ret < 0)
++		return errno_linux_to_bsd(ret);
++
++	return count;
++};
++/* END_SIGNAL_WATCH */
