@@ -741,3 +741,6 @@ cocotron cocotron-wayland-close-deferred.patch
 cocotron cocotron-wayland-minimize-capability.patch
 # cocotron-wayland-close-dropped-on-reorder.patch: a close recorded for a window outlived an orderOut followed by an orderIn before the event loop delivered it, and the shown-again window got -performClose:
 cocotron cocotron-wayland-close-dropped-on-reorder.patch
+# cocotron-quartzcore-animation-delegate.patch: CAAnimation delegates heard neither start nor stop and -copyWithZone:
+# answered nil. Applies after cocotron-quartzcore-completion-block.patch.
+cocotron cocotron-quartzcore-animation-delegate.patch

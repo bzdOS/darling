@@ -1,0 +1,454 @@
+diff --git a/QuartzCore/CAAnimation.m b/QuartzCore/CAAnimation.m
+index 31d204c..60c949b 100644
+--- a/QuartzCore/CAAnimation.m
++++ b/QuartzCore/CAAnimation.m
+@@ -17,9 +17,11 @@
+  along with Darling.  If not, see <http://www.gnu.org/licenses/>.
+ */
+ 
+-#import <AppKit/NSRaise.h>
++#import "CATransactionGroup.h"
+ #import <QuartzCore/CAAnimation.h>
++#import <QuartzCore/CABase.h>
+ #import <QuartzCore/CATransaction.h>
++#include <math.h>
+ 
+ NSString *const kCATransitionFade = @"fade";
+ NSString *const kCATransitionMoveIn = @"moveIn";
+@@ -49,18 +51,66 @@ NSString *const kCAAnimationRotateAutoReverse = @"autoReverse";
+ - init {
+     _duration = [CATransaction animationDuration];
+     _timingFunction = [[CATransaction animationTimingFunction] retain];
++    _removedOnCompletion = YES;
++    _speed = 1;
++    _fillMode = [kCAFillModeRemoved copy];
+     return self;
+ }
+ 
+ - (void) dealloc {
++    [_delegate release];
+     [_timingFunction release];
++    [_fillMode release];
+     [super dealloc];
+ }
+ 
++// START_CAANIMATION_COPY
++// A layer keeps a copy of what it is given: later changes to the original do not reach it. The delegate is
++// retained by both, as the real framework does.
+ - copyWithZone: (NSZone *) zone {
+-    NSUnimplementedMethod();
+-    return nil;
++    CAAnimation *copy = [[[self class] allocWithZone: zone] init];
++
++    [copy setDelegate: _delegate];
++    [copy setTimingFunction: _timingFunction];
++    [copy setFillMode: _fillMode];
++    copy->_removedOnCompletion = _removedOnCompletion;
++    copy->_autoreverses = _autoreverses;
++    copy->_beginTime = _beginTime;
++    copy->_duration = _duration;
++    copy->_repeatCount = _repeatCount;
++    copy->_repeatDuration = _repeatDuration;
++    copy->_speed = _speed;
++    copy->_timeOffset = _timeOffset;
++    return copy;
++}
++// END_CAANIMATION_COPY
++
++// START_CAANIMATION_TIMING
++- (CFTimeInterval) _activeDuration {
++    double seconds = _repeatDuration;
++
++    // a stopped clock never reaches the end
++    if (_speed == 0)
++        return HUGE_VAL;
++
++    if (seconds <= 0)
++        seconds = _duration * (_repeatCount > 0 ? _repeatCount : 1) *
++                  (_autoreverses ? 2 : 1);
++
++    return seconds / fabs(_speed);
++}
++
++- (CFTimeInterval) _secondsToEnd {
++    double seconds = [self _activeDuration];
++
++    if (isinf(seconds))
++        return -1;
++    if (_beginTime > 0)
++        seconds += _beginTime - CACurrentMediaTime();
++
++    return seconds > 0 ? seconds : 0;
+ }
++// END_CAANIMATION_TIMING
+ 
+ - delegate {
+     return _delegate;
+diff --git a/QuartzCore/CAAnimationGroup.m b/QuartzCore/CAAnimationGroup.m
+index ff71801..6138e83 100644
+--- a/QuartzCore/CAAnimationGroup.m
++++ b/QuartzCore/CAAnimationGroup.m
+@@ -2,6 +2,18 @@
+ 
+ @implementation CAAnimationGroup
+ 
++- (void) dealloc {
++    [_animations release];
++    [super dealloc];
++}
++
++- copyWithZone: (NSZone *) zone {
++    CAAnimationGroup *copy = [super copyWithZone: zone];
++
++    [copy setAnimations: _animations];
++    return copy;
++}
++
+ - (NSArray *) animations {
+     return _animations;
+ }
+diff --git a/QuartzCore/CABasicAnimation.m b/QuartzCore/CABasicAnimation.m
+index 3231997..8393eee 100644
+--- a/QuartzCore/CABasicAnimation.m
++++ b/QuartzCore/CABasicAnimation.m
+@@ -2,6 +2,22 @@
+ 
+ @implementation CABasicAnimation
+ 
++- (void) dealloc {
++    [_fromValue release];
++    [_toValue release];
++    [_byValue release];
++    [super dealloc];
++}
++
++- copyWithZone: (NSZone *) zone {
++    CABasicAnimation *copy = [super copyWithZone: zone];
++
++    [copy setFromValue: _fromValue];
++    [copy setToValue: _toValue];
++    [copy setByValue: _byValue];
++    return copy;
++}
++
+ - fromValue {
+     return _fromValue;
+ }
+diff --git a/QuartzCore/CAPropertyAnimation.m b/QuartzCore/CAPropertyAnimation.m
+index 45a3b85..c574eca 100644
+--- a/QuartzCore/CAPropertyAnimation.m
++++ b/QuartzCore/CAPropertyAnimation.m
+@@ -10,6 +10,20 @@
+     return self;
+ }
+ 
++- (void) dealloc {
++    [_keyPath release];
++    [super dealloc];
++}
++
++- copyWithZone: (NSZone *) zone {
++    CAPropertyAnimation *copy = [super copyWithZone: zone];
++
++    [copy setKeyPath: _keyPath];
++    copy->_additive = _additive;
++    copy->_cumulative = _cumulative;
++    return copy;
++}
++
+ + animationWithKeyPath: (NSString *) keyPath {
+     return [[[self alloc] initWithKeyPath: keyPath] autorelease];
+ }
+diff --git a/QuartzCore/CATransition.m b/QuartzCore/CATransition.m
+index 4b06a59..13d0e92 100644
+--- a/QuartzCore/CATransition.m
++++ b/QuartzCore/CATransition.m
+@@ -2,6 +2,22 @@
+ 
+ @implementation CATransition
+ 
++- (void) dealloc {
++    [_type release];
++    [_subtype release];
++    [super dealloc];
++}
++
++- copyWithZone: (NSZone *) zone {
++    CATransition *copy = [super copyWithZone: zone];
++
++    [copy setType: _type];
++    [copy setSubtype: _subtype];
++    copy->_startProgress = _startProgress;
++    copy->_endProgress = _endProgress;
++    return copy;
++}
++
+ - (NSString *) type {
+     return _type;
+ }
+diff --git a/QuartzCore/CATransactionGroup.h b/QuartzCore/CATransactionGroup.h
+index 275e89b..f37bbe3 100644
+--- a/QuartzCore/CATransactionGroup.h
++++ b/QuartzCore/CATransactionGroup.h
+@@ -1,4 +1,5 @@
+ #import <Foundation/NSObject.h>
++#import <QuartzCore/CAAnimation.h>
+ #import <QuartzCore/CATransaction.h>
+ 
+ @class NSArray, NSMutableDictionary;
+@@ -17,21 +18,35 @@
+ - (void) seal;
+ @end
+ 
+-// The share one animation in a layer has in the completion blocks of the transactions it was added in.
++// The share one running animation has in the completion blocks of the transactions it was added in, and what its
++// delegate is still owed.
+ @interface CAAnimationCompletionToken : NSObject {
+     NSArray *_completions;
++    CAAnimation *_animation; // only while its delegate has not heard of the end
++    CFTimeInterval _start, _end; // media time; an endless animation ends at HUGE_VAL
++    BOOL _startReported;
+ }
+-- initWithCompletions: (NSArray *) completions;
+-// counts the animation as finished, once however often it is called
++- initWithCompletions: (NSArray *) completions
++            animation: (CAAnimation *) animation;
++// the animation has ended or was taken away, which of the two the clock says; counted once however often called
+ - (void) finish;
+ @end
+ 
+ @interface CATransaction (CAAnimationCompletion)
+ // nil when no completion block waits for an animation added now
+ + (CAAnimationCompletionToken *) _completionTokenForNewAnimation;
++// nil when neither a completion block nor a delegate of the animation waits for its end
+++ (CAAnimationCompletionToken *) _tokenForNewAnimation: (CAAnimation *) animation;
+ @end
+ // END_CATRANSACTION_COMPLETION_COUNT
+ 
++@interface CAAnimation (CAAnimationTiming)
++// seconds the animation runs, HUGE_VAL when it has no end
++- (CFTimeInterval) _activeDuration;
++// seconds from now to the end, negative when it has none
++- (CFTimeInterval) _secondsToEnd;
++@end
++
+ @interface CATransactionGroup : NSObject {
+     NSMutableDictionary *_values;
+     BOOL _implicit;
+diff --git a/QuartzCore/CATransactionGroup.m b/QuartzCore/CATransactionGroup.m
+index 0160218..f127a51 100644
+--- a/QuartzCore/CATransactionGroup.m
++++ b/QuartzCore/CATransactionGroup.m
+@@ -3,7 +3,10 @@
+ #import <Foundation/NSDictionary.h>
+ #import <Foundation/NSNumber.h>
+ #import <Foundation/NSThread.h>
++#import <QuartzCore/CABase.h>
+ #import <QuartzCore/CATransaction.h>
++#include <dispatch/dispatch.h>
++#include <math.h>
+ 
+ // START_CATRANSACTION_COMPLETION_COUNT
+ @implementation CATransactionCompletion
+@@ -54,20 +57,86 @@
+ 
+ @implementation CAAnimationCompletionToken
+ 
+-- initWithCompletions: (NSArray *) completions {
++// The delegate hears of the start once the animation has begun, from the main run loop.
++- (void) _reportStart {
++    CAAnimation *animation = nil;
++
++    @synchronized(self) {
++        if (!_startReported) {
++            animation = [[_animation retain] autorelease];
++            _startReported = YES;
++        }
++    }
++    [[animation delegate] animationDidStart: animation];
++}
++
++- initWithCompletions: (NSArray *) completions
++            animation: (CAAnimation *) animation
++{
+     _completions = [completions copy];
+     [_completions makeObjectsPerformSelector: @selector(addAnimation)];
++
++    if (animation != nil) {
++        CFTimeInterval now = CACurrentMediaTime();
++        double seconds = [animation _secondsToEnd];
++
++        _animation = [animation retain];
++        _start = MAX([animation beginTime], now);
++        _end = seconds < 0 ? HUGE_VAL : now + seconds;
++
++        if ([[animation delegate]
++                    respondsToSelector: @selector(animationDidStart:)])
++            dispatch_after(
++                    dispatch_time(DISPATCH_TIME_NOW,
++                                  (int64_t) ((_start - now) * NSEC_PER_SEC)),
++                    dispatch_get_main_queue(), ^{
++                        [self _reportStart];
++                    });
++    }
+     return self;
+ }
+ 
++// The delegate is told on the main thread and never inside the caller, and before the completion blocks count
++// the animation as finished.
+ - (void) finish {
+     NSArray *completions;
++    CAAnimation *animation;
++    BOOL start = NO, finished = NO;
+ 
+     @synchronized(self) {
+         completions = _completions;
+         _completions = nil;
++        animation = _animation;
++        _animation = nil;
++
++        if (animation != nil) {
++            CFTimeInterval now = CACurrentMediaTime();
++
++            // one that ran before its start could be reported is reported now
++            start = !_startReported && now >= _start;
++            _startReported = YES;
++            finished = now >= _end;
++        }
++    }
++
++    if (animation == nil) {
++        [completions makeObjectsPerformSelector: @selector(finishAnimation)];
++        [completions release];
++        return;
+     }
+-    [completions makeObjectsPerformSelector: @selector(finishAnimation)];
++
++    // the block must not use self: -dealloc ends here too
++    dispatch_async(dispatch_get_main_queue(), ^{
++        id delegate = [animation delegate];
++
++        if (start &&
++            [delegate respondsToSelector: @selector(animationDidStart:)])
++            [delegate animationDidStart: animation];
++        if ([delegate respondsToSelector: @selector(animationDidStop:finished:)])
++            [delegate animationDidStop: animation finished: finished];
++        [completions makeObjectsPerformSelector: @selector(finishAnimation)];
++    });
++    [animation release];
+     [completions release];
+ }
+ 
+diff --git a/QuartzCore/CATransaction.m b/QuartzCore/CATransaction.m
+index 9b8fa03..0c71732 100644
+--- a/QuartzCore/CATransaction.m
++++ b/QuartzCore/CATransaction.m
+@@ -105,17 +105,25 @@ static void sealCompletionBlock(CATransactionGroup *group) {
+ 
+ // the blocks set in the open transactions of this thread wait for an animation added now, a nested one included
+ + (CAAnimationCompletionToken *) _completionTokenForNewAnimation {
++    return [self _tokenForNewAnimation: nil];
++}
++
+++ (CAAnimationCompletionToken *) _tokenForNewAnimation: (CAAnimation *) animation
++{
+     NSMutableArray *completions = [NSMutableArray array];
+ 
+     for (CATransactionGroup *group in transactionStack())
+         if ([group completion] != nil)
+             [completions addObject: [group completion]];
+ 
+-    if ([completions count] == 0)
++    if ([animation delegate] == nil)
++        animation = nil;
++    if ([completions count] == 0 && animation == nil)
+         return nil;
+ 
+     return [[[CAAnimationCompletionToken alloc]
+-            initWithCompletions: completions] autorelease];
++            initWithCompletions: completions
++                      animation: animation] autorelease];
+ }
+ // END_CATRANSACTION_COMPLETION
+ 
+diff --git a/QuartzCore/CARenderer.m b/QuartzCore/CARenderer.m
+index 5ec9bd4..ce6b2f9 100644
+--- a/QuartzCore/CARenderer.m
++++ b/QuartzCore/CARenderer.m
+@@ -5,6 +5,7 @@
+ #import <QuartzCore/CAMediaTimingFunction.h>
+ #import <QuartzCore/CARenderer.h>
+ #import "CALayerInternal.h"
++#import "CATransactionGroup.h"
+ 
+ NSString *const kCARendererColorSpace = @"kCARendererColorSpace";
+ 
+@@ -42,7 +43,8 @@ static void startAnimationsInLayer(CALayer *layer, CFTimeInterval currentTime) {
+ 
+         if ([check beginTime] == 0.0)
+             [check setBeginTime: currentTime];
+-        if (currentTime > [check beginTime] + [check duration]) {
++        if ([check isRemovedOnCompletion] &&
++            currentTime > [check beginTime] + [check _activeDuration]) {
+             [layer removeAnimationForKey: key];
+         }
+     }
+@@ -93,6 +95,12 @@ static CGFloat mediaTimingScale(CAAnimation *animation,
+     double zeroToOne = delta / duration;
+     CAMediaTimingFunction *function = [animation timingFunction];
+ 
++    // an ended animation that stays holds its last value (also when the duration is zero)
++    if (!(zeroToOne < 1))
++        zeroToOne = 1;
++    else if (zeroToOne < 0)
++        zeroToOne = 0;
++
+     if (function == nil)
+         function = [CAMediaTimingFunction
+                 functionWithName: kCAMediaTimingFunctionDefault];
+@@ -100,10 +108,26 @@ static CGFloat mediaTimingScale(CAAnimation *animation,
+     return applyMediaTimingFunction(function, zeroToOne);
+ }
+ 
++// An animation that is kept after its end shows only if it fills forwards.
++static CAAnimation *shownAnimation(CALayer *layer, NSString *key,
++                                   CFTimeInterval currentTime)
++{
++    CAAnimation *animation = [layer animationForKey: key];
++    NSString *fill = [animation fillMode];
++
++    if (animation == nil || [animation beginTime] == 0 ||
++        currentTime <= [animation beginTime] + [animation _activeDuration] ||
++        [fill isEqualToString: kCAFillModeForwards] ||
++        [fill isEqualToString: kCAFillModeBoth])
++        return animation;
++
++    return nil;
++}
++
+ static CGFloat interpolateFloatInLayerKey(CALayer *layer, NSString *key,
+                                           CFTimeInterval currentTime)
+ {
+-    CAAnimation *animation = [layer animationForKey: key];
++    CAAnimation *animation = shownAnimation(layer, key, currentTime);
+ 
+     if (animation == nil)
+         return [[layer valueForKey: key] floatValue];
+@@ -134,7 +158,7 @@ static CGFloat interpolateFloatInLayerKey(CALayer *layer, NSString *key,
+ static CGPoint interpolatePointInLayerKey(CALayer *layer, NSString *key,
+                                           CFTimeInterval currentTime)
+ {
+-    CAAnimation *animation = [layer animationForKey: key];
++    CAAnimation *animation = shownAnimation(layer, key, currentTime);
+ 
+     if (animation == nil)
+         return [[layer valueForKey: key] pointValue];
+@@ -166,7 +190,7 @@ static CGPoint interpolatePointInLayerKey(CALayer *layer, NSString *key,
+ static CGRect interpolateRectInLayerKey(CALayer *layer, NSString *key,
+                                         CFTimeInterval currentTime)
+ {
+-    CAAnimation *animation = [layer animationForKey: key];
++    CAAnimation *animation = shownAnimation(layer, key, currentTime);
+ 
+     if (animation == nil) {
+         return [[layer valueForKey: key] rectValue];
