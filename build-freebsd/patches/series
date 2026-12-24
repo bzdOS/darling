@@ -953,3 +953,6 @@ cocotron cocotron-coregraphics-middle-of-null.patch
 # cocotron-appkit-display-defaults.patch: a display without a backend, a dragging source and a responder answer the calls
 # that AppKit makes on each of them; they raised NSInvalidAbstractInvocation. Checked by appkit-display-defaults-probe.
 cocotron cocotron-appkit-display-defaults.patch
+# darlingserver-pset-extract-of-several.patch: taking a port out of one of its port sets is a success and leaves nothing of
+# it there; it answered KERN_NOT_IN_SET, and next to a destroyed set the port stayed. Checked by pset-members-probe.
+darlingserver darlingserver-pset-extract-of-several.patch

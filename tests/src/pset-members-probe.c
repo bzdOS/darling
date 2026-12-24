@@ -7,6 +7,8 @@
  *   queued-first         messages queued before the port joins come out of the set in order, also through a second set
  *   taken-by-one-set     the other set sees what one set left in the queue, and nothing once the queue is empty
  *   taken-from-port      the same when the message is received from the port itself
+ *   leave-one-of-several leaving one set of 2 to 5 is a success whichever it is, also after any of the others were destroyed;
+ *                        a second try is KERN_NOT_IN_SET, that set is silent and the others see the message
  *   one-winner           two threads wait on two sets of one port: one message wakes exactly one of them
  *   insert-while-waiting a thread waiting on a set gets the message of a port that joins then, queued or sent later
  *   extract-insert       a removed member is silent in that set only; after rejoining its queued message is seen again
@@ -16,7 +18,7 @@
  *   poll-after-send      a poll with timeout 0 right after another thread's send returned finds the message
  *   refused-then-poll    after a send refused by a full member port the poll returns the queued message
  *   coalesced-wakeups    threads send to a port with limit 1; the receiver on the set always sees the last state
- * Verdict: "PROBE-OK pset-members 12/12 cases" or "PROBE-FAIL pset-members <case>: <what>". No Mach headers: the
+ * Verdict: "PROBE-OK pset-members 13/13 cases" or "PROBE-FAIL pset-members <case>: <what>". No Mach headers: the
  * few prototypes are declared here (all exported by libSystem). */
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,6 +44,7 @@ extern int mach_port_destroy(mp_t, mp_t);
 extern int mach_msg(void *, int, unsigned, unsigned, mp_t, unsigned, mp_t);
 
 #define RIGHT_PORT_SET 3
+#define NOT_IN_SET 0xc
 #define MPO_QLIMIT 0x2
 #define MPO_INSERT_SEND_RIGHT 0x10
 #define MACH_SEND_MSG 0x1
@@ -56,6 +59,7 @@ extern int mach_msg(void *, int, unsigned, unsigned, mp_t, unsigned, mp_t);
 #define RCV_TOO_LARGE 0x10004004
 
 #define SETS 8
+#define MOST_SETS 5
 #define ROUNDS 500
 #define PRODUCERS 3
 #define PER_PRODUCER 1000
@@ -302,6 +306,49 @@ static void case_taken_from_port(void)
 	port_free(port);
 	set_free(a);
 	set_free(b);
+}
+
+/* destroyed is a mask of the sets that are gone before the port leaves one. The way its sets are linked depends on how
+ * many there are and on which of them went, so every combination is a case of its own. */
+static void leave_one(int sets, int leaves, unsigned destroyed)
+{
+	static char name[96];
+	snprintf(name, sizeof name, "leave-one-of-several (set %d of %d, destroyed 0x%x)", leaves, sets, destroyed);
+	current = name;
+	mp_t port = port_new(1), set[MOST_SETS];
+	for (int i = 0; i < sets; i++) {
+		set[i] = set_new();
+		join(port, set[i]);
+	}
+	send_msg(port, 1);
+	for (int i = 0; i < sets; i++)
+		expect_peek(set[i], port, "a set of the port");
+	for (int i = 0; i < sets; i++)
+		if (destroyed >> i & 1)
+			set_free(set[i]);
+	leave(port, set[leaves]);
+	expect(mach_port_extract_member(mach_task_self_, port, set[leaves]), NOT_IN_SET, "extract the member again");
+	for (int id = 1; id < 3; id++) {
+		expect_empty(set[leaves], "the set the port has left");
+		for (int i = 0; i < sets; i++)
+			if (i != leaves && !(destroyed >> i & 1))
+				expect_peek(set[i], port, "a set the port is still in");
+		expect_msg(port, port, id, "receive from the port");
+		send_msg(port, id + 1);
+	}
+	port_free(port);
+	for (int i = 0; i < sets; i++)
+		if (!(destroyed >> i & 1))
+			set_free(set[i]);
+}
+
+static void case_leave_one_of_several(void)
+{
+	for (int sets = 2; sets <= MOST_SETS; sets++)
+		for (int leaves = 0; leaves < sets; leaves++)
+			for (unsigned destroyed = 0; destroyed < 1u << sets; destroyed++)
+				if (!(destroyed >> leaves & 1))
+					leave_one(sets, leaves, destroyed);
 }
 
 static void case_one_winner(void)
@@ -567,6 +614,7 @@ int main(void)
 		{ "queued-first", case_queued_first },
 		{ "taken-by-one-set", case_taken_by_one_set },
 		{ "taken-from-port", case_taken_from_port },
+		{ "leave-one-of-several", case_leave_one_of_several },
 		{ "one-winner", case_one_winner },
 		{ "insert-while-waiting", case_insert_while_waiting },
 		{ "extract-insert", case_extract_insert },

@@ -1,0 +1,53 @@
+--- a/duct-tape/xnu/osfmk/kern/waitq.c
++++ b/duct-tape/xnu/osfmk/kern/waitq.c
+@@ -4470,21 +4470,20 @@
+ 		return WQ_ITERATE_CONTINUE;
+ 	}
+ 
+-	do {
+-		left  = wql_get_link(link->wql_link.left_setid);
+-		right = wql_get_link(link->wql_link.right_setid);
++	left  = wql_get_link(link->wql_link.left_setid);
++	right = wql_get_link(link->wql_link.right_setid);
+ 
+-		ret = waitq_maybe_remove_link(waitq, setid, link, left, right);
++	ret = waitq_maybe_remove_link(waitq, setid, link, left, right);
+ 
+-		wql_put_link(left);
+-		wql_put_link(right);
+-
+-		if (!wql_is_valid(link)) {
+-			return WQ_ITERATE_INVALID;
+-		}
+-		/* A ret value of UNLINKED will break us out of table walk */
+-	} while (ret == WQ_ITERATE_INVALID);
++	wql_put_link(left);
++	wql_put_link(right);
+ 
++	/*
++	 * UNLINKED and INVALID both break us out of the table walk. INVALID
++	 * is a link pruned because a set it named is gone: what was below it
++	 * is now one level higher, where the walk has already been, so the
++	 * caller starts again from the root of the tree.
++	 */
+ 	return ret;
+ }
+ 
+@@ -4546,6 +4545,7 @@
+ 
+ 	assert(!waitq_irq_safe(waitq));
+ 
++again:
+ 	if (waitq->waitq_set_id == 0) {
+ 		/*
+ 		 * TODO:
+@@ -4622,6 +4622,9 @@
+ 		(void)wq_prepost_iterate(wqset->wqset_prepost_id, (void *)&ulctx,
+ 		    waitq_unlink_prepost_cb);
+ 		waitq_set_unlock(wqset);
++	} else if (kr == WQ_ITERATE_INVALID) {
++		/* one link less, and maybe another root, which may be wqset */
++		goto again;
+ 	} else {
+ 		kr = KERN_NOT_IN_SET; /* waitq is _not_ associated with wqset */
+ 	}
