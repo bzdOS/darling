@@ -1,0 +1,189 @@
+diff -ruN a/AppKit/NSAccessibility.m b/AppKit/NSAccessibility.m
+--- a/AppKit/NSAccessibility.m	2026-12-24 14:23:58.888640000 +0000
++++ b/AppKit/NSAccessibility.m	2026-12-24 14:24:50.065387000 +0000
+@@ -617,5 +617,5 @@
+                                                  NSAccessibilityNotificationName notification,
+                                                  NSDictionary<NSAccessibilityNotificationUserInfoKey, id> *userInfo)
+ {
+-    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
++    NSAccessibilityPostNotification(element, notification);
+ }
+diff -ruN a/AppKit/NSApplication.m b/AppKit/NSApplication.m
+--- a/AppKit/NSApplication.m	2026-12-24 14:23:58.688159000 +0000
++++ b/AppKit/NSApplication.m	2026-12-24 14:50:07.951468000 +0000
+@@ -733,6 +733,11 @@
+ }
+ 
+ - (void) sendEvent: (NSEvent *) event {
++    event = [NSEvent _eventAfterLocalMonitors: event];
++
++    if (event == nil)
++        return;
++
+     if ([event type] == NSKeyDown) {
+         unsigned modifierFlags = [event modifierFlags];
+ 
+@@ -944,11 +949,16 @@
+ }
+ 
+ - (void) activateIgnoringOtherApps: (BOOL) flag {
+-    NSUnimplementedMethod();
++    if ([self isActive])
++        return;
++
++    NSWindow *mainWindow = [self mainWindow];
++    if (mainWindow != nil)
++        [mainWindow makeKeyWindow];
+ }
+ 
+ - (void) deactivate {
+-    NSUnimplementedMethod();
++    // The compositor decides focus; this client has no such request.
+ }
+ 
+ - (NSWindow *) modalWindow {
+diff -ruN a/AppKit/NSEvent.subproj/NSEvent.m b/AppKit/NSEvent.subproj/NSEvent.m
+--- a/AppKit/NSEvent.subproj/NSEvent.m	2026-12-24 14:23:57.441682000 +0000
++++ b/AppKit/NSEvent.subproj/NSEvent.m	2026-12-24 14:50:07.950895000 +0000
+@@ -30,6 +30,25 @@
+ #import <Foundation/NSException.h>
+ #import <Foundation/NSRaise.h>
+ 
++@interface _NSEventMonitor : NSObject {
++@public
++    NSEventMask _mask;
++    id _handler;
++    BOOL _global;
++}
++@end
++
++@implementation _NSEventMonitor
++
++- (void) dealloc {
++    [_handler release];
++    [super dealloc];
++}
++
++@end
++
++static NSMutableArray *eventMonitors = nil;
++
+ @implementation NSEvent
+ 
+ + (NSPoint) mouseLocation {
+@@ -356,12 +375,83 @@
+ + (id) addLocalMonitorForEventsMatchingMask: (NSEventMask) mask
+                                     handler: (NSEvent * (^)(NSEvent *event)) block
+ {
+-    NSUnimplementedMethod();
+-    return nil;
++    _NSEventMonitor *monitor = [[_NSEventMonitor alloc] init];
++
++    monitor->_mask = mask;
++    monitor->_handler = [block copy];
++    monitor->_global = NO;
++
++    if (eventMonitors == nil)
++        eventMonitors = [[NSMutableArray alloc] init];
++
++    [eventMonitors addObject: monitor];
++    [monitor release];
++
++    return monitor;
+ }
+ 
+++ (id) addGlobalMonitorForEventsMatchingMask: (NSEventMask) mask
++                                     handler: (void (^)(NSEvent *event)) block
++{
++    // Global monitors are never delivered: a Wayland client receives no foreign events.
++    _NSEventMonitor *monitor = [[_NSEventMonitor alloc] init];
++
++    monitor->_mask = mask;
++    monitor->_handler = [block copy];
++    monitor->_global = YES;
++
++    if (eventMonitors == nil)
++        eventMonitors = [[NSMutableArray alloc] init];
++
++    [eventMonitors addObject: monitor];
++    [monitor release];
++
++    return monitor;
++}
++
+ + (void) removeMonitor: (id) eventMonitor {
+-    NSUnimplementedMethod();
++    if (eventMonitor == nil)
++        return;
++
++    if (![eventMonitor isKindOfClass: [_NSEventMonitor class]])
++        return;
++
++    NSUInteger index = [eventMonitors indexOfObject: eventMonitor];
++
++    if (index != NSNotFound)
++        [eventMonitors removeObjectAtIndex: index];
++}
++
+++ (NSEvent *) _eventAfterLocalMonitors: (NSEvent *) event {
++    if (eventMonitors == nil || [eventMonitors count] == 0)
++        return event;
++
++    NSArray *snapshot = [eventMonitors copy];
++    NSEvent *current = event;
++
++    @try {
++        for (_NSEventMonitor *monitor in snapshot) {
++            if (![eventMonitors containsObject: monitor])
++                continue;
++            if (monitor->_global)
++                continue;
++            if (!(monitor->_mask & NSEventMaskFromType([current type])))
++                continue;
++
++            [monitor retain];
++            @try {
++                NSEvent *result = ((NSEvent * (^)(NSEvent *))monitor->_handler)(current);
++                if (result == nil)
++                    return nil;
++                current = result;
++            } @finally {
++                [monitor release];
++            }
++        }
++        return current;
++    } @finally {
++        [snapshot release];
++    }
+ }
+ 
+ @end
+diff -ruN a/AppKit/NSSpellChecker.m b/AppKit/NSSpellChecker.m
+--- a/AppKit/NSSpellChecker.m	2026-12-24 14:23:58.990827000 +0000
++++ b/AppKit/NSSpellChecker.m	2026-12-24 14:24:50.065468000 +0000
+@@ -547,7 +547,7 @@
+ }
+ 
+ - (void) dismissCorrectionIndicatorForView: (NSView *) view {
+-    NSUnimplementedMethod();
++    // The correction indicator is never shown here, so there is nothing to dismiss.
+ }
+ 
+ #pragma mark -
+diff -ruN a/AppKit/include/AppKit/NSEvent.h b/AppKit/include/AppKit/NSEvent.h
+--- a/AppKit/include/AppKit/NSEvent.h	2026-12-24 14:23:58.503568000 +0000
++++ b/AppKit/include/AppKit/NSEvent.h	2026-12-24 14:50:07.951616000 +0000
+@@ -308,6 +308,13 @@
+ @property(readonly) NSInteger buttonNumber;
+ - (NSInteger) buttonNumber;
+ 
+++ (id) addLocalMonitorForEventsMatchingMask: (NSEventMask) mask
++                                    handler: (NSEvent * (^)(NSEvent *event)) block;
+++ (id) addGlobalMonitorForEventsMatchingMask: (NSEventMask) mask
++                                     handler: (void (^)(NSEvent *event)) block;
+++ (void) removeMonitor: (id) eventMonitor;
+++ (NSEvent *) _eventAfterLocalMonitors: (NSEvent *) event;
++
+ @end
+ 
+ APPKIT_EXPORT NSEventMask NSEventMaskFromType(NSEventType type);

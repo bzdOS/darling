@@ -123,6 +123,7 @@ libinfo-probe 60
 appkit-display-defaults-probe 60
 appkit-color-conversion-probe 60
 appkit-color-picker-defaults-probe 60
+app-event-monitors-probe 30
 dns-probe 60 DYLD_INSERT_LIBRARIES=/usr/lib/darling-bootstrap.dylib
 guest-handler-stack-probe 90
 interrupt-jump-probe 60
