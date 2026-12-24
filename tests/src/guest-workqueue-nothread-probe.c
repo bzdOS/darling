@@ -25,7 +25,7 @@
 /* room for the small allocations of a request, and less than the stack of a thread */
 #define MARGIN (256 * 1024)
 
-static volatile int ran, lifted;
+static volatile int ran, lifted, lifting;
 static struct rlimit before;
 
 static void fail_now(const char* what) {
@@ -80,6 +80,7 @@ static rlim_t mapped_now(void) {
 
 static void* lift(void* unused) {
 	(void)unused;
+	lifting = 1;
 	sleep(2);
 	lifted = 1;
 	setrlimit(RLIMIT_AS, &before);
@@ -99,10 +100,14 @@ int main(void) {
 	wait_for(1, "the first block did not run");
 	sleep(IDLE_EXIT_SECONDS);
 
-	mapped = mapped_now();
 	if (pthread_create(&lifter, NULL, lift, NULL) != 0) {
 		fail_now("no thread to lift the limit");
 	}
+	/* pthread_create returns before the thread has all it needs, and the limit is not for this one */
+	while (!lifting) {
+		usleep(1000);
+	}
+	mapped = mapped_now();
 	if (limit_to(mapped + MARGIN) != 0) {
 		fail_now("the address space cannot be limited");
 	}

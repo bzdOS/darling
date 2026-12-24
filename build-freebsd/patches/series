@@ -912,3 +912,6 @@ xnu xnu-emulation-stop-blocks-signals.patch
 # xnu-emulation-workq-stack-top.patch: a workqueue thread which was used again kept the frames of its earlier uses, until
 # its stack was used up. Checked by guest-workqueue-stack-probe.
 xnu xnu-emulation-workq-stack-top.patch
+# xnu-emulation-signal-stack-no-memory.patch: with no memory for its signal stack a new thread wrote to an address near 0 and
+# the process died. Checked by thread-no-memory-probe.
+xnu xnu-emulation-signal-stack-no-memory.patch

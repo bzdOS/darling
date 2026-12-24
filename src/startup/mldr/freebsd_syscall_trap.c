@@ -8090,7 +8090,8 @@ sigill_handler(int signo, siginfo_t *info, void *uctx_void)
  *           host thread-local storage is not dependably addressable from a
  *           guest thread — the very context this has to work in.
  * input:    none.
- * output:   0 on success, -1 on failure (already reported to stderr).
+ * output:   0 on success, -1 on failure (already reported to stderr): a system call trap on this thread
+ *           would then crash in signal delivery, so it must run no guest code.
  * sideEffects: maps MLDR_SIGSTK_TOTAL bytes, which mldr_release_thread_signal_stack()
  *           gives back when the thread ends, and registers the signal stack in them.
  */
@@ -8104,8 +8105,7 @@ mldr_setup_thread_signal_stack(void)
     if (region == MAP_FAILED) {
         fprintf(stderr,
             "[darling-mldr] WARNING: could not map an alternate signal stack"
-            " for this thread: %s — a raw-syscall trap on it will crash in"
-            " signal delivery\n", strerror(errno));
+            " for this thread: %s\n", strerror(errno));
         if (mldr_trap_log_enabled)
             mldr_tlog("altstack FAIL(mmap)", 0, errno);
         return -1;
@@ -8131,8 +8131,7 @@ mldr_setup_thread_signal_stack(void)
     if (sigaltstack(&altss, NULL) < 0) {
         fprintf(stderr,
             "[darling-mldr] WARNING: sigaltstack() failed for this thread:"
-            " %s — a raw-syscall trap on it will crash in signal delivery\n",
-            strerror(errno));
+            " %s\n", strerror(errno));
         if (mldr_trap_log_enabled)
             mldr_tlog("altstack FAIL(sigaltstack)", 0, errno);
         munmap(region, total);
@@ -8159,7 +8158,10 @@ setup_macos_syscall_trap(void)
     }
 
     /* Alternate stack: prevents the handler from clobbering the Mach-O stack */
-    mldr_setup_thread_signal_stack();
+    if (mldr_setup_thread_signal_stack() != 0) {
+        fprintf(stderr, "[darling-mldr] FATAL: no signal stack for the first thread\n");
+        exit(1);
+    }
 
     /* execve keeps the signal mask, and a posix_spawn child arrives with whatever mask the
      * spawning guest set (often everything blocked). A blocked SIGILL/SIGSYS/SIGSEGV/SIGBUS

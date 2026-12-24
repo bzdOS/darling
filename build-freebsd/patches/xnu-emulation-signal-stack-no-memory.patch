@@ -1,0 +1,31 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+index 4ed155d..f0091ab 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -1423,13 +1423,25 @@ void sigexc_thread_setup(void)
+ 	const size_t mapping_size = size + 4096;
+ 	char* mapping = (char*) sys_mmap(NULL, mapping_size, PROT_READ | PROT_WRITE,
+ 			MAP_ANON | MAP_PRIVATE, -1, 0);
+-	sys_mprotect(mapping, 4096, PROT_NONE);
+ 	base = mapping + 4096;
+ #else
+ 	const size_t mapping_size = size;
+ 	char* mapping = (char*) sys_mmap(NULL, mapping_size, PROT_READ | PROT_WRITE,
+ 			MAP_ANON | MAP_PRIVATE, -1, 0);
+ 	base = mapping;
++#endif
++// START_SIGEXC_THREAD_NO_STACK
++	// The thread is made already, so there is no caller to refuse it. Without a library stack its handlers run where
++	// the signal arrives, as they do in XNU for a thread with no alternate stack, and sigaltstack() answers ENOMEM.
++	// The answer of a failed call must not be taken for an address: the record would be written near address 0.
++	if ((uintptr_t)mapping >= (uintptr_t)-4095) {
++		static const char note[] = "sigexc: no memory for the signal stack of a thread\n";
++		LINUX_SYSCALL(__NR_write, 2, note, sizeof(note) - 1);
++		return;
++	}
++// END_SIGEXC_THREAD_NO_STACK
++#if SIGALTSTACK_GUARD
++	sys_mprotect(mapping, 4096, PROT_NONE);
+ #endif
+ 	sigexc_set_library_stack(base, size);
+ 

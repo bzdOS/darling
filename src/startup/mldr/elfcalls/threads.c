@@ -48,6 +48,20 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
 extern int __mldr_create_rpc_socket(void);
 extern void __mldr_close_rpc_socket(int socket);
 
+#ifdef DARLING_FREEBSD
+// START_HOST_MALLOC_ARENA
+/* contract:
+ *   in:  the variable by which the allocator of the host's libc (jemalloc) takes the settings of a program
+ *   out: every thread of the process allocates from arena 0, which exists before main()
+ *   why: with the default of four arenas a processor the first allocation of a new thread makes an arena for it, and
+ *        when there is no memory for one jemalloc goes on with a null arena and kills the process
+ *        (tcache_arena_associate after a failed arena_choose_hard). A thread there is no memory for must be refused
+ *   cost: threads that miss their own cache share the locks of one arena; the guest has its own allocator, so only
+ *         mldr and the host libraries it loads allocate here */
+__attribute__((visibility("default"))) const char* malloc_conf = "narenas:1";
+// END_HOST_MALLOC_ARENA
+#endif
+
 // The point of this file is build macOS threads on top of native libc's threads,
 // otherwise it would not be possible to make native calls from these threads.
 
@@ -76,6 +90,7 @@ struct arg_struct
 	uintptr_t stack_bottom;
 	uintptr_t stack_addr;
 	bool is_workqueue;
+	bool refused; // set by the new thread, before it clears `pth`, when it cannot run
 };
 
 static void* darling_thread_entry(void* p);
@@ -229,6 +244,15 @@ MLDR_GUEST_ENTRY void* __darling_thread_create(unsigned long stack_size, unsigne
 	int failed = pthread_create(&nativeLibcThread, &attr, darling_thread_entry, &args);
 	pthread_attr_destroy(&attr);
 
+	if (failed == 0) {
+		while (__atomic_load_n(&args.pth, __ATOMIC_ACQUIRE) != NULL)
+			sched_yield();
+		if (args.refused) {
+			pthread_join(nativeLibcThread, NULL);
+			failed = 1;
+		}
+	}
+
 	if (failed != 0) {
 		// no thread will clear args.pth, and none will free what was allocated for it
 		if (allocated != NULL) {
@@ -238,11 +262,30 @@ MLDR_GUEST_ENTRY void* __darling_thread_create(unsigned long stack_size, unsigne
 		return (void*)(intptr_t)-DARWIN_EAGAIN;
 	}
 
-	while (args.pth != NULL)
-		sched_yield();
-
 	return pth;
 }
+
+// START_THREAD_REFUSED
+/* contract:
+ *   in:  a new thread that has run no code of the application and is not known to the server, and the arguments it
+ *        shares with its creator
+ *   out: the creator, which waits in __darling_thread_create, answers EAGAIN and frees what it allocated; the thread ends
+ *   why: XNU answers EAGAIN when it has no resources for a thread. Without its signal stack the first system call would
+ *        kill the process, and running out of descriptors is no reason to abort it */
+static void* darling_thread_refuse(struct arg_struct* shared)
+{
+#ifdef DARLING_FREEBSD
+	// as at the end of a thread: no signal may come between the signal stack and the end
+	sigset_t all;
+	sigfillset(&all);
+	pthread_sigmask(SIG_BLOCK, &all, NULL);
+	mldr_release_thread_signal_stack();
+#endif
+	shared->refused = true;
+	__atomic_store_n(&shared->pth, NULL, __ATOMIC_RELEASE);
+	return NULL;
+}
+// END_THREAD_REFUSED
 
 static void* darling_thread_entry(void* p)
 {
@@ -257,7 +300,8 @@ static void* darling_thread_entry(void* p)
 	// cover this one, and mldr's SA_ONSTACK SIGSYS/SIGILL handlers are how every
 	// guest syscall gets serviced. Without a stack here the trap faults during
 	// signal delivery instead (SIGSEGV inside libthr's handle_signal).
-	mldr_setup_thread_signal_stack();
+	if (mldr_setup_thread_signal_stack() != 0)
+		return darling_thread_refuse(in_args);
 #endif
 
 	dthread_t dthread = args.pth;
@@ -268,7 +312,7 @@ static void* darling_thread_entry(void* p)
 	if (new_rpc_fd < 0) {
 		// we can't do anything if we don't get our own separate connection to darlingserver
 		fprintf(stderr, "Failed to create socket\n");
-		abort();
+		return darling_thread_refuse(in_args);
 	}
 
 	// guard the new RPC FD
