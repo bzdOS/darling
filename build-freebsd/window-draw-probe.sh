@@ -9,6 +9,8 @@ V=WINDOW-DRAW-VERDICT; EXP=255,0,0; MODE=${WD_MODE:-plain}
 [ "$MODE" = alert ] && EXP=255,255,255
 fail() { echo "$V fail mode=$MODE mapped=${2:-n} color=${3:-none} expected=$EXP [$1]"; exit 1; }
 SRC=$DARLING_SRC_DIR; BD=$DARLING_BUILD_DIR; OD=$DARLING_OVERLAY
+# 0, no, off and false are off, as in darling/env_switch.h
+case ${WL_DEBUG:-} in 0*|[Nn][Oo]|[Oo][Ff][Ff]|[Ff][Aa][Ll][Ss][Ee]) WL_DEBUG= ;; esac
 [ -n "$SRC" ] && [ -n "$BD" ] && [ -n "$OD" ] || fail "env not set"
 export PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
 if [ -z "$DARLING_LOCK_HELD" ]; then

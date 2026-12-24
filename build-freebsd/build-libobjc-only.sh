@@ -22,6 +22,8 @@ for c in "$SRC/build-host-tools/ld64/x86_64-apple-darwin20-ld" "$BD/dyld-only/sr
 done
 export LD64
 python3 "$SRC/build-freebsd/objc-narrow.py" "$W/all-cmds.txt" "$W" "$OD"
+# 0, no, off and false are off, as in darling/env_switch.h
+case ${OBJC_SKIP_COMPILE:-} in 0*|[Nn][Oo]|[Oo][Ff][Ff]|[Ff][Aa][Ll][Ss][Ee]) OBJC_SKIP_COMPILE= ;; esac
 [ -n "$OBJC_SKIP_COMPILE" ] || sh "$W/compile.sh"
 sh "$W/link.sh"
 llvm-lipo "$OD/usr/lib/libobjc.A.dylib" -thin i386 -output "$W/libobjc.A.dylib.i386"

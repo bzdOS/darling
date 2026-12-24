@@ -26,6 +26,13 @@ fi
 P=${1:?}; N=${2:?}; T=${3:-${PROBE_TIMEOUT:-240}}; SU=${4:-3000}; SP=${5:-300}; IW=${6:-0}
 : "${DARLING_SRC_DIR:?}" "${DARLING_OVERLAY:?}" "${DARLING_BUILD_DIR:?}"
 PB=${PROBE_BINARY:-sig-reentry-probe-macho}; SL=${PROBE_SERVER_LOG:-$CHROME_SR_SERVER_LOG}
+# START_PROBE_SWITCHES
+# 0, no, off and false are off, as in darling/env_switch.h
+case ${PROBE_SIGWATCHDOG:-} in 0*|[Nn][Oo]|[Oo][Ff][Ff]|[Ff][Aa][Ll][Ss][Ee]) PROBE_SIGWATCHDOG= ;; esac
+case ${PROBE_NO_COUNTERS:-} in 0*|[Nn][Oo]|[Oo][Ff][Ff]|[Ff][Aa][Ll][Ss][Ee]) PROBE_NO_COUNTERS= ;; esac
+case ${PROBE_TRAP_LOG:-} in 0*|[Nn][Oo]|[Oo][Ff][Ff]|[Ff][Aa][Ll][Ss][Ee]) PROBE_TRAP_LOG= ;; esac
+case ${PROBE_KTRACE:-} in 0*|[Nn][Oo]|[Oo][Ff][Ff]|[Ff][Aa][Ll][Ss][Ee]) PROBE_KTRACE= ;; esac
+# END_PROBE_SWITCHES
 # The suspend-signal watchdog of the server is off by default; PROBE_SIGWATCHDOG=1 turns it on (DSERVER_SIGWATCHDOG=1 in the server environment).
 [ -n "$PROBE_SIGWATCHDOG" ] && PROBE_EXTRA_ENV="$PROBE_EXTRA_ENV DSERVER_SIGWATCHDOG=1"
 # counters of mldr (signal 65 trampoline entries, Step 56 SIGILL duplicates) are printed when DARLING_SIG65_COUNT is set; the probe sets it unless PROBE_NO_COUNTERS=1

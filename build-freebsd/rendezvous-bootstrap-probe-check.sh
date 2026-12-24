@@ -18,7 +18,7 @@ ld64.lld -arch x86_64 -platform_version macos 10.12 10.12 -syslibroot "$OD" -Z -
 	|| { echo "RBP RESULT fail (build)"; exit 1; }
 LOG="$BD/rendezvous-bootstrap-probe.log"
 . "$(dirname "$0")/probe-launch.sh"
-probe_launch "$LOG" "$WAIT" "RBP RESULT\|FATAL signal" sudo timeout -k 5 120 env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" ${DARLING_NO_BOOTSTRAP_SHIM:+DARLING_NO_BOOTSTRAP_SHIM=1} \
+probe_launch "$LOG" "$WAIT" "RBP RESULT\|FATAL signal" sudo timeout -k 5 120 env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" ${DARLING_NO_BOOTSTRAP_SHIM:+"DARLING_NO_BOOTSTRAP_SHIM=$DARLING_NO_BOOTSTRAP_SHIM"} \
 	DARLING_SMOKE_REFRESH=1 "$BD/launch-dynamic"
 probe_owned_kill
 probe_server_gate "$LOG" "RBP RESULT fail"

@@ -242,7 +242,7 @@ if [ -n "$LIST" ]; then
 		probe_launch "$LOG" "$WAIT" "$_end" \
 			$SUDO timeout -k 5 "$((WAIT + 30))" env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" \
 			"DARLING_BUILD_DIR=${BD}" "DARLING_TEST_BINARY=guest-contracts-runner-macho" \
-			${DARLING_SMOKE_REFRESH:+DARLING_SMOKE_REFRESH=1} "DARLING_TEST_EXTRA_BINARIES=${EXTRA}" \
+			${DARLING_SMOKE_REFRESH:+"DARLING_SMOKE_REFRESH=$DARLING_SMOKE_REFRESH"} "DARLING_TEST_EXTRA_BINARIES=${EXTRA}" \
 			"GUEST_CONTRACTS_PLAN=${RUN_PLAN}" ${PROBE_ENV} "${BD}/launch-dynamic" 8>&- 9>&-
 		if [ -n "$DEPARTURE" ] && grep -qa '^PROBE kill-server' "$LOG"; then
 			_secs=$(printf '%s\n' "$RUN_PLAN" | sed -n 's/^[^ ]*[.]server-kill .* PROBE_SERVER_KILL=\([0-9]*\).*/\1/p')
@@ -270,7 +270,7 @@ _wait_for="^${VERDICT}-OK\|^${VERDICT}-RAN \|^${VERDICT}-FAIL\|^${VERDICT} pass\
 [ -z "${PROBE_SERVER_KILL:-}" ] || _wait_for="${_wait_for}\|^${VERDICT} kill-server"
 probe_launch "$LOG" "$WAIT" "$_wait_for" \
 	sudo timeout -k 5 "$((WAIT + 30))" env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
-	"DARLING_TEST_BINARY=${NAME}-macho" ${DARLING_SMOKE_REFRESH:+DARLING_SMOKE_REFRESH=1} ${DECLARED_ENV} ${PROBE_ENV} \
+	"DARLING_TEST_BINARY=${NAME}-macho" ${DARLING_SMOKE_REFRESH:+"DARLING_SMOKE_REFRESH=$DARLING_SMOKE_REFRESH"} ${DECLARED_ENV} ${PROBE_ENV} \
 	${PROBE_SERVER_KILL:+PROBE_SERVER_KILL=$PROBE_SERVER_KILL} \
 	"${BD}/launch-dynamic" 8>&- 9>&-
 if [ -n "${PROBE_SERVER_KILL:-}" ]; then
