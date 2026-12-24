@@ -892,13 +892,14 @@ static pid_t __mldr_rpc_socket_pid(int fd) {
 /*
  * The client socket path cannot be unlinked right after bind: darlingserver
  * remembers each thread's address and addresses replies to it. So instead:
- * unlink our own sockets at normal exit, and at startup sweep sockets left by
- * dead pids (crash/kill/_exit) that are older than 30 minutes.
+ * unlink our own sockets when the process leaves (mldr_guest_exit, or atexit
+ * after an exit(3) on the host side), and at startup sweep sockets left by dead
+ * pids (crash, kill, a failed spawn child) that are older than 30 minutes.
  */
 #include <dirent.h>
 #include <signal.h>
 #include <time.h>
-static void __mldr_rpc_socket_atexit(void) {
+void __mldr_unlink_rpc_sockets(void) {
 	char path[108];
 	for (int i = 0; i < __mldr_rpc_socket_count; ++i) {
 		if (__mldr_rpc_socket_pids[i] != getpid()) continue;
@@ -908,7 +909,7 @@ static void __mldr_rpc_socket_atexit(void) {
 }
 
 __attribute__((constructor)) static void __mldr_rpc_socket_sweep(void) {
-	atexit(__mldr_rpc_socket_atexit);
+	atexit(__mldr_unlink_rpc_sockets);
 	DIR* d = opendir("/tmp");
 	if (!d) return;
 	struct dirent* e;

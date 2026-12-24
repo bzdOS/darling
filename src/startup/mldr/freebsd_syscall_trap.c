@@ -2099,8 +2099,7 @@ dispatch_macos_bsd_syscall_once(unsigned int macos_nr,
 
     /* ── process lifecycle ──────────────────────────────────────────── */
     case MACOS_SYS_exit:
-        freebsd_raw_syscall(SYS__exit, a1, 0, 0, 0, 0, 0);
-        __builtin_unreachable();
+        mldr_guest_exit((int)a1);
 
     case MACOS_SYS_fork:
         return mldr_host_fork();
@@ -5269,14 +5268,12 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
 
     case LINUX_SYS_exit:
         TRAPLOG("[darling-mldr] SIGTRAP-AUDIT-POST: disposition=exit status=%ld\n", a1);
-        freebsd_raw_syscall(SYS__exit, a1, 0, 0, 0, 0, 0);
-        __builtin_unreachable();
+        mldr_guest_exit((int)a1);
     case LINUX_SYS_exit_group:
         /* FreeBSD has no process-group exit_group; _exit(2) is the closest
          * single-thread-process equivalent dyld's bootstrap needs. */
         TRAPLOG("[darling-mldr] SIGTRAP-AUDIT-POST: disposition=exit_group status=%ld\n", a1);
-        freebsd_raw_syscall(SYS__exit, a1, 0, 0, 0, 0, 0);
-        __builtin_unreachable();
+        mldr_guest_exit((int)a1);
 
     case LINUX_SYS_arch_prctl:
         /* Linux arch_prctl(ARCH_SET_FS/GS, addr) sets the %fs/%gs segment
@@ -6560,7 +6557,7 @@ mldr_path_log(unsigned int nr, long a1, long a2)
  * depth, signal 65+ trampoline depth, and sequence numbers of the last emulated ud2 (rip += 2) and of the last signal 65+ entry. A duplicate
  * (Step 56 branch) records si_addr - rip, whether sigill_handler is nested on the thread, whether a signal 65+ handler is running on the
  * thread, and whether the thread entered a signal 65+ handler after its last emulation. Fixed array claimed by one atomic add; no locks,
- * stdio or malloc in the handler. The histogram is written from atexit with write(2). */
+ * stdio or malloc in the handler. The histogram is written at exit (mldr_guest_exit, atexit) with write(2). */
 #define MLDR_DUPREC_MAX 256
 struct mldr_duprec { long delta; unsigned long long ns, gap_ns; long tid; int si_code, si_pid; unsigned char nested, sig65_active, sig65_since_emu, valid; };
 static struct mldr_duprec mldr_duprecs[MLDR_DUPREC_MAX];
@@ -6748,8 +6745,8 @@ static unsigned long mldr_h1_seq;
 
 /* Step 56 duplicates: SIGILL deliveries of a trap that was already emulated (resumed without touching the context). The count is written at
  * process exit with write(2), without stdio, when DARLING_SIG65_COUNT is set (the same switch as the signal 65 trampoline counter); the
- * probe turns it into the SIGILL-DUP=N item of its summary. The report runs from mldr_sig65_report (the exit syscall paths, via
- * mldr_exit_report_hook of mldr-sig65-unblock-count.patch) and from atexit (the guest process normally leaves through exit()). */
+ * probe turns it into the SIGILL-DUP=N item of its summary. The report runs from mldr_guest_exit (every _exit of the guest) and from
+ * atexit (an exit(3) of the loader or of a host library). */
 volatile unsigned long mldr_sigill_dups = 0;
 static volatile int mldr_sigill_dups_reported = 0;
 static void
@@ -6774,16 +6771,30 @@ mldr_sigill_dup_write_report(void)
     *p++ = '\n';
     (void)!write(2, buf, (size_t)(p - buf));
 }
-void
-mldr_exit_report_hook(void)
-{
-    mldr_sigill_dup_write_report();
-}
 __attribute__((constructor)) static void
 mldr_sigill_dup_register_atexit(void)
 {
     atexit(mldr_sigill_dup_write_report);
 }
+
+/* START_GUEST_EXIT */
+extern void __mldr_unlink_rpc_sockets(void); /* mldr.c */
+
+/* The one way the guest leaves of its own accord. Darwin's _exit flushes nothing and runs no handler, so the host's
+ * exit(3) is not it: that runs the atexit handlers and thread destructors of every host library and flushes their
+ * streams, in a fork child those it shares with the parent. What happens first is only what mldr owes itself: its
+ * reports and the sockets bound under this pid. The server needs no word, it watches the process. The caller may be
+ * in a signal handler. */
+_Noreturn void
+mldr_guest_exit(int status)
+{
+    mldr_sigill_dup_write_report();
+    mldr_dupdiag_report();
+    __mldr_unlink_rpc_sockets();
+    for (;;)
+        freebsd_raw_syscall(SYS__exit, status & 0xff, 0, 0, 0, 0, 0);
+}
+/* END_GUEST_EXIT */
 
 static void
 sigill_handler_inner(int signo, siginfo_t *info, void *uctx_void,
@@ -7446,6 +7457,26 @@ mldr_crash_die(int signo)
     raise(signo);
 }
 
+/* START_CRASH_NESTED_DEATH */
+/* A fatal signal inside the dump of another one: the parent still has to see a death by signal, not an exit status.
+ * Raw calls, as the thread's TLS base may be the guest's here. */
+static void
+mldr_die_by_signal(int signo)
+{
+    struct sigaction sa_dfl = { .sa_handler = SIG_DFL };
+    sigset_t set;
+    long tid = 0;
+
+    sigemptyset(&set);
+    sigaddset(&set, signo);
+    freebsd_raw_syscall(SYS_sigaction, signo, (long)&sa_dfl, 0, 0, 0, 0);
+    freebsd_raw_syscall(SYS_thr_self, (long)&tid, 0, 0, 0, 0, 0);
+    freebsd_raw_syscall(SYS_thr_kill, tid, signo, 0, 0, 0, 0);
+    freebsd_raw_syscall(SYS_sigprocmask, SIG_UNBLOCK, (long)&set, 0, 0, 0, 0);
+    _exit(128 + signo); /* for a signal whose default action does not end the process */
+}
+/* END_CRASH_NESTED_DEATH */
+
 static void
 crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
 {
@@ -7467,7 +7498,7 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
         mk[sizeof(mk) - 4] = '0' + (sn / 10) % 10;
         mk[sizeof(mk) - 5] = '0' + sn / 100;
         freebsd_raw_syscall(SYS_write, 2, (long)mk, (long)(sizeof(mk) - 1), 0, 0, 0);
-        _exit(128 + signo);
+        mldr_die_by_signal(signo);
     }
     /* START_CRASH_REPEAT */
     if (!mldr_stack_switch_failed) {

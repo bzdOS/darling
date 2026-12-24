@@ -87,8 +87,8 @@ static void* dlsym_fatal(void* handle, const char* sym)
 	return addr;
 }
 
-/* exit-caller logging slice: every guest-reachable host exit(3) passes
- * through this wrapper — the caller of record for the P_WEXIT evidence
+/* exit-caller logging slice: every _exit the guest takes through elfcalls
+ * passes through this wrapper — the caller of record for the P_WEXIT evidence
  * (TRAP-WEDGE-READ.md). backtrace/backtrace_symbols_fd run in normal
  * context here; the marker itself stays write(2)-only. */
 static void elfcalls_exit(int ec)
@@ -102,7 +102,14 @@ static void elfcalls_exit(int ec)
 		if (n > 0)
 			backtrace_symbols_fd(bt, n > 4 ? 4 : n, 2);
 	}
-	exit(ec);
+	/* START_GUEST_EXIT */
+	/* the guest's exit() has run its handlers and flushed its streams already: what comes here is its _exit */
+#ifdef DARLING_FREEBSD
+	mldr_guest_exit(ec);
+#else
+	_exit(ec);
+#endif
+	/* END_GUEST_EXIT */
 }
 
 static int dlclose_fatal(void* handle)

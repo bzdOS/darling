@@ -53,6 +53,9 @@ int mldr_setup_thread_signal_stack(void);
 /* Unmaps that stack for a thread that is ending; it must run on another stack with every signal blocked */
 void mldr_release_thread_signal_stack(void);
 
+/* The guest's _exit, from its trap or through elfcalls: mldr's own duties, then _exit(2) with the low 8 bits. */
+_Noreturn void mldr_guest_exit(int status);
+
 /*
  * purpose:   Count a signal about to reach a guest handler on the calling thread, the server's
  *            stop and call requests (from_server) apart from the guest's own signals.
