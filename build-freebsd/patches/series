@@ -840,3 +840,4 @@ cocotron cocotron-appkit-window-resize-animation.patch
 # cocotron-appkit-composite-only.patch: a change of a layer drew views that had not asked to be drawn.
 cocotron cocotron-appkit-composite-only.patch
 libkqueue libkqueue-udata-key.patch
+libkqueue libkqueue-defer-delete.patch
