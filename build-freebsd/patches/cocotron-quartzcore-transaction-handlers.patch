@@ -1,0 +1,294 @@
+QuartzCore: commit handlers and completion blocks in CATransaction
+
++addCommitHandler:forPhase: was added to the class from outside the framework, from an add-image
+callback. dyld calls those before the Objective-C runtime has registered the classes of the image,
+so right after loading QuartzCore the method was still missing until some other image was loaded.
+The method now lives in QuartzCore: the handlers of a thread run when its outermost explicit
+transaction commits, by phase and then in the order of registration.
+
+Also in the framework: +completionBlock and +setCompletionBlock: (run on the main thread after the
+commit), -[CALayerContext frame], a nil value clearing a transaction key, the timing function no
+longer stored under the duration key, and a run loop commit that takes only the implicit
+transaction it was scheduled for.
+
+diff --git a/QuartzCore/CALayerContext.m b/QuartzCore/CALayerContext.m
+index 18514fb..d004e8f 100644
+--- a/QuartzCore/CALayerContext.m
++++ b/QuartzCore/CALayerContext.m
+@@ -64,6 +64,12 @@
+     [super dealloc];
+ }
+ 
++// START_CALAYERCONTEXT_FRAME
++- (CGRect) frame {
++    return _frame;
++}
++// END_CALAYERCONTEXT_FRAME
++
+ - (void) setFrame: (CGRect) rect {
+     _frame = rect;
+     [_subwindow setFrame: _frame];
+diff --git a/QuartzCore/CATransaction.m b/QuartzCore/CATransaction.m
+index 08c2de4..1c1e31c 100644
+--- a/QuartzCore/CATransaction.m
++++ b/QuartzCore/CATransaction.m
+@@ -13,6 +13,11 @@ NSString *const kCATransactionAnimationTimingFunction =
+ NSString *const kCATransactionCompletionBlock =
+         @"kCATransactionCompletionBlock";
+ 
++@interface CATransaction ()
+++ (void) _commitImplicitTransaction;
+++ (void) _runCompletionBlock: (id) block;
++@end
++
+ @implementation CATransaction
+ 
+ static NSMutableArray *transactionStack() {
+@@ -40,11 +45,12 @@ static CATransactionGroup *createImplicitTransactionGroupIfNeeded() {
+ 
+     if (check == nil) {
+         check = [[CATransactionGroup alloc] init];
++        [check setImplicit: YES];
+ 
+         [transactionStack() addObject: check];
+         [check release];
+         [[NSRunLoop currentRunLoop]
+-                performSelector: @selector(commit)
++                performSelector: @selector(_commitImplicitTransaction)
+                          target: [CATransaction class]
+                        argument: nil
+                           order: 0
+@@ -55,6 +61,55 @@ static CATransactionGroup *createImplicitTransactionGroupIfNeeded() {
+     return check;
+ }
+ 
++// START_CATRANSACTION_COMMIT_HANDLERS
++// Handlers belong to the thread, not to one transaction: the commit of the outermost one runs them,
++// phase ascending, in the order of registration within a phase, at whatever depth they were added.
++static NSString *const kCommitHandlers = @"CATransactionCommitHandlers";
++
++// An implicit transaction can only be at the bottom of the stack, and it does not hold handlers back:
++// a thread without a run loop never commits it.
++static BOOL explicitTransactionOpen(NSArray *stack) {
++    return [stack count] > 1 ||
++           ([stack count] == 1 && ![[stack lastObject] isImplicit]);
++}
++
++static void runCommitHandlers() {
++    NSMutableDictionary *shared = [NSCurrentThread() sharedDictionary];
++    NSDictionary *phases = [[shared objectForKey: kCommitHandlers] retain];
++
++    if (phases == nil)
++        return;
++
++    // taken away first: a handler may add another one or commit a transaction of its own
++    [shared removeObjectForKey: kCommitHandlers];
++
++    for (NSNumber *phase in
++         [[phases allKeys] sortedArrayUsingSelector: @selector(compare:)])
++        for (id handler in [phases objectForKey: phase])
++            ((void (^)(void)) handler)();
++
++    [phases release];
++}
++// END_CATRANSACTION_COMMIT_HANDLERS
++
++// START_CATRANSACTION_COMPLETION
++// Nothing here animates, so a transaction is complete once it is committed. The block runs on the
++// main thread and never inside +commit, as with the real framework.
++static void deliverCompletionBlock(CATransactionGroup *group) {
++    id block = [group valueForKey: kCATransactionCompletionBlock];
++
++    if (block != nil)
++        [CATransaction
++                performSelectorOnMainThread: @selector(_runCompletionBlock:)
++                                 withObject: block
++                              waitUntilDone: NO];
++}
++
+++ (void) _runCompletionBlock: (id) block {
++    ((void (^)(void)) block)();
++}
++// END_CATRANSACTION_COMPLETION
++
+ + (BOOL) disableActions {
+     return [[self valueForKey: kCATransactionDisableActions] boolValue];
+ }
+@@ -67,7 +122,9 @@ static CATransactionGroup *createImplicitTransactionGroupIfNeeded() {
+     return [self valueForKey: kCATransactionAnimationTimingFunction];
+ }
+ 
+-//+(void (^)(void))completionBlock;
+++ (void (^)(void)) completionBlock {
++    return [self valueForKey: kCATransactionCompletionBlock];
++}
+ 
+ + valueForKey: (NSString *) key {
+     CATransactionGroup *group = createImplicitTransactionGroupIfNeeded();
+@@ -81,10 +138,44 @@ static CATransactionGroup *createImplicitTransactionGroupIfNeeded() {
+ }
+ 
+ + (void) setAnimationTimingFunction: (CAMediaTimingFunction *) value {
+-    [self setValue: value forKey: kCATransactionAnimationDuration];
++    [self setValue: value forKey: kCATransactionAnimationTimingFunction];
++}
++
+++ (void) setCompletionBlock: (void (^)(void)) block {
++    id copy = [block copy];
++
++    [self setValue: copy forKey: kCATransactionCompletionBlock];
++    [copy release];
++}
++
+++ (void) addCommitHandler: (void (^)(void)) block forPhase: (int) phase {
++    if (block == nil)
++        return;
++
++    // outside any transaction it is the implicit one that gets committed
++    createImplicitTransactionGroupIfNeeded();
++
++    NSMutableDictionary *shared = [NSCurrentThread() sharedDictionary];
++    NSMutableDictionary *phases = [shared objectForKey: kCommitHandlers];
++
++    if (phases == nil) {
++        phases = [NSMutableDictionary dictionary];
++        [shared setObject: phases forKey: kCommitHandlers];
++    }
++
++    NSNumber *key = [NSNumber numberWithInt: phase];
++    NSMutableArray *list = [phases objectForKey: key];
++
++    if (list == nil) {
++        list = [NSMutableArray array];
++        [phases setObject: list forKey: key];
++    }
++
++    id copy = [block copy];
++    [list addObject: copy];
++    [copy release];
+ }
+ 
+-//+(void)setCompletionBlock:(void (^)(void))value;
+ + (void) setDisableActions: (BOOL) value {
+     [self setValue: [NSNumber numberWithBool: value]
+             forKey: kCATransactionDisableActions];
+@@ -104,8 +195,34 @@ static CATransactionGroup *createImplicitTransactionGroupIfNeeded() {
+ }
+ 
+ + (void) commit {
+-    [transactionStack() removeLastObject];
++    NSMutableArray *stack = transactionStack();
++
++    if ([stack count] > 0) {
++        deliverCompletionBlock([stack lastObject]);
++        [stack removeLastObject];
++    }
++
++    if (!explicitTransactionOpen(stack))
++        runCommitHandlers();
++}
++
++// START_CATRANSACTION_IMPLICIT_COMMIT
++// The commit the run loop owes the implicit transaction takes that one only: the run loop can turn
++// while an explicit transaction is open on top of it, and +commit would take the explicit one, or
++// find nothing when +commit has been called already.
+++ (void) _commitImplicitTransaction {
++    NSMutableArray *stack = transactionStack();
++
++    if ([stack count] == 0 || ![[stack objectAtIndex: 0] isImplicit])
++        return;
++
++    deliverCompletionBlock([stack objectAtIndex: 0]);
++    [stack removeObjectAtIndex: 0];
++
++    if ([stack count] == 0)
++        runCommitHandlers();
+ }
++// END_CATRANSACTION_IMPLICIT_COMMIT
+ 
+ + (void) flush {
+ }
+diff --git a/QuartzCore/CATransactionGroup.h b/QuartzCore/CATransactionGroup.h
+index 24a5c0c..2af8b11 100644
+--- a/QuartzCore/CATransactionGroup.h
++++ b/QuartzCore/CATransactionGroup.h
+@@ -4,8 +4,12 @@
+ 
+ @interface CATransactionGroup : NSObject {
+     NSMutableDictionary *_values;
++    BOOL _implicit;
+ }
+ 
++- (BOOL) isImplicit;
++- (void) setImplicit: (BOOL) value;
++
+ - valueForKey: (NSString *) key;
+ - (void) setValue: value forKey: (NSString *) key;
+ 
+diff --git a/QuartzCore/CATransactionGroup.m b/QuartzCore/CATransactionGroup.m
+index 4676535..1dcd919 100644
+--- a/QuartzCore/CATransactionGroup.m
++++ b/QuartzCore/CATransactionGroup.m
+@@ -21,12 +21,24 @@
+     [super dealloc];
+ }
+ 
++- (BOOL) isImplicit {
++    return _implicit;
++}
++
++- (void) setImplicit: (BOOL) value {
++    _implicit = value;
++}
++
+ - valueForKey: (NSString *) key {
+     return [_values objectForKey: key];
+ }
+ 
+ - (void) setValue: value forKey: (NSString *) key {
+-    [_values setObject: value forKey: key];
++    // nil clears: no timing function and no completion block are ordinary values
++    if (value == nil)
++        [_values removeObjectForKey: key];
++    else
++        [_values setObject: value forKey: key];
+ }
+ 
+ @end
+diff --git a/QuartzCore/include/QuartzCore/CALayerContext.h b/QuartzCore/include/QuartzCore/CALayerContext.h
+index 91d9dbd..128e31d 100644
+--- a/QuartzCore/include/QuartzCore/CALayerContext.h
++++ b/QuartzCore/include/QuartzCore/CALayerContext.h
+@@ -24,6 +24,7 @@
+ 
+ - initWithFrame: (CGRect) rect;
+ 
++- (CGRect) frame;
+ - (void) setFrame: (CGRect) value;
+ - (void) setLayer: (CALayer *) layer;
+ - (void) setSubwindow: (CGSubWindow*) subwindow;
+diff --git a/QuartzCore/include/QuartzCore/CATransaction.h b/QuartzCore/include/QuartzCore/CATransaction.h
+index 985f77f..062bedf 100644
+--- a/QuartzCore/include/QuartzCore/CATransaction.h
++++ b/QuartzCore/include/QuartzCore/CATransaction.h
+@@ -13,15 +13,18 @@ CA_EXPORT NSString *const kCATransactionCompletionBlock;
+ + (BOOL) disableActions;
+ + (CFTimeInterval) animationDuration;
+ + (CAMediaTimingFunction *) animationTimingFunction;
+-//+(void (^)(void))completionBlock;
+++ (void (^)(void)) completionBlock;
+ + valueForKey: (NSString *) key;
+ 
+ + (void) setAnimationDuration: (CFTimeInterval) value;
+ + (void) setAnimationTimingFunction: (CAMediaTimingFunction *) value;
+-//+(void)setCompletionBlock:(void (^)(void))value;
+++ (void) setCompletionBlock: (void (^)(void)) block;
+ + (void) setDisableActions: (BOOL) value;
+ + (void) setValue: value forKey: (NSString *) key;
+ 
++// phase: 0 before layout, 1 before commit, 2 after commit
+++ (void) addCommitHandler: (void (^)(void)) block forPhase: (int) phase;
++
+ + (void) begin;
+ + (void) commit;
+ + (void) flush;

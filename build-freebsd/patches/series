@@ -660,3 +660,6 @@ cocotron cocotron-wayland-deminiaturize.patch
 # cocotron-wayland-forget-window.patch: a destroyed window stayed the target of pointer input.
 # Applies after cocotron-wayland-deminiaturize.patch.
 cocotron cocotron-wayland-forget-window.patch
+# cocotron-quartzcore-transaction-handlers.patch: commit handlers added from outside the framework were
+# missing right after it was loaded. Applies after cocotron-quartzcore-layer-lifetimes.patch.
+cocotron cocotron-quartzcore-transaction-handlers.patch
