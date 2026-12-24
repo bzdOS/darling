@@ -1,0 +1,153 @@
+diff --git a/src/linux/proc.c b/src/linux/proc.c
+index e018c33..34e6399 100644
+--- a/src/linux/proc.c
++++ b/src/linux/proc.c
+@@ -29,8 +29,6 @@
+ 
+ #include "private.h"
+ 
+-#define NOTE_PASSINGFD 0x100000
+-
+ int
+ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
+ {
+@@ -39,21 +37,6 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
+ 	dserver_kqchan_call_proc_read_t call;
+ 	dserver_kqchan_reply_proc_read_t reply;
+ 	int rv;
+-	int fd;
+-	char controlbuf[CMSG_SPACE(sizeof(fd))];
+-	struct iovec reply_data = {
+-		.iov_base = &reply,
+-		.iov_len = sizeof(reply),
+-	};
+-	struct msghdr reply_msg = {
+-		.msg_name = NULL,
+-		.msg_namelen = 0,
+-		.msg_iov = &reply_data,
+-		.msg_iovlen = 1,
+-		.msg_control = controlbuf,
+-		.msg_controllen = sizeof(controlbuf),
+-	};
+-	struct cmsghdr* reply_cmsg;
+ 
+ 	epoll_event_dump(ev);
+ 	kevent_int_to_64(&src->kev, dst);
+@@ -95,7 +78,7 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
+ 		return -1;
+ 	}
+ 
+-	rv = kqchan_recvmsg(src->kdata.kn_dupfd, &reply_msg);
++	rv = kqchan_recv(src->kdata.kn_dupfd, &reply, sizeof(reply));
+ 	if (kqchan_peer_gone(rv)) {
+ 		dst->flags |= EV_EOF | EV_ONESHOT;
+ 		dst->filter = EVFILT_DROP_POSTPROCESS;
+@@ -132,60 +115,7 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
+ 	dst->fflags = reply.fflags;
+ 	dst->data = reply.data;
+ 
+-	if (dst->fflags & NOTE_FORK)
+-	{
+-		if ((dst->flags & NOTE_TRACKERR) == 0 && src->kev.fflags & NOTE_TRACK)
+-		{
+-			// The server automatically creates
+-			// a new fd for the subprocess if NOTE_TRACK is used.
+-			// This is because otherwise we would miss NOTE_EXEC
+-			// most of the time.
+-
+-			reply_cmsg = CMSG_FIRSTHDR(&reply_msg);
+-			if (!reply_cmsg || reply_cmsg->cmsg_level != SOL_SOCKET || reply_cmsg->cmsg_type != SCM_RIGHTS || reply_cmsg->cmsg_len != CMSG_LEN(sizeof(int))) {
+-				dbg_puts("evfilt_proc_copyout() no new kqchan passed with reply");
+-				errno = EIO;
+-				return -1;
+-			}
+-
+-			memcpy(&fd, CMSG_DATA(reply_cmsg), sizeof(int));
+-
+-			int private_status = _private_fd_4libkqueue(fd);
+-			if (private_status < 0) {
+-				dbg_puts("evfilt_proc_copyout() failed to make new kqchan private");
+-				__close_for_kqueue(fd);
+-				errno = -private_status;
+-				return -1;
+-			}
+-
+-			unsigned int new_pid = reply.data & 0xffff;
+-
+-			dbg_printf("Received new fd %d for pid %d\n", fd, new_pid);
+-
+-			// Start following the child process
+-			struct kqueue* kq = src->kn_kq;
+-			struct kevent64_s change;
+-
+-			change.ident = new_pid;
+-			change.filter = EVFILT_PROC;
+-			change.flags = EV_ADD | EV_ENABLE;
+-			change.fflags = src->kev.fflags | NOTE_PASSINGFD;
+-			change.data = 0;
+-			change.ext[0] = fd;
+-			
+-			if (kevent_copyin_one(kq, &change) == -1)
+-				dst->fflags |= NOTE_TRACKERR;
+-		}
+-
+-		// This happens when we were added with NOTE_TRACK,
+-		// but not with NOTE_FORK. The kernel notifies us
+-		// about the fork anyway so that we can act, but we
+-		// don't deliver it to the program.
+-
+-		if (!(src->kev.fflags & NOTE_FORK))
+-			dst->filter = EVFILT_DROP; // drop event
+-	}
+-	else if (dst->fflags & NOTE_EXIT)
++	if (dst->fflags & NOTE_EXIT)
+ 	{
+ 		// Have this knote removed
+ 		dst->flags |= EV_EOF | EV_ONESHOT;
+@@ -215,23 +145,23 @@ evfilt_proc_knote_create(struct filter *filt, struct knote *kn)
+     ev.events = kn->data.events;
+     ev.data.ptr = kn;
+ 
+-	if (kn->kev.fflags & NOTE_PASSINGFD)
++	/* START_PROC_NO_TRACK */
++	// XNU does not follow children any more: filt_procattach() refuses these notes, whether the process exists or not
++	if (kn->kev.fflags & (NOTE_TRACK | NOTE_TRACKERR | NOTE_CHILD))
+ 	{
+-		kn->kdata.kn_dupfd = kn->kev.ext[0];
++		errno = ENOTSUP;
++		return -1;
+ 	}
+-	else
+-	{
+-		int ret = _dserver_rpc_kqchan_proc_open_4libkqueue(kn->kev.ident, kn->kev.fflags, &kn->kdata.kn_dupfd);
+-		if (ret < 0) {
+-			dbg_printf("evproc_create() failed: %d (%s)\n", ret, strerror(-ret));
+-			errno = -ret;
+-			return -1;
+-		}
+-
+-		(void) _private_fd_4libkqueue(kn->kdata.kn_dupfd);
++	/* END_PROC_NO_TRACK */
++
++	int ret = _dserver_rpc_kqchan_proc_open_4libkqueue(kn->kev.ident, kn->kev.fflags, &kn->kdata.kn_dupfd);
++	if (ret < 0) {
++		dbg_printf("evproc_create() failed: %d (%s)\n", ret, strerror(-ret));
++		errno = -ret;
++		return -1;
+ 	}
+ 
+-	kn->kev.fflags &= ~NOTE_PASSINGFD;
++	(void) _private_fd_4libkqueue(kn->kdata.kn_dupfd);
+ 
+     if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_ADD, kn->kdata.kn_dupfd, &ev) < 0) {
+         dbg_printf("epoll_ctl(2): %s", strerror(errno));
+@@ -252,7 +182,8 @@ evfilt_proc_knote_modify(struct filter *filt, struct knote *kn,
+ 	call.header.pid = getpid();
+ 	call.header.tid = THREAD_ID;
+ 	// the server filters process events by the subscription, not by the epoll mask
+-	call.flags = kev->fflags;
++	// as XNU does, a touch accepts the notes a new knote is refused, and they never fire
++	call.flags = kev->fflags & ~(NOTE_TRACK | NOTE_TRACKERR | NOTE_CHILD);
+ 
+ 	rv = kqchan_send(kn->kdata.kn_dupfd, &call, sizeof(call));
+ 	if (kqchan_peer_gone(rv))
