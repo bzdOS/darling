@@ -771,3 +771,5 @@ libkqueue libkqueue-listen-registry-remove.patch
 xnu xnu-listen-registry-remove.patch
 # xnu-emulation-close-knotes.patch: kqueue watches of close() and of the dup2() target go while the number is in use.
 xnu xnu-emulation-close-knotes.patch
+# libkqueue-close-knotes.patch: the close hook runs on an open descriptor; vnode watches are dropped with the others.
+libkqueue libkqueue-close-knotes.patch

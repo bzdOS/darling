@@ -1,0 +1,51 @@
+diff --git a/src/common/kqueue.c b/src/common/kqueue.c
+index 6848aa0..a3c15c5 100644
+--- a/src/common/kqueue.c
++++ b/src/common/kqueue.c
+@@ -241,6 +241,12 @@ static void kqueue_close_ref_cb(int kqfd, void* kqptr, void* private) {
+ 	kqueue_addref(kq);
+ };
+ 
++/* START_CLOSED_FD_NOCANCEL */
++// The plain fcntl is a cancellation point. The hook also runs inside close$NOCANCEL and dup2(), where a
++// thread with a pending cancel would exit with the descriptor still open.
++extern int fcntl_nocancel(int fd, int cmd, ...) __asm__("_fcntl$NOCANCEL" __DARWIN_SUF_UNIX03);
++/* END_CLOSED_FD_NOCANCEL */
++
+ // this function is too expensive for how often it can be called (which is every time an FD is closed).
+ // if possible, this should be optimized or, better yet, we should just completely refactor libkqueue so that
+ // some of the things this function needs to do are no longer necessary (like walking through every single kqueue).
+@@ -250,7 +256,13 @@ kqueue_closed_fd(int fd)
+ 	if (kqmap == NULL)
+ 		return;
+ 
+-	struct kevent64_s ev[2];
++	/* START_CLOSED_FD_KNOTES */
++	// close() and dup2() call this while the number still belongs to the file they drop. One that
++	// is not open has no watch: a loop that closes every number must not walk all queues each time.
++	if (fcntl_nocancel(fd, F_GETFD) < 0)
++		return;
++
++	struct kevent64_s ev[3];
+ 
+ 	ev[0].ident = fd;
+ 	ev[0].flags = EV_DELETE | EV_RECEIPT;
+@@ -258,6 +270,10 @@ kqueue_closed_fd(int fd)
+ 	ev[1].ident = fd;
+ 	ev[1].flags = EV_DELETE | EV_RECEIPT;
+ 	ev[1].filter = EVFILT_WRITE;
++	ev[2].ident = fd;
++	ev[2].flags = EV_DELETE | EV_RECEIPT;
++	ev[2].filter = EVFILT_VNODE;
++	/* END_CLOSED_FD_KNOTES */
+ 
+ 	// we know it's not a kqueue FD (since kqueue_close() takes care of those),
+ 	// but it could be a fd inside a kqueue. Since we're creating duplicates of all fd's,
+@@ -288,6 +304,7 @@ kqueue_closed_fd(int fd)
+ 		// we don't care whether these operations succeed or not
+ 		kevent_copyin_one(kq, &ev[0]);
+ 		kevent_copyin_one(kq, &ev[1]);
++		kevent_copyin_one(kq, &ev[2]);
+ 		kqueue_unlock(kq);
+ 	}
+ 
