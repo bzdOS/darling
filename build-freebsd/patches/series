@@ -823,3 +823,5 @@ darlingserver darlingserver-interrupt-suspend.patch
 xnu xnu-emulation-interrupt-suspend.patch
 # darlingserver-log-switches-off-at-zero.patch: DARLING_TRAP_LOG=0, which the launcher passes by default, turned the server's per-signal lines on; the server now reads the log switches as the loader does
 darlingserver darlingserver-log-switches-off-at-zero.patch
+# darlingserver-env-switch.patch: a switch tested only for being set was turned on by NAME=0; needs src/include/darling/env_switch.h of the tree
+darlingserver darlingserver-env-switch.patch

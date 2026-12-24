@@ -1,0 +1,148 @@
+diff --git a/duct-tape/src/stubs.c b/duct-tape/src/stubs.c
+index f22d75e..179ab7f 100644
+--- a/duct-tape/src/stubs.c
++++ b/duct-tape/src/stubs.c
+@@ -9,6 +9,7 @@
+ 
+ #include <kern/host.h>
+ #include <mach_debug/lockgroup_info.h>
++#include "../../../../include/darling/env_switch.h"
+ 
+ unsigned int kdebug_enable = 0;
+ uint32_t avenrun[3] = {0};
+@@ -39,7 +40,7 @@ static bool log_safe_stubs = false;
+ 
+ __attribute__((constructor))
+ static void init_stubs() {
+-	log_safe_stubs = getenv("DTAPE_LOG_SAFE_STUBS") != NULL;
++	log_safe_stubs = darling_env_switch("DTAPE_LOG_SAFE_STUBS");
+ };
+ 
+ void dtape_stub_log(const char* function_name, int safety, const char* subsection) {
+diff --git a/duct-tape/src/thread.c b/duct-tape/src/thread.c
+index fba240f..1cd3a0b 100644
+--- a/duct-tape/src/thread.c
++++ b/duct-tape/src/thread.c
+@@ -14,6 +14,7 @@
+ #include <sys/ux_exception.h>
+ 
+ #include <stdlib.h>
++#include "../../../../include/darling/env_switch.h"
+ 
+ #include <rtsig.h>
+ 
+@@ -419,7 +420,7 @@ static libsimple_lock_t dtape_suspend_lock = LIBSIMPLE_LOCK_INITIALIZER;
+ static bool dtape_suspend_lock_enabled(void) {
+ 	static int state = -1;
+ 	if (state < 0) {
+-		state = getenv("DARLING_NO_SUSPEND_LOCK") ? 0 : 1;
++		state = darling_env_switch("DARLING_NO_SUSPEND_LOCK") ? 0 : 1;
+ 	}
+ 	return state == 1;
+ }
+diff --git a/internal-include/darlingserver/logging.hpp b/internal-include/darlingserver/logging.hpp
+index 93a1228..2c52e12 100644
+--- a/internal-include/darlingserver/logging.hpp
++++ b/internal-include/darlingserver/logging.hpp
+@@ -26,16 +26,16 @@
+ #include <sstream>
+ #include <memory>
+ #include <stdlib.h>
++#include "../../../../include/darling/env_switch.h"
+ 
+ namespace DarlingServer {
+ 	class Thread;
+ 	class Process;
+ 
+ 	/* START_ENV_SWITCH */
+-	// a diagnostic switch is on when it is set, not empty and not "0", as the loader reads it: a launcher passes 0 for off
++	// the rule of darling/env_switch.h, the same as in the loader
+ 	inline bool envSwitchOn(const char* name) {
+-		const char* value = getenv(name);
+-		return value && value[0] != '\0' && value[0] != '0';
++		return darling_env_switch(name);
+ 	}
+ 	/* END_ENV_SWITCH */
+ 
+diff --git a/src/call.cpp b/src/call.cpp
+index aa836e2..1c8b178 100644
+--- a/src/call.cpp
++++ b/src/call.cpp
+@@ -23,6 +23,7 @@
+ #include <sys/uio.h>
+ 
+ #include <darlingserver/logging.hpp>
++#include "../../../include/darling/env_switch.h"
+ #include <darlingserver/duct-tape.h>
+ #include <darlingserver/config.hpp>
+ #include <sys/fcntl.h>
+@@ -857,7 +858,7 @@ void DarlingServer::Call::ForkWaitForChild::processCall() {
+ 			// Workaround, off by default (DARLING_SKIP_FORK_WAIT=1): the guest's fork()
+ 			// runs this wait in the parent handler even when clone failed (ENOSYS in
+ 			// mldr), and no child will ever check in to release the semaphore.
+-			if (getenv("DARLING_SKIP_FORK_WAIT") == nullptr) {
++			if (!darling_env_switch("DARLING_SKIP_FORK_WAIT")) {
+ 				/* START_FORK_WAIT_REPLY */
+ 				// the guest repeats the call on EINTR
+ 				if (!process->waitForChildAfterFork()) {
+diff --git a/src/darlingserver.cpp b/src/darlingserver.cpp
+index 078785b..5c1c305 100644
+--- a/src/darlingserver.cpp
++++ b/src/darlingserver.cpp
+@@ -45,6 +45,7 @@
+ 
+ #include <darlingserver/server.hpp>
+ #include <darlingserver/config.hpp>
++#include "../../../include/darling/env_switch.h"
+ 
+ #ifndef DARLINGSERVER_INIT_PROCESS
+ 	#define DARLINGSERVER_INIT_PROCESS "/sbin/launchd"
+@@ -551,7 +552,7 @@ int main(int argc, char** argv) {
+ 	}
+ 
+ #if DSERVER_EXTENDED_DEBUG
+-	if (getenv("DSERVER_WAIT4DEBUGGER")) {
++	if (darling_env_switch("DSERVER_WAIT4DEBUGGER")) {
+ 		volatile bool debugged = false;
+ 		while (!debugged);
+ 	}
+diff --git a/src/server.cpp b/src/server.cpp
+index e90111c..a27598e 100644
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -44,6 +44,7 @@
+ #include <vector>
+ 
+ #include <darlingserver/logging.hpp>
++#include "../../../include/darling/env_switch.h"
+ 
+ static DarlingServer::Server* sharedInstancePointer = nullptr;
+ 
+@@ -56,8 +57,7 @@ extern "C" {
+ enum { PSR_OP_THREAD_PARK = 16, PSR_OP_THREAD_UNPARK = 17, PSR_RES_WAIT = 1, PSR_RES_DONE = 4, PSR_BIT_PARK = 2 };
+ 
+ static const bool dsPsynchRingInit = [] {
+-	const char* on = getenv("DSERVER_PSYNCH_RING");
+-	if (!on || !*on || *on == '0') {
++	if (!darling_env_switch("DSERVER_PSYNCH_RING")) {
+ 		return false;
+ 	}
+ 	unsigned long n = 4096;
+@@ -316,7 +316,7 @@ struct DTapeHooks {
+ 			// (backoff 25/100/400) until the handler reaches the server (thread_suspended), the thread parked, or the suspend was
+ 			// undone. It covered a signal that the PT_DETACH of the memory-access shim cancelled (fixed by
+ 			// darlingserver-memaccess-detach-signal.patch); a duplicate is harmless: its handler re-checks the suspend count.
+-			static const bool sigWatchdogOn = getenv("DSERVER_SIGWATCHDOG") != nullptr;
++			static const bool sigWatchdogOn = darling_env_switch("DSERVER_SIGWATCHDOG");
+ 			if (sigWatchdogOn) {
+ 				std::weak_ptr<DarlingServer::Thread> weak = sigThread->weak_from_this();
+ 				uint64_t base = sigThread->_suspendedCalls.load();
+@@ -866,7 +866,7 @@ void DarlingServer::Server::start() {
+ 	// perform dtape initialization that requires a microthread context
+ 	Thread::kernelSync(dtape_init_in_thread);
+ 
+-	if (getenv("DSERVER_RESUME_SELFTEST")) {
++	if (darling_env_switch("DSERVER_RESUME_SELFTEST")) {
+ 		std::thread(Thread::resumeSelfTest).detach();
+ 	}
+ 
