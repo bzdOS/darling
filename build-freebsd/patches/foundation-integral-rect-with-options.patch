@@ -1,0 +1,77 @@
+--- a/src/NSGeometry.m
++++ b/src/NSGeometry.m
+@@ -9,6 +9,7 @@
+  */
+ 
+ #import <Foundation/NSGeometry.h>
++#import <Foundation/NSException.h>
+ #import <Foundation/NSScanner.h>
+ #import "NSConcreteScanner.h"
+ #import <Foundation/NSString.h>
+@@ -296,6 +297,66 @@
+ 	rect.size.width = ceil(NSMaxX(aRect)) - rect.origin.x;
+ 	rect.size.height = ceil(NSMaxY(aRect)) - rect.origin.y;
+ 	return rect;
++}
++
++/*
++ * NSIntegralRectWithOptions: one axis at a time. Bits of an axis, X first: its lower edge, its upper edge and its length,
++ * each inward, outward or nearest. Two of the three are named; the third follows from them.
++ */
++enum { ALIGN_NONE, ALIGN_DOWN, ALIGN_UP, ALIGN_NEAREST };
++
++static CGFloat alignValue(CGFloat value, int how, BOOL halfDown)
++{
++	switch (how)
++	{
++		case ALIGN_DOWN: return floor(value);
++		case ALIGN_UP: return ceil(value);
++		default: return halfDown ? ceil(value - 0.5) : floor(value + 0.5);
++	}
++}
++
++/* what one side asks for, or -1 when it asks for two things at once */
++static int alignChoice(NSAlignmentOptions opts, int bit, int inward, int outward)
++{
++	BOOL in = (opts >> bit) & 1, out = (opts >> (bit + 8)) & 1, near = (opts >> (bit + 16)) & 1;
++
++	if (in + out + near > 1)
++		return -1;
++	return in ? inward : out ? outward : near ? ALIGN_NEAREST : ALIGN_NONE;
++}
++
++static BOOL alignAxis(CGFloat *origin, CGFloat *length, NSAlignmentOptions opts, int axis, BOOL halfDown)
++{
++	int lower = alignChoice(opts, axis, ALIGN_UP, ALIGN_DOWN);
++	int upper = alignChoice(opts, axis + 2, ALIGN_DOWN, ALIGN_UP);
++	int size = alignChoice(opts, axis + 4, ALIGN_DOWN, ALIGN_UP);
++	CGFloat low = *origin, long_ = *length < 0 ? 0 : *length, high = low + long_;
++
++	if (lower < 0 || upper < 0 || size < 0 || (lower != 0) + (upper != 0) + (size != 0) != 2)
++		return NO;
++	if (size)
++		long_ = alignValue(long_, size, NO);
++	if (lower)
++		low = alignValue(low, lower, halfDown);
++	if (upper)
++		high = alignValue(high, upper, halfDown);
++	if (!lower)
++		low = high - long_;
++	if (!size)
++		long_ = high > low ? high - low : 0;
++	*origin = low;
++	*length = long_;
++	return YES;
++}
++
++NSRect NSIntegralRectWithOptions(NSRect aRect, NSAlignmentOptions opts)
++{
++	if (!alignAxis(&aRect.origin.x, &aRect.size.width, opts, 0, NO) ||
++	    !alignAxis(&aRect.origin.y, &aRect.size.height, opts, 1, (opts & NSAlignRectFlipped) != 0))
++		[NSException raise: NSInvalidArgumentException
++			    format: @"NSIntegralRectWithOptions: options 0x%llx do not name two of the edges and the size of each axis",
++				    (unsigned long long) opts];
++	return aRect;
+ }
+ 
+ void NSDivideRect(NSRect aRect, NSRect *slice, NSRect *remainder, CGFloat amount, NSRectEdge edge)

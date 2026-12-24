@@ -989,3 +989,6 @@ cocotron cocotron-appkit-restored-before-key.patch
 # darlingserver-fileport-no-trace.patch: a descriptor that travels as a port is received without printing four lines into the
 # journal of the server.
 darlingserver darlingserver-fileport-no-trace.patch
+# foundation-integral-rect-with-options.patch: NSIntegralRectWithOptions, which was declared and not defined.
+# Checked by window-coordinates-probe.
+foundation foundation-integral-rect-with-options.patch
