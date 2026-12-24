@@ -1,0 +1,106 @@
+diff --git a/src/linux/timer.c b/src/linux/timer.c
+--- a/src/linux/timer.c
++++ b/src/linux/timer.c
+@@ -95,15 +95,16 @@ static void convert_to_itimerspec(struct itimerspec *dst, uint64_t src, bool one
+ 		gettimeofday(&now, NULL);
+ 	}
+ 
+-	// for all these NOTE_ABSOLUTE __builtin_sub_overflow checks:
+-	// not sure if we can just use `0` or if that's a special/reserved value, so let's use `1` to be safe
++	// a NOTE_ABSOLUTE deadline which has passed leaves no delay; so does a negative one
++	if (!(fflags & NOTE_ABSOLUTE) && (int64_t)src < 0)
++		src = 0;
+ 
+ 	if (fflags & NOTE_SECONDS)
+ 	{
+ 		dbg_printf("...timer is in seconds: %llu\n", src);
+ 		if (fflags & NOTE_ABSOLUTE)
+ 			if (__builtin_sub_overflow(src, now.tv_sec, &src))
+-				src = 1;
++				src = 0;
+ 
+ 		sec = src;
+ 		nsec = 0;
+@@ -113,7 +114,7 @@ static void convert_to_itimerspec(struct itimerspec *dst, uint64_t src, bool one
+ 		dbg_printf("...timer is in useconds: %llu\n", src);
+ 		if (fflags & NOTE_ABSOLUTE)
+ 			if (__builtin_sub_overflow(src, (now.tv_sec * 1000000ull) + now.tv_usec, &src))
+-				src = 1;
++				src = 0;
+ 
+ 		sec = src / 1000000;
+ 		nsec = (src % 1000000) * 1000;
+@@ -123,7 +124,7 @@ static void convert_to_itimerspec(struct itimerspec *dst, uint64_t src, bool one
+ 		dbg_printf("...timer is in nseconds: %llu\n", src);
+ 		if (fflags & NOTE_ABSOLUTE)
+ 			if (__builtin_sub_overflow(src, (now.tv_sec * 1000000000ull) + now.tv_usec*1000, &src))
+-				src = 1;
++				src = 0;
+ 
+ 		sec = src / 1000000000;
+ 		nsec = src % 1000000000;
+@@ -133,7 +134,7 @@ static void convert_to_itimerspec(struct itimerspec *dst, uint64_t src, bool one
+ 		dbg_printf("...timer is in Mach-time-units: %llu\n", src);
+ 		if (fflags & NOTE_ABSOLUTE)
+ 			if (__builtin_sub_overflow(src, mach_absolute_time(), &src))
+-				src = 1;
++				src = 0;
+ 
+ 		mach_timebase_info_data_t timebase;
+ 		mach_timebase_info(&timebase);
+@@ -146,7 +147,8 @@ static void convert_to_itimerspec(struct itimerspec *dst, uint64_t src, bool one
+ 	{
+ 		dbg_printf("...timer is in mseconds: %llu\n", src);
+ 		if (fflags & NOTE_ABSOLUTE)
+-			src -= (now.tv_sec * 1000) + (now.tv_usec / 1000);
++			if (__builtin_sub_overflow(src, (now.tv_sec * 1000ull) + (now.tv_usec / 1000), &src))
++				src = 0;
+ 
+ 		sec = src / 1000;
+ 		nsec = (src % 1000) * 1000000;
+@@ -164,6 +166,11 @@ static void convert_to_itimerspec(struct itimerspec *dst, uint64_t src, bool one
+     /* Set the initial expiration */
+     dst->it_value.tv_sec = sec;
+     dst->it_value.tv_nsec = nsec;
++    /* START_TIMER_DUE */
++    // XNU fires a timer with no delay at once; an it_value of zero would disarm the timerfd
++    if (sec == 0 && nsec == 0)
++        dst->it_value.tv_nsec = 1;
++    /* END_TIMER_DUE */
+     dbg_printf("%s", itimerspec_dump(dst));
+ }
+ 
+@@ -182,6 +189,13 @@ evfilt_timer_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
+        timer has been trigered.
+      */
+     n = read(src->data.pfd, &expired, sizeof(expired));
++    /* START_TIMER_STALE */
++    // set again since the wakeup was collected: nothing has expired, nothing to report or to delete
++    if (n < 0 && errno == EAGAIN) {
++        dst->filter = EVFILT_DROP;
++        return (0);
++    }
++    /* END_TIMER_STALE */
+     if (n != sizeof(expired)) {
+         dbg_puts("invalid read from timerfd");
+         expired = 1;  /* Fail gracefully */
+@@ -240,9 +254,6 @@ evfilt_timer_knote_modify(struct filter *filt, struct knote *kn,
+     kn->kev.data = kev->data;
+     kn->kev.fflags = kev->fflags;
+ 
+-    if (!kn->kev.data)
+-        kn->kev.data = 1;
+-
+     if (kn->kev.flags & EV_DISABLE)
+         return (0);
+     /* END_TIMER_TOUCH */
+@@ -283,9 +294,6 @@ evfilt_timer_knote_enable(struct filter *filt, struct knote *kn)
+     struct itimerspec ts;
+     int tfd = kn->data.pfd;
+ 
+-    if (!kn->kev.data)
+-        kn->kev.data = 1;
+-
+     convert_to_itimerspec(&ts, kn->kev.data, kn->kev.flags & EV_ONESHOT, kn->kev.fflags);
+     if (timerfd_settime(tfd, 0, &ts, NULL) < 0) {
+         dbg_printf("timerfd_settime(2): %s", strerror(errno));
