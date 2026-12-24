@@ -115,6 +115,14 @@ kill $SWAYPID 2>/dev/null; sleep 1; kill -9 $SWAYPID 2>/dev/null; rm -rf "$RUN"
 far=${color#*;}; big=${far#*;}; far=${far%%;*}; color=${color%%;*}
 # a tiled view larger than the 400x308 buffer must be filled too: the pixel near its far corner has the same colour
 resized=na; if [ "$MODE" = plain ] && [ "$big" = 1 ]; then resized=n; [ "$far" = "$EXP" ] && resized=y; fi
-if [ "$mapped" = y ] && [ "$color" = "$EXP" ] && [ "$resized" != n ]; then echo "$V pass mode=$MODE mapped=$mapped color=$color expected=$EXP far=$far resized=$resized"; exit 0; fi
-why=""; [ "$mapped" = y ] || why="window-not-in-sway-tree"; [ "$color" = "$EXP" ] || why="$why wrong-or-no-pixel"; [ "$resized" != n ] || why="$why buffer-not-resized(far=$far)"
+# The guest orders the window out and in again and stops drawing before that, so the snapshot also shows whether the
+# window came back by itself. Its CHECKS line (miniaturized window, window closed under the pointer) has to read ok;
+# in alert mode the panel blocks before those checks.
+checks=ok
+if [ "$MODE" = plain ]; then
+	checks=$(grep -a "^WINDOW-DRAW-PROBE CHECKS " "$LOG" | tail -1 | sed 's/^WINDOW-DRAW-PROBE CHECKS //')
+	[ -n "$checks" ] || checks=none
+fi
+if [ "$mapped" = y ] && [ "$color" = "$EXP" ] && [ "$resized" != n ] && [ "$checks" = ok ]; then echo "$V pass mode=$MODE mapped=$mapped color=$color expected=$EXP far=$far resized=$resized"; exit 0; fi
+why=""; [ "$mapped" = y ] || why="window-not-in-sway-tree"; [ "$color" = "$EXP" ] || why="$why wrong-or-no-pixel"; [ "$resized" != n ] || why="$why buffer-not-resized(far=$far)"; [ "$checks" = ok ] || why="$why checks=$checks"
 fail "${why# }$gone log=$LOG png=$PNG" "$mapped" "$color"

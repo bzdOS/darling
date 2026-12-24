@@ -5,7 +5,9 @@
  *            macOS, CACurrentMediaTime advances, the two CATransform3D values are real matrices;
  *   detach   no layer keeps a pointer to a layer context that has gone away or taken another layer;
  *   groups   actions can be disabled for a transaction and every committed group is deallocated;
- *   usecount an IOSurface is in use exactly while a layer holds it.
+ *   usecount an IOSurface is in use exactly while a layer holds it;
+ *   walk     what a walk over the sublayers holds stays alive when the layer is emptied during the walk, and a
+ *            delegate that does this from -drawLayer:inContext: leaves the walk going over all the children.
  * The view tree is the one a browser builds for software output: a layer backed content view holding a view with
  * a hosted layer. The hosted layer gets contents (a solid #2040c0 CGImage), a sublayer with a #ff0000
  * background, a sublayer showing an IOSurface filled with #c0c020, and a geometry flipped container whose
@@ -42,6 +44,9 @@ extern void *CGBitmapContextCreateImage(void *);
 extern void *dlopen(const char *, int);
 extern void *dlsym(void *, const char *);
 extern int usleep(unsigned int);
+extern void *objc_allocateClassPair(void *, const char *, unsigned long);
+extern void objc_registerClassPair(void *);
+extern signed char class_addMethod(void *, void *, void *, const char *);
 extern int access(const char *, int);
 
 extern double CACurrentMediaTime(void);
@@ -363,6 +368,91 @@ static int check_usecount(void)
     return 0;
 }
 
+static int dead_layers, walk_draws, walk_deaths;
+static void *walk_parent;
+static void (*layer_dealloc)(void *, void *);
+
+static void counting_layer_dealloc(void *self, void *cmd)
+{
+    dead_layers++;
+    layer_dealloc(self, cmd);
+}
+
+/* The delegate of each child: the first one drawn empties the parent. */
+static void walk_draw(void *self, void *cmd, void *layer, void *context)
+{
+    (void)self, (void)cmd, (void)layer, (void)context;
+    if (++walk_draws == 1) {
+        M(walk_parent, S("setSublayers:"), 0);
+        walk_deaths = dead_layers;
+    }
+}
+
+/* A layer whose only owner is the parent's sublayer list. */
+static void *add_owned_child(void *parent)
+{
+    R bounds = {0, 0, 10, 10};
+    void *child = new_layer();
+    set_rect(child, "setBounds:", bounds);
+    M(parent, S("addSublayer:"), child);
+    M(child, S("release"));
+    return child;
+}
+
+static int check_walk(void *space)
+{
+    void *layer_class = C("CALayer");
+    layer_dealloc = (void *)class_getMethodImplementation(layer_class, S("dealloc"));
+    class_replaceMethod(layer_class, S("dealloc"), (void *)counting_layer_dealloc, "v16@0:8");
+
+    /* adding a layer autoreleases it: the pool is drained before anything is measured */
+    void *pool = new_pool();
+    void *parent = new_layer();
+    add_owned_child(parent);
+    drain(pool);
+
+    pool = new_pool();
+    M(parent, S("sublayers")); /* what a walk holds */
+    dead_layers = 0;
+    M(parent, S("setSublayers:"), 0);
+    int held = dead_layers == 0;
+    drain(pool);
+    M(parent, S("release"));
+    if (!held) {
+        /* the walk below would go over freed memory */
+        printf("LAYER-DRAW-PROBE a sublayer died under a walk\n");
+        class_replaceMethod(layer_class, S("dealloc"), (void *)layer_dealloc, "v16@0:8");
+        return 0;
+    }
+
+    void *delegate_class = objc_allocateClassPair(C("NSObject"), "LayerDrawProbeWalkDelegate", 0);
+    class_addMethod(delegate_class, S("drawLayer:inContext:"), (void *)walk_draw, "v32@0:8@16^v24");
+    objc_registerClassPair(delegate_class);
+    void *delegate = M(M(delegate_class, S("alloc")), S("init"));
+
+    pool = new_pool();
+    R bounds = {0, 0, 40, 30};
+    int i;
+    parent = new_layer();
+    set_rect(parent, "setBounds:", bounds);
+    for (i = 0; i < 3; i++)
+        M(add_owned_child(parent), S("setDelegate:"), delegate);
+    drain(pool);
+
+    pool = new_pool();
+    walk_parent = parent;
+    dead_layers = walk_draws = walk_deaths = 0;
+    M(parent, S("renderInContext:"), new_bitmap(space, 40, 30));
+    drain(pool);
+    M(parent, S("release"));
+    M(delegate, S("release"));
+    class_replaceMethod(layer_class, S("dealloc"), (void *)layer_dealloc, "v16@0:8");
+
+    if (walk_draws == 3 && walk_deaths == 0) return 1;
+    printf("LAYER-DRAW-PROBE walk: %d of 3 children drawn, %d died during it\n", walk_draws, walk_deaths);
+    return 0;
+}
+
 /* the window is up until the host has taken its snapshot, which it reports by creating the file named in
  * DRAW_PROBE_TAKEN; without a host to wait for the probe goes on for secs */
 static int keep_running(int turn, int secs)
@@ -435,11 +525,12 @@ int main(void)
 
     load_surface_functions();
     int names = check_names(), detach = check_detach(), groups = check_groups(), usecount = check_usecount();
-    if (names && detach && groups && usecount)
+    int walk = check_walk(space);
+    if (names && detach && groups && usecount && walk)
         printf("LAYER-DRAW-PROBE CHECKS ok\n");
     else
-        printf("LAYER-DRAW-PROBE CHECKS failed=%s%s%s%s\n", names ? "" : "names,", detach ? "" : "detach,",
-               groups ? "" : "groups,", usecount ? "" : "usecount,");
+        printf("LAYER-DRAW-PROBE CHECKS failed=%s%s%s%s%s\n", names ? "" : "names,", detach ? "" : "detach,",
+               groups ? "" : "groups,", usecount ? "" : "usecount,", walk ? "" : "walk,");
     fflush(stdout);
 
     void *first = solid_image(space, 0x20, 0x40, 0xc0);
