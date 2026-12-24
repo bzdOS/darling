@@ -758,3 +758,5 @@ darlingserver darlingserver-kqchan-callback-lifetime.patch
 xnu xnu-emulation-getdirentries-refused.patch
 # xnu-emulation-gettimeofday-mach-time-fault.patch: an unwritable output faulted the caller instead of EFAULT.
 xnu xnu-emulation-gettimeofday-mach-time-fault.patch
+# dup2() is a close of its target for the event library too
+xnu xnu-emulation-dup2-closes-target.patch

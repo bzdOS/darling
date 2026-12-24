@@ -1,0 +1,27 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/dup2.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/dup2.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/dup2.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/dup2.c
+@@ -11,6 +11,7 @@
+ #include <darling/emulation/conversion/fcntl/fcntl.h>
+ 
+ extern void kqueue_dup(int oldfd, int newfd);
++extern void kqueue_closed_fd(int fd);
+ 
+ long sys_dup2(int fd_from, int fd_to)
+ {
+@@ -45,9 +46,13 @@ long sys_dup2(int fd_from, int fd_to)
+ 		ret = errno_linux_to_bsd(ret);
+ 	else
+ 	{
+-		// what stood at the target is gone, its guard with it
+-		if (fd_to != fd_from)
++		/* START_DUP2_CLOSES_TARGET */
++		// what stood at the target is closed by this call: a knote of a descriptor ends with it
++		if (fd_to != fd_from) {
+ 			guest_guard_forget(fd_to);
++			kqueue_closed_fd(fd_to);
++		}
++		/* END_DUP2_CLOSES_TARGET */
+ 		kqueue_dup(fd_from, fd_to);
+ 	}
+ 
