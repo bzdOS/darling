@@ -1,0 +1,149 @@
+diff --git a/src/common/private.h b/src/common/private.h
+--- a/src/common/private.h
++++ b/src/common/private.h
+@@ -57,6 +57,7 @@
+ 
+ typedef int timer_t;
+ int __close_for_kqueue(int fd);
++int _private_fd_4libkqueue(int fd);
+ 
+ /*
+  * kqchan is a SOCK_SEQPACKET socket: a send or recv interrupted by a signal
+diff --git a/src/linux/platform.c b/src/linux/platform.c
+--- a/src/linux/platform.c
++++ b/src/linux/platform.c
+@@ -61,6 +61,7 @@
+         dbg_perror("epoll_create(2)");
+         return (-1);
+     }
++    (void) _private_fd_4libkqueue(kq->kq_id);
+ 
+     if (filter_register_all(kq) < 0) {
+         __close_for_kqueue(kq->kq_id);
+diff --git a/src/linux/read.c b/src/linux/read.c
+--- a/src/linux/read.c
++++ b/src/linux/read.c
+@@ -175,6 +175,7 @@
+             dbg_perror("eventfd(2)");
+             return (-1);
+         }
++        (void) _private_fd_4libkqueue(evfd);
+         if (eventfd_write(evfd, 1) < 0) {
+             dbg_perror("eventfd_write(3)");
+             (void) __close_for_kqueue(evfd);
+@@ -191,7 +192,7 @@
+     }
+     else {
+         kn->kdata.kn_dupfd = _dup_4libkqueue(kn->kev.ident);
+-        fcntl(kn->kdata.kn_dupfd, F_SETFD, FD_CLOEXEC);
++        (void) _private_fd_4libkqueue(kn->kdata.kn_dupfd);
+         if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_ADD, kn->kdata.kn_dupfd, &ev) < 0) {
+             dbg_printf("epoll_ctl(2): %s", strerror(errno));
+             return (-1);
+diff --git a/src/linux/write.c b/src/linux/write.c
+--- a/src/linux/write.c
++++ b/src/linux/write.c
+@@ -96,6 +96,7 @@
+ 
+     /* Duplicate the fd to workaround epoll's poor design */
+ 	kn->kdata.kn_dupfd = _dup_4libkqueue(kn->kev.ident);
++	(void) _private_fd_4libkqueue(kn->kdata.kn_dupfd);
+ 
+ 	if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_ADD, kn->kdata.kn_dupfd, &ev) < 0) {
+ 		dbg_printf("epoll_ctl(2): %s", strerror(errno));
+diff --git a/src/linux/timer.c b/src/linux/timer.c
+--- a/src/linux/timer.c
++++ b/src/linux/timer.c
+@@ -205,6 +205,7 @@
+         dbg_printf("timerfd_create(2): %s", strerror(errno));
+         return (-1);
+     }
++    (void) _private_fd_4libkqueue(tfd);
+     dbg_printf("created timerfd %d", tfd);
+ 
+     convert_to_itimerspec(&ts, kn->kev.data, kn->kev.flags & EV_ONESHOT, kn->kev.fflags);
+diff --git a/src/linux/signal.c b/src/linux/signal.c
+--- a/src/linux/signal.c
++++ b/src/linux/signal.c
+@@ -100,7 +100,7 @@
+         dbg_perror("signalfd(2)");
+         goto errout;
+     }
+-    fcntl(sigfd, F_SETFD, FD_CLOEXEC);
++    (void) _private_fd_4libkqueue(sigfd);
+ 
+     /* Block the signal handler from being invoked */
+     if (sigprocmask(SIG_BLOCK, &sigmask, NULL) < 0) {
+diff --git a/src/linux/user.c b/src/linux/user.c
+--- a/src/linux/user.c
++++ b/src/linux/user.c
+@@ -125,6 +125,7 @@
+         dbg_perror("eventfd");
+         goto errout;
+     }
++    (void) _private_fd_4libkqueue(evfd);
+ 
+     /* Add the eventfd to the epoll set */
+     memset(&ev, 0, sizeof(ev));
+diff --git a/src/linux/vnode.c b/src/linux/vnode.c
+--- a/src/linux/vnode.c
++++ b/src/linux/vnode.c
+@@ -116,6 +116,7 @@
+         dbg_perror("inotify_init(2)");
+         return (-1);
+     }
++    (void) _private_fd_4libkqueue(ifd);
+ 
+     /* Add the watch */
+     dbg_printf("inotify_add_watch(2); inofd=%d, %s, path=%s", 
+diff --git a/src/linux/fs.c b/src/linux/fs.c
+--- a/src/linux/fs.c
++++ b/src/linux/fs.c
+@@ -64,6 +64,7 @@
+         dbg_printf("open /proc/mounts: %s", strerror(errno));
+         return (-1);
+ 	}
++    (void) _private_fd_4libkqueue(kn->kdata.kn_dupfd);
+ 
+     if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_ADD, kn->kdata.kn_dupfd, &ev) < 0) {
+         dbg_printf("epoll_ctl(2): %s", strerror(errno));
+diff --git a/src/linux/proc.c b/src/linux/proc.c
+--- a/src/linux/proc.c
++++ b/src/linux/proc.c
+@@ -150,11 +150,11 @@
+ 
+ 			memcpy(&fd, CMSG_DATA(reply_cmsg), sizeof(int));
+ 
+-			if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+-				int fcntl_errno = errno;
+-				dbg_puts("evfilt_proc_copyout() failed to make new kqchan close-on-exec");
++			int private_status = _private_fd_4libkqueue(fd);
++			if (private_status < 0) {
++				dbg_puts("evfilt_proc_copyout() failed to make new kqchan private");
+ 				close(fd);
+-				errno = fcntl_errno;
++				errno = -private_status;
+ 				return -1;
+ 			}
+ 
+@@ -227,7 +227,7 @@
+ 			return -1;
+ 		}
+ 
+-		fcntl(kn->kdata.kn_dupfd, F_SETFD, FD_CLOEXEC);
++		(void) _private_fd_4libkqueue(kn->kdata.kn_dupfd);
+ 	}
+ 
+ 	kn->kev.fflags &= ~NOTE_PASSINGFD;
+diff --git a/src/linux/machport.c b/src/linux/machport.c
+--- a/src/linux/machport.c
++++ b/src/linux/machport.c
+@@ -161,7 +161,7 @@
+ 
+ 	dbg_printf("evfilt_machport_open: listening to FD %d for events %d", kn->kdata.kn_dupfd, ev.events);
+ 
+-    fcntl(kn->kdata.kn_dupfd, F_SETFD, FD_CLOEXEC);
++    (void) _private_fd_4libkqueue(kn->kdata.kn_dupfd);
+ 
+     if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_ADD, kn->kdata.kn_dupfd, &ev) < 0) {
+         dbg_printf("epoll_ctl(2): %s", strerror(errno));

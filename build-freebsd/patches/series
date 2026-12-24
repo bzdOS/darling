@@ -684,3 +684,5 @@ xnu xnu-emulation-sigsuspend-mask.patch
 xnu xnu-emulation-resethand-host-follow.patch
 # the descriptors of the event library are not inherited
 xnu xnu-emulation-private-fd.patch
+# every descriptor the library makes is private to the process
+libkqueue libkqueue-private-fd.patch
