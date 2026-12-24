@@ -971,3 +971,6 @@ xnu xnu-emulation-setexec-identity.patch
 # cocotron-appkit-event-monitors.patch: local and global event monitors see the events of the application, and
 # activateIgnoringOtherApps: and accessibility notes with user info act. Checked by app-event-monitors-probe.
 cocotron cocotron-appkit-event-monitors.patch
+# cocotron-appkit-own-window-activation.patch: makeKey asks the compositor for the focus through xdg_activation_v1 when
+# another window of the application has it. Checked by own-window-activation-probe.
+cocotron cocotron-appkit-own-window-activation.patch

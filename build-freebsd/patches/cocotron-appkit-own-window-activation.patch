@@ -1,0 +1,201 @@
+diff --git a/AppKit/Wayland.backend/WaylandDisplay.h b/AppKit/Wayland.backend/WaylandDisplay.h
+index eec0d8e..3648720 100644
+--- a/AppKit/Wayland.backend/WaylandDisplay.h
++++ b/AppKit/Wayland.backend/WaylandDisplay.h
+@@ -57,6 +57,8 @@
+ 
+ struct wp_cursor_shape_manager_v1;
+ struct wp_cursor_shape_device_v1;
++struct xdg_activation_v1;
++struct xdg_activation_token_v1;
+ 
+ @interface WaylandDisplay : NSDisplay {
+     struct wl_display *_display;
+@@ -64,6 +66,10 @@ struct wp_cursor_shape_device_v1;
+     struct wl_compositor *_compositor;
+     struct wl_shm *_shm;
+     struct xdg_wm_base *_wmBase;
++    struct xdg_activation_v1 *_activation;
++    struct xdg_activation_token_v1 *_activationToken;
++    struct wl_surface *_activationTarget;
++    uint32_t _lastInputSerial;
+ 
+     /* wl_seat and the two device objects it hands out on capability
+      * announcement. Bound at wl_seat protocol version 1 deliberately
+@@ -190,6 +196,8 @@ struct wp_cursor_shape_device_v1;
+ /// output: struct xdg_wm_base* (never NULL once -init has succeeded)
+ /// sideEffects: none
+ - (struct xdg_wm_base *) wmBase;
++- (void) requestActivationForWindowSurface: (struct wl_surface *) targetSurface;
++- (struct wl_surface *) keyboardFocusSurface;
+ 
+ /// purpose: register/unregister a WaylandWindow under its wl_surface so
+ ///          future surface-scoped compositor events (frame callbacks,
+diff --git a/AppKit/Wayland.backend/WaylandDisplay.m b/AppKit/Wayland.backend/WaylandDisplay.m
+index cdad4e0..170dcc6 100644
+--- a/AppKit/Wayland.backend/WaylandDisplay.m
++++ b/AppKit/Wayland.backend/WaylandDisplay.m
+@@ -24,6 +24,7 @@
+ #import "WaylandCursor.h"
+ 
+ #include <cursor-shape-v1-client-protocol.h>
++#include <xdg-activation-v1-client-protocol.h>
+ 
+ #import <AppKit/NSApplication.h>
+ #import <AppKit/NSColor.h>
+@@ -120,6 +121,11 @@ static void _wayland_registry_global(void *data, struct wl_registry *registry,
+         self->_cursorShapeManager = (struct wp_cursor_shape_manager_v1 *) wl_registry_bind(
+                 registry, name, &wp_cursor_shape_manager_v1_interface, 1);
+     }
++    else if (strcmp(interface, xdg_activation_v1_interface.name) == 0 &&
++               self->_activation == NULL) {
++        self->_activation = (struct xdg_activation_v1 *) wl_registry_bind(
++                registry, name, &xdg_activation_v1_interface, 1);
++    }
+ }
+ 
+ static void _wayland_registry_global_remove(void *data,
+@@ -289,6 +295,7 @@ static void _wayland_keyboard_enter(void *data, struct wl_keyboard *keyboard,
+      * explicitly (WaylandInput.h:182-183), so it must be remembered
+      * here across the enter/leave pair. */
+     self->_keyboardFocusSurface = surface;
++    self->_lastInputSerial = serial;
+     /* START_WAYLAND_DEMINIATURIZE */
+     [[self windowForSurface: surface] compositorShowsWindow];
+     /* END_WAYLAND_DEMINIATURIZE */
+@@ -310,6 +317,7 @@ static void _wayland_keyboard_key(void *data, struct wl_keyboard *keyboard,
+     (void) keyboard;
+     (void) serial;
+     WaylandDisplay *self = (WaylandDisplay *) data;
++    self->_lastInputSerial = serial;
+     [self->_input waylandKeyboardKey: self->_keyboardFocusSurface
+                                timeMs: time
+                          evdevKeyCode: key
+@@ -345,6 +353,7 @@ static void _wayland_pointer_enter(void *data, struct wl_pointer *pointer,
+     /* START_WAYLAND_CURSOR */
+     /* the image of the pointer over this surface is ours to set, with the serial of this event */
+     self->_pointerEnterSerial = serial;
++    self->_lastInputSerial = serial;
+     self->_pointerOnSurface = YES;
+     [self _applyCursor];
+     /* END_WAYLAND_CURSOR */
+@@ -388,6 +397,7 @@ static void _wayland_pointer_button(void *data, struct wl_pointer *pointer,
+     (void) serial;
+     (void) time;
+     WaylandDisplay *self = (WaylandDisplay *) data;
++    self->_lastInputSerial = serial;
+     BOOL pressed = (state == WL_POINTER_BUTTON_STATE_PRESSED);
+ 
+     /* Maintain the running button-down mask -waylandPointerMotion:...
+@@ -682,6 +692,13 @@ static void _wayland_before_waiting(CFRunLoopObserverRef observer,
+         wl_seat_destroy(_seat);
+     if (_output != NULL)
+         wl_output_destroy(_output);
++    if (_activationToken != NULL)
++        xdg_activation_token_v1_destroy(_activationToken);
++    if (_activation != NULL)
++        xdg_activation_v1_destroy(_activation);
++    _activationToken = NULL;
++    _activationTarget = NULL;
++    _activation = NULL;
+     if (_wmBase != NULL)
+         xdg_wm_base_destroy(_wmBase);
+     if (_shm != NULL)
+@@ -775,6 +792,14 @@ static void _wayland_before_waiting(CFRunLoopObserverRef observer,
+         [_input waylandForgetWindow: [_windowsBySurface objectForKey: key]];
+         if (_keyboardFocusSurface == surface)
+             _keyboardFocusSurface = NULL;
++        /* START_WAYLAND_XDG_ACTIVATION */
++        if (_activationTarget == surface) {
++            if (_activationToken != NULL)
++                xdg_activation_token_v1_destroy(_activationToken);
++            _activationToken = NULL;
++            _activationTarget = NULL;
++        }
++        /* END_WAYLAND_XDG_ACTIVATION */
+         if (_activeWindow == [_windowsBySurface objectForKey: key])
+             _activeWindow = nil;
+         /* END_WAYLAND_FORGET_WINDOW */
+@@ -1156,4 +1181,58 @@ static void _wayland_before_waiting(CFRunLoopObserverRef observer,
+                                  dequeue: dequeue];
+ }
+ 
++
++/* START_WAYLAND_XDG_ACTIVATION */
++static void _wayland_activation_token_done(void *data,
++        struct xdg_activation_token_v1 *tokenObject, const char *tokenString) {
++    WaylandDisplay *self = (WaylandDisplay *)data;
++    if (self == nil)
++        return;
++    /* The target is cleared on window unregister before its surface is destroyed; a late
++       done after cancellation has no target and must not activate freed memory. */
++    if (self->_activationTarget != NULL && self->_activation != NULL && tokenString != NULL)
++        xdg_activation_v1_activate(self->_activation, tokenString, self->_activationTarget);
++    if (tokenObject != NULL)
++        xdg_activation_token_v1_destroy(tokenObject);
++    self->_activationToken = NULL;
++    self->_activationTarget = NULL;
++}
++
++static const struct xdg_activation_token_v1_listener _wayland_activation_token_listener = {
++    .done = _wayland_activation_token_done,
++};
++
++- (struct wl_surface *) keyboardFocusSurface {
++    return self->_keyboardFocusSurface;
++}
++
++- (void) requestActivationForWindowSurface: (struct wl_surface *) targetSurface {
++    if (targetSurface == NULL || self->_activation == NULL || self->_seat == NULL)
++        return;
++    struct wl_surface *focus = self->_keyboardFocusSurface;
++    /* requesting surface = the focused own surface (another window); the token allows them to
++       differ and the compositor may refuse an invalid or old serial. */
++    if (focus == NULL || focus == targetSurface || self->_lastInputSerial == 0)
++        return;
++
++    /* one in-flight activation per display: a new request replaces the previous token */
++    if (self->_activationToken != NULL) {
++        xdg_activation_token_v1_destroy(self->_activationToken);
++        self->_activationToken = NULL;
++    }
++    self->_activationTarget = NULL;
++
++    struct xdg_activation_token_v1 *token = xdg_activation_v1_get_activation_token(self->_activation);
++    if (token == NULL)
++        return;
++    self->_activationToken = token;
++    self->_activationTarget = targetSurface;
++    xdg_activation_token_v1_add_listener(token, &_wayland_activation_token_listener, self);
++    xdg_activation_token_v1_set_serial(token, self->_lastInputSerial, self->_seat);
++    xdg_activation_token_v1_set_surface(token, focus);
++    xdg_activation_token_v1_commit(token);
++    wl_display_flush(self->_display);
++}
++/* END_WAYLAND_XDG_ACTIVATION */
++
+ @end
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index 243fbbb..2e5fae4 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -1036,9 +1036,16 @@ static int32_t _wayland_size_limit(CGFloat value) {
+ }
+ 
+ - (void) makeKey {
+-    /* No client-requestable focus/raise in core Wayland (the compositor
+-     * decides); nothing to do beyond having a mapped, committed surface,
+-     * which -flushBuffer/-showWindowWithoutActivation already ensure. */
++    /* START_WAYLAND_XDG_ACTIVATION */
++    if (!_mapped || _surface == NULL || _waylandDisplay == nil)
++        return; /* unmapped/new window: the compositor gives a fresh map focus itself */
++    struct wl_surface *focus = [_waylandDisplay keyboardFocusSurface];
++    /* No keyboard focus: another client is active, do not steal. Focus already on this
++       surface: makeKey is the becomeKey result of the enter just sent, no request loop. */
++    if (focus == NULL || focus == _surface)
++        return;
++    [_waylandDisplay requestActivationForWindowSurface: _surface];
++    /* END_WAYLAND_XDG_ACTIVATION */
+ }
+ 
+ - (void) makeMain {
