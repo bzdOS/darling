@@ -831,3 +831,5 @@ cocotron cocotron-frame-trace-switch.patch
 xnu xnu-emulation-env-switch.patch
 # an anonymous file of the server grows with write()
 darlingserver darlingserver-libc-memfd.patch
+# a view is told of its window and superview in AppKit's order, hiding reaches its subtree, subviews can be sorted
+cocotron cocotron-appkit-view-tree-events.patch

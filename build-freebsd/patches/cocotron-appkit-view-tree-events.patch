@@ -1,0 +1,214 @@
+diff --git a/AppKit/NSView.m b/AppKit/NSView.m
+index 0e945bb..a6c34c5 100644
+--- a/AppKit/NSView.m
++++ b/AppKit/NSView.m
+@@ -868,12 +868,30 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+ 
+         [[self superview] setNeedsDisplay: YES];
+ 
+-        if (_isHidden)
+-            [self viewDidHide];
+-        else
+-            [self viewDidUnhide];
++        /* START_NSVIEW_HIDDEN_CHANGE */
++        // under a hidden ancestor -isHiddenOrHasHiddenAncestor stays YES for the view and all it contains
++        if (![_superview isHiddenOrHasHiddenAncestor])
++            [self _hiddenStateDidChange: flag];
++        /* END_NSVIEW_HIDDEN_CHANGE */
++    }
++}
++
++/* START_NSVIEW_HIDDEN_CHANGE */
++// Tells the view and those in it that -isHiddenOrHasHiddenAncestor changed for them. A subview that is hidden itself
++// was and stays hidden, and so does what it contains.
++- (void) _hiddenStateDidChange: (BOOL) hidden {
++    if (hidden)
++        [self viewDidHide];
++    else
++        [self viewDidUnhide];
++
++    // a handler may change the subviews
++    for (NSView *view in [NSArray arrayWithArray: _subviews]) {
++        if ([view superview] == self && ![view isHidden])
++            [view _hiddenStateDidChange: hidden];
+     }
+ }
++/* END_NSVIEW_HIDDEN_CHANGE */
+ 
+ - (void) viewDidHide {
+     // do nothing?
+@@ -1243,22 +1261,43 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+     _postsNotificationOnBoundsChange = flag;
+ }
+ 
++/* START_NSVIEW_WINDOW_CHANGE */
++// Two steps, so that a change of superview can come between them: every view of the tree is told of the move before
++// any of them has changed.
+ - (void) _setWindow: (NSWindow *) window {
++    [self _viewWillMoveToWindowInTree: window];
++    [self _moveToWindow: window];
++}
++
++- (void) _viewWillMoveToWindowInTree: (NSWindow *) window {
++    if (_window != window) {
++        [self viewWillMoveToWindow: window];
++
++        // a handler may change the subviews
++        for (NSView *view in [NSArray arrayWithArray: _subviews]) {
++            if ([view superview] == self)
++                [view _viewWillMoveToWindowInTree: window];
++        }
++    }
++}
++
++- (void) _moveToWindow: (NSWindow *) window {
+     if (_window != window) {
+         BOOL windowRecalulatesKeyViewLoop =
+                 [window autorecalculatesKeyViewLoop];
+         if (windowRecalulatesKeyViewLoop)
+             [self setNextKeyView: nil];
+ 
+-        [self viewWillMoveToWindow: window];
+-
+         _window = window;
+ 
+         if (_layerContext) {
+             [_layerContext setSubwindow: [_window _createSubWindowWithFrame: [self frame]]];
+         }
+ 
+-        [_subviews makeObjectsPerformSelector: _cmd withObject: window];
++        for (NSView *view in [NSArray arrayWithArray: _subviews]) {
++            if ([view superview] == self)
++                [view _moveToWindow: window];
++        }
+         _validTrackingAreas = NO;
+         [_window invalidateCursorRectsForView: self]; // this also invalidates
+                                                       // tracking areas
+@@ -1269,6 +1308,7 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+         [self viewDidMoveToWindow];
+     }
+ }
++/* END_NSVIEW_WINDOW_CHANGE */
+ 
+ - (void) _setSuperview: superview {
+     _superview = superview;
+@@ -1280,15 +1320,20 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+ }
+ 
+ - (void) _insertSubview: (NSView *) view atIndex: (NSInteger) index {
+-
+-    [view retain];
+-    if ([view superview] == self)
++    /* START_NSVIEW_SUBVIEW_ADD */
++    // as in AppKit, a view has its superview by the time it is told that it has its window
++    BOOL added = [view superview] != self;
++    BOOL wasHidden = NO;
++
++    // a handler may remove the view again
++    [[view retain] autorelease];
++    if (!added)
+         [_subviews removeObjectIdenticalTo: view];
+     else {
+         [view removeFromSuperview];
+ 
+-        [view _setWindow: _window];
+-
++        wasHidden = [view isHiddenOrHasHiddenAncestor];
++        [view _viewWillMoveToWindowInTree: _window];
+         [view viewWillMoveToSuperview: self];
+         [view _setSuperview: self];
+     }
+@@ -1297,13 +1342,20 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+         [_subviews addObject: view];
+     else
+         [_subviews insertObject: view atIndex: index];
+-    [view release];
+ 
+     invalidateTransform(view);
++    if (added)
++        [view _moveToWindow: _window];
+ 
+     [self setNeedsDisplayInRect: [view frame]];
+ 
+     [view viewDidMoveToSuperview];
++    if (added) {
++        [self didAddSubview: view];
++        if ([view isHiddenOrHasHiddenAncestor] != wasHidden)
++            [view _hiddenStateDidChange: !wasHidden];
++    }
++    /* END_NSVIEW_SUBVIEW_ADD */
+ 
+     // -setWantsLayer: does nothing for a view that had its layer before it was inserted, so such a
+     // layer has to be attached to the tree here.
+@@ -1358,19 +1410,34 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+     }
+ }
+ 
++/* START_NSVIEW_SORT_SUBVIEWS */
++// Back to front, as the function orders them. The views stay in the receiver and are told nothing.
+ - (void) sortSubviewsUsingFunction:
+                  (NSComparisonResult (*)(id, id, void *)) compareFunction
+                            context: (void *) context
+ {
+-    NSUnimplementedMethod();
++    if (compareFunction == NULL)
++        return;
++
++    [_subviews setArray: [_subviews sortedArrayUsingFunction:
++                                            (NSInteger (*)(id, id, void *)) compareFunction
++                                                     context: context]];
++
++    // sublayers keep the back to front order of the subviews
++    for (NSView *view in _subviews) {
++        if (_layer != nil && [[view layer] superlayer] == _layer)
++            [_layer addSublayer: [view layer]];
++    }
++    [self setNeedsDisplay: YES];
+ }
++/* END_NSVIEW_SORT_SUBVIEWS */
+ 
+ - (void) didAddSubview: (NSView *) subview {
+-    NSUnimplementedMethod();
++    // Intentionally empty.
+ }
+ 
+ - (void) willRemoveSubview: (NSView *) subview {
+-    NSUnimplementedMethod();
++    // Intentionally empty.
+ }
+ 
+ - (void) setAutoresizesSubviews: (BOOL) flag {
+@@ -1658,14 +1725,31 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+     NSView *removeFrom = _superview;
+     NSWindow *window = [self window];
+ 
++    /* START_NSVIEW_SUBVIEW_REMOVE */
++    BOOL wasHidden = [self isHiddenOrHasHiddenAncestor];
++
++    // the superview may hold the last reference; without one the view may be in its -dealloc, which must not retain it
++    if (removeFrom != nil)
++        [[self retain] autorelease];
++
+     [self _deepResignFirstResponder];
++    [removeFrom willRemoveSubview: self];
++    [self _viewWillMoveToWindowInTree: nil];
++    if (removeFrom != nil)
++        [self viewWillMoveToSuperview: nil];
+     if ([_layer superlayer] != nil)
+         [_layer removeFromSuperlayer];
+-    [self _setSuperview: nil];
+-    [self _setWindow: nil];
+ 
+     [removeFrom _removeViewWithoutDisplay: self];
++    [self _setSuperview: nil];
++    [self _moveToWindow: nil];
++    if (removeFrom != nil) {
++        [self viewDidMoveToSuperview];
++        if ([self isHiddenOrHasHiddenAncestor] != wasHidden)
++            [self _hiddenStateDidChange: !wasHidden];
++    }
+     [window _invalidateTrackingAreas];
++    /* END_NSVIEW_SUBVIEW_REMOVE */
+ }
+ 
+ - (void) viewWillMoveToSuperview: (NSView *) view {
