@@ -805,3 +805,5 @@ xnu xnu-emulation-host-clock.patch
 # xnu-emulation-boottime-commpage.patch: xnu: kern.boottime is the boot time of the commpage.
 # Applies after every earlier xnu patch.
 xnu xnu-emulation-boottime-commpage.patch
+# madvise() answered success for MADV_FREE and MADV_FREE_REUSABLE without releasing anything
+xnu emulation-madvise-release.patch

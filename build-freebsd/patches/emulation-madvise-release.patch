@@ -1,0 +1,69 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mman/madvise.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mman/madvise.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mman/madvise.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mman/madvise.c
+@@ -6,26 +6,55 @@
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ 
+-#define MADV_FREE 5
+-#define MADV_FREE_REUSABLE 7
+-#define MADV_FREE_REUSE 8
++/* START_MADVISE_ADVICE: 0 to 4 are numbered alike on both sides, the rest are Darwin's own */
++#define BSD_MADV_DONTNEED 4
++#define BSD_MADV_FREE 5
++#define BSD_MADV_ZERO_WIRED_PAGES 6
++#define BSD_MADV_FREE_REUSABLE 7
++#define BSD_MADV_FREE_REUSE 8
++#define BSD_MADV_CAN_REUSE 9
++#define BSD_MADV_PAGEOUT 10
++
++#define LINUX_MADV_FREE 8
++/* END_MADVISE_ADVICE */
+ 
+ long sys_madvise(void* addr, unsigned long len, int advice)
+ {
+ 	int ret;
++	int release = 0;
+ 
+-	if (advice == MADV_FREE_REUSABLE || advice == MADV_FREE_REUSE)
+-		advice = MADV_FREE;
+-
+-	// advice < 0 are identical between OS X and Linux
+-	// advice >= 5 are specific to OS X/BSD
+-	if (advice >= 5)
+-		return 0;
++	/* START_MADVISE_RELEASE: allocators give memory back with these, answering success without asking the host keeps it all */
++	switch (advice)
++	{
++		case BSD_MADV_FREE:
++		case BSD_MADV_FREE_REUSABLE:
++			release = 1;
++			advice = LINUX_MADV_FREE;
++			break;
++
++		/* nothing to take back: the host's free pages stay mapped and are the process's again once written to */
++		case BSD_MADV_ZERO_WIRED_PAGES:
++		case BSD_MADV_FREE_REUSE:
++		case BSD_MADV_CAN_REUSE:
++			return 0;
++
++		case BSD_MADV_PAGEOUT:
++			return -ENOTSUP;
++
++		default:
++			if (advice < 0 || advice > BSD_MADV_DONTNEED)
++				return -EINVAL;
++	}
++	/* END_MADVISE_RELEASE */
+ 
+ 	ret = LINUX_SYSCALL(__NR_madvise, addr, len, advice);
+ 
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);
+ 
++	/* a Linux host takes this advice for private anonymous memory only, Darwin for any mapping */
++	if (release && ret == -EINVAL)
++		return 0;
++
+ 	return ret;
+ }
