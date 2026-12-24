@@ -1,0 +1,378 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/conversion/ioctl/termios.h b/darling/src/libsystem_kernel/emulation/include/conversion/ioctl/termios.h
+--- a/darling/src/libsystem_kernel/emulation/include/conversion/ioctl/termios.h
++++ b/darling/src/libsystem_kernel/emulation/include/conversion/ioctl/termios.h
+@@ -83,7 +83,6 @@
+ #define BSD_TIOCSETD        BSD_IOW('t', 27, int)
+ #define BSD_TIOCIXON         BSD_IO('t', 129)
+ #define BSD_TIOCIXOFF        BSD_IO('t', 128)
+-#define BSD_TIOCISATTY      0x2000745E
+ #define BSD_TIOCGETP	0x40067408
+ #define BSD_TIOCSETP	0x80067409
+ #define BSD_TIOCGETC	0x40067412
+@@ -157,6 +156,9 @@
+ #define BSD_ONLCR           0x00000002
+ #define BSD_OXTABS          0x00000004
+ #define BSD_ONOEOT          0x00000008
++#define BSD_OCRNL           0x00000010
++#define BSD_ONOCR           0x00000020
++#define BSD_ONLRET          0x00000040
+ 
+ #define BSD_CIGNORE         0x00000001
+ #define BSD_CSIZE           0x00000300
+@@ -219,6 +221,8 @@
+ #define BSD_B76800  76800
+ #define BSD_B115200 115200
+ #define BSD_B230400 230400
++#define BSD_B460800 460800
++#define BSD_B921600 921600
+ 
+ #define LINUX_TCGETS          0x5401
+ #define LINUX_TCSETS          0x5402
+@@ -257,11 +261,12 @@
+ #define LINUX_TIOCNOTTY       0x5422
+ #define LINUX_TIOCSETD        0x5423
+ #define LINUX_TIOCGETD        0x5424
+-#define LINUX_TIOCSBRK        0x5425
+-#define LINUX_TIOCCBRK        0x5426
+-
+-#define LINUX_TIOCSTOP    LINUX_IO('t', 111)
+-#define LINUX_TIOCSTART   LINUX_IO('t', 110)
++#define LINUX_TIOCSBRK        0x5427
++#define LINUX_TIOCCBRK        0x5428
++
++/* TCXONC arguments */
++#define LINUX_TCOOFF          0
++#define LINUX_TCOON           1
+ 
+ /* c_cc characters */
+ #define LINUX_VINTR 0
+@@ -327,6 +332,7 @@
+ #define LINUX_PARODD  0001000
+ #define LINUX_HUPCL   0002000
+ #define LINUX_CLOCAL  0004000
++#define LINUX_CRTSCTS 020000000000u
+ 
+ /* c_lflag bits */
+ #define LINUX_ISIG    0000001
+@@ -349,6 +355,8 @@
+ 
+ /* Linux speed */
+ #define LINUX_CBAUD  0010017
++/* the input speed, when it differs from the output one */
++#define LINUX_IBSHIFT 16
+ #define LINUX_B0     0000000
+ #define LINUX_B50    0000001
+ #define LINUX_B75    0000002
+@@ -370,6 +378,8 @@
+ #define LINUX_B57600   0010001
+ #define LINUX_B115200  0010002
+ #define LINUX_B230400  0010003
++#define LINUX_B460800  0010004
++#define LINUX_B921600  0010007
+ 
+ #define LINUX_POSIX_VDISABLE ((unsigned char)'\0')
+ #define BSD_POSIX_VDISABLE ((unsigned char)'\377')
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/ioctl/termios.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/ioctl/termios.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/ioctl/termios.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/ioctl/termios.c
+@@ -44,6 +44,9 @@
+ 			struct linux_termios in;
+ 
+ 			*retval = __real_ioctl(fd, LINUX_TCGETS, &in);
++			// XNU writes nothing for a descriptor that has no terminal settings
++			if (*retval < 0)
++				return IOCTL_HANDLED;
+ 
+ 			// translate termios fields
+ 			memset(out, 0, sizeof(*out));
+@@ -53,17 +56,12 @@
+ 			cflag_linux_to_bsd(in.c_cflag, &out->c_cflag);
+ 			lflag_linux_to_bsd(in.c_lflag, &out->c_lflag);
+ 
+-			if (!(in.c_cflag & (LINUX_CBAUD|LINUX_CBAUDEX)))
+-			{
+-				speed_linux_to_bsd(in.c_ispeed, &out->c_ispeed);
+-				speed_linux_to_bsd(in.c_ospeed, &out->c_ospeed);
+-			}
++			// TCGETS fills no c_ispeed and c_ospeed: both speeds are codes in c_cflag
++			speed_linux_to_bsd(in.c_cflag & LINUX_CBAUD, &out->c_ospeed);
++			if ((in.c_cflag >> LINUX_IBSHIFT) & LINUX_CBAUD)
++				speed_linux_to_bsd((in.c_cflag >> LINUX_IBSHIFT) & LINUX_CBAUD, &out->c_ispeed);
+ 			else
+-			{
+-				speed_linux_to_bsd(in.c_cflag & (LINUX_CBAUD|LINUX_CBAUDEX),
+-						&out->c_ispeed);
+-				out->c_ospeed = out->c_ispeed;
+-			}
++				out->c_ispeed = out->c_ospeed;
+ 
+ 			return IOCTL_HANDLED;
+ 		}
+@@ -73,6 +71,7 @@
+ 		{
+ 			const struct bsd_termios* in = (struct bsd_termios*) arg;
+ 			struct linux_termios out;
++			unsigned int ispeed, ospeed;
+ 			int op;
+ 
+ 			if (cmd == BSD_TIOCSETA)
+@@ -89,8 +88,15 @@
+ 			oflag_bsd_to_linux(in->c_oflag, &out.c_oflag);
+ 			cflag_bsd_to_linux(in->c_cflag, &out.c_cflag);
+ 			lflag_bsd_to_linux(in->c_lflag, &out.c_lflag);
+-			speed_bsd_to_linux(in->c_ispeed, &out.c_ispeed);
+-			speed_bsd_to_linux(in->c_ospeed, &out.c_ospeed);
++			// TCSETS reads the speeds from c_cflag, not from c_ispeed and c_ospeed
++			speed_bsd_to_linux(in->c_ospeed, &ospeed);
++			out.c_cflag |= ospeed;
++			// as XNU: no input speed means the output one
++			if (in->c_ispeed != 0 && in->c_ispeed != in->c_ospeed)
++			{
++				speed_bsd_to_linux(in->c_ispeed, &ispeed);
++				out.c_cflag |= ispeed << LINUX_IBSHIFT;
++			}
+ 
+ 			*retval = __real_ioctl(fd, op, &out);
+ 			
+@@ -100,14 +106,18 @@
+ 		{
+ 			struct linux_termios in;
+ 			struct sgttyb* out = (struct sgttyb*) arg;
+-			unsigned long ispeed, ospeed;
++			unsigned int code;
+ 
+ 			*retval = __real_ioctl(fd, LINUX_TCGETS, &in);
+-			
+-			speed_linux_to_bsd(in.c_ispeed, &ispeed);
+-			speed_linux_to_bsd(in.c_ospeed, &ospeed);
+-			out->sg_ispeed = ispeed;
+-			out->sg_ospeed = ospeed;
++			if (*retval < 0)
++				return IOCTL_HANDLED;
++
++			// struct sgttyb has the 4.3BSD speed codes, which count on from B38400 as the Linux ones do
++			code = in.c_cflag & LINUX_CBAUD;
++			if (code & LINUX_CBAUDEX)
++				code = LINUX_B38400 + (code & ~LINUX_CBAUDEX);
++			out->sg_ispeed = code;
++			out->sg_ospeed = code;
+ 
+ 			out->sg_erase = in.c_cc[LINUX_VERASE];
+ 			out->sg_kill = in.c_cc[LINUX_VKILL];
+@@ -122,7 +132,9 @@
+ 
+ 			// Get existing values so that we don't overwrite many
+ 			// of the parameters not specified in struct sgttyb.
+-			__real_ioctl(fd, LINUX_TCGETS, &out);
++			*retval = __real_ioctl(fd, LINUX_TCGETS, &out);
++			if (*retval < 0)
++				return IOCTL_HANDLED;
+ 
+ 			speed_bsd_to_linux(in->sg_ispeed, &out.c_ispeed);
+ 			speed_bsd_to_linux(in->sg_ospeed, &out.c_ospeed);
+@@ -140,6 +152,8 @@
+ 			struct tchars* out = (struct tchars*) arg;
+ 
+ 			*retval = __real_ioctl(fd, LINUX_TCGETS, &in);
++			if (*retval < 0)
++				return IOCTL_HANDLED;
+ 
+ 			out->t_intrc = in.c_cc[LINUX_VINTR];
+ 			out->t_quitc = in.c_cc[LINUX_VQUIT];
+@@ -157,7 +171,9 @@
+ 
+ 			// Get existing values so that we don't overwrite many
+ 			// of the parameters not specified in struct tchars.
+-			__real_ioctl(fd, LINUX_TCGETS, &out);
++			*retval = __real_ioctl(fd, LINUX_TCGETS, &out);
++			if (*retval < 0)
++				return IOCTL_HANDLED;
+ 
+ 			out.c_cc[LINUX_VINTR] = in->t_intrc;
+ 			out.c_cc[LINUX_VQUIT] = in->t_quitc;
+@@ -176,6 +192,8 @@
+ 			struct ltchars* out = (struct ltchars*) arg;
+ 
+ 			*retval = __real_ioctl(fd, LINUX_TCGETS, &in);
++			if (*retval < 0)
++				return IOCTL_HANDLED;
+ 
+ 			out->t_suspc = in.c_cc[LINUX_VSUSP];
+ 			out->t_dsuspc = in.c_cc[LINUX_VSUSP];
+@@ -193,7 +211,9 @@
+ 
+ 			// Get existing values so that we don't overwrite many
+ 			// of the parameters not specified in struct ltchars.
+-			__real_ioctl(fd, LINUX_TCGETS, &out);
++			*retval = __real_ioctl(fd, LINUX_TCGETS, &out);
++			if (*retval < 0)
++				return IOCTL_HANDLED;
+ 
+ 			out.c_cc[LINUX_VSUSP] = in->t_suspc;
+ 			out.c_cc[LINUX_VREPRINT] = in->t_rprntc;
+@@ -217,12 +237,12 @@
+ 		}
+ 		case BSD_TIOCSTOP:
+ 		{
+-			*retval = __real_ioctl(fd, LINUX_TIOCSTOP, NULL);
++			*retval = __real_ioctl(fd, LINUX_TCXONC, (void*) LINUX_TCOOFF);
+ 			return IOCTL_HANDLED;
+ 		}
+ 		case BSD_TIOCSTART:
+ 		{
+-			*retval = __real_ioctl(fd, LINUX_TIOCSTART, NULL);
++			*retval = __real_ioctl(fd, LINUX_TCXONC, (void*) LINUX_TCOON);
+ 			return IOCTL_HANDLED;
+ 		}
+ 		case BSD_TIOCIXON:
+@@ -321,6 +341,7 @@
+ 					queue = LINUX_TCIFLUSH; break;
+ 				case BSD_FWRITE:
+ 					queue = LINUX_TCOFLUSH; break;
++				case 0: // XNU takes no direction as both
+ 				case (BSD_FREAD | BSD_FWRITE):
+ 					queue = LINUX_TCIOFLUSH; break;
+ 				default:
+@@ -331,11 +352,10 @@
+ 			*retval = __real_ioctl(fd, LINUX_TCFLSH, queue);
+ 			return IOCTL_HANDLED;
+ 		}
+-		case BSD_TIOCISATTY:
+-		{
+-			struct linux_termios in;
+-
+-			*retval = __real_ioctl(fd, LINUX_TCGETS, &in) == 0;
++		case BSD_TIOCDRAIN:
++		{
++			// TCSBRK with a non-zero argument only waits for the output to be sent
++			*retval = __real_ioctl(fd, LINUX_TCSBRK, (void*) 1);
+ 			return IOCTL_HANDLED;
+ 		}
+ 		default:
+@@ -362,6 +382,10 @@
+ 
+ static void cc_linux_to_bsd(const unsigned char* l, unsigned char* b)
+ {
++	// Linux has no place for these three
++	b[__BSD_SPARE] = BSD_POSIX_VDISABLE;
++	b[BSD_VDSUSP] = BSD_POSIX_VDISABLE;
++	b[BSD_VSTATUS] = BSD_POSIX_VDISABLE;
+ 	b[BSD_VEOF] = c_l2b(l[LINUX_VEOF]);
+ 	b[BSD_VEOL] = c_l2b(l[LINUX_VEOL]);
+ 	b[BSD_VEOL2] = c_l2b(l[LINUX_VEOL2]);
+@@ -376,8 +400,9 @@
+ 	b[BSD_VSTOP] = c_l2b(l[LINUX_VSTOP]);
+ 	b[BSD_VLNEXT] = c_l2b(l[LINUX_VLNEXT]);
+ 	b[BSD_VDISCARD] = c_l2b(l[LINUX_VDISCARD]);
+-	b[BSD_VMIN] = c_l2b(l[LINUX_VMIN]);
+-	b[BSD_VTIME] = c_l2b(l[LINUX_VTIME]);
++	// VMIN and VTIME are numbers, not characters: 0 is a value, not "no character"
++	b[BSD_VMIN] = l[LINUX_VMIN];
++	b[BSD_VTIME] = l[LINUX_VTIME];
+ }
+ 
+ static void cc_bsd_to_linux(const unsigned char* b, unsigned char* l)
+@@ -396,8 +421,8 @@
+ 	l[LINUX_VSTOP] = c_b2l(b[BSD_VSTOP]);
+ 	l[LINUX_VLNEXT] = c_b2l(b[BSD_VLNEXT]);
+ 	l[LINUX_VDISCARD] = c_b2l(b[BSD_VDISCARD]);
+-	l[LINUX_VMIN] = c_b2l(b[BSD_VMIN]);
+-	l[LINUX_VTIME] = c_b2l(b[BSD_VTIME]);
++	l[LINUX_VMIN] = b[BSD_VMIN];
++	l[LINUX_VTIME] = b[BSD_VTIME];
+ }
+ 
+ static void iflag_linux_to_bsd(unsigned int l, unsigned long* b)
+@@ -472,6 +497,12 @@
+ 		*b |= BSD_ONLCR;
+ 	if (l & LINUX_XTABS)
+ 		*b |= BSD_OXTABS;
++	if (l & LINUX_OCRNL)
++		*b |= BSD_OCRNL;
++	if (l & LINUX_ONOCR)
++		*b |= BSD_ONOCR;
++	if (l & LINUX_ONLRET)
++		*b |= BSD_ONLRET;
+ 	//if (l & LINUX_ONOEOT)
+ 	//	*b |= BSD_ONOEOT;
+ }
+@@ -484,20 +515,22 @@
+ 		*l |= LINUX_ONLCR;
+ 	if (b & BSD_OXTABS)
+ 		*l |= LINUX_XTABS;
++	if (b & BSD_OCRNL)
++		*l |= LINUX_OCRNL;
++	if (b & BSD_ONOCR)
++		*l |= LINUX_ONOCR;
++	if (b & BSD_ONLRET)
++		*l |= LINUX_ONLRET;
+ 	//if (b & BSD_ONOEOT)
+ 	//	*l |= LINUX_ONOEOT;
+ }
+ 
+ static void cflag_linux_to_bsd(unsigned int l, unsigned long* b)
+ {
+-	if (l & LINUX_CSIZE)
+-		*b |= BSD_CSIZE;
+-	if (l & LINUX_CS6)
+-		*b |= BSD_CS6;
+-	if (l & LINUX_CS7)
+-		*b |= BSD_CS7;
+-	if (l & LINUX_CS8)
+-		*b |= BSD_CS8;
++	// the character size is a two bit number on both sides, four bits apart
++	*b |= (unsigned long) (l & LINUX_CSIZE) << 4;
++	if (l & LINUX_CRTSCTS)
++		*b |= BSD_CCTS_OFLOW | BSD_CRTS_IFLOW;
+ 	if (l & LINUX_CSTOPB)
+ 		*b |= BSD_CSTOPB;
+ 	if (l & LINUX_CREAD)
+@@ -514,14 +547,9 @@
+ 
+ static void cflag_bsd_to_linux(unsigned long b, unsigned int* l)
+ {
+-	if (b & BSD_CSIZE)
+-		*l |= LINUX_CSIZE;
+-	if (b & BSD_CS6)
+-		*l |= LINUX_CS6;
+-	if (b & BSD_CS7)
+-		*l |= LINUX_CS7;
+-	if (b & BSD_CS8)
+-		*l |= LINUX_CS8;
++	*l |= (b & BSD_CSIZE) >> 4;
++	if (b & (BSD_CCTS_OFLOW | BSD_CRTS_IFLOW))
++		*l |= LINUX_CRTSCTS;
+ 	if (b & BSD_CSTOPB)
+ 		*l |= LINUX_CSTOPB;
+ 	if (b & BSD_CREAD)
+@@ -648,6 +676,10 @@
+ 			bspeed = BSD_B115200; break;
+ 		case LINUX_B230400:
+ 			bspeed = BSD_B230400; break;
++		case LINUX_B460800:
++			bspeed = BSD_B460800; break;
++		case LINUX_B921600:
++			bspeed = BSD_B921600; break;
+ 		default:
+ 			bspeed = 0;
+ 	}
+@@ -703,6 +735,10 @@
+ 			lspeed = LINUX_B115200; break;
+ 		case BSD_B230400:
+ 			lspeed = LINUX_B230400; break;
++		case BSD_B460800:
++			lspeed = LINUX_B460800; break;
++		case BSD_B921600:
++			lspeed = LINUX_B921600; break;
+ 		default:
+ 			lspeed = 0;
+ 	}
+@@ -745,7 +781,7 @@
+ 	if (sgflags & 0x02) // cbreak
+ 	{
+ 		tos->c_iflag = 0;
+-		tos->c_lflag &= LINUX_ICANON;
++		tos->c_lflag &= ~LINUX_ICANON;
+ 	}
+ 
+ 	if (sgflags & 0x08) // echo
