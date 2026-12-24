@@ -671,3 +671,6 @@ cocotron cocotron-appkit-event-window-number.patch
 cocotron cocotron-wayland-pointer-tracking.patch
 # cocotron-wayland-cursor.patch: NSCursor did nothing on Wayland.
 cocotron cocotron-wayland-cursor.patch
+# the stop of a tracee has a realtime number of its own: it travelled as SIGSTKFLT, which the host does not have.
+# Applies after xnu-emulation-ignored-signals.patch
+xnu xnu-emulation-tracee-stop.patch

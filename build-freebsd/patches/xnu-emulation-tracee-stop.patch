@@ -1,0 +1,92 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/sigexc.h b/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/sigexc.h
+--- a/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/sigexc.h
++++ b/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/sigexc.h
+@@ -12,6 +12,8 @@
+ // Uses one of the below magic values to toggle the debugging state
+ #define SIGNAL_SIGEXC_SUSPEND	LINUX_SIGRTMIN
+ #define SIGNAL_S2C (LINUX_SIGRTMIN + 1)
++// the SIGSTOP a tracer sends its tracee: SIGSTOP itself would stop it before it could report (see sys_kill)
++#define SIGNAL_TRACEE_STOP (LINUX_SIGRTMIN + 2)
+ 
+ void sigexc_setup(void);
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/conversion/signal/duct_signals.c b/darling/src/libsystem_kernel/emulation/src/conversion/signal/duct_signals.c
+--- a/darling/src/libsystem_kernel/emulation/src/conversion/signal/duct_signals.c
++++ b/darling/src/libsystem_kernel/emulation/src/conversion/signal/duct_signals.c
+@@ -1,4 +1,5 @@
+ #include <darling/emulation/conversion/signal/duct_signals.h>
++#include <darling/emulation/linux_premigration/signal/sigexc.h>
+ 
+ int signum_linux_to_bsd(int signum)
+ {
+@@ -62,8 +63,7 @@
+ 			return SIGUSR1;
+ 		case LINUX_SIGUSR2:
+ 			return SIGUSR2;
+-		// The stop of a traced process travels as SIGSTKFLT, which its handler can catch (see sys_kill).
+-		case LINUX_SIGSTKFLT:
++		case SIGNAL_TRACEE_STOP:
+ 			return SIGSTOP;
+ 		default:
+ 			return 0;
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -663,6 +663,9 @@
+ 	darling_sigexc_self();
+ 	sigexc_setup1();
+ 	sigexc_setup2();
++	// Every process catches the stop of a tracee, whose number the loop of darling_sigexc_self() does not reach. A stop
++	// held across the exec arrives right here, and the server may suspend threads on account of it
++	sigexc_host_install(SIGNAL_TRACEE_STOP, (linux_sig_handler*) sigexc_handler);
+ 
+ #ifdef VARIANT_DYLD
+ 	bool started_suspended;
+@@ -874,7 +877,7 @@
+ // END_SIGEXC_DEGRADE_INTERRUPT_ENTER_HANDLER
+ 
+ 	// the stop a tracer sends as it attaches (see sys_kill) is the first this process hears of it
+-	if (linux_signum == LINUX_SIGSTKFLT)
++	if (linux_signum == SIGNAL_TRACEE_STOP)
+ 		sigexc_ptrace_begin();
+ 
+ 	sigexc_fault_note(linux_signum, info, ctxt);
+@@ -931,6 +934,8 @@
+ 				LINUX_SYSCALL(__NR_write, 2, _buf, _n);
+ 		}
+ 		bsd_signum = signum_linux_to_bsd(linux_signum);
++		// the tracee stop arrives as a number the tables of the handlers do not cover
++		linux_signum = signum_bsd_to_linux(bsd_signum);
+ 		goto forward;
+ 	}
+ // END_SIGEXC_DEGRADE_SIGPROCESS
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/ptrace.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/ptrace.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/ptrace.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/ptrace.c
+@@ -73,6 +73,11 @@
+ 				__simple_abort_note("dserver_rpc_set_tracer", ret);
+ 			}
+ 			ret = errno_linux_to_bsd(-ret);
++			// not our tracee: no stop for it, and the call fails
++			if (ret != 0) {
++				cmd = "PT_ATTACHEXC";
++				break;
++			}
+ 
+ 			ptrace_tracee = pid;
+ 			sys_kill(pid, SIGSTOP, 1);
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/kill.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/kill.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/kill.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/kill.c
+@@ -23,9 +23,9 @@
+ // START_KILL_TRACEE_STOP
+ 	// A stop sent to a process we debug goes as a signal its handler can catch, so that the tracee
+ 	// talks to its tracer before it stops: SIGSTOP would stop it on the spot and nothing would be
+-	// reported. A host that has no SIGSTKFLT refuses the send.
++	// reported. It takes a real-time number of its own: every other one is a signal of the guest.
+ 	if (signum == SIGSTOP && pid > 0 && pid == darling_ptrace_tracee())
+-		linux_signum = LINUX_SIGSTKFLT;
++		linux_signum = SIGNAL_TRACEE_STOP;
+ // END_KILL_TRACEE_STOP
+ 
+ 	ret = LINUX_SYSCALL(__NR_kill, pid, linux_signum);
