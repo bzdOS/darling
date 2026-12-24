@@ -36,10 +36,10 @@ check() { # <tree-root>
 				if (!(p in probe)) bad("line for a probe that does not exist: " p)
 				else if (k != "gate" && k != "script" && k != "waits" && k != "manual" && k != "duplicate") bad("unknown kind for " p ": " k)
 				else if (words[p] < 1) bad("nothing after the kind of " p)
-				else if ((p in listed) && k != "waits") bad("in guest-contracts.txt and also decided as " k ": " p)
+				else if (p in listed) bad("in guest-contracts.txt and also decided as " k ": " p)
 				else if (k == "duplicate" && (!(arg[p] in probe) || arg[p] == p || kind[arg[p]] == "duplicate")) bad(p " cannot be a duplicate of " arg[p])
 				else if (k == "gate" || k == "script") print "REF " p " " k " " arg[p]
-				if (k == "waits" && !(p in listed)) waiting++
+				if (k == "waits") waiting++
 			}
 			print "SUM probes=" probes + 0 " listed=" rows + 0 " waiting=" waiting + 0
 		}')
@@ -86,7 +86,9 @@ selftest() {
 		case "$_o" in "PROBE-DECISIONS $3 "*"$2"*) ;; *) _failed="$_failed $1" ;; esac
 	}
 	fresh; expect green "probes=4 listed=1 waiting=1" pass
-	fresh; echo 'd-probe 60' >>"$T/t/build-freebsd/guest-contracts.txt"; expect row-added "listed=2 waiting=0" pass
+	fresh; echo 'd-probe 60' >>"$T/t/build-freebsd/guest-contracts.txt"; expect waits-no-more "also decided as waits: d-probe" FAIL
+	sed '/^d-probe/d' "$T/t/build-freebsd/probe-decisions.txt" >"$T/d" && cp "$T/d" "$T/t/build-freebsd/probe-decisions.txt"
+	expect row-added "listed=2 waiting=0" pass
 	fresh; : >"$T/t/tests/src/new-probe.c"; expect new-probe "no decision for new-probe" FAIL
 	fresh; rm "$T/t/tests/src/d-probe.cpp"; expect gone "does not exist: d-probe" FAIL
 	fresh; echo 'a-probe manual why' >>"$T/t/build-freebsd/probe-decisions.txt"; expect twice-decided "also decided as manual: a-probe" FAIL

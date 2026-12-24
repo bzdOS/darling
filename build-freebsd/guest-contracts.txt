@@ -118,3 +118,4 @@ framework-short-path-probe 60
 debug-list-probe 120
 spawn-port-actions-probe 60
 dyld-info-death-probe 60
+libinfo-probe 60

@@ -3,7 +3,7 @@
 # <probe> <kind> <rest>
 #   gate <script>      build-freebsd/<script> builds and runs it, and stage-gate.sh calls that script
 #   script <script>    build-freebsd/<script> builds or runs it, and only a person calls the script
-#   waits <reason>     it goes into guest-contracts.txt; this line is allowed before and after the row is there
+#   waits <reason>     it goes into guest-contracts.txt; the change that adds the row takes this line away
 #   manual <reason>    a row of the list cannot run it
 #   duplicate <probe>  that probe checks what this one was written for; this one is to be deleted
 
@@ -55,30 +55,8 @@ s2c-nested-interrupt-probe manual declares PROBE-ENV and PROBE-EVIDENCE, which a
 spawn-special-port-probe duplicate spawn-port-actions-probe
 
 # rows that are not in the list yet
-appkit-census-probe waits first green run in the guest
-bitmap-draw-probe waits first green run in the guest
-bitmap-probe waits first green run in the guest
-catransaction-handlers-probe waits first green run in the guest
-debug-list-probe waits first green run in the guest
 dns-probe waits first green run in the guest
-framework-short-path-probe waits first green run in the guest
-guest-handler-return-probe waits first green run in the guest
 guest-handler-stack-probe waits first green run in the guest
-guest-siginfo-probe waits first green run in the guest
-guest-workqueue-nothread-probe waits first green run in the guest
-host-call-cost-probe waits first green run in the guest
 interrupt-jump-probe waits first green run in the guest
-interrupt-left-altstack-probe waits first green run in the guest
-kqueue-changes-probe waits first green run in the guest
-kqueue-last-close-probe waits first green run in the guest
-libinfo-probe waits libsystem_c keeps a copy of mbr_uid_to_uuid of its own, in front of the one of libsystem_info
-nscgcolor-probe waits first green run in the guest
 pset-members-probe waits first green run in the guest
-spawn-port-actions-probe waits first green run in the guest
-thread-state-in-call-probe waits first green run in the guest
-thread-state-running-probe waits first green run in the guest
-thread-suspend-wait-probe waits first green run in the guest
-transaction-completion-probe waits first green run in the guest
-tty-ioctl-probe waits first green run in the guest
-tz-probe waits first green run in the guest
 waitable-event-probe waits first green run in the guest
