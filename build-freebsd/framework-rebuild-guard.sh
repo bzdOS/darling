@@ -145,6 +145,41 @@ if [ "$mode" = "--record" ]; then
 	exit 0
 fi
 
+# START_SOURCE_PARTS
+# Contract: $BUILD/source-parts/<source hash> keeps what a recorded hash was made of, a "name identity" line for each
+# source and, for a submodule, for its commit and each patch of its series: a stale image then names what changed.
+# It decides nothing: a tree without the file only loses the names.
+source_parts() {
+	_sm=
+	for s in $1; do
+		case "$s" in
+		submodule:*) _sm="$_sm ${s#submodule:}" ;;
+		*) _id=$(source_id "$s") || return 1; printf '%s %s\n' "$s" "$_id" ;;
+		esac
+	done
+	[ -z "$_sm" ] || DARLING_SRC_DIR="$SRC" python3 "$SRC/build-freebsd/submodule-sync.py" --parts $_sm </dev/null
+}
+save_parts() {
+	[ -n "$BUILD" ] && mkdir -p "$BUILD/source-parts" 2>/dev/null || return 0
+	_pf="$BUILD/source-parts/$2"
+	[ ! -f "$_pf" ] && [ -w "$BUILD/source-parts" ] || return 0
+	source_parts "$1" >"$_pf.$$" 2>/dev/null && chmod 644 "$_pf.$$" && mv -f "$_pf.$$" "$_pf" || rm -f "$_pf.$$"
+}
+# one line for a row ($1 images, $2 sources, $3 their hash now) with an image built from other sources
+report_changed() {
+	for rel in $1; do
+		[ "$(image_state "$rel" "$3")" = source-changed ] || continue
+		_was="$BUILD/source-parts/$(recorded "$rel" 3)"
+		[ -f "$_was" ] && _now=$(source_parts "$2") || return 0
+		_names=$(printf '%s\n' "$_now" | awk 'NR == FNR { was[$1] = $2; next }
+			{ if (was[$1] != $2) print $1; delete was[$1] }
+			END { for (name in was) print name }' "$_was" - | paste -s -d , -)
+		echo "FRAMEWORK-CHK changed framework=$(basename "$rel") sources=${_names:-order-of-patches}"
+		return 0
+	done
+}
+# END_SOURCE_PARTS
+
 # START_IMAGE_STATE
 # Contract: why the installed image is not the recorded build of sources $2, or nothing when it is.
 image_state() {
@@ -160,6 +195,8 @@ image_state() {
 # START_REBUILD_ROW
 # Contract: run $cmd once when any image of the row is stale, then record every image it installed.
 rebuild_row() {
+	save_parts "$srcs" "$sh"
+	report_changed "$images" "$srcs" "$sh"
 	why=""
 	for rel in $images; do
 		_w=$(image_state "$rel" "$sh"); [ -z "$_w" ] || why="$why${why:+,}$(basename "$rel"):$_w"
@@ -198,7 +235,7 @@ while IFS='|' read -r images srcs cmd; do
 		echo "STAGECHK FAIL framework=$(basename "${images%% *}") no such source: $sh"; rc=1; continue
 	fi
 	case "$mode" in
-	--inputs) printf '%s\n' "$sh"; exit 0 ;;
+	--inputs) save_parts "$srcs" "$sh"; printf '%s\n' "$sh"; exit 0 ;;
 	--rebuild) rebuild_row || rc=1 ;;
 	--check)
 		for rel in $images; do
@@ -208,7 +245,8 @@ while IFS='|' read -r images srcs cmd; do
 			else
 				echo "FRAMEWORK-CHK ok framework=$(basename "$rel") installed=$(m "$(image_path "$rel")")"
 			fi
-		done ;;
+		done
+		report_changed "$images" "$srcs" "$sh" ;;
 	--key)
 		for rel in $images; do
 			_ri=$(recorded "$rel" 2); printf 'fw=%s:%s==%s ' "$(basename "$rel")" "$(m "$(image_path "$rel")")" "${_ri:-none}"

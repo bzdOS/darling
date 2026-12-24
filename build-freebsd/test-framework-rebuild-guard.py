@@ -78,6 +78,28 @@ class Guard(unittest.TestCase):
             self.guard("--rebuild")
             self.assertEqual(self.runs(), n)
 
+    def test_a_stale_image_names_what_changed(self):
+        self.guard("--rebuild")
+        series = "foo fix.patch\nfoo more.patch\n"
+        changes = [("build-freebsd/patches/fix.patch",
+                    lambda: self.put("build-freebsd/patches/fix.patch", "second version\n")),
+                   ("build-freebsd/patches/more.patch",
+                    lambda: (self.put("build-freebsd/patches/more.patch", "more\n"),
+                             self.put("build-freebsd/patches/series", series))),
+                   ("order-of-patches",
+                    lambda: self.put("build-freebsd/patches/series", "foo more.patch\nfoo fix.patch\n")),
+                   ("build-freebsd/patches/more.patch",
+                    lambda: self.put("build-freebsd/patches/series", "foo fix.patch\n")),
+                   ("src/external/foo", lambda: self.point_submodule("2" * 40)),
+                   ("src/one.c", lambda: self.put("src/one.c", "changed\n"))]
+        for name, change in changes:
+            change()
+            out = self.guard("--check", rc=1)
+            self.assertEqual([l for l in out.splitlines() if " changed " in l],
+                             ["FRAMEWORK-CHK changed framework=One sources=" + name])
+            self.assertIn("changed framework=One sources=" + name, self.guard("--rebuild"))
+        self.assertNotIn(" changed ", self.guard("--check"))
+
     def test_newer_file_with_the_same_content_is_kept(self):
         self.guard("--rebuild")
         os.utime(self.src + "/src/one.c", (4e9, 4e9))

@@ -7,13 +7,14 @@
 # DEPENDENCIES: git, python3. Called by build-all.sh, build-mldr-only.sh, build-darlingserver.sh,
 #         build-stub-data.sh, build-appkit.sh.
 #         framework-rebuild-guard.sh asks --key whether the images built from a submodule are current.
-# PUBLIC_API: submodule-sync.py [--check] [submodule ...] | --key <submodule> [submodule ...]
+# PUBLIC_API: submodule-sync.py [--check] [submodule ...] | --key|--parts <submodule> [submodule ...]
 # END_AI_HEADER
 """Sync submodule working trees to <recorded commit> + patches/series.
 
   submodule-sync.py [--check] [name ...]     name = directory under src/external (default: all)
   submodule-sync.py --key name [name ...]    print the identity of the wanted content, one line per name
                                              in order ("-" when it is no submodule), touch nothing
+  submodule-sync.py --parts name [name ...]  print what those identities are made of, touch nothing
 
 --check says what a sync would do (is every commit here, does every patch apply, which files differ)
 and touches no working file.
@@ -150,6 +151,24 @@ def print_keys(names):
         raise SyncError("not a submodule under src/external: " + ", ".join(unknown))
     return 0
 # END_KEYS
+
+
+# START_PARTS
+def print_parts(names):
+    """What a key is made of, one "path identity" line each: the commit, then every patch of the series."""
+    if not names:
+        raise SyncError("--parts needs a submodule name")
+    links, series = gitlinks(SRC), read_series()
+    unknown = [n for n in names if EXTERNAL + n not in links]
+    if unknown:
+        raise SyncError("not a submodule under src/external: " + ", ".join(unknown))
+    for name in names:
+        print(EXTERNAL + name, links[EXTERNAL + name])
+        for patch in series.get(name, []):
+            with open(patch, "rb") as f:
+                print(os.path.relpath(patch, SRC), hashlib.sha256(f.read()).hexdigest())
+    return 0
+# END_PARTS
 
 
 # START_REPOSITORY
@@ -390,6 +409,9 @@ def main(argv):
     if argv[:1] == ["--key"]:
         reexec_as_owner()   # git refuses a tree of another user, and a build asks as root
         return print_keys(argv[1:])
+    if argv[:1] == ["--parts"]:
+        reexec_as_owner()
+        return print_parts(argv[1:])
     check = "--check" in argv
     names = [a for a in argv if a != "--check"]
     reexec_as_owner()
