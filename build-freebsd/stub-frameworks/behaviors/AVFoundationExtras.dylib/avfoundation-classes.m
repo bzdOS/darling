@@ -14,6 +14,10 @@
  * Hand written (not generated): the inventory records the pairs as satisfied
  * through the re-export closure, so the generator never emits them here.
  */
+/* No camera and no microphone here: access is denied, and a request is answered NO on a queue, as the framework
+ * answers it. Both images that define AVCaptureDevice answer alike: a lookup by name may return either class. */
+extern void dispatch_async(void *queue, void (^block)(void));
+extern void *dispatch_get_global_queue(long identifier, unsigned long flags);
 /* START_AVFOUNDATIONEXTRAS_DYLIB_AVCAPTUREDEVICE */
 __attribute__((objc_root_class))
 @interface AVCaptureDevice
@@ -27,6 +31,13 @@ __attribute__((objc_root_class))
 - (id)copyWithZone:(void *)zone { (void)zone; return self; }
 - (id)copy { return self; }
 - (id)class { return self; }
++ (long)authorizationStatusForMediaType:(id)mediaType { (void)mediaType; return 2; } /* AVAuthorizationStatusDenied */
++ (void)requestAccessForMediaType:(id)mediaType completionHandler:(void (^)(signed char))handler
+{
+    (void)mediaType;
+    if (handler)
+        dispatch_async(dispatch_get_global_queue(0, 0), ^{ handler(0); });
+}
 @end
 /* END_AVFOUNDATIONEXTRAS_DYLIB_AVCAPTUREDEVICE */
 /* START_AVFOUNDATIONEXTRAS_DYLIB_AVCAPTUREDEVICEDISCOVERYSESSION */
