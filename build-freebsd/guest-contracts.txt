@@ -45,3 +45,4 @@ peer-pid-probe 60
 exec-path-probe 90
 fork-wait-probe 150 full
 cancel-point-cost-probe 60 full
+thread-stop-cost-probe 120 full
