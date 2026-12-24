@@ -935,3 +935,6 @@ bootstrap_cmds bootstrap_cmds-kpd-copy.patch
 # cocotron-appkit-menu-strip.patch: a window with a main menu keeps the height of its content when the menu strip appears,
 # goes or is hidden; the strip took its height from the content. Checked by window-size-limits-probe.
 cocotron cocotron-appkit-menu-strip.patch
+# cocotron-fallback-font-file.patch: with no answer from fontconfig any font of the system directories is taken; the
+# fallback named one font by its file, which is not part of the system.
+cocotron cocotron-fallback-font-file.patch

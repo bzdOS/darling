@@ -1,0 +1,32 @@
+--- a/Onyx2D/O2Font_freetype.m
++++ b/Onyx2D/O2Font_freetype.m
+@@ -359,15 +359,21 @@
+     }
+     /* END_FONT_VARIATION */
+     if (filename == nil) {
+-        static const char *fallbacks[] = {
+-            "/System/Library/Fonts/AnthropicSans.ttf",
+-            "/usr/local/share/fonts/AnthropicSans.ttf",
+-            NULL
+-        };
++        /* fontconfig gave no answer: pick any font file from the system directories */
+         NSFileManager *fm = [NSFileManager defaultManager];
+-        for (int i = 0; fallbacks[i] != NULL; i++) {
+-            if ([fm fileExistsAtPath: [NSString stringWithUTF8String: fallbacks[i]]]) {
+-                filename = [NSString stringWithUTF8String: fallbacks[i]];
++        NSArray *directories = [NSArray arrayWithObjects: @"/System/Library/Fonts",
++                                                          @"/usr/local/share/fonts", nil];
++        for (NSString *directory in directories) {
++            NSArray *files = [[fm contentsOfDirectoryAtPath: directory error: NULL]
++                    sortedArrayUsingSelector: @selector(compare:)];
++            for (NSString *file in files) {
++                NSString *kind = [[file pathExtension] lowercaseString];
++                if ([kind isEqualToString: @"ttf"] || [kind isEqualToString: @"otf"]) {
++                    filename = [directory stringByAppendingPathComponent: file];
++                    break;
++                }
++            }
++            if (filename != nil) {
+                 break;
+             }
+         }
