@@ -16,6 +16,7 @@
  * END_AI_HEADER */
 #include <errno.h>
 #include <fcntl.h>
+#include <libproc.h>
 #include <limits.h>
 #include <pthread.h>
 #include <semaphore.h>
@@ -587,6 +588,83 @@ static void cpu_split(void)
 	check("task-time-never-less", lost == 0, lost, 0);
 }
 
+/* What is told of user time and of system time never goes back, each by itself, whichever call tells it, while the
+ * host's ticks catch this thread now in its own code and now in the kernel. */
+#define PARTS_ROUNDS 300
+#define PARTS_US     1000ULL
+
+struct parts {
+	uint64_t user, system;
+};
+
+/* how much less `now` says of a part than the most said so far, which then includes `now` */
+static uint64_t went_back(struct parts *most, struct parts now)
+{
+	uint64_t back = 0;
+
+	if (most->user > now.user)
+		back = most->user - now.user;
+	else
+		most->user = now.user;
+	if (most->system > now.system) {
+		if (most->system - now.system > back)
+			back = most->system - now.system;
+	} else {
+		most->system = now.system;
+	}
+	return back;
+}
+
+static void cpu_parts(void)
+{
+	struct parts process = { 0, 0 }, self = { 0, 0 }, now;
+	struct task_absolutetime_info absolute;
+	struct proc_taskinfo proc;
+	thread_basic_info_data_t info;
+	struct rusage usage;
+	uint64_t back, process_back = 0, thread_back = 0;
+	static char page[65536];
+	mach_msg_type_number_t count;
+	int round, i, zero = open("/dev/zero", O_RDONLY), answered = zero >= 0;
+
+	for (round = 0; round < PARTS_ROUNDS && answered; round++) {
+		burn_for(PARTS_US);
+		for (i = 0; i < 64; i++)
+			answered &= read(zero, page, sizeof page) == sizeof page;
+
+		answered &= getrusage(RUSAGE_SELF, &usage) == 0;
+		now.user = (uint64_t)usage.ru_utime.tv_sec * 1000000 + usage.ru_utime.tv_usec;
+		now.system = (uint64_t)usage.ru_stime.tv_sec * 1000000 + usage.ru_stime.tv_usec;
+		back = went_back(&process, now);
+		process_back = back > process_back ? back : process_back;
+
+		count = TASK_ABSOLUTETIME_INFO_COUNT;
+		answered &= task_info(mach_task_self(), TASK_ABSOLUTETIME_INFO, (task_info_t)&absolute, &count) ==
+			KERN_SUCCESS;
+		now.user = absolute.total_user / 1000;
+		now.system = absolute.total_system / 1000;
+		back = went_back(&process, now);
+		process_back = back > process_back ? back : process_back;
+
+		answered &= proc_pidinfo(getpid(), PROC_PIDTASKINFO, 0, &proc, sizeof proc) == sizeof proc;
+		now.user = proc.pti_total_user / 1000;
+		now.system = proc.pti_total_system / 1000;
+		back = went_back(&process, now);
+		process_back = back > process_back ? back : process_back;
+
+		answered &= thread_times(pthread_self(), &info) == KERN_SUCCESS;
+		now.user = micros(info.user_time, (time_value_t){ 0, 0 });
+		now.system = micros(info.system_time, (time_value_t){ 0, 0 });
+		back = went_back(&self, now);
+		thread_back = back > thread_back ? back : thread_back;
+	}
+	if (zero >= 0)
+		close(zero);
+	check("parts-answered", answered, answered, 1);
+	check("process-part-never-less", process_back <= ROUND_US, process_back, ROUND_US);
+	check("thread-part-never-less", thread_back <= ROUND_US, thread_back, ROUND_US);
+}
+
 static void cpu_times(void)
 {
 	thread_basic_info_data_t before, after, other;
@@ -649,6 +727,7 @@ static void cpu_times(void)
 		(absolute.threads_user + absolute.threads_system) / 1000, total - BUSY_US);
 
 	cpu_split();
+	cpu_parts();
 }
 /* END_CPU_TIMES */
 
