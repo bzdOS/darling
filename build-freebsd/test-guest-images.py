@@ -197,6 +197,15 @@ class GuestImages(unittest.TestCase):
         self.assertIn("calls dladdr mprotect, a lock must not", self.run_guest("--rebuild", rc=1))
         self.assertEqual(self.get(self.od + "/" + PLATFORM), b"old platform\n")
 
+    def test_lock_library_that_uses_stdio_is_not_installed(self):
+        self.put(self.od + "/" + PLATFORM, "old platform\n")
+        self.put(self.src + "/src/libsimple/a.c", "\0___stderrp\0_fflush\0_fprintf\0_fputs$UNIX2003\0")
+        self.assertIn("calls __stderrp fflush fprintf fputs, a lock must not", self.run_guest("--rebuild", rc=1))
+        self.assertEqual(self.get(self.od + "/" + PLATFORM), b"old platform\n")
+        # the formatter of the library itself and the raw write take no lock
+        self.put(self.src + "/src/libsimple/a.c", "\0__simple_dprintf\0___write_nocancel\0_write\0")
+        self.run_guest("--rebuild")
+
     def test_changed_source_stops_the_check_until_rebuilt(self):
         self.run_guest("--rebuild")
         self.put(self.src + "/src/libsimple/a.c", "two\n")

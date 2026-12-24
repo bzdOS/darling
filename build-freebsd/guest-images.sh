@@ -170,16 +170,20 @@ PY
 # END_MACHO_TYPE
 
 # START_LOCK_IMPORTS
-# Contract: the library of the locks neither asks the dynamic loader for a symbol nor changes page protection.
-# dyld and signal handlers take these locks, so such a call from inside one waits for a lock its thread holds.
+# Contract: the library of the locks does not ask the dynamic loader for a symbol, change page protection or
+# write through stdio. dyld, stdio and signal handlers take these locks, so such a call from inside one waits
+# for a lock its thread holds.
 lock_imports() {
 	[ "$2" = usr/lib/system/libsystem_platform.dylib ] || return 0
 	python3 - "$1" <<'PY'
 import re
 import sys
 
+forbidden = (rb"dladdr|dlopen|dlsym|mprotect|__stdinp|__stdoutp|__stderrp|printf|fprintf|vprintf|vfprintf|"
+             rb"puts|fputs|putchar|putc|fputc|fwrite|fflush|fopen|fclose")
 with open(sys.argv[1], "rb") as f:
-    names = sorted(set(re.findall(rb"\0_(dladdr|dlopen|dlsym|mprotect)(?=\0)", f.read())))
+    # a 32-bit slice names some of them with a suffix, as in fputs$UNIX2003
+    names = sorted(set(re.findall(rb"\0_(" + forbidden + rb")(?:\$\w+)?(?=\0)", f.read())))
 if names:
     sys.exit("BUILD-FAIL guest-images: %s calls %s, a lock must not" % (sys.argv[1], b" ".join(names).decode()))
 PY
