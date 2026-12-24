@@ -25,6 +25,7 @@
 #define DARLING_PROC_KINFO 0x100  /* Darwin struct kinfo_proc of pid */
 #define DARLING_PROC_PIDS  0x101  /* struct mldr_proc_id of every process of this user */
 #define DARLING_PROC_ARGS  0x102  /* struct mldr_proc_args of pid and the strings behind it */
+#define DARLING_PROC_PEERPID 0x103 /* int32 pid at the other end of the local socket arg, for LOCAL_PEERPID */
 
 /* proc_pidinfo flavors, Darwin's numbers */
 #define DARWIN_PROC_PIDLISTFDS                1
@@ -653,6 +654,88 @@ mldr_proc_pids(struct mldr_proc_id *out, long size)
     return count;
 }
 
+/* START_PROC_PEERPID */
+/* does the process hold the socket of this protocol block? */
+static bool
+mldr_proc_holds_socket(int pid, uint64_t pcb)
+{
+    struct mldr_proc_table t;
+    if (mldr_proc_table_get(KERN_PROC_FILEDESC, pid, &t) < 0)
+        return false;
+
+    bool held = false;
+    const struct kinfo_file *kf;
+    for (size_t off = 0; !held && off + offsetof(struct kinfo_file, kf_path) <= t.len; off += kf->kf_structsize) {
+        kf = (const struct kinfo_file *)(t.data + off);
+        if (kf->kf_structsize <= 0)
+            break;
+        held = kf->kf_type == KF_TYPE_SOCKET && kf->kf_un.kf_sock.kf_sock_pcb == pcb;
+    }
+    mldr_proc_unmap(t.data, t.size);
+    return held;
+}
+
+/*
+ * XNU answers LOCAL_PEERPID with the process which last used the socket at the other end. The host records only who
+ * connected or listened on a stream, nothing for a datagram socket or for an end which changed hands. So: that process
+ * if it holds the other end, else the caller if it does, else whoever of this user does. A connection which nobody has
+ * accepted yet is in no process, and there the recorded one is the listener, as on XNU.
+ */
+static long
+mldr_proc_peerpid(int fd, int32_t *out, long size)
+{
+    struct kinfo_file own;
+    memset(&own, 0, sizeof(own));
+    own.kf_structsize = sizeof(own);
+    long r = freebsd_raw_syscall(SYS_fcntl, fd, F_KINFO, (long)&own, 0, 0, 0);
+    if (r < 0)
+        return r;
+    if (own.kf_type != KF_TYPE_SOCKET || own.kf_un.kf_sock.kf_sock_domain0 != AF_UNIX)
+        return -ENOPROTOOPT;
+    const uint64_t peer = own.kf_un.kf_sock.kf_sock_unpconn;
+    if (peer == 0)
+        return -ENOTCONN;
+    if (out == NULL || size < (long)sizeof(*out))
+        return -EFAULT;
+
+    struct xucred cred;
+    socklen_t len = sizeof(cred);
+    int recorded = 0;
+    if (freebsd_raw_syscall(SYS_getsockopt, fd, SOL_LOCAL, LOCAL_PEERCRED, (long)&cred, (long)&len, 0) == 0)
+        recorded = cred.cr_pid;
+
+    int self = (int)freebsd_raw_syscall(SYS_getpid, 0, 0, 0, 0, 0, 0);
+    int found = 0;
+    if (recorded > 0 && mldr_proc_holds_socket(recorded, peer))
+        found = recorded;
+    else if (mldr_proc_holds_socket(self, peer))
+        found = self;
+    else {
+        struct mldr_proc_table t;
+        long uid = freebsd_raw_syscall(SYS_getuid, 0, 0, 0, 0, 0, 0);
+        r = mldr_proc_table_get(KERN_PROC_RUID, (int)uid, &t);
+        if (r < 0)
+            return r;
+        const struct kinfo_proc *kp;
+        MLDR_PROC_EACH_THREAD(t, kp) {
+            if ((kp->ki_flag & P_SYSTEM) || kp->ki_stat == SZOMB || kp->ki_pid == self)
+                continue;
+            if (mldr_proc_holds_socket(kp->ki_pid, peer)) {
+                found = kp->ki_pid;
+                break;
+            }
+        }
+        mldr_proc_unmap(t.data, t.size);
+    }
+    if (found == 0)
+        found = recorded;
+    if (found <= 0)
+        return -ENOTCONN;
+    *out = found;
+    return (long)sizeof(*out);
+}
+/* END_PROC_PEERPID */
+
 /* without a buffer: the size needed */
 static long
 mldr_proc_args(int pid, void *buffer, long size)
@@ -721,6 +804,8 @@ mldr_darling_proc(long what, int pid, uint64_t arg, void *buffer, long size)
         return 0;
     if (what == DARLING_PROC_PIDS)
         return mldr_proc_pids(buffer, size);
+    if (what == DARLING_PROC_PEERPID) /* arg is the descriptor */
+        return mldr_proc_peerpid((int)arg, buffer, size);
     if (pid <= 0)
         return -ESRCH;
     if (size < 0)
