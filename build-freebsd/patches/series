@@ -901,3 +901,5 @@ darlingserver darlingserver-send-trace-below-cutoff.patch
 darlingserver darlingserver-cpu-time-split.patch
 # xnu-emulation-cpu-time-split.patch: getrusage and proc_pidinfo divided the CPU time in another way than task_info. Needs darlingserver-cpu-time-split.patch.
 xnu xnu-emulation-cpu-time-split.patch
+# darlingserver-mldr-path-length.patch: the length in the answer to mldr_path was that of the guest root.
+darlingserver darlingserver-mldr-path-length.patch

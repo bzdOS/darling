@@ -1,0 +1,13 @@
+diff --git a/src/call.cpp b/src/call.cpp
+index b296167..9b9f299 100644
+--- a/src/call.cpp
++++ b/src/call.cpp
+@@ -703,7 +703,7 @@ void DarlingServer::Call::MldrPath::processCall() {
+ 			auto tmpstr = std::string(mldrPath).substr(0, _body.buffer_size - 1);
+ 			auto len = std::min(tmpstr.length() + 1, _body.buffer_size);
+ 
+-			fullLength = process->vchrootPath().length();
++			fullLength = mldrPath.length();
+ 
+ 			if (!process->writeMemory(_body.buffer, tmpstr.c_str(), len, &code)) {
+ 				// writeMemory returns a positive error code, but we want a negative one
