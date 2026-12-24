@@ -10,10 +10,12 @@
  *   may not (a shared mapping of a file opened read-only cannot be made writable; an unmapped address would not do, the
  *   host accepts it): the second call must fail. If it succeeds, it got the reply of another call.
  * INTERFACE: env LATE_SECONDS (30) - how long to run. Prints one verdict line, exit 0 or 3:
- *   PROBE-OK s2c-late-reply-probe rounds=<N> gave_up=<N>
+ *   PROBE-RAN s2c-late-reply-probe rounds=<N>
  *   PROBE-FAIL s2c-late-reply-probe <what is wrong> ...
- *   A run with gave_up=0 proves nothing: no call was held. Which replies came late is visible to the server: run it with
- *   DSERVER_LOG_LEVEL=info DSERVER_LOG_STDERR=1 and count "Dropped the late reply of S2C call".
+ *   The server runs a held call again, so the caller sees only its result: whether any reply came late is known to the
+ *   server alone, and the run is a pass only if its log says that one was dropped.
+ *   PROBE-ENV: DSERVER_LOG_LEVEL=info DSERVER_LOG_STDERR=1
+ *   PROBE-EVIDENCE: Dropped the late reply of S2C call
  * END_AI_HEADER
  */
 #include <stdio.h>
@@ -83,7 +85,7 @@ static int target(pid_t child, int progress_fd) {
 /* END_LATE_TARGET */
 
 /* START_LATE_DRIVER */
-static volatile unsigned long rounds, gave_up;
+static volatile unsigned long rounds;
 static volatile int done;
 
 /* mapped before the fork, so the child knows its address in the parent */
@@ -119,7 +121,7 @@ static void* watch(void* by_fd) {
 			continue;
 		}
 		if (now() - last > STALL_SECONDS) {
-			printf("PROBE-FAIL " NAME " the target stalled, rounds=%lu gave_up=%lu\n", rounds, gave_up);
+			printf("PROBE-FAIL " NAME " the target stalled, rounds=%lu\n", rounds);
 			kill(getppid(), SIGKILL);
 			_exit(3);
 		}
@@ -169,13 +171,16 @@ static int driver(int progress_fd, int seconds) {
 	pthread_create(&signals, NULL, signaller, NULL);
 
 	for (end = now() + seconds; now() < end; ++rounds) {
-		/* a failure here is a call given up (EINTR), which is allowed */
-		if (mach_vm_protect(task, page, PAGE, FALSE, VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS) {
-			++gave_up;
+		/* a held call is run again by the server, so no interrupt may make an allowed protection fail */
+		kr = mach_vm_protect(task, page, PAGE, FALSE, VM_PROT_READ | VM_PROT_WRITE);
+		if (kr != KERN_SUCCESS) {
+			done = 1;
+			printf("PROBE-FAIL " NAME " an allowed protection failed kr=%d, rounds=%lu\n", (int)kr, rounds);
+			return 3;
 		}
 		if (mach_vm_protect(task, forbidden, PAGE, FALSE, VM_PROT_READ | VM_PROT_WRITE) == KERN_SUCCESS) {
 			done = 1;
-			printf("PROBE-FAIL " NAME " a forbidden protection succeeded, rounds=%lu gave_up=%lu\n", rounds, gave_up);
+			printf("PROBE-FAIL " NAME " a forbidden protection succeeded, rounds=%lu\n", rounds);
 			return 3;
 		}
 	}
@@ -215,7 +220,7 @@ int main(void) {
 		close(progress[1]);
 		result = driver(progress[0], seconds ? atoi(seconds) : 30);
 		if (result == 0) {
-			printf("PROBE-OK " NAME " rounds=%lu gave_up=%lu\n", rounds, gave_up);
+			printf("PROBE-RAN " NAME " rounds=%lu\n", rounds);
 		}
 		_exit(result);
 	}

@@ -7,12 +7,17 @@
 # INTERFACE: sh build-freebsd/guest-probe.sh <probe> [wait-secs] [verdict]
 #   <probe>    tests/src/<probe>.c, built into tests/<probe>-macho
 #   <verdict>  how the probe starts its verdict line; default PROBE. Pass is "<verdict>-OK ..." or "<verdict> pass ..."
+#   A probe that cannot see from inside the guest whether the case it tests happened says in the header of its source
+#   what the run must hold: "PROBE-ENV: VAR=value ..." (added to the guest launch, PROBE_ENV overrides it) and
+#   "PROBE-EVIDENCE: <fixed string>" (in the run log). It ends with "<verdict>-RAN ...": "<verdict>-OK ... hits=<N>" when
+#   the log holds the string, "<verdict>-UNTESTED ..." when it does not.
 #   Env: DARLING_SRC_DIR, DARLING_BUILD_DIR, DARLING_OVERLAY; PROBE_ENV - extra VAR=value words for the guest;
 #   DARLING_NODE_LOCK - lock of the guest root when several build directories share it; DARLING_SMOKE_REFRESH=1 - stage
 #   the guest root anew (over a minute); by default it is reused, each tree checked against the overlay by md5.
 #   PROBE_SERVER_KILL=<secs> - the probe asks for its server to be killed with a "<verdict> kill-server" line; every
 #   process of the run must then end within <secs>, at least two of them saying that the server is gone.
-#   Prints the verdict line. Exit 0 pass, 1 fail or no verdict, 2 not run (setup, stale guest images, lock busy).
+#   Prints the verdict line. Exit 0 pass, 1 fail or no verdict, 2 not run (setup, stale guest images, lock busy),
+#   3 ran without meeting the case under test.
 # END_AI_HEADER
 NAME="${1:?usage: guest-probe.sh <probe> [wait-secs] [verdict]}"; WAIT="${2:-180}"; VERDICT="${3:-PROBE}"
 SRC="${DARLING_SRC_DIR:?}"; BD="${DARLING_BUILD_DIR:?}"; OD="${DARLING_OVERLAY:?}"
@@ -222,11 +227,13 @@ for _fd in ${DARLING_NODE_LOCK:+8} 9; do
 	lockf -t "${PROBE_LOCK_WAIT:-300}" $_fd || { echo "${VERDICT}-FAIL ${NAME} not run: another run holds the lock"; exit 2; }
 done
 LOG="${BD}/${NAME}.log"
-_wait_for="^${VERDICT}-OK\|^${VERDICT}-FAIL\|^${VERDICT} pass\|^${VERDICT} fail\|FATAL signal\|Terminating due to uncaught"
+DECLARED_ENV=$(sed -n 's/^ \* *PROBE-ENV: *//p' "${SRC}/tests/src/${NAME}.c")
+EVIDENCE=$(sed -n 's/^ \* *PROBE-EVIDENCE: *//p' "${SRC}/tests/src/${NAME}.c" | head -1)
+_wait_for="^${VERDICT}-OK\|^${VERDICT}-RAN \|^${VERDICT}-FAIL\|^${VERDICT} pass\|^${VERDICT} fail\|FATAL signal\|Terminating due to uncaught"
 [ -z "${PROBE_SERVER_KILL:-}" ] || _wait_for="${_wait_for}\|^${VERDICT} kill-server"
 probe_launch "$LOG" "$WAIT" "$_wait_for" \
 	sudo timeout -k 5 "$((WAIT + 30))" env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
-	"DARLING_TEST_BINARY=${NAME}-macho" ${DARLING_SMOKE_REFRESH:+DARLING_SMOKE_REFRESH=1} ${PROBE_ENV} \
+	"DARLING_TEST_BINARY=${NAME}-macho" ${DARLING_SMOKE_REFRESH:+DARLING_SMOKE_REFRESH=1} ${DECLARED_ENV} ${PROBE_ENV} \
 	${PROBE_SERVER_KILL:+PROBE_SERVER_KILL=$PROBE_SERVER_KILL} \
 	"${BD}/launch-dynamic" 8>&- 9>&-
 if [ -n "${PROBE_SERVER_KILL:-}" ]; then
@@ -248,9 +255,22 @@ fi
 probe_owned_kill
 echo "log=$LOG" >&2
 # the fixed-string filter goes first: an alternation over a log of this size takes minutes
-_line=$(grep -aF "${VERDICT}" "$LOG" | grep -a "^${VERDICT}-OK\|^${VERDICT}-FAIL\|^${VERDICT} pass\|^${VERDICT} fail" | head -1)
+_line=$(grep -aF "${VERDICT}" "$LOG" | grep -a "^${VERDICT}-OK\|^${VERDICT}-RAN \|^${VERDICT}-FAIL\|^${VERDICT} pass\|^${VERDICT} fail" | head -1)
 _crash=$(grep -aF '[launch] DSERVER-CRASH ' "$LOG" | head -1)
 [ -z "$_crash" ] || { echo "${VERDICT}-FAIL ${NAME} the server crashed: ${_crash#\[launch\] } (verdict: ${_line:-none})"; exit 1; }
+# START_EVIDENCE_VERDICT
+# why: a run that never met the case under test says nothing about it, so it must not read as green
+case "$_line" in
+"${VERDICT}-RAN "*)
+	_hits=0
+	[ -z "$EVIDENCE" ] || _hits=$(grep -a -F -c -- "$EVIDENCE" "$LOG")
+	if [ "${_hits:-0}" -eq 0 ]; then
+		echo "${VERDICT}-UNTESTED ${_line#"${VERDICT}-RAN "}: the run log has no \"${EVIDENCE}\""
+		exit 3
+	fi
+	_line="${VERDICT}-OK ${_line#"${VERDICT}-RAN "} hits=${_hits}" ;;
+esac
+# END_EVIDENCE_VERDICT
 echo "${_line:-${VERDICT}-FAIL ${NAME} no verdict: the probe died or hung}"
 case "$_line" in "${VERDICT}-OK"*|"${VERDICT} pass"*) exit 0;; esac
 exit 1

@@ -8,10 +8,11 @@
  *   65 and 66 never nest in each other, both are blocked while either handler runs. What nests is a handler of signals
  *   1-31 and one of 65/66, in either order.
  * INTERFACE: env NEST_SECONDS (30) - how long to run. Prints one verdict line, exit 0 or 3:
- *   PROBE-OK s2c-nested-interrupt-probe rounds=<N> handled=<N>
+ *   PROBE-RAN s2c-nested-interrupt-probe rounds=<N> handled=<N>
  *   PROBE-FAIL s2c-nested-interrupt-probe <what is wrong> ...
- *   Whether handlers did nest is visible only to the server: run it with DSERVER_LOG_LEVEL=debug DSERVER_LOG_STDERR=1
- *   and count the "nested interrupt_enter" lines of the log. A run without any proves nothing.
+ *   Whether handlers did nest is known to the server alone, and the run is a pass only if its log says that they did.
+ *   PROBE-ENV: DSERVER_LOG_LEVEL=debug DSERVER_LOG_STDERR=1
+ *   PROBE-EVIDENCE: nested interrupt_enter
  * END_AI_HEADER
  */
 #include <stdio.h>
@@ -146,7 +147,7 @@ static int target(pid_t child, int progress_fd, int seconds) {
 		printf("PROBE-FAIL " NAME " child status=0x%x rounds=%lu handled=%d\n", status, round, (int)handled);
 		return 3;
 	}
-	printf("PROBE-OK " NAME " rounds=%lu handled=%d\n", round, (int)handled);
+	printf("PROBE-RAN " NAME " rounds=%lu handled=%d\n", round, (int)handled);
 	return 0;
 }
 /* END_NEST_TARGET */
