@@ -3485,6 +3485,8 @@ mldr_darling_iflist(long family, long ifindex, char *old, size_t *oldlen)
 }
 /* END_MLDR_DARLING_IFLIST */
 
+#include "darwin_ifioctl.h" /* interface ioctls under Darwin's numbers; needs DARLING_AF_INET6 */
+
 /* START_MLDR_DARLING_PROC_INCLUDE */
 #include "darling_procinfo.h" /* needs freebsd_raw_syscall */
 /* END_MLDR_DARLING_PROC_INCLUDE */
@@ -3686,14 +3688,19 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         return freebsd_raw_syscall(SYS_mprotect, a1, a2, a3, 0, 0, 0);
     case LINUX_SYS_munmap:
         return freebsd_raw_syscall(SYS_munmap, a1, a2, 0, 0, 0, 0);
-    case LINUX_SYS_ioctl:
+    case LINUX_SYS_ioctl: {
         /* Linux's SIOCGIF* numbers, which guest libraries built before
          * DARLING_PR_IFLIST use for their interface list, are translated to the
-         * host's ifreq ioctls (see linux_ifioctl.h), linux_fd_ioctl has the
-         * rest. */
+         * host's ifreq ioctls (see linux_ifioctl.h). Darwin's own interface
+         * ioctls arrive under Darwin's numbers: the ones the host would answer
+         * differently are in darwin_ifioctl.h. linux_fd_ioctl has the rest. */
+        long answered;
         if (lif_is_linux_if_ioctl((unsigned long)a2))
             return linux_if_ioctl(a1, (unsigned long)a2, a3);
+        if (mldr_darwin_if_ioctl(a1, (uint32_t)a2, a3, &answered))
+            return answered;
         return linux_fd_ioctl(a1, (unsigned long)a2, a3);
+    }
     case LINUX_SYS_access:
         return freebsd_raw_syscall(SYS_access, a1, a2, 0, 0, 0, 0);
     case LINUX_SYS_dup:
