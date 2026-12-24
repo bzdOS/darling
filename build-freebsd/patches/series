@@ -665,3 +665,5 @@ cocotron cocotron-wayland-forget-window.patch
 cocotron cocotron-quartzcore-transaction-handlers.patch
 # cocotron-onyx2d-png-read-bounds.patch: a truncated picture was read past its end.
 cocotron cocotron-onyx2d-png-read-bounds.patch
+# cocotron-appkit-event-window-number.patch: a mouse event made with a window number crashed.
+cocotron cocotron-appkit-event-window-number.patch

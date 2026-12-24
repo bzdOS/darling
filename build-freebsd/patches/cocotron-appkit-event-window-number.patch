@@ -1,0 +1,36 @@
+diff --git a/AppKit/NSEvent.subproj/NSEvent_mouse.m b/AppKit/NSEvent.subproj/NSEvent_mouse.m
+index 31c65aa..1256879 100644
+--- a/AppKit/NSEvent.subproj/NSEvent_mouse.m
++++ b/AppKit/NSEvent.subproj/NSEvent_mouse.m
+@@ -71,11 +71,15 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+                trackingNumber: (NSInteger) tracking
+                      userData: (void *) userData
+ {
++    /* START_EVENT_WINDOW_NUMBER */
++    // the number is not a window: passing it as one sent -windowNumber to an integer
+     self = [super initWithType: type
+                       location: location
+                  modifierFlags: modifierFlags
+-                        window: (id) windowNumber];
++                        window: nil];
+     if (self != nil) {
++        _windowNumber = windowNumber;
++        /* END_EVENT_WINDOW_NUMBER */
+         _trackingNumber = tracking;
+         _userData = userData;
+     }
+@@ -92,10 +96,13 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+                    clickCount: (NSInteger) clickCount
+                      pressure: (float) pressure
+ {
++    /* START_EVENT_WINDOW_NUMBER */
+     [super initWithType: type
+                  location: location
+             modifierFlags: modifierFlags
+-                   window: (id) windowNumber];
++                   window: nil];
++    _windowNumber = windowNumber;
++    /* END_EVENT_WINDOW_NUMBER */
+     _clickCount = clickCount;
+     return self;
+ }
