@@ -614,3 +614,7 @@ xnu xnu-emulation-priority-result.patch
 # flags, made-up indexes, room for five interfaces, IPv4 only and success for a buffer that was too short. getifaddrs
 # and if_nametoindex now get the host's list from the loader.
 xnu xnu-emulation-iflist-host.patch
+# darlingserver-thread-state-stop.patch: thread_get_state() of a running thread returned registers from its last signal
+# (zeroes if it never had one), so the objc runtime freed method caches still in use. Stop the thread first, as XNU does.
+# Applies after darlingserver-s2c-held-result.patch.
+darlingserver darlingserver-thread-state-stop.patch

@@ -1,0 +1,396 @@
+--- a/duct-tape/internal-include/darlingserver/duct-tape/thread.h
++++ b/duct-tape/internal-include/darlingserver/duct-tape/thread.h
+@@ -18,6 +18,13 @@ struct dtape_opaque_ksyn_waitq_element {
+ typedef struct dtape_thread_user_state {
+ 	LIST_ENTRY(dtape_thread_user_state) link;
+ 
++	/* START_THREAD_STATE_LEVEL_FLAGS */
++	// reported: the client has filled this level; live: and has not got the registers back yet,
++	// so they are what the thread will run on and changing them takes effect
++	bool reported;
++	bool live;
++	/* END_THREAD_STATE_LEVEL_FLAGS */
++
+ #if __x86_64__
+ 	x86_thread_state_t thread_state;
+ 	x86_float_state_t float_state;
+@@ -42,8 +49,9 @@ struct dtape_thread {
+ 	// (a second signal would stay pending and re-enter the handler right after sigreturn, starving the thread);
+ 	// the handler parks at thread_suspended or at interrupt_exit instead. Protected by dtape_suspend_lock.
+ 	bool suspend_signal_inflight;
++	// parked at the interrupt_exit of a suspend handler: the top level was already written back to the client
++	bool parked_at_exit;
+ 	dtape_mutex_t suspension_mutex;
+-	dtape_condvar_t suspension_condvar;
+ 
+ 	//
+ 	// uthread stuff for psynch
+--- a/duct-tape/src/thread.c
++++ b/duct-tape/src/thread.c
+@@ -45,6 +45,11 @@ kern_return_t thread_set_state(register thread_t thread, int flavor, thread_stat
+ 
+ kern_return_t thread_get_state(thread_t thread, int flavor, thread_state_t state, mach_msg_type_number_t* state_count);
+ 
++// wake everyone waiting for this thread to report its registers, to park or to die
++static void dtape_thread_state_changed(dtape_thread_t* thread) {
++	thread_wakeup((event_t)&thread->user_states);
++}
++
+ /* START_WAIT_TIMER_CANCEL */
+ // Thread locked. Every path that ends a wait takes its timeout off the timer queue, as XNU's thread_unblock() does:
+ // a timeout left armed fires into the next wait of the thread, and an untimed wait then returns
+@@ -74,9 +79,9 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
+ 	thread->name = NULL;
+ 	thread->waiting_suspended = false;
+ 	thread->suspend_signal_inflight = false;
++	thread->parked_at_exit = false;
+ 	LIST_INIT(&thread->user_states);
+ 	dtape_mutex_init(&thread->suspension_mutex);
+-	dtape_condvar_init(&thread->suspension_condvar);
+ 	memset(&thread->xnu_thread, 0, sizeof(thread->xnu_thread));
+ 	memset(&thread->kwe, 0, sizeof(thread->kwe));
+ 
+@@ -248,12 +253,22 @@ int dtape_thread_load_state_from_user(dtape_thread_t* thread, uintptr_t thread_s
+ 		return -LINUX_ENOSYS;
+ 	}
+ 
++	/* START_THREAD_STATE_REPORTED */
++	dtape_thread_user_state_t* user_state = LIST_FIRST(&thread->user_states);
++	user_state->reported = true;
++	user_state->live = true;
++	dtape_thread_state_changed(thread);
++	/* END_THREAD_STATE_REPORTED */
++
+ 	return 0;
+ };
+ 
+ int dtape_thread_save_state_to_user(dtape_thread_t* thread, uintptr_t thread_state_address, uintptr_t float_state_address) {
+ 	dtape_task_t* task = dtape_task_for_thread(thread);
+ 
++	// the client gets these registers back and runs on them: a later change would be lost
++	LIST_FIRST(&thread->user_states)->live = false;
++
+ 	if (task->architecture == dserver_rpc_architecture_x86_64) {
+ 		x86_thread_state64_t tstate;
+ 		x86_float_state64_t fstate;
+@@ -467,7 +482,7 @@ void dtape_thread_wait_while_user_suspended(dtape_thread_t* thread) {
+ 		dtape_mutex_lock(&thread->suspension_mutex);
+ 		thread->waiting_suspended = true;
+ 		dtape_mutex_unlock(&thread->suspension_mutex);
+-		dtape_condvar_signal(&thread->suspension_condvar, SIZE_MAX);
++		dtape_thread_state_changed(thread);
+ 
+ 		thread->xnu_thread.wait_result = THREAD_WAITING;
+ 
+@@ -479,7 +494,7 @@ void dtape_thread_wait_while_user_suspended(dtape_thread_t* thread) {
+ 		dtape_mutex_lock(&thread->suspension_mutex);
+ 		thread->waiting_suspended = false;
+ 		dtape_mutex_unlock(&thread->suspension_mutex);
+-		dtape_condvar_signal(&thread->suspension_condvar, SIZE_MAX);
++		dtape_thread_state_changed(thread);
+ 
+ 		if (thread->xnu_thread.wait_result == THREAD_INTERRUPTED) {
+ 			break;
+@@ -535,6 +550,7 @@ void dtape_thread_sigexc_exit(dtape_thread_t* thread) {
+ 	thread_unlock(&thread->xnu_thread);
+ 
+ 	free(user_state);
++	dtape_thread_state_changed(thread);
+ };
+ 
+ // Copy of the wait loop of dtape_thread_wait_while_user_suspended for interrupt_exit of a suspend handler (kept apart so the
+@@ -561,13 +577,15 @@ bool dtape_thread_wait_while_user_suspended_exit(dtape_thread_t* thread) {
+ 		dtape_mutex_lock(&thread->suspension_mutex);
+ 		thread->waiting_suspended = true;
+ 		dtape_mutex_unlock(&thread->suspension_mutex);
+-		dtape_condvar_signal(&thread->suspension_condvar, SIZE_MAX);
++		thread->parked_at_exit = true;
++		dtape_thread_state_changed(thread);
+ 		thread->xnu_thread.wait_result = THREAD_WAITING;
+ 		dtape_hooks->thread_suspend(thread->context, NULL, NULL, use_lock ? &dtape_suspend_lock : NULL);
+ 		dtape_mutex_lock(&thread->suspension_mutex);
+ 		thread->waiting_suspended = false;
+ 		dtape_mutex_unlock(&thread->suspension_mutex);
+-		dtape_condvar_signal(&thread->suspension_condvar, SIZE_MAX);
++		thread->parked_at_exit = false;
++		dtape_thread_state_changed(thread);
+ 		if (thread->xnu_thread.wait_result == THREAD_INTERRUPTED) {
+ 			if (use_lock) {
+ 				libsimple_lock_lock(&dtape_suspend_lock);
+@@ -612,13 +630,13 @@ void dtape_thread_dying(dtape_thread_t* thread) {
+ 	if (use_lock) {
+ 		libsimple_lock_unlock(&dtape_suspend_lock);
+ 	}
++	// a dead thread never reports nor parks: the waits for it in thread_wait() and in the state calls end here
++	dtape_thread_state_changed(thread);
+ };
+ 
+ void dtape_thread_end_suspend_waits(dtape_thread_t* thread) {
+-	// thread_wait() reads `active` under this mutex: taking it puts the signal behind that check
+-	dtape_mutex_lock(&thread->suspension_mutex);
+-	dtape_mutex_unlock(&thread->suspension_mutex);
+-	dtape_condvar_signal(&thread->suspension_condvar, SIZE_MAX);
++	// thread_wait() arms its wait before it reads `active`, so one wakeup after the death is enough
++	dtape_thread_state_changed(thread);
+ };
+ /* END_THREAD_DYING */
+ 
+@@ -1383,10 +1401,6 @@ void thread_set_pending_block_hint(thread_t thread, block_hint_t block_hint) {
+ 	thread->pending_block_hint = block_hint;
+ };
+ 
+-kern_return_t thread_set_state_from_user(thread_t thread, int flavor, thread_state_t state, mach_msg_type_number_t state_count) {
+-	return thread_set_state(thread, flavor, state, state_count);
+-};
+-
+ void thread_set_eager_preempt(thread_t thread) {
+ 	dtape_stub_safe();
+ };
+@@ -1404,25 +1418,6 @@ void thread_poll_yield(thread_t self) {
+ };
+ 
+ /* START_UNSUPPORTED_THREAD_CONTROL: an error to the caller */
+-kern_return_t act_get_state_to_user(thread_t thread, int flavor, thread_state_t state, mach_msg_type_number_t* count) {
+-	if (thread == THREAD_NULL) {
+-		return KERN_INVALID_ARGUMENT;
+-	}
+-
+-	*count = 0;
+-	dtape_stub("not supported");
+-	return KERN_NOT_SUPPORTED;
+-};
+-
+-kern_return_t act_set_state_from_user(thread_t thread, int flavor, thread_state_t state, mach_msg_type_number_t count) {
+-	if (thread == THREAD_NULL) {
+-		return KERN_INVALID_ARGUMENT;
+-	}
+-
+-	dtape_stub("not supported");
+-	return KERN_NOT_SUPPORTED;
+-};
+-
+ kern_return_t thread_abort(thread_t thread) {
+ 	if (thread == THREAD_NULL) {
+ 		return KERN_INVALID_ARGUMENT;
+@@ -1657,19 +1652,6 @@ kern_return_t thread_wire(host_priv_t host_priv, thread_t thread, boolean_t wire
+ };
+ /* END_THREAD_WIRE */
+ 
+-/* START_EXCEPTION_STATE_STATUS: the handler gets no state rather than the server ending */
+-kern_return_t thread_getstatus_to_user(thread_t thread, int flavor, thread_state_t tstate, mach_msg_type_number_t* count) {
+-	*count = 0;
+-	dtape_stub("no thread state for exception handlers");
+-	return KERN_NOT_SUPPORTED;
+-};
+-
+-kern_return_t thread_setstatus_from_user(thread_t thread, int flavor, thread_state_t tstate, mach_msg_type_number_t count) {
+-	dtape_stub("no thread state for exception handlers");
+-	return KERN_NOT_SUPPORTED;
+-};
+-/* END_EXCEPTION_STATE_STATUS */
+-
+ boolean_t thread_should_abort(thread_t thread) {
+ 	dtape_stub();
+ 	return FALSE;
+@@ -1736,17 +1718,32 @@ void thread_release(thread_t xthread) {
+ 	}
+ };
+ 
++/* START_THREAD_WAIT */
++// Whether the caller has to give up a wait for another thread: it is dying, or it is being suspended itself. Then the
++// other thread may be waiting for the caller, whose suspend handler cannot finish before the caller's call does
++// (XNU needs no such rule: a thread blocked in the kernel counts as stopped there).
++static bool dtape_thread_wait_must_end(thread_t self) {
++	return !self->active || self->suspend_count > 0;
++}
++
++/* contract:
++ *   in:  xthread - held by the caller
++ *   out: returns when the target has parked or died, or dtape_thread_wait_must_end()
++ */
+ void thread_wait(thread_t xthread, boolean_t until_not_runnable) {
+ 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
+-	dtape_mutex_lock(&thread->suspension_mutex);
+-	/* START_THREAD_WAIT_TERMINATED */
+-	// a thread that died never parks (see dtape_thread_end_suspend_waits)
+-	while (!thread->waiting_suspended && thread->xnu_thread.active) {
+-		dtape_condvar_wait(&thread->suspension_condvar, &thread->suspension_mutex);
++	bool done = false;
++	while (!done) {
++		// armed before the conditions are read: death is announced from outside the worker and must not slip in between
++		assert_wait((event_t)&thread->user_states, THREAD_ABORTSAFE);
++		done = thread->waiting_suspended || !thread->xnu_thread.active || dtape_thread_wait_must_end(current_thread());
++		if (done) {
++			clear_wait(current_thread(), THREAD_AWAKENED);
++		}
++		thread_block(THREAD_CONTINUE_NULL);
+ 	}
+-	/* END_THREAD_WAIT_TERMINATED */
+-	dtape_mutex_unlock(&thread->suspension_mutex);
+ };
++/* END_THREAD_WAIT */
+ 
+ // ignore the lock timeout
+ #define LockTimeOutUsec UINT32_MAX
+@@ -2323,6 +2320,90 @@ thread_start(
+ 	thread->started = TRUE;
+ }
+ 
++/* START_THREAD_STATE_REMOTE */
++// Registers of another thread, the way XNU does it in thread_get_state_internal(): hold, wait for it to stop, access,
++// release. Here "stopped" means it has handed its registers to the server: the suspend handler does that, and so does
++// signal processing. thread_get_state()/thread_set_state() themselves stay the accessors for the current thread.
++
++// a target that cannot answer the suspend signal must not hang its caller
++#define DTAPE_THREAD_STATE_TIMEOUT_MS 5000
++
++// at the interrupt_exit park the registers were already written back to the client, so they can only be read
++static bool dtape_thread_state_accessible(dtape_thread_t* thread, bool write) {
++	dtape_thread_user_state_t* user_state = LIST_FIRST(&thread->user_states);
++	return user_state->live || (!write && thread->parked_at_exit && user_state->reported);
++}
++
++/* contract:
++ *   in:  xthread - a thread other than the current one, referenced by the caller; write - its registers will be changed
++ *   out: KERN_SUCCESS: the top of user_states holds its registers; *held: the caller has to thread_release() it.
++ *        KERN_TERMINATED: the target is gone. KERN_ABORTED: no report in time, the registers cannot be changed now,
++ *        or the caller is interrupted or suspended. On failure the target is not held.
++ */
++static kern_return_t dtape_thread_stop_for_state(thread_t xthread, bool write, bool* held) {
++	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
++	thread_t self = current_thread();
++	kern_return_t result = KERN_SUCCESS;
++	bool holding = false;
++	bool done = false;
++	uint64_t deadline;
++
++	*held = false;
++
++	if (xthread->task == kernel_task) {
++		return KERN_INVALID_ARGUMENT;
++	}
++
++	clock_interval_to_deadline(DTAPE_THREAD_STATE_TIMEOUT_MS, NSEC_PER_MSEC, &deadline);
++	while (!done) {
++		// armed before the conditions are read, as in thread_wait()
++		assert_wait_deadline((event_t)&thread->user_states, THREAD_ABORTSAFE, deadline);
++		done = true;
++		if (!thread->xnu_thread.active) {
++			result = KERN_TERMINATED;
++		} else if (dtape_thread_state_accessible(thread, write)) {
++			// if it has reported already and not run since, no signal is needed
++			result = KERN_SUCCESS;
++		} else if (dtape_thread_wait_must_end(self) || (write && thread->parked_at_exit)) {
++			result = KERN_ABORTED;
++		} else {
++			done = false;
++			// A handler of an earlier suspend that is still on its way out would only park at its interrupt_exit,
++			// where a change can no longer reach it: let it finish, then signal anew.
++			bool leaving = write && xthread->suspend_count == 0 && thread->suspend_signal_inflight;
++			if (!holding && !leaving) {
++				bool first = xthread->suspend_count == 0;
++				thread_hold(xthread);
++				holding = true;
++				// the signal could not be sent, so nothing would ever report
++				if (first && !thread->suspend_signal_inflight) {
++					result = KERN_TERMINATED;
++					done = true;
++				}
++			}
++		}
++		if (done) {
++			clear_wait(self, THREAD_AWAKENED);
++		}
++
++		wait_result_t wait_result = thread_block(THREAD_CONTINUE_NULL);
++		// timed out or interrupted
++		if (!done && wait_result != THREAD_AWAKENED) {
++			if (wait_result == THREAD_TIMED_OUT) {
++				dtape_log_warning("thread %llu did not report its state in time", xthread->thread_id);
++			}
++			result = KERN_ABORTED;
++			done = true;
++		}
++	}
++
++	if (holding && result != KERN_SUCCESS) {
++		thread_release(xthread);
++	}
++	*held = holding && result == KERN_SUCCESS;
++	return result;
++}
++
+ kern_return_t
+ thread_get_state_to_user(
+ 	thread_t                thread,
+@@ -2330,8 +2411,69 @@ thread_get_state_to_user(
+ 	thread_state_t                  state,                  /* pointer to OUT array */
+ 	mach_msg_type_number_t  *state_count)   /*IN/OUT*/
+ {
+-	return thread_get_state_internal(thread, flavor, state, state_count, TRUE);
++	bool held = false;
++
++	if (thread == THREAD_NULL) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	if (thread != current_thread()) {
++		kern_return_t result = dtape_thread_stop_for_state(thread, false, &held);
++		if (result != KERN_SUCCESS) {
++			return result;
++		}
++	}
++
++	kern_return_t result = thread_get_state_internal(thread, flavor, state, state_count, TRUE);
++	if (held) {
++		thread_release(thread);
++	}
++	return result;
++}
++
++kern_return_t thread_set_state_from_user(thread_t thread, int flavor, thread_state_t state, mach_msg_type_number_t state_count) {
++	bool held = false;
++
++	if (thread == THREAD_NULL) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	if (thread != current_thread()) {
++		kern_return_t result = dtape_thread_stop_for_state(thread, true, &held);
++		if (result != KERN_SUCCESS) {
++			return result;
++		}
++	}
++
++	kern_return_t result = thread_set_state(thread, flavor, state, state_count);
++	if (held) {
++		thread_release(thread);
++	}
++	return result;
++}
++
++// act_*: the same for another thread only, as in XNU
++kern_return_t act_get_state_to_user(thread_t thread, int flavor, thread_state_t state, mach_msg_type_number_t* count) {
++	if (thread == current_thread()) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	return thread_get_state_to_user(thread, flavor, state, count);
++}
++
++kern_return_t act_set_state_from_user(thread_t thread, int flavor, thread_state_t state, mach_msg_type_number_t count) {
++	if (thread == current_thread()) {
++		return KERN_INVALID_ARGUMENT;
++	}
++	return thread_set_state_from_user(thread, flavor, state, count);
++}
++
++// used for exception behaviors that carry the thread state
++kern_return_t thread_getstatus_to_user(thread_t thread, int flavor, thread_state_t tstate, mach_msg_type_number_t* count) {
++	return thread_get_state_to_user(thread, flavor, tstate, count);
++}
++
++kern_return_t thread_setstatus_from_user(thread_t thread, int flavor, thread_state_t tstate, mach_msg_type_number_t count) {
++	return thread_set_state_from_user(thread, flavor, tstate, count);
+ }
++/* END_THREAD_STATE_REMOTE */
+ 
+ kern_return_t
+ thread_suspend(thread_t thread)
