@@ -279,14 +279,21 @@ run_list 'ok-probe 10' FAKE_IMAGES_RC=1
 [ "$rc" = 2 ] && [ ! -f "$T/launched" ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT FAIL not run: guest images are stale" ]; ck stale-images $?
 
 # the run lock is taken unless the caller says it holds it (lockf is the host command of FreeBSD)
+# held until free_lock, and not for a number of seconds: on a busy host the run under test may take longer than that
+hold_lock() {
+	rm -f "$T/lock.held" "$T/lock.free"
+	lockf -k "$T/bd/.darling-run.lock" sh -c ': >"$1/lock.held"; while [ -d "$1" ] && [ ! -e "$1/lock.free" ]; do sleep 0.2; done' hold "$T" &
+	while [ ! -e "$T/lock.held" ] && kill -0 $! 2>/dev/null; do sleep 0.1; done
+	[ -e "$T/lock.held" ]; ck lock-holder-starts $?
+}
+free_lock() { : >"$T/lock.free"; wait; }
 if command -v lockf >/dev/null 2>&1; then
-	lockf -k "$T/bd/.darling-run.lock" sleep 6 &
-	sleep 1
+	hold_lock
 	run_list 'ok-probe 10' DARLING_LOCK_HELD= PROBE_LOCK_WAIT=1
 	[ "$rc" = 2 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT FAIL not run: another run holds the lock" ]; ck lock-busy $?
 	run_list 'ok-probe 10'
 	[ "$rc" = 0 ]; ck lock-held-by-the-caller $?
-	wait
+	free_lock
 fi
 
 # one probe alone: it takes the same lock, and leaves it to a caller that says it holds it
@@ -326,13 +333,12 @@ EOT
 run_one handled-fault-probe FAKE_SERVER=1
 [ "$rc" = 0 ] && has "$T/out" "PROBE-OK handled-fault: all cases"; ck one-probe-waits-past-a-fault-report $?
 if command -v lockf >/dev/null 2>&1; then
-	lockf -k "$T/bd/.darling-run.lock" sleep 8 &
-	sleep 1
+	hold_lock
 	run_one linked-probe DARLING_LOCK_HELD= PROBE_LOCK_WAIT=1
 	[ "$rc" = 2 ] && [ ! -f "$T/launched" ] && has "$T/out" "PROBE-FAIL linked-probe not run: another run holds the lock"; ck one-lock-busy $?
 	run_one linked-probe PROBE_LOCK_WAIT=1
 	[ "$rc" = 0 ]; ck one-lock-held-by-the-caller $?
-	wait
+	free_lock
 fi
 
 # the gate step, with the gate's own gate_probe
