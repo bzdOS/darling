@@ -42,13 +42,26 @@ INPUTS=$(sh "$IMAGES" --inputs "$IMAGE") || { echo "$INPUTS"; exit 1; }
 python3 "${DS}/scripts/generate-rpc-wrappers.py" "${DRPC}/include/darlingserver/rpc.h" \
   "${DRPC}/internal-include/darlingserver/rpc.internal.h" "${DRPC}/src/rpc.c" '"../include/darlingserver/rpc.h"' || exit 1
 
-rm -rf "${MLDR_TMP_BUILD}" && mkdir -p "${MLDR_TMP_BUILD}" && cd "${MLDR_TMP_BUILD}"
+# one command a line: in an && list set -e lets a failed mkdir through, and the build would run where it stands
+rm -rf "${MLDR_TMP_BUILD}"
+mkdir -p "${MLDR_TMP_BUILD}"
+# START_MLDR_SCRATCH
+# removed after a successful build; after a failed one it is what there is to read
+trap '_rc=$?
+if [ "$_rc" -eq 0 ]; then
+	rm -rf "$MLDR_TMP_BUILD" || echo "build-mldr-only: could not remove $MLDR_TMP_BUILD" >&2
+else
+	echo "build-mldr-only: failed (rc=$_rc), build directory kept: $MLDR_TMP_BUILD" >&2
+fi' EXIT
+# END_MLDR_SCRATCH
+cd "${MLDR_TMP_BUILD}"
 
 cat > CMakeLists.txt << MLDR_EOF
 cmake_minimum_required(VERSION 3.13)
 project(mldr_real C)
 
-set(CMAKE_C_FLAGS "\${CMAKE_C_FLAGS} -std=gnu11 -ggdb -O2")
+# a call to an undeclared function returns int to the compiler: a returned pointer would lose its upper half
+set(CMAKE_C_FLAGS "\${CMAKE_C_FLAGS} -std=gnu11 -ggdb -O2 -Werror=implicit-function-declaration")
 
 set(SRC  ${SRC})
 set(DS   ${DS})

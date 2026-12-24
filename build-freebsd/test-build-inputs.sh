@@ -2,17 +2,18 @@
 # START_AI_HEADER
 # MODULE: build-freebsd/test-build-inputs.sh
 # PURPOSE: a failing step makes build-all.sh red and names itself; an image of the stage list is built again when an
-#          input of it changed and only then.
+#          input of it changed and only then; a build script removes the temporary directory it made.
 # INTENT: throwaway trees with stand-in steps and tools; nothing of this tree, of a build tree or of an overlay is
 #         written.
-# DEPENDENCIES: build-all.sh, framework-rebuild-guard.sh, parallel-compile.sh, guest-images.sh, python3, md5.
+# DEPENDENCIES: build-all.sh, framework-rebuild-guard.sh, parallel-compile.sh, guest-images.sh, build-mldr-only.sh,
+#               install-under-canon-lock.sh, build-crash-probe.sh, python3, md5.
 # PUBLIC_API: sh build-freebsd/test-build-inputs.sh
 # END_AI_HEADER
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/build-inputs.XXXXXX") || exit 1
 trap 'rm -rf "$T"' EXIT
-unset DARLING_LOWER_OVERLAY CHROME_APP FRAMEWORK_LIST FRAMEWORK_MD5 FRAMEWORK_LOG FRAMEWORK_BUILD_MD5 JOBS
+unset DARLING_LOWER_OVERLAY DARLING_BUILD_DIR CHROME_APP FRAMEWORK_LIST FRAMEWORK_MD5 FRAMEWORK_LOG FRAMEWORK_BUILD_MD5 JOBS
 fails=0
 OUT=""
 RC=0
@@ -163,6 +164,51 @@ covered "$C/src/inc/x.h"
 covered "$C/src/inc/x.h" "$C/src/other/y.h"
 [ "$RC" != 0 ] && has "reads other/y.h" || bad "a header the row does not name is accepted, rc=$RC"
 # END_TEST_COVERAGE
+
+# START_TEST_SCRATCH_DIRS
+# Contract: the temporary directory a build script makes is gone after success; after a failure it stays and the
+# script says where it is.
+S=$T/scratch
+mkdir -p "$S/src/build-freebsd" "$S/src/tests" "$S/bin" "$S/overlay/usr/lib" "$S/build"
+cp "$HERE/build-mldr-only.sh" "$HERE/install-under-canon-lock.sh" "$S/src/build-freebsd/"
+echo 'exit 0' >"$S/src/build-freebsd/guest-images.sh"
+# build-crash-probe.sh sets its own PATH: the stand-in tools go in front of it
+sed "s|^PATH=\"|PATH=\"$S/bin:|" "$HERE/build-crash-probe.sh" >"$S/src/build-freebsd/build-crash-probe.sh"
+grep -qF "PATH=\"$S/bin:" "$S/src/build-freebsd/build-crash-probe.sh" || bad "build-crash-probe.sh: no PATH line"
+: >"$S/overlay/usr/lib/libSystem.B.dylib"
+for t in python3 cmake tar; do tool "$S/bin/$t" 'exit 0'; done
+tool "$S/bin/sysctl" 'echo 1'
+tool "$S/bin/make" '[ -z "${FAIL_STEP:-}" ] || exit 3; : >mldr'
+for t in clang ld64.lld; do
+	tool "$S/bin/$t" '[ -z "${FAIL_STEP:-}" ] || exit 3
+while [ $# -gt 1 ]; do [ "$1" != -o ] || : >"$2"; shift; done'
+done
+scratch_run() { # <script> <FAIL_STEP> [VAR=value ...]
+	rm -rf "$S/tmp"
+	mkdir -p "$S/tmp"
+	_script=$1 _fail=$2
+	shift 2
+	OUT=$(cd "$S" && env "$@" PATH="$S/bin:$PATH" TMPDIR="$S/tmp" FAIL_STEP="$_fail" DARLING_SRC_DIR="$S/src" \
+		DARLING_OVERLAY="$S/overlay" sh "$S/src/build-freebsd/$_script" 2>&1 </dev/null)
+	RC=$?
+}
+for s in build-mldr-only.sh build-crash-probe.sh; do
+	case $s in
+	build-mldr-only.sh) set -- DARLING_BUILD_DIR="$S/build" DARLING_INSTALLED_LIBEXEC="$S/installed" \
+		INSTALL_CANON_LOCK="$S/install.lock" ;;
+	*) set -- ;;
+	esac
+	scratch_run "$s" "" "$@"
+	[ "$RC" = 0 ] || bad "$s with stand-in tools, rc=$RC"
+	[ -z "$(ls "$S/tmp")" ] || bad "$s: its temporary directory is left after success"
+	scratch_run "$s" yes "$@"
+	[ "$RC" = 3 ] || bad "$s with a failing tool, rc=$RC, expected 3"
+	kept=$(ls "$S/tmp")
+	[ -n "$kept" ] && has "kept: $S/tmp/$kept" || bad "$s fails: its directory is not kept and named"
+	[ "$s" != build-mldr-only.sh ] || grep -qF -- -Werror=implicit-function-declaration "$S/tmp/$kept/CMakeLists.txt" ||
+		bad "$s: a call to an undeclared function is not an error"
+done
+# END_TEST_SCRATCH_DIRS
 
 OUT=""
 [ "$fails" = 0 ] || { echo "BUILD-INPUTS FAIL checks=$fails"; exit 1; }

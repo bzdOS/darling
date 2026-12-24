@@ -20,7 +20,8 @@
 # Environment:
 #   DARLING_SRC_DIR   — root of this repository (default: this script/..)
 #   DARLING_OVERLAY   — overlay holding usr/lib/libSystem.B.dylib (required)
-#   DARLING_BUILD_DIR — scratch dir for the .o and the staged link inputs
+#   DARLING_BUILD_DIR — scratch dir for the .o and the staged link inputs (default: a
+#                       temporary one, removed after a successful build)
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -29,7 +30,21 @@ OVERLAY="${DARLING_OVERLAY:?set DARLING_OVERLAY to your overlay dir}"
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
 export PATH
 
-OBJDIR="${DARLING_BUILD_DIR:-$(mktemp -d)}/crash-probe"
+# START_CRASH_PROBE_SCRATCH
+# a directory made here is removed after a successful build and kept, by name, after a failed one
+if [ -n "${DARLING_BUILD_DIR:-}" ]; then
+	OBJDIR="${DARLING_BUILD_DIR}/crash-probe"
+else
+	SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/crash-probe.XXXXXX")
+	trap '_rc=$?
+	if [ "$_rc" -eq 0 ]; then
+		rm -rf "$SCRATCH" || echo "build-crash-probe: could not remove $SCRATCH" >&2
+	else
+		echo "build-crash-probe: failed (rc=$_rc), scratch directory kept: $SCRATCH" >&2
+	fi' EXIT
+	OBJDIR="${SCRATCH}/crash-probe"
+fi
+# END_CRASH_PROBE_SCRATCH
 STAGED="${OBJDIR}/staged-overlay"
 mkdir -p "${OBJDIR}" "${STAGED}/usr/lib" "${STAGED}/usr/lib/system"
 
