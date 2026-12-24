@@ -71,7 +71,18 @@ struct elf_calls
 	int (*dserver_get_process_lifetime_pipe)(void);
 	int (*dserver_process_lifetime_pipe_refresh)(void);
 	void (*dserver_close_process_lifetime_pipe)(int fd);
+
+	// signals delivered to the calling thread: (server requests << 32) | guest signals.
+	// appended last: a libsystem_kernel that calls it needs a loader that sets it
+	uint64_t (*signal_counts)(void);
 };
+
+/* A call began at signal_counts() == start, was last entered at last and ended early at now.
+ * True if the server stopping the thread is all that happened: no signal of the guest. */
+static inline int elfcalls_cut_short_by_server(uint64_t start, uint64_t last, uint64_t now)
+{
+	return (uint32_t)now == (uint32_t)start && (uint32_t)(now >> 32) != (uint32_t)(last >> 32);
+}
 
 #endif
 

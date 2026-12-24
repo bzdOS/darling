@@ -52,6 +52,15 @@ void setup_macos_syscall_trap(void);
 int mldr_setup_thread_signal_stack(void);
 
 /*
+ * purpose:   Count a signal about to reach a guest handler on the calling thread, the server's
+ *            stop and call requests (from_server) apart from the guest's own signals.
+ */
+void mldr_count_signal(int from_server);
+
+/* elfcalls signal_counts: (server requests << 32) | guest signals of the calling thread. */
+MLDR_GUEST_ENTRY uint64_t mldr_signal_counts(void);
+
+/*
  * purpose:   Deliver a signal to a guest handler the way a kernel does, with no
  *            mldr frame live under it. A signal taken on mldr's own signal stack
  *            is finished with sigreturn(2) first: the interrupted context, data and

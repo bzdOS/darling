@@ -157,6 +157,13 @@ MLDR_GUEST_ENTRY static int __dserver_process_lifetime_pipe_refresh() {
 	return pipe[0];
 }
 
+#ifndef DARLING_FREEBSD
+/* Linux restarts the calls a stop signal ends by itself: no counts, nothing repeated */
+MLDR_GUEST_ENTRY static uint64_t no_signal_counts(void) {
+	return 0;
+}
+#endif
+
 void elfcalls_make(struct elf_calls* calls)
 {
 	calls->dlopen = dlopen_simple;
@@ -199,4 +206,10 @@ void elfcalls_make(struct elf_calls* calls)
 	calls->dserver_get_process_lifetime_pipe = __dserver_get_process_lifetime_pipe;
 	calls->dserver_process_lifetime_pipe_refresh = __dserver_process_lifetime_pipe_refresh;
 	calls->dserver_close_process_lifetime_pipe = __mldr_close_process_lifetime_pipe;
+
+#ifdef DARLING_FREEBSD
+	calls->signal_counts = mldr_signal_counts;
+#else
+	calls->signal_counts = no_signal_counts;
+#endif
 }

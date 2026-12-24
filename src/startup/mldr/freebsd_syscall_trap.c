@@ -143,6 +143,8 @@
 #include "trap_log.h"            /* exit-caller logging slice — write(2) markers */
 #include "elfcalls/dthreads.h"    /* dthread stack list for the FATAL anon-owner line */
 #include "crash_dump.h"           /* guarded reads for the diagnostics of the trap and of the crash handler */
+#include "elfcalls/elfcalls.h"    /* elfcalls_cut_short_by_server */
+#include <poll.h>                 /* mldr_finish_connect */
 #include <darlingserver/rpc.h>
 
 /* exit-caller logging slice: gate captured ONCE at trap setup (single
@@ -398,6 +400,8 @@ struct mldr_sigstk_hdr {
     uintptr_t g_sp;            /* guest altstack (Linux sigaltstack semantics) */
     size_t    g_size;
     int       g_flags;         /* Linux SS_* flags; LINUX_SS_DISABLE when unset */
+    volatile uint32_t sig_guest;   /* signals of the guest delivered to this thread */
+    volatile uint32_t sig_server;  /* the server's stop and call requests delivered to it */
 };
 
 static struct mldr_sigstk_hdr *
@@ -410,6 +414,35 @@ mldr_cur_hdr(void)
         (struct mldr_sigstk_hdr *)((char *)cur.ss_sp - MLDR_SIGSTK_PAGE);
     return h->magic == MLDR_SIGSTK_MAGIC ? h : NULL;
 }
+
+/* START_MLDR_SIGNAL_COUNTS */
+void
+mldr_count_signal(int from_server)
+{
+    struct mldr_sigstk_hdr *h = mldr_cur_hdr();
+
+    if (h == NULL)
+        return;
+    if (from_server)
+        h->sig_server++;
+    else
+        h->sig_guest++;
+}
+
+static uint64_t
+mldr_counts_of(const struct mldr_sigstk_hdr *h)
+{
+    return ((uint64_t)h->sig_server << 32) | h->sig_guest;
+}
+
+MLDR_GUEST_ENTRY uint64_t
+mldr_signal_counts(void)
+{
+    const struct mldr_sigstk_hdr *h = mldr_cur_hdr();
+
+    return h == NULL ? 0 : mldr_counts_of(h);
+}
+/* END_MLDR_SIGNAL_COUNTS */
 
 /* START_ALTSTACK_UCTX_CHAIN_FWD */
 /* Contract: declared here because the SIGILL diagnostic below runs before the
@@ -1757,7 +1790,7 @@ mldr_macos_sigprocmask(mcontext_t *mc, int how, const uint32_t *mac_set, uint32_
  * sideEffects: performs the requested kernel operation
  */
 static long
-dispatch_macos_bsd_syscall(unsigned int macos_nr,
+dispatch_macos_bsd_syscall_once(unsigned int macos_nr,
                            long a1, long a2, long a3,
                            long a4, long a5, long a6, mcontext_t *mc)
 {
@@ -5395,6 +5428,305 @@ mldr_linux_fcntl(long fd, long cmd, long arg, mcontext_t *mc)
     }
 }
 
+/* START_MLDR_SYSCALL_RESTART */
+/* The server stops a thread with a host signal (thread_suspend, task_suspend, reading or writing
+ * its registers), and XNU does not disturb the wait of a thread it stops. Both handlers carry
+ * SA_RESTART, but FreeBSD still ends poll, select, kevent, nanosleep, _umtx_op, sigsuspend and
+ * connect with EINTR. Such a call is entered again here, with what is left of its time. A call
+ * that a signal of the guest interrupted ends as before. */
+enum mldr_wait_time { MLDR_TIME_NONE, MLDR_TIME_MS, MLDR_TIME_SPEC, MLDR_TIME_VAL, MLDR_TIME_DARWIN };
+
+struct mldr_wait {
+    enum mldr_wait_time form;   /* how the call names its timeout */
+    int arg;                    /* the argument that holds it */
+    int is_close;
+    int is_connect;
+    int fails_on_signal;        /* BSD never restarts it after a handler of the guest */
+    int64_t total_ns;
+    struct timespec began;
+    union { struct timespec ts; struct timeval tv; } left;
+};
+
+typedef long (*mldr_call_fn)(unsigned int, long, long, long, long, long, long, mcontext_t *);
+
+#define MLDR_NS_PER_SEC   1000000000LL
+
+static void
+mldr_wait_timed(struct mldr_wait *w, enum mldr_wait_time form, int arg)
+{
+    w->form = form;
+    w->arg = arg;
+}
+
+/* Called before the first entry: the timeout is read while it is still the caller's. */
+static void
+mldr_wait_begin(struct mldr_wait *w, const long *a)
+{
+    if (w->form == MLDR_TIME_MS) {
+        w->total_ns = (int64_t)(int)a[w->arg] * 1000000;
+        if (w->total_ns <= 0)
+            w->form = MLDR_TIME_NONE;
+    } else if (w->form != MLDR_TIME_NONE) {
+        const long *p = (const long *)a[w->arg];
+        long sec, frac;
+
+        if (p == NULL || !mldr_readable8(p) || !mldr_readable8(p + 1)) {
+            w->form = MLDR_TIME_NONE;
+        } else {
+            sec = p[0];
+            frac = w->form == MLDR_TIME_DARWIN ? (long)(int32_t)p[1] : p[1];
+            /* a negative value is refused before any sleep; past 30 years is for ever */
+            if (sec < 0 || frac < 0 || sec >= MLDR_NS_PER_SEC || frac >= MLDR_NS_PER_SEC * 1000)
+                w->form = MLDR_TIME_NONE;
+            else
+                w->total_ns = sec * MLDR_NS_PER_SEC + (w->form == MLDR_TIME_SPEC ? frac : frac * 1000);
+        }
+    }
+    if (w->form != MLDR_TIME_NONE)
+        clock_gettime(CLOCK_MONOTONIC, &w->began);
+}
+
+static int64_t
+mldr_ns_since(const struct timespec *then)
+{
+    struct timespec now;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (now.tv_sec - then->tv_sec) * MLDR_NS_PER_SEC + (now.tv_nsec - then->tv_nsec);
+}
+
+/* Point the timeout argument at what is left, rounded up. */
+static void
+mldr_wait_put_left(struct mldr_wait *w, long *a)
+{
+    int64_t left;
+
+    if (w->form == MLDR_TIME_NONE)
+        return;
+    left = w->total_ns - mldr_ns_since(&w->began);
+    if (left < 0)
+        left = 0;
+    if (w->form == MLDR_TIME_MS) {
+        a[w->arg] = (long)((left + 999999) / 1000000);
+    } else if (w->form == MLDR_TIME_SPEC) {
+        w->left.ts.tv_sec = left / MLDR_NS_PER_SEC;
+        w->left.ts.tv_nsec = left % MLDR_NS_PER_SEC;
+        a[w->arg] = (long)&w->left.ts;
+    } else {
+        left = (left + 999) / 1000;
+        w->left.tv.tv_sec = left / 1000000;
+        w->left.tv.tv_usec = left % 1000000;
+        a[w->arg] = (long)&w->left.tv;
+    }
+}
+
+/* connect() goes on by itself once interrupted, and a second one would only answer EALREADY. */
+static long
+mldr_finish_connect(int fd)
+{
+    struct pollfd p = { .fd = fd, .events = POLLOUT };
+    int err = 0;
+    socklen_t len = sizeof(err);
+    long r = freebsd_raw_syscall(SYS_poll, (long)&p, 1, -1 /* no limit */, 0, 0, 0);
+
+    if (r < 0)
+        return r;
+    r = freebsd_raw_syscall(SYS_getsockopt, fd, SOL_SOCKET, SO_ERROR, (long)&err, (long)&len, 0);
+    return r < 0 ? r : -(long)err;
+}
+
+/*
+ * purpose:  run one guest system call so that stopping the thread does not show in its result.
+ * input:    once - the dispatcher; a - the guest's arguments; w - what the call is; h - counters.
+ * output:   what the dispatcher returns (host errno).
+ * A guest signal between the last check and the entry of a repeated call is handled but does not
+ * end the sleep, as with one that lands just before the guest's first entry.
+ */
+static long
+mldr_call_through_stops(mldr_call_fn once, unsigned int nr, long *a, mcontext_t *mc,
+                        const struct mldr_sigstk_hdr *h, struct mldr_wait *w)
+{
+    uint64_t start, last, now;
+    int connecting = 0;
+    long r;
+
+    mldr_wait_begin(w, a);
+    start = last = mldr_counts_of(h);
+    r = once(nr, a[0], a[1], a[2], a[3], a[4], a[5], mc);
+    while (r == -EINTR) {
+        now = mldr_counts_of(h);
+        if (!elfcalls_cut_short_by_server(start, last, now))
+            break;
+        last = now;
+        if (w->is_close)
+            return 0; /* the descriptor is gone already */
+        if (w->is_connect || connecting) {
+            connecting = 1;
+            r = mldr_finish_connect((int)a[0]);
+            continue;
+        }
+        mldr_wait_put_left(w, a);
+        if (w->fails_on_signal && (uint32_t)mldr_counts_of(h) != (uint32_t)start)
+            return -EINTR;
+        r = once(nr, a[0], a[1], a[2], a[3], a[4], a[5], mc);
+    }
+    return r;
+}
+
+/* Fill w for a Linux call. 0 for a call that needs none of this, which then costs nothing extra:
+ * it never sleeps, or it is one of the reads and writes FreeBSD restarts itself under SA_RESTART,
+ * on the path of every server call. A call not named here is taken to need it. */
+static int
+mldr_linux_wait_of(unsigned int nr, const long *a, struct mldr_wait *w)
+{
+    switch (nr) {
+    case LINUX_SYS_clock_gettime:
+    case LINUX_SYS_gettimeofday:
+    case LINUX_SYS_getpid:
+    case LINUX_SYS_getppid:
+    case LINUX_SYS_gettid:
+    case LINUX_SYS_mmap:
+    case LINUX_SYS_munmap:
+    case LINUX_SYS_mprotect:
+    case LINUX_SYS_lseek:
+    case LINUX_SYS_sched_yield:
+    case LINUX_SYS_read:
+    case LINUX_SYS_write:
+    case LINUX_SYS_readv:
+    case LINUX_SYS_writev:
+    case LINUX_SYS_pread64:
+    case LINUX_SYS_pwrite64:
+    case LINUX_SYS_sendmsg:
+    case LINUX_SYS_recvmsg:
+    case LINUX_SYS_sendto:
+    case LINUX_SYS_recvfrom:
+        return 0;
+    case LINUX_SYS_close:
+        w->is_close = 1;
+        break;
+    case LINUX_SYS_connect:
+        w->is_connect = 1;
+        break;
+    case LINUX_SYS_poll:
+        mldr_wait_timed(w, MLDR_TIME_MS, 2);
+        w->fails_on_signal = 1;
+        break;
+    case LINUX_SYS_epoll_wait:
+        mldr_wait_timed(w, MLDR_TIME_MS, 3);
+        w->fails_on_signal = 1;
+        break;
+    case LINUX_SYS_select:
+        mldr_wait_timed(w, MLDR_TIME_VAL, 4);
+        w->fails_on_signal = 1;
+        break;
+    case LINUX_SYS_pselect6:
+        mldr_wait_timed(w, MLDR_TIME_SPEC, 4);
+        w->fails_on_signal = 1;
+        break;
+    case LINUX_SYS_ppoll:
+    case LINUX_SYS_rt_sigtimedwait:
+        mldr_wait_timed(w, MLDR_TIME_SPEC, 2);
+        w->fails_on_signal = 1;
+        break;
+    case LINUX_SYS_nanosleep:
+        mldr_wait_timed(w, MLDR_TIME_SPEC, 0);
+        w->fails_on_signal = 1;
+        break;
+    case LINUX_SYS_clock_nanosleep:
+        if ((a[1] & TIMER_ABSTIME) == 0)
+            mldr_wait_timed(w, MLDR_TIME_SPEC, 2);
+        w->fails_on_signal = 1;
+        break;
+    case LINUX_SYS_rt_sigsuspend:
+        w->fails_on_signal = 1;
+        break;
+    case LINUX_SYS_futex: {
+        /* FUTEX_WAIT counts from now, FUTEX_WAIT_BITSET names a point in time */
+        long op = a[1] & ~(mldr_futex_named("LINUX_FUTEX_PRIVATE_FLAG") |
+                           mldr_futex_named("LINUX_FUTEX_CLOCK_REALTIME"));
+
+        if (op == mldr_futex_named("LINUX_FUTEX_WAIT"))
+            mldr_wait_timed(w, MLDR_TIME_SPEC, 3);
+        break;
+    }
+    default:
+        break;
+    }
+    return 1;
+}
+
+static int
+mldr_macos_wait_of(unsigned int nr, struct mldr_wait *w)
+{
+    switch (nr) {
+    case MACOS_SYS_exit:
+    case MACOS_SYS_fork:
+    case MACOS_SYS_getpid:
+    case MACOS_SYS_getppid:
+    case MACOS_SYS_mmap:
+    case MACOS_SYS_munmap:
+    case MACOS_SYS_mprotect:
+    case MACOS_SYS_lseek:
+    case MACOS_SYS_gettimeofday:
+    case MACOS_SYS_sigprocmask:
+    case MACOS_SYS_read:
+    case MACOS_SYS_write:
+    case MACOS_SYS_readv:
+    case MACOS_SYS_writev:
+    case MACOS_SYS_send:
+    case MACOS_SYS_recv:
+    case MACOS_SYS_sendto:
+        return 0;
+    case MACOS_SYS_close:
+        w->is_close = 1;
+        break;
+    case MACOS_SYS_connect:
+        w->is_connect = 1;
+        break;
+    case MACOS_SYS_select:
+        mldr_wait_timed(w, MLDR_TIME_DARWIN, 4);
+        w->fails_on_signal = 1;
+        break;
+    default:
+        break;
+    }
+    return 1;
+}
+
+static long
+dispatch_macos_bsd_syscall(unsigned int macos_nr,
+                           long a1, long a2, long a3,
+                           long a4, long a5, long a6, mcontext_t *mc)
+{
+    struct mldr_wait w = { .form = MLDR_TIME_NONE };
+    long a[6] = { a1, a2, a3, a4, a5, a6 };
+    const struct mldr_sigstk_hdr *h = NULL;
+
+    if (mldr_macos_wait_of(macos_nr, &w))
+        h = mldr_cur_hdr();
+    if (h == NULL)
+        return dispatch_macos_bsd_syscall_once(macos_nr, a1, a2, a3, a4, a5, a6, mc);
+    return mldr_call_through_stops(dispatch_macos_bsd_syscall_once, macos_nr, a, mc, h, &w);
+}
+
+static long
+mldr_linux_syscall(unsigned int linux_nr,
+                   long a1, long a2, long a3,
+                   long a4, long a5, long a6,
+                   mcontext_t *mc)
+{
+    struct mldr_wait w = { .form = MLDR_TIME_NONE };
+    long a[6] = { a1, a2, a3, a4, a5, a6 };
+    const struct mldr_sigstk_hdr *h = NULL;
+
+    if (mldr_linux_wait_of(linux_nr, a, &w))
+        h = mldr_cur_hdr();
+    if (h == NULL)
+        return dispatch_linux_syscall_host_errno(linux_nr, a1, a2, a3, a4, a5, a6, mc);
+    return mldr_call_through_stops(dispatch_linux_syscall_host_errno, linux_nr, a, mc, h, &w);
+}
+/* END_MLDR_SYSCALL_RESTART */
+
 /*
  * purpose:  Entry point for every raw Linux-ABI syscall of the guest. The cases above run FreeBSD syscalls and
  *           so produce FreeBSD errno values; the guest compares what it gets against Linux numbers, where
@@ -5409,7 +5741,7 @@ dispatch_linux_syscall(unsigned int linux_nr,
                        long a4, long a5, long a6,
                        mcontext_t *mc)
 {
-    long r = dispatch_linux_syscall_host_errno(linux_nr, a1, a2, a3, a4, a5, a6, mc);
+    long r = mldr_linux_syscall(linux_nr, a1, a2, a3, a4, a5, a6, mc);
 
     if (r < 0 && r > -4096)
         r = -(long)bsdos_errno_host_to_guest((int)-r);

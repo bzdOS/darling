@@ -657,6 +657,8 @@ sat_deliver_to_guest(int native_signo, siginfo_t *native_info,
             (unsigned long long)ent->wire.sa_flags,
             ent->valid ? 1 : 0);
     /* END_SIGDELIVERY_TRACE */
+    /* darlingserver alone sends these two: a sleeping call they end is entered again */
+    mldr_count_signal(native_signo == SAT_RT_FIRST || native_signo == SAT_RT_FIRST + 1);
     /* Never run the guest handler on mldr's signal stack, nor on top of its frames. */
     mldr_deliver_guest_signal(native_uctx,
                               (ent->wire.sa_flags & SAT_LINUX_SA_ONSTACK) != 0,
