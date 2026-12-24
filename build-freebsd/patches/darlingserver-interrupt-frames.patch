@@ -1,0 +1,323 @@
+--- a/internal-include/darlingserver/thread.hpp
++++ b/internal-include/darlingserver/thread.hpp
+@@ -151,6 +151,14 @@ namespace DarlingServer {
+ 			// thread_suspended was called by this handler: its interrupt_exit re-checks the suspend count
+ 			bool suspendHandlerSeen = false;
+ 			int signal = 0;
++			/* START_INTERRUPT_FRAME */
++			// an address in the handler's frame, the same in its interrupt_enter and its interrupt_exit; 0 if the client
++			// does not send one
++			uint64_t frame = 0;
++			// the enter handler of this level is done: only now does the client leave interrupt_enter and can it leave
++			// the handler
++			bool entered = false;
++			/* END_INTERRUPT_FRAME */
+ 		};
+ 		// START_INTERRUPT_LEVELS
+ 		// _interrupts[i] holds what the handler of level i+1 interrupted. All state of one interrupt lives in its record: a
+@@ -160,6 +168,10 @@ namespace DarlingServer {
+ 		// interrupted call is being finished inside a handler; its call and reply then belong to _interrupts[_runningLevel]
+ 		size_t _runningLevel = 0;
+ 		// END_INTERRUPT_LEVELS
++		/* START_ABANDONED_INTERRUPT_STATES */
++		// duct-taped user states of records dropped for left handler frames, not popped yet (see _openInterruptRecordLocked)
++		size_t _abandonedStates = 0;
++		/* END_ABANDONED_INTERRUPT_STATES */
+ 		std::queue<std::shared_ptr<Call>> _pendingInterrupts;
+ 		/* START_PENDING_PUSHED_REPLIES */
+ 		// interrupt_enter calls received and not yet active. The handler of the newest one already waits and can push
+@@ -224,6 +236,14 @@ namespace DarlingServer {
+ 		void _failRunningCall();
+ 		// exec: the signal handlers of the old image are gone, and with them every reply somebody of it waited for
+ 		void _forgetInterrupts();
++		// interrupt_enter: drop the records of the handler frames the stack has left, then push the record of the new one
++		void _openInterruptRecordLocked(uint64_t frame, uint64_t stackBase, uint64_t stackSize);
++		// interrupt_exit: make the record of `frame` the top one by dropping those above it; false if there is none
++		bool _unwindToInterruptLocked(uint64_t frame);
++		// drop the top record, whose handler will send no interrupt_exit; returns its suspendHandlerSeen
++		bool _dropInterruptRecordLocked();
++		// pop the duct-taped states of dropped records; only on the thread's own microthread, without _rwlock
++		void _dropAbandonedInterruptStates();
+ 
+ 		[[noreturn]]
+ 		void jumpToResume(const ucontext_t& context, void* stack, size_t stackSize);
+--- a/scripts/generate-rpc-wrappers.py
++++ b/scripts/generate-rpc-wrappers.py
+@@ -18,6 +18,9 @@ ALLOW_INTERRUPTIONS    = 1 << 7
+ PUSH_UNKNOWN_REPLIES   = 1 << 8
+ FRAME_TOKEN            = 1 << 9
+ PUSH_BEHIND_OWN_REPLY  = 1 << 10
++# the request may end before the body: a client built before the call had parameters is still served, with zeroes.
++# The body then follows the header and the frame token, so the token stays where such a client put it
++OPTIONAL_BODY          = 1 << 11
+ 
+ # NOTE: in Python 3.7+, we can rely on dictionaries having their items in insertion order.
+ #       unfortunately, we can't expect everyone building Darling to have Python 3.7+ installed.
+@@ -196,9 +199,18 @@ calls = [
+ 		('is_64_bit', 'bool'),
+ 	]),
+ 
+-	('interrupt_enter', [], [], PUSH_UNKNOWN_REPLIES | FRAME_TOKEN),
++	# frame: an address in the signal handler's frame, the same in its enter and its exit. A handler can leave by
++	# siglongjmp without an exit, so an exit closes the record of its own frame, not the newest one. stack_base and
++	# stack_size: the signal stack of the thread (size 0 if it has none), to see which frames an enter finds left
++	('interrupt_enter', [
++		('frame', 'uint64_t'),
++		('stack_base', 'uint64_t'),
++		('stack_size', 'uint64_t'),
++	], [], PUSH_UNKNOWN_REPLIES | FRAME_TOKEN | OPTIONAL_BODY),
+ 
+-	('interrupt_exit', [], [], PUSH_UNKNOWN_REPLIES | PUSH_BEHIND_OWN_REPLY),
++	('interrupt_exit', [
++		('frame', 'uint64_t'),
++	], [], PUSH_UNKNOWN_REPLIES | PUSH_BEHIND_OWN_REPLY | OPTIONAL_BODY),
+ 
+ 	('console_open', [], [
+ 		('console', '@fd'),
+@@ -1003,6 +1015,9 @@ for call in calls:
+ 	flags = call[3] if len(call) >= 4 else 0
+ 	camel_name = to_camel_case(call_name)
+ 	fd_count_in_reply = 0
++	optional_body = (flags & OPTIONAL_BODY) != 0
++	# where the frame token sits in a request, if the client sent one
++	token_offset = "sizeof(dserver_rpc_callhdr_t)" if optional_body else ("sizeof(dserver_rpc_call_" + call_name + "_t)")
+ 
+ 	internal_header.write(textwrap.indent(textwrap.dedent("""\
+ 		class Call::{1}: public Call, public std::enable_shared_from_this<Call::{1}> {{ \\
+@@ -1010,6 +1025,7 @@ for call in calls:
+ 		private: \\
+ 			{2}
+ 		public: \\
++			static constexpr size_t minimumRequestSize = {5}; \\
+ 			{1}(std::shared_ptr<Thread> thread, dserver_rpc_call_{0}_t* data, Message&& requestMessage): \\
+ 				Call(thread, requestMessage.address(), reinterpret_cast<dserver_rpc_callhdr_t*>(data)){3} \\
+ 				{4}
+@@ -1019,7 +1035,8 @@ for call in calls:
+ 			camel_name,
+ 			("dserver_call_" + call_name + "_t _body; \\") if len(call_parameters) > 0 else "\\",
+ 			"," if len(call_parameters) > 0 else "",
+-			"_body(data->body) \\" if len(call_parameters) > 0 else "\\"
++			("_body{} \\" if optional_body else "_body(data->body) \\") if len(call_parameters) > 0 else "\\",
++			"sizeof(dserver_rpc_callhdr_t)" if optional_body else ("sizeof(dserver_rpc_call_" + call_name + "_t)")
+ 		)
+ 	)
+ 
+@@ -1034,17 +1051,24 @@ for call in calls:
+ 	if (flags & FRAME_TOKEN) != 0:
+ 		# a guest built before the token sends none: it is served as before, and the log says so once
+ 		internal_header.write(textwrap.indent(textwrap.dedent("""\
+-			_hasFrameToken = requestMessage.data().size() >= sizeof(dserver_rpc_call_{0}_t) + sizeof(_frameToken); \\
++			_hasFrameToken = requestMessage.data().size() >= {1} + sizeof(_frameToken); \\
+ 			if (_hasFrameToken) {{ \\
+-				memcpy(&_frameToken, requestMessage.data().data() + sizeof(dserver_rpc_call_{0}_t), sizeof(_frameToken)); \\
++				memcpy(&_frameToken, requestMessage.data().data() + {1}, sizeof(_frameToken)); \\
+ 			}} else {{ \\
+ 				static char warned; \\
+ 				if (!__atomic_test_and_set(&warned, __ATOMIC_RELAXED)) {{ \\
+-					fprintf(stderr, "[dserver] {0} without a frame token: received %zu bytes, expected %zu; the guest libraries are older than the server\\n", requestMessage.data().size(), sizeof(dserver_rpc_call_{0}_t) + sizeof(_frameToken)); \\
++					fprintf(stderr, "[dserver] {0} without a frame token: received %zu bytes, expected %zu; the guest libraries are older than the server\\n", requestMessage.data().size(), {1} + sizeof(_frameToken)); \\
+ 				}} \\
+ 			}} \\
+-			"""), '\t\t\t').format(call_name))
++			"""), '\t\t\t').format(call_name, token_offset))
++	if optional_body and len(call_parameters) > 0:
++		body_offset = token_offset + (" + sizeof(_frameToken)" if (flags & FRAME_TOKEN) != 0 else "")
++		internal_header.write("\t\t\tif (requestMessage.data().size() >= " + body_offset + " + sizeof(_body)) { \\\n")
++		internal_header.write("\t\t\t\tmemcpy(&_body, requestMessage.data().data() + " + body_offset + ", sizeof(_body)); \\\n")
++		internal_header.write("\t\t\t} \\\n")
+ 	internal_header.write("\t\t}; \\\n")
++	if optional_body and len(call_parameters) > 0:
++		internal_header.write("\t\tconst dserver_call_" + call_name + "_t& body() const { return _body; }; \\\n")
+ 
+ 	internal_header.write("\t\t~" + camel_name + "() { \\\n")
+ 	for param in call_parameters:
+@@ -1372,6 +1396,10 @@ for call in calls:
+ 	flags = call[3] if len(call) >= 4 else 0
+ 	token = (flags & FRAME_TOKEN) != 0
+ 	call_length = "sizeof(call) + sizeof(token)" if token else "sizeof(call)"
++	# see OPTIONAL_BODY: the token goes between the header and the body
++	split_call = token and (flags & OPTIONAL_BODY) != 0 and len(call_parameters) > 0
++	if split_call:
++		call_length = "sizeof(call.header) + sizeof(token) + sizeof(call.body)"
+ 	reply_length = "sizeof(reply_msg.reply) + sizeof(token)" if token else "sizeof(reply_msg.reply)"
+ 
+ 	if token and (flags & PUSH_UNKNOWN_REPLIES) == 0:
+@@ -1510,7 +1538,15 @@ for call in calls:
+ 			library_source.write("\t\tfds[valid_fd_count++] = " + param_name + ";\n")
+ 			library_source.write("\t}\n")
+ 
+-	if token:
++	if split_call:
++		library_source.write(textwrap.indent(textwrap.dedent("""\
++			dserver_rpc_hooks_iovec_t call_data[] = {
++				{ .iov_base = &call.header, .iov_len = sizeof(call.header) },
++				{ .iov_base = &token, .iov_len = sizeof(token) },
++				{ .iov_base = &call.body, .iov_len = sizeof(call.body) },
++			};
++			"""), '\t'))
++	elif token:
+ 		library_source.write(textwrap.indent(textwrap.dedent("""\
+ 			dserver_rpc_hooks_iovec_t call_data[] = {
+ 				{ .iov_base = &call, .iov_len = sizeof(call) },
+@@ -1530,7 +1566,10 @@ for call in calls:
+ 			.msg_name = dserver_rpc_hooks_get_server_address(),
+ 			.msg_namelen = dserver_rpc_hooks_get_server_address_length(),
+ 		"""), '\t'))
+-	library_source.write("\t\t.msg_iov = call_data,\n\t\t.msg_iovlen = 2,\n" if token else "\t\t.msg_iov = &call_data,\n\t\t.msg_iovlen = 1,\n")
++	if token:
++		library_source.write("\t\t.msg_iov = call_data,\n\t\t.msg_iovlen = " + ("3" if split_call else "2") + ",\n")
++	else:
++		library_source.write("\t\t.msg_iov = &call_data,\n\t\t.msg_iovlen = 1,\n")
+ 
+ 	if fd_count_in_call == 0:
+ 		library_source.write("\t\t.msg_control = NULL,\n")
+--- a/src/call.cpp
++++ b/src/call.cpp
+@@ -292,7 +292,7 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
+ 
+ 	#define CALL_CASE(_callName, _className) \
+ 		case dserver_callnum_ ## _callName: { \
+-			if (requestMessage.data().size() < sizeof(dserver_rpc_call_ ## _callName ## _t)) { \
++			if (requestMessage.data().size() < _className::minimumRequestSize) { \
+ 				throw std::invalid_argument("Message buffer was too small for dserver_call_" #_callName "_t"); \
+ 			} \
+ 			result = std::make_shared<_className>(thread, reinterpret_cast<dserver_rpc_call_ ## _callName ## _t*>(header), std::move(requestMessage)); \
+@@ -931,7 +931,7 @@ void DarlingServer::Call::InterruptExit::processCall() {
+ 
+ 	/* START_INTERRUPT_EXIT_WITHOUT_ENTER */
+ 	// the client's enters and exits do not match: there is no record to take and no duct-taped state to pop
+-	if (thread->_interrupts.empty()) {
++	if (!thread->_unwindToInterruptLocked(_body.frame)) {
+ 		lock.unlock();
+ 		callLog.error() << *thread << ": interrupt_exit without an open interrupt_enter" << callLog.endLog;
+ 		_sendReply(-EINVAL);
+@@ -949,6 +949,9 @@ void DarlingServer::Call::InterruptExit::processCall() {
+ 	thread->_runningLevel = thread->_interrupts.size();
+ 	lock.unlock();
+ 
++	// the states of the handlers nested in this one which never exited lie above ours
++	thread->_dropAbandonedInterruptStates();
++
+ 	// a handler nested in the suspend handler has its own record and does not park for it
+ 	if (tmp.suspendHandlerSeen) {
+ 		// a suspend that arrived while this handler was in flight sent no signal of its own: park here until resume,
+--- a/src/thread.cpp
++++ b/src/thread.cpp
+@@ -469,9 +469,85 @@ void DarlingServer::Thread::_forgetInterrupts() {
+ 	_waitingInterruptEnters = (_pendingCall && _pendingCall->number() == Call::Number::InterruptEnter) ? 1 : 0;
+ 	_pendingPushedReplies.clear();
+ 	_unansweredExits.clear();
++	// the states go with the duct-taped thread of the old image
++	_abandonedStates = 0;
+ };
+ // END_FORGET_INTERRUPTS
+ 
++/* START_INTERRUPT_FRAMES */
++/* contract:
++ *   there is one record for every signal handler frame still live on the guest stack. A handler can leave by siglongjmp
++ *   and then sends no interrupt_exit: its record is dropped by the first call which shows that the frame is gone, the
++ *   exit of a frame below it or an enter at its place or above it. An exit closes the record of its own frame and never
++ *   the record of another one. What a dropped record holds was owed to frames which are gone with it
++ */
++// more than any signal stack holds: so many records can only be left frames which no later call has shown as left
++static constexpr size_t kMaxInterruptRecords = 128;
++
++bool DarlingServer::Thread::_dropInterruptRecordLocked() {
++	auto& record = _interrupts.back();
++	const bool suspendHandlerSeen = record.suspendHandlerSeen;
++	const auto replies = record.pushedReplies.size() + record.heldReplies.size();
++	threadLog.debug() << *this << ": dropping the record of a handler which left without interrupt_exit, saved replies " << replies << threadLog.endLog;
++	// closes the descriptors its replies carry
++	_interrupts.pop_back();
++	++_abandonedStates;
++	return suspendHandlerSeen;
++};
++
++void DarlingServer::Thread::_openInterruptRecordLocked(uint64_t frame, uint64_t stackBase, uint64_t stackSize) {
++	// unsigned: an address below the base wraps and is not below the size
++	auto onSignalStack = [&](uint64_t address) {
++		return address - stackBase < stackSize;
++	};
++	bool suspendHandlerSeen = false;
++	while (!_interrupts.empty() && _interrupts.back().entered) {
++		const uint64_t top = _interrupts.back().frame;
++		// stacks grow down: a live frame is above every frame opened after it. On the signal stack the top one is gone
++		// if the new frame is at its place or above it; a frame on another stack means no handler on the signal stack
++		// is live any more. A handler which switches stacks by hand is not covered
++		const bool left = frame && top && (onSignalStack(frame)
++			? (onSignalStack(top) && top <= frame)
++			: (onSignalStack(top) || top <= frame));
++		if (!left) {
++			if (_interrupts.size() < kMaxInterruptRecords) {
++				break;
++			}
++			threadLog.warning() << *this << ": too many open interrupt_enter records, dropping the newest one and the replies saved in it" << threadLog.endLog;
++		}
++		suspendHandlerSeen |= _dropInterruptRecordLocked();
++	}
++	// the code which was running can have been counted above records which are gone
++	_runningLevel = std::min(_runningLevel, _interrupts.size());
++	_interrupts.emplace_back();
++	_interrupts.back().frame = frame;
++	_interrupts.back().suspendHandlerSeen = suspendHandlerSeen;
++};
++
++bool DarlingServer::Thread::_unwindToInterruptLocked(uint64_t frame) {
++	// a client still waiting in an interrupt_enter cannot be exiting a frame below that one
++	for (size_t index = _interrupts.size(); index > 0 && _interrupts[index - 1].entered; --index) {
++		// a client which sends no frame closes the newest record
++		if (frame && _interrupts[index - 1].frame != frame) {
++			continue;
++		}
++		bool suspendHandlerSeen = false;
++		while (_interrupts.size() > index) {
++			suspendHandlerSeen |= _dropInterruptRecordLocked();
++		}
++		_interrupts.back().suspendHandlerSeen |= suspendHandlerSeen;
++		return true;
++	}
++	return false;
++};
++
++void DarlingServer::Thread::_dropAbandonedInterruptStates() {
++	for (; _abandonedStates > 0; --_abandonedStates) {
++		dtape_thread_sigexc_exit(_dtapeThread);
++	}
++};
++/* END_INTERRUPT_FRAMES */
++
+ // START_RETURNED_REPLIES
+ std::deque<DarlingServer::Message> DarlingServer::Thread::_takeReturnedRepliesLocked(const Call* exit) {
+ 	std::deque<Message> returned;
+@@ -765,7 +841,8 @@ void DarlingServer::Thread::doWork() {
+ 		/* END_DEAD_NO_NEW_CALL */
+ 
+ 		if (!_pendingCallOverride && _pendingCall && _pendingCall->number() == Call::Number::InterruptEnter) {
+-			_interrupts.emplace_back();
++			const auto& handler = static_cast<Call::InterruptEnter*>(_pendingCall.get())->body();
++			_openInterruptRecordLocked(handler.frame, handler.stack_base, handler.stack_size);
+ 			/* START_INTERRUPT_SAVE_CONTEXT */
+ 			_interrupts.back().savedStack = _stack;
+ 			_interrupts.back().savedContext = _resumeContext;
+@@ -2350,6 +2427,9 @@ void DarlingServer::Thread::_handleInterruptEnterForCurrentThread() {
+ 		wakeS2CWaiter = currentThreadVar->_s2cWaiter && currentThreadVar->_s2cWaiter != currentThreadVar.get();
+ 	}
+ 
++	// before this level pushes its own state
++	currentThreadVar->_dropAbandonedInterruptStates();
++
+ 	dtape_thread_sigexc_enter(currentThreadVar->_dtapeThread);
+ 
+ 	if (wakeS2CWaiter) {
+@@ -2412,6 +2492,11 @@ void DarlingServer::Thread::_handleInterruptEnterForCurrentThread() {
+ 	}
+ 
+ 	dtape_thread_sigexc_enter2(currentThreadVar->_dtapeThread);
++
++	{
++		std::unique_lock lock(currentThreadVar->_rwlock);
++		context.entered = true;
++	}
+ };
+ // END_INTERRUPT_HANDLER
+ 

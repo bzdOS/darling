@@ -155,11 +155,12 @@ static void queue_reply(int number, size_t length, int code, int with_descriptor
 	queue(bytes, length, with_descriptor, token);
 }
 
-// length of the last request, the token included
+// the last request, the token included
 static size_t request_length;
+static char request_bytes[1024];
 
 static void serve(const void* call, size_t length) {
-	static char buffer[1024];
+	char* buffer = request_bytes;
 	struct sockaddr_un from;
 	socklen_t from_length = sizeof(from);
 	int descriptor = open("/dev/null", O_RDONLY);
@@ -168,7 +169,7 @@ static void serve(const void* call, size_t length) {
 
 	(void)call;
 	(void)length;
-	received = recvfrom(server_socket_fd, buffer, sizeof(buffer), 0, (struct sockaddr*)&from, &from_length);
+	received = recvfrom(server_socket_fd, buffer, sizeof(request_bytes), 0, (struct sockaddr*)&from, &from_length);
 	if (received < 0) {
 		perror("fake server: recvfrom");
 		exit(2);
@@ -187,7 +188,7 @@ static void serve(const void* call, size_t length) {
 
 		memcpy(bytes, d->bytes, d->length);
 		// only a request with a token gets one back
-		if (d->token != token_none && request_length == sizeof(dserver_rpc_callhdr_t) + sizeof(uint64_t)) {
+		if (d->token != token_none && request_length == sizeof(dserver_rpc_call_interrupt_enter_t) + sizeof(uint64_t)) {
 			uint64_t token;
 			memcpy(&token, buffer + sizeof(dserver_rpc_callhdr_t), sizeof(token));
 			if (d->token == token_other) {
@@ -297,9 +298,12 @@ static void check_interrupt_enter(void) {
 	queue_reply(dserver_callnum_mach_msg_overwrite, sizeof(dserver_rpc_reply_mach_msg_overwrite_t), 0, 0, token_none);
 	queue_reply(dserver_callnum_interrupt_enter, sizeof(dserver_rpc_reply_interrupt_enter_t), 77, 0, token_other);
 	queue_reply(dserver_callnum_interrupt_enter, sizeof(dserver_rpc_reply_interrupt_enter_t), 0, 0, token_own);
-	status = dserver_rpc_interrupt_enter();
+	status = dserver_rpc_interrupt_enter(0x7000, 0x1000, 0x8000);
 
 	CHECK(status == 0);
+	// the header, the token, then the frame and the signal stack, where the server class reads them
+	const dserver_call_interrupt_enter_t sent = { .frame = 0x7000, .stack_base = 0x1000, .stack_size = 0x8000 };
+	CHECK(memcmp(request_bytes + sizeof(dserver_rpc_callhdr_t) + sizeof(uint64_t), &sent, sizeof(sent)) == 0);
 	CHECK(pushed_count == 2);
 	CHECK(pushed[0].number == dserver_callnum_mach_msg_overwrite);
 	CHECK(pushed[0].length == sizeof(dserver_rpc_reply_mach_msg_overwrite_t));
@@ -320,9 +324,12 @@ static void check_interrupt_exit(void) {
 	begin();
 	queue_reply(dserver_callnum_mach_msg_overwrite, sizeof(dserver_rpc_reply_mach_msg_overwrite_t), 0, 0, token_none);
 	queue_reply(dserver_callnum_interrupt_exit, sizeof(dserver_rpc_reply_interrupt_exit_t), 0, 0, token_none);
-	status = dserver_rpc_interrupt_exit();
+	status = dserver_rpc_interrupt_exit(0x7000);
 
 	CHECK(status == 0);
+	const dserver_call_interrupt_exit_t sent = { .frame = 0x7000 };
+	CHECK(request_length == sizeof(dserver_rpc_call_interrupt_exit_t));
+	CHECK(memcmp(request_bytes + sizeof(dserver_rpc_callhdr_t), &sent, sizeof(sent)) == 0);
 	CHECK(pushed_count == 1);
 	CHECK(pushed[0].number == dserver_callnum_mach_msg_overwrite);
 	CHECK(pushed[0].behind_exit == 1);
@@ -340,7 +347,7 @@ static void check_pushed_descriptor(void) {
 	queue_stray();
 	queue_reply(dserver_callnum_kqchan_mach_port_open, sizeof(dserver_rpc_reply_kqchan_mach_port_open_t), 0, 1, token_none);
 	queue_reply(dserver_callnum_interrupt_enter, sizeof(dserver_rpc_reply_interrupt_enter_t), 0, 0, token_own);
-	status = dserver_rpc_interrupt_enter();
+	status = dserver_rpc_interrupt_enter(0, 0, 0);
 
 	CHECK(status == 0);
 	CHECK(pushed_count == 1);
@@ -358,7 +365,7 @@ static void check_pushed_descriptor_first(void) {
 	begin();
 	queue_reply(dserver_callnum_kqchan_mach_port_open, sizeof(dserver_rpc_reply_kqchan_mach_port_open_t), 0, 1, token_none);
 	queue_reply(dserver_callnum_interrupt_enter, sizeof(dserver_rpc_reply_interrupt_enter_t), 0, 0, token_own);
-	status = dserver_rpc_interrupt_enter();
+	status = dserver_rpc_interrupt_enter(0, 0, 0);
 
 	CHECK(status == 0);
 	CHECK(pushed_count == 1);
@@ -418,7 +425,7 @@ static void check_old_server(void) {
 	queue_reply(dserver_callnum_interrupt_enter, sizeof(dserver_rpc_reply_interrupt_enter_t), 0, 0, token_none);
 	fatal_armed = 1;
 	if (setjmp(fatal_jump) == 0) {
-		dserver_rpc_interrupt_enter();
+		dserver_rpc_interrupt_enter(0, 0, 0);
 	}
 	fatal_armed = 0;
 

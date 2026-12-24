@@ -1,8 +1,9 @@
 #!/bin/sh
 # Generates the darlingserver RPC wrappers into a temporary directory and drives them on the host: the client
 # wrappers through unix datagram sockets (rpc-own-reply-check.c), the server class that returns the frame token
-# with stand-ins for the server (rpc-own-reply-server-check.cpp), and nested signal frames against a model of
-# the server that routes replies with the server's own code (rpc-reply-model-check.c).
+# with stand-ins for the server (rpc-own-reply-server-check.cpp), and nested signal frames, some of them left by
+# longjmp, against a model of the server that routes replies and keeps the interrupt records with the server's
+# own code (rpc-reply-model-check.c).
 # RPC_WRAPPER_GENERATOR selects another generator, RPC_SERVER_SOURCES another tree with src/call.cpp and
 # src/thread.cpp, RPC_CLIENT_HOOKS another guest library source with the push hook.
 # Exit: 0 pass, 1 a case failed, 2 the check could not run.
@@ -32,6 +33,12 @@ function_of 'DarlingServer::Thread::InterruptContext* DarlingServer::Thread::_in
 { block COUNT_WAITING_INTERRUPT_ENTER "$SERVER/src/thread.cpp"; block OPEN_UNANSWERED_EXIT "$SERVER/src/thread.cpp"; } > "$T/pending_call.inc"
 block TAKE_PENDING_PUSHED_REPLIES "$SERVER/src/thread.cpp" > "$T/make_active.inc"
 block RETURNED_REPLIES "$SERVER/src/thread.cpp" > "$T/returned.inc"
+block INTERRUPT_FRAMES "$SERVER/src/thread.cpp" > "$T/frames.inc"
+# a server from before the frames has a record for every enter, and its exit takes the newest one
+[ -s "$T/frames.inc" ] || cat > "$T/frames.inc" <<'FRAMES'
+void DarlingServer::Thread::_openInterruptRecordLocked(uint64_t, uint64_t, uint64_t) { _interrupts.push_back({}); }
+void DarlingServer::Thread::_dropAbandonedInterruptStates() {}
+FRAMES
 block PUSH_REPLY_BYTES "$HOOKS" > "$T/push_reply_bytes.inc"
 # a guest library from before the bytes travelled in the datagram sends the call alone
 [ -s "$T/push_reply_bytes.inc" ] || echo 'dserver_rpc_hooks_iovec_t call_data[1] = { { .iov_base = &call, .iov_len = sizeof(call) } };' > "$T/push_reply_bytes.inc"

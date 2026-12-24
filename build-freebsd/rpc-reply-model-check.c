@@ -1,8 +1,11 @@
 // Host check of who gets which reply when signal handlers nest: the generated client wrappers against a model
 // of the server (rpc-reply-model-server.cpp) that routes replies with the server's own code. A signal is a
-// frame, interrupt_enter and interrupt_exit, run from inside the receive hook of the call it interrupts.
-// Every call of every frame has to come back with its reply. Built and run by rpc-own-reply-check.sh.
+// frame, interrupt_enter and interrupt_exit, run from inside the receive hook of the call it interrupts; a
+// handler which leaves by longjmp sends no interrupt_exit. Every call of every frame which is still there has to
+// come back with its own reply, and the server keeps no record of a frame which is gone.
+// Built and run by rpc-own-reply-check.sh.
 #include <errno.h>
+#include <setjmp.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -192,24 +195,57 @@ static void answered(int frame_number, const char* what, int status) {
 	}
 }
 
+static unsigned int traps_made;
+
 static void trap(int frame_number) {
 	unsigned int port = 0;
+	// the server numbers its replies in the order the calls arrive, which is the order they are made here
+	const unsigned int mine = ++traps_made;
 	int status = dserver_rpc_thread_self_trap(&port);
 	answered(frame_number, "thread_self_trap", status);
-	if (status == 0 && port != 1234) {
-		failed("frame %d: thread_self_trap: wrong reply", frame_number);
+	if (status == 0 && port != mine) {
+		failed("frame %d: thread_self_trap %u got the reply of call %u", frame_number, mine, port);
 	}
+}
+
+// the handlers run on a signal stack, each one deeper than the one it interrupted
+#define SIGNAL_STACK 0x7f0000000000ull
+#define SIGNAL_STACK_SIZE 0xc000ull
+#define ORDINARY_STACK 0x600000001000ull
+static int depth;
+
+static uint64_t frame_address(int at_depth) {
+	return SIGNAL_STACK + SIGNAL_STACK_SIZE - 0x800 * at_depth;
+}
+
+static void enter(int frame_number, uint64_t at) {
+	answered(frame_number, "interrupt_enter", dserver_rpc_interrupt_enter(at, SIGNAL_STACK, SIGNAL_STACK_SIZE));
+}
+
+static void leave(int frame_number, uint64_t at) {
+	answered(frame_number, "interrupt_exit", dserver_rpc_interrupt_exit(at));
 }
 
 // what the handler of frame n does between its interrupt_enter and its interrupt_exit
 static void (*handler)(int n);
+// set by a handler which leaves by longjmp: its frame sends no interrupt_exit
+static jmp_buf* leave_to;
 
 static void frame(int n) {
-	answered(n, "interrupt_enter", dserver_rpc_interrupt_enter());
+	const int outer = depth;
+	const uint64_t at = frame_address(++depth);
+
+	enter(n, at);
 	if (handler) {
 		handler(n);
 	}
-	answered(n, "interrupt_exit", dserver_rpc_interrupt_exit());
+	depth = outer;
+	if (leave_to) {
+		jmp_buf* to = leave_to;
+		leave_to = NULL;
+		longjmp(*to, 1);
+	}
+	leave(n, at);
 }
 
 static void over_answered_call(void) {
@@ -303,6 +339,154 @@ static void foreign_then_own_nested(void) {
 	pushed_once();
 }
 
+static jmp_buf into_handler;
+
+// the nested handler leaves into the one it interrupted, which goes on and returns
+static void jump_into_handler(int n) {
+	if (n == 1) {
+		if (setjmp(into_handler) == 0) {
+			frame(2);
+			failed("the nested handler returned");
+		}
+		depth = 1;
+	} else {
+		leave_to = &into_handler;
+	}
+}
+
+static void nested_handler_jumps_out(void) {
+	handler = jump_into_handler;
+	signal_at[1] = 1;
+	trap(0);
+}
+
+// the same while the outer handler waits for a call of its own: that call is abandoned, the next one is not it
+static void jump_over_nested_call(int n) {
+	if (n == 1) {
+		if (setjmp(into_handler) == 0) {
+			signal_at[receives + 1] = 2;
+			trap(1);
+			failed("the nested handler returned");
+		}
+		depth = 1;
+		trap(1);
+	} else {
+		leave_to = &into_handler;
+	}
+}
+
+static void nested_handler_jumps_over_a_call(void) {
+	handler = jump_over_nested_call;
+	signal_at[1] = 1;
+	trap(0);
+}
+
+static void jumps_from_the_top(void) {
+	jmp_buf landing;
+	volatile int i;
+	volatile int most = 0;
+
+	for (i = 0; i < 2000; ++i) {
+		if (setjmp(landing) == 0) {
+			leave_to = &landing;
+			frame(1);
+		}
+		if (model_server_records() > most) {
+			most = model_server_records();
+		}
+	}
+	if (most > 1) {
+		failed("%d records after %d handlers left by longjmp", most, i);
+	}
+	trap(0);
+	frame(1);
+}
+
+static void leave_over_call(int n) {
+	(void)n;
+	leave_to = &into_handler;
+}
+
+static void jump_over_interrupted_call(void) {
+	if (setjmp(into_handler) == 0) {
+		handler = leave_over_call;
+		signal_at[1] = 1;
+		trap(0);
+		failed("the handler returned");
+	}
+	handler = NULL;
+	trap(0);
+	frame(1);
+}
+
+static void suspend_handler_jumps_out(void) {
+	jmp_buf landing;
+
+	model_server_suspend_next_enter();
+	if (setjmp(landing) == 0) {
+		leave_to = &landing;
+		frame(1);
+	}
+	frame(1);
+	if (model_server_parks() != 1) {
+		failed("the suspend left in flight was ended %d times, not once", model_server_parks());
+	}
+}
+
+static void exit_without_enter(void) {
+	const int status = dserver_rpc_interrupt_exit(frame_address(1));
+	if (status != -EINVAL) {
+		failed("interrupt_exit without interrupt_enter: %d", status);
+	}
+	trap(0);
+}
+
+static void exit_of_another_frame(int n) {
+	const int status = dserver_rpc_interrupt_exit(frame_address(n + 1));
+	if (status != -EINVAL) {
+		failed("interrupt_exit of a frame with no record: %d", status);
+	}
+}
+
+static void exit_of_a_frame_never_entered(void) {
+	handler = exit_of_another_frame;
+	frame(1);
+}
+
+// a handler without SA_ONSTACK stays open under one on the signal stack, although its address is lower
+static void signal_stack_over_ordinary(void) {
+	enter(1, ORDINARY_STACK);
+	frame(2);
+	leave(1, ORDINARY_STACK);
+}
+
+static void left_on_the_ordinary_stack(void) {
+	enter(1, ORDINARY_STACK - 0x100);
+	enter(1, ORDINARY_STACK);
+	if (model_server_records() != 1) {
+		failed("%d records, the left one among them", model_server_records());
+	}
+	leave(1, ORDINARY_STACK);
+}
+
+// no signal stack and every frame below the last one: nothing shows that any of them is gone
+static void deeper_than_any_signal_stack(void) {
+	int i;
+
+	for (i = 1; i <= 200; ++i) {
+		answered(i, "interrupt_enter", dserver_rpc_interrupt_enter(ORDINARY_STACK - 0x100 * i, 0, 0));
+	}
+	if (model_server_records() != 128 || model_server_states() != 128) {
+		failed("%d records and %d signal states, the bound is 128", model_server_records(), model_server_states());
+	}
+	if (strstr(model_server_log(), "too many open interrupt_enter records") == NULL) {
+		failed("records were dropped without a word");
+	}
+	trap(0);
+	answered(0, "interrupt_enter", dserver_rpc_interrupt_enter(ORDINARY_STACK, 0, 0));
+	leave(0, ORDINARY_STACK);
+}
+
 static void push_without_level(void) {
 	dserver_rpc_reply_thread_self_trap_t reply, back;
 	struct iovec data = { &reply, sizeof(reply) };
@@ -332,6 +516,16 @@ static const struct {
 	{ "interrupt_exit: foreign reply then own, pushed back while the exit is parked", foreign_then_own_parked },
 	{ "interrupt_exit: foreign reply then own, inside an outer handler's call", foreign_then_own_nested },
 	{ "a reply pushed with no level open comes back", push_without_level },
+	{ "nested handler leaves by longjmp: the call under the outer one gets its reply", nested_handler_jumps_out },
+	{ "nested handler leaves by longjmp over a call: that reply goes to no later call", nested_handler_jumps_over_a_call },
+	{ "2000 handlers leave by longjmp from the top level: the records do not grow", jumps_from_the_top },
+	{ "handler leaves by longjmp over the call it interrupted: the next call gets its own reply", jump_over_interrupted_call },
+	{ "suspend handler leaves by longjmp: the next exit ends the suspend in flight", suspend_handler_jumps_out },
+	{ "interrupt_exit without interrupt_enter is refused", exit_without_enter },
+	{ "interrupt_exit of a frame with no record leaves the open one", exit_of_a_frame_never_entered },
+	{ "a handler on the ordinary stack stays open under one on the signal stack", signal_stack_over_ordinary },
+	{ "a handler left on the ordinary stack is dropped by the next one there", left_on_the_ordinary_stack },
+	{ "handlers nested without end: the records stop at the bound, with a warning", deeper_than_any_signal_stack },
 };
 
 static int bound_socket(const char* directory, const char* name, int number, struct sockaddr_un* address) {
@@ -365,7 +559,9 @@ static int run_case(const char* directory, int number) {
 		settle = 1;
 		model_server_start(server_socket);
 		cases[number].run();
-		model_server_settle();
+		if (model_server_records() != 0 || model_server_states() != 0) {
+			failed("left behind: %d records, %d signal states", model_server_records(), model_server_states());
+		}
 		if (bad || getenv("VERBOSE")) {
 			printf("    receives=%d pushes=%d\n%s%s", receives, pushes, log_text, model_server_log());
 		}

@@ -583,3 +583,13 @@ xnu xnu-workq-thread-sigmask.patch
 # xnu-sigexc-handler-sa-mask.patch: a forwarded handler ran with the sa_mask and SA_NODEFER of the application read
 # as Linux values. Unnoticed while the loader dropped guest mask changes. Applies after xnu-guest-trace-gate.patch.
 xnu xnu-sigexc-handler-sa-mask.patch
+# darlingserver-interrupt-frames.patch: interrupt_exit closed the newest record of the thread, whoever sent it. A signal
+# handler which leaves by siglongjmp sends none, so the exit of the handler below it took its record and the reply saved
+# for the interrupted call was never sent; records left from the top level piled up until exec. interrupt_enter and
+# interrupt_exit now name the frame of their handler and the server drops the records of frames which are gone.
+# Applies after darlingserver-s2c-held-result.patch.
+darlingserver darlingserver-interrupt-frames.patch
+# xnu-sigexc-interrupt-frame.patch: the guest side: every handler which sends interrupt_enter sends the address of its
+# frame and the signal stack of the thread with it, and the same address with interrupt_exit. Goes with
+# darlingserver-interrupt-frames.patch, which declares the parameters.
+xnu xnu-sigexc-interrupt-frame.patch

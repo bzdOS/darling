@@ -1,0 +1,104 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/sigexc.h b/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/sigexc.h
+index a7424c60..9f4d8723 100644
+--- a/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/sigexc.h
++++ b/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/sigexc.h
+@@ -2,6 +2,7 @@
+ #define _SIGEXC_H
+ 
+ #include <stdbool.h>
++#include <stdint.h>
+ 
+ #include "rtsig.h"
+ #include <darling/emulation/xnu_syscall/bsd/impl/signal/sigaction.h>
+@@ -13,6 +14,9 @@
+ 
+ void sigexc_setup(void);
+ 
++// interrupt_enter for the signal handler whose frame `frame` lies in; its interrupt_exit takes the same value
++int sigexc_interrupt_enter(uint64_t frame);
++
+ // for PT_SIGEXC to handle this operation synchronously
+ void darling_sigexc_self(void);
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+index 67e8eedf..9f2eebfe 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -115,6 +115,21 @@ static void sigexc_note(const char* what, int code)
+ }
+ // END_SIGEXC_NOTE
+ 
++// START_SIGEXC_INTERRUPT_FRAME
++#define LINUX_SS_DISABLE 2
++
++// A handler can leave by siglongjmp and then sends no interrupt_exit, so the server is told which frame an enter or an
++// exit belongs to. The signal stack of the thread goes with the enter: it shows which earlier frames are gone
++int sigexc_interrupt_enter(uint64_t frame)
++{
++	struct linux_stack stack = { 0 };
++
++	if (LINUX_SYSCALL(__NR_sigaltstack, NULL, &stack) < 0 || (stack.ss_flags & LINUX_SS_DISABLE))
++		stack.ss_size = 0;
++	return dserver_rpc_interrupt_enter(frame, (uint64_t)(uintptr_t)stack.ss_sp, stack.ss_size);
++}
++// END_SIGEXC_INTERRUPT_FRAME
++
+ // START_SIGEXC_FAULT_LINE
+ // One line for every signal that reports a fault or an abort, printed whether or not tracing
+ // is on: it is what tells where a process died. Raw write only, no server round trip.
+@@ -363,7 +378,8 @@ void sigexc_setup(void)
+ 
+ void sigrt_handler(int signum, struct linux_siginfo* info, struct linux_ucontext* ctxt)
+ {
+-	int status = dserver_rpc_interrupt_enter();
++	const uint64_t frame = (uint64_t)(uintptr_t)__builtin_frame_address(0);
++	int status = sigexc_interrupt_enter(frame);
+ 
+ // START_SIGEXC_DEGRADE_INTERRUPT_ENTER
+ 	if (status != 0) {
+@@ -413,7 +429,7 @@ void sigrt_handler(int signum, struct linux_siginfo* info, struct linux_ucontext
+ 		__simple_printf("Unknown/unrecognized real-time signal: %d", signum);
+ 	}
+ 
+-	status = dserver_rpc_interrupt_exit();
++	status = dserver_rpc_interrupt_exit(frame);
+ 
+ 	if (status != 0) {
+ 		sigexc_note("dserver_rpc_interrupt_exit", status);
+@@ -535,7 +551,8 @@ static void sigexc_host_default(int linux_signum)
+ 
+ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_ucontext* ctxt)
+ {
+-	int status = dserver_rpc_interrupt_enter();
++	const uint64_t frame = (uint64_t)(uintptr_t)__builtin_frame_address(0);
++	int status = sigexc_interrupt_enter(frame);
+ 
+ // START_SIGEXC_DEGRADE_INTERRUPT_ENTER_HANDLER
+ 	if (status != 0) {
+@@ -685,7 +702,7 @@ forward:
+ 	kern_printf("sigexc: handler (%d) returning\n", linux_signum);
+ 
+ out:
+-	status = dserver_rpc_interrupt_exit();
++	status = dserver_rpc_interrupt_exit(frame);
+ 
+ 	if (status != 0) {
+ 		sigexc_note("dserver_rpc_interrupt_exit", status);
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigaction.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigaction.c
+index cd4c4e8c..7e4923d3 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigaction.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigaction.c
+@@ -172,9 +172,11 @@ long sys_sigaction(int signum, const struct bsd___sigaction* nsa, struct bsd_sig
+ #endif
+ 
+ static void handler_linux_to_bsd_wrapper(int linux_signum, struct linux_siginfo* info, void* ctxt) {
+-	dserver_rpc_interrupt_enter();
++	const uint64_t frame = (uint64_t)(uintptr_t)__builtin_frame_address(0);
++
++	sigexc_interrupt_enter(frame);
+ 	handler_linux_to_bsd(linux_signum, info, ctxt);
+-	dserver_rpc_interrupt_exit();
++	dserver_rpc_interrupt_exit(frame);
+ };
+ 
+ static int sigflags_bsd_to_linux(int flags)

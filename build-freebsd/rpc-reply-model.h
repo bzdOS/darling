@@ -24,6 +24,13 @@ void model_server_park_next_exit(void);
 int model_server_wait_parked(void);
 // whether such a parked call saw the reply arrive (0 if it timed out or nothing parked)
 int model_server_parked_until_push(void);
+// the next interrupt_enter is the one of the suspend signal: the exit which ends it parks, and resumes at once
+void model_server_suspend_next_enter(void);
+// how many calls parked for a suspended thread
+int model_server_parks(void);
+// interrupt records and duct-taped signal states the server still holds
+int model_server_records(void);
+int model_server_states(void);
 // errors and warnings the server code logged
 const char* model_server_log(void);
 

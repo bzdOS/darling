@@ -1,5 +1,6 @@
-// The server half of rpc-reply-model-check. The code that routes replies is the server's own, cut out of
-// call.cpp and thread.cpp by rpc-own-reply-check.sh; Thread, Message and Server around it are stand-ins.
+// The server half of rpc-reply-model-check. The code that routes replies and keeps the interrupt records is the
+// server's own, cut out of call.cpp and thread.cpp by rpc-own-reply-check.sh; Thread, Message and Server around
+// it are stand-ins.
 // One thread receives the datagrams (a pushed reply is routed there at once), another runs the calls in order.
 #include <stdint.h>
 #include <stdio.h>
@@ -8,6 +9,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -34,6 +36,9 @@ static long pushesHandled;
 static std::string serverLog;
 static bool parked;
 static bool parkedUntilPush;
+static bool parkWaitsForPush = true;
+static int parks;
+static std::atomic<int> signalStates;
 
 namespace DarlingServer {
 
@@ -80,6 +85,7 @@ struct Log {
 };
 static Log callLog;
 static Log rpcReplyLog;
+static Log threadLog;
 
 template<class... T> static void dsdiagRingEvent(T...) {}
 template<class... T> static void dsdiagRingEventRet(T...) {}
@@ -125,6 +131,8 @@ struct Thread {
 		std::deque<Message> heldReplies;
 		std::shared_ptr<Call> interruptedCall;
 		bool suspendHandlerSeen = false;
+		uint64_t frame = 0;
+		bool entered = false;
 	};
 	// both spellings the server code has used for its records
 	struct Records: std::deque<InterruptContext> {
@@ -155,6 +163,12 @@ struct Thread {
 	std::deque<std::shared_ptr<Call>> arrived;
 	bool running = false;
 	bool parkNextExit = false;
+	size_t _abandonedStates = 0;
+
+	void _openInterruptRecordLocked(uint64_t frame, uint64_t stackBase, uint64_t stackSize);
+	bool _unwindToInterruptLocked(uint64_t frame);
+	bool _dropInterruptRecordLocked();
+	void _dropAbandonedInterruptStates();
 
 	void setPendingCall(std::shared_ptr<Call> newPendingCall);
 	void makeCallActive(std::shared_ptr<Call> call);
@@ -208,15 +222,18 @@ class TrapCall: public Call, public std::enable_shared_from_this<TrapCall> {
 public:
 	static bool holdNext;
 	static std::shared_ptr<TrapCall> held;
+	static unsigned int made;
+	// a reply names its own call, so the client sees one which belongs to another
+	const unsigned int serial;
 
-	TrapCall(std::shared_ptr<Thread> thread, Address address, dserver_rpc_callhdr_t* header): Call(thread, address, header) {}
+	TrapCall(std::shared_ptr<Thread> thread, Address address, dserver_rpc_callhdr_t* header): Call(thread, address, header), serial(++made) {}
 	Number number() const override { return Number::ThreadSelfTrap; }
 	Message reply() {
 		Message message(sizeof(dserver_rpc_reply_thread_self_trap_t), 0);
 		auto replyStruct = reinterpret_cast<dserver_rpc_reply_thread_self_trap_t*>(message.data().data());
 		replyStruct->header.number = dserver_callnum_thread_self_trap;
 		replyStruct->header.code = 0;
-		replyStruct->body.port_name = 1234;
+		replyStruct->body.port_name = serial;
 		message.setAddress(_replyAddress);
 		return message;
 	}
@@ -239,11 +256,16 @@ public:
 };
 bool TrapCall::holdNext = false;
 std::shared_ptr<TrapCall> TrapCall::held;
+unsigned int TrapCall::made = 0;
 
 static std::shared_ptr<Thread> guest;
 
 static bool dtape_thread_wait_while_user_suspended_exit(void*) {
 	std::unique_lock lock(modelMutex);
+	++parks;
+	if (!parkWaitsForPush) {
+		return true;
+	}
 	const long before = pushesHandled;
 	parked = true;
 	modelChanged.notify_all();
@@ -254,7 +276,9 @@ static bool dtape_thread_wait_while_user_suspended_exit(void*) {
 	std::this_thread::sleep_for(std::chrono::milliseconds(200));
 	return true;
 }
-static void dtape_thread_sigexc_exit(void*) {}
+static void dtape_thread_sigexc_exit(void*) {
+	--signalStates;
+}
 
 void Thread::setPendingCall(std::shared_ptr<Call> newPendingCall) {
 	std::unique_lock lock(_rwlock);
@@ -271,7 +295,8 @@ void Thread::setPendingCall(std::shared_ptr<Call> newPendingCall) {
 void Thread::makeCallActive(std::shared_ptr<Call> call) {
 	std::unique_lock lock(_rwlock);
 	if (call->number() == Call::Number::InterruptEnter) {
-		_interrupts.push_back({});
+		const auto& frame = static_cast<Call::InterruptEnter*>(call.get())->body();
+		_openInterruptRecordLocked(frame.frame, frame.stack_base, frame.stack_size);
 		_interrupts.back().interruptedCall = _activeCall;
 		if (parkNextExit) {
 			parkNextExit = false;
@@ -288,6 +313,7 @@ void Thread::makeCallActive(std::shared_ptr<Call> call) {
 #include "make_active.inc"
 }
 
+#include "frames.inc"
 #include "push_call_reply.inc"
 #include "record.inc"
 #include "returned.inc"
@@ -301,7 +327,13 @@ using namespace DarlingServer;
 void DarlingServer::Call::InterruptEnter::processCall() {
 	// an earlier server kept a reply pushed while this call was pending aside until here
 	if (auto thread = _thread.lock()) {
+		// as the server's handler does: what dropped records left goes before the state of this level is pushed
+		thread->_dropAbandonedInterruptStates();
+		++signalStates;
 		std::unique_lock lock(thread->_rwlock);
+		if (!thread->_interrupts.empty()) {
+			thread->_interrupts.back().entered = true;
+		}
 		if (thread->_pendingSavedReply && !thread->_interrupts.empty()) {
 			if (thread->_interrupts.back().savedReply) {
 				serverLog += "a pending saved reply would overwrite the saved one\n";
@@ -449,6 +481,29 @@ extern "C" int model_server_wait_parked(void) {
 extern "C" int model_server_parked_until_push(void) {
 	std::unique_lock lock(modelMutex);
 	return parkedUntilPush;
+}
+
+extern "C" void model_server_suspend_next_enter(void) {
+	model_server_park_next_exit();
+	std::unique_lock lock(modelMutex);
+	parkWaitsForPush = false;
+}
+
+extern "C" int model_server_parks(void) {
+	model_server_settle();
+	std::unique_lock lock(modelMutex);
+	return parks;
+}
+
+extern "C" int model_server_records(void) {
+	model_server_settle();
+	std::unique_lock lock(guest->_rwlock);
+	return guest->_interrupts.size();
+}
+
+extern "C" int model_server_states(void) {
+	model_server_settle();
+	return signalStates.load();
 }
 
 extern "C" const char* model_server_log(void) {

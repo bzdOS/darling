@@ -1,6 +1,8 @@
 // Host check of the server side of the frame token: the generated InterruptEnter class, with stand-ins for
-// the server's Call, Thread and Message, serves a request with the token and one from an older guest without
-// it. Built and run by rpc-own-reply-check.sh, which cuts the class out of the generated internal header.
+// the server's Call, Thread and Message, serves a request with the token and the handler's frame, one from a
+// guest which sends the token alone and one from a guest which sends neither. Built and run by
+// rpc-own-reply-check.sh, which cuts the class out of the generated internal header.
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -60,13 +62,16 @@ void Call::InterruptEnter::processCall() {
 }
 
 // what the server does with a datagram of this call: build the class, run it, return the reply
-static Message serve(const void* request_bytes, size_t length) {
+static Message serve(const void* request_bytes, size_t length, dserver_call_interrupt_enter_t* seen = nullptr) {
 	auto thread = std::make_shared<Thread>();
 	Message request(length);
 
 	memcpy(request.data().data(), request_bytes, length);
 	auto call = std::make_shared<Call::InterruptEnter>(thread, reinterpret_cast<dserver_rpc_call_interrupt_enter_t*>(request.data().data()), std::move(request));
 	call->processCall();
+	if (seen) {
+		*seen = call->body();
+	}
 	return std::move(thread->reply);
 }
 
@@ -82,9 +87,11 @@ static void result(const char* name, bool ok) {
 }
 
 int main(int argc, char** argv) {
+	// as the client lays it out: the token sits between the header and the arguments
 	struct {
-		dserver_rpc_call_interrupt_enter_t call;
+		dserver_rpc_callhdr_t header;
 		uint64_t token;
+		dserver_call_interrupt_enter_t body;
 	} request = {};
 	dserver_rpc_replyhdr_t header;
 	uint64_t token = 0;
@@ -99,11 +106,14 @@ int main(int argc, char** argv) {
 		return 2;
 	}
 
-	request.call.header.number = dserver_callnum_interrupt_enter;
+	request.header.number = dserver_callnum_interrupt_enter;
 	request.token = 0x1122334455667788;
+	request.body = { 0x7000, 0x1000, 0x8000 };
 
-	Message old_reply = serve(&request, sizeof(request.call));
-	serve(&request, sizeof(request.call));
+	dserver_call_interrupt_enter_t seen = { 1, 1, 1 };
+	Message old_reply = serve(&request, sizeof(request.header), &seen);
+	const bool none_without_token = seen.frame == 0 && seen.stack_base == 0 && seen.stack_size == 0;
+	serve(&request, sizeof(request.header));
 	fflush(stderr);
 	if (FILE* file = fopen(log_path.c_str(), "r")) {
 		size_t ignored = fread(log, 1, sizeof(log) - 1, file);
@@ -120,7 +130,12 @@ int main(int argc, char** argv) {
 	const char* first = strstr(log, "interrupt_enter without a frame token: received 16 bytes, expected 24");
 	result("request without the token: reported once", first && !strstr(strstr(first, "without a frame token") + 1, "without a frame token"));
 
-	Message reply = serve(&request, sizeof(request));
+	seen = { 1, 1, 1 };
+	serve(&request, offsetof(decltype(request), body), &seen);
+	result("request without the frame: the server takes it as unknown", none_without_token && seen.frame == 0 && seen.stack_base == 0 && seen.stack_size == 0);
+
+	Message reply = serve(&request, sizeof(request), &seen);
+	result("request with the frame: the server reads it behind the token", seen.frame == 0x7000 && seen.stack_base == 0x1000 && seen.stack_size == 0x8000);
 	ok = reply.data().size() == sizeof(dserver_rpc_reply_interrupt_enter_t) + sizeof(token);
 	if (ok) {
 		memcpy(&token, reply.data().data() + sizeof(dserver_rpc_reply_interrupt_enter_t), sizeof(token));
