@@ -649,3 +649,6 @@ xnu xnu-emulation-host-units.patch
 xnu xnu-emulation-core-count-arm64.patch
 # darlingserver-region-named-shm.patch: the host gives a POSIX shm mapping no kve_obj, so two pieces a process mapped of one object were not counted as its own; objects that still have a name are matched by it
 darlingserver darlingserver-region-named-shm.patch
+# cocotron-wayland-window-remap.patch: a window ordered out and in again broke the Wayland connection.
+# Applies after cocotron-window-context-surface-release.patch.
+cocotron cocotron-wayland-window-remap.patch

@@ -1,0 +1,345 @@
+Wayland: order a window out and back in
+
+Ordering a window out attached a null buffer, which unmaps the toplevel, and nothing asked for a
+new configure: the next frame attached a buffer to an unconfigured surface, which xdg-shell makes
+a protocol error. One method now decides whether a buffer may go to the surface. Ordering in
+commits without a buffer and shows the last frame once the configure arrives, without waiting for
+the views to draw. Configures sent before the unmap are read while they are ignored, and a late
+one no longer makes an ordered out window visible. Sheets are ordered in and out as well.
+
+diff --git a/AppKit/Wayland.backend/WaylandWindow.h b/AppKit/Wayland.backend/WaylandWindow.h
+index 567d783..91ae603 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.h
++++ b/AppKit/Wayland.backend/WaylandWindow.h
+@@ -59,6 +59,15 @@ typedef struct {
+ 
+ #define WAYLAND_WINDOW_BUFFER_COUNT 2
+ 
++/* START_WAYLAND_SURFACE_STATE */
++/* xdg-shell takes no buffer before the first configure, and an unmapped surface is back before it. */
++typedef enum {
++    WaylandSurfaceUnconfigured, // no initial commit since get_toplevel or since the last unmap
++    WaylandSurfaceAwaitingConfigure,
++    WaylandSurfaceConfigured
++} WaylandSurfaceState;
++/* END_WAYLAND_SURFACE_STATE */
++
+ @interface WaylandWindow : CGWindow {
+     WaylandDisplay *_waylandDisplay; // not retained; owned by NSDisplay singleton
+     NSWindow *_delegate;             // not retained, mirrors X11Window's _delegate
+@@ -66,7 +75,12 @@ typedef struct {
+     struct wl_surface *_surface;
+     struct xdg_surface *_xdgSurface;
+     struct xdg_toplevel *_xdgToplevel;
+-    BOOL _hasPendingConfigure; // waiting for the first xdg_surface.configure
++/* START_WAYLAND_SURFACE_STATE */
++    WaylandSurfaceState _surfaceState;
++    BOOL _orderedOut; // AppKit took the window off screen
++    BOOL _hasFrame;   // the context holds a finished frame
++    NSString *_title; // sent again on a remap: an unmap discards it
++/* END_WAYLAND_SURFACE_STATE */
+     BOOL _minimized;           // what AppKit asked for, see -isMiniaturized
+ 
+     WaylandShmBuffer _buffers[WAYLAND_WINDOW_BUFFER_COUNT];
+@@ -77,7 +91,7 @@ typedef struct {
+     int _level;
+     BOOL _isOpaque;
+     BOOL _hasShadow;
+-    BOOL _mapped; // has an initial commit gone out
++    BOOL _mapped; // a buffer is attached
+ 
+     NSPoint _lastMotionPos; // extension point for the input agent
+ }
+@@ -91,4 +105,8 @@ typedef struct {
+ 
+ - (void) setLastKnownCursorPosition: (CGPoint) point;
+ 
++/* START_WAYLAND_SURFACE_STATE */
++- (BOOL) isOrderedOut;
++/* END_WAYLAND_SURFACE_STATE */
++
+ @end
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index 0624823..62dbb0a 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -108,7 +108,13 @@ static const struct wl_buffer_listener _wayland_buffer_listener = {
+  * (which run outside the @implementation block and are wired up before
+  * the methods they call are textually defined) type-check cleanly. */
+ @interface WaylandWindow ()
+-- (void) _handleInitialConfigure;
++/* START_WAYLAND_SURFACE_STATE */
++- (void) _requestConfigure;
++- (void) _handleConfigure: (uint32_t) serial;
++- (BOOL) _mayAttachBuffer;
++- (void) _presentFrame;
++- (void) _orderIn;
++/* END_WAYLAND_SURFACE_STATE */
+ - (BOOL) _resizeBuffer: (WaylandShmBuffer *) buf
+                   width: (int32_t) width
+                  height: (int32_t) height;
+@@ -123,9 +129,9 @@ static const struct wl_buffer_listener _wayland_buffer_listener = {
+ static void _wayland_xdg_surface_configure(void *data,
+                                             struct xdg_surface *xdgSurface,
+                                             uint32_t serial) {
++    (void) xdgSurface;
+     WaylandWindow *self = (WaylandWindow *) data;
+-    xdg_surface_ack_configure(xdgSurface, serial);
+-    [self _handleInitialConfigure];
++    [self _handleConfigure: serial];
+ }
+ 
+ static const struct xdg_surface_listener _wayland_xdg_surface_listener = {
+@@ -211,7 +217,33 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+     _xdgToplevel = xdg_surface_get_toplevel(_xdgSurface);
+     xdg_toplevel_add_listener(_xdgToplevel, &_wayland_xdg_toplevel_listener, self);
+ 
+-    const char *title = [[delegate title] UTF8String];
++    [_waylandDisplay setWindow: self forSurface: _surface];
++
++    /* START_WAYLAND_SURFACE_STATE */
++    _title = [[delegate title] copy];
++
++    /* The initial commit, then block until its configure arrives. */
++    [self _requestConfigure];
++
++    struct wl_display *wlDisplay = [_waylandDisplay waylandDisplay];
++    while (_surfaceState == WaylandSurfaceAwaitingConfigure) {
++    /* END_WAYLAND_SURFACE_STATE */
++        if (wl_display_dispatch(wlDisplay) < 0) {
++            NSLog(@"WaylandWindow: wl_display_dispatch failed while waiting "
++                  @"for initial configure: %s",
++                  strerror(errno));
++            [self release];
++            return nil;
++        }
++    }
++
++    return self;
++}
++
++/* START_WAYLAND_SURFACE_STATE */
++/* The commit without a buffer that asks for a configure: the first one and every one after an unmap. */
++- (void) _requestConfigure {
++    const char *title = [_title UTF8String];
+     if (title != NULL)
+         xdg_toplevel_set_title(_xdgToplevel, title);
+ 
+@@ -225,41 +257,49 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+                                    (int32_t) _frame.size.height);
+     }
+ 
+-    [_waylandDisplay setWindow: self forSurface: _surface];
+-
+-    /* First commit with no attached buffer triggers the initial
+-     * xdg_surface.configure round-trip (this is required by the xdg-shell
+-     * protocol before a buffer may be attached at all). Block until it
+-     * arrives, same pattern as ipa-runtime/UIKit/src/UIWindow.m:292-295. */
+-    _hasPendingConfigure = YES;
++    _surfaceState = WaylandSurfaceAwaitingConfigure;
+     wl_surface_commit(_surface);
++    wl_display_flush([_waylandDisplay waylandDisplay]);
++}
+ 
+-    struct wl_display *wlDisplay = [_waylandDisplay waylandDisplay];
+-    while (_hasPendingConfigure) {
+-        if (wl_display_dispatch(wlDisplay) < 0) {
+-            NSLog(@"WaylandWindow: wl_display_dispatch failed while waiting "
+-                  @"for initial configure: %s",
+-                  strerror(errno));
+-            [self release];
+-            return nil;
+-        }
+-    }
++- (void) _handleConfigure: (uint32_t) serial {
++    /* One sent before an unmap: the compositor has forgotten its serial. */
++    if (_surfaceState == WaylandSurfaceUnconfigured)
++        return;
+ 
+-    return self;
++    xdg_surface_ack_configure(_xdgSurface, serial);
++    _surfaceState = WaylandSurfaceConfigured;
++
++    /* A remapped window shows its last frame without waiting for AppKit to draw. */
++    if (!_mapped)
++        [self _presentFrame];
+ }
+ 
+-- (void) _handleInitialConfigure {
+-    /* purpose: mark the first xdg_surface.configure as received so
+-     *          -initWithDelegate:'s blocking wait loop can proceed.
+-     * input: none (invoked from the xdg_surface listener)
+-     * output: none
+-     * sideEffects: clears _hasPendingConfigure
+-     */
+-    _hasPendingConfigure = NO;
++/* The only place that says whether a buffer may go to the surface. */
++- (BOOL) _mayAttachBuffer {
++    return _surface != NULL && !_orderedOut &&
++           _surfaceState == WaylandSurfaceConfigured;
+ }
+ 
++- (void) _orderIn {
++    _orderedOut = NO;
++    if (_surface == NULL)
++        return;
++
++    if (_surfaceState == WaylandSurfaceUnconfigured)
++        [self _requestConfigure];
++    else if (!_mapped)
++        [self _presentFrame];
++}
++
++- (BOOL) isOrderedOut {
++    return _orderedOut;
++}
++/* END_WAYLAND_SURFACE_STATE */
++
+ - (void) dealloc {
+     [self invalidate];
++    [_title release];
+     [super dealloc];
+ }
+ 
+@@ -348,6 +388,12 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+ }
+ 
+ - (void) setTitle: (NSString *) title {
++/* START_WAYLAND_SURFACE_STATE */
++    if (_title != title) {
++        [_title release];
++        _title = [title copy];
++    }
++/* END_WAYLAND_SURFACE_STATE */
+     const char *text = [title UTF8String];
+     if (text != NULL && _xdgToplevel != NULL)
+         xdg_toplevel_set_title(_xdgToplevel, text);
+@@ -437,6 +483,9 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+         /* The context retains the surface: without this every resize keeps the old pixels. */
+         [surface release];
+         /* END_CONTEXT_SURFACE_OWNERSHIP */
++        /* START_WAYLAND_SURFACE_STATE */
++        _hasFrame = NO;
++        /* END_WAYLAND_SURFACE_STATE */
+     }
+     return _context;
+ }
+@@ -450,6 +499,9 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+ {
+     if (!NSEqualSizes(_frame.size, size) || forceRebuild) {
+         _frame.size = size;
++        /* START_WAYLAND_SURFACE_STATE */
++        _hasFrame = NO;
++        /* END_WAYLAND_SURFACE_STATE */
+         if (![_context resizeWithNewSize: size]) {
+             [_context release];
+             _context = nil;
+@@ -630,6 +682,17 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+ 
+     O2ContextFlush(_context);
+ 
++    /* START_WAYLAND_SURFACE_STATE */
++    _hasFrame = YES;
++    [self _presentFrame];
++}
++
++/* Puts the frame the context holds on the surface, when the surface can take one. */
++- (void) _presentFrame {
++    if (_context == nil || !_hasFrame || ![self _mayAttachBuffer])
++        return;
++    /* END_WAYLAND_SURFACE_STATE */
++
+     O2Surface *surface = [_context surface];
+     int32_t width = (int32_t) O2SurfaceGetWidth(surface);
+     int32_t height = (int32_t) O2SurfaceGetHeight(surface);
+@@ -643,6 +706,14 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+         return;
+     }
+ 
++    /* START_WAYLAND_SURFACE_STATE */
++    /* The wait for a free buffer dispatches events, which can order the window out, tear it down or
++     * resize it. */
++    if (_context == nil || !_hasFrame || ![self _mayAttachBuffer])
++        return;
++    surface = [_context surface];
++    /* END_WAYLAND_SURFACE_STATE */
++
+     unsigned char *srcBytes = (unsigned char *) O2SurfaceGetPixelBytes(surface);
+     size_t srcBytesPerRow = O2SurfaceGetBytesPerRow(surface);
+     size_t srcLen = srcBytesPerRow * (size_t) height;
+@@ -694,32 +765,45 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+  * Window lifecycle (mostly limited/no-op — see per-method comments for why)
+  * ========================================================================== */
+ 
++/* START_WAYLAND_SURFACE_STATE */
++/* There is no map request: a configured surface is mapped by its first buffer. */
+ - (void) showWindowWithoutActivation {
+-    /* The first real presentation happens in -flushBuffer once AppKit
+-     * actually draws something; there is no separate Wayland "map" request
+-     * (unlike X11's XMapWindow) beyond having committed a surface, which
+-     * -initWithDelegate: already did to get the initial configure. */
++    [self _orderIn];
+ }
+ 
+ - (void) hideWindow {
+-    /* xdg-shell has no "hide but keep state" request; the closest honest
+-     * action a client can take is detaching its buffer, which tells the
+-     * compositor to stop displaying this surface's contents. */
+-    if (_surface != NULL) {
+-        wl_surface_attach(_surface, NULL, 0, 0);
+-        wl_surface_commit(_surface);
+-    }
++    _orderedOut = YES;
++    if (_surface == NULL || !_mapped)
++        return;
++
++    /* A null buffer unmaps a toplevel, which returns it to the state right after get_toplevel. */
++    wl_surface_attach(_surface, NULL, 0, 0);
++    wl_surface_commit(_surface);
++    _mapped = NO;
++    _surfaceState = WaylandSurfaceUnconfigured;
++
++    /* Configures sent before the compositor saw the unmap are void, and acking one is a protocol
++     * error: take them in now, while they are ignored. Events can tear the window down, so nothing
++     * follows this. */
++    wl_display_roundtrip([_waylandDisplay waylandDisplay]);
+ }
++/* END_WAYLAND_SURFACE_STATE */
+ 
+ - (void) placeAboveWindow: (NSInteger) otherNumber {
+     (void) otherNumber;
+     /* No client-side stacking control over core Wayland/xdg-shell — see
+      * WaylandDisplay.m's -orderedWindowNumbers comment for the same
+-     * limitation from the other direction. */
++     * limitation from the other direction. Ordering in still has to map. */
++    /* START_WAYLAND_SURFACE_STATE */
++    [self _orderIn];
++    /* END_WAYLAND_SURFACE_STATE */
+ }
+ 
+ - (void) placeBelowWindow: (NSInteger) otherNumber {
+     (void) otherNumber;
++    /* START_WAYLAND_SURFACE_STATE */
++    [self _orderIn];
++    /* END_WAYLAND_SURFACE_STATE */
+ }
+ 
+ - (void) makeKey {
+@@ -779,13 +863,16 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+     [self hideWindow];
+ }
+ 
+-/* a client cannot position its windows, so there is nothing to animate */
++/* a client cannot position its windows, so there is nothing to animate: a sheet is only ordered in
++ * and out */
+ - (void) sheetOrderFrontFromFrame: (NSRect) frame
+                       aboveWindow: (CGWindow *) aboveWindow
+ {
++    [self _orderIn];
+ }
+ 
+ - (void) sheetOrderOutToFrame: (NSRect) frame {
++    [self hideWindow];
+ }
+ 
+ /* This backend has no GL subwindow: NSView composites layer trees in
