@@ -1,0 +1,61 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/linux_premigration/ext/for-libkqueue.h b/darling/src/libsystem_kernel/emulation/include/linux_premigration/ext/for-libkqueue.h
+--- a/darling/src/libsystem_kernel/emulation/include/linux_premigration/ext/for-libkqueue.h
++++ b/darling/src/libsystem_kernel/emulation/include/linux_premigration/ext/for-libkqueue.h
+@@ -14,4 +14,7 @@
+ VISIBLE
+ int _dup_4libkqueue(int fd);
+ 
++VISIBLE
++int _private_fd_4libkqueue(int fd);
++
+ #endif // _DARLING_EMULATION_FOR_LIBKQUEUE_H_
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/for-libkqueue.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/for-libkqueue.c
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/for-libkqueue.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/for-libkqueue.c
+@@ -2,6 +2,7 @@
+ 
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/conversion/errno.h>
++#include <darling/emulation/conversion/fcntl/fcntl.h>
+ 
+ #include <darlingserver/rpc.h>
+ 
+@@ -22,3 +23,24 @@
+ 
+ 	return ret;
+ };
++
++/* START_PRIVATE_FD */
++// A descriptor of the event library itself. XNU knotes hold no descriptors and a kqueue passes neither
++// to a forked child nor to a new image. 4 is FD_CLOFORK of the FreeBSD host, which takes the flags as
++// they are.
++#define HOST_FD_CLOFORK 4
++
++int _private_fd_4libkqueue(int fd) {
++	int ret;
++
++#ifdef __NR_fcntl64
++	ret = LINUX_SYSCALL(__NR_fcntl64, fd, LINUX_F_SETFD, FD_CLOEXEC | HOST_FD_CLOFORK);
++#else
++	ret = LINUX_SYSCALL(__NR_fcntl, fd, LINUX_F_SETFD, FD_CLOEXEC | HOST_FD_CLOFORK);
++#endif
++	if (ret < 0)
++		ret = errno_linux_to_bsd(ret);
++
++	return ret;
++};
++/* END_PRIVATE_FD */
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/fcntl/fcntl.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/fcntl/fcntl.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/fcntl/fcntl.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/fcntl/fcntl.c
+@@ -146,6 +146,10 @@
+ 
+ 	switch (cmd)
+ 	{
++		case F_GETFD:
++			// the host also reports its close-on-fork flag, XNU 7195 has only this one
++			ret &= FD_CLOEXEC;
++			break;
+ 		case F_GETFL:
+ 			ret = oflags_linux_to_bsd(ret);
+ 			break;

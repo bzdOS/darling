@@ -682,3 +682,5 @@ xnu xnu-emulation-signal-emt-info.patch
 xnu xnu-emulation-sigsuspend-mask.patch
 # the host action follows the handler table, which a delivery with SA_RESETHAND changes too
 xnu xnu-emulation-resethand-host-follow.patch
+# the descriptors of the event library are not inherited
+xnu xnu-emulation-private-fd.patch
