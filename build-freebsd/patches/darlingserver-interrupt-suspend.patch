@@ -1,0 +1,292 @@
+diff --git a/internal-include/darlingserver/call.hpp b/internal-include/darlingserver/call.hpp
+index fa40665faa50..c8bc36a770fa 100644
+--- a/internal-include/darlingserver/call.hpp
++++ b/internal-include/darlingserver/call.hpp
+@@ -54,6 +54,15 @@ namespace DarlingServer {
+ 
+ 		static void sendReply(Message&& reply);
+ 
++		// START_INTERRUPT_CALL_HELPERS
++		// the signal reached the client: the latency record of the diag ring and the count the S2C wait and the watchdog read
++		static void noteSignalArrival(const std::shared_ptr<Thread>& thread);
++		// closes the level of the handler of `frame` (0: the newest one) on behalf of `self`: parks if the level saw a
++		// suspend, sends the reply of `self` and then the replies that waited for the level. with no such level `self` is
++		// refused, so that its client does not wait
++		static void closeInterruptLevel(const std::shared_ptr<Call>& self, const std::shared_ptr<Thread>& thread, uint64_t frame, int code);
++		// END_INTERRUPT_CALL_HELPERS
++
+ 	public:
+ 		Call(std::shared_ptr<Thread> thread, Address replyAddress, dserver_rpc_callhdr_t* callHeader);
+ 		virtual ~Call();
+diff --git a/scripts/generate-rpc-wrappers.py b/scripts/generate-rpc-wrappers.py
+index c793b71aa9d0..cec511a41be9 100755
+--- a/scripts/generate-rpc-wrappers.py
++++ b/scripts/generate-rpc-wrappers.py
+@@ -98,7 +98,7 @@ calls = [
+ 	#     call queued for delivery when the signal was received, the client will send interrupt_enter and immediately receive the reply to the interrupted
+ 	#     call. without handling this gracefully (by saving the reply for later), RPC communication becomes desynchronized and the program crashes.
+ 	#
+-	#     note that this flag should only be used in very special circumstances (the two calls around a signal handler),
++	#     note that this flag should only be used in very special circumstances (the calls around a signal handler),
+ 	#     since it can mask legitimate RPC communication errors.
+ 	#
+ 	#     every wrapper allocates enough space in the reply buffer to hold all possible replies (a truncated one could not be
+@@ -112,7 +112,8 @@ calls = [
+ 	#     request without the token as before, and the wrapper aborts on a reply without it (with an older server it could
+ 	#     not tell its reply from an outer frame's). only usable together with PUSH_UNKNOWN_REPLIES.
+ 	#   PUSH_BEHIND_OWN_REPLY
+-	#     for interrupt_exit, together with PUSH_UNKNOWN_REPLIES. the push is marked, and the server sends the reply back
++	#     for the calls that close an interrupt level (interrupt_exit, interrupt_suspend), together with
++	#     PUSH_UNKNOWN_REPLIES. the push is marked, and the server sends the reply back
+ 	#     behind this call's own reply instead of keeping it for an interrupt level: the level this call closes is going
+ 	#     away, an outer one would keep the reply from the frame that waits for it, and a reply sent back before this call
+ 	#     is answered would be read by the same wrapper again.
+@@ -688,6 +689,15 @@ calls = [
+ 	], [
+ 		('fd', '@fd'),
+ 	]),
++
++	# the whole stop of a thread for thread_suspend: the handler of its signal runs no guest code, so this one call
++	# opens the interrupt level, reports the state, waits for the resume and closes the level. kept at the end: no
++	# existing call number shifts
++	('interrupt_suspend', [
++		# these are in/out pointers
++		('thread_state', 'uint64_t'),
++		('float_state', 'uint64_t'),
++	], [], PUSH_UNKNOWN_REPLIES | PUSH_BEHIND_OWN_REPLY),
+ ]
+ 
+ ALLOWED_PRIVATE_TYPES = [
+diff --git a/src/call.cpp b/src/call.cpp
+index 43c20c68dfb6..47aa2bfa7f29 100644
+--- a/src/call.cpp
++++ b/src/call.cpp
+@@ -222,7 +222,8 @@ std::shared_ptr<DarlingServer::Call> Dar
+ 		// client's problem, never the server's. Drop the reply, but release the synchronization pipe so nobody blocks on it.
+ 		// START_PUSH_REPLY_BYTES
+ 		// The bytes follow the call in the same datagram. Reading them from the client's memory is only right while the
+-		// client is still blocked, which cannot be checked from here. interrupt_exit marks its push with 8 more bytes.
++		// client is still blocked, which cannot be checked from here. A call that closes a level marks its pushes with 8
++		// more bytes.
+ 		const size_t inlineSize = requestMessage.data().size() - sizeof(dserver_rpc_call_push_reply_t);
+ 		const bool returnedByExit = inlineSize == pushReplyCall->reply_size + sizeof(uint64_t);
+ 		const bool hasInlineReply = returnedByExit || inlineSize == pushReplyCall->reply_size;
+@@ -245,9 +246,9 @@ std::shared_ptr<DarlingServer::Call> Dar
+ 		replyToSave.setAddress(requestMessage.address());
+ 
+ 		/* START_ROUTE_PUSHED_REPLY */
+-		// interrupt_exit returns what it read ahead of its own reply: that goes out behind the reply and into no level.
+-		// The one it closes is going away, an outer one would keep the reply from the frame that waits for it, and sent
+-		// back before the reply it would be read by the same wrapper again.
++		// A call that closes a level returns what it read ahead of its own reply: that goes out behind the reply and into no
++		// level. The one it closes is going away, an outer one would keep the reply from the frame that waits for it, and
++		// sent back before the reply it would be read by the same wrapper again.
+ 		// Any other push comes from interrupt_enter of the newest frame: either that call still waits here and its record
+ 		// is not in place, or it is the handler of the top record
+ 		size_t level = 0;
+@@ -904,8 +905,9 @@ void DarlingServer::Call::TaskIs64Bit::p
+ 	_sendReply(code, is64Bit);
+ };
+ 
+-void DarlingServer::Call::InterruptEnter::processCall() {
+-	if (auto t = _thread.lock()) {
++// START_SIGNAL_ARRIVAL
++void DarlingServer::Call::noteSignalArrival(const std::shared_ptr<Thread>& t) {
++	if (t) {
+ 		struct timespec ets; clock_gettime(CLOCK_MONOTONIC, &ets);
+ 		uint64_t nowNs = (uint64_t)ets.tv_sec * 1000000000ull + ets.tv_nsec;
+ 		t->_lastEnterNs.store(nowNs);
+@@ -919,24 +921,21 @@ void DarlingServer::Call::InterruptEnter
+ 		}
+ 		++t->_interruptEnters;
+ 	}
+-	Thread::_handleInterruptEnterForCurrentThread();
+-
+-	_sendReply(0);
+ };
++// END_SIGNAL_ARRIVAL
+ 
+-void DarlingServer::Call::InterruptExit::processCall() {
+-	auto thread = _thread.lock();
+-
++// START_CLOSE_INTERRUPT_LEVEL
++void DarlingServer::Call::closeInterruptLevel(const std::shared_ptr<Call>& self, const std::shared_ptr<Thread>& thread, uint64_t frame, int code) {
+ 	std::unique_lock lock(thread->_rwlock);
+ 
+ 	/* START_INTERRUPT_EXIT_WITHOUT_ENTER */
+ 	// the client's enters and exits do not match: there is no record to take and no duct-taped state to pop
+-	if (!thread->_unwindToInterruptLocked(_body.frame)) {
++	if (!thread->_unwindToInterruptLocked(frame)) {
+ 		lock.unlock();
+ 		callLog.error() << *thread << ": interrupt_exit without an open interrupt_enter" << callLog.endLog;
+-		_sendReply(-EINVAL);
++		self->sendBasicReply(-EINVAL);
+ 		lock.lock();
+-		for (auto& reply : thread->_takeReturnedRepliesLocked(this)) {
++		for (auto& reply : thread->_takeReturnedRepliesLocked(self.get())) {
+ 			thread->_sendSavedReplyLocked(std::move(reply));
+ 		}
+ 		return;
+@@ -953,7 +952,8 @@ void DarlingServer::Call::InterruptExit:
+ 	thread->_dropAbandonedInterruptStates();
+ 
+ 	// a handler nested in the suspend handler has its own record and does not park for it
+-	if (tmp.suspendHandlerSeen) {
++	// a dead thread must not park: nothing would resume it
++	if (tmp.suspendHandlerSeen && !thread->isDead()) {
+ 		// a suspend that arrived while this handler was in flight sent no signal of its own: park here until resume,
+ 		// then end the in-flight state (under the suspend lock) so the next suspend signals again
+ 		bool parked = dtape_thread_wait_while_user_suspended_exit(thread->_dtapeThread);
+@@ -966,14 +966,14 @@ void DarlingServer::Call::InterruptExit:
+ 	// a signal that arrived while we were parked above makes this very call an interrupted one: its reply then waits in
+ 	// that record, and the saved ones have to wait there behind it. Nothing parks or pops a record from here on
+ 	lock.lock();
+-	auto outer = thread->_interruptedRecordLocked(shared_from_this());
++	auto outer = thread->_interruptedRecordLocked(self);
+ 	lock.unlock();
+ 
+-	_sendReply(0);
++	self->sendBasicReply(code);
+ 
+ 	// taken and queued under one lock: a reply returned after this finds no unanswered exit and goes out behind all of it
+ 	lock.lock();
+-	auto returned = thread->_takeReturnedRepliesLocked(this);
++	auto returned = thread->_takeReturnedRepliesLocked(self.get());
+ 	const auto count = tmp.pushedReplies.size() + tmp.heldReplies.size() + returned.size();
+ 	if (count > 0) {
+ 		callLog.debug() << *thread << ": Going to send saved reply (" << count << ")" << callLog.endLog;
+@@ -990,6 +990,46 @@ void DarlingServer::Call::InterruptExit:
+ 	}
+ 	/* END_SEND_SAVED_REPLIES */
+ };
++// END_CLOSE_INTERRUPT_LEVEL
++
++void DarlingServer::Call::InterruptEnter::processCall() {
++	noteSignalArrival(_thread.lock());
++	Thread::_handleInterruptEnterForCurrentThread();
++
++	_sendReply(0);
++};
++
++void DarlingServer::Call::InterruptExit::processCall() {
++	closeInterruptLevel(shared_from_this(), _thread.lock(), _body.frame, 0);
++};
++
++// START_INTERRUPT_SUSPEND
++// interrupt_enter, thread_suspended and interrupt_exit in one. The level is still needed: the signal may have caught the
++// thread inside a call, which has to be finished here and its reply kept until this call has been answered
++void DarlingServer::Call::InterruptSuspend::processCall() {
++	noteSignalArrival(_thread.lock());
++	Thread::_handleInterruptEnterForCurrentThread();
++
++	auto thread = _thread.lock();
++	++thread->_suspendedCalls;
++	{
++		std::unique_lock lock(thread->_rwlock);
++		thread->_interrupts.back().suspendHandlerSeen = true;
++	}
++
++	int code = 0;
++	try {
++		thread->waitWhileUserSuspended(_body.thread_state, _body.float_state);
++	} catch (const std::system_error& e) {
++		// the state could not be read: the client resumes what it has, and the level still has to be closed
++		callLog.error() << *thread << ": interrupt_suspend cannot read the thread state: " << e.what() << callLog.endLog;
++		code = -e.code().value();
++	}
++
++	// doWork() opened the level for this call and nothing opens another above it while the client waits: it is the newest
++	closeInterruptLevel(shared_from_this(), thread, 0, code);
++};
++// END_INTERRUPT_SUSPEND
+ 
+ void DarlingServer::Call::ConsoleOpen::processCall() {
+ 	static Log consoleLog("console");
+diff --git a/src/thread.cpp b/src/thread.cpp
+index 5e899b6eb5a1..b941892ea80d 100644
+--- a/src/thread.cpp
++++ b/src/thread.cpp
+@@ -330,6 +330,13 @@ bool DarlingServer::Thread::hasPendingCa
+ 	return static_cast<bool>(_pendingCall);
+ };
+ 
++// START_SIGNAL_CALLS
++// a signal handler of the client begins with one of these: it takes the thread from whatever it runs
++static bool opensInterruptLevel(const std::shared_ptr<DarlingServer::Call>& call) {
++	return call && (call->number() == DarlingServer::Call::Number::InterruptEnter || call->number() == DarlingServer::Call::Number::InterruptSuspend);
++};
++// END_SIGNAL_CALLS
++
+ void DarlingServer::Thread::setPendingCall(std::shared_ptr<Call> newPendingCall) {
+ 	std::unique_lock lock(_rwlock);
+ 	/* START_COUNT_WAITING_INTERRUPT_ENTER */
+@@ -340,12 +347,13 @@ void DarlingServer::Thread::setPendingCa
+ 	/* END_COUNT_WAITING_INTERRUPT_ENTER */
+ 	/* START_OPEN_UNANSWERED_EXIT */
+ 	// registered on arrival too: its handler can return a reply to it before it is processed
+-	if (newPendingCall && newPendingCall->number() == Call::Number::InterruptExit) {
++	// interrupt_suspend has no exit call of its own: it closes its level itself
++	if (newPendingCall && (newPendingCall->number() == Call::Number::InterruptExit || newPendingCall->number() == Call::Number::InterruptSuspend)) {
+ 		_unansweredExits.emplace_back(newPendingCall, std::deque<Message>());
+ 	}
+ 	/* END_OPEN_UNANSWERED_EXIT */
+ 	if (newPendingCall && _pendingCall) {
+-		if (newPendingCall->number() == Call::Number::InterruptEnter) {
++		if (opensInterruptLevel(newPendingCall)) {
+ 			// InterruptEnter calls can occur after we receive a call but before we start processing it,
+ 			// so we need to handle this case gracefully. we do so by saving the interrupt and scheduling
+ 			// it to be processed once the pending call becomes active and suspends or exits.
+@@ -367,14 +375,14 @@ void DarlingServer::Thread::setPendingCa
+ 			return;
+ 		}
+ 	}
+-	if (newPendingCall && _continuationCallback && newPendingCall->number() != Call::Number::InterruptEnter) {
++	if (newPendingCall && _continuationCallback && !opensInterruptLevel(newPendingCall)) {
+ 		// A thread parked with a pending continuation (e.g. parked by a profiler's thread_suspend while
+ 		// inside an interrupted call) must not take a regular call into _pendingCall: doWork() treats
+ 		// "pending call + pending continuation" as a fatal invariant and aborts the server. A burst of
+ 		// such calls buffered while the thread stayed parked made the first call take the slot and the
+ 		// rest pile up as overlaps right before the abort. Queue it behind the park instead; the
+-		// doneWorking drain replays it from _pendingInterrupts once the park ends. InterruptEnter is
+-		// excluded: doWork() unwraps the continuation for it before that invariant is checked.
++		// doneWorking drain replays it from _pendingInterrupts once the park ends. The calls that open an
++		// interrupt level are excluded: doWork() unwraps the continuation for them before that invariant is checked.
+ 		static std::atomic<unsigned long> contParkCount{0};
+ 		unsigned long cn = ++contParkCount;
+ 		if (cn <= 50 || (cn & (cn - 1)) == 0) {
+@@ -840,9 +848,14 @@ void DarlingServer::Thread::doWork() {
+ 		}
+ 		/* END_DEAD_NO_NEW_CALL */
+ 
+-		if (!_pendingCallOverride && _pendingCall && _pendingCall->number() == Call::Number::InterruptEnter) {
+-			const auto& handler = static_cast<Call::InterruptEnter*>(_pendingCall.get())->body();
+-			_openInterruptRecordLocked(handler.frame, handler.stack_base, handler.stack_size);
++		if (!_pendingCallOverride && opensInterruptLevel(_pendingCall)) {
++			if (_pendingCall->number() == Call::Number::InterruptEnter) {
++				const auto& handler = static_cast<Call::InterruptEnter*>(_pendingCall.get())->body();
++				_openInterruptRecordLocked(handler.frame, handler.stack_base, handler.stack_size);
++			} else {
++				// interrupt_suspend closes its level before it is answered: no frame names it, and it shows none as left
++				_openInterruptRecordLocked(0, 0, 0);
++			}
+ 			/* START_INTERRUPT_SAVE_CONTEXT */
+ 			_interrupts.back().savedStack = _stack;
+ 			_interrupts.back().savedContext = _resumeContext;
+@@ -2544,7 +2557,7 @@ void DarlingServer::Thread::_handleInter
+ struct DsdiagLastSlot {
+ 	std::atomic<int32_t> tid; int32_t nstid; uint64_t ns; uint32_t kind; uint32_t pad; uint64_t n;
+ 	uint64_t callNum; uint64_t callNs; uint64_t sigNs; uint64_t events;
+-	// 64..127: suspend handshake — signal held (6) / released (7) last time and count, last thread_suspended call (n 23)
++	// 64..127: suspend handshake — signal held (6) / released (7) last time and count, last thread_suspended or interrupt_suspend call
+ 	uint64_t heldNs; uint64_t heldCount; uint64_t releasedNs; uint64_t releasedCount; uint64_t suspendedNs; uint64_t suspendedCount; uint64_t sigCount; uint64_t pad2;
+ };
+ static_assert(sizeof(DsdiagLastSlot) == 128, "slot size");
+@@ -2587,7 +2600,7 @@ static void dsdiagLastRecord(int kind, i
+ 		if (kind == 5) { sl.sigNs = ns; sl.sigCount++; }
+ 		if (kind == 6) { sl.heldNs = ns; sl.heldCount++; }
+ 		if (kind == 7) { sl.releasedNs = ns; sl.releasedCount++; }
+-		if (kind == 8 && n == 23) { sl.suspendedNs = ns; sl.suspendedCount++; }
++		if (kind == 8 && (n == 23 || n == dserver_callnum_interrupt_suspend)) { sl.suspendedNs = ns; sl.suspendedCount++; }
+ 		return;
+ 	}
+ 	// table full: never overwrite another thread's slot; count the dropped event in header u64[5]

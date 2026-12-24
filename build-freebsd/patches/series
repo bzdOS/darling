@@ -817,3 +817,5 @@ xnu emulation-vm-allocate-fixed.patch
 darlingserver darlingserver-fp-state.patch
 # the whole float state of a thread, in the guest
 xnu xnu-emulation-fp-state.patch
+# thread_suspend costs the stopped thread one call instead of three
+darlingserver darlingserver-interrupt-suspend.patch
