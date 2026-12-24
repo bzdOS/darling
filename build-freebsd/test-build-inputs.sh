@@ -47,11 +47,21 @@ build-darlingserver.sh|darlingserver
 guest-images.sh|guest images
 build-foundation-only.sh|stand-in data
 framework-rebuild-guard.sh|staged images
+framework_links.py|staged images
+browser-imports-check.py|staged images
+image-coverage.py|staged images
 run-smoke.sh|smoke"
 printf '%s\n' "$STEPS" | while IFS='|' read -r s _; do
-	printf '[ "${FAIL_STEP:-}" != %s ] || { echo "diagnostic of %s"; exit 3; }\n' "$s" "$s" >"$A/src/build-freebsd/$s"
+	case "$s" in
+	*.py) printf 'import os, sys\nif os.environ.get("FAIL_STEP") == "%s":\n    print("diagnostic of %s", flush=True)\n    sys.exit(3)\n' \
+		"$s" "$s" ;;
+	*) printf '[ "${FAIL_STEP:-}" != %s ] || { echo "diagnostic of %s"; exit 3; }\n' "$s" "$s" ;;
+	esac >"$A/src/build-freebsd/$s"
 done
-for s in submodule-sync.py image_owners.py browser-imports-check.py; do : >"$A/src/build-freebsd/$s"; done
+# the other python tools the script starts do nothing here
+for s in $(sed 's/#.*//' "$HERE/build-all.sh" | grep -oE '[A-Za-z0-9_-]+\.py' | sort -u); do
+	[ -f "$A/src/build-freebsd/$s" ] || : >"$A/src/build-freebsd/$s"
+done
 : >"$A/src/tests/load-wayland-backend.m" # the default test source: with it the build reaches the smoke step
 build_all() {
 	OUT=$(cd "$A" && FAIL_STEP=$1 DARLING_SRC_DIR=$A/src DARLING_BUILD_DIR=$A/build DARLING_OVERLAY=$A/overlay \
