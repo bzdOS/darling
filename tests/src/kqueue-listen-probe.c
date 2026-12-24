@@ -2,8 +2,9 @@
  * EVFILT_READ by a thread that blocks in kevent64 with no timeout, on the same queue as the Mach port that wakes it.
  * The client is a thread of the server first, then another process. Cases: a connection made before the watch and one
  * made while the thread waits, level-triggered repetition, two in the backlog, the request read after accept (EAGAIN
- * before it arrives), the reply, EV_ONESHOT and end of stream. Prints KQL lines and a last line PROBE-OK or
- * PROBE-FAIL; a wait that never returns is reported by a watchdog with the name of the step. */
+ * before it arrives), the reply, EV_ONESHOT and end of stream. A watch also has to survive what happens to
+ * descriptor numbers: one dup2'ed over, and one that another thread is closing. Prints KQL lines and a last line
+ * PROBE-OK or PROBE-FAIL; a wait that never returns is reported by a watchdog with the name of the step. */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -13,9 +14,11 @@
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/event.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -353,6 +356,178 @@ static void backlog_of_two(const struct client* first, const struct client* seco
 	close(listener);
 }
 
+/* START_NUMBERS_IN_MOTION */
+/* A watch belongs to the file it was made for, not to its number: dropping one file by close or dup2 must not take
+ * the watch of the file that has the number next. */
+
+#define BUSY_SAMPLE 2000
+#define BUSY_LIMIT (1 << 20)
+#define BUSY_SECONDS 1.5
+
+struct busy_queue {
+	int kq;
+	int pipes[2];
+	struct kevent64_s* changes;
+	int count;
+	volatile int ready, go, entered, left;
+};
+
+struct closer {
+	int fd;
+	volatile int ready, go, closing;
+};
+
+static double now(void)
+{
+	struct timeval tv;
+
+	gettimeofday(&tv, NULL);
+	return tv.tv_sec + tv.tv_usec / 1e6;
+}
+
+static void watch_on(int queue, int fd, const char* what)
+{
+	struct kevent64_s change;
+
+	EV_SET64(&change, fd, EVFILT_READ, EV_ADD, 0, 0, 0, 0, 0);
+	check(kevent64(queue, &change, 1, NULL, 0, 0, NULL) == 0, what, errno, fd);
+}
+
+static void expect_event(int queue, int fd, const char* what)
+{
+	struct timespec limit = { 3, 0 };
+	struct kevent64_s event;
+	int n;
+
+	memset(&event, 0, sizeof(event));
+	n = kevent64(queue, NULL, 0, &event, 1, 0, &limit);
+	check(n == 1 && event.ident == (uint64_t)fd, what, n, n == 1 ? (long)event.ident : errno);
+}
+
+static void watch_after_dup2(void)
+{
+	int first[2], second[2], queue;
+
+	begin("a watch on a number that dup2 gave to another file");
+	queue = kqueue();
+	check(pipe(first) == 0 && pipe(second) == 0, "pipes", errno, 0);
+	watch_on(queue, first[0], "watch of the first file");
+	check(dup2(second[0], first[0]) == first[0], "dup2", errno, first[0]);
+	watch_on(queue, first[0], "watch of the second file");
+	check(write(second[1], "x", 1) == 1, "write", errno, 0);
+	expect_event(queue, first[0], "event of the second file");
+	close(first[0]);
+	close(first[1]);
+	close(second[0]);
+	close(second[1]);
+	close(queue);
+}
+
+/* keeps the lock of a queue for as long as its change list takes */
+static void* hold_queue(void* arg)
+{
+	struct busy_queue* busy = arg;
+
+	busy->ready = 1;
+	while (!busy->go)
+		usleep(1000);
+	busy->entered = 1;
+	check(kevent64(busy->kq, busy->changes, busy->count, NULL, 0, 0, NULL) == 0, "changes of the busy queue", errno, 0);
+	busy->left = 1;
+	return NULL;
+}
+
+static void* close_number(void* arg)
+{
+	struct closer* closer = arg;
+
+	closer->ready = 1;
+	while (!closer->go)
+		usleep(1000);
+	closer->closing = 1;
+	check(close(closer->fd) == 0, "close of the old descriptor", errno, closer->fd);
+	return NULL;
+}
+
+/* The order of a server that starts while other threads close files: a socket is made, bound and watched before a
+ * close() of another thread has returned. That close is kept unfinished by a queue which is busy with changes. */
+static void watch_during_close(void)
+{
+	struct busy_queue busy = { 0 };
+	struct closer closer = { 0 };
+	struct sockaddr_in name;
+	pthread_t holder, closing;
+	int queue, listener, client, port, i, reused, at_once;
+	double took;
+
+	begin("a listening socket watched during a close of another thread");
+	/* close() goes through the queues in the order of their numbers: the busy one comes first */
+	busy.kq = kqueue();
+	queue = kqueue();
+	check(busy.kq >= 0 && queue > busy.kq, "order of the queues", busy.kq, queue);
+	check(pipe(busy.pipes) == 0, "pipe", errno, 0);
+	watch_on(busy.kq, busy.pipes[0], "watch of the busy queue");
+	busy.changes = calloc(BUSY_LIMIT, sizeof(*busy.changes));
+	if (busy.changes == NULL) {
+		check(0, "memory for the changes", errno, 0);
+		return;
+	}
+	for (i = 0; i < BUSY_LIMIT; i++)
+		EV_SET64(&busy.changes[i], busy.pipes[0], EVFILT_READ, i % 2 ? EV_ENABLE : EV_DISABLE, 0, 0, 0, 0, 0);
+	took = now();
+	check(kevent64(busy.kq, busy.changes, BUSY_SAMPLE, NULL, 0, 0, NULL) == 0, "sample of changes", errno, 0);
+	took = now() - took;
+	busy.count = BUSY_LIMIT;
+	if (took * BUSY_LIMIT > BUSY_SECONDS * BUSY_SAMPLE)
+		busy.count = ((int)(BUSY_SAMPLE * BUSY_SECONDS / took) | 1) + 1;
+
+	pthread_create(&holder, NULL, hold_queue, &busy);
+	pthread_create(&closing, NULL, close_number, &closer);
+	while (!busy.ready || !closer.ready)
+		usleep(1000);
+	/* opened after the threads are up, so that the lowest free number stays the one it leaves */
+	closer.fd = dup(busy.pipes[1]);
+	check(closer.fd >= 0, "dup", errno, 0);
+	busy.go = 1;
+	while (!busy.entered)
+		usleep(1000);
+	usleep(20000);
+	closer.go = 1;
+	while (!closer.closing)
+		usleep(1000);
+	/* XNU frees the number at once; an implementation may keep it until the close is done */
+	for (i = 0; i < 100 && fcntl(closer.fd, F_GETFD) != -1; i++)
+		usleep(2000);
+	at_once = i < 100;
+
+	listener = listening_socket(&port);
+	watch_on(queue, listener, "watch of the listening socket");
+	reused = listener == closer.fd;
+	check(!reused || !busy.left, "the busy queue was let go before the watch, nothing was measured", busy.count, 0);
+	printf("KQL the number of the closed descriptor: %s, %s by the listening socket (%d changes)\n",
+	    at_once ? "free at once" : "kept during the close", reused ? "taken" : "not taken", busy.count);
+	pthread_join(closing, NULL);
+	pthread_join(holder, NULL);
+
+	client = socket(AF_INET, SOCK_STREAM, 0);
+	memset(&name, 0, sizeof(name));
+	name.sin_len = sizeof(name);
+	name.sin_family = AF_INET;
+	name.sin_port = port;
+	name.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	check(connect(client, (struct sockaddr*)&name, sizeof(name)) == 0, "connect", errno, 0);
+	expect_event(queue, listener, "event of the listening socket");
+
+	close(client);
+	close(listener);
+	close(busy.pipes[0]);
+	close(busy.pipes[1]);
+	close(busy.kq);
+	close(queue);
+	free(busy.changes);
+}
+/* END_NUMBERS_IN_MOTION */
+
 int main(void)
 {
 	struct client thread = { "client thread", -1, -1 }, process = { "client process", -1, -1 };
@@ -401,6 +576,8 @@ int main(void)
 	cases(&thread);
 	cases(&process);
 	backlog_of_two(&thread, &process);
+	watch_after_dup2();
+	watch_during_close();
 
 	begin("end");
 	printf("KQL wake messages sent %d, taken %d\n", wakes_sent, wakes_seen);
