@@ -12,10 +12,14 @@
 # Usage: sh build-freebsd/probe-log-sync-test.sh
 set -u
 REAL_SRC="${DARLING_SRC_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
-BD="${DARLING_BUILD_DIR:-/tmp/probe-log-sync-test-$$}"
-TMP_SRC="/tmp/probe-log-sync-src-$$"
-fail() { echo "FAIL: $*"; rm -rf "$BD" "$TMP_SRC" "${BD2:-}" "${DARLING_OVERLAY:-}"; exit 1; }
-rm -rf "$BD" "$TMP_SRC"; mkdir -p "$BD" "$TMP_SRC/build-freebsd" "$TMP_SRC/tests"
+# Every directory is its own: the build directory and the overlay of the caller are never read or removed.
+T=$(mktemp -d "${TMPDIR:-/tmp}/probe-log-sync-test.XXXXXX") || exit 1
+trap 'rm -rf "$T"' EXIT
+BD="$T/build"; TMP_SRC="$T/src"; BD2="$T/build2"
+fail() { echo "FAIL: $*"; exit 1; }
+mkdir -p "$BD" "$BD2" "$TMP_SRC/build-freebsd" "$TMP_SRC/tests" "$T/overlay"
+# the run lock of this test, not any run lock of the machine
+export SERIES_LOCK_FILE="$BD/.darling-run.lock"
 # stage the runner and its sourced helpers into temp SRC
 cp "$REAL_SRC/build-freebsd/run-fsops-probe.sh" "$TMP_SRC/build-freebsd/"
 cp "$REAL_SRC/build-freebsd/probe-launch.sh" "$TMP_SRC/build-freebsd/"
@@ -34,8 +38,7 @@ LOG="$BD/fsops-probe.log"
 echo "FSOPS-VERDICT pass n=99 bad=0" > "$LOG"
 export DARLING_SRC_DIR="$TMP_SRC"
 export DARLING_BUILD_DIR="$BD"
-export DARLING_OVERLAY="${DARLING_OVERLAY:-/tmp/probe-log-sync-overlay-$$}"
-mkdir -p "$DARLING_OVERLAY"
+export DARLING_OVERLAY="$T/overlay"
 START=$(date +%s)
 WAIT=10 sh "$TMP_SRC/build-freebsd/run-fsops-probe.sh" 10
 RC=$?
@@ -49,8 +52,6 @@ grep -q "n=99" "$LOG" && fail "stale verdict n=99 still in log"
 echo "probe-log-sync-test: PASS (n=27, elapsed=${ELAPSED}s)"
 # Scenario 2: no verdict at all -> the FAIL line carries bytes=/mtime=/prefix_files=
 # and the path of the saved copy, and the copy keeps what the guest printed.
-BD2="/tmp/probe-log-noverdict-$$"
-rm -rf "$BD2"; mkdir -p "$BD2"
 cat > "$BD2/launch-dynamic" <<'EOF'
 #!/bin/sh
 echo "guest started, no verdict follows"
@@ -71,5 +72,4 @@ SAVED=$(ls "$BD2"/fsops-probe.fail-*.log 2>/dev/null | head -1)
 printf '%s\n' "$OUT" | grep -q "saved=$SAVED" || fail "saved=$SAVED missing from the FAIL line"
 grep -q "guest started" "$SAVED" || fail "saved copy has no guest line"
 echo "probe-log-sync-test: PASS no-verdict (saved=$SAVED)"
-rm -rf "$BD" "$BD2" "$DARLING_OVERLAY" "$TMP_SRC"
 exit 0

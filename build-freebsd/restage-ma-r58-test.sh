@@ -28,6 +28,9 @@ mkdir -p "$FB" "$OV/usr/lib/system" \
          "$OV/System/Library/Frameworks/CoreGraphics.framework/Versions/A" \
          "$SRC/src/frameworks/MediaAccessibility/src" "$SRC/build-freebsd" "$BD"
 
+# the script and the guard take each other from DARLING_SRC_DIR/build-freebsd, so the fake tree has both
+cp "$SCRIPT" "$GUARD" "$SRC/build-freebsd/"
+
 cat >"$FB/clang" <<'EOF'
 #!/bin/sh
 out=""; prev=""
@@ -80,8 +83,10 @@ echo "fake cf" >"$OV/System/Library/Frameworks/CoreFoundation.framework/Versions
 echo "fake ns" >"$OV/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"
 echo "fake cg" >"$OV/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"
 echo "CGColorCreateGenericGray" >"$SRC/src/frameworks/MediaAccessibility/src/MediaAccessibility.c"
-grep '^System/Library/Frameworks/MediaAccessibility' "$HERE/framework-stage-list.txt" >"$SCRATCH/ma-only-stage-list.txt"
-[ -s "$SCRATCH/ma-only-stage-list.txt" ] || fail "no MA line in stage list"
+# the row of the image, with the only sources the fake tree has
+awk -F ' [|] ' -v fw="$FW" '$1 == fw { print $1 " | src/frameworks/MediaAccessibility/ build-freebsd/restage-ma-r58.sh | " $3 }' \
+	"$HERE/framework-stage-list.txt" >"$SRC/build-freebsd/framework-stage-list.txt"
+[ -s "$SRC/build-freebsd/framework-stage-list.txt" ] || fail "no MA line in stage list"
 
 run_restage() {
 	FAKE_CGCOLOR="$1" PATH="$FB:$PATH" REALPY="$REALPY" \
@@ -108,7 +113,6 @@ grep -q "^$FW " "$BD/framework-build-md5.txt" || fail "success case baseline lac
 set +e
 FAKE_CGCOLOR=2 PATH="$FB:$PATH" REALPY="$REALPY" \
 	DARLING_SRC_DIR="$SRC" OVERLAY="$OV" BUILD="$BD" \
-	FRAMEWORK_LIST="$SCRATCH/ma-only-stage-list.txt" \
 	sh "$GUARD" --rebuild >"$SCRATCH/guard.log" 2>&1
 guard_rc=$?
 set -e

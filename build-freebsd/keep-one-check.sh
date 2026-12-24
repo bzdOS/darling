@@ -68,8 +68,9 @@ if [ $MODE = apply ] && [ -z "$KEEPONE_LOCKED" ]; then
 	case $_rc in 73|75) echo "KEEP-ONE apply skipped: $B/.darling-run.lock is held (a series is running)"; exit 3;; esac
 	exit $_rc
 fi
-# stale mldr RPC sockets: /tmp/darling-mldr-<pid>-<fd>, a socket, pid dead, nobody holds it (fstat on the path lists no process),
+# stale mldr RPC sockets: /tmp/darling-mldr-<pid>-<fd> (KEEPONE_SOCKETS names another directory), a socket, pid dead, nobody holds it (fstat on the path lists no process),
 # older than 5 min (every condition re-checked per entry)
+SOCKETS="${KEEPONE_SOCKETS:-/tmp}"
 stale_sock() { # $1 = path
 	[ -S "$1" ] || return 1
 	_b=${1##*/}; _x=${_b#darling-mldr-}; _pid=${_x%%-*}
@@ -82,14 +83,14 @@ stale_sock() { # $1 = path
 }
 if [ $CLEAN = 1 ]; then
 	rm_n=0; live=0
-	for _f in /tmp/darling-mldr-[0-9]*-[0-9]*; do
+	for _f in "$SOCKETS"/darling-mldr-[0-9]*-[0-9]*; do
 		[ -S "$_f" ] || continue
 		if stale_sock "$_f"; then { rm -f "$_f" 2>/dev/null || sudo -n rm -f "$_f" 2>/dev/null; } && [ ! -e "$_f" ] && rm_n=$((rm_n+1)); else live=$((live+1)); fi
 	done
 	echo "KEEP-ONE sockets removed=$rm_n kept_live=$live"
 	[ $# -eq 1 ] && exit 0
 fi
-ns=0; for _f in /tmp/darling-mldr-[0-9]*-[0-9]*; do stale_sock "$_f" && ns=$((ns+1)); done
+ns=0; for _f in "$SOCKETS"/darling-mldr-[0-9]*-[0-9]*; do stale_sock "$_f" && ns=$((ns+1)); done
 
 # dirs holding sources that are not in git (cc.sh, link.sh, *.c, *.m, *.s, headers)
 KEEP_SRC="dyld-raw *-relink* lsk-* me-lsk marker-suppl suppl-stubs* supl-bind* un-bind atomic-* extras-noobjc objc-suppl wl-debug-src"

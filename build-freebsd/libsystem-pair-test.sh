@@ -43,9 +43,10 @@ printf '%s\n' "$out" | grep -q '^GUARD-FAIL libsystem libSystem.B overlay .* != 
 rm -f "$T/eq/build/src/external/libc/libsystem_c.dylib"; out=$(run "$T/eq" 0)
 printf '%s\n' "$out" | grep -q '^GUARD-FAIL libsystem libsystem_c unverified'; ck missing-red $?
 # 6. real Mach-O: LC_UUID lands in the identity (only when a build tree is given)
-if [ -n "${DARLING_BUILD_DIR:-}" ] && [ -f "$DARLING_BUILD_DIR/src/external/libsystem/libSystem.B.dylib" ]; then
+RB="${SELFTESTS_BUILD_DIR:-${DARLING_BUILD_DIR:-}}"
+if [ -n "$RB" ] && [ -f "$RB/src/external/libsystem/libSystem.B.dylib" ]; then
 	id=$(DARLING_OVERLAY=/none _LOCAL=/none DARLING_BUILD_DIR=/none \
-		sh -c '. "$1/block.sh"; prov_ident "$2"' sh "$T" "$DARLING_BUILD_DIR/src/external/libsystem/libSystem.B.dylib")
+		sh -c '. "$1/block.sh"; prov_ident "$2"' sh "$T" "$RB/src/external/libsystem/libSystem.B.dylib")
 	printf '%s\n' "$id" | grep -Eq '^[0-9a-f]+/[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$'; ck real-uuid $?
 else
 	echo "note: no DARLING_BUILD_DIR Mach-O, UUID check skipped"

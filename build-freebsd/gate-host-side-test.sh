@@ -12,27 +12,29 @@ for p in SERVER_HOST_CHECKS NOKILL STAGED_DRIFT; do
 	[ -s "$T/$p.sh" ] || bad "no section $p"
 done
 
-# --- 1. host checks: stand-ins that pass only when all eight are running at once
-mkdir -p "$T/h/shared-memory-selftest" "$T/h/message-selftest" "$T/h/monitor-selftest" "$T/tmp"
+# --- 1. host checks: stand-ins for every "NAME script" pair of the section, that pass only when all are running at once
+WANTED="RPC-REPLY SHARED-MEMORY SEND-QUEUE EVENT-LOOP BUILD-INPUTS CPU-TIMES TREE-OWNER FIXED-TMP-NAMES MEDIA-WORDS CSOPS-SIGNATURE SELFTESTS"
+sed -n '/^host_checks "/,$p' "$T/SERVER_HOST_CHECKS.sh" | grep -v '^#' | grep -oE '"[A-Z-]+ [^" ]+"' | tr -d '"' >"$T/pairs"
+NAMES=$(cut -d' ' -f1 "$T/pairs" | tr '\n' ' ')
+[ "${NAMES% }" = "$WANTED" ] || bad "the gate runs the host checks: ${NAMES}, wanted: $WANTED"
+COUNT=$(wc -l <"$T/pairs" | tr -d ' ')
+mkdir -p "$T/tmp"
 stand_in() { # script name seconds-after-the-meeting
 	cat >"$T/h/$1" <<STUB
 touch "$T/met/$2"
 n=0
-while [ \$(ls "$T/met" | wc -l) -lt 8 ]; do n=\$((n+1)); [ \$n -gt 100 ] && { echo "$2 ran alone"; exit 7; }; sleep 0.1; done
+while [ \$(ls "$T/met" | wc -l) -lt $COUNT ]; do n=\$((n+1)); [ \$n -gt 100 ] && { echo "$2 ran alone"; exit 7; }; sleep 0.1; done
 sleep $3
 echo "output of $2"
 [ -f "$T/how/$2" ] && . "$T/how/$2"
 exit 0
 STUB
 }
-stand_in rpc-own-reply-check.sh RPC-REPLY 0.5
-stand_in shared-memory-selftest/run.sh SHARED-MEMORY 0.3
-stand_in message-selftest/run.sh SEND-QUEUE 0.2
-stand_in monitor-selftest/run.sh EVENT-LOOP 0.1
-stand_in test-build-inputs.sh BUILD-INPUTS 0
-stand_in cpu-times-check.sh CPU-TIMES 0
-stand_in tree-owner-test.sh TREE-OWNER 0
-stand_in fixed-tmp-names-check.sh FIXED-TMP-NAMES 0
+while read -r name script; do
+	mkdir -p "$(dirname "$T/h/$script")"
+	case $name in RPC-REPLY) late=0.5 ;; SHARED-MEMORY) late=0.3 ;; SEND-QUEUE) late=0.2 ;; EVENT-LOOP) late=0.1 ;; *) late=0 ;; esac
+	stand_in "$script" "$name" "$late"
+done <"$T/pairs"
 checks() { # -> $T/out, stage_fail calls counted in it
 	rm -rf "$T/met"; mkdir -p "$T/met" "$T/how"
 	(
@@ -45,9 +47,7 @@ checks() { # -> $T/out, stage_fail calls counted in it
 	) >"$T/out" 2>&1
 	rm -rf "$T/how"
 }
-printf '%s\n' "RPC-REPLY pass" "SHARED-MEMORY pass" "SEND-QUEUE pass" "EVENT-LOOP pass" "BUILD-INPUTS pass" "CPU-TIMES pass" "TREE-OWNER pass" \
-	"FIXED-TMP-NAMES pass" \
-	>"$T/want"
+for name in $WANTED; do echo "$name pass"; done >"$T/want"
 checks
 cmp -s "$T/want" "$T/out" || bad "all pass: $(tr '\n' '|' <"$T/out")"
 
@@ -56,13 +56,13 @@ echo 'exit 3' >"$T/how/SHARED-MEMORY"		# a failing check
 echo 'kill -9 $$' >"$T/how/SEND-QUEUE"		# a killed one
 echo 'kill -9 $PPID' >"$T/how/EVENT-LOOP"	# one that leaves no status
 checks
-printf '%s\n' "RPC-REPLY pass" \
-	"SHARED-MEMORY FAIL rc=3" "output of SHARED-MEMORY" "STAGECHK FAIL shared-memory=FAIL" \
-	"SEND-QUEUE FAIL rc=137" "output of SEND-QUEUE" "STAGECHK FAIL send-queue=FAIL" \
-	"EVENT-LOOP FAIL rc=none" "output of EVENT-LOOP" "STAGECHK FAIL event-loop=FAIL" \
-	"BUILD-INPUTS pass" "CPU-TIMES pass" "TREE-OWNER pass" "FIXED-TMP-NAMES pass" "STAGE-FAIL" >"$T/want"
+for name in $WANTED; do
+	case $name in SHARED-MEMORY) rc=3 ;; SEND-QUEUE) rc=137 ;; EVENT-LOOP) rc=none ;; *) echo "$name pass"; continue ;; esac
+	printf '%s\n' "$name FAIL rc=$rc" "output of $name" "STAGECHK FAIL $(echo "$name" | tr A-Z a-z)=FAIL"
+done >"$T/want"
+echo STAGE-FAIL >>"$T/want"
 # the shell may report the killed process on stderr: compare the lines of the contract only
-grep -E '^(RPC-REPLY|SHARED-MEMORY|SEND-QUEUE|EVENT-LOOP|BUILD-INPUTS|CPU-TIMES|TREE-OWNER|FIXED-TMP-NAMES|STAGECHK|STAGE-FAIL|output of)' "$T/out" >"$T/got"
+grep -E "^($(echo "$WANTED" | tr ' ' '|')|STAGECHK|STAGE-FAIL|output of)" "$T/out" >"$T/got"
 cmp -s "$T/want" "$T/got" || bad "failures: $(tr '\n' '|' <"$T/out")"
 [ -z "$(ls "$T/tmp")" ] || bad "the host checks left files: $(ls "$T/tmp")"
 

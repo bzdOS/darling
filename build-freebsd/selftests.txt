@@ -1,0 +1,55 @@
+# build-freebsd host selftest registry. One row per *-test.sh, *-selftest.sh, test-*.sh, test-*.py.
+# Format: <script> <kind> <rest>
+#   gate <seconds>   self-contained host test (own TMPDIR, no guest/sudo/build dir); selftests-run.sh runs it in the gate and stops it after <seconds>
+#   script <caller>  an existing build/gate script really executes it (sh/python/gate_probe/host_checks arg); the runner verifies that exec line
+#   guest <reason>   needs the built guest/server/build/image environment; the fast node host gate does not run it
+#   obsolete <replacement>  it tests something that no longer exists
+build-appkit-sync-test.sh gate 120
+build-bundle-principal-class-test.sh guest builds a window probe, not a test by itself; run-bundle-principal-class.sh runs it through TEST_BUILD_SH and needs the guest
+build-gui-md5-guard-test.sh gate 120
+build-wayland-surface-test.sh guest needs built wayland shim objects and DARLING_BUILD_DIR/DARLING_OVERLAY; links build artifacts, not a fast host mktemp test
+build-wayland-window-test.sh guest builds a window probe, not a test by itself; run-wayland-window-probe.sh runs it through TEST_BUILD_SH and needs the guest
+chrome-series-pidwait-test.sh gate 120
+crash-dump-selftest.sh gate 120
+crash-probe-race-selftest.sh gate 120
+crash-probe-reentry-selftest.sh gate 120
+csops-signature-test.sh script stage-gate.sh
+disk-guard-selftest.sh guest needs DARLING_BUILD_DIR/build environment (standalone host run exits 2: DARLING_BUILD_DIR parameter null); the fast host gate has no build dir
+dtape-mig-fail-test.sh guest needs built migcom (MIGCOM or the dtape/build-host-tools migcom); standalone host run exits without it
+gate-host-side-test.sh gate 120
+gen-from-schema-test.sh gate 120
+guest-abort-symbolize-selftest.sh gate 120
+guest-contracts-test.sh gate 240
+guest-copy-test.sh script stage-gate.sh
+guest-segv-catch-selftest.sh gate 120
+image-owners-test.sh gate 120
+keep-one-classify-test.sh gate 240
+keep-one-commitmsg-test.sh gate 120
+keep-one-env-test.sh gate 120
+keep-one-gatemode-test.sh gate 120
+keep-one-noroot-test.sh gate 120
+keep-one-outcome-test.sh gate 120
+keep-one-prefile-test.sh gate 120
+keep-one-probe-test.sh gate 120
+keep-one-small-test.sh gate 120
+keep-one-suffix-test.sh gate 120
+libsystem-pair-test.sh gate 120
+mldr-socket-leak-test.sh script stage-gate.sh
+probe-log-race-test.sh gate 120
+probe-log-sync-test.sh gate 120
+rebuild-stub-data-test.sh gate 120
+restage-ma-r58-test.sh gate 120
+resume-selftest.sh guest needs built darlingserver (DARLING_BUILD_DIR/dserver), DSERVER_RESUME_SELFTEST, 300s server selftest; host gate does not run it
+series-count-selftest.sh gate 120
+series-guard-test.sh gate 120
+stage-gate-sweep-test.sh gate 120
+stage-gate-wiring-test.sh gate 120
+stage-once-test.sh gate 120
+test-build-inputs.sh script stage-gate.sh
+test-framework-rebuild-guard.py gate 120
+test-guest-images.py guest needs built guest images/image tooling; the host gate run exceeds the fast limit and guest-images.sh does not execute it
+test-image-coverage.py gate 120
+test-submodule-sync.py gate 120
+throw-trace-selftest.sh guest runs an Objective-C++ program in the guest with the throw hook loaded
+tree-owner-test.sh script stage-gate.sh
+wait-pid-test.sh gate 120

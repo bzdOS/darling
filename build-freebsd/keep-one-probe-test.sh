@@ -5,6 +5,7 @@
 D=$(dirname "$0")
 R=$(mktemp -d /tmp/keepone-probe.XXXXXX) || exit 2
 mkdir -p "$R/build" "$R/backup"; B=$R/build
+KEEPONE_SOCKETS=$B; export KEEPONE_SOCKETS # the sockets of this machine are not under test
 echo x >"$B/fork-fail-probe-1120-100000.log"; touch -t 202001010000 "$B/fork-fail-probe-1120-100000.log"
 echo x >"$B/fork-fail-probe-1121-100000.log"; touch -t 202001020000 "$B/fork-fail-probe-1121-100000.log"
 echo x >"$B/fix37-ktrace.out"; touch -t 202001010000 "$B/fix37-ktrace.out"
