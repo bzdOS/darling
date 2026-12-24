@@ -316,6 +316,15 @@ run_one linked-probe
 [ "$rc" = 0 ] && has "$T/out" "PROBE-OK linked: all cases"; ck one-probe $?
 has "$T/cc.seen" "$T/overlay/usr/lib/libfirst.dylib $T/overlay/usr/lib/libsecond.dylib $T/overlay/usr/lib/libSystem.B.dylib"
 ck link-lines $?
+has "$T/cc.seen" "-adhoc_codesign"; [ $? != 0 ]; ck no-signature-unasked $?
+probe signed-probe <<'EOT'
+: <<'HEAD'
+ * PROBE-SIGNED: adhoc
+HEAD
+echo "PROBE-OK signed: all cases"
+EOT
+run_one signed-probe
+[ "$rc" = 0 ] && has "$T/cc.seen" "-adhoc_codesign"; ck signature-line $?
 # a probe with a verdict word of its own says why it failed, in capitals too
 probe worded-probe <<'EOT'
 echo "WORD-VERDICT FAIL signal=11 stage=2"

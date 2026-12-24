@@ -13,7 +13,7 @@
 #   "PROBE-EVIDENCE: <fixed string>" (in the run log). It ends with "<verdict>-RAN ...": "<verdict>-OK ... hits=<N>" when
 #   the log holds the string, "<verdict>-UNTESTED ..." when it does not.
 #   A probe that needs more than the system library names each other one in its header, a line "PROBE-LINK:
-#   <path under the overlay>".
+#   <path under the overlay>". One that has to carry a code signature says "PROBE-SIGNED: adhoc".
 #   Env: DARLING_SRC_DIR, DARLING_BUILD_DIR, DARLING_OVERLAY; PROBE_ENV - extra VAR=value words for the guest;
 #   DARLING_NODE_LOCK - lock of the guest root when several build directories share it; DARLING_SMOKE_REFRESH=1 - stage
 #   the guest root anew (over a minute); by default it is reused, each tree checked against the overlay by md5.
@@ -98,10 +98,12 @@ build_probe() { # name [entry]: tests/src/<name>.c -> tests/<entry>-macho; the e
 	for _l in $(sed -n 's/^ \* *PROBE-LINK: *\([^ ]*\).*/\1/p' "${SRC}/tests/src/$1.c" 2>/dev/null); do
 		_link="$_link ${OD}/$_l"
 	done
+	_sign=
+	grep -q '^ \* *PROBE-SIGNED: adhoc' "${SRC}/tests/src/$1.c" 2>/dev/null && _sign=-adhoc_codesign
 	"${PROBE_CC:-clang}" -target x86_64-apple-macos10.12 -nostdinc -D__DARWIN_ONLY_UNIX_CONFORMANCE=1 -O1 -w \
 		-I"${SRC}/tests/vendor/fakesdk" -I"${SDK_FLAT}/usr/include" \
 		-c "${SRC}/tests/src/$1.c" -o "${WORK}/${_as}.o" &&
-	"${PROBE_LD:-ld64.lld}" -w -arch x86_64 -platform_version macos 10.12 10.12 -syslibroot "${OD}" -Z \
+	"${PROBE_LD:-ld64.lld}" -w -arch x86_64 -platform_version macos 10.12 10.12 -syslibroot "${OD}" -Z ${_sign} \
 		-o "${WORK}/${_as}" "${WORK}/${_as}.o" ${_link} "${OD}/usr/lib/libSystem.B.dylib" &&
 	install -m 755 "${WORK}/${_as}" "${SRC}/tests/${_as}-macho"
 }

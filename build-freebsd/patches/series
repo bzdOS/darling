@@ -977,3 +977,6 @@ cocotron cocotron-appkit-own-window-activation.patch
 # xnu-open-flags.patch: open(2) flags cross to the host as they are: sync, locks, NOFOLLOW_ANY, and O_SYMLINK of a
 # link. Checked by open-flags-probe.
 xnu xnu-open-flags.patch
+# xnu-emulation-csops.patch: csops(2) reads the code signature of the program from its file; it called every program valid
+# and gave an empty blob, and a call without a buffer was a fault. Checked by csops-signature-probe.
+xnu xnu-emulation-csops.patch

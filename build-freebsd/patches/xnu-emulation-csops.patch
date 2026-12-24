@@ -1,0 +1,880 @@
+diff --git a/darling/src/libsystem_kernel/emulation/CMakeLists.txt b/darling/src/libsystem_kernel/emulation/CMakeLists.txt
+--- a/darling/src/libsystem_kernel/emulation/CMakeLists.txt
++++ b/darling/src/libsystem_kernel/emulation/CMakeLists.txt
+@@ -147,6 +147,7 @@
+ 	src/xnu_syscall/bsd/impl/misc/mremap_encrypted.c
+ 	src/xnu_syscall/bsd/impl/misc/clonefile.c
+ 	src/xnu_syscall/bsd/impl/misc/csops.c
++	src/xnu_syscall/bsd/impl/misc/csops_signature.c
+ 	src/xnu_syscall/bsd/impl/misc/csrctl.c
+ 	src/xnu_syscall/bsd/impl/misc/fileport_makefd.c
+ 	src/xnu_syscall/bsd/impl/misc/fileport_makeport.c
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/csops_signature.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/csops_signature.h
+new file mode 100644
+--- /dev/null
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/csops_signature.h
+@@ -0,0 +1,31 @@
++#ifndef DARLING_EMULATION_CSOPS_SIGNATURE_H
++#define DARLING_EMULATION_CSOPS_SIGNATURE_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++/* The code signature of a program, found in the bytes of its file. Every pointer is into those bytes. */
++struct csops_signature
++{
++	uint64_t slice_offset;       /* where the Mach-O starts in the file: 0 unless it is a universal file */
++	const uint8_t* blob;         /* the whole signature */
++	uint32_t blob_size;
++	const uint8_t* directory;    /* the CodeDirectory that the kernel would choose */
++	uint32_t directory_size;
++	uint32_t flags;              /* its flags, those that XNU lets a file set */
++	uint8_t hash_type;
++	const char* identity;        /* or NULL */
++	const char* team_id;         /* or NULL */
++	const uint8_t* entitlements; /* the blob with its header, or NULL */
++	uint32_t entitlements_size;
++};
++
++/* Finds the signature in a Mach-O or universal file. Returns -1 when there is none or the kernel would refuse it.
++ * Trusts nothing in the file and reads nothing outside of file[0 .. size). */
++int csops_signature_parse(const uint8_t* file, size_t size, struct csops_signature* out);
++
++/* The hash that names the program (cdhash): the first 20 bytes of the hash of its CodeDirectory. Returns -1 when
++ * that hash is SHA-384, which is not implemented here. */
++int csops_signature_hash(const struct csops_signature* signature, uint8_t out[20]);
++
++#endif // DARLING_EMULATION_CSOPS_SIGNATURE_H
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/csops.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/csops.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/csops.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/csops.c
+@@ -1,38 +1,311 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/csops.h>
+ 
++#include <stdbool.h>
+ #include <stdint.h>
+ #include <sys/codesign.h>
+-#include <strings.h>
++#include <sys/mman.h>
++#include <sys/proc_info.h>
++#include <sys/signal.h>
++#include <sys/stat.h>
+ 
+ #include <darling/emulation/conversion/duct_errno.h>
+-
+-// TODO: actually implement this
+-// this is just a dummy implementation for now that returns no actual data for any operation
+-long sys_csops(int pid, unsigned int ops, void* useraddr, size_t usersize) {
+-	int ret = 0;
+-
+-	switch (ops) {
+-		case CS_OPS_STATUS: {
+-			*(uint32_t*)useraddr = CS_VALID;
+-		} break;
++#include <darling/emulation/conversion/fcntl/open.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/fcntl/open.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/csops_signature.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/proc_info.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/mman/mman.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/signal/kill.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/stat/fstat.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/unistd/geteuid.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/unistd/getpid.h>
++
++extern void* memcpy(void* dest, const void* src, __SIZE_TYPE__ len);
++extern __SIZE_TYPE__ strlen(const char* s);
++
++/* <sys/proc_info.h> has it for the kernel only */
++#define PROC_INFO_CALL_PIDINFO 2
++
++#define BLOB_HEADER_SIZE 8
++
++/* What XNU lets CS_OPS_SET_STATUS set. */
++#define SETTABLE_FLAGS (CS_HARD | CS_EXEC_SET_HARD | CS_KILL | CS_EXEC_SET_KILL | CS_RESTRICT | \
++		CS_REQUIRE_LV | CS_ENFORCEMENT | CS_EXEC_SET_ENFORCEMENT)
++
++/* The flags this process changed on itself. As with p_csflags in XNU, a forked child inherits them and an exec
++ * starts again from the signature. */
++static uint32_t own_flags_set;
++static uint32_t own_flags_cleared;
++
++/* No kernel here keeps the signature of a program from its exec on: every call reads it from the program's file. */
++struct csops_program
++{
++	void* file; /* NULL when there is no signature */
++	size_t size;
++	struct csops_signature signature;
++};
++
++static void csops_program_open(int pid, struct csops_program* program)
++{
++	char path[PROC_PIDPATHINFO_SIZE];
++	struct stat64 st;
++	void* file;
++	int fd;
++
++	program->file = NULL;
++	if (sys_proc_info(PROC_INFO_CALL_PIDINFO, pid, PROC_PIDPATHINFO, 0, path, sizeof(path)) <= 0)
++		return;
++	fd = sys_open_nocancel(path, BSD_O_RDONLY | BSD_O_CLOEXEC, 0);
++	if (fd < 0)
++		return;
++	if (sys_fstat64(fd, &st) != 0 || (st.st_mode & S_IFMT) != S_IFREG || st.st_size <= 0)
++	{
++		sys_close_nocancel(fd);
++		return;
++	}
++	file = sys_mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
++	sys_close_nocancel(fd);
++	if ((unsigned long) file > (unsigned long) -4096)
++		return;
++	if (csops_signature_parse(file, st.st_size, &program->signature) != 0)
++	{
++		sys_munmap(file, st.st_size);
++		return;
++	}
++	program->file = file;
++	program->size = st.st_size;
++}
++
++static void csops_program_close(struct csops_program* program)
++{
++	if (program->file)
++		sys_munmap(program->file, program->size);
++}
++
++static uint32_t csops_flags(const struct csops_program* program, bool forself)
++{
++	uint32_t flags = 0;
++
++	if (program->file)
++		flags = CS_VALID | CS_SIGNED | program->signature.flags;
++	if (forself)
++	{
++		flags |= __atomic_load_n(&own_flags_set, __ATOMIC_RELAXED);
++		flags &= ~__atomic_load_n(&own_flags_cleared, __ATOMIC_RELAXED);
++	}
++	return flags;
++}
++
++static void csops_header(uint8_t header[BLOB_HEADER_SIZE], size_t length)
++{
++	uint32_t length_be = __builtin_bswap32((uint32_t) length);
++
++	memcpy(header, &(uint32_t){0}, 4);
++	memcpy(header + 4, &length_be, 4);
++}
++
++/* csops_copy_token of XNU: a buffer that is too short gets a header with the length it should have. */
++static long csops_copy_token(const void* start, size_t length, void* useraddr, size_t usersize)
++{
++	uint8_t header[BLOB_HEADER_SIZE] = {0};
++
++	if (usersize < sizeof(header))
++		return -ERANGE;
++	if (!useraddr)
++		return -EFAULT;
++	if (!start)
++	{
++		memcpy(useraddr, header, sizeof(header));
++		return 0;
++	}
++	if (usersize < length)
++	{
++		csops_header(header, length);
++		memcpy(useraddr, header, sizeof(header));
++		return -ERANGE;
++	}
++	memcpy(useraddr, start, length);
++	return 0;
++}
++
++static long csops_copy_name(const char* name, void* useraddr, size_t usersize)
++{
++	uint8_t header[BLOB_HEADER_SIZE];
++	size_t length;
++
++	if (!name)
++		return -ENOENT;
++	if (!useraddr)
++		return -EFAULT;
++	length = strlen(name) + 1;
++	csops_header(header, sizeof(header) + length);
++	memcpy(useraddr, header, sizeof(header));
++	if (usersize < sizeof(header) + length)
++		return -ERANGE;
++	memcpy((uint8_t*) useraddr + sizeof(header), name, length);
++	return 0;
++}
++
++/* The operations that change the flags. They live in the process itself, so nobody else can reach them. */
++static long csops_change(int pid, unsigned int ops, uint32_t flags, const void* useraddr, size_t usersize)
++{
++	uint32_t wanted;
++
++	switch (ops)
++	{
++		case CS_OPS_MARKINVALID:
++			if (!(flags & CS_VALID))
++				return 0;
++			__atomic_fetch_or(&own_flags_cleared, CS_VALID, __ATOMIC_RELAXED);
++			return (flags & CS_KILL) ? sys_kill(pid, SIGKILL, 1) : 0;
++
++		case CS_OPS_MARKHARD:
++			__atomic_fetch_or(&own_flags_set, CS_HARD, __ATOMIC_RELAXED);
++			return (flags & CS_VALID) ? 0 : -EINVAL;
++
++		case CS_OPS_MARKKILL:
++			__atomic_fetch_or(&own_flags_set, CS_KILL, __ATOMIC_RELAXED);
++			return (flags & CS_VALID) ? 0 : sys_kill(pid, SIGKILL, 1);
++
++		case CS_OPS_MARKRESTRICT:
++			__atomic_fetch_or(&own_flags_set, CS_RESTRICT, __ATOMIC_RELAXED);
++			return 0;
++
++		case CS_OPS_SET_STATUS:
++			if (usersize < sizeof(wanted))
++				return -ERANGE;
++			if (!useraddr)
++				return -EFAULT;
++			memcpy(&wanted, useraddr, sizeof(wanted));
++			if (!(flags & CS_VALID))
++				return -EINVAL;
++			__atomic_fetch_or(&own_flags_set, wanted & SETTABLE_FLAGS, __ATOMIC_RELAXED);
++			return 0;
++
++		case CS_OPS_CLEARINSTALLER:
++			__atomic_fetch_or(&own_flags_cleared, CS_INSTALLER | CS_DATAVAULT_CONTROLLER | CS_EXEC_INHERIT_SIP,
++					__ATOMIC_RELAXED);
++			return 0;
++	}
++	return -EINVAL;
++}
++
++static long csops_internal(int pid, unsigned int ops, void* useraddr, size_t usersize, const audit_token_t* token)
++{
++	struct csops_program program;
++	uint32_t flags;
++	bool forself;
++	long ret;
++
++	if (pid == 0)
++		pid = (int) sys_getpid();
++	forself = pid == (int) sys_getpid();
++
++	switch (ops)
++	{
++		case CS_OPS_STATUS:
++		case CS_OPS_CDHASH:
++		case CS_OPS_PIDOFFSET:
++		case CS_OPS_ENTITLEMENTS_BLOB:
++		case CS_OPS_IDENTITY:
++		case CS_OPS_BLOB:
++		case CS_OPS_TEAMID:
++		case CS_OPS_CLEAR_LV:
++			break;
++		default:
++			if (!forself && sys_geteuid() != 0)
++				return -EPERM;
++			break;
++	}
++
++	/* a negative pid is a process group to kill(2), and no process here */
++	if (pid < 0 || sys_kill(pid, 0, 1) == -ESRCH)
++		return -ESRCH;
++	if (token && token->val[5] != (uint32_t) pid)
++		return -ESRCH;
++
++	switch (ops)
++	{
++		case CS_OPS_CLEARPLATFORM:
++			return -ENOTSUP;
++		case CS_OPS_CLEAR_LV:
++			/* for Apple's own programs, which carry an entitlement for it */
++			return -EPERM;
++	}
++
++	csops_program_open(pid, &program);
++	flags = csops_flags(&program, forself);
++
++	switch (ops)
++	{
++		case CS_OPS_STATUS:
++			if (useraddr)
++				memcpy(useraddr, &flags, sizeof(flags));
++			ret = 0;
++			break;
++
++		case CS_OPS_PIDOFFSET:
++		{
++			int64_t offset = program.file ? program.signature.slice_offset : 0;
++
++			ret = useraddr ? 0 : -EFAULT;
++			if (useraddr)
++				memcpy(useraddr, &offset, sizeof(offset));
++			break;
++		}
++
++		case CS_OPS_CDHASH:
++		{
++			uint8_t hash[CS_CDHASH_LEN];
++
++			if (usersize != sizeof(hash) || !program.file || csops_signature_hash(&program.signature, hash) != 0)
++				ret = -EINVAL;
++			else if (!useraddr)
++				ret = -EFAULT;
++			else
++			{
++				memcpy(useraddr, hash, sizeof(hash));
++				ret = 0;
++			}
++			break;
++		}
+ 
+ 		case CS_OPS_BLOB:
+ 		case CS_OPS_ENTITLEMENTS_BLOB:
+-		case CS_OPS_IDENTITY: {
+-			memset(useraddr, 0, usersize);
+-		} break;
+-
+-		// all other operations are completely unsupported
+-		default: {
+-			ret = -ENOSYS;
+-		} break;
+-	}
+-
++			if (!(flags & CS_VALID))
++				ret = -EINVAL;
++			else if (ops == CS_OPS_BLOB)
++				ret = csops_copy_token(program.signature.blob, program.signature.blob_size, useraddr, usersize);
++			else
++				ret = csops_copy_token(program.signature.entitlements, program.signature.entitlements_size, useraddr,
++						usersize);
++			break;
++
++		case CS_OPS_IDENTITY:
++		case CS_OPS_TEAMID:
++			if (usersize < BLOB_HEADER_SIZE)
++				ret = -ERANGE;
++			else if (!(flags & CS_VALID))
++				ret = -EINVAL;
++			else
++				ret = csops_copy_name(ops == CS_OPS_TEAMID ? program.signature.team_id : program.signature.identity,
++						useraddr, usersize);
++			break;
++
++		default:
++			ret = forself ? csops_change(pid, ops, flags, useraddr, usersize) : -ENOTSUP;
++			break;
++	}
++	csops_program_close(&program);
+ 	return ret;
+ }
+ 
+-// also more or less a stub
+-long sys_csops_audittoken(int pid, unsigned int ops, void* useraddr, size_t usersize, audit_token_t* audit_token) {
+-	// just defer to the regular csops
+-	return sys_csops(pid, ops, useraddr, usersize);
+-}
++long sys_csops(int pid, unsigned int ops, void* useraddr, size_t usersize)
++{
++	return csops_internal(pid, ops, useraddr, usersize, NULL);
++}
++
++long sys_csops_audittoken(int pid, unsigned int ops, void* useraddr, size_t usersize, audit_token_t* audit_token)
++{
++	return csops_internal(pid, ops, useraddr, usersize, audit_token);
++}
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/csops_signature.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/csops_signature.c
+new file mode 100644
+--- /dev/null
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/csops_signature.c
+@@ -0,0 +1,487 @@
++/* The code signature of a program, read from its file the way XNU reads it at exec: cs_validate_csblob and
++ * cs_validate_codedirectory in bsd/kern/ubc_subr.c. The page hashes and the certificate are not checked, since
++ * nothing here enforces them.
++ *
++ * The file is untrusted. A size is compared with what is left after an offset that was compared itself, so that no
++ * sum can wrap around, and a number is read byte by byte, so that nothing depends on alignment. The file is compiled
++ * for the host as well, by csops-signature-test.sh. */
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/csops_signature.h>
++
++/* mach-o/fat.h, mach-o/loader.h, mach/machine.h */
++#define MACHO_FAT_MAGIC 0xcafebabeu
++#define MACHO_FAT_MAGIC_64 0xcafebabfu
++#define MACHO_MAGIC_64 0xfeedfacfu
++#define MACHO_HEADER_64_SIZE 32
++#define MACHO_LC_CODE_SIGNATURE 0x1d
++/* the processor of the programs that run here, and the largest page a signature for it may use */
++#if defined(__aarch64__)
++#define MACHO_CPU_TYPE 0x0100000cu
++#define PAGE_SHIFT_MAX 14
++#else
++#define MACHO_CPU_TYPE 0x01000007u
++#define PAGE_SHIFT_MAX 12
++#endif
++
++/* osfmk/kern/cs_blobs.h */
++#define MAGIC_CODE_DIRECTORY 0xfade0c02u
++#define MAGIC_EMBEDDED_SIGNATURE 0xfade0cc0u
++#define MAGIC_EMBEDDED_ENTITLEMENTS 0xfade7171u
++#define SLOT_CODE_DIRECTORY 0u
++#define SLOT_ENTITLEMENTS 5u
++#define SLOT_ALTERNATE_FIRST 0x1000u
++#define SLOT_ALTERNATE_LIMIT 0x1005u
++#define VERSION_SCATTER 0x20100u
++#define VERSION_TEAM_ID 0x20200u
++#define VERSION_LINKAGE 0x20600u
++#define PAGE_SHIFT_4K 12
++/* CS_ALLOWED_MACHO: ADHOC, HARD, KILL, CHECK_EXPIRATION, RESTRICT, ENFORCEMENT, REQUIRE_LV, RUNTIME, LINKER_SIGNED */
++#define ALLOWED_MACHO 0x33f02u
++
++#define BLOB_HEADER_SIZE 8
++#define SUPERBLOB_HEADER_SIZE 12
++#define BLOB_INDEX_SIZE 8
++#define SCATTER_ENTRY_SIZE 24
++#define DIRECTORY_SIZE_MIN 112 /* sizeof(CS_CodeDirectory), which the kernel asks of every version */
++
++enum hash_type
++{
++	HASH_SHA1 = 1,
++	HASH_SHA256 = 2,
++	HASH_SHA256_TRUNCATED = 3,
++	HASH_SHA384 = 4,
++};
++
++struct span
++{
++	const uint8_t* data;
++	size_t size;
++};
++
++static uint32_t load_be32(const uint8_t* p)
++{
++	return (uint32_t) p[0] << 24 | (uint32_t) p[1] << 16 | (uint32_t) p[2] << 8 | p[3];
++}
++
++static uint32_t load_le32(const uint8_t* p)
++{
++	return (uint32_t) p[3] << 24 | (uint32_t) p[2] << 16 | (uint32_t) p[1] << 8 | p[0];
++}
++
++static uint64_t load_be64(const uint8_t* p)
++{
++	return (uint64_t) load_be32(p) << 32 | load_be32(p + 4);
++}
++
++/* The part of a span, or -1 when it does not lie inside. */
++static int span_part(struct span whole, uint64_t offset, uint64_t size, struct span* part)
++{
++	if (offset > whole.size || size > whole.size - offset)
++		return -1;
++	part->data = whole.data + offset;
++	part->size = (size_t) size;
++	return 0;
++}
++
++/* The program for this machine. Of several in a universal file the last one counts, as in the loader. */
++static int find_slice(struct span file, struct span* slice, uint64_t* slice_offset)
++{
++	uint32_t magic, count;
++	size_t entry_size;
++
++	*slice = file;
++	*slice_offset = 0;
++	if (file.size < 8)
++		return -1;
++	magic = load_be32(file.data);
++	if (magic != MACHO_FAT_MAGIC && magic != MACHO_FAT_MAGIC_64)
++		return 0;
++
++	entry_size = magic == MACHO_FAT_MAGIC ? 20 : 32;
++	count = load_be32(file.data + 4);
++	if (count > (file.size - 8) / entry_size)
++		return -1;
++	slice->data = NULL;
++	for (uint32_t i = 0; i < count; i++)
++	{
++		const uint8_t* entry = file.data + 8 + i * entry_size;
++		uint64_t size;
++
++		if (load_be32(entry) != MACHO_CPU_TYPE)
++			continue;
++		if (magic == MACHO_FAT_MAGIC)
++		{
++			*slice_offset = load_be32(entry + 8);
++			size = load_be32(entry + 12);
++		}
++		else
++		{
++			*slice_offset = load_be64(entry + 8);
++			size = load_be64(entry + 16);
++		}
++		if (span_part(file, *slice_offset, size, slice) != 0)
++			return -1;
++	}
++	return slice->data ? 0 : -1;
++}
++
++static int find_signature(struct span slice, struct span* signature)
++{
++	struct span commands;
++	uint32_t count;
++
++	if (slice.size < MACHO_HEADER_64_SIZE || load_le32(slice.data) != MACHO_MAGIC_64 ||
++			load_le32(slice.data + 4) != MACHO_CPU_TYPE)
++		return -1;
++	count = load_le32(slice.data + 16);
++	if (span_part(slice, MACHO_HEADER_64_SIZE, load_le32(slice.data + 20), &commands) != 0)
++		return -1;
++	for (uint32_t i = 0; i < count; i++)
++	{
++		uint32_t size;
++
++		if (commands.size < 8)
++			return -1;
++		size = load_le32(commands.data + 4);
++		if (size < 8 || size > commands.size)
++			return -1;
++		if (load_le32(commands.data) == MACHO_LC_CODE_SIGNATURE)
++		{
++			/* the kernel takes a command of this very size only */
++			if (size != 16)
++				return -1;
++			return span_part(slice, load_le32(commands.data + 8), load_le32(commands.data + 12), signature);
++		}
++		commands.data += size;
++		commands.size -= size;
++	}
++	return -1;
++}
++
++/* cs_validate_blob: a blob says its own size, and that is what counts from here on */
++static int check_blob(struct span* blob)
++{
++	if (blob->size < BLOB_HEADER_SIZE || blob->size < load_be32(blob->data + 4))
++		return -1;
++	blob->size = load_be32(blob->data + 4);
++	return blob->size < BLOB_HEADER_SIZE ? -1 : 0;
++}
++
++static uint32_t hash_size(uint8_t type)
++{
++	switch (type)
++	{
++		case HASH_SHA1:
++		case HASH_SHA256_TRUNCATED:
++			return 20;
++		case HASH_SHA256:
++			return 32;
++		case HASH_SHA384:
++			return 48;
++	}
++	return 0;
++}
++
++/* hash_rank: the higher, the better */
++static int hash_rank(uint8_t type)
++{
++	switch (type)
++	{
++		case HASH_SHA1:
++			return 1;
++		case HASH_SHA256_TRUNCATED:
++			return 2;
++		case HASH_SHA256:
++			return 3;
++		case HASH_SHA384:
++			return 4;
++	}
++	return 0;
++}
++
++/* A string of the directory, or NULL when it does not end inside. */
++static const char* directory_string(struct span directory, uint32_t offset)
++{
++	for (size_t i = offset; i < directory.size; i++)
++		if (directory.data[i] == '\0')
++			return (const char*) directory.data + offset;
++	return NULL;
++}
++
++/* cs_validate_codedirectory */
++static int check_directory(struct span directory)
++{
++	const uint8_t* p = directory.data;
++	uint32_t version, hash_offset, hash;
++
++	if (directory.size < DIRECTORY_SIZE_MIN || load_be32(p) != MAGIC_CODE_DIRECTORY)
++		return -1;
++	version = load_be32(p + 8);
++	hash_offset = load_be32(p + 16);
++	hash = hash_size(p[37]);
++	if (p[39] < PAGE_SHIFT_4K || p[39] > PAGE_SHIFT_MAX || hash == 0 || p[36] != hash)
++		return -1;
++	if (hash_offset > directory.size || load_be32(p + 24) > hash_offset / hash ||
++			load_be32(p + 28) > (directory.size - hash_offset) / hash)
++		return -1;
++	if (version >= VERSION_SCATTER && load_be32(p + 44) != 0)
++	{
++		struct span entry;
++		uint32_t pages = 0;
++
++		/* a list that ends with an entry of no pages */
++		for (uint64_t offset = load_be32(p + 44);; offset += SCATTER_ENTRY_SIZE)
++		{
++			uint32_t count;
++
++			if (span_part(directory, offset, SCATTER_ENTRY_SIZE, &entry) != 0)
++				return -1;
++			count = load_be32(entry.data);
++			if (count == 0)
++				break;
++			if (count > UINT32_MAX - pages)
++				return -1;
++			pages += count;
++		}
++	}
++	if (load_be32(p + 20) != 0 && !directory_string(directory, load_be32(p + 20)))
++		return -1;
++	if (version >= VERSION_TEAM_ID && load_be32(p + 48) != 0 && !directory_string(directory, load_be32(p + 48)))
++		return -1;
++	if (version >= VERSION_LINKAGE)
++	{
++		struct span linkage;
++
++		if (p[96] != 0 && span_part(directory, load_be32(p + 100), load_be32(p + 104), &linkage) != 0)
++			return -1;
++	}
++	return 0;
++}
++
++/* cs_validate_csblob */
++static int check_signature(struct span* signature, struct span* directory, struct span* entitlements)
++{
++	uint32_t count;
++	int best = -1;
++
++	directory->data = NULL;
++	entitlements->data = NULL;
++	entitlements->size = 0;
++	if (check_blob(signature) != 0)
++		return -1;
++	if (load_be32(signature->data) == MAGIC_CODE_DIRECTORY)
++	{
++		*directory = *signature;
++		return check_directory(*directory);
++	}
++	if (load_be32(signature->data) != MAGIC_EMBEDDED_SIGNATURE || signature->size < SUPERBLOB_HEADER_SIZE)
++		return -1;
++	count = load_be32(signature->data + 8);
++	if (count > (signature->size - SUPERBLOB_HEADER_SIZE) / BLOB_INDEX_SIZE)
++		return -1;
++	for (uint32_t i = 0; i < count; i++)
++	{
++		const uint8_t* index = signature->data + SUPERBLOB_HEADER_SIZE + i * BLOB_INDEX_SIZE;
++		uint32_t slot = load_be32(index);
++		uint32_t offset = load_be32(index + 4);
++		struct span blob;
++
++		if (offset > signature->size)
++			return -1;
++		blob.data = signature->data + offset;
++		blob.size = signature->size - offset;
++		if (check_blob(&blob) != 0)
++			return -1;
++		if (slot == SLOT_CODE_DIRECTORY || (slot >= SLOT_ALTERNATE_FIRST && slot < SLOT_ALTERNATE_LIMIT))
++		{
++			int rank;
++
++			if (check_directory(blob) != 0)
++				return -1;
++			rank = hash_rank(blob.data[37]);
++			if (rank == best)
++				return -1;
++			if (rank > best)
++			{
++				best = rank;
++				*directory = blob;
++			}
++		}
++		else if (slot == SLOT_ENTITLEMENTS)
++		{
++			if (load_be32(blob.data) != MAGIC_EMBEDDED_ENTITLEMENTS || entitlements->data)
++				return -1;
++			*entitlements = blob;
++		}
++	}
++	return directory->data ? 0 : -1;
++}
++
++int csops_signature_parse(const uint8_t* file, size_t size, struct csops_signature* out)
++{
++	struct span whole = {file, size};
++	struct span slice, signature, directory, entitlements;
++	const uint8_t* p;
++
++	if (find_slice(whole, &slice, &out->slice_offset) != 0 || find_signature(slice, &signature) != 0 ||
++			check_signature(&signature, &directory, &entitlements) != 0)
++		return -1;
++
++	p = directory.data;
++	out->blob = signature.data;
++	out->blob_size = (uint32_t) signature.size;
++	out->directory = directory.data;
++	out->directory_size = (uint32_t) directory.size;
++	out->flags = load_be32(p + 12) & ALLOWED_MACHO;
++	out->hash_type = p[37];
++	out->identity = load_be32(p + 20) != 0 ? directory_string(directory, load_be32(p + 20)) : NULL;
++	out->team_id = NULL;
++	if (load_be32(p + 8) >= VERSION_TEAM_ID && load_be32(p + 48) != 0)
++		out->team_id = directory_string(directory, load_be32(p + 48));
++	out->entitlements = entitlements.data;
++	out->entitlements_size = (uint32_t) entitlements.size;
++	return 0;
++}
++
++/* SHA-1 and SHA-256 of FIPS 180-4. Both work on blocks of 64 bytes and end with the same padding. */
++typedef void (*hash_block)(uint32_t* state, const uint8_t* block);
++
++static uint32_t rotate_left(uint32_t value, unsigned int bits)
++{
++	return value << bits | value >> (32 - bits);
++}
++
++static void sha1_block(uint32_t* state, const uint8_t* block)
++{
++	uint32_t w[80];
++	uint32_t a = state[0], b = state[1], c = state[2], d = state[3], e = state[4];
++
++	for (int i = 0; i < 16; i++)
++		w[i] = load_be32(block + i * 4);
++	for (int i = 16; i < 80; i++)
++		w[i] = rotate_left(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
++	for (int i = 0; i < 80; i++)
++	{
++		uint32_t f, k, next;
++
++		if (i < 20)
++		{
++			f = (b & c) | (~b & d);
++			k = 0x5a827999;
++		}
++		else if (i < 40)
++		{
++			f = b ^ c ^ d;
++			k = 0x6ed9eba1;
++		}
++		else if (i < 60)
++		{
++			f = (b & c) | (b & d) | (c & d);
++			k = 0x8f1bbcdc;
++		}
++		else
++		{
++			f = b ^ c ^ d;
++			k = 0xca62c1d6;
++		}
++		next = rotate_left(a, 5) + f + e + k + w[i];
++		e = d;
++		d = c;
++		c = rotate_left(b, 30);
++		b = a;
++		a = next;
++	}
++	state[0] += a;
++	state[1] += b;
++	state[2] += c;
++	state[3] += d;
++	state[4] += e;
++}
++
++static void sha256_block(uint32_t* state, const uint8_t* block)
++{
++	static const uint32_t k[64] = {
++		0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
++		0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
++		0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
++		0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
++		0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
++		0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
++		0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
++		0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
++	};
++	uint32_t w[64], s[8];
++
++	for (int i = 0; i < 16; i++)
++		w[i] = load_be32(block + i * 4);
++	for (int i = 16; i < 64; i++)
++	{
++		uint32_t s0 = rotate_left(w[i - 15], 25) ^ rotate_left(w[i - 15], 14) ^ (w[i - 15] >> 3);
++		uint32_t s1 = rotate_left(w[i - 2], 15) ^ rotate_left(w[i - 2], 13) ^ (w[i - 2] >> 10);
++
++		w[i] = w[i - 16] + s0 + w[i - 7] + s1;
++	}
++	for (int i = 0; i < 8; i++)
++		s[i] = state[i];
++	for (int i = 0; i < 64; i++)
++	{
++		uint32_t s1 = rotate_left(s[4], 26) ^ rotate_left(s[4], 21) ^ rotate_left(s[4], 7);
++		uint32_t s0 = rotate_left(s[0], 30) ^ rotate_left(s[0], 19) ^ rotate_left(s[0], 10);
++		uint32_t t1 = s[7] + s1 + ((s[4] & s[5]) ^ (~s[4] & s[6])) + k[i] + w[i];
++		uint32_t t2 = s0 + ((s[0] & s[1]) ^ (s[0] & s[2]) ^ (s[1] & s[2]));
++
++		for (int j = 7; j > 0; j--)
++			s[j] = s[j - 1];
++		s[4] += t1;
++		s[0] = t1 + t2;
++	}
++	for (int i = 0; i < 8; i++)
++		state[i] += s[i];
++}
++
++static void hash_run(hash_block one, uint32_t* state, const uint8_t* data, size_t size)
++{
++	uint8_t last[128] = {0};
++	size_t whole = size & ~(size_t) 63;
++	size_t rest = size - whole;
++	size_t padded = rest < 56 ? 64 : 128;
++	uint64_t bits = (uint64_t) size * 8;
++
++	for (size_t i = 0; i < whole; i += 64)
++		one(state, data + i);
++	for (size_t i = 0; i < rest; i++)
++		last[i] = data[whole + i];
++	last[rest] = 0x80;
++	for (int i = 0; i < 8; i++)
++		last[padded - 1 - i] = (uint8_t) (bits >> (i * 8));
++	for (size_t i = 0; i < padded; i += 64)
++		one(state, last + i);
++}
++
++int csops_signature_hash(const struct csops_signature* signature, uint8_t out[20])
++{
++	static const uint32_t sha1_start[5] = {0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0};
++	static const uint32_t sha256_start[8] = {
++		0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
++	};
++	uint32_t state[8] = {0};
++
++	switch (signature->hash_type)
++	{
++		case HASH_SHA1:
++			for (int i = 0; i < 5; i++)
++				state[i] = sha1_start[i];
++			hash_run(sha1_block, state, signature->directory, signature->directory_size);
++			break;
++		case HASH_SHA256:
++		case HASH_SHA256_TRUNCATED:
++			for (int i = 0; i < 8; i++)
++				state[i] = sha256_start[i];
++			hash_run(sha256_block, state, signature->directory, signature->directory_size);
++			break;
++		default:
++			return -1;
++	}
++	for (int i = 0; i < 20; i++)
++		out[i] = (uint8_t) (state[i / 4] >> (24 - i % 4 * 8));
++	return 0;
++}
