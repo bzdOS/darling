@@ -4,7 +4,10 @@
  * MODULE: tests/src/thread-stacks-probe.c
  * PURPOSE: the loader gives every thread a signal stack of its own, on which it executes the system calls of the guest.
  *   First, in a child: a signal inside a handler which waits on an 8 KB alternate stack. What the loader and the library
- *   set aside of their own frames must not be pushed past the end of that stack; guard pages surround it.
+ *   set aside of their own frames must not be pushed past the end of that stack; guard pages surround it. The same in a
+ *   child forked by a second thread and in a child of a child: the loader drops the signal stacks of the threads a child
+ *   does not have and must keep that of the one it has. The stack is given with the system call: it takes 8 KB, while
+ *   sigaltstack() of libSystem refuses less than MINSIGSTKSZ, as on macOS, which is checked too.
  *   Then 2000 threads are created and joined in batches, and the number and size of the mappings of the process
  *   (vm_region_64) are compared with what they were after the first batches. The same again while another thread sends
  *   signals to the threads which are ending and to the process.
@@ -38,10 +41,10 @@
 #define SLACK_KIB (64 * 1024)
 
 /* what went wrong on the small stack: reported with the verdict, so that the threads are measured even then */
-static char alt_problem[100];
+static char alt_problem[160];
 
 static void fail(const char* format, long a, long b) {
-	char line[240], text[160];
+	char line[384], text[160];
 
 	snprintf(text, sizeof(text), format, a, b);
 	int n = snprintf(line, sizeof(line), "PROBE-FAIL " NAME " %s%s\n", text, alt_problem);
@@ -55,6 +58,8 @@ static void nap(int microseconds) {
 }
 
 /* START_SMALL_ALTSTACK */
+extern int system_sigaltstack(const stack_t* stack, stack_t* old) __asm("___sigaltstack");
+
 static char* small_stack;
 static volatile sig_atomic_t in_outer, outer_done, on_alt, inside_outer;
 
@@ -126,6 +131,7 @@ static void small_alt_child(int report) {
 	pthread_t sender;
 	int result[2];
 
+	alarm(60);
 	if (mapping == MAP_FAILED || mprotect(mapping, 4096, PROT_NONE) != 0
 	    || mprotect(mapping + 4096 + SMALL_ALT, 4096, PROT_NONE) != 0) {
 		_exit(5);
@@ -134,7 +140,11 @@ static void small_alt_child(int report) {
 	memset(&stack, 0, sizeof(stack));
 	stack.ss_sp = small_stack;
 	stack.ss_size = SMALL_ALT;
-	if (sigaltstack(&stack, NULL) != 0) {
+	errno = 0;
+	if (sigaltstack(&stack, NULL) == 0 || errno != ENOMEM) {
+		_exit(8);
+	}
+	if (system_sigaltstack(&stack, NULL) != 0) {
 		_exit(6);
 	}
 	memset(&action, 0, sizeof(action));
@@ -158,7 +168,28 @@ static void small_alt_child(int report) {
 	_exit(0);
 }
 
-static void small_alt(int result[2]) {
+/* forks `generations` deep: the last child runs the case, those between pass its end on */
+static void small_alt_descend(int report, int generations) {
+	int status = 0;
+	pid_t child;
+
+	if (generations == 0) {
+		small_alt_child(report);
+	}
+	child = fork();
+	if (child == 0) {
+		small_alt_descend(report, generations - 1);
+	}
+	if (child < 0 || waitpid(child, &status, 0) != child) {
+		_exit(9);
+	}
+	if (WIFSIGNALED(status)) {
+		raise(WTERMSIG(status));
+	}
+	_exit(WIFEXITED(status) ? WEXITSTATUS(status) : 9);
+}
+
+static void small_alt(const char* where, int generations, int result[2]) {
 	int ends[2], status = 0;
 
 	if (pipe(ends) != 0) {
@@ -166,30 +197,34 @@ static void small_alt(int result[2]) {
 	}
 	pid_t child = fork();
 	if (child == 0) {
-		alarm(60);
-		small_alt_child(ends[1]);
+		small_alt_descend(ends[1], generations - 1);
 	}
 	if (child < 0 || waitpid(child, &status, 0) != child) {
 		fail("fork errno=%ld", errno, 0);
 	}
 	close(ends[1]);
 	if (WIFSIGNALED(status)) {
-		snprintf(alt_problem, sizeof(alt_problem), "; 8 KB alternate stack: the child died of signal %d",
+		snprintf(alt_problem, sizeof(alt_problem), "; 8 KB alternate stack%s: the child died of signal %d", where,
 		    WTERMSIG(status));
 		close(ends[0]);
 		return;
 	}
 	if (WEXITSTATUS(status) != 0 || read(ends[0], result, 2 * sizeof(int)) != 2 * (ssize_t)sizeof(int)) {
-		snprintf(alt_problem, sizeof(alt_problem), "; 8 KB alternate stack: the child exited with %d",
+		snprintf(alt_problem, sizeof(alt_problem), "; 8 KB alternate stack%s: the child exited with %d", where,
 		    WEXITSTATUS(status));
 		close(ends[0]);
 		return;
 	}
 	close(ends[0]);
 	if (result[0] == 0 || result[1] == 0) {
-		snprintf(alt_problem, sizeof(alt_problem), "; 8 KB alternate stack not exercised: on it %d, inside %d",
+		snprintf(alt_problem, sizeof(alt_problem), "; 8 KB alternate stack%s not exercised: on it %d, inside %d", where,
 		    result[0], result[1]);
 	}
+}
+
+static void* small_alt_second_thread(void* result) {
+	small_alt(" in the child of a second thread", 1, result);
+	return NULL;
 }
 /* END_SMALL_ALTSTACK */
 
@@ -308,11 +343,27 @@ int main(void) {
 	long mappings[3], kib[3];
 	struct sigaction action;
 	pthread_t signals;
-	int alt[2] = { 0, 0 }, others;
+	int alt[2] = { 0, 0 }, second[2] = { 0, 0 }, grandchild[2] = { 0, 0 }, others;
 
 	setvbuf(stdout, NULL, _IONBF, 0);
-	small_alt(alt);
-	printf("probe: 8 KB alternate stack, on it %d, signals inside %d%s\n", alt[0], alt[1], alt_problem);
+	small_alt("", 1, alt);
+	if (alt_problem[0] == '\0') {
+		const int before = thread_count();
+		pthread_t forker;
+
+		if (pthread_create(&forker, NULL, small_alt_second_thread, second) != 0) {
+			fail("pthread_create of the forking thread", 0, 0);
+		}
+		pthread_join(forker, NULL);
+		while (thread_count() > before) {
+			nap(1000);
+		}
+	}
+	if (alt_problem[0] == '\0') {
+		small_alt(" in a child of a child", 2, grandchild);
+	}
+	printf("probe: 8 KB alternate stack, on it %d/%d/%d, signals inside %d/%d/%d%s\n", alt[0], second[0], grandchild[0],
+	    alt[1], second[1], grandchild[1], alt_problem);
 
 	others = thread_count();
 	run_threads(2 * BATCH, others);
