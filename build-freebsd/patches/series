@@ -674,3 +674,5 @@ cocotron cocotron-wayland-cursor.patch
 # the stop of a tracee has a realtime number of its own: it travelled as SIGSTKFLT, which the host does not have.
 # Applies after xnu-emulation-ignored-signals.patch
 xnu xnu-emulation-tracee-stop.patch
+# a tracee takes signals as exceptions before the stop of PT_ATTACHEXC can reach it
+darlingserver darlingserver-tracer-attach-sigexc.patch

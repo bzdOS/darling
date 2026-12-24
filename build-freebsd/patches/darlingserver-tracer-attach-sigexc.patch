@@ -1,0 +1,18 @@
+diff --git a/src/call.cpp b/src/call.cpp
+index dcbf4f8..222860f 100644
+--- a/src/call.cpp
++++ b/src/call.cpp
+@@ -1123,6 +1123,13 @@ void DarlingServer::Call::SetTracer::processCall() {
+ 				// simply indicates there was already a tracer set for the target
+ 				code = EPERM;
+ 			}
++			/* START_TRACER_ATTACH_SIGEXC */
++			// PT_ATTACHEXC names its target and sends it a stop right after this call: as in XNU, the target
++			// takes signals as exceptions before that stop can reach it. PT_TRACE_ME names no target.
++			else if (_body.target != 0 && tracerProcess) {
++				dtape_task_set_sigexc_enabled(targetProcess->_dtapeTask, true);
++			}
++			/* END_TRACER_ATTACH_SIGEXC */
+ 		}
+ 	} else {
+ 		// ditto from before
