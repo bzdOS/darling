@@ -688,3 +688,5 @@ xnu xnu-emulation-private-fd.patch
 libkqueue libkqueue-private-fd.patch
 # closing a kqueue releases its knotes and their descriptors
 libkqueue libkqueue-close-releases-knotes.patch
+# KERN_PROCARGS2 into a short buffer succeeds as on XNU
+xnu xnu-emulation-procargs-short-buffer.patch

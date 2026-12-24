@@ -1,0 +1,201 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_proc.h
+@@ -28,6 +28,9 @@
+ long darling_proc_call(long what, int pid, uint64_t arg, void* buffer, long size);
+ // is pid a process of this prefix? The loader sees the host's processes as well, the guest must not
+ bool darling_proc_guest(int pid, bool* is_64_bit);
++// the path of pid's program as the guest names it, from the loader; 0 or a negative BSD errno
++struct vchroot_unexpand_args;
++int darling_proc_exec_path(int pid, struct vchroot_unexpand_args* exec);
+ // END_DARLING_PROC_LOADER
+ 
+ // Utility functions for parsing Linux procfs /proc/XX/stat
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_proc.c
+@@ -2,6 +2,7 @@
+ 
+ #include <sys/sysctl.h>
+ #include <sys/errno.h>
++#include <sys/syslimits.h>
+ #include <stdbool.h>
+ 
+ #include <darling/emulation/xnu_syscall/bsd/impl/dirent/getdirentries.h>
+@@ -201,18 +202,14 @@
+ 	return written < needed ? -ENOMEM : 0;
+ }
+ 
+-static int loader_sysctl_procargs(int pid, char* buf, unsigned long* buflen)
+-{
+-	struct vchroot_unexpand_args* exec = NULL;
++// the loader's record of pid's program, to be freed; 0 or a negative BSD errno
++static int loader_args(int pid, struct darling_proc_args** out, long* out_size)
++{
+ 	struct darling_proc_args* args;
+-	int ret = 0;
+-
+-	if (!darling_proc_guest(pid, NULL))
+-		return -EINVAL;
+-
+ 	long size = darling_proc_call(DARLING_PROC_ARGS, pid, 0, NULL, 0);
++
+ 	if (size < 0)
+-		return errno_linux_to_bsd(size) == -ESRCH ? -EINVAL : errno_linux_to_bsd(size);
++		return errno_linux_to_bsd(size);
+ 
+ 	size += 256; // the process may rewrite its arguments meanwhile
+ 	args = (struct darling_proc_args*) malloc(size);
+@@ -222,45 +219,121 @@
+ 	size = darling_proc_call(DARLING_PROC_ARGS, pid, 0, args, size);
+ 	if (size < 0)
+ 	{
+-		ret = errno_linux_to_bsd(size) == -ESRCH ? -EINVAL : errno_linux_to_bsd(size);
++		free(args);
++		return errno_linux_to_bsd(size);
++	}
++
++	*out = args;
++	*out_size = size;
++	return 0;
++}
++
++// the path of that program as the guest names it
++static void loader_args_path(const struct darling_proc_args* args, struct vchroot_unexpand_args* exec)
++{
++	const char* path = (const char*) (args + 1);
++
++	strlcpy(exec->path, path, sizeof(exec->path));
++	if (args->host_path && vchroot_unexpand(exec) != 0)
++		strlcpy(exec->path, path, sizeof(exec->path));
++}
++
++int darling_proc_exec_path(int pid, struct vchroot_unexpand_args* exec)
++{
++	struct darling_proc_args* args;
++	long size;
++	int ret = loader_args(pid, &args, &size);
++
++	if (ret < 0)
++		return ret;
++	loader_args_path(args, exec);
++	free(args);
++	return 0;
++}
++
++/* START_PROCARGS_COPYOUT */
++// XNU's answer to a buffer of size bytes (sysctl_procargsx): argc, then the strings, and the bytes used. A smaller buffer
++// is no error: it gets what XNU got when it copied no more than the buffer holds into whole pages and then handed out
++// the end of those pages, part of the end of the strings and zeros.
++static unsigned long procargs_copyout(char* buf, unsigned long size, int argc, const char* strings, unsigned long len)
++{
++	const unsigned long page = 4096;
++	const unsigned long room = size - sizeof(int);
++
++	memcpy(buf, &argc, sizeof(int));
++	buf += sizeof(int);
++	if (room >= len)
++	{
++		memcpy(buf, strings, len);
++		return sizeof(int) + len;
++	}
++
++	const unsigned long pages = (room + page - 1) & ~(page - 1);
++	const unsigned long kept = 2 * room > pages ? 2 * room - pages : 0;
++
++	memcpy(buf, strings + len - room, kept);
++	memset(buf + kept, 0, room - kept);
++	return size;
++}
++/* END_PROCARGS_COPYOUT */
++
++static int loader_sysctl_procargs(int pid, char* buf, unsigned long* buflen)
++{
++	struct vchroot_unexpand_args* exec = NULL;
++	struct darling_proc_args* args;
++	char* strings = NULL;
++	long size;
++	int ret;
++
++	/* START_PROCARGS_ROOM */
++	// XNU looks at the caller's size before it looks for the process
++	if (buf != NULL && (buflen == NULL || *buflen <= sizeof(int) || *buflen - sizeof(int) > ARG_MAX))
++		return -EINVAL;
++	/* END_PROCARGS_ROOM */
++
++	if (!darling_proc_guest(pid, NULL))
++		return -EINVAL;
++
++	ret = loader_args(pid, &args, &size);
++	if (ret < 0)
++		return ret == -ESRCH ? -EINVAL : ret;
++
++	exec = (struct vchroot_unexpand_args*) malloc(sizeof(*exec));
++	if (exec == NULL)
++	{
++		ret = -ENOMEM;
+ 		goto out;
+ 	}
++	loader_args_path(args, exec);
+ 
+ 	const char* path = (const char*) (args + 1);
+ 	const char* argv = path + strlen(path) + 2;
+ 	unsigned long argv_len = (const char*) args + size - argv;
+-
+-	if (args->host_path)
+-	{
+-		exec = (struct vchroot_unexpand_args*) malloc(sizeof(*exec));
+-		if (exec == NULL)
+-		{
+-			ret = -ENOMEM;
+-			goto out;
+-		}
+-		strlcpy(exec->path, path, sizeof(exec->path));
+-		if (vchroot_unexpand(exec) == 0)
+-			path = exec->path;
+-	}
+-
+-	unsigned long path_len = strlen(path) + 1;
+-	unsigned long needed = sizeof(int) + path_len + 1 + argv_len;
+-
+-	if (buf != NULL)
+-	{
+-		if (*buflen < needed)
+-			ret = -ENOMEM;
+-		else
+-		{
+-			memcpy(buf, &args->argc, sizeof(int));
+-			memcpy(buf + sizeof(int), path, path_len);
+-			buf[sizeof(int) + path_len] = '\0';
+-			memcpy(buf + sizeof(int) + path_len + 1, argv, argv_len);
+-		}
+-	}
+-	*buflen = needed;
++	unsigned long path_len = strlen(exec->path) + 1;
++	unsigned long len = path_len + 1 + argv_len;
++
++	if (buf == NULL)
++	{
++		// XNU rounds the answer to a size query up to a whole int
++		if (buflen != NULL)
++			*buflen = (sizeof(int) + len + sizeof(int) - 1) & ~(sizeof(int) - 1);
++		goto out;
++	}
++
++	strings = (char*) malloc(len);
++	if (strings == NULL)
++	{
++		ret = -ENOMEM;
++		goto out;
++	}
++	memcpy(strings, exec->path, path_len);
++	strings[path_len] = '\0';
++	memcpy(strings + path_len + 1, argv, argv_len);
++	*buflen = procargs_copyout(buf, *buflen, args->argc, strings, len);
+ 
+ out:
++	if (strings != NULL)
++		free(strings);
+ 	if (exec != NULL)
+ 		free(exec);
+ 	free(args);
