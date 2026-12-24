@@ -8,6 +8,7 @@
 kqchan-probe 120 PROBE_SERVER_KILL=20
 cg-bitmap-format-probe 60
 msg-x-probe 60
+unix-address-echo-probe 60
 guest-syscall-coverage-probe 60
 nonblocking-connect-probe 90
 coretext-fallback-probe 90
