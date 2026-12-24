@@ -1,33 +1,20 @@
-/* AppKitExtras behaviour: the Wayland backend's event wait.
+/* AppKitExtras behaviour: what the Wayland backend does not do with compositor events.
  *
- * -[WaylandDisplay nextEventMatchingMask:untilDate:inMode:dequeue:] only ran wl_display_dispatch_pending and then the
- * base NSDisplay implementation, which runs the run loop once up to the date and answers with a placeholder event
- * (never nil). Two consequences:
- *   - a modal session (-[NSApplication runModalSession:], used by -[NSAlert runModal]) polls with [NSDate date] and
- *     loops while it gets an event, so it spun at full speed (mach_msg with a zero timeout, ~2000 per sample);
- *   - nothing but the blocking dispatch in window creation ever read the compositor socket, so configure, frame, key
- *     and pointer events were never received in the event loop.
- * The method is replaced here once the backend is loaded (add-image retry as in screen.c), because the replacement
- * also applies compositor resizes after a dispatch. It ends in the base NSDisplay implementation: the backend built
- * from the sources has a wait loop of its own, and going through it would lift a due modal deadline twice. The
- * replacement waits on the Wayland socket and the run loop in slices of at most 20 ms until an event is queued, a run
- * loop source ran, or the deadline passed; a deadline that is already due in NSModalPanelRunLoopMode is lifted to 50 ms.
- * Reads events with wl_display_dispatch once poll reports the socket readable. A connection error ends the process.
- * If the wl_* functions cannot be resolved the original method runs unchanged. */
+ * The backend waits for events in the run loop and hands their results to AppKit in -[WaylandDisplay
+ * _deliverWindowState], outside libwayland. That method is wrapped once the backend is loaded (add-image retry as in
+ * screen.c): first the compositor resize recorded during the dispatch is applied, then the backend's own delivery runs.
+ * A connection error ends the process here. If the method or the wl_display ivar is missing, nothing is changed. */
 #include "../objc-proto.h"
 typedef void *Ivar;
 typedef void *Method;
-struct pollfd { int fd; short events; short revents; };
+extern Method class_getInstanceMethod(Class cls, SEL name);
 extern IMP class_replaceMethod(Class cls, SEL name, IMP imp, const char *types);
 extern Ivar class_getInstanceVariable(Class cls, const char *name);
 extern long ivar_getOffset(Ivar iv);
-extern IMP class_getMethodImplementation(Class cls, SEL name);
 extern void *dlopen(const char *path, int mode);
 extern void *dlsym(void *handle, const char *name);
 extern unsigned int _dyld_image_count(void);
 extern const char *_dyld_get_image_name(unsigned int index);
-extern int poll(struct pollfd *fds, unsigned long nfds, int timeout);
-extern int strcmp(const char *a, const char *b);
 extern char *strstr(const char *a, const char *b);
 extern unsigned long strlen(const char *a);
 extern long write(int, const void *, unsigned long);
@@ -38,9 +25,6 @@ extern void _dyld_register_func_for_add_image(void (*func)(const struct mach_hea
 
 #define RTLD_NOLOAD 0x10
 #define RTLD_LAZY 1
-#define POLLIN 1
-#define POLLERR 8
-#define POLLHUP 0x10
 
 /* Compositor-driven resize. The backend's xdg_toplevel.configure callback ignores width/height, so after sway tiled the
  * window the shm buffer stayed at the size it was created with. -[WaylandWindow initWithDelegate:] is wrapped: once it has
@@ -82,21 +66,21 @@ static void my_toplevel_configure(void *data, void *toplevel, int w, int h, void
     }
 }
 
-static void apply_pending(void)
+static int apply_pending(void)
 {
     RectD f;
     id win = pending_win, del;
     if (!win || wdelegate_off < 0)
-        return;
+        return 0;
     pending_win = 0;
     ((id (*)(id, SEL))objc_msgSend)(win, S("autorelease"));
     del = *(id *)((char *)win + wdelegate_off);
     if (!del)
-        return;
+        return 0;
     /* START_WAYLAND_ORDERED_OUT */
     /* A configure can arrive after AppKit ordered the window out: making it visible would bring it back. */
     if (((signed char (*)(id, SEL))objc_msgSend)(win, S("isOrderedOut")))
-        return;
+        return 0;
     /* END_WAYLAND_ORDERED_OUT */
     /* START_OCCLUSION_REAL_LIFECYCLE
      * Contract: pending_win is set only by the xdg_toplevel configure listener on a real
@@ -124,11 +108,12 @@ static void apply_pending(void)
     /* END_OCCLUSION_REAL_LIFECYCLE */
     objc_msgSend_stret(&f, del, S("frame"));
     if ((int)f.w == pending_w && (int)f.h == pending_h)
-        return;
+        return 0;
     f.w = pending_w;
     f.h = pending_h;
     ((void (*)(id, SEL, RectD, char))objc_msgSend)(del, S("setFrame:display:"), f, 1);
     write(2, "WAYLAND-EVENTS: configure resize applied\n", 41);
+    return 1;
 }
 
 static id win_init(id self, SEL cmd, id delegate)
@@ -151,11 +136,7 @@ static id win_init(id self, SEL cmd, id delegate)
     return r;
 }
 
-static IMP orig_next;
-static int (*p_dispatch)(void *);
-static int (*p_dispatch_pending)(void *);
-static int (*p_flush)(void *);
-static int (*p_get_fd)(void *);
+static IMP orig_deliver;
 static int (*p_get_error)(void *);
 static unsigned int (*p_get_protocol_error)(void *, const void **, unsigned int *);
 static long display_off = -1;
@@ -185,80 +166,14 @@ static void check_connection(void *d)
 }
 /* END_WAYLAND_DISCONNECT */
 
-static double now_ref(void)
-{
-    return ((double (*)(id, SEL))objc_msgSend)(objc_getClass("NSDate"), S("timeIntervalSinceReferenceDate"));
-}
-
-static id date_now(void)
-{
-    return ((id (*)(id, SEL))objc_msgSend)(objc_getClass("NSDate"), S("date"));
-}
-
-/* The shim exports no wl_display_prepare_read/read_events, so a readable socket is read with wl_display_dispatch
- * (it reads what is there and dispatches it; it is only called when poll says data is waiting). */
-static void wait_wayland(void *d, double seconds)
-{
-    struct pollfd pfd;
-    int ms, r;
-    p_dispatch_pending(d);
-    /* a flush that fails with a broken pipe leaves no error behind: only reading the socket finds it, and the
-     * compositor's last words with it */
-    p_flush(d);
-    pfd.fd = p_get_fd(d);
-    pfd.events = POLLIN;
-    pfd.revents = 0;
-    ms = seconds <= 0 ? 0 : (int)(seconds * 1000.0 + 0.5);
-    r = poll(&pfd, 1, ms);
-    if (r > 0 && (pfd.revents & (POLLIN | POLLERR | POLLHUP)))
-        p_dispatch(d);
-    check_connection(d);
-    apply_pending();
-}
-
-static id wayland_next_event(id self, SEL cmd, unsigned long mask, id untilDate, id mode, char dequeue)
+static signed char wayland_deliver_state(id self, SEL cmd)
 {
     void *d = display_off >= 0 ? *(void **)((char *)self + display_off) : 0;
-    id queue = 0;
-    double deadline, now;
-    Ivar qv = class_getInstanceVariable(*(Class *)self ? (Class)objc_getClass("NSDisplay") : 0, "_eventQueue");
-    if (!d || !qv || !p_dispatch)
-        return ((id (*)(id, SEL, unsigned long, id, id, char))orig_next)(self, cmd, mask, untilDate, mode, dequeue);
-    queue = *(id *)((char *)self + ivar_getOffset(qv));
-    p_dispatch_pending(d);
-    check_connection(d);
-    apply_pending();
-    p_flush(d);
-    now = now_ref();
-    deadline = untilDate ? ((double (*)(id, SEL))objc_msgSend)(untilDate, S("timeIntervalSinceReferenceDate"))
-                         : now + 1e9;
-    if (mode && deadline <= now) {
-        const char *m = ((const char *(*)(id, SEL))objc_msgSend)(mode, S("UTF8String"));
-        if (m && strcmp(m, "NSModalPanelRunLoopMode") == 0)
-            deadline = now + 0.05;
-    }
-    while (((long (*)(id, SEL))objc_msgSend)(queue, S("count")) == 0) {
-        double slice;
-        id loop;
-        now = now_ref();
-        if (now >= deadline)
-            break;
-        slice = deadline - now;
-        if (slice > 0.02)
-            slice = 0.02;
-        wait_wayland(d, slice);
-        loop = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("NSRunLoop"), S("currentRunLoop"));
-        if (((char (*)(id, SEL, id, id))objc_msgSend)(loop, S("runMode:beforeDate:"), mode, date_now()))
-            break;
-    }
-    /* START_WAYLAND_EVENTS_BASE_CALL */
-    /* what the previous binary's method did before the base class: run loop sources may have queued requests */
-    p_dispatch_pending(d);
-    p_flush(d);
-    check_connection(d);
-    return ((id (*)(id, SEL, unsigned long, id, id, char))class_getMethodImplementation(objc_getClass("NSDisplay"), cmd))(
-        self, cmd, mask, date_now(), mode, dequeue);
-    /* END_WAYLAND_EVENTS_BASE_CALL */
+    int resized;
+    if (d)
+        check_connection(d);
+    resized = apply_pending();
+    return (signed char)(((signed char (*)(id, SEL))orig_deliver)(self, cmd) || resized);
 }
 
 static void *backend_handle(void)
@@ -302,24 +217,19 @@ static void try_add(void)
         NOTE("WAYLAND-EVENTS: backend image handle not found");
         return;
     }
-    p_dispatch = dlsym(h, "wl_display_dispatch");
-    p_dispatch_pending = dlsym(h, "wl_display_dispatch_pending");
-    p_flush = dlsym(h, "wl_display_flush");
-    p_get_fd = dlsym(h, "wl_display_get_fd");
     p_get_error = dlsym(h, "wl_display_get_error");
     p_get_protocol_error = dlsym(h, "wl_display_get_protocol_error");
     iv = class_getInstanceVariable(c, "_display");
     if (iv)
         display_off = ivar_getOffset(iv);
-    if (!p_dispatch || !p_dispatch_pending || !p_flush || !p_get_fd || display_off < 0) {
-        p_dispatch = 0; /* the original method stays in place */
-        NOTE("WAYLAND-EVENTS: wl_* symbols or _display ivar not found, original method kept");
+    /* class_replaceMethod would add a missing method and leave nothing to call */
+    if (!class_getInstanceMethod(c, S("_deliverWindowState")) || display_off < 0) {
+        NOTE("WAYLAND-EVENTS: -_deliverWindowState or _display ivar not found, nothing changed");
         done = 1;
         return;
     }
-    orig_next = class_replaceMethod(c, S("nextEventMatchingMask:untilDate:inMode:dequeue:"), (IMP)wayland_next_event,
-                                    "@48@0:8Q16@24@32c40");
-    done = orig_next != 0;
+    orig_deliver = class_replaceMethod(c, S("_deliverWindowState"), (IMP)wayland_deliver_state, "c16@0:8");
+    done = orig_deliver != 0;
     c = objc_getClass("WaylandWindow");
     if (done && c && !orig_win_init) {
         iv = class_getInstanceVariable(c, "_xdgToplevel");
@@ -332,7 +242,7 @@ static void try_add(void)
     if (done && !p_get_error)
         NOTE("WAYLAND-EVENTS: wl_display_get_error not found, a lost connection goes unnoticed");
     if (done)
-        write(2, "WAYLAND-EVENTS installed: blocking event wait in -[WaylandDisplay nextEventMatchingMask:...]\n", 93);
+        NOTE("WAYLAND-EVENTS installed: compositor resizes applied in -[WaylandDisplay _deliverWindowState]");
 }
 
 typedef struct { const char *dli_fname; void *dli_fbase; const char *dli_sname; void *dli_saddr; } Dl_info_x;
