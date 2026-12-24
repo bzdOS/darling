@@ -1,0 +1,174 @@
+--- a/AppKit/NSDisplay.m
++++ b/AppKit/NSDisplay.m
+@@ -18,7 +18,9 @@
+ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ 
+ #import <AppKit/NSDisplay.h>
++#import <AppKit/NSDraggingManager.h>
+ #import <AppKit/NSErrors.h>
++#import <AppKit/NSPanel.h>
+ #import <AppKit/NSRaise.h>
+ #import <AppKit/NSColorList.h>
+ 
+@@ -105,8 +107,12 @@
+ }
+ 
+ - (NSDraggingManager *) draggingManager {
+-    NSInvalidAbstractInvocation();
+-    return nil;
++    // The base manager is the one of a display without drag and drop.
++    static NSDraggingManager *shared = nil;
++
++    if (shared == nil)
++        shared = [[NSDraggingManager alloc] init];
++    return shared;
+ }
+ 
+ - (CGWindow *) newWindowWithDelegate: (NSWindow *) delegate {
+@@ -267,15 +273,14 @@
+ }
+ 
+ - (int) runModalPageLayoutWithPrintInfo: (NSPrintInfo *) printInfo {
+-    NSInvalidAbstractInvocation();
+-    return 0;
++    // A display with no dialog of its own answers as one that was closed.
++    return NSCancelButton;
+ }
+ 
+ - (int) runModalPrintPanelWithPrintInfoDictionary:
+         (NSMutableDictionary *) attributes
+ {
+-    NSInvalidAbstractInvocation();
+-    return 0;
++    return NSCancelButton;
+ }
+ 
+ - (CGContextRef) graphicsPortForPrintOperationWithView: (NSView *) view
+@@ -283,8 +288,7 @@
+                                                      (NSPrintInfo *) printInfo
+                                              pageRange: (NSRange) pageRange
+ {
+-    NSInvalidAbstractInvocation();
+-    return nil;
++    return NULL;
+ }
+ 
+ - (BOOL) implementsCustomPanelForClass: (Class) panelClass {
+@@ -295,8 +299,7 @@
+         runModalForDirectory: (NSString *) directory
+                         file: (NSString *) file
+ {
+-    NSInvalidAbstractInvocation();
+-    return 0;
++    return NSCancelButton;
+ }
+ 
+ - (int) openPanel: (NSOpenPanel *) openPanel
+@@ -304,8 +307,7 @@
+                         file: (NSString *) file
+                        types: (NSArray *) types
+ {
+-    NSInvalidAbstractInvocation();
+-    return 0;
++    return NSCancelButton;
+ }
+ 
+ - (NSPoint) mouseLocation {
+--- a/AppKit/NSDraggingManager.m
++++ b/AppKit/NSDraggingManager.m
+@@ -18,8 +18,9 @@
+ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ 
+ #import <AppKit/NSDisplay.h>
++#import <AppKit/NSDragging.h>
+ #import <AppKit/NSDraggingManager.h>
+-#import <AppKit/NSRaise.h>
++#import <AppKit/NSWindow.h>
+ 
+ @implementation NSDraggingManager
+ 
+@@ -28,15 +29,14 @@
+ }
+ 
+ - (void) registerWindow: (NSWindow *) window dragTypes: (NSArray *) types {
+-    NSInvalidAbstractInvocation();
++    // The window keeps the types itself; a display without drag and drop has
++    // nobody to tell.
+ }
+ 
+ - (void) unregisterWindow: (NSWindow *) window {
+-    NSInvalidAbstractInvocation();
+ }
+ 
+ - (id) localDraggingSource {
+-    NSInvalidAbstractInvocation();
+     return nil;
+ }
+ 
+@@ -49,7 +49,18 @@
+             source: (id) source
+          slideBack: (BOOL) slideBack
+ {
+-    NSInvalidAbstractInvocation();
++    // The drag is over before it starts. The source still hears its end:
++    // sources keep state from the start of a drag to this message.
++    if ([source respondsToSelector: @selector(draggedImage:
++                                                   endedAt:operation:)]) {
++        NSWindow *window = [event window];
++
++        if (window != nil)
++            location = [window convertBaseToScreen: location];
++        [source draggedImage: image
++                     endedAt: location
++                   operation: NSDragOperationNone];
++    }
+ }
+ 
+ @end
+--- a/AppKit/NSResponder.m
++++ b/AppKit/NSResponder.m
+@@ -28,6 +28,9 @@
+ #import <Foundation/NSKeyedArchiver.h>
+ #import <objc/runtime.h>
+ 
++// NSView, NSWindow and NSApplication keep a menu in a variable of their own.
++static char responderMenuKey;
++
+ @implementation NSResponder
+ 
+ - (void) encodeWithCoder: (NSCoder *) coder {
+@@ -56,8 +59,7 @@
+ }
+ 
+ - (NSMenu *) menu {
+-    NSInvalidAbstractInvocation();
+-    return nil;
++    return objc_getAssociatedObject(self, &responderMenuKey);
+ }
+ 
+ - (NSUndoManager *) undoManager {
+@@ -69,7 +71,8 @@
+ }
+ 
+ - (void) setMenu: (NSMenu *) menu {
+-    NSInvalidAbstractInvocation();
++    objc_setAssociatedObject(self, &responderMenuKey, menu,
++                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ }
+ 
+ - validRequestorForSendType: (NSString *) sendType
+--- a/AppKit/Wayland.backend/WaylandDisplay.m
++++ b/AppKit/Wayland.backend/WaylandDisplay.m
+@@ -857,12 +857,6 @@
+     return [NSPasteboard pasteboardWithName: name];
+ }
+ 
+-- (NSDraggingManager *) draggingManager {
+-    /* TODO: drag-and-drop needs wl_data_device (drag source/target) wiring;
+-     * not implemented. */
+-    return nil;
+-}
+-
+ - (NSColor *) colorWithName: (NSString *) colorName {
+     /* No platform theme integration (e.g. reading a Wayland
+      * color-scheme/xdg-desktop-portal setting) yet — nil means "AppKit's

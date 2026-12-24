@@ -950,3 +950,6 @@ cocotron cocotron-onyx2d-copy-bits.patch
 # cocotron-coregraphics-middle-of-null.patch: the middle of the null rectangle is infinite like its edges; half of the size
 # added to the origin made it NaN. Checked by cg-rect-geometry-probe.
 cocotron cocotron-coregraphics-middle-of-null.patch
+# cocotron-appkit-display-defaults.patch: a display without a backend, a dragging source and a responder answer the calls
+# that AppKit makes on each of them; they raised NSInvalidAbstractInvocation. Checked by appkit-display-defaults-probe.
+cocotron cocotron-appkit-display-defaults.patch
