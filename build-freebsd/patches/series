@@ -794,3 +794,5 @@ cocotron cocotron-diagnostics-to-stderr.patch
 # foundation-diagnostics-to-stderr.patch: foundation: the same, with the default rule of the predicate lexer. Applies
 # after foundation-nslog-stderr.patch.
 foundation foundation-diagnostics-to-stderr.patch
+# corefoundation-diagnostics-to-stderr.patch: corefoundation: the same. Applies after every earlier corefoundation patch.
+corefoundation corefoundation-diagnostics-to-stderr.patch

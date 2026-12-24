@@ -1,0 +1,888 @@
+diff --git a/CFBundle_Binary.c b/CFBundle_Binary.c
+index 758b8a3..a4ce21e 100644
+--- a/CFBundle_Binary.c
++++ b/CFBundle_Binary.c
+@@ -27,6 +27,7 @@
+ */
+ 
+ #include "CFBundle_Internal.h"
++#include <stdio.h>
+ 
+ #if defined(BINARY_SUPPORT_DYLD)
+ // Import the mach-o headers that define the macho magic numbers
+@@ -211,7 +212,7 @@ static CFStringRef _CFBundleDYLDCopyLoadedImagePathForPointer(void *p) {
+     }
+ #endif /* USE_DYLD_PRIV */
+ #if LOG_BUNDLE_LOAD
+-    printf("dyld image path for pointer %p is %p\n", p, result);
++    fprintf(stderr, "dyld image path for pointer %p is %p\n", p, result);
+ #endif /* LOG_BUNDLE_LOAD */
+     return result;
+ }
+@@ -261,13 +262,13 @@ CF_PRIVATE Boolean _CFBundleDYLDCheckLoaded(CFBundleRef bundle) {
+                 if (!bundle->_imageCookie) {
+                     bundle->_imageCookie = header;
+ #if LOG_BUNDLE_LOAD
+-                    printf("dyld check load bundle %p, find %s getting image %p\n", bundle, buff, bundle->_imageCookie);
++                    fprintf(stderr, "dyld check load bundle %p, find %s getting image %p\n", bundle, buff, bundle->_imageCookie);
+ #endif /* LOG_BUNDLE_LOAD */
+                 }
+                 bundle->_isLoaded = true;
+             } else {
+ #if LOG_BUNDLE_LOAD
+-                printf("dyld check load bundle %p, find %s no image\n", bundle, buff);
++                fprintf(stderr, "dyld check load bundle %p, find %s no image\n", bundle, buff);
+ #endif /* LOG_BUNDLE_LOAD */
+             }
+         }
+@@ -291,13 +292,13 @@ CF_PRIVATE Boolean _CFBundleDYLDLoadBundle(CFBundleRef bundle, Boolean forceGlob
+             NSObjectFileImage image;
+             NSObjectFileImageReturnCode retCode = NSCreateObjectFileImageFromFile(buff, &image);
+ #if LOG_BUNDLE_LOAD
+-            printf("dyld load bundle %p, create image of %s returns image %p retcode %d\n", bundle, buff, image, retCode);
++            fprintf(stderr, "dyld load bundle %p, create image of %s returns image %p retcode %d\n", bundle, buff, image, retCode);
+ #endif /* LOG_BUNDLE_LOAD */
+             if (retCode == NSObjectFileImageSuccess) {
+                 uint32_t options = forceGlobal ? NSLINKMODULE_OPTION_RETURN_ON_ERROR : (NSLINKMODULE_OPTION_BINDNOW | NSLINKMODULE_OPTION_PRIVATE | NSLINKMODULE_OPTION_RETURN_ON_ERROR);
+                 NSModule module = NSLinkModule(image, buff, options);
+ #if LOG_BUNDLE_LOAD
+-                printf("dyld load bundle %p, link module of %s options 0x%x returns module %p image %p\n", bundle, buff, options, module, image);
++                fprintf(stderr, "dyld load bundle %p, link module of %s options 0x%x returns module %p image %p\n", bundle, buff, options, module, image);
+ #endif /* LOG_BUNDLE_LOAD */
+                 if (module) {
+                     bundle->_imageCookie = image;
+@@ -380,7 +381,7 @@ CF_PRIVATE Boolean _CFBundleDYLDLoadFramework(CFBundleRef bundle, CFErrorRef *er
+         if (executableURL && CFURLGetFileSystemRepresentation(executableURL, true, (uint8_t *)buff, CFMaxPathSize)) {
+             void *image = (void *)NSAddImage(buff, NSADDIMAGE_OPTION_RETURN_ON_ERROR);
+ #if LOG_BUNDLE_LOAD
+-            printf("dyld load framework %p, add image of %s returns image %p\n", bundle, buff, image);
++            fprintf(stderr, "dyld load framework %p, add image of %s returns image %p\n", bundle, buff, image);
+ #endif /* LOG_BUNDLE_LOAD */
+             if (image) {
+                 bundle->_imageCookie = image;
+@@ -420,7 +421,7 @@ CF_PRIVATE Boolean _CFBundleDYLDLoadFramework(CFBundleRef bundle, CFErrorRef *er
+ CF_PRIVATE void _CFBundleDYLDUnloadBundle(CFBundleRef bundle) {
+     if (bundle->_isLoaded) {
+ #if LOG_BUNDLE_LOAD
+-        printf("dyld unload bundle %p, handle %p module %p image %p\n", bundle, bundle->_handleCookie, bundle->_moduleCookie, bundle->_imageCookie);
++        fprintf(stderr, "dyld unload bundle %p, handle %p module %p image %p\n", bundle, bundle->_handleCookie, bundle->_moduleCookie, bundle->_imageCookie);
+ #endif /* LOG_BUNDLE_LOAD */
+         if (bundle->_moduleCookie && !NSUnLinkModule((NSModule)(bundle->_moduleCookie), NSUNLINKMODULE_OPTION_NONE)) {
+             CFLog(__kCFLogBundle, CFSTR("Internal error unloading bundle %@"), bundle);
+@@ -468,7 +469,7 @@ static void *_CFBundleDYLDGetSymbolByNameWithSearch(CFBundleRef bundle, CFString
+         if (!result) CFLog(__kCFLogBundle, CFSTR("dyld cannot find symbol %@ in %@"), symbolName, bundle);
+ #endif /* DEBUG */
+ #if LOG_BUNDLE_LOAD
+-        printf("bundle %p handle %p module %p image %p dyld returns symbol %p for %s\n", bundle, bundle->_handleCookie, bundle->_moduleCookie, bundle->_imageCookie, result, buff + 1);
++        fprintf(stderr, "bundle %p handle %p module %p image %p dyld returns symbol %p for %s\n", bundle, bundle->_handleCookie, bundle->_moduleCookie, bundle->_imageCookie, result, buff + 1);
+ #endif /* LOG_BUNDLE_LOAD */
+     }
+     return result;
+@@ -491,13 +492,13 @@ CF_PRIVATE Boolean _CFBundleDlfcnCheckLoaded(CFBundleRef bundle) {
+                 if (!bundle->_handleCookie) {
+                     bundle->_handleCookie = handle;
+ #if LOG_BUNDLE_LOAD
+-                    printf("dlfcn check load bundle %p, dlopen of %s mode 0x%x getting handle %p\n", bundle, buff, mode, bundle->_handleCookie);
++                    fprintf(stderr, "dlfcn check load bundle %p, dlopen of %s mode 0x%x getting handle %p\n", bundle, buff, mode, bundle->_handleCookie);
+ #endif /* LOG_BUNDLE_LOAD */
+                 }
+                 bundle->_isLoaded = true;
+             } else {
+ #if LOG_BUNDLE_LOAD
+-                printf("dlfcn check load bundle %p, dlopen of %s mode 0x%x no handle\n", bundle, buff, mode);
++                fprintf(stderr, "dlfcn check load bundle %p, dlopen of %s mode 0x%x no handle\n", bundle, buff, mode);
+ #endif /* LOG_BUNDLE_LOAD */
+             }
+         }
+@@ -570,12 +571,12 @@ CF_PRIVATE Boolean _CFBundleDlfcnLoadBundle(CFBundleRef bundle, Boolean forceGlo
+             int mode = forceGlobal ? (RTLD_LAZY | RTLD_GLOBAL | RTLD_FIRST) : (RTLD_NOW | RTLD_LOCAL | RTLD_FIRST);
+             void *cookie = dlopen(buff, mode);
+ #if LOG_BUNDLE_LOAD
+-            printf("dlfcn load bundle %p, dlopen of %s mode 0x%x returns handle %p\n", bundle, buff, mode, cookie);
++            fprintf(stderr, "dlfcn load bundle %p, dlopen of %s mode 0x%x returns handle %p\n", bundle, buff, mode, cookie);
+ #endif /* LOG_BUNDLE_LOAD */
+             if (cookie && cookie == bundle->_handleCookie) {
+                 // during the call to dlopen, arbitrary init routines may have run and caused bundle->_handleCookie to be set, in which case proper reference counting requires that reference to be released with dlclose
+ #if LOG_BUNDLE_LOAD
+-                printf("dlfcn load bundle %p closing existing reference to handle %p\n", bundle, cookie);
++                fprintf(stderr, "dlfcn load bundle %p closing existing reference to handle %p\n", bundle, cookie);
+ #endif /* LOG_BUNDLE_LOAD */
+                 dlclose(bundle->_handleCookie);
+             }
+@@ -617,12 +618,12 @@ CF_PRIVATE Boolean _CFBundleDlfcnLoadFramework(CFBundleRef bundle, CFErrorRef *e
+             int mode = RTLD_LAZY | RTLD_GLOBAL | RTLD_FIRST;
+             void *cookie = dlopen(buff, mode);
+ #if LOG_BUNDLE_LOAD
+-            printf("dlfcn load framework %p, dlopen of %s mode 0x%x returns handle %p\n", bundle, buff, mode, cookie);
++            fprintf(stderr, "dlfcn load framework %p, dlopen of %s mode 0x%x returns handle %p\n", bundle, buff, mode, cookie);
+ #endif /* LOG_BUNDLE_LOAD */
+             if (cookie && cookie == bundle->_handleCookie) {
+                 // during the call to dlopen, arbitrary init routines may have run and caused bundle->_handleCookie to be set, in which case proper reference counting requires that reference to be released with dlclose
+ #if LOG_BUNDLE_LOAD
+-                printf("dlfcn load framework %p closing existing reference to handle %p\n", bundle, cookie);
++                fprintf(stderr, "dlfcn load framework %p closing existing reference to handle %p\n", bundle, cookie);
+ #endif /* LOG_BUNDLE_LOAD */
+                 dlclose(bundle->_handleCookie);
+             }
+@@ -657,7 +658,7 @@ CF_PRIVATE Boolean _CFBundleDlfcnLoadFramework(CFBundleRef bundle, CFErrorRef *e
+ CF_PRIVATE void _CFBundleDlfcnUnload(CFBundleRef bundle) {
+     if (bundle->_isLoaded) {
+ #if LOG_BUNDLE_LOAD
+-        printf("dlfcn unload bundle %p, handle %p module %p image %p\n", bundle, bundle->_handleCookie, bundle->_moduleCookie, bundle->_imageCookie);
++        fprintf(stderr, "dlfcn unload bundle %p, handle %p module %p image %p\n", bundle, bundle->_handleCookie, bundle->_moduleCookie, bundle->_imageCookie);
+ #endif /* LOG_BUNDLE_LOAD */
+         if (0 != dlclose(bundle->_handleCookie)) {
+             CFLog(__kCFLogBundle, CFSTR("Internal error unloading bundle %@"), bundle);
+@@ -684,7 +685,7 @@ static void *_CFBundleDlfcnGetSymbolByNameWithSearch(CFBundleRef bundle, CFStrin
+         if (!result) CFLog(__kCFLogBundle, CFSTR("dlsym cannot find symbol %@ in %@"), symbolName, bundle);
+ #endif /* DEBUG */
+ #if LOG_BUNDLE_LOAD
+-        printf("bundle %p handle %p module %p image %p dlsym returns symbol %p for %s\n", bundle, bundle->_handleCookie, bundle->_moduleCookie, bundle->_imageCookie, result, buff);
++        fprintf(stderr, "bundle %p handle %p module %p image %p dlsym returns symbol %p for %s\n", bundle, bundle->_handleCookie, bundle->_moduleCookie, bundle->_imageCookie, result, buff);
+ #endif /* LOG_BUNDLE_LOAD */
+     }
+     return result;
+@@ -697,7 +698,7 @@ static CFStringRef _CFBundleDlfcnCopyLoadedImagePathForPointer(void *p) {
+     Dl_info info;
+     if (0 != dladdr(p, &info) && info.dli_fname) result = CFStringCreateWithFileSystemRepresentation(kCFAllocatorSystemDefault, info.dli_fname);
+ #if LOG_BUNDLE_LOAD
+-    printf("dlfcn image path for pointer %p is %p\n", p, result);
++    fprintf(stderr, "dlfcn image path for pointer %p is %p\n", p, result);
+ #endif /* LOG_BUNDLE_LOAD */
+     return result;
+ }
+diff --git a/CFBundle.c b/CFBundle.c
+index b0ef858..e1439fc 100644
+--- a/CFBundle.c
++++ b/CFBundle.c
+@@ -851,14 +851,14 @@ static CFBundleRef _CFBundleGetMainBundleAlreadyLocked(void) {
+                 if (!_mainBundle->_handleCookie) {
+                     _mainBundle->_handleCookie = dlopen(NULL, RTLD_NOLOAD | RTLD_FIRST);
+ #if LOG_BUNDLE_LOAD
+-                    printf("main bundle %p getting handle %p\n", _mainBundle, _mainBundle->_handleCookie);
++                    fprintf(stderr, "main bundle %p getting handle %p\n", _mainBundle, _mainBundle->_handleCookie);
+ #endif /* LOG_BUNDLE_LOAD */
+                 }
+ #elif defined(BINARY_SUPPORT_DYLD)
+                 if (_mainBundle->_binaryType == __CFBundleDYLDExecutableBinary && !_mainBundle->_imageCookie) {
+                     _mainBundle->_imageCookie = (void *)_dyld_get_image_header(0);
+ #if LOG_BUNDLE_LOAD
+-                    printf("main bundle %p getting image %p\n", _mainBundle, _mainBundle->_imageCookie);
++                    fprintf(stderr, "main bundle %p getting image %p\n", _mainBundle, _mainBundle->_imageCookie);
+ #endif /* LOG_BUNDLE_LOAD */
+                 }
+ #endif /* BINARY_SUPPORT_DLFCN */
+@@ -2438,7 +2438,7 @@ static void _CFBundleEnsureBundleExistsForImagePath(CFStringRef imagePath) {
+                 if (bundle->_binaryType != __CFBundleCFMBinary && bundle->_binaryType != __CFBundleUnreadableBinary) bundle->_resourceData._executableLacksResourceFork = true;
+     #endif /* BINARY_SUPPORT_DYLD */
+     #if LOG_BUNDLE_LOAD
+-                if (!bundle->_isLoaded) printf("ensure bundle %p set loaded fallback, handle %p image %p conn %p\n", bundle, bundle->_handleCookie, bundle->_imageCookie, bundle->_connectionCookie);
++                if (!bundle->_isLoaded) fprintf(stderr, "ensure bundle %p set loaded fallback, handle %p image %p conn %p\n", bundle, bundle->_handleCookie, bundle->_imageCookie, bundle->_connectionCookie);
+     #endif /* LOG_BUNDLE_LOAD */
+                 bundle->_isLoaded = true;
+             }
+diff --git a/CFNumber.c b/CFNumber.c
+index fb747a5..72e1bf6 100644
+--- a/CFNumber.c
++++ b/CFNumber.c
+@@ -31,6 +31,7 @@
+ #include <CoreFoundation/CFPriv.h>
+ #include <math.h>
+ #include <float.h>
++#include <stdio.h>
+ 
+ 
+ #if DEPLOYMENT_TARGET_WINDOWS
+@@ -847,7 +848,7 @@ static CFStringRef __CFNumberCopyDescription(CFTypeRef cf) {
+ #if OLD_CRAP_TOO
+ if (! number->__old__) {
+ 
+-printf("*** Test skipped in __CFNumberCopyDescription for number %p\n", cf);
++fprintf(stderr, "*** Test skipped in __CFNumberCopyDescription for number %p\n", cf);
+ } else {
+ CFStringRef test = __CFNumberCopyDescription_old(number->__old__);
+ if (!CFEqual(test, mstr)) {
+@@ -881,7 +882,7 @@ CF_PRIVATE CFStringRef __CFNumberCopyFormattingDescriptionAsFloat64(CFTypeRef cf
+ #if OLD_CRAP_TOO
+ CFNumberRef number = (CFNumberRef)cf;
+ if (! number->__old__) {
+-printf("*** Test skipped in __CFNumberCopyFormattingDescriptionAsFloat64 for number %p\n", cf);
++fprintf(stderr, "*** Test skipped in __CFNumberCopyFormattingDescriptionAsFloat64 for number %p\n", cf);
+ } else {
+ CFStringRef test = __CFNumberCopyFormattingDescriptionAsFloat64_old(number->__old__);
+ if (!CFEqual(test, result)) {
+@@ -923,7 +924,7 @@ CF_PRIVATE CFStringRef __CFNumberCopyFormattingDescription(CFTypeRef cf, CFDicti
+ #if OLD_CRAP_TOO
+ CFNumberRef number = (CFNumberRef)cf;
+ if (! number->__old__) {
+-printf("*** Test skipped in __CFNumberCopyFormattingDescription for number %p\n", cf);
++fprintf(stderr, "*** Test skipped in __CFNumberCopyFormattingDescription for number %p\n", cf);
+ } else {
+ CFStringRef test = __CFNumberCopyFormattingDescription_old(number->__old__, formatOptions);
+ if (!CFEqual(test, result)) {
+@@ -941,7 +942,7 @@ static Boolean __CFNumberEqual(CFTypeRef cf1, CFTypeRef cf2) {
+ CFNumberRef number1 = (CFNumberRef)cf1;
+ CFNumberRef number2 = (CFNumberRef)cf2;
+ if (! number1->__old__ || !number2->__old__) {
+-printf("*** Test skipped in __CFNumberEqual for numbers %p %p\n", cf1, cf2);
++fprintf(stderr, "*** Test skipped in __CFNumberEqual for numbers %p %p\n", cf1, cf2);
+ } else {
+ Boolean b2 = __CFNumberEqual_old(number1->__old__, number2->__old__);
+ if (b2 != b) {
+@@ -974,7 +975,7 @@ static CFHashCode __CFNumberHash(CFTypeRef cf) {
+ #if OLD_CRAP_TOO
+ CFNumberRef number1 = (CFNumberRef)cf;
+ if (! number1->__old__) {
+-printf("*** Test skipped in __CFNumberHash for number %p\n", cf);
++fprintf(stderr, "*** Test skipped in __CFNumberHash for number %p\n", cf);
+ } else {
+ CFHashCode h2 = __CFNumberHash_old(number1->__old__);
+ if (h2 != h) {
+@@ -1137,7 +1138,7 @@ CFNumberType CFNumberGetType(CFNumberRef number) {
+ //printf("  => %d\n", type);
+ #if OLD_CRAP_TOO
+ if (! number->__old__) {
+-printf("*** Test skipped in CFNumberGetType for number %p\n", number);
++fprintf(stderr, "*** Test skipped in CFNumberGetType for number %p\n", number);
+ } else {
+ CFNumberType t2 = CFNumberGetType_old(number->__old__);
+ if (t2 != type) {
+@@ -1161,7 +1162,7 @@ CFIndex CFNumberGetByteSize(CFNumberRef number) {
+ //printf("  => %d\n", r);
+ #if OLD_CRAP_TOO
+ if (! number->__old__) {
+-printf("*** Test skipped in CFNumberGetByteSize for number %p\n", number);
++fprintf(stderr, "*** Test skipped in CFNumberGetByteSize for number %p\n", number);
+ } else {
+ CFIndex r2 = CFNumberGetByteSize_old(number->__old__);
+ if (r2 != r) {
+@@ -1179,7 +1180,7 @@ Boolean CFNumberIsFloatType(CFNumberRef number) {
+ //printf("  => %d\n", r);
+ #if OLD_CRAP_TOO
+ if (! number->__old__) {
+-printf("*** Test skipped in CFNumberIsFloatType for number %p\n", number);
++fprintf(stderr, "*** Test skipped in CFNumberIsFloatType for number %p\n", number);
+ } else {
+ Boolean r2 = CFNumberIsFloatType_old(number->__old__);
+ if (r2 != r) {
+@@ -1201,7 +1202,7 @@ Boolean CFNumberGetValue(CFNumberRef number, CFNumberType type, void *valuePtr)
+ //printf("  => %d\n", r);
+ #if OLD_CRAP_TOO
+ if (! number->__old__) {
+-printf("*** Test skipped in CFNumberGetValue for number %p\n", number);
++fprintf(stderr, "*** Test skipped in CFNumberGetValue for number %p\n", number);
+ } else {
+     uint8_t localMemory2[128];
+ Boolean r2 = CFNumberGetValue_old(number->__old__, type, localMemory2);
+@@ -1304,7 +1305,7 @@ CFComparisonResult CFNumberCompare(CFNumberRef number1, CFNumberRef number2, voi
+ //printf("  => %d\n", r);
+ #if OLD_CRAP_TOO
+ if (! number1->__old__ || !number2->__old__) {
+-printf("*** Test skipped in CFNumberCompare for numbers %p %p\n", number1, number2);
++fprintf(stderr, "*** Test skipped in CFNumberCompare for numbers %p %p\n", number1, number2);
+ } else {
+ CFComparisonResult r2 = CFNumberCompare_old(number1->__old__, number2->__old__, context);
+ if (r2 != r) {
+@@ -1361,7 +1362,7 @@ static CFIndex __CFNumberSizeOfType_old(CFNumberType type) {
+         case kCFNumberSInt64Type:       return sizeof(int64_t);
+         case kCFNumberFloat32Type:      return sizeof(Float32);
+         case kCFNumberFloat64Type:      return sizeof(Float64);
+-        default:                        printf("*** WARNING: 0 size from __CFNumberSizeOfType_old \n"); return 0;
++        default:                        fprintf(stderr, "*** WARNING: 0 size from __CFNumberSizeOfType_old \n"); return 0;
+     }
+ }
+ 
+@@ -1375,7 +1376,7 @@ static CFIndex __CFNumberSizeOfType_old(CFNumberType type) {
+         case kCFNumberSInt64Type:       (valueUnion)->valSInt64 = *(int64_t *)(valuePtr); break;        \
+         case kCFNumberFloat32Type:      (valueUnion)->valFloat32 = *(Float32 *)(valuePtr); break;       \
+         case kCFNumberFloat64Type:      (valueUnion)->valFloat64 = *(Float64 *)(valuePtr); break;       \
+-        default: printf("*** WARNING: default case in SET_VALUE \n"); break; \
++        default: fprintf(stderr, "*** WARNING: default case in SET_VALUE \n"); break; \
+     }
+ 
+ // Casts the specified value into the specified type and copies it into the provided memory
+@@ -1388,7 +1389,7 @@ static CFIndex __CFNumberSizeOfType_old(CFNumberType type) {
+         case kCFNumberSInt64Type:       *(int64_t *)(resultPtr) = (int64_t)value; break;        \
+         case kCFNumberFloat32Type:      *(Float32 *)(resultPtr) = (Float32)value; break;        \
+         case kCFNumberFloat64Type:      *(Float64 *)(resultPtr) = (Float64)value; break;        \
+-        default: printf("*** WARNING: default case in GET_VALUE \n"); break; \
++        default: fprintf(stderr, "*** WARNING: default case in GET_VALUE \n"); break; \
+     }
+ 
+ // Extracts the stored type out of the union and copies it in the desired type into the provided memory
+@@ -1399,7 +1400,7 @@ static void __CFNumberGetValue_old(const __CFNumberValue_old *value, CFNumberTyp
+         case kCFNumberSInt64Type:       GET_VALUE(value->valSInt64, typeToGet, valuePtr); break;
+         case kCFNumberFloat32Type:      GET_VALUE(value->valFloat32, typeToGet, valuePtr); break;
+         case kCFNumberFloat64Type:      GET_VALUE(value->valFloat64, typeToGet, valuePtr); break;
+-        default: printf("*** WARNING: default case in __CFNumberGetValue_old \n"); break; \
++        default: fprintf(stderr, "*** WARNING: default case in __CFNumberGetValue_old \n"); break; \
+     }
+ }
+ 
+@@ -1432,7 +1433,7 @@ static CFHashCode __CFNumberHash_old(CFTypeRef cf) {
+         case kCFNumberSInt64Type: return _CFHashDouble((double)(number->value.valSInt64));
+         case kCFNumberFloat32Type: return _CFHashDouble((double)(number->value.valFloat32));
+         case kCFNumberFloat64Type: return _CFHashDouble((double)(number->value.valFloat64));
+-        default: printf("*** WARNING default case in __CFNumberHash_old\n");
++        default: fprintf(stderr, "*** WARNING default case in __CFNumberHash_old\n");
+             return 0;
+     }
+ }
+@@ -1592,7 +1593,7 @@ type = kCFNumberSInt64Type;
+     SET_VALUE((__CFNumberValue_old *)&(num->value), equivType, valuePtr);
+     __CFBitfieldSetValue(((struct __CFNumber_old *)num)->_base._cfinfo[CF_INFO_BITS], 6, 0, (uint8_t)storageType);
+     
+-if (__CFNumberGetType_old(num) == 0) printf("*** ERROR: new number %p type is 0 (%d)\n", num, storageType);
++if (__CFNumberGetType_old(num) == 0) fprintf(stderr, "*** ERROR: new number %p type is 0 (%d)\n", num, storageType);
+     return num;
+ }
+ 
+diff --git a/CFRuntime.c b/CFRuntime.c
+index 6b55812..6d32f3a 100644
+--- a/CFRuntime.c
++++ b/CFRuntime.c
+@@ -115,13 +115,13 @@ void __CFRecordAllocationEvent(int eventnum, void *ptr, int64_t size, uint64_t d
+             event = "retain";
+             break;
+     }
+-    fprintf(stdout, "event,%d,%s,%p,%ld,%lu,%s\n", eventnum, event, ptr, (long)size, (unsigned long)data, classname);
++    fprintf(stderr, "event,%d,%s,%p,%ld,%lu,%s\n", eventnum, event, ptr, (long)size, (unsigned long)data, classname);
+ }
+ 
+ void __CFSetLastAllocationEventName(void *ptr, const char *classname) {
+     if (!__CFOASafe) return;
+     if (!classname) classname = "(no class)";
+-    fprintf(stdout, "name,%p,%s\n", ptr, classname ? classname : "(no class)");
++    fprintf(stderr, "name,%p,%s\n", ptr, classname ? classname : "(no class)");
+ }
+ 
+ #else
+diff --git a/CFSocket.c b/CFSocket.c
+index 5771abb..11121a8 100644
+--- a/CFSocket.c
++++ b/CFSocket.c
+@@ -968,6 +968,7 @@ Boolean __CFSocketGetBytesAvailable(CFSocketRef s, CFIndex* ctBytesAvailable) {
+ #include <CoreFoundation/CFString.h>
+ #include <CoreFoundation/CFPropertyList.h>
+ #include "CFInternal.h"
++#include <stdio.h>
+ 
+ #if DEPLOYMENT_TARGET_WINDOWS
+ 
+@@ -1268,7 +1269,7 @@ static SInt32 __CFSocketCreateWakeupSocketPair(void) {
+     }
+ #endif
+ #if defined(LOG_CFSOCKET)
+-    fprintf(stdout, "wakeup socket pair is %d / %d\n", __CFWakeupSocketPair[0], __CFWakeupSocketPair[1]);
++    fprintf(stderr, "wakeup socket pair is %d / %d\n", __CFWakeupSocketPair[0], __CFWakeupSocketPair[1]);
+ #endif
+     return error;
+ }
+@@ -1433,7 +1434,7 @@ static void __CFSocketHandleWrite(CFSocketRef s, Boolean callBackNow) {
+     if (0 != (s->_f.client & kCFSocketLeaveErrors) || 0 != getsockopt(s->_socket, SOL_SOCKET, SO_ERROR, (char *)&errorCode, (socklen_t *)&errorSize)) errorCode = 0;
+     // cast for WinSock bad API
+ #if defined(LOG_CFSOCKET)
+-    if (errorCode) fprintf(stdout, "error %ld on socket %d\n", (long)errorCode, s->_socket);
++    if (errorCode) fprintf(stderr, "error %ld on socket %d\n", (long)errorCode, s->_socket);
+ #endif
+     __CFSocketLock(s);
+     writeCallBacksAvailable = __CFSocketCallBackTypes(s) & (kCFSocketWriteCallBack | kCFSocketConnectCallBack);
+@@ -1446,7 +1447,7 @@ static void __CFSocketHandleWrite(CFSocketRef s, Boolean callBackNow) {
+     __CFSocketSetWriteSignalled(s);
+ // CFLog(5, CFSTR("__CFSocketHandleWrite() signalling write on socket %p"), s);
+ #if defined(LOG_CFSOCKET)
+-    fprintf(stdout, "write signaling source for socket %d\n", s->_socket);
++    fprintf(stderr, "write signaling source for socket %d\n", s->_socket);
+ #endif
+     if (callBackNow) {
+         __CFSocketDoCallback(s, NULL, NULL, 0);
+@@ -1552,7 +1553,7 @@ static void __CFSocketHandleRead(CFSocketRef s, Boolean causedByTimeout)
+             if (buffer) recvlen = recvfrom(s->_socket, (char *)buffer, MAX_DATA_SIZE, 0, (struct sockaddr *)name, (socklen_t *)&namelen);
+         }
+ #if defined(LOG_CFSOCKET)
+-        fprintf(stdout, "read %ld bytes on socket %d\n", (long)recvlen, s->_socket);
++        fprintf(stderr, "read %ld bytes on socket %d\n", (long)recvlen, s->_socket);
+ #endif
+         if (0 >= recvlen) {
+             //??? should return error if <0
+@@ -1645,12 +1646,12 @@ static void __CFSocketHandleRead(CFSocketRef s, Boolean causedByTimeout)
+ 		
+ 		if (causedByTimeout) {
+ #if defined(LOG_CFSOCKET)
+-			fprintf(stdout, "TIMEOUT RECEIVED - WILL SIGNAL IMMEDIATELY TO FLUSH (%ld buffered)\n", s->_bytesToBufferPos);
++			fprintf(stderr, "TIMEOUT RECEIVED - WILL SIGNAL IMMEDIATELY TO FLUSH (%ld buffered)\n", s->_bytesToBufferPos);
+ #endif
+                     /* we've got a timeout, but no bytes read, and we don't have any bytes to send.  Ignore the timeout. */
+                     if (s->_bytesToBufferPos == 0 && s->_leftoverBytes == NULL) {
+ #if defined(LOG_CFSOCKET)
+-                fprintf(stdout, "TIMEOUT - but no bytes, restoring to active set\n");
++                fprintf(stderr, "TIMEOUT - but no bytes, restoring to active set\n");
+                 fflush(stdout);
+ #endif
+                 // Clear the timeout notification time if there is no prefetched data left
+@@ -1694,7 +1695,7 @@ static void __CFSocketHandleRead(CFSocketRef s, Boolean causedByTimeout)
+ 
+ 				case 0:
+ 	#if defined(LOG_CFSOCKET)
+-					fprintf(stdout, "DONE READING (EOF) - GOING TO SIGNAL\n");
++					fprintf(stderr, "DONE READING (EOF) - GOING TO SIGNAL\n");
+ 	#endif
+ 					s->_atEOF = true;
+ 					break;
+@@ -1708,7 +1709,7 @@ static void __CFSocketHandleRead(CFSocketRef s, Boolean causedByTimeout)
+                                             gettimeofday(&timeNow, NULL);
+                                             timeradd(&timeNow, &s->_readBufferTimeout, &s->_readBufferTimeoutNotificationTime);
+ 	#if defined(LOG_CFSOCKET)
+-						fprintf(stdout, "READ %ld - need %ld MORE - GOING BACK FOR MORE\n", ctRead, s->_bytesToBuffer - s->_bytesToBufferPos);
++						fprintf(stderr, "READ %ld - need %ld MORE - GOING BACK FOR MORE\n", ctRead, s->_bytesToBuffer - s->_bytesToBufferPos);
+ 	#endif
+ 						__CFLock(&__CFActiveSocketsLock);
+ 						/* restore socket to fds */
+@@ -1720,7 +1721,7 @@ static void __CFSocketHandleRead(CFSocketRef s, Boolean causedByTimeout)
+                                             // Clear the timeout notification time if the buffer is full
+                                             timerclear(&s->_readBufferTimeoutNotificationTime);
+ 	#if defined(LOG_CFSOCKET)
+-						fprintf(stdout, "DONE READING (read %ld bytes) - GOING TO SIGNAL\n", ctRead);
++						fprintf(stderr, "DONE READING (read %ld bytes) - GOING TO SIGNAL\n", ctRead);
+ 	#endif
+ 					}
+ 				}
+@@ -1730,7 +1731,7 @@ static void __CFSocketHandleRead(CFSocketRef s, Boolean causedByTimeout)
+ 		__CFSocketSetReadSignalled(s);
+     }
+ #if defined(LOG_CFSOCKET)
+-    fprintf(stdout, "read signaling source for socket %d\n", s->_socket);
++    fprintf(stderr, "read signaling source for socket %d\n", s->_socket);
+ #endif
+     CFRunLoopSourceSignal(s->_source0);
+     CFMutableArrayRef runLoopsOrig = (CFMutableArrayRef)CFRetain(s->_runLoops);
+@@ -1806,7 +1807,7 @@ void __CFSocketSetSocketReadBufferAttrs(CFSocketRef s, CFTimeInterval timeout, C
+              * aside and use them to satisfy any subsequent reads. 
+              */
+ #if defined(LOG_CFSOCKET)
+-            fprintf(stdout, "%s(%d): WARNING: shouldn't set read buffer length while data (%ld bytes) is still in the read buffer (leftover total %ld)", __FUNCTION__, __LINE__, ctBuffer, s->_leftoverBytes? CFDataGetLength(s->_leftoverBytes) : 0);
++            fprintf(stderr, "%s(%d): WARNING: shouldn't set read buffer length while data (%ld bytes) is still in the read buffer (leftover total %ld)", __FUNCTION__, __LINE__, ctBuffer, s->_leftoverBytes? CFDataGetLength(s->_leftoverBytes) : 0);
+ #endif
+             
+             if (s->_leftoverBytes == NULL)
+@@ -1863,7 +1864,7 @@ void __CFSocketSetSocketReadBufferAttrs(CFSocketRef s, CFTimeInterval timeout, C
+ CFIndex __CFSocketRead(CFSocketRef s, UInt8* buffer, CFIndex length, int* error)
+ {
+ #if defined(LOG_CFSOCKET)
+-	fprintf(stdout, "READING BYTES FOR SOCKET %d (%ld buffered, out of %ld desired, eof = %d, err = %d)\n", s->_socket, s->_bytesToBufferPos, s->_bytesToBuffer, s->_atEOF, s->_bufferedReadError);
++	fprintf(stderr, "READING BYTES FOR SOCKET %d (%ld buffered, out of %ld desired, eof = %d, err = %d)\n", s->_socket, s->_bytesToBufferPos, s->_bytesToBuffer, s->_atEOF, s->_bufferedReadError);
+ #endif
+ 
+     CFIndex result = -1;
+@@ -1902,14 +1903,14 @@ CFIndex __CFSocketRead(CFSocketRef s, UInt8* buffer, CFIndex length, int* error)
+ 			s->_bytesToBufferReadPos += ctBuffer;
+ 			if (s->_bytesToBufferReadPos == s->_bytesToBufferPos) {
+ #if defined(LOG_CFSOCKET)
+-				fprintf(stdout, "DRAINED BUFFER - SHOULD START BUFFERING AGAIN!\n");
++				fprintf(stderr, "DRAINED BUFFER - SHOULD START BUFFERING AGAIN!\n");
+ #endif
+ 				s->_bytesToBufferPos = 0;
+ 				s->_bytesToBufferReadPos = 0;
+ 			}
+ 			
+ #if defined(LOG_CFSOCKET)
+-			fprintf(stdout, "SLURPED %ld BYTES FROM BUFFER %ld LEFT TO READ!\n", ctBuffer, length);
++			fprintf(stderr, "SLURPED %ld BYTES FROM BUFFER %ld LEFT TO READ!\n", ctBuffer, length);
+ #endif
+ 
+ 			result = ctBuffer;
+@@ -1921,7 +1922,7 @@ CFIndex __CFSocketRead(CFSocketRef s, UInt8* buffer, CFIndex length, int* error)
+ 	/* Did we get an error on a previous read (or buffered read)? */
+ 	if (s->_bufferedReadError != 0) {
+ #if defined(LOG_CFSOCKET)
+-		fprintf(stdout, "RETURNING ERROR %d\n", s->_bufferedReadError);
++		fprintf(stderr, "RETURNING ERROR %d\n", s->_bufferedReadError);
+ #endif
+ 		*error = s->_bufferedReadError;
+         result = -1;
+@@ -1931,7 +1932,7 @@ CFIndex __CFSocketRead(CFSocketRef s, UInt8* buffer, CFIndex length, int* error)
+ 	/* nothing buffered, if we've hit eof, don't bother reading any more */
+ 	if (s->_atEOF) {
+ #if defined(LOG_CFSOCKET)
+-		fprintf(stdout, "RETURNING EOF\n");
++		fprintf(stderr, "RETURNING EOF\n");
+ #endif
+ 		result = 0;
+         goto unlock;
+@@ -1940,7 +1941,7 @@ CFIndex __CFSocketRead(CFSocketRef s, UInt8* buffer, CFIndex length, int* error)
+ 	/* normal read */
+ 	result = read(CFSocketGetNative(s), buffer, length);
+ #if defined(LOG_CFSOCKET)
+-	fprintf(stdout, "READ %ld bytes", result);
++	fprintf(stderr, "READ %ld bytes", result);
+ #endif
+ 
+     if (result == 0) {
+@@ -1985,9 +1986,9 @@ static void __CFSocketWriteSocketList(CFArrayRef sockets, CFDataRef fdSet, Boole
+     for (idx = 0, cnt = CFArrayGetCount(sockets); idx < cnt; idx++) {
+         CFSocketRef s = (CFSocketRef)CFArrayGetValueAtIndex(sockets, idx);
+         if (FD_ISSET(s->_socket, tempfds)) {
+-            fprintf(stdout, "%d ", s->_socket);
++            fprintf(stderr, "%d ", s->_socket);
+         } else if (!onlyIfSet) {
+-            fprintf(stdout, "(%d) ", s->_socket);
++            fprintf(stderr, "(%d) ", s->_socket);
+         }
+     }
+ }
+@@ -2013,7 +2014,7 @@ manageSelectError()
+ {
+     SInt32 selectError = __CFSocketLastError();
+ #if defined(LOG_CFSOCKET)
+-    fprintf(stdout, "socket manager received error %ld from select\n", (long)selectError);
++    fprintf(stderr, "socket manager received error %ld from select\n", (long)selectError);
+ #endif
+     if (EBADF == selectError) {
+         CFMutableArrayRef invalidSockets = CFArrayCreateMutable(kCFAllocatorSystemDefault, 0, &kCFTypeArrayCallBacks);
+@@ -2025,7 +2026,7 @@ manageSelectError()
+             CFSocketRef s = (CFSocketRef)CFArrayGetValueAtIndex(__CFWriteSockets, idx);
+             if (!__CFNativeSocketIsValid(s->_socket)) {
+ #if defined(LOG_CFSOCKET)
+-                fprintf(stdout, "socket manager found write socket %d invalid\n", s->_socket);
++                fprintf(stderr, "socket manager found write socket %d invalid\n", s->_socket);
+ #endif
+                 CFArrayAppendValue(invalidSockets, s);
+             }
+@@ -2035,7 +2036,7 @@ manageSelectError()
+             CFSocketRef s = (CFSocketRef)CFArrayGetValueAtIndex(__CFReadSockets, idx);
+             if (!__CFNativeSocketIsValid(s->_socket)) {
+ #if defined(LOG_CFSOCKET)
+-                fprintf(stdout, "socket manager found read socket %d invalid\n", s->_socket);
++                fprintf(stderr, "socket manager found read socket %d invalid\n", s->_socket);
+ #endif
+                 CFArrayAppendValue(invalidSockets, s);
+             }
+@@ -2052,7 +2053,7 @@ manageSelectError()
+          */
+         if (cnt == 0) {
+ #if defined(LOG_CFSOCKET)
+-            fprintf(stdout, "socket manager received EBADF(1): No sockets were marked as invalid, cleaning out fdsets\n");
++            fprintf(stderr, "socket manager received EBADF(1): No sockets were marked as invalid, cleaning out fdsets\n");
+ #endif
+ 
+             clearInvalidFileDescriptors(__CFReadSocketsFds);
+@@ -2092,13 +2093,13 @@ static void *__CFSocketManager(void * arg)
+         __CFLock(&__CFActiveSocketsLock);
+         __CFSocketManagerIteration++;
+ #if defined(LOG_CFSOCKET)
+-        fprintf(stdout, "socket manager iteration %lu looking at read sockets ", (unsigned long)__CFSocketManagerIteration);
++        fprintf(stderr, "socket manager iteration %lu looking at read sockets ", (unsigned long)__CFSocketManagerIteration);
+         __CFSocketWriteSocketList(__CFReadSockets, __CFReadSocketsFds, FALSE);
+         if (0 < CFArrayGetCount(__CFWriteSockets)) {
+-            fprintf(stdout, " and write sockets ");
++            fprintf(stderr, " and write sockets ");
+             __CFSocketWriteSocketList(__CFWriteSockets, __CFWriteSocketsFds, FALSE);
+         }
+-        fprintf(stdout, "\n");
++        fprintf(stderr, "\n");
+ #endif
+         rfds = __CFSocketFdGetSize(__CFReadSocketsFds);
+         wfds = __CFSocketFdGetSize(__CFWriteSocketsFds);
+@@ -2117,18 +2118,18 @@ static void *__CFSocketManager(void * arg)
+             struct timeval* minTimeout = NULL;
+             __CFReadSocketsTimeoutInvalid = false;
+ #if defined(LOG_CFSOCKET)
+-            fprintf(stdout, "Figuring out which sockets have timeouts...\n");
++            fprintf(stderr, "Figuring out which sockets have timeouts...\n");
+ #endif
+             CFArrayApplyFunction(__CFReadSockets, CFRangeMake(0, CFArrayGetCount(__CFReadSockets)), _calcMinTimeout_locked, (void*) &minTimeout);
+ 
+             if (minTimeout == NULL) {
+ #if defined(LOG_CFSOCKET)
+-                fprintf(stdout, "No one wants a timeout!\n");
++                fprintf(stderr, "No one wants a timeout!\n");
+ #endif
+                 pTimeout = NULL;
+             } else {
+ #if defined(LOG_CFSOCKET)
+-                fprintf(stdout, "timeout will be %ld, %d!\n", minTimeout->tv_sec, minTimeout->tv_usec);
++                fprintf(stderr, "timeout will be %ld, %d!\n", minTimeout->tv_sec, minTimeout->tv_usec);
+ #endif
+                 tv = *minTimeout;
+                 pTimeout = &tv;
+@@ -2137,7 +2138,7 @@ static void *__CFSocketManager(void * arg)
+ 
+         if (pTimeout) {
+ #if defined(LOG_CFSOCKET)
+-            fprintf(stdout, "select will have a %ld, %d timeout\n", pTimeout->tv_sec, pTimeout->tv_usec);
++            fprintf(stderr, "select will have a %ld, %d timeout\n", pTimeout->tv_sec, pTimeout->tv_usec);
+ #endif
+             gettimeofday(&timeBeforeSelect, NULL);
+         }
+@@ -2151,7 +2152,7 @@ static void *__CFSocketManager(void * arg)
+         nrfds = select(maxnrfds, readfds, writefds, exceptfds, pTimeout);
+ 
+ #if defined(LOG_CFSOCKET)
+-        fprintf(stdout, "socket manager woke from select, ret=%ld\n", (long)nrfds);
++        fprintf(stderr, "socket manager woke from select, ret=%ld\n", (long)nrfds);
+ #endif
+ 
+ 		/*
+@@ -2165,7 +2166,7 @@ static void *__CFSocketManager(void * arg)
+ 			timersub(&timeAfterSelect, &timeBeforeSelect, &deltaTime);
+ 			
+ #if defined(LOG_CFSOCKET)
+-			fprintf(stdout, "Socket manager received timeout - kicking off expired reads (expired delta %ld, %d)\n", deltaTime.tv_sec, deltaTime.tv_usec);
++			fprintf(stderr, "Socket manager received timeout - kicking off expired reads (expired delta %ld, %d)\n", deltaTime.tv_sec, deltaTime.tv_usec);
+ #endif
+ 			
+ 			__CFLock(&__CFActiveSocketsLock);
+@@ -2183,7 +2184,7 @@ static void *__CFSocketManager(void * arg)
+ 					/* if this sockets timeout is less than or equal elapsed time, then signal it */
+ 					if (INVALID_SOCKET != sock && sockInBounds) {
+ #if defined(LOG_CFSOCKET)
+-						fprintf(stdout, "Expiring socket %d (delta %ld, %d)\n", sock, s->_readBufferTimeout.tv_sec, s->_readBufferTimeout.tv_usec);
++						fprintf(stderr, "Expiring socket %d (delta %ld, %d)\n", sock, s->_readBufferTimeout.tv_sec, s->_readBufferTimeout.tv_usec);
+ #endif
+ 						CFArraySetValueAtIndex(selectedReadSockets, selectedReadSocketsIndex, s);
+ 						selectedReadSocketsIndex++;
+@@ -2206,7 +2207,7 @@ static void *__CFSocketManager(void * arg)
+         if (FD_ISSET(__CFWakeupSocketPair[1], readfds)) {
+             recv(__CFWakeupSocketPair[1], (char *)buffer, sizeof(buffer), 0);
+ #if defined(LOG_CFSOCKET)
+-            fprintf(stdout, "socket manager received %c on wakeup socket\n", buffer[0]);
++            fprintf(stderr, "socket manager received %c on wakeup socket\n", buffer[0]);
+ #endif
+         }
+         __CFLock(&__CFActiveSocketsLock);
+@@ -2269,7 +2270,7 @@ static void *__CFSocketManager(void * arg)
+             CFSocketRef s = (CFSocketRef)CFArrayGetValueAtIndex(selectedWriteSockets, idx);
+             if (kCFNull == (CFNullRef)s) continue;
+ #if defined(LOG_CFSOCKET)
+-            fprintf(stdout, "socket manager signaling socket %d for write\n", s->_socket);
++            fprintf(stderr, "socket manager signaling socket %d for write\n", s->_socket);
+ #endif
+             __CFSocketHandleWrite(s, FALSE);
+             CFArraySetValueAtIndex(selectedWriteSockets, idx, kCFNull);
+@@ -2280,7 +2281,7 @@ static void *__CFSocketManager(void * arg)
+             CFSocketRef s = (CFSocketRef)CFArrayGetValueAtIndex(selectedReadSockets, idx);
+             if (kCFNull == (CFNullRef)s) continue;
+ #if defined(LOG_CFSOCKET)
+-            fprintf(stdout, "socket manager signaling socket %d for read\n", s->_socket);
++            fprintf(stderr, "socket manager signaling socket %d for read\n", s->_socket);
+ #endif
+             __CFSocketHandleRead(s, nrfds == 0 || s->_hitTheTimeout);
+             CFArraySetValueAtIndex(selectedReadSockets, idx, kCFNull);
+@@ -2417,7 +2418,7 @@ static CFSocketRef _CFSocketCreateWithNative(CFAllocatorRef allocator, CFSocketN
+ 			return memory;
+ 		} else {
+ #if defined(LOG_CFSOCKET)
+-			fprintf(stdout, "useExistingInstance is FALSE, removing existing instance %p from __CFAllSockets\n", memory);
++			fprintf(stderr, "useExistingInstance is FALSE, removing existing instance %p from __CFAllSockets\n", memory);
+ #endif
+ 			__CFUnlock(&__CFAllSocketsLock);
+ 			CFSocketInvalidate(memory);
+@@ -2523,7 +2524,7 @@ void CFSocketInvalidate(CFSocketRef s) {
+     UInt32 previousSocketManagerIteration;
+     __CFGenericValidateType(s, CFSocketGetTypeID());
+ #if defined(LOG_CFSOCKET)
+-    fprintf(stdout, "invalidating socket %d with flags 0x%x disabled 0x%x connected 0x%x\n", s->_socket, s->_f.client, s->_f.disabled, s->_f.connected);
++    fprintf(stderr, "invalidating socket %d with flags 0x%x disabled 0x%x connected 0x%x\n", s->_socket, s->_f.client, s->_f.disabled, s->_f.connected);
+ #endif
+     CFRetain(s);
+     __CFLock(&__CFAllSocketsLock);
+@@ -2667,7 +2668,7 @@ void CFSocketSetSocketFlags(CFSocketRef s, CFOptionFlags flags) {
+     __CFGenericValidateType(s, CFSocketGetTypeID());
+     __CFSocketLock(s);
+ #if defined(LOG_CFSOCKET)
+-        fprintf(stdout, "setting flags for socket %d, from 0x%x to 0x%lx\n", s->_socket, s->_f.client, flags);
++        fprintf(stderr, "setting flags for socket %d, from 0x%x to 0x%lx\n", s->_socket, s->_f.client, flags);
+ #endif
+     s->_f.client = flags;
+     __CFSocketUnlock(s);
+@@ -2685,7 +2686,7 @@ void CFSocketDisableCallBacks(CFSocketRef s, CFOptionFlags callBackTypes) {
+         readCallBackType = __CFSocketReadCallBackType(s);
+         s->_f.disabled |= callBackTypes;
+ #if defined(LOG_CFSOCKET)
+-        fprintf(stdout, "unscheduling socket %d with flags 0x%x disabled 0x%x connected 0x%x for types 0x%lx\n", s->_socket, s->_f.client, s->_f.disabled, s->_f.connected, callBackTypes);
++        fprintf(stderr, "unscheduling socket %d with flags 0x%x disabled 0x%x connected 0x%x for types 0x%lx\n", s->_socket, s->_f.client, s->_f.disabled, s->_f.connected, callBackTypes);
+ #endif
+         __CFLock(&__CFActiveSocketsLock);
+         if ((readCallBackType == kCFSocketAcceptCallBack) || !__CFSocketIsConnectionOriented(s)) s->_f.connected = TRUE;
+@@ -2727,7 +2728,7 @@ void __CFSocketEnableCallBacks(CFSocketRef s, CFOptionFlags callBackTypes, Boole
+         callBackTypes &= __CFSocketCallBackTypes(s);
+         if (force) s->_f.disabled &= ~callBackTypes;
+ #if defined(LOG_CFSOCKET)
+-        fprintf(stdout, "rescheduling socket %d with flags 0x%x disabled 0x%x connected 0x%x for types 0x%lx\n", s->_socket, s->_f.client, s->_f.disabled, s->_f.connected, callBackTypes);
++        fprintf(stderr, "rescheduling socket %d with flags 0x%x disabled 0x%x connected 0x%x for types 0x%lx\n", s->_socket, s->_f.client, s->_f.disabled, s->_f.connected, callBackTypes);
+ #endif
+         /* We will wait for connection only for connection-oriented, non-rendezvous sockets that are not already connected.  Mark others as already connected. */
+         if ((readCallBackType == kCFSocketAcceptCallBack) || !__CFSocketIsConnectionOriented(s)) s->_f.connected = TRUE;
+@@ -2791,7 +2792,7 @@ static void __CFSocketSchedule(void *info, CFRunLoopRef rl, CFStringRef mode) {
+         // to know when we can finally disable it).
+         if (1 == s->_socketSetCount) {
+ #if defined(LOG_CFSOCKET)
+-            fprintf(stdout, "scheduling socket %d\n", s->_socket);
++            fprintf(stderr, "scheduling socket %d\n", s->_socket);
+ #endif
+ // CFLog(5, CFSTR("__CFSocketSchedule(%p, %p, %p)"), s, rl, mode);
+             __CFSocketEnableCallBacks(s, __CFSocketCallBackTypes(s), TRUE, 's');  // unlocks s
+@@ -2851,7 +2852,7 @@ static void __CFSocketDoCallback(CFSocketRef s, CFDataRef data, CFDataRef addres
+     callout = s->_callout;
+     contextInfo = s->_context.info;
+ #if defined(LOG_CFSOCKET)
+-    fprintf(stdout, "entering perform for socket %d with read signalled %d write signalled %d connect signalled %d callback types %d\n", s->_socket, readSignalled, writeSignalled, connectSignalled, callBackTypes);
++    fprintf(stderr, "entering perform for socket %d with read signalled %d write signalled %d connect signalled %d callback types %d\n", s->_socket, readSignalled, writeSignalled, connectSignalled, callBackTypes);
+ #endif
+     if (writeSignalled) {
+         errorCode = s->_errorCode;
+@@ -2863,13 +2864,13 @@ static void __CFSocketDoCallback(CFSocketRef s, CFDataRef data, CFDataRef addres
+ // CFLog(5, CFSTR("__CFSocketPerformV0(%p) doing connect callback, error: %d"), s, errorCode);
+             if (errorCode) {
+ #if defined(LOG_CFSOCKET)
+-                fprintf(stdout, "perform calling out error %ld to socket %d\n", (long)errorCode, s->_socket);
++                fprintf(stderr, "perform calling out error %ld to socket %d\n", (long)errorCode, s->_socket);
+ #endif
+                 if (callout) callout(s, kCFSocketConnectCallBack, NULL, &errorCode, contextInfo);
+                 calledOut = true;
+             } else {
+ #if defined(LOG_CFSOCKET)
+-                fprintf(stdout, "perform calling out connect to socket %d\n", s->_socket);
++                fprintf(stderr, "perform calling out connect to socket %d\n", s->_socket);
+ #endif
+                 if (callout) callout(s, kCFSocketConnectCallBack, NULL, NULL, contextInfo);
+                 calledOut = true;
+@@ -2880,7 +2881,7 @@ static void __CFSocketDoCallback(CFSocketRef s, CFDataRef data, CFDataRef addres
+         if (NULL != data && (!calledOut || CFSocketIsValid(s))) {
+             SInt32 datalen = CFDataGetLength(data);
+ #if defined(LOG_CFSOCKET)
+-            fprintf(stdout, "perform calling out data of length %ld to socket %d\n", (long)datalen, s->_socket);
++            fprintf(stderr, "perform calling out data of length %ld to socket %d\n", (long)datalen, s->_socket);
+ #endif
+             if (callout) callout(s, kCFSocketDataCallBack, address, data, contextInfo);
+             calledOut = true;
+@@ -2889,7 +2890,7 @@ static void __CFSocketDoCallback(CFSocketRef s, CFDataRef data, CFDataRef addres
+     } else if (kCFSocketAcceptCallBack == readCallBackType) {
+         if (INVALID_SOCKET != sock && (!calledOut || CFSocketIsValid(s))) {
+ #if defined(LOG_CFSOCKET)
+-            fprintf(stdout, "perform calling out accept of socket %d to socket %d\n", sock, s->_socket);
++            fprintf(stderr, "perform calling out accept of socket %d to socket %d\n", sock, s->_socket);
+ #endif
+             if (callout) callout(s, kCFSocketAcceptCallBack, address, &sock, contextInfo);
+             calledOut = true;
+@@ -2897,7 +2898,7 @@ static void __CFSocketDoCallback(CFSocketRef s, CFDataRef data, CFDataRef addres
+     } else if (kCFSocketReadCallBack == readCallBackType) {
+         if (readSignalled && (!calledOut || CFSocketIsValid(s))) {
+ #if defined(LOG_CFSOCKET)
+-            fprintf(stdout, "perform calling out read to socket %d\n", s->_socket);
++            fprintf(stderr, "perform calling out read to socket %d\n", s->_socket);
+ #endif
+ // CFLog(5, CFSTR("__CFSocketPerformV0(%p) doing read callback"), s);
+             if (callout) callout(s, kCFSocketReadCallBack, NULL, NULL, contextInfo);
+@@ -2907,7 +2908,7 @@ static void __CFSocketDoCallback(CFSocketRef s, CFDataRef data, CFDataRef addres
+     if ((callBackTypes & kCFSocketWriteCallBack) != 0) {
+         if (writeSignalled && !errorCode && (!calledOut || CFSocketIsValid(s))) {
+ #if defined(LOG_CFSOCKET)
+-            fprintf(stdout, "perform calling out write to socket %d\n", s->_socket);
++            fprintf(stderr, "perform calling out write to socket %d\n", s->_socket);
+ #endif
+ // CFLog(5, CFSTR("__CFSocketPerformV0(%p) doing write callback"), s);
+             if (callout) callout(s, kCFSocketWriteCallBack, NULL, NULL, contextInfo);
+@@ -2964,7 +2965,7 @@ static void __CFSocketPerformV0(void *info) {
+         // if there's still more data, we want to wake back up right away
+         if ((kCFSocketDataCallBack == readCallBackType || kCFSocketAcceptCallBack == readCallBackType) && NULL != s->_dataQueue && 0 < CFArrayGetCount(s->_dataQueue)) {
+ #if defined(LOG_CFSOCKET)
+-            fprintf(stdout, "perform short-circuit signaling source for socket %d with flags 0x%x disabled 0x%x connected 0x%x\n", s->_socket, s->_f.client, s->_f.disabled, s->_f.connected);
++            fprintf(stderr, "perform short-circuit signaling source for socket %d with flags 0x%x disabled 0x%x connected 0x%x\n", s->_socket, s->_f.client, s->_f.disabled, s->_f.connected);
+ #endif
+             CFRunLoopSourceSignal(s->_source0);
+             CFMutableArrayRef runLoopsOrig = (CFMutableArrayRef)CFRetain(s->_runLoops);
+@@ -3111,7 +3112,7 @@ CFSocketError CFSocketSendData(CFSocketRef s, CFDataRef address, CFDataRef data,
+             size = send(sock, (char *)dataptr, datalen, 0);
+         }
+ #if defined(LOG_CFSOCKET)
+-        fprintf(stdout, "wrote %ld bytes to socket %d\n", (long)size, sock);
++        fprintf(stderr, "wrote %ld bytes to socket %d\n", (long)size, sock);
+ #endif
+         __CFSocketWriteUnlock(s);
+         CFRelease(s);
+@@ -3197,7 +3198,7 @@ CFSocketError CFSocketConnectToAddress(CFSocketRef s, CFDataRef address, CFTimeI
+ #endif
+         }
+ #if defined(LOG_CFSOCKET)
+-        fprintf(stdout, "connection attempt returns %d error %d on socket %d (flags 0x%x blocking %d)\n", (int) result, (int) connect_err, sock, (int) flags, wasBlocking);
++        fprintf(stderr, "connection attempt returns %d error %d on socket %d (flags 0x%x blocking %d)\n", (int) result, (int) connect_err, sock, (int) flags, wasBlocking);
+ #endif
+         if (EINPROGRESS == connect_err && timeout >= 0.0) {
+             /* select on socket */
+@@ -3220,14 +3221,14 @@ CFSocketError CFSocketConnectToAddress(CFSocketRef s, CFDataRef address, CFTimeI
+             }
+             CFRelease(fds);
+ #if defined(LOG_CFSOCKET)
+-            fprintf(stdout, "timed connection attempt %s on socket %d, result %d, select returns %d error %d\n", (result == 0) ? "succeeds" : "fails", sock, (int) result, (int) nrfds, (int) select_err);
++            fprintf(stderr, "timed connection attempt %s on socket %d, result %d, select returns %d error %d\n", (result == 0) ? "succeeds" : "fails", sock, (int) result, (int) nrfds, (int) select_err);
+ #endif
+         }
+         if (wasBlocking && (timeout > 0.0 || timeout < 0.0)) ioctlsocket(sock, FIONBIO, (u_long *)&no);
+         if (EINPROGRESS == connect_err && timeout < 0.0) {
+             result = 0;
+ #if defined(LOG_CFSOCKET)
+-            fprintf(stdout, "connection attempt continues in background on socket %d\n", sock);
++            fprintf(stderr, "connection attempt continues in background on socket %d\n", sock);
+ #endif
+         }
+     }
+diff --git a/CFString.c b/CFString.c
+index 48bab49..9d75ba2 100644
+--- a/CFString.c
++++ b/CFString.c
+@@ -96,7 +96,7 @@ static void __CFRecordStringAllocationEvent(const char *encoding, const char *by
+ 	snprintf(formatString, sizeof(formatString), "%%-8d\t%%-16s\t%%.%lds\n", byteCount);
+ 	int resultCount = asprintf(&buffer, formatString, getpid(), encoding, bytes);
+ 	if (buffer && resultCount > 0) write(fd, buffer, resultCount);
+-	else puts("Couldn't record allocation event");
++	else fputs("Couldn't record allocation event\n", stderr);
+ 	free(buffer);
+     }
+     __CFUnlock(&lock);
+@@ -1496,8 +1496,8 @@ CF_PRIVATE CFStringRef __CFStringCreateImmutableFunnel3(
+             int allocedSize = size + sizeof(CFRuntimeBase);
+             if (allocedSize < 255) sizes[allocedSize]++; else sizes[255]++;
+             if ((++cnt % 1000) == 0) {
+-                printf ("\nTotal: %d\n", cnt);
+-                int i; for (i = 0; i < 256; i++) printf("%03d: %5d%s", i, sizes[i], ((i % 8) == 7) ? "\n" : " ");
++                fprintf(stderr, "\nTotal: %d\n", cnt);
++                int i; for (i = 0; i < 256; i++) fprintf(stderr, "%03d: %5d%s", i, sizes[i], ((i % 8) == 7) ? "\n" : " ");
+             }
+ #endif
+          
+diff --git a/CFUtilities.c b/CFUtilities.c
+index 57f42df..f2083a5 100644
+--- a/CFUtilities.c
++++ b/CFUtilities.c
+@@ -174,7 +174,7 @@ CF_PRIVATE void __CFDumpAllPointerLocations(uintptr_t ptr) {
+     uintptr_t addr = 0;
+     do {
+         addr = __CFFindPointer(ptr, sizeof(void *) + addr);
+-        printf("%p\n", (void *)addr);
++        fprintf(stderr, "%p\n", (void *)addr);
+     } while (addr != 0);
+ }
+ #endif
+diff --git a/NSForwarding.m b/NSForwarding.m
+index a18ac66..31a3673 100644
+--- a/NSForwarding.m
++++ b/NSForwarding.m
+@@ -60,7 +60,7 @@ id ___forwarding___(struct objc_sendv_margs *args, void *returnStorage)
+     {
+         const char* origClassName = &className[strlen(ZOMBIE_PREFIX)];
+         const char* selName = sel_getName(_cmd);
+-        printf("-[%s %s] message sent to deallocated instance %p.\n", origClassName, selName, self);
++        fprintf(stderr, "-[%s %s] message sent to deallocated instance %p.\n", origClassName, selName, self);
+ #if defined(__i386__) || defined(__x86_64__)
+         __asm__ volatile("int $0x03");
+ #elif defined(__thumb__)
+@@ -120,7 +120,7 @@ id ___forwarding___(struct objc_sendv_margs *args, void *returnStorage)
+     NSUInteger signatureArgumentCount = [signature numberOfArguments];
+     if (signatureVerification != signatureArgumentCount)
+     {
+-        printf("NSForwardSignatureError: invoked with %d args, but %d expected. Selector %s, class %s\n", signatureVerification, signatureArgumentCount, selName, className);
++        fprintf(stderr, "NSForwardSignatureError: invoked with %d args, but %d expected. Selector %s, class %s\n", signatureVerification, signatureArgumentCount, selName, className);
+         RELEASE_LOG("Forward invocation was invoked with %d arguments but claims by signature to respond to %d arguments, break on __NSForwardSignatureError to debug", signatureVerification, signatureArgumentCount);
+         // __NSForwardSignatureError();
+     }
