@@ -564,3 +564,6 @@ darlingserver darlingserver-kqchan-modify-refused-ack.patch
 darlingserver darlingserver-debug-list-answer.patch
 # darlingserver-debug-list-names.patch: debug_list_ports read the message count through a dead name, which has no object (NULL dereference), and debug_list_messages took a port set for a port and read its id as a message pointer
 darlingserver darlingserver-debug-list-names.patch
+# xnu-emulation-signal-handler-return.patch: with a loader that resumes after a fault handler, the host default is no
+# longer set behind a returning one, and an unclassified signal with no handler is not dropped.
+xnu xnu-emulation-signal-handler-return.patch

@@ -1,0 +1,58 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+index 215d59d..fc3c3c6 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -396,20 +396,6 @@ static void sigexc_host_default(int linux_signum)
+ }
+ // END_SIGEXC_HOST_DEFAULT
+ 
+-// START_SIGEXC_APP_HANDLER_RETURNED
+-// The loader ends the process with 128+n when a handler of SEGV, BUS or ABRT returns. A handler that put SIG_DFL
+-// back asked to die of the signal, and the loader sees that only in the host disposition, which sigaction() of the
+-// guest leaves alone for these signals.
+-static void sigexc_app_handler_returned(int linux_signum)
+-{
+-	if (sig_handlers[linux_signum])
+-		return;
+-
+-	if (linux_signum == LINUX_SIGSEGV || linux_signum == LINUX_SIGBUS || linux_signum == LINUX_SIGABRT)
+-		sigexc_host_default(linux_signum);
+-}
+-// END_SIGEXC_APP_HANDLER_RETURNED
+-
+ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_ucontext* ctxt)
+ {
+ 	int status = dserver_rpc_interrupt_enter();
+@@ -468,8 +454,8 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
+ 	int ret = dserver_rpc_sigprocess(bsd_signum, linux_signum, info->si_pid, info->si_code, info->si_addr, &tstate, &fstate, &bsd_signum);
+ // START_SIGEXC_DEGRADE_SIGPROCESS
+ 	if (ret < 0) {
+-		// the server could not classify the signal: with an app handler installed, forward
+-		// the signal as-is so the app's own handler (e.g. the crash reporter) still runs
++		// the server could not classify the signal: it takes, as it is, the action the application
++		// set for it. Dropping one with the default action would leave a fault to repeat for ever.
+ 		{
+ 			char _buf[192];
+ 			int _n = __simple_sprintf(_buf,
+@@ -478,11 +464,8 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
+ 			if (_n > 0)
+ 				LINUX_SYSCALL(__NR_write, 2, _buf, _n);
+ 		}
+-		if (sig_handlers[linux_signum] && sig_handlers[linux_signum] != SIG_IGN) {
+-			handler_linux_to_bsd(linux_signum, info, ctxt);
+-			sigexc_app_handler_returned(linux_signum);
+-		}
+-		goto out;
++		bsd_signum = signum_linux_to_bsd(linux_signum);
++		goto forward;
+ 	}
+ // END_SIGEXC_DEGRADE_SIGPROCESS
+ 	state_from_kernel(ctxt, &tstate, &fstate);
+@@ -520,7 +503,6 @@ forward:
+ 				&set, NULL, sizeof(linux_sigset_t));
+ 
+ 			handler_linux_to_bsd(linux_signum, info, ctxt);
+-			sigexc_app_handler_returned(linux_signum);
+ 		}
+ 		else
+ 		{
