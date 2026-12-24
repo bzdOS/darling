@@ -1,0 +1,53 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/sigexc.h b/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/sigexc.h
+index 7cb36e0..0dade18 100644
+--- a/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/sigexc.h
++++ b/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/sigexc.h
+@@ -44,6 +44,7 @@ void sigexc_fork_child(void);
+ struct sigexc_interrupt {
+ 	uint64_t frame;
+ 	uint64_t outer;
++	uint64_t inner; // what enter left in record->inner_frame, 0 if nothing
+ 	struct sigexc_thread_stack* record;
+ };
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+index c2c8943..b461d1b 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -212,6 +212,7 @@ int sigexc_interrupt_enter(struct sigexc_interrupt* interrupt, int linux_signum,
+ 	interrupt->frame = frame;
+ 	interrupt->record = record;
+ 	interrupt->outer = record != NULL ? record->inner_frame : 0;
++	interrupt->inner = 0;
+ 
+ #if defined(__x86_64__)
+ 	uint64_t app_frame = 0;
+@@ -234,6 +235,16 @@ int sigexc_interrupt_enter(struct sigexc_interrupt* interrupt, int linux_signum,
+ 		record->inner_frame = app_frame;
+ 		stack.ss_sp = record->app_sp;
+ 		stack.ss_size = record->app_enabled ? record->app_size : 0;
++		interrupt->inner = app_frame;
++		/* START_SIGEXC_LEFT_FRAME */
++		// A value which this enter shows the server as left (the rule of darlingserver, thread.cpp) loses its record: it
++		// must not come back at our exit, or a later signal names it and the server drops live records for it
++		const uint64_t left = interrupt->outer;
++		if (left != 0 && (app_frame - (uintptr_t)stack.ss_sp < stack.ss_size
++				? left - (uintptr_t)stack.ss_sp < stack.ss_size && left <= app_frame
++				: left - (uintptr_t)stack.ss_sp < stack.ss_size || left <= app_frame))
++			interrupt->outer = app_frame;
++		/* END_SIGEXC_LEFT_FRAME */
+ 	}
+ #endif
+ 
+@@ -242,6 +253,11 @@ int sigexc_interrupt_enter(struct sigexc_interrupt* interrupt, int linux_signum,
+ 
+ int sigexc_interrupt_exit(const struct sigexc_interrupt* interrupt)
+ {
++	// a handler nested in ours which left by siglongjmp has its value there: until the server has taken this exit, a
++	// signal must not name a frame below ours
++	if (interrupt->inner != 0)
++		interrupt->record->inner_frame = interrupt->inner;
++
+ 	const int status = dserver_rpc_interrupt_exit(interrupt->frame);
+ 
+ 	if (interrupt->record != NULL)
