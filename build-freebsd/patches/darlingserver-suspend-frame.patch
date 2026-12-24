@@ -1,0 +1,42 @@
+diff --git a/scripts/generate-rpc-wrappers.py b/scripts/generate-rpc-wrappers.py
+index cec511a..a8adeb4 100755
+--- a/scripts/generate-rpc-wrappers.py
++++ b/scripts/generate-rpc-wrappers.py
+@@ -697,6 +697,11 @@ calls = [
+ 		# these are in/out pointers
+ 		('thread_state', 'uint64_t'),
+ 		('float_state', 'uint64_t'),
++		# as for interrupt_enter: the frame of the handler and the signal stack of the thread. behind the pointers, so
++		# that a server without them still reads those of a newer guest
++		('frame', 'uint64_t'),
++		('stack_base', 'uint64_t'),
++		('stack_size', 'uint64_t'),
+ 	], [], PUSH_UNKNOWN_REPLIES | PUSH_BEHIND_OWN_REPLY),
+ ]
+ 
+@@ -1077,7 +1082,8 @@ for call in calls:
+ 		internal_header.write("\t\t\t\tmemcpy(&_body, requestMessage.data().data() + " + body_offset + ", sizeof(_body)); \\\n")
+ 		internal_header.write("\t\t\t} \\\n")
+ 	internal_header.write("\t\t}; \\\n")
+-	if optional_body and len(call_parameters) > 0:
++	# for what the server reads before the call runs, as the frame of a call which opens a level
++	if len(call_parameters) > 0:
+ 		internal_header.write("\t\tconst dserver_call_" + call_name + "_t& body() const { return _body; }; \\\n")
+ 
+ 	internal_header.write("\t\t~" + camel_name + "() { \\\n")
+diff --git a/src/thread.cpp b/src/thread.cpp
+index f18664a..ebab45a 100644
+--- a/src/thread.cpp
++++ b/src/thread.cpp
+@@ -853,8 +853,9 @@ void DarlingServer::Thread::doWork() {
+ 				const auto& handler = static_cast<Call::InterruptEnter*>(_pendingCall.get())->body();
+ 				_openInterruptRecordLocked(handler.frame, handler.stack_base, handler.stack_size);
+ 			} else {
+-				// interrupt_suspend closes its level before it is answered: no frame names it, and it shows none as left
+-				_openInterruptRecordLocked(0, 0, 0);
++				// named like any other level: it is what shows an earlier handler as left when a stop is the next signal
++				const auto& handler = static_cast<Call::InterruptSuspend*>(_pendingCall.get())->body();
++				_openInterruptRecordLocked(handler.frame, handler.stack_base, handler.stack_size);
+ 			}
+ 			/* START_INTERRUPT_SAVE_CONTEXT */
+ 			_interrupts.back().savedStack = _stack;

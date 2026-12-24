@@ -842,3 +842,5 @@ cocotron cocotron-appkit-composite-only.patch
 libkqueue libkqueue-udata-key.patch
 libkqueue libkqueue-defer-delete.patch
 libkqueue libkqueue-take-under-lock.patch
+# interrupt_suspend names the frame of its handler
+darlingserver darlingserver-suspend-frame.patch
