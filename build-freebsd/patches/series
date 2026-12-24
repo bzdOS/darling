@@ -802,3 +802,6 @@ xnu xnu-emulation-diagnostics-to-stderr.patch
 # xnu-emulation-host-clock.patch: xnu: the clocks are read through the loader, not by a trapped system call.
 # Applies after every earlier xnu patch. Needs the host_clock_gettime entry of elfcalls.
 xnu xnu-emulation-host-clock.patch
+# xnu-emulation-boottime-commpage.patch: xnu: kern.boottime is the boot time of the commpage.
+# Applies after every earlier xnu patch.
+xnu xnu-emulation-boottime-commpage.patch

@@ -1,0 +1,45 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
+@@ -20,6 +20,14 @@
+ 
+ #include <darling-config.h>
+ 
++#define PRIVATE
++#if defined(__x86_64__) || defined(__i386__)
++#include <i386/cpu_capabilities.h>
++#else
++#include <arm/cpu_capabilities.h>
++#endif
++#undef PRIVATE
++
+ enum {
+ 	_KERN_MSGBUF = 1000,
+ 	_KERN_OSPRODUCTVERSION,
+@@ -148,6 +156,26 @@ sysctl_handler(handle_boottime)
+ 	struct sysinfo info;
+ 	struct bsd_timeval* tv;
+ 
++	/* START_BOOTTIME_COMMPAGE */
++	// What the loader read from the host and mach_boottime_usec() returns: one value for both, to the
++	// microsecond, the same at every reading. Zero where the loader publishes none.
++	uint64_t published = *(volatile uint64_t*) _COMM_PAGE_BOOTTIME_USEC;
++
++	if (published != 0)
++	{
++		tv = (struct bsd_timeval*) old;
++		if (tv != NULL)
++		{
++			if (*oldlen < sizeof(*tv))
++				return -EINVAL;
++			tv->tv_sec = published / 1000000;
++			tv->tv_usec = published % 1000000;
++		}
++		*oldlen = sizeof(*tv);
++		return 0;
++	}
++	/* END_BOOTTIME_COMMPAGE */
++
+ 	if (__linux_sysinfo(&info) == -1)
+ 		return -errno;
+ 
