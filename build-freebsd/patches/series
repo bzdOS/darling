@@ -551,3 +551,10 @@ darlingserver darlingserver-peer-closed-sockets.patch
 darlingserver darlingserver-dead-thread-unwind.patch
 # darlingserver-cpu-time-runtime.patch: the CPU time of a task went down when a thread exited and a thread's could exceed its own clock: the host's user and system times do not add up to the time spent. Checked by host-facts-probe. Applies after darlingserver-host-times.patch.
 darlingserver darlingserver-cpu-time-runtime.patch
+# darlingserver-monitor-callback-errors.patch: what a descriptor callback threw was not caught by the event loop, so a
+# kqueue channel client ended the server by naming a thread that does not exist or by sending a malformed request. The
+# wrong name is refused with ESRCH, any other failure removes that descriptor only; an S2C answer of the wrong size,
+# the walk of memory regions, the receive of calls and the removal of a monitor no longer throw where nothing can catch
+# it. Checked by monitor-selftest. Applies after darlingserver-peer-closed-sockets.patch and
+# darlingserver-interrupt-frames.patch.
+darlingserver darlingserver-monitor-callback-errors.patch

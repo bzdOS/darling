@@ -1,0 +1,318 @@
+--- a/internal-include/darlingserver/monitor.hpp
++++ b/internal-include/darlingserver/monitor.hpp
+@@ -2,6 +2,8 @@
+ #define _DARLINGSERVER_MONITOR_HPP_
+ 
+ #include <sys/epoll.h>
++#include <cstdio>
++#include <exception>
+ #include <memory>
+ #include <functional>
+ #include <mutex>
+@@ -30,6 +32,7 @@
+ 		Event _userEvents;
+ 		uint32_t _events;
+ 		std::mutex _lock;
++		std::function<void()> _failureCallback;
+ 
+ 	public:
+ 		Monitor(std::shared_ptr<FD> descriptor, Event events, bool edgeTriggered, bool oneshot, std::function<void(std::shared_ptr<Monitor>, Event)> callback);
+@@ -38,6 +41,20 @@
+ 		void disable();
+ 
+ 		std::shared_ptr<FD> fd() const;
++
++// START_MONITOR_CALLBACK_FAILURE
++		// called by deliver() after it has removed this monitor; set it before the monitor is added to the server
++		void setFailureCallback(std::function<void()> callback);
++
++		/* contract:
++		 *   in:  the monitor and the events the loop got for it; remove takes a monitor out of the loop
++		 *   out: a callback that threw is logged, its monitor is removed and then its failure callback runs, so that the
++		 *        owner can let go of what stood behind the monitor. Nothing of what the callback threw reaches the caller
++		 *   why: a callback serves one client, so its error must not end the server; and a monitor kept after one is in an
++		 *        unknown state: an edge-triggered descriptor would not even announce what has been left unread
++		 */
++		static void deliver(const std::shared_ptr<Monitor>& monitor, Event events, const std::function<void(const std::shared_ptr<Monitor>&)>& remove);
++// END_MONITOR_CALLBACK_FAILURE
+ 	};
+ };
+ 
+@@ -56,4 +73,26 @@
+ 	return static_cast<UnderlyingType>(event) == 0;
+ };
+ 
++// START_MONITOR_CALLBACK_FAILURE
++inline void DarlingServer::Monitor::setFailureCallback(std::function<void()> callback) {
++	_failureCallback = std::move(callback);
++};
++
++inline void DarlingServer::Monitor::deliver(const std::shared_ptr<Monitor>& monitor, Event events, const std::function<void(const std::shared_ptr<Monitor>&)>& remove) {
++	try {
++		monitor->_callback(monitor, events);
++		return;
++	} catch (const std::exception& e) {
++		fprintf(stderr, "[dserver] monitor of descriptor %d dropped: %s\n", monitor->_fd->fd(), e.what());
++	} catch (...) {
++		fprintf(stderr, "[dserver] monitor of descriptor %d dropped: unknown exception\n", monitor->_fd->fd());
++	}
++	fflush(stderr);
++	remove(monitor);
++	if (monitor->_failureCallback) {
++		monitor->_failureCallback();
++	}
++};
++// END_MONITOR_CALLBACK_FAILURE
++
+ #endif // _DARLINGSERVER_MONITOR_HPP_
+--- a/src/kqchan.cpp
++++ b/src/kqchan.cpp
+@@ -145,6 +145,18 @@
+ 		}
+ 	});
+ 
++// START_KQCHAN_MONITOR_FAILURE
++	// the server gave up on this channel: let go of it, so that the client reads end of file instead of waiting for
++	// replies that will not come
++	_monitor->setFailureCallback([weakThis]() {
++		if (auto self = weakThis.lock()) {
++			if (auto process = self->_process.lock()) {
++				process->unregisterKqchan(self);
++			}
++		}
++	});
++// END_KQCHAN_MONITOR_FAILURE
++
+ 	DarlingServer::Server::sharedInstance().addMonitor(_monitor);
+ 
+ 	return fds[1];
+@@ -341,9 +353,21 @@
+ 
+ 	auto maybeThread = threadRegistry().lookupEntryByNSID(nstid);
+ 
++// START_KQCHAN_MODIFY_UNKNOWN_THREAD
+ 	if (!maybeThread) {
+-		throw std::runtime_error("No thread for Mach port kqchan modification?");
++		// which thread to name is up to the client, so a wrong name is refused in the reply it is waiting for
++		kqchanMachPortLog.warning() << *this << ": modification request for unknown thread " << nstid << kqchanMachPortLog.endLog;
++
++		Message msg(sizeof(dserver_kqchan_reply_mach_port_modify_t), 0);
++		auto reply = reinterpret_cast<dserver_kqchan_reply_mach_port_modify_t*>(msg.data().data());
++
++		reply->header.number = dserver_kqchan_msgnum_mach_port_modify;
++		reply->header.code = -ESRCH;
++
++		_outbox.push(std::move(msg));
++		return;
+ 	}
++// END_KQCHAN_MODIFY_UNKNOWN_THREAD
+ 
+ 	auto thread = *maybeThread;
+ 
+@@ -398,9 +422,22 @@
+ 
+ 	auto maybeThread = threadRegistry().lookupEntryByNSID(nstid);
+ 
++// START_KQCHAN_READ_UNKNOWN_THREAD
+ 	if (!maybeThread) {
+-		throw std::runtime_error("No thread for Mach port kqchan read?");
++		kqchanMachPortLog.warning() << *this << ": read request for unknown thread " << nstid << kqchanMachPortLog.endLog;
++
++		// nothing has been read: once this reply is sent, notify again if there is still something to read
++		Message msg(sizeof(dserver_kqchan_reply_mach_port_read_t), 0, _checkForEventsAsyncFactory());
++		auto reply = reinterpret_cast<dserver_kqchan_reply_mach_port_read_t*>(msg.data().data());
++
++		reply->header.number = dserver_kqchan_msgnum_mach_port_read;
++		reply->header.code = -ESRCH;
++
++		_outbox.push(std::move(msg));
++		_sendDeferredNotification();
++		return;
+ 	}
++// END_KQCHAN_READ_UNKNOWN_THREAD
+ 
+ 	auto thread = *maybeThread;
+ 
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -508,7 +517,12 @@
+ 	};
+ 
+ 	static uintptr_t dtape_hook_task_get_next_region(void* task_context, uintptr_t address) {
+-		return static_cast<DarlingServer::Process*>(task_context)->getNextRegion(address);
++		try {
++			return static_cast<DarlingServer::Process*>(task_context)->getNextRegion(address);
++		} catch (const std::system_error& e) {
++			dtape_hook_task_failed(task_context, __func__, e);
++			return 0;
++		}
+ 	};
+ 
+ 	static bool dtape_hook_task_change_protection(void* task_context, uintptr_t address, size_t page_count, int protection) {
+@@ -756,7 +770,15 @@
+ 
+ 	while (true) {
+ 		if (_canRead) {
+-			_canRead = _inbox.receiveMany(_listenerSocket);
++// START_LISTENER_RECEIVE_FAILURE
++			try {
++				_canRead = _inbox.receiveMany(_listenerSocket);
++			} catch (const std::exception& e) {
++				// _canRead stays set, so the next wakeup tries again; what was received before is handled below
++				fprintf(stderr, "[dserver] failed to receive calls: %s\n", e.what());
++				fflush(stderr);
++			}
++// END_LISTENER_RECEIVE_FAILURE
+ 
+ 			while (auto msg = _inbox.pop()) {
+ 				// TODO: this could be done concurrently
+@@ -860,21 +882,24 @@
+ 				std::shared_ptr<Monitor> aliveMonitor = nullptr;
+ 
+ 				// check whether the monitor is still valid
+-				_monitorsLock.lock();
+-				for (const auto& mon: _monitors) {
+-					if (mon.get() == monitor) {
+-						aliveMonitor = mon;
+-						break;
++				{
++					std::unique_lock lock(_monitorsLock);
++					for (const auto& mon: _monitors) {
++						if (mon.get() == monitor) {
++							aliveMonitor = mon;
++							break;
++						}
+ 					}
+ 				}
+-				_monitorsLock.unlock();
+ 
+ 				// if the monitor died/was removed, ignore the event
+ 				if (!aliveMonitor) {
+ 					continue;
+ 				}
+ 
+-				aliveMonitor->_callback(aliveMonitor, static_cast<Monitor::Event>(event->events & (EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP)));
++				Monitor::deliver(aliveMonitor, static_cast<Monitor::Event>(event->events & (EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP)), [this](const std::shared_ptr<Monitor>& failed) {
++					removeMonitor(failed);
++				});
+ 			}
+ 		}
+ 
+@@ -889,9 +914,10 @@
+ 		// since we keep a reference to the shared_ptrs until the end of this event loop iteration,
+ 		// there's no chance that a new monitor will be created with the same address as a monitor
+ 		// for which an event was returned in this event loop iteration.
+-		_monitorsLock.lock();
+-		_monitorsWaitingToDie.clear();
+-		_monitorsLock.unlock();
++		{
++			std::unique_lock lock(_monitorsLock);
++			_monitorsWaitingToDie.clear();
++		}
+ 	}
+ 
+ 	// shouldn't ever be reached (exiting the main loop would be an error), but just in case
+@@ -946,7 +972,7 @@
+ void DarlingServer::Server::addMonitor(std::shared_ptr<Monitor> monitor) {
+ 	bool valid = true;
+ 
+-	_monitorsLock.lock();
++	std::unique_lock lock(_monitorsLock);
+ 	for (size_t i = 0; i < _monitors.size(); ++i) {
+ 		if (_monitors[i].get() == monitor.get()) {
+ 			valid = false;
+@@ -955,34 +981,30 @@
+ 	}
+ 
+ 	if (!valid) {
+-		_monitorsLock.unlock();
+ 		return;
+ 	}
+ 
+-	monitor->_lock.lock();
++	std::unique_lock monitorLock(monitor->_lock);
+ 	struct epoll_event settings;
+ 	settings.data.ptr = monitor.get();
+ 	settings.events = monitor->_events;
+ 
+ 	if (epoll_ctl(_epollFD, EPOLL_CTL_ADD, monitor->_fd->fd(), &settings) < 0) {
+-		monitor->_lock.unlock();
+-		_monitorsLock.unlock();
+-		throw std::system_error(errno, std::generic_category(), "Failed to add descriptor to epoll context");
++		int code = errno;
++		throw std::system_error(code, std::generic_category(), "Failed to add descriptor to epoll context");
+ 	}
+ 
+ 	monitor->_server = this;
+ 
+-	monitor->_lock.unlock();
++	monitorLock.unlock();
+ 
+ 	_monitors.push_back(monitor);
+-
+-	_monitorsLock.unlock();
+ };
+ 
+ void DarlingServer::Server::removeMonitor(std::shared_ptr<Monitor> monitor) {
+ 	bool valid = false;
+ 
+-	_monitorsLock.lock();
++	std::unique_lock lock(_monitorsLock);
+ 	for (size_t i = 0; i < _monitors.size(); ++i) {
+ 		if (_monitors[i].get() == monitor.get()) {
+ 			valid = true;
+@@ -993,17 +1015,22 @@
+ 	}
+ 
+ 	if (!valid) {
+-		_monitorsLock.unlock();
+ 		return;
+ 	}
+ 
++// START_MONITOR_REMOVE_FAILURE
++	// the callers are cleaning up and there is nothing left for them to undo: the loop ignores events of a monitor that
++	// is not in the list, so a descriptor that stays in the epoll context costs wakeups only
+ 	if (epoll_ctl(_epollFD, EPOLL_CTL_DEL, monitor->_fd->fd(), NULL) < 0) {
+-		throw std::system_error(errno, std::generic_category(), "Failed to remove descriptor from epoll context");
++		int code = errno;
++		fprintf(stderr, "[dserver] failed to remove descriptor %d from epoll context: %s\n", monitor->_fd->fd(), strerror(code));
++		fflush(stderr);
+ 	}
++// END_MONITOR_REMOVE_FAILURE
+ 
+ 	monitor->_server = nullptr;
+ 
+-	_monitorsLock.unlock();
++	lock.unlock();
+ 
+ 	// force an event loop wakeup (so the removal can be finalized as soon as possible)
+ 	eventfd_write(_wakeupFD, 1);
+--- a/src/thread.cpp
++++ b/src/thread.cpp
+@@ -1703,7 +1703,8 @@
+ /* contract:
+  *   in:  call, number, expectedReplySize - the request and the shape of its answer
+  *   out: the answer; or nullopt with outErrno: EINTR - the call is held by an interrupted client frame (see
+- *        _s2cExchange) and the client may still run it, ESRCH - the client thread is gone
++ *        _s2cExchange) and the client may still run it, ESRCH - the client thread is gone, EPROTO - the answer is
++ *        not of expectedReplySize
+  *   why: every way out must undo what it did to the client: let its deferred replies go, let it leave s2c_perform,
+  *        and hand the S2C slot to the next caller, so one owner (Slot) does it for return and throw alike. A microthread
+  *        that is never resumed does not run it; the target's death does not do that, it wakes the waits here.
+@@ -1836,9 +1837,15 @@
+ 		outErrno = EINTR;
+ 	}
+ 
++// START_S2C_MALFORMED_REPLY
++	// what the client sends is its own affair: this fails like a call it refused, which every caller handles. not with
++	// EINTR, which would have them ask again
+ 	if (reply && reply->data().size() != expectedReplySize) {
+-		throw std::runtime_error("Invalid S2C reply: unxpected size");
++		s2cLog.error() << *this << ": S2C call " << number << " answered with " << reply->data().size() << " bytes instead of " << expectedReplySize << s2cLog.endLog;
++		outErrno = EPROTO;
++		return std::nullopt;
+ 	}
++// END_S2C_MALFORMED_REPLY
+ 
+ 	return reply;
+ };
