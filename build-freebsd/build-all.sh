@@ -114,10 +114,7 @@ python3 "${SRC}/build-freebsd/framework_links.py" --link "${OD}"
 python3 "${SRC}/build-freebsd/browser-imports-check.py" "${OD}" "${CHROME_APP:-}"
 # END_BUILD_STAGED_IMAGES
 
-# ── 4. launch-dynamic (rebuild from source) ────────────────────────────────
-log "launch-dynamic"
-cc -o "${BD}/launch-dynamic" "${SRC}/tests/launch-dynamic-smoke.c" -lpthread
-echo "launch-dynamic OK"
+# ── 4. launch-dynamic is a row of guest-image-list.txt: the guest images step above builds it ──
 
 # ── 5. Overlay: create /proc symlink for fstatfs64's /proc/self/mounts ────
 log "overlay/proc"

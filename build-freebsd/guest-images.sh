@@ -1,19 +1,21 @@
 #!/bin/sh
 # START_AI_HEADER
 # MODULE: build-freebsd/guest-images.sh
-# PURPOSE: the guest images of guest-image-list.txt and the host loader mldr follow their sources, or build
-#          and run say so.
+# PURPOSE: the guest images of guest-image-list.txt, the host loader mldr and the launcher launch-dynamic follow
+#          their sources, or build and run say so.
 # INTENT: one build path per image (guest-image-list.txt), built as a whole cmake target, never relinked
 #         from hand-picked objects. Staleness is content only (framework-rebuild-guard.sh); the record sits
 #         in the overlay next to the images, so a copied overlay carries it. mldr is run from the build
 #         directory: its image is build:<path>, its record sits there, and build-mldr-only.sh writes it.
 # DEPENDENCIES: framework-rebuild-guard.sh, submodule-sync.py, guest-image-list.txt, guest-exports/, cmake, ninja,
 #         python3, md5.
-# PUBLIC_API: guest-images.sh --rebuild | --check | --provenance
+# PUBLIC_API: guest-images.sh --rebuild | --check | --provenance | --ensure-launcher
 #             guest-images.sh --build <target> <image> <filetype> | --covered <target> <image>
 #             guest-images.sh --inputs <image> | --covered-deps <image> <dir> [list] | --record <image> <inputs>
 #   --rebuild     sync the submodules, then build and install every image whose sources changed since its record
-#   --check       fail when an installed image is not the recorded build of the sources in this tree
+#   --check       fail when an installed image is not the recorded build of the sources in this tree; a stale
+#                 launch-dynamic is built again first
+#   --ensure-launcher  only that: build launch-dynamic again when it is stale
 #   --provenance  one line per image: installed md5, fingerprint of the sources it was built from, state
 #   --build       where the list commands end; it records nothing, --rebuild does
 #   --covered     fail when ninja reads a source file that the row of <image> does not name
@@ -38,11 +40,28 @@ BUILD_RECORD="$BUILD/guest-build-md5.txt"
 
 guard() {
 	OVERLAY="$OVERLAY" BUILD="$BUILD" FRAMEWORK_LIST="$LIST" FRAMEWORK_MD5="$RECORD" \
-		FRAMEWORK_BUILD_MD5="$BUILD_RECORD" FRAMEWORK_LOG="$BUILD/guest-rebuild.log" \
+		FRAMEWORK_BUILD_MD5="$BUILD_RECORD" FRAMEWORK_LOG="${_GLOG:-$BUILD/guest-rebuild.log}" \
 		sh "$SRC/build-freebsd/framework-rebuild-guard.sh" "$@"
 }
 
 fail() { echo "BUILD-FAIL guest-images: $*"; exit 1; }
+
+# START_ENSURE_LAUNCHER
+# Contract: the launcher of every guest run is the build of this tree's source before anything starts it. Its build
+# takes seconds, so a stale one is built here instead of failing the check like a guest image; a source that does not
+# compile is a failure.
+LAUNCHER=build:./launch-dynamic
+ensure_launcher() {
+	# a list without the row belongs to a tree without this launcher; test-guest-images.py holds that the list of
+	# this tree has it
+	grep -q "^$LAUNCHER " "$LIST" || return 0
+	mkdir -p "$BUILD"
+	# one log for each user: a run of another user must still be able to write its own
+	_out=$(_GLOG="$BUILD/launcher-rebuild.$(id -u).log"; guard --rebuild "$LAUNCHER" 2>&1) ||
+		{ printf '%s\n' "$_out"; fail "launch-dynamic is not built from this tree"; }
+	printf '%s\n' "$_out" | sed '/^FRAMEWORK-REBUILD keep /d'
+}
+# END_ENSURE_LAUNCHER
 
 # START_CONFIGURE
 # Contract: $BUILD is a cmake tree of $SRC, configured as below, that links the guest with ld64. A tree of
@@ -284,10 +303,12 @@ case "$mode" in
 	[ ! -f "$RECORD" ] || chmod 644 "$RECORD" 2>/dev/null || :
 	exit "$rc" ;;
 --check)
+	ensure_launcher
 	guard --check || {
 		echo "STAGECHK FAIL guest images are not the build of this tree: run build-freebsd/guest-images.sh --rebuild"
 		exit 1
 	} ;;
+--ensure-launcher) ensure_launcher ;;
 --provenance) provenance ;;
 --covered) covered ninja "$2" "$3" ;;
 --covered-deps) covered depfiles "$3" "$2" "${4:-}" ;;
@@ -302,6 +323,6 @@ case "$mode" in
 	lock_imports "$BUILD/$2" "$3"
 	exports_covered "$BUILD/$2" "$3"
 	install_image "$BUILD/$2" "$OVERLAY/$3" ;;
-*) echo "usage: guest-images.sh --rebuild|--check|--provenance|--build <target> <image> <filetype>|--covered <target> <image>"
+*) echo "usage: guest-images.sh --rebuild|--check|--provenance|--ensure-launcher|--build <target> <image> <filetype>|--covered <target> <image>"
 	echo "       guest-images.sh --inputs <image>|--covered-deps <image> <dir> [list]|--record <image> <inputs>"; exit 2 ;;
 esac

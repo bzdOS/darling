@@ -27,4 +27,8 @@ usr/lib/system/libsystem_c.dylib usr/lib/libSystem.B.dylib usr/lib/system/libsys
 # calls it, and asks the compiler depfiles the way --build asks ninja. It also installs a copy, by default
 # into the prefix of the whole host, so --rebuild does not run it until the prefix is named.
 build:dserver/mldr-real/mldr | submodule:cctools-port submodule:xnu src/external/darlingserver/include/ src/external/darlingserver/scripts/generate-rpc-wrappers.py src/startup/mldr/ src/startup/xlate/ src/include/darling-config.h.in build-freebsd/const-schema/ build-freebsd/build-mldr-only.sh | : "${DARLING_INSTALLED_LIBEXEC:?the loader is installed there too, name the prefix}"; sh "$SRC/build-freebsd/build-mldr-only.sh"
+# launch-dynamic, the host launcher of every guest run, is run from the build directory (./ so that the image
+# is named by its file). guest-images.sh --check builds it again when it is stale, since that takes seconds. This
+# list is one of its sources because the command is written here. The file is replaced by rename.
+build:./launch-dynamic | tests/launch-dynamic-smoke.c build-freebsd/guest-image-list.txt tool:cc | _new=$(mktemp "$BUILD/launch-dynamic.XXXXXX") && trap 'rm -f "$_new"' EXIT && cc -o "$_new" "$SRC/tests/launch-dynamic-smoke.c" -lpthread && chmod 755 "$_new" && mv -f "$_new" "$BUILD/launch-dynamic"
 # END_GUEST_IMAGE_LIST

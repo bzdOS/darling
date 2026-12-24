@@ -7,9 +7,10 @@
 #         An image is a path under the overlay, or build:<path> under $BUILD. A source is a path under the tree,
 #         build:<path> under $BUILD, submodule:<name> or tool:<name>.
 # DEPENDENCIES: framework-stage-list.txt, submodule-sync.py --key, md5, stat, freebsd-version.
-# PUBLIC_API: framework-rebuild-guard.sh [--rebuild|--check|--key|--nm <binary> <expected-kct>]
+# PUBLIC_API: framework-rebuild-guard.sh [--rebuild [image]|--check|--key|--nm <binary> <expected-kct>]
 #             framework-rebuild-guard.sh --inputs <image> | --record <image> <inputs>
-#   --rebuild  run the command of every stale row once and record md5 + sources of each image
+#   --rebuild  run the command of every stale row once and record md5 + sources of each image; with <image>, only
+#              the row that lists it
 #   --check    fail with the image name when an installed image is not the recorded build of these sources
 #   --key      installed==recorded md5 of every image, for a PROVENANCE line
 #   --inputs   fingerprint of the sources of the row that lists <image>, for a build that records itself
@@ -20,6 +21,7 @@
 # END_AI_HEADER
 
 mode="${1:---check}"
+ONLY=; [ "$mode" != --rebuild ] || ONLY="${2:-}"
 SRC="${DARLING_SRC_DIR:-$(cd "$(dirname "$0")/.." && pwd -P)}"
 OVERLAY="${OVERLAY:-}"
 BUILD="${BUILD:-}"
@@ -64,7 +66,8 @@ record() {
 # lines. Starting it per source cost more than all the hashing. A name without a key is an error below.
 KEYS=
 load_keys() {
-	_names=$(awk -F'|' '/^[[:space:]]*#/ || NF < 3 { next }
+	_names=$(awk -F'|' -v only="$ONLY" '/^[[:space:]]*#/ || NF < 3 { next }
+		only != "" && !index(" " $1 " ", " " only " ") { next }
 		{ n = split($2, s, " ")
 		  for (i = 1; i <= n; i++) if (sub(/^submodule:/, "", s[i]) && !seen[s[i]]++) print s[i] }' "$LIST")
 	[ -n "$_names" ] || return 0
@@ -177,10 +180,12 @@ rebuild_row() {
 
 load_keys
 rc=0
+listed=
 while IFS='|' read -r images srcs cmd; do
 	images=$(printf '%s' "$images" | trim)
 	case "$images" in ''|'#'*) continue;; esac
 	if [ "$mode" = --inputs ]; then case " $images " in *" ${2:-} "*) ;; *) continue ;; esac; fi
+	if [ -n "$ONLY" ]; then case " $images " in *" $ONLY "*) listed=1 ;; *) continue ;; esac; fi
 	srcs=$(printf '%s' "$srcs" | trim); cmd=$(printf '%s' "$cmd" | trim)
 	if ! sh=$(src_hash "$srcs"); then
 		echo "STAGECHK FAIL framework=$(basename "${images%% *}") no such source: $sh"; rc=1; continue
@@ -207,4 +212,5 @@ done <<EOT
 $(cat "$LIST")
 EOT
 if [ "$mode" = --inputs ] && [ "$rc" = 0 ]; then echo "FRAMEWORK-GUARD FAIL no row lists ${2:-}"; rc=1; fi
+if [ -n "$ONLY" ] && [ -z "$listed" ]; then echo "FRAMEWORK-GUARD FAIL no row lists $ONLY"; rc=1; fi
 exit "$rc"
