@@ -18,6 +18,11 @@
  *   handler is running: the victim ends with that signal.
  *   SIGTERM blocked, raised and then let through by sigsuspend(): its default action ends the victim.
  *   A SIGCONT handler is called, on raise(SIGCONT) and after the victim was stopped and continued.
+ *   A handler which returns lets the victim go on: after raise() of SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGTRAP
+ *   and SIGSYS, twice each, and after one reset to SIG_DFL and installed again. After a fault the instruction runs
+ *   again when the handler mended its cause (a write to a PROT_NONE page), and the victim goes on from where the
+ *   handler put its instruction pointer (a null write, ud2). It exits 0; 23: a handler was not called, 24: it was
+ *   told of the wrong address. abort() with a handler which returns ends the victim with SIGABRT.
  *   The stderr of a group goes to the guest file /tmp/signal-self-only.err: crash dumps of the victims belong there,
  *   not in the log of the run, where the launcher would take them for the death of the probe.
  * INTERFACE: no arguments. One line per case, then one verdict line, exit 0 or 3:
@@ -33,9 +38,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/select.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/ucontext.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -49,7 +56,7 @@ extern void abort_with_payload(unsigned int reason_namespace, unsigned long long
 	unsigned int payload_size, const char* reason_string, unsigned long long reason_flags);
 
 /* what a victim exits with when the signal did not do what it should have */
-enum { SURVIVED = 20, NOT_SENT = 21, NO_THREAD = 22, NOT_HANDLED = 23 };
+enum { SURVIVED = 20, NOT_SENT = 21, NO_THREAD = 22, NOT_HANDLED = 23, BAD_FAULT = 24 };
 
 static void say(const char* format, ...) __attribute__((format(printf, 1, 2)));
 
@@ -260,6 +267,132 @@ static void v_cont_after_stop(void) {
 	}
 	exit_when_handled(SIGCONT);
 }
+static volatile sig_atomic_t calls;
+
+static void count_call(int number) {
+	handled = number;
+	++calls;
+}
+
+static void raise_twice(int number) {
+	calls = 0;
+	handle(number, count_call);
+	if (raise(number) != 0 || raise(number) != 0) {
+		_exit(NOT_SENT);
+	}
+	nap(100);
+	if (calls != 2) {
+		_exit(NOT_HANDLED);
+	}
+}
+
+static void v_raise_handled(void) {
+	static const int sent[] = { SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGTRAP, SIGSYS };
+	size_t i;
+
+	for (i = 0; i < sizeof(sent) / sizeof(sent[0]); ++i) {
+		raise_twice(sent[i]);
+	}
+	_exit(0);
+}
+
+static void count_and_reset(int number) {
+	count_call(number);
+	signal(number, SIG_DFL);
+}
+
+/* a signal which was only sent is consumed by the handler, and a handler installed afterwards is called */
+static void v_reset_rearmed(void) {
+	int i;
+
+	for (i = 0; i < 2; ++i) {
+		handle(SIGSEGV, count_and_reset);
+		if (raise(SIGSEGV) != 0) {
+			_exit(NOT_SENT);
+		}
+		nap(100);
+	}
+	_exit(calls == 2 ? 0 : NOT_HANDLED);
+}
+
+static char* fault_page;
+static size_t fault_page_size;
+static int skip_bytes;
+
+static void handle_fault(int number, void (*handler)(int, siginfo_t*, void*)) {
+	struct sigaction action;
+
+	memset(&action, 0, sizeof(action));
+	action.sa_sigaction = handler;
+	action.sa_flags = SA_SIGINFO;
+	sigemptyset(&action.sa_mask);
+	if (sigaction(number, &action, NULL) != 0) {
+		_exit(NOT_SENT);
+	}
+}
+
+static void mend_page(int number, siginfo_t* info, void* context) {
+	(void)context;
+	count_call(number);
+	if ((char*)info->si_addr < fault_page || (char*)info->si_addr >= fault_page + fault_page_size) {
+		_exit(BAD_FAULT);
+	}
+	if (mprotect(fault_page, fault_page_size, PROT_READ | PROT_WRITE) != 0) {
+		_exit(NOT_SENT);
+	}
+}
+
+/* the same instruction faults twice, and each time the handler makes it pass */
+static void v_fault_mend(void) {
+	volatile char* cell;
+	int i;
+
+	fault_page_size = (size_t)getpagesize();
+	fault_page = mmap(NULL, fault_page_size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+	if (fault_page == MAP_FAILED) {
+		_exit(NOT_SENT);
+	}
+	handle_fault(SIGSEGV, mend_page);
+	handle_fault(SIGBUS, mend_page);
+	cell = fault_page + 16;
+	for (i = 1; i <= 2; ++i) {
+		*cell = (char)i;
+		if (*cell != i || mprotect(fault_page, fault_page_size, PROT_NONE) != 0) {
+			_exit(NOT_HANDLED);
+		}
+	}
+	_exit(calls == 2 ? 0 : NOT_HANDLED);
+}
+
+static void skip_instruction(int number, siginfo_t* info, void* context) {
+	(void)info;
+	count_call(number);
+	if (calls > 8) {
+		_exit(BAD_FAULT); /* the new instruction pointer was not taken */
+	}
+	((ucontext_t*)context)->uc_mcontext->__ss.__rip += skip_bytes;
+}
+
+static void v_fault_skip(void) {
+	handle_fault(SIGSEGV, skip_instruction);
+	handle_fault(SIGBUS, skip_instruction);
+	skip_bytes = 3; /* movb $1, (%rax) */
+	__asm__ volatile("movb $1, (%%rax)" : : "a"((char*)NULL) : "memory");
+	_exit(calls == 1 ? 0 : NOT_HANDLED);
+}
+
+static void v_ill_skip(void) {
+	handle_fault(SIGILL, skip_instruction);
+	skip_bytes = 2; /* ud2 */
+	__asm__ volatile("ud2");
+	__asm__ volatile("ud2");
+	_exit(calls == 2 ? 0 : NOT_HANDLED);
+}
+
+static void v_abort_handled(void) {
+	handle(SIGABRT, count_call);
+	abort();
+}
 /* END_VICTIM_ACTIONS */
 
 /* what the supervisor expects of a victim */
@@ -291,6 +424,12 @@ static const struct dcase {
 	{ "sigsuspend", v_sigsuspend, ENDS, SIGTERM },
 	{ "cont-handler", v_cont_handled, EXITS, 0 },
 	{ "cont-after-stop", v_cont_after_stop, STOPS, 0 },
+	{ "raise-handled", v_raise_handled, EXITS, 0 },
+	{ "reset-rearmed", v_reset_rearmed, EXITS, 0 },
+	{ "fault-mend", v_fault_mend, EXITS, 0 },
+	{ "fault-skip", v_fault_skip, EXITS, 0 },
+	{ "ill-skip", v_ill_skip, EXITS, 0 },
+	{ "abort-handled", v_abort_handled, ENDS, SIGABRT },
 };
 
 /* START_GROUP_HELPERS */
