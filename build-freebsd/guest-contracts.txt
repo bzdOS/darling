@@ -36,5 +36,10 @@ frame-setters-probe 60
 kqchan-probe 120
 syscall-size-width-probe 120
 dead-task-ports-probe 130
+kqueue-private-fd-probe 60
+signal-knote-probe 60
+procargs-short-buffer-probe 60
+peer-pid-probe 60
+exec-path-probe 90
 fork-wait-probe 150 full
 cancel-point-cost-probe 60 full
