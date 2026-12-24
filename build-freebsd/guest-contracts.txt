@@ -13,6 +13,7 @@ fileport-makefd-probe 60 DYLD_INSERT_LIBRARIES=/usr/lib/darling-bootstrap.dylib
 guarded-descriptor-probe 180
 signal-self-only-probe 180
 signal-host-only-probe 120
+sigsuspend-mask-probe 60
 thread-selfusage-probe 60
 caller-buffer-probe 120
 mach-unsupported-calls-probe 120
