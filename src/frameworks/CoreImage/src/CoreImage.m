@@ -20,6 +20,7 @@
 
 #include <CoreImage/CoreImage.h>
 #include <stdlib.h>
+#include <stdio.h>
 
 static int verbose = 0;
 
@@ -111,6 +112,6 @@ void* CI_xy_to_TempTint(void) {
 // seems to be the same as the `open_memstream` function in libc
 // not sure why CoreImage has its own copy
 FILE* open_memstream(char** buffer, size_t* size) {
-    if (verbose) puts("STUB: CoreImage's open_memstream called (why?)");
+    if (verbose) fputs("STUB: CoreImage's open_memstream called (why?)\n", stderr);
     return NULL;
 }

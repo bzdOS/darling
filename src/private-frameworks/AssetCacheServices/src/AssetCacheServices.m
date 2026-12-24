@@ -31,40 +31,40 @@ static void initme(void) {
 
 void ACSImportFileIntoCachingServer(CFURLRef asset_url, CFStringRef source_path, CFDictionaryRef headers, CFDictionaryRef options, dispatch_queue_t callback_queue, void(^callback)(bool)) {
 	if (verbose)
-		printf("STUB: %s called\n", __PRETTY_FUNCTION__);
+		fprintf(stderr, "STUB: %s called\n", __PRETTY_FUNCTION__);
 };
 
 void ACSLocateCachingServer(CFURLRef asset_url, double timeout, CFDictionaryRef options, dispatch_queue_t callback_queue, void(^callback)(CFURLRef, CFMutableDictionaryRef)) {
 	if (verbose)
-		printf("STUB: %s called\n", __PRETTY_FUNCTION__);
+		fprintf(stderr, "STUB: %s called\n", __PRETTY_FUNCTION__);
 };
 
 void ACSMightCurrentNetworkHaveCachingServer(CFDictionaryRef options, dispatch_queue_t callback_queue, void(^callback)(bool)) {
 	if (verbose)
-		printf("STUB: %s called\n", __PRETTY_FUNCTION__);
+		fprintf(stderr, "STUB: %s called\n", __PRETTY_FUNCTION__);
 };
 
 void ACSUpdateCachingServerHealth(CFURLRef url, CFDictionaryRef options, BOOL healthy) {
 	if (verbose)
-		printf("STUB: %s called\n", __PRETTY_FUNCTION__);
+		fprintf(stderr, "STUB: %s called\n", __PRETTY_FUNCTION__);
 };
 
 void _ACSIntrospect(CFDictionaryRef options, dispatch_queue_t callback_queue, void(^callback)(CFTypeRef)) {
 	if (verbose)
-		printf("STUB: %s called\n", __PRETTY_FUNCTION__);
+		fprintf(stderr, "STUB: %s called\n", __PRETTY_FUNCTION__);
 };
 
 void _ACSLocateAllCachingServers(double timeout, CFDictionaryRef options, dispatch_queue_t callback_queue, void(^callback)(CFMutableArrayRef)) {
 	if (verbose)
-		printf("STUB: %s called\n", __PRETTY_FUNCTION__);
+		fprintf(stderr, "STUB: %s called\n", __PRETTY_FUNCTION__);
 };
 
 void _ACSSetTestFlags(uint64_t flags, CFDictionaryRef dictionary) {
 	if (verbose)
-		printf("STUB: %s called\n", __PRETTY_FUNCTION__);
+		fprintf(stderr, "STUB: %s called\n", __PRETTY_FUNCTION__);
 };
 
 void _A_CALLBACK_BLOCK_RELEASED_AN_ASSETCACHESERVICES_OBJECT_IT_DID_NOT_OWN(int integer, const char* function_name, const char* string, void* object) {
 	if (verbose)
-		printf("STUB: %s called\n", __PRETTY_FUNCTION__);
+		fprintf(stderr, "STUB: %s called\n", __PRETTY_FUNCTION__);
 };

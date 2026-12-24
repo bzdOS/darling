@@ -69,6 +69,7 @@ header.write(copyright)
 source.write(copyright)
 
 source.write("""
+#include <stdio.h>
 #include <stdlib.h>
 static int verbose = 0;
 __attribute__((constructor)) static void initme(void) {
@@ -78,5 +79,5 @@ __attribute__((constructor)) static void initme(void) {
 
 for funcname in functions:
     header.write("void* %s(void);\n" % funcname)
-    source.write("void* %s(void) { if (verbose) puts(\"STUB: %s called\"); return NULL; }\n" % (funcname, funcname))
+    source.write("void* %s(void) { if (verbose) fputs(\"STUB: %s called\\n\", stderr); return NULL; }\n" % (funcname, funcname))
 

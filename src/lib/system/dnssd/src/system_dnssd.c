@@ -26,234 +26,234 @@ static int verbose = 1;
 
 void* DNSServiceAddRecord(void)
 {
-    if (verbose) puts("STUB: DNSServiceAddRecord called");
+    if (verbose) fputs("STUB: DNSServiceAddRecord called\n", stderr);
     return NULL;
 }
 
 void* DNSServiceBrowse(void)
 {
-    if (verbose) puts("STUB: DNSServiceBrowse called");
+    if (verbose) fputs("STUB: DNSServiceBrowse called\n", stderr);
     return NULL;
 }
 
 void* DNSServiceBrowserCreate(void)
 {
-    if (verbose) puts("STUB: DNSServiceBrowserCreate called");
+    if (verbose) fputs("STUB: DNSServiceBrowserCreate called\n", stderr);
     return NULL;
 }
 
 void* DNSServiceConstructFullName(void)
 {
-    if (verbose) puts("STUB: DNSServiceConstructFullName called");
+    if (verbose) fputs("STUB: DNSServiceConstructFullName called\n", stderr);
     return NULL;
 }
 
 void* DNSServiceCreateConnection(void)
 {
-    if (verbose) puts("STUB: DNSServiceCreateConnection called");
+    if (verbose) fputs("STUB: DNSServiceCreateConnection called\n", stderr);
     return NULL;
 }
 
 void* DNSServiceCreateDelegateConnection(void)
 {
-    if (verbose) puts("STUB: DNSServiceCreateDelegateConnection called");
+    if (verbose) fputs("STUB: DNSServiceCreateDelegateConnection called\n", stderr);
     return NULL;
 }
 
 void* DNSServiceDiscoveryDeallocate(void)
 {
-    if (verbose) puts("STUB: DNSServiceDiscoveryDeallocate called");
+    if (verbose) fputs("STUB: DNSServiceDiscoveryDeallocate called\n", stderr);
     return NULL;
 }
 
 void* DNSServiceDiscoveryMachPort(void)
 {
-    if (verbose) puts("STUB: DNSServiceDiscoveryMachPort called");
+    if (verbose) fputs("STUB: DNSServiceDiscoveryMachPort called\n", stderr);
     return NULL;
 }
 
 void* DNSServiceDiscovery_handleReply(void)
 {
-    if (verbose) puts("STUB: DNSServiceDiscovery_handleReply called");
+    if (verbose) fputs("STUB: DNSServiceDiscovery_handleReply called\n", stderr);
     return NULL;
 }
 
 void* DNSServiceEnumerateDomains(void)
 {
-    if (verbose) puts("STUB: DNSServiceEnumerateDomains called");
+    if (verbose) fputs("STUB: DNSServiceEnumerateDomains called\n", stderr);
     return NULL;
 }
 
 void* DNSServiceGetAddrInfo(void)
 {
-    if (verbose) puts("STUB: DNSServiceGetAddrInfo called");
+    if (verbose) fputs("STUB: DNSServiceGetAddrInfo called\n", stderr);
     return NULL;
 }
 
 void* DNSServiceGetPID(void)
 {
-    if (verbose) puts("STUB: DNSServiceGetPID called");
+    if (verbose) fputs("STUB: DNSServiceGetPID called\n", stderr);
     return NULL;
 }
 
 void* DNSServiceGetProperty(void)
 {
-    if (verbose) puts("STUB: DNSServiceGetProperty called");
+    if (verbose) fputs("STUB: DNSServiceGetProperty called\n", stderr);
     return NULL;
 }
 
 void* DNSServiceNATPortMappingCreate(void)
 {
-    if (verbose) puts("STUB: DNSServiceNATPortMappingCreate called");
+    if (verbose) fputs("STUB: DNSServiceNATPortMappingCreate called\n", stderr);
     return NULL;
 }
 
 void* DNSServiceProcessResult(void)
 {
-    if (verbose) puts("STUB: DNSServiceProcessResult called");
+    if (verbose) fputs("STUB: DNSServiceProcessResult called\n", stderr);
     return NULL;
 }
 
 void* DNSServiceQueryRecord(void)
 {
-    if (verbose) puts("STUB: DNSServiceQueryRecord called");
+    if (verbose) fputs("STUB: DNSServiceQueryRecord called\n", stderr);
     return NULL;
 }
 
 void* DNSServiceReconfirmRecord(void)
 {
-    if (verbose) puts("STUB: DNSServiceReconfirmRecord called");
+    if (verbose) fputs("STUB: DNSServiceReconfirmRecord called\n", stderr);
     return NULL;
 }
 
 void* DNSServiceRefDeallocate(void)
 {
-    if (verbose) puts("STUB: DNSServiceRefDeallocate called");
+    if (verbose) fputs("STUB: DNSServiceRefDeallocate called\n", stderr);
     return NULL;
 }
 
 void* DNSServiceRefSockFD(void)
 {
-    if (verbose) puts("STUB: DNSServiceRefSockFD called");
+    if (verbose) fputs("STUB: DNSServiceRefSockFD called\n", stderr);
     return NULL;
 }
 
 void* DNSServiceRegister(void)
 {
-    if (verbose) puts("STUB: DNSServiceRegister called");
+    if (verbose) fputs("STUB: DNSServiceRegister called\n", stderr);
     return NULL;
 }
 
 void* DNSServiceRegisterRecord(void)
 {
-    if (verbose) puts("STUB: DNSServiceRegisterRecord called");
+    if (verbose) fputs("STUB: DNSServiceRegisterRecord called\n", stderr);
     return NULL;
 }
 
 void* DNSServiceRemoveRecord(void)
 {
-    if (verbose) puts("STUB: DNSServiceRemoveRecord called");
+    if (verbose) fputs("STUB: DNSServiceRemoveRecord called\n", stderr);
     return NULL;
 }
 
 void* DNSServiceResolve(void)
 {
-    if (verbose) puts("STUB: DNSServiceResolve called");
+    if (verbose) fputs("STUB: DNSServiceResolve called\n", stderr);
     return NULL;
 }
 
 void* DNSServiceResolverResolve(void)
 {
-    if (verbose) puts("STUB: DNSServiceResolverResolve called");
+    if (verbose) fputs("STUB: DNSServiceResolverResolve called\n", stderr);
     return NULL;
 }
 
 void* DNSServiceSetDefaultDomainForUser(void)
 {
-    if (verbose) puts("STUB: DNSServiceSetDefaultDomainForUser called");
+    if (verbose) fputs("STUB: DNSServiceSetDefaultDomainForUser called\n", stderr);
     return NULL;
 }
 
 void* DNSServiceSetDispatchQueue(void)
 {
-    if (verbose) puts("STUB: DNSServiceSetDispatchQueue called");
+    if (verbose) fputs("STUB: DNSServiceSetDispatchQueue called\n", stderr);
     return NULL;
 }
 
 void* DNSServiceSleepKeepalive(void)
 {
-    if (verbose) puts("STUB: DNSServiceSleepKeepalive called");
+    if (verbose) fputs("STUB: DNSServiceSleepKeepalive called\n", stderr);
     return NULL;
 }
 
 void* DNSServiceUpdateRecord(void)
 {
-    if (verbose) puts("STUB: DNSServiceUpdateRecord called");
+    if (verbose) fputs("STUB: DNSServiceUpdateRecord called\n", stderr);
     return NULL;
 }
 
 void* PeerConnectionRelease(void)
 {
-    if (verbose) puts("STUB: PeerConnectionRelease called");
+    if (verbose) fputs("STUB: PeerConnectionRelease called\n", stderr);
     return NULL;
 }
 
 void* TXTRecordContainsKey(void)
 {
-    if (verbose) puts("STUB: TXTRecordContainsKey called");
+    if (verbose) fputs("STUB: TXTRecordContainsKey called\n", stderr);
     return NULL;
 }
 
 void* TXTRecordCreate(void)
 {
-    if (verbose) puts("STUB: TXTRecordCreate called");
+    if (verbose) fputs("STUB: TXTRecordCreate called\n", stderr);
     return NULL;
 }
 
 void* TXTRecordDeallocate(void)
 {
-    if (verbose) puts("STUB: TXTRecordDeallocate called");
+    if (verbose) fputs("STUB: TXTRecordDeallocate called\n", stderr);
     return NULL;
 }
 
 void* TXTRecordGetBytesPtr(void)
 {
-    if (verbose) puts("STUB: TXTRecordGetBytesPtr called");
+    if (verbose) fputs("STUB: TXTRecordGetBytesPtr called\n", stderr);
     return NULL;
 }
 
 void* TXTRecordGetCount(void)
 {
-    if (verbose) puts("STUB: TXTRecordGetCount called");
+    if (verbose) fputs("STUB: TXTRecordGetCount called\n", stderr);
     return NULL;
 }
 
 void* TXTRecordGetItemAtIndex(void)
 {
-    if (verbose) puts("STUB: TXTRecordGetItemAtIndex called");
+    if (verbose) fputs("STUB: TXTRecordGetItemAtIndex called\n", stderr);
     return NULL;
 }
 
 void* TXTRecordGetLength(void)
 {
-    if (verbose) puts("STUB: TXTRecordGetLength called");
+    if (verbose) fputs("STUB: TXTRecordGetLength called\n", stderr);
     return NULL;
 }
 
 void* TXTRecordGetValuePtr(void)
 {
-    if (verbose) puts("STUB: TXTRecordGetValuePtr called");
+    if (verbose) fputs("STUB: TXTRecordGetValuePtr called\n", stderr);
     return NULL;
 }
 
 void* TXTRecordRemoveValue(void)
 {
-    if (verbose) puts("STUB: TXTRecordRemoveValue called");
+    if (verbose) fputs("STUB: TXTRecordRemoveValue called\n", stderr);
     return NULL;
 }
 
 void* TXTRecordSetValue(void)
 {
-    if (verbose) puts("STUB: TXTRecordSetValue called");
+    if (verbose) fputs("STUB: TXTRecordSetValue called\n", stderr);
     return NULL;
 }

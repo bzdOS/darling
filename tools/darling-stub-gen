@@ -45,7 +45,7 @@ copyright = copyright_template.format(datetime.datetime.now(datetime.timezone.ut
 c_func_impl_stub = """
 void* %s(void)
 {
-    if (verbose) puts("STUB: %s called");
+    if (verbose) fputs("STUB: %s called\\n", stderr);
     return NULL;
 }
 """
