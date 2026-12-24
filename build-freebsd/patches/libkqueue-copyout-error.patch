@@ -1,0 +1,39 @@
+diff --git a/src/linux/platform.c b/src/linux/platform.c
+--- a/src/linux/platform.c
++++ b/src/linux/platform.c
+@@ -253,6 +253,7 @@ linux_kevent_copyout(struct kqueue *kq, int nready,
+     struct filter *filt;
+     struct knote *kn;
+     int i, nret, rv;
++    int error = 0;
+     struct kevent64_s* event;
+ 
+     nret = nready;
+@@ -282,9 +283,13 @@ linux_kevent_copyout(struct kqueue *kq, int nready,
+              * logical failure and remove a knote whose kqchan peer is gone, so a
+              * failure reaching here already carries a non-zero errno; diag_errno
+              * only preserves it across the snprintf/write above. */
+-            errno = diag_errno;
+-            nret = -1;
+-            break;
++            /* START_COPYOUT_ERROR */
++            // The other events of this wait are consumed already (a timerfd is read, an edge is gone):
++            // they are returned, and the failure is reported when there is nothing to return.
++            error = diag_errno;
++            nret--;
++            continue;
++            /* END_COPYOUT_ERROR */
+         }
+ 
+         /* If an empty kevent structure is returned, the event is discarded. */
+@@ -316,6 +321,10 @@ linux_kevent_copyout(struct kqueue *kq, int nready,
+         }
+     }
+ 
++    if (nret == 0 && error != 0) {
++        errno = error;
++        return (-1);
++    }
+     return (nret);
+ }
+ 

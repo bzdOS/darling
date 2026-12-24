@@ -782,3 +782,4 @@ libkqueue libkqueue-create-errors.patch
 libkqueue libkqueue-change-results.patch
 libkqueue libkqueue-wake-reserved.patch
 libkqueue libkqueue-wait-timeout.patch
+libkqueue libkqueue-copyout-error.patch
