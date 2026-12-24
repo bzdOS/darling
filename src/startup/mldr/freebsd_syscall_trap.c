@@ -385,7 +385,7 @@ int mldr_trap_log_handlers = 1;
 
 /*
  * Per-thread mldr-private signal stack. One mapping per native thread:
- *   [guard page, PROT_NONE][header page][SIGSYS_ALTSTACK_SIZE stack bytes]
+ *   [guard page, PROT_NONE][header page][SIGSYS_ALTSTACK_SIZE stack bytes][MLDR_SPILL_SIZE, see mldr_spill_take]
  * The native sigaltstack of a thread is ALWAYS this stack (guest sigaltstack
  * calls never reach the kernel, see mldr_linux_sigaltstack); the header, found
  * from the native altstack's ss_sp, carries the thread's guest-visible state:
@@ -402,9 +402,12 @@ struct mldr_sigstk_hdr {
     int       g_flags;         /* Linux SS_* flags; LINUX_SS_DISABLE when unset */
     volatile uint32_t sig_guest;   /* signals of the guest delivered to this thread */
     volatile uint32_t sig_server;  /* the server's stop and call requests delivered to it */
+    uint64_t  spill_pos;       /* bytes ever taken from the spill ring */
 };
 
-#define MLDR_SIGSTK_TOTAL    (2 * MLDR_SIGSTK_PAGE + SIGSYS_ALTSTACK_SIZE)
+/* one record is at most what the signal stack holds */
+#define MLDR_SPILL_SIZE      SIGSYS_ALTSTACK_SIZE
+#define MLDR_SIGSTK_TOTAL    (2 * MLDR_SIGSTK_PAGE + SIGSYS_ALTSTACK_SIZE + MLDR_SPILL_SIZE)
 
 static struct mldr_sigstk_hdr *
 mldr_cur_hdr(void)
@@ -716,6 +719,8 @@ struct mldr_guest_frame {
     const void *held;       /* where they wait meanwhile */
     size_t held_len;        /* and how much; 0 when guest code was interrupted */
     sigset_t *below;        /* uc_sigmask of the trap frame among them, or NULL */
+    int spilled;            /* held is in the spill ring, */
+    uint64_t spill_pos;     /* taken at this position */
 };
 
 /* Set before the abort() below. The crash handler must not offer that SIGABRT to the
@@ -730,6 +735,74 @@ mldr_stack_switch_fatal(const char *msg)
     mldr_stack_switch_failed = 1;
     abort();
 }
+
+/* what XNU's sendsig() does when the frame cannot be put where it belongs */
+static void __attribute__((noreturn))
+mldr_signal_stack_exhausted(const char *msg)
+{
+    sigset_t ill;
+
+    (void)!write(2, msg, strlen(msg));
+    mldr_stack_switch_failed = 1;
+    signal(SIGILL, SIG_DFL);
+    sigemptyset(&ill);
+    sigaddset(&ill, SIGILL);
+    freebsd_raw_syscall(SYS_sigprocmask, SIG_UNBLOCK, (long)&ill, 0, 0, 0, 0);
+    raise(SIGILL);
+    abort();
+}
+
+/* START_MLDR_APP_STACK */
+/* The alternate stack of the application is not registered anywhere in mldr: the guest library records it at the
+ * top of the stack it registers for itself. These are the first members of struct sigexc_thread_stack in
+ * libsystem_kernel's sigexc.c, which the layout, the magic and the place have to match. */
+struct mldr_app_stack {
+    uint64_t magic;
+    const struct mldr_app_stack *self;
+    uintptr_t sp;
+    size_t size;
+    int enabled;
+};
+#define MLDR_APP_STACK_MAGIC 0x6b63617473657873ULL
+#define MLDR_APP_STACK_RECORD_SIZE 64
+/* what has to stay free on it below mldr's held frames, for them to go there */
+#define MLDR_APP_STACK_ROOM (16 * 1024)
+
+/* the application's alternate stack if rsp is on it, else NULL */
+static const struct mldr_app_stack *
+mldr_app_stack_at(const struct mldr_sigstk_hdr *h, uintptr_t rsp)
+{
+    if (h->g_sp == 0)
+        return NULL;
+    uintptr_t end = h->g_sp + h->g_size;
+    if (((end + MLDR_APP_STACK_RECORD_SIZE) & (MLDR_SIGSTK_PAGE - 1)) != 0)
+        return NULL;            /* not a stack with a record; the record shares the page of its last byte */
+    const struct mldr_app_stack *r = (const struct mldr_app_stack *)end;
+    if (r->magic != MLDR_APP_STACK_MAGIC || r->self != r || !r->enabled)
+        return NULL;
+    return rsp > r->sp && rsp - r->sp <= r->size ? r : NULL;
+}
+/* END_MLDR_APP_STACK */
+
+/* START_MLDR_HELD_SPILL */
+/* Held frames that the application's alternate stack has no room for wait in a ring above the signal stack.
+ * Records are taken in delivery order and nothing frees them, because a handler may leave by siglongjmp; one that
+ * returns finds out whether later ones have come round over it. */
+static void *
+mldr_spill_take(struct mldr_sigstk_hdr *h, size_t len, uint64_t *pos)
+{
+    size_t need = (len + 63) & ~(size_t)63;
+    size_t off = h->spill_pos % MLDR_SPILL_SIZE;
+
+    if (off + need > MLDR_SPILL_SIZE) {
+        h->spill_pos += MLDR_SPILL_SIZE - off;
+        off = 0;
+    }
+    *pos = h->spill_pos;
+    h->spill_pos += need;
+    return (void *)(h->base + h->size + off);
+}
+/* END_MLDR_HELD_SPILL */
 
 /*
  * The guest context under a signal. It is uc itself unless mldr's own frames were
@@ -804,6 +877,8 @@ mldr_guest_frame_run(struct mldr_guest_frame *f)
     /* A signal taken after the copy would build its frame over what was just put back. */
     sigfillset(&all);
     freebsd_raw_syscall(SYS_sigprocmask, SIG_SETMASK, (long)&all, 0, 0, 0, 0);
+    if (f->spilled && f->hdr->spill_pos - f->spill_pos > MLDR_SPILL_SIZE)
+        mldr_stack_switch_fatal("[darling-mldr] FATAL: nested signal handlers overran the held frames\n");
     if (f->held_len != 0)
         memcpy(f->held_from, f->held, f->held_len);
     /* A signal that interrupted a system call: the mask the guest returns to is the
@@ -844,15 +919,24 @@ mldr_deliver_guest_signal(void *uctx, int sa_onstack,
         uintptr_t sp = ir - 128;    /* red zone */
         uintptr_t held_from = 0, held = 0;
         size_t held_len = 0;
+        const struct mldr_app_stack *app = mldr_app_stack_at(h, ir);
+        uint64_t spill_pos = 0;
+        int spilled = 0;
 
         /* Interrupted mldr frames go to the interrupted stack even when the handler
-         * takes the guest's signal stack: that one may be small. */
+         * takes the guest's signal stack: that one may be small. The interrupted one
+         * may be the application's alternate stack and as small: what XNU would not
+         * have put there does not go there. */
         if (guest_uc != uc) {
             held_from = (uc->uc_mcontext.mc_rsp - 128) & ~(uintptr_t)15;
             if (held_from < h->base)
                 held_from = h->base;
             held_len = h->base + h->size - held_from;
-            sp = held = (sp - held_len) & ~(uintptr_t)63;
+            spilled = app != NULL && sp < app->sp + held_len + MLDR_APP_STACK_ROOM;
+            if (spilled)
+                held = (uintptr_t)mldr_spill_take(h, held_len, &spill_pos);
+            else
+                sp = held = (sp - held_len) & ~(uintptr_t)63;
         }
         if (to_alt) {
             /* The guest may move on from its signal stack to the one interrupted
@@ -874,8 +958,9 @@ mldr_deliver_guest_signal(void *uctx, int sa_onstack,
         struct mldr_guest_frame *f = (struct mldr_guest_frame *)sp;
         sp -= 8;                    /* where a call would have put the return address */
 
-        if ((on_alt || to_alt) && sp < h->g_sp)
-            mldr_stack_switch_fatal("[darling-mldr] FATAL: guest signal stack used up\n");
+        /* a handler without SA_ONSTACK stays on the application's stack: it has to hold the frame */
+        if (((on_alt || to_alt) && sp < h->g_sp) || (app != NULL && !to_alt && sp < app->sp))
+            mldr_signal_stack_exhausted("[darling-mldr] guest signal stack used up\n");
 
         if (held_len != 0)
             memcpy((void *)held, (const void *)held_from, held_len);
@@ -895,6 +980,8 @@ mldr_deliver_guest_signal(void *uctx, int sa_onstack,
         f->held = (const void *)held;
         f->held_len = held_len;
         f->below = guest_uc != uc ? &guest_uc->uc_sigmask : NULL;
+        f->spilled = spilled;
+        f->spill_pos = spill_pos;
         /* unwinders see the handler called from the guest code it interrupted */
         *(uintptr_t *)sp = guest->mc_rip;
 
@@ -7767,6 +7854,7 @@ mldr_setup_thread_signal_stack(void)
     h->size = SIGSYS_ALTSTACK_SIZE;
     h->trap_guest_rsp = 0;
     h->g_sp = 0; h->g_size = 0; h->g_flags = LINUX_SS_DISABLE;
+    h->spill_pos = 0;
 
     stack_t altss = {
         .ss_sp    = (void *)h->base,
