@@ -1,0 +1,205 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/process/execve.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/process/execve.h
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/process/execve.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/process/execve.h
+@@ -4,7 +4,9 @@
+ long sys_execve(const char* fname, const char** argvp, const char** envp);
+ 
+ // sys_execve() for posix_spawn: sigdefault names, bit n-1 for Linux signal n, the signals that the new image must not
+-// inherit as ignored.
+-long sys_execve_sigdefault(const char* fname, const char** argvp, const char** envp, unsigned long long sigdefault);
++// inherit as ignored. commit, if not NULL, runs once the image has been found and read, right before the exec itself:
++// what the caller cannot take back belongs there. A negative BSD error from it refuses the exec.
++long sys_execve_sigdefault(const char* fname, const char** argvp, const char** envp, unsigned long long sigdefault,
++		int (*commit)(void* context), void* context);
+ 
+ #endif // LINUX_EXECVE_H
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/execve.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/execve.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/execve.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/execve.c
+@@ -60,10 +60,11 @@
+ 
+ long sys_execve(const char* fname, const char** argvp, const char** envp)
+ {
+-	return sys_execve_sigdefault(fname, argvp, envp, 0);
++	return sys_execve_sigdefault(fname, argvp, envp, 0, NULL, NULL);
+ }
+ 
+-long sys_execve_sigdefault(const char* fname, const char** argvp, const char** envp, unsigned long long sigdefault)
++long sys_execve_sigdefault(const char* fname, const char** argvp, const char** envp, unsigned long long sigdefault,
++		int (*commit)(void* context), void* context)
+ {
+ 	int ret;
+ 	struct vchroot_expand_args vc;
+@@ -246,6 +247,15 @@
+ 	// otherwise it's a Linux executable (ELF or something else binfmt handles);
+ 	// this is the default
+ 
++	/* START_EXEC_COMMIT */
++	// a missing or unreadable image has been answered above: what can still fail is the exec call itself
++	if (commit != NULL) {
++		ret = commit(context);
++		if (ret < 0)
++			return ret;
++	}
++	/* END_EXEC_COMMIT */
++
+ // START_EXECVE_SIGMASK
+ 	linux_sigset_t set = 0;
+ 	// The 8-byte guest mask names signals 1..64 only; SIGNAL_SIGEXC_SUSPEND / SIGNAL_S2C may be above that, and a
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
+@@ -300,37 +300,40 @@
+ 
+ 	// what cannot be taken back goes after everything that may still be refused
+ 	for (int late = 0; late < 2; late++)
+-	for (int i = 0; i < ports->pspa_count; i++)
+ 	{
+-		const struct xnu__ps_port_action* act = &ports->pspa_actions[i];
+-		kern_return_t kr = KERN_SUCCESS;
++		for (int i = 0; i < ports->pspa_count; i++)
++		{
++			const struct xnu__ps_port_action* act = &ports->pspa_actions[i];
++			kern_return_t kr = KERN_SUCCESS;
+ 
+-		if (spawn_port_set_once(act) != late)
+-			continue;
+-		if (!spawn_port_usable(act->new_port))
+-			return -EINVAL;
++			if (spawn_port_set_once(act) != late)
++				continue;
++			if (!spawn_port_usable(act->new_port))
++				return -EINVAL;
+ 
+-		switch (act->port_type)
+-		{
+-			case XNU_PSPA_SPECIAL:
+-				kr = task_set_special_port(task, act->which, act->new_port);
+-				break;
+-			case XNU_PSPA_EXCEPTION:
+-				kr = task_set_exception_ports(task, act->mask, act->new_port, act->behavior, act->flavor);
+-				break;
+-			case XNU_PSPA_REGISTERED_PORTS:
+-				registered[registered_count++] = act->new_port;
+-				break;
+-			default:
+-				// watchports are reported as not applied, and only pointer authentication reads a ptrauth task port
+-				break;
++			switch (act->port_type)
++			{
++				case XNU_PSPA_SPECIAL:
++					kr = task_set_special_port(task, act->which, act->new_port);
++					break;
++				case XNU_PSPA_EXCEPTION:
++					kr = task_set_exception_ports(task, act->mask, act->new_port, act->behavior, act->flavor);
++					break;
++				case XNU_PSPA_REGISTERED_PORTS:
++					registered[registered_count++] = act->new_port;
++					break;
++				default:
++					// watchports are reported as not applied, and only pointer authentication reads a ptrauth task port
++					break;
++			}
++			if (kr != KERN_SUCCESS)
++				return -EINVAL;
+ 		}
+-		if (kr != KERN_SUCCESS)
++
++		// the registered ports are set by one call, which can be refused like any other
++		if (!late && registered_count && mach_ports_register(task, registered, registered_count) != KERN_SUCCESS)
+ 			return -EINVAL;
+ 	}
+-
+-	if (registered_count && mach_ports_register(task, registered, registered_count) != KERN_SUCCESS)
+-		return -EINVAL;
+ 	return 0;
+ }
+ 
+@@ -346,8 +349,8 @@
+ 	return ret;
+ }
+ 
+-// What a caller of SETEXEC had, to give back when the image does not start. A seatbelt or access port stays if
+-// only the exec failed.
++// What a caller of SETEXEC had, to give back when the image does not start. A seatbelt or access port stays if the
++// exec call itself refuses an image that was there and could be read.
+ #define SPAWN_SPECIAL_KEPT 8
+ struct spawn_ports_kept
+ {
+@@ -441,6 +444,22 @@
+ 				kept->registered_count * sizeof(mach_port_t));
+ 	}
+ }
++
++// XNU puts the actions of SETEXEC on the new task, so a launch that fails there never touched the caller. Here the
++// caller's own task changes, and it must do so as late as the exec allows.
++struct spawn_ports_setexec
++{
++	const struct xnu__posix_spawn_port_actions* ports;
++	struct spawn_ports_kept* kept;
++};
++
++static int spawn_ports_commit(void* context)
++{
++	const struct spawn_ports_setexec* setexec = context;
++	int ret = spawn_ports_keep(setexec->kept, setexec->ports);
++
++	return ret ? ret : spawn_ports_apply(mach_task_self(), setexec->ports);
++}
+ /* END_SPAWN_PORT_ACTIONS */
+ 
+ /* START_SPAWN_ADOPT_CREDENTIALS */
+@@ -800,14 +819,13 @@
+ 
+ 		/* START_SPAWN_PORTS_BEFORE_IMAGE */
+ 		// no code of the new image runs before its rights are there
++		struct spawn_ports_setexec setexec = { ports, &kept };
++		int (*commit)(void*) = NULL;
++
+ 		if (ports)
+ 		{
+ 			if (desc->attrp && (desc->attrp->psa_flags & POSIX_SPAWN_SETEXEC))
+-			{
+-				ret = spawn_ports_keep(&kept, ports);
+-				if (ret == 0)
+-					ret = spawn_ports_apply(mach_task_self(), ports);
+-			}
++				commit = spawn_ports_commit;
+ 			else
+ 			{
+ 				int verdict;
+@@ -820,9 +838,9 @@
+ 				while (len == -EINTR);
+ 				// no word means no parent: nothing starts without its rights
+ 				ret = (len == sizeof(verdict)) ? verdict : -EINVAL;
++				if (ret != 0)
++					goto fail;
+ 			}
+-			if (ret != 0)
+-				goto fail;
+ 		}
+ 		/* END_SPAWN_PORTS_BEFORE_IMAGE */
+ 
+@@ -833,7 +851,7 @@
+ 		if (desc && desc->attrp && (desc->attrp->psa_flags & POSIX_SPAWN_SETSIGDEF))
+ 			sigset_bsd_to_linux(&desc->attrp->psa_sigdefault, &sigdefault);
+ 
+-		ret = sys_execve_sigdefault((char*) path, argvp, envp, sigdefault);
++		ret = sys_execve_sigdefault((char*) path, argvp, envp, sigdefault, commit, &setexec);
+ 		/* END_SPAWN_SETSIGDEF */
+ fail:
+ 		//__simple_kprintf("posix_spawn is failing with %d\n", ret);
+@@ -843,6 +861,13 @@
+ 			// XNU masks the new image only, so the caller whose launch failed gets its mask back
+ 			if (sigmask_replaced)
+ 				sys_sigprocmask(3 /* SIG_SETMASK */, &old_sigmask, NULL);
++			// XNU suspends the new image only: the request must not wait for the caller's next exec
++			if (desc->attrp->psa_flags & POSIX_SPAWN_START_SUSPENDED)
++			{
++				bool armed;
++
++				dserver_rpc_started_suspended(&armed);
++			}
+ 			spawn_ports_give_back(&kept);
+ 			spawn_fileports_close(fileports + fileport_index, fileport_count - fileport_index);
+ 			return ret;
