@@ -622,3 +622,6 @@ darlingserver darlingserver-thread-state-stop.patch
 # semaphore waits returned MACH_RCV_INTERRUPTED or KERN_ABORTED where XNU leaves the wait alone.
 # Needs the loader of the same change (struct elf_calls signal_counts).
 xnu xnu-suspend-restart.patch
+# xnu-guest-altstack-nested.patch: the room on the application's alternate stack was checked for the first handler
+# only; for a nested one the library's frames were copied below the interrupted handler unchecked.
+xnu xnu-guest-altstack-nested.patch

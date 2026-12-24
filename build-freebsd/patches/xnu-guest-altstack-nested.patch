@@ -1,0 +1,34 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+index 2477f4ab..5a390553 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -402,6 +402,8 @@ void sigexc_call_app_handler(int linux_signum, struct linux_siginfo* info, struc
+ 		const bool to_app = sigexc_uses_app_stack(record, linux_signum, rsp);
+ 		const uintptr_t top = to_app ? (uintptr_t)record->app_sp + record->app_size
+ 			: (uintptr_t)ctxt->uc_stack.ss_sp;
++		// a nested handler comes to the alternate stack too, lower down
++		const bool on_app = to_app || sigexc_on_app_stack(record, rsp);
+ 		struct sigexc_app_call call = {
+ 			.linux_signum = linux_signum,
+ 			.ss_flags = sigexc_on_app_stack(record, rsp) ? 1 /* SS_ONSTACK */ : 0,
+@@ -417,7 +419,7 @@ void sigexc_call_app_handler(int linux_signum, struct linux_siginfo* info, struc
+ 
+ 		// what is set aside goes there too: an alternate stack that cannot hold it and the handler is not
+ 		// written past its end, the handler stays on the library stack
+-		if (to_app && record->app_size < (uintptr_t)record - frame + SIGEXC_APP_STACK_ROOM) {
++		if (on_app && top < (uintptr_t)record->app_sp + ((uintptr_t)record - frame) + SIGEXC_APP_STACK_ROOM) {
+ 			char buf[96];
+ 			const int len = __simple_sprintf(buf, "sigexc: alternate stack of %d bytes is too small, not used\n",
+ 				(int)record->app_size);
+@@ -431,8 +433,10 @@ void sigexc_call_app_handler(int linux_signum, struct linux_siginfo* info, struc
+ 		}
+ 	}
+ 	// the mark of mldr is not for the application
+-	if (ctxt->uc_stack.ss_flags == SIGEXC_UC_STACK_FREE_TOP)
++	if (ctxt->uc_stack.ss_flags == SIGEXC_UC_STACK_FREE_TOP) {
+ 		ctxt->uc_stack.ss_flags = 0;
++		ctxt->uc_stack.ss_size = 0;
++	}
+ #endif
+ 
+ 	LINUX_SYSCALL(__NR_rt_sigprocmask, 2 /* LINUX_SIG_SETMASK */, &mask, NULL, sizeof(linux_sigset_t));
