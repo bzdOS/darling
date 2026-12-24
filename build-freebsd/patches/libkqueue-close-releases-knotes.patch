@@ -1,0 +1,72 @@
+diff --git a/src/common/private.h b/src/common/private.h
+--- a/src/common/private.h
++++ b/src/common/private.h
+@@ -301,6 +301,7 @@
+ #endif
+     RB_ENTRY(kqueue) entries;
+     LIST_HEAD(knt2free, knote) kq_tofree;
++    int             kq_inherited; /* the queue of the parent, seen by a forked child */
+ };
+ 
+ struct kqueue_vtable {
+@@ -351,6 +352,7 @@
+ int         filter_lookup(struct filter **, struct kqueue *, short);
+ int      	filter_register_all(struct kqueue *);
+ void     	filter_unregister_all(struct kqueue *);
++void     	knote_free_all(struct filter *);
+ const char *filter_name(short);
+ 
+ int         kevent_wait(struct kqueue *, const struct timespec *);
+diff --git a/src/common/knote.c b/src/common/knote.c
+--- a/src/common/knote.c
++++ b/src/common/knote.c
+@@ -111,6 +111,20 @@
+     return (0);
+ }
+ 
++/* START_KNOTE_FREE_ALL */
++void
++knote_free_all(struct filter *filt)
++{
++    struct knote *kn;
++
++    /* knote_delete() takes the knote out of the tree */
++    while ((kn = RB_MIN(knt, &filt->kf_knote)) != NULL) {
++        if (knote_delete(filt, kn) < 0)
++            break;
++    }
++}
++/* END_KNOTE_FREE_ALL */
++
+ struct knote *
+ knote_lookup(struct filter *filt, uintptr_t ident)
+ {
+diff --git a/src/common/kqueue.c b/src/common/kqueue.c
+--- a/src/common/kqueue.c
++++ b/src/common/kqueue.c
+@@ -131,6 +131,17 @@
+ void
+ kqueue_free(struct kqueue *kq)
+ {
++	/* START_CLOSE_RELEASES_KNOTES */
++	// XNU drops every knote with the last descriptor of a kqueue. A knote here owns descriptors (a copy
++	// of the watched one, a timer, a channel to the server) that otherwise keep files open for good.
++	// Not in a forked child: it never got them, and their numbers may name other files there.
++	if (!kq->kq_inherited) {
++		int i;
++
++		for (i = 0; i < EVFILT_SYSCOUNT; i++)
++			knote_free_all(&kq->kq_filt[i]);
++	}
++	/* END_CLOSE_RELEASES_KNOTES */
+ 	kqueue_cleanup(kq);
+ 	// XXX: we should be doing this more efficiently (i.e. without walking through all open kqueues)
+ 	map_foreach(kqmap, kqueue_free_cb, kq);
+@@ -306,6 +317,7 @@
+     // reference here and that thread is gone, so the entry is dropped even if it is not the last:
+     // otherwise the next file with this number would be taken for a kqueue.
+     map_delete(kqmap, kqfd);
++    kq->kq_inherited = 1;
+     /* END_FORK_KQUEUE */
+ 
+     kqueue_delref(kq);

@@ -686,3 +686,5 @@ xnu xnu-emulation-resethand-host-follow.patch
 xnu xnu-emulation-private-fd.patch
 # every descriptor the library makes is private to the process
 libkqueue libkqueue-private-fd.patch
+# closing a kqueue releases its knotes and their descriptors
+libkqueue libkqueue-close-releases-knotes.patch
