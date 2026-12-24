@@ -1009,3 +1009,6 @@ darlingserver darlingserver-direct-reply.patch
 # darlingserver-thread-cancel.patch: the cancellation state of XNU threads, and a wait that a cancel ends. Goes with
 # xnu-emulation-thread-cancel.patch. Checked by thread-cancel-probe.
 darlingserver darlingserver-thread-cancel.patch
+# xnu-emulation-thread-cancel.patch: a cancellation point lasts until its function returns, and a cancel ends the sleep in
+# it. Goes with darlingserver-thread-cancel.patch. Checked by thread-cancel-probe.
+xnu xnu-emulation-thread-cancel.patch

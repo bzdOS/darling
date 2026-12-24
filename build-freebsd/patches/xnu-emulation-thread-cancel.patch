@@ -1,0 +1,397 @@
+--- a/darling/src/libsystem_kernel/emulation/CMakeLists.txt
++++ b/darling/src/libsystem_kernel/emulation/CMakeLists.txt
+@@ -37,6 +37,7 @@
+ 	src/common/guarded/guest.c
+ 	src/common/base.c
+ 	src/common/simple.c
++	src/common/cancel_region.c
+ )
+ 
+ set(conversion_sources
+--- a/darling/src/libsystem_kernel/emulation/include/common/tsd.h
++++ b/darling/src/libsystem_kernel/emulation/include/common/tsd.h
+@@ -6,6 +6,8 @@
+ #define __PTK_DARLING_XTRACE_TLS          __PTK_DARLING_KEY0
+ #define __PTK_DARLING_PERTHREAD_WD_IS_SET __PTK_DARLING_KEY1
+ #define __PTK_DARLING_PERTHREAD_WD_FD     __PTK_DARLING_KEY2
+-// other __PTK_DARLING_KEYs are currently unused
++#define __PTK_DARLING_CANCEL_REGION       __PTK_DARLING_KEY3
++#define __PTK_DARLING_CANCEL_INTERRUPTED  __PTK_DARLING_KEY4
++// the remaining __PTK_DARLING_KEYs are unused
+ 
+ #endif // _DARLING_EMULATION_TSD_H_
+--- /dev/null
++++ b/darling/src/libsystem_kernel/emulation/include/common/bsdthread/cancel_region.h
+@@ -0,0 +1,30 @@
++#ifndef _DARLING_CANCEL_REGION_H
++#define _DARLING_CANCEL_REGION_H
++
++#include <stdbool.h>
++
++// private loader prctl: a2=1 arms a self-wake, which ends the next interruptible host sleep of the thread,
++// a2=0 takes a pending one back
++#define DARLING_PR_CANCEL 0x4443414e
++
++struct darling_cancel_region { int opened; };
++
++void darling_cancel_region_enter(struct darling_cancel_region* region);
++void darling_cancel_region_leave(struct darling_cancel_region* region);
++bool darling_cancel_region_is_open(void);
++// a cancel has ended, or is about to end, a wait of the open region: that wait is not entered again
++bool darling_cancel_region_is_interrupted(void);
++// from the handler of SIGNAL_CANCEL, its last act; does nothing outside a region
++void darling_cancel_region_interrupted(void);
++// around a handler of the application, which runs outside the cancellation point it interrupted and may leave it
++// by siglongjmp. resume takes what suspend returned
++bool darling_cancel_region_suspend(void);
++void darling_cancel_region_resume(bool open);
++
++#define CANCELATION_POINT() \
++	__attribute__((cleanup(darling_cancel_region_leave))) struct darling_cancel_region _darling_cancel_region; \
++	darling_cancel_region_enter(&_darling_cancel_region); \
++	if (sys_pthread_cancel_pending()) \
++		return -EINTR;
++
++#endif // _DARLING_CANCEL_REGION_H
+--- /dev/null
++++ b/darling/src/libsystem_kernel/emulation/src/common/cancel_region.c
+@@ -0,0 +1,76 @@
++#include <darling/emulation/common/bsdthread/cancel_region.h>
++
++#include <stddef.h>
++
++#include <darling/emulation/common/base.h>
++#include <darling/emulation/common/tsd.h>
++#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/bsdthread_create.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/pthread_canceled.h>
++
++/* START_CANCEL_REGION */
++// A thread is cancelled only by another one of the same process, so a process without threads has no regions.
++// The signal handler of the thread reads and writes the two slots too: the order of the writes matters.
++static void arm_self_wake(void) {
++	LINUX_SYSCALL(__NR_prctl, DARLING_PR_CANCEL, 1, 0, 0, 0);
++}
++
++static void clear_self_wake(void) {
++	LINUX_SYSCALL(__NR_prctl, DARLING_PR_CANCEL, 0, 0, 0, 0);
++}
++
++static void close_region(void) {
++	// closed first: a cancel which arrives from here on arms nothing
++	_pthread_setspecific_direct(__PTK_DARLING_CANCEL_REGION, NULL);
++	__atomic_signal_fence(__ATOMIC_SEQ_CST);
++	if (_pthread_getspecific_direct(__PTK_DARLING_CANCEL_INTERRUPTED) != NULL) {
++		_pthread_setspecific_direct(__PTK_DARLING_CANCEL_INTERRUPTED, NULL);
++		clear_self_wake();
++		sys_pthread_cancel_left();
++	}
++}
++
++bool darling_cancel_region_is_open(void) {
++	return uses_threads() && _pthread_getspecific_direct(__PTK_DARLING_CANCEL_REGION) != NULL;
++}
++
++bool darling_cancel_region_is_interrupted(void) {
++	return darling_cancel_region_is_open() && _pthread_getspecific_direct(__PTK_DARLING_CANCEL_INTERRUPTED) != NULL;
++}
++
++void darling_cancel_region_enter(struct darling_cancel_region* region) {
++	// a nested region leaves the outer one open, so only the outermost closes it
++	region->opened = uses_threads() && !darling_cancel_region_is_open();
++	if (region->opened)
++		_pthread_setspecific_direct(__PTK_DARLING_CANCEL_REGION, (void*)1);
++}
++
++void darling_cancel_region_leave(struct darling_cancel_region* region) {
++	if (region->opened)
++		close_region();
++}
++
++void darling_cancel_region_interrupted(void) {
++	if (!darling_cancel_region_is_open())
++		return;
++	_pthread_setspecific_direct(__PTK_DARLING_CANCEL_INTERRUPTED, (void*)1);
++	arm_self_wake();
++}
++
++bool darling_cancel_region_suspend(void) {
++	if (!darling_cancel_region_is_open())
++		return false;
++	close_region();
++	return true;
++}
++
++void darling_cancel_region_resume(bool open) {
++	if (!open)
++		return;
++	_pthread_setspecific_direct(__PTK_DARLING_CANCEL_REGION, (void*)1);
++	__atomic_signal_fence(__ATOMIC_SEQ_CST);
++	// a cancel which came meanwhile, or which close_region took back, is asked for again
++	if (sys_pthread_cancel_arrived())
++		darling_cancel_region_interrupted();
++}
++/* END_CANCEL_REGION */
+--- a/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/sigexc.h
++++ b/darling/src/libsystem_kernel/emulation/include/linux_premigration/signal/sigexc.h
+@@ -14,6 +14,8 @@
+ #define SIGNAL_S2C (LINUX_SIGRTMIN + 1)
+ // the SIGSTOP a tracer sends its tracee: SIGSTOP itself would stop it before it could report (see sys_kill)
+ #define SIGNAL_TRACEE_STOP (LINUX_SIGRTMIN + 2)
++// the wake signal a server sends to a thread marked for cancellation while it sleeps in the host
++#define SIGNAL_CANCEL (LINUX_SIGRTMIN + 3)
+ 
+ void sigexc_setup(void);
+ 
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/bsdthread/cancelable.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/bsdthread/cancelable.h
+@@ -5,8 +5,6 @@
+ 
+ #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/pthread_canceled.h>
+ 
+-#define CANCELATION_POINT() \
+-	if (sys_pthread_canceled(0) == 0) \
+-		return -EINTR;
++#include <darling/emulation/common/bsdthread/cancel_region.h>
+ 
+ #endif // _BSDTHREAD_CANCELLABLE_H
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/bsdthread/pthread_canceled.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/bsdthread/pthread_canceled.h
+@@ -1,9 +1,20 @@
+ #ifndef PTHREAD_CANCELED_H
+ #define PTHREAD_CANCELED_H
+ 
++#include <stdbool.h>
++
+ long sys_pthread_canceled(int action);
+ 
+ // from now on the cancellation points of this process ask the server
+ void sys_pthread_cancel_marked(void);
+ 
++// a cancellation point on its way in asks whether a cancel is pending without taking the mark (server action 3)
++bool sys_pthread_cancel_pending(void);
++
++// a cancel reached the cancellation point the thread is in; true when it is still pending, and the server then ends
++// the next wait of this thread (server action 4)
++bool sys_pthread_cancel_arrived(void);
++// the point is left: the server drops that wake (server action 5)
++void sys_pthread_cancel_left(void);
++
+ #endif // PTHREAD_CANCELED_H
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/psynch/ulock_wait.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/psynch/ulock_wait.h
+@@ -9,6 +9,7 @@
+ #define XNU_UL_COMPARE_AND_WAIT	1
+ #define XNU_UL_UNFAIR_LOCK		2
+ #define XNU_ULF_NO_ERRNO		0x1000000
++#define XNU_ULF_WAIT_CANCEL_POINT	0x20000
+ 
+ #define FUTEX_WAIT			0
+ #define FUTEX_PRIVATE_FLAG	128
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -16,6 +16,8 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/mman/mman.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/signal/kill.h>
+ #include <darling/emulation/common/simple.h>
++#include <darling/emulation/common/bsdthread/cancel_region.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/pthread_canceled.h>
+ 
+ #include <darlingserver/rpc.h>
+ #include <darlingserver/rpc-supplement.h>
+@@ -480,7 +482,7 @@
+ }
+ #endif
+ 
+-void sigexc_call_app_handler(int linux_signum, struct linux_siginfo* info, struct linux_ucontext* ctxt)
++static void sigexc_enter_app_handler(int linux_signum, struct linux_siginfo* info, struct linux_ucontext* ctxt)
+ {
+ 	const linux_sigset_t mask = sigexc_app_handler_mask(linux_signum, ctxt);
+ 
+@@ -534,6 +536,15 @@
+ 	LINUX_SYSCALL(__NR_rt_sigprocmask, 2 /* LINUX_SIG_SETMASK */, &mask, NULL, sizeof(linux_sigset_t));
+ 	handler_linux_to_bsd(linux_signum, info, ctxt);
+ }
++
++// Every way into a handler of the application passes here. The handler is no part of the cancellation point it
++// interrupted, and it may leave that point for good with siglongjmp.
++void sigexc_call_app_handler(int linux_signum, struct linux_siginfo* info, struct linux_ucontext* ctxt)
++{
++	const bool cancel_region = darling_cancel_region_suspend();
++	sigexc_enter_app_handler(linux_signum, info, ctxt);
++	darling_cancel_region_resume(cancel_region);
++}
+ // END_SIGEXC_APP_HANDLER
+ 
+ // START_SIGEXC_FAULT_LINE
+@@ -761,6 +772,9 @@
+ 	// Every process catches the stop of a tracee, whose number the loop of darling_sigexc_self() does not reach. A stop
+ 	// held across the exec arrives right here, and the server may suspend threads on account of it
+ 	sigexc_host_install(SIGNAL_TRACEE_STOP, (linux_sig_handler*) sigexc_handler);
++	// The wake of pthread_cancel. With SA_RESTART like the others: a call outside a cancellation point goes on, and
++	// inside one the self-wake armed by the handler ends the sleep of the restarted call
++	sigexc_host_install(SIGNAL_CANCEL, (linux_sig_handler*) sigexc_handler);
+ 
+ #ifdef VARIANT_DYLD
+ 	bool started_suspended;
+@@ -1034,6 +1048,10 @@
+ 
+ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_ucontext* ctxt)
+ {
++	// outside a cancellation point the wake of a cancel disturbs nothing: the next point asks the server itself
++	if (linux_signum == SIGNAL_CANCEL && !darling_cancel_region_is_open())
++		return;
++
+ 	struct sigexc_interrupt interrupt;
+ 	int status = sigexc_interrupt_enter(&interrupt, linux_signum, ctxt,
+ 		(uint64_t)(uintptr_t)__builtin_frame_address(0));
+@@ -1051,6 +1069,22 @@
+ 	if (linux_signum == SIGNAL_TRACEE_STOP)
+ 		sigexc_ptrace_begin();
+ 
++	/* START_SIGEXC_CANCEL */
++	if (linux_signum == SIGNAL_CANCEL) {
++		// interrupt_enter has ended the wait in the server, if the thread was in one
++		const bool pending = sys_pthread_cancel_arrived();
++		status = sigexc_interrupt_exit(&interrupt);
++		if (status != 0) {
++			sigexc_note("dserver_rpc_interrupt_exit", status);
++		}
++		if (pending) {
++			// the last act: every call made after it would eat the wake
++			darling_cancel_region_interrupted();
++		}
++		return;
++	}
++	/* END_SIGEXC_CANCEL */
++
+ 	sigexc_fault_note(linux_signum, info, ctxt);
+ 	kern_printf("sigexc_handler(%d, %p, %p)\n", linux_signum, info, ctxt);
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/pthread_canceled.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/pthread_canceled.c
+@@ -24,12 +24,44 @@
+ 
+ long sys_pthread_canceled(int action)
+ {
+-	if (action == 0 && (!uses_threads() || !__atomic_load_n(&cancel_marked, __ATOMIC_ACQUIRE)))
++	/* XNU names only 1 (enable) and 2 (disable); every other program value is the default take-mark (0).
++	 * Actions 3 to 5 are internal to the cancellation points and reached only through the functions below. */
++	int server_action = (action == 1 || action == 2) ? action : 0;
++
++	if (server_action == 0 && (!uses_threads() || !__atomic_load_n(&cancel_marked, __ATOMIC_ACQUIRE)))
+ 		return -EINVAL;
+ 
+-	int ret = dserver_rpc_pthread_canceled(action);
++	int ret = dserver_rpc_pthread_canceled(server_action);
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);
+ 
+ 	return ret;
+ }
++
++/* START_CANCEL_PENDING */
++// The same no-mark fast path, then a peek (XNU __pthread_testcancel / server action 3): it reports a pending,
++// enabled cancel without consuming the mark, so the single take stays in libpthread's exit path and a second
++// query there still sees the mark instead of EINVAL.
++bool sys_pthread_cancel_pending(void)
++{
++	if (!uses_threads() || !__atomic_load_n(&cancel_marked, __ATOMIC_ACQUIRE))
++		return false;
++
++	return dserver_rpc_pthread_canceled(3) == 0;
++}
++/* END_CANCEL_PENDING */
++
++/* START_CANCEL_ARRIVED */
++bool sys_pthread_cancel_arrived(void)
++{
++	if (!uses_threads() || !__atomic_load_n(&cancel_marked, __ATOMIC_ACQUIRE))
++		return false;
++
++	return dserver_rpc_pthread_canceled(4) == 0;
++}
++
++void sys_pthread_cancel_left(void)
++{
++	dserver_rpc_pthread_canceled(5);
++}
++/* END_CANCEL_ARRIVED */
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvwait.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvwait.c
+@@ -4,6 +4,7 @@
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/common/simple.h>
+ #include <darling/emulation/conversion/duct_errno.h>
++#include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+ 
+ #include <darlingserver/rpc.h>
+ 
+@@ -11,6 +12,12 @@
+ 		uint32_t flags, int64_t sec, uint32_t nsec)
+ {
+ 	uint32_t retval;
++	/* START_CVWAIT_CANCEL_POINT */
++	// no test on the way in: the server makes the one XNU makes inside psynch_cvwait, which ends the wait and still
++	// drops the mutex
++	__attribute__((cleanup(darling_cancel_region_leave))) struct darling_cancel_region region;
++	darling_cancel_region_enter(&region);
++	/* END_CVWAIT_CANCEL_POINT */
+ 	int ret = dserver_rpc_psynch_cvwait(cv, cvlsgen, cvugen, mutex, mugen, flags, sec, nsec, &retval);
+ 
+ 	if (ret < 0) {
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wait.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wait.c
+@@ -9,6 +9,7 @@
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/conversion/duct_errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++#include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+ /* START_ULOCK_RET_PROBE_INC */
+ // Diagnostic only (lens-17): raw-return logging on the unfair-lock front.
+ // No behaviour change.
+@@ -34,6 +35,17 @@
+ 	// __simple_sprintf(dbg, "ulock_wait on %p for %d ns", addr, timeout / 1000);
+ 	// lkm_call(0x1028, dbg);
+ 
++	/* START_ULOCK_CANCEL_POINT */
++	// XNU makes this wait a cancellation point on request: pthread_join asks for it
++	__attribute__((cleanup(darling_cancel_region_leave))) struct darling_cancel_region region = { 0 };
++	if (operation & XNU_ULF_WAIT_CANCEL_POINT)
++	{
++		darling_cancel_region_enter(&region);
++		if (sys_pthread_cancel_pending())
++			return no_errno ? ulock_noerrno_encode(-EINTR) : -EINTR;
++	}
++	/* END_ULOCK_CANCEL_POINT */
++
+ 	if (timeout > 0)
+ 	{
+ 		ts.tv_sec = timeout / (1000*1000);
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c
+@@ -12,6 +12,7 @@
+ #include <mach/mach_init.h>
+ 
+ #include <darling/emulation/common/base.h>
++#include <darling/emulation/common/bsdthread/cancel_region.h>
+ #include <darling/emulation/xnu_syscall/mach/impl/mach_traps.h>
+ #include <darling/emulation/common/simple.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+@@ -51,13 +52,14 @@
+ // alone is issued again, with the time it has left.
+ 
+ // true if the wait of a call that began at `start` has just been ended by the server stopping
+-// the thread, with no signal of the guest since `start`
++// the thread, with no signal of the guest since `start` and no cancel of the cancellation point it is in
+ static bool cut_short_by_server(uint64_t start, uint64_t* last) {
+ 	uint64_t now = __darling_signal_counts();
+ 	bool cut = elfcalls_cut_short_by_server(start, *last, now);
+ 
+ 	*last = now;
+-	return cut;
++	// the wake signal of a cancel counts with the server's, but what it ends stays ended
++	return cut && !darling_cancel_region_is_interrupted();
+ }
+ 
+ static void time_left(uint64_t whole, uint64_t began, unsigned int* sec, clock_res_t* nsec) {
