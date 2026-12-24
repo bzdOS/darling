@@ -92,6 +92,7 @@ shm-residency-probe 60
 root-prefix-probe 60
 stub-verbose-probe 60
 kqueue-last-close-probe 60
+kqueue-close-cost-probe 30
 kqueue-changes-probe 60
 thread-suspend-wait-probe 120
 stopped-thread-signal-probe 90

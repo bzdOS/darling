@@ -863,6 +863,8 @@ xnu xnu-emulation-unix-address-echo.patch
 libkqueue libkqueue-vnode-keep.patch
 libkqueue libkqueue-proc-notrack.patch
 libkqueue libkqueue-epoll-unregistered.patch
+# close() of any file walked a table as long as the descriptor limit once the process had a kqueue
+libkqueue libkqueue-map-used-part.patch
 copyfile copyfile-drop-membership-shim.patch
 # a subview inserted again keeps the requested place
 cocotron cocotron-appkit-subview-reorder.patch

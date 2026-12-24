@@ -1,0 +1,58 @@
+diff --git a/src/common/map.c b/src/common/map.c
+--- a/src/common/map.c
++++ b/src/common/map.c
+@@ -18,6 +18,7 @@
+ 
+ struct map {
+     size_t len;
++    int used; /* no entry at this index or above it was ever set; it only grows */
+     void **data;
+ };
+ 
+@@ -51,12 +52,25 @@
+     return (dst);
+ }
+ 
++/* Before the entry is set, so a walk that starts afterwards reaches it */
++static void
++map_note_used(struct map *m, int idx)
++{
++    int used;
++
++    while ((used = *(volatile int *)&m->used) <= idx) {
++        if (atomic_cas(&m->used, used, idx + 1) == used)
++            break;
++    }
++}
++
+ int
+ map_insert(struct map *m, int idx, void *ptr)
+ {
+     if (slowpath(idx < 0 || idx >= (int)m->len))
+            return (-1);
+ 
++    map_note_used(m, idx);
+     if (atomic_ptr_cas(&(m->data[idx]), 0, ptr) == NULL) {
+         dbg_printf("inserted %p in location %d", ptr, idx);
+         return (0);
+@@ -91,6 +105,7 @@
+     if (slowpath(idx < 0 || idx >= (int)m->len))
+            return (-1);
+ 
++    map_note_used(m, idx);
+     tmp = atomic_ptr_cas(&(m->data[idx]), oldp, newp);
+     if (tmp == oldp) {
+         dbg_printf("replaced value %p in location %d with value %p",
+@@ -115,8 +130,10 @@
+ void
+ map_foreach(struct map *m, void(*cb)(int, void*, void*), void* private)
+ {
+-    int i;
+-    for (i = 0; i < (int)m->len; i++) {
++    /* The map has room for every descriptor the process may ever open, and close() walks it: only the part
++     * that was in use is looked at */
++    int i, used = *(volatile int *)&m->used;
++    for (i = 0; i < used; i++) {
+         if (m->data[i])
+             cb(i, m->data[i], private);
+     }
