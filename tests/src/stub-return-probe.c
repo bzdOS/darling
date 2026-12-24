@@ -1,7 +1,8 @@
 /* stub-return-probe: a stubbed function must leave a defined result for the type it returns.
  * The return registers and the result buffer are filled with a known pattern before each call, so a stub that leaves
- * them alone is seen. A symbol the installed image does not have is listed as absent. One verdict line:
- * PROBE-OK checked=N absent=M, or PROBE-FAIL bad=K checked=N absent=M (the bad ones are printed above it). */
+ * them alone is seen. Every image of the list is part of the guest, so a symbol or an image that is not there
+ * fails the probe. One verdict line: PROBE-OK checked=N absent=0, or PROBE-FAIL bad=K checked=N absent=M (the bad
+ * and the absent ones are printed above it). */
 #include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -161,10 +162,10 @@ int main(void)
 {
     functions();
     messages();
-    if (bad)
+    if (bad || absent)
         printf("PROBE-FAIL bad=%d checked=%d absent=%d\n", bad, checked, absent);
     else
         printf("PROBE-OK checked=%d absent=%d\n", checked, absent);
     fflush(stdout);
-    return bad != 0;
+    return bad || absent;
 }
