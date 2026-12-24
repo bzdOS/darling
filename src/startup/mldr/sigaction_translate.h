@@ -29,9 +29,7 @@
  *     to that translation unit, so it cannot be called from here. Rather
  *     than un-`static` it (an edit to an existing file), this file keeps
  *     its OWN private copy — see sigaction_translate.c's
- *     `sat_linux_signo_to_freebsd()`. Same pattern already used in this
- *     tree for `freebsd_raw_syscall()` -> `psp_raw_syscall()` in
- *     process_spawn.c (see that file's near-identical header comment).
+ *     `sat_linux_signo_to_freebsd()`.
  *     **Risk**: two independently-maintained copies of the same signal
  *     table can drift. Keep them in sync by hand until someone hoists a
  *     shared, non-static version into a common header.

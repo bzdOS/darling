@@ -112,7 +112,6 @@ add_executable(mldr
   \${SRC}/startup/mldr/freebsd_syscall_trap.c
   \${SRC}/startup/mldr/guest_copy.c
   \${SRC}/startup/mldr/crash_dump.c
-  \${SRC}/startup/mldr/process_spawn.c
   \${SRC}/startup/mldr/sigaction_translate.c
   \${SRC}/startup/mldr/linux_siginfo.c
   \${SRC}/startup/mldr/linux_ucontext.c
