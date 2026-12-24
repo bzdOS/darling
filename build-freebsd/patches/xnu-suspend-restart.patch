@@ -1,0 +1,188 @@
+diff -ruN a/darling/src/libsystem_kernel/emulation/include/other/mach/lkm.h b/darling/src/libsystem_kernel/emulation/include/other/mach/lkm.h
+--- a/darling/src/libsystem_kernel/emulation/include/other/mach/lkm.h	2026-12-23 07:51:05.000000000 +0300
++++ b/darling/src/libsystem_kernel/emulation/include/other/mach/lkm.h	2026-12-23 08:03:22.071291025 +0300
+@@ -2,6 +2,7 @@
+ #define _LKM_H
+ 
+ #include <os/tsd.h>
++#include <stdint.h>
+ 
+ #define DARLING_MACH_API_BASE		0x1000
+ enum { NR_get_api_version = DARLING_MACH_API_BASE,
+@@ -95,4 +96,7 @@
+ int lkm_call_raw(int call_nr, void* arg); // w/o errno translation
+ int mach_driver_get_fd(void);
+ 
++// signals delivered to the calling thread, for elfcalls_cut_short_by_server()
++uint64_t __darling_signal_counts(void);
++
+ #endif // _LKM_H
+diff -ruN a/darling/src/libsystem_kernel/emulation/src/other/mach/lkm.c b/darling/src/libsystem_kernel/emulation/src/other/mach/lkm.c
+--- a/darling/src/libsystem_kernel/emulation/src/other/mach/lkm.c	2026-12-23 07:51:05.000000000 +0300
++++ b/darling/src/libsystem_kernel/emulation/src/other/mach/lkm.c	2026-12-23 08:10:44.914848380 +0300
+@@ -155,6 +155,11 @@
+ 	return _elfcalls;
+ };
+ 
++uint64_t __darling_signal_counts(void) {
++	// no counts before the loader's table is known: nothing is then retried
++	return _elfcalls != NULL ? _elfcalls->signal_counts() : 0;
++}
++
+ VISIBLE
+ uint64_t mach_absolute_time(void)
+ {
+diff -ruN a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c	2026-12-23 07:51:05.000000000 +0300
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c	2026-12-23 08:03:22.077653567 +0300
+@@ -2,6 +2,10 @@
+ #include <mach/mach_traps.h>
+ #include <mach/vm_statistics.h>
+ #include <mach/kern_return.h>
++#include <mach/clock_types.h>
++#include <mach/mach_time.h>
++#include <stdbool.h>
++#include <elfcalls.h>
+ #include <sys/mman.h>
+ #include <fcntl.h>
+ #include <unistd.h>
+@@ -13,6 +17,7 @@
+ #include <darling/emulation/common/simple.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/conversion/duct_errno.h>
++#include <darling/emulation/other/mach/lkm.h>
+ 
+ #include <darlingserver/rpc.h>
+ 
+@@ -37,6 +42,30 @@
+ 	return fallback;
+ }
+ 
++/* START_SERVER_STOP_RETRY */
++// The server stops a thread (thread_suspend, reading its registers) with a signal, on which it
++// ends the thread's wait; XNU leaves the wait of a thread it stops alone. A wait ended for that
++// alone is issued again, with the time it has left.
++
++// true if the wait of a call that began at `start` has just been ended by the server stopping
++// the thread, with no signal of the guest since `start`
++static bool cut_short_by_server(uint64_t start, uint64_t* last) {
++	uint64_t now = __darling_signal_counts();
++	bool cut = elfcalls_cut_short_by_server(start, *last, now);
++
++	*last = now;
++	return cut;
++}
++
++static void time_left(uint64_t whole, uint64_t began, unsigned int* sec, clock_res_t* nsec) {
++	uint64_t spent = mach_absolute_time() - began; // nanoseconds here
++	uint64_t left = spent < whole ? whole - spent : 0;
++
++	*sec = left / NSEC_PER_SEC;
++	*nsec = left % NSEC_PER_SEC;
++}
++/* END_SERVER_STOP_RETRY */
++
+ 
+ mach_port_name_t mach_reply_port_impl(void)
+ {
+@@ -92,6 +121,11 @@
+ 				mach_msg_size_t rcv_limit)
+ {
+ 	int code;
++	const bool timed = (option & (MACH_SEND_TIMEOUT | MACH_RCV_TIMEOUT)) != 0;
++	const mach_msg_timeout_t whole_timeout = timeout;
++	const uint64_t began = timed ? mach_absolute_time() : 0;
++	const uint64_t counts = __darling_signal_counts();
++	uint64_t last_counts = counts;
+ 
+ retry:
+ 	code = dserver_rpc_mach_msg_overwrite(msg, option, send_size, rcv_size, rcv_name, timeout, notify, rcv_msg);
+@@ -115,6 +149,20 @@
+ 		return mach_trap_transport_failed("mach_msg_overwrite", code, KERN_FAILURE);
+ 	}
+ 
++	// whatever MACH_SEND_INTERRUPT and MACH_RCV_INTERRUPT ask: a stop is not an interrupt
++	if ((code == MACH_SEND_INTERRUPTED || code == MACH_RCV_INTERRUPTED) &&
++			cut_short_by_server(counts, &last_counts)) {
++		if (code == MACH_RCV_INTERRUPTED) {
++			option &= ~MACH_SEND_MSG; // sent already
++		}
++		if (timed) {
++			uint64_t spent = (mach_absolute_time() - began) / NSEC_PER_MSEC;
++
++			timeout = spent < whole_timeout ? whole_timeout - spent : 0;
++		}
++		goto retry;
++	}
++
+ 	return code;
+ }
+ 
+@@ -153,7 +201,13 @@
+ kern_return_t semaphore_wait_trap_impl(
+ 				mach_port_name_t wait_name)
+ {
+-	int code = dserver_rpc_semaphore_wait(wait_name);
++	const uint64_t counts = __darling_signal_counts();
++	uint64_t last_counts = counts;
++	int code;
++
++	do {
++		code = dserver_rpc_semaphore_wait(wait_name);
++	} while (code == KERN_ABORTED && cut_short_by_server(counts, &last_counts));
+ 
+ 	if (code < 0) {
+ 		if (code == -LINUX_EINTR) {
+@@ -169,8 +223,15 @@
+ 				mach_port_name_t wait_name,
+ 				mach_port_name_t signal_name)
+ {
++	const uint64_t counts = __darling_signal_counts();
++	uint64_t last_counts = counts;
+ 	int code = dserver_rpc_semaphore_wait_signal(wait_name, signal_name);
+ 
++	while (code == KERN_ABORTED && cut_short_by_server(counts, &last_counts)) {
++		// the signal half is done: only the wait is issued again
++		code = dserver_rpc_semaphore_wait(wait_name);
++	}
++
+ 	if (code < 0) {
+ 		if (code == -LINUX_EINTR) {
+ 			return KERN_ABORTED;
+@@ -186,8 +247,17 @@
+ 				unsigned int sec,
+ 				clock_res_t nsec)
+ {
++	const uint64_t whole = (uint64_t)sec * NSEC_PER_SEC + nsec;
++	const uint64_t began = mach_absolute_time();
++	const uint64_t counts = __darling_signal_counts();
++	uint64_t last_counts = counts;
+ 	int code = dserver_rpc_semaphore_timedwait(wait_name, sec, nsec);
+ 
++	while (code == KERN_ABORTED && cut_short_by_server(counts, &last_counts)) {
++		time_left(whole, began, &sec, &nsec);
++		code = dserver_rpc_semaphore_timedwait(wait_name, sec, nsec);
++	}
++
+ 	if (code < 0) {
+ 		if (code == -LINUX_EINTR) {
+ 			return KERN_ABORTED;
+@@ -204,8 +274,18 @@
+ 				unsigned int sec,
+ 				clock_res_t nsec)
+ {
++	const uint64_t whole = (uint64_t)sec * NSEC_PER_SEC + nsec;
++	const uint64_t began = mach_absolute_time();
++	const uint64_t counts = __darling_signal_counts();
++	uint64_t last_counts = counts;
+ 	int code = dserver_rpc_semaphore_timedwait_signal(wait_name, signal_name, sec, nsec);
+ 
++	while (code == KERN_ABORTED && cut_short_by_server(counts, &last_counts)) {
++		// the signal half is done: only the wait is issued again
++		time_left(whole, began, &sec, &nsec);
++		code = dserver_rpc_semaphore_timedwait(wait_name, sec, nsec);
++	}
++
+ 	if (code < 0) {
+ 		if (code == -LINUX_EINTR) {
+ 			return KERN_ABORTED;

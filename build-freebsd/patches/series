@@ -618,3 +618,7 @@ xnu xnu-emulation-iflist-host.patch
 # (zeroes if it never had one), so the objc runtime freed method caches still in use. Stop the thread first, as XNU does.
 # Applies after darlingserver-s2c-held-result.patch.
 darlingserver darlingserver-thread-state-stop.patch
+# xnu-suspend-restart.patch: every suspend or register read of a thread ended its wait in the server, so mach_msg and
+# semaphore waits returned MACH_RCV_INTERRUPTED or KERN_ABORTED where XNU leaves the wait alone.
+# Needs the loader of the same change (struct elf_calls signal_counts).
+xnu xnu-suspend-restart.patch
