@@ -4,7 +4,8 @@
  * PURPOSE: a Mach named memory entry mapped with vm_map() reports the pages that are in memory, to
  *   mach_vm_region(TOP_INFO) and to mincore(); madvise() takes the Darwin advice values that release memory and refuses
  *   the ones it cannot honour; mincore() takes any address and a range with a hole; vm_allocate() at a fixed address
- *   without VM_FLAGS_OVERWRITE takes it only while it is free, in this task and in another one.
+ *   without VM_FLAGS_OVERWRITE takes it only while it is free, in this task and in another one; a shared vm_remap() to a
+ *   fixed address arrives at that address or is refused.
  * INTERFACE: sh build-freebsd/guest-probe.sh shm-residency-probe 60
  *   PROBE-OK shm-residency: <N> cases
  *   PROBE-FAIL shm-residency: <case> ... (every case has its own SHMR line above)
@@ -236,6 +237,40 @@ static void fixed_in_child(void)
 }
 /* END_FIXED_ALLOCATE */
 
+/* START_FIXED_REMAP: pages remapped to share them arrive at the fixed address asked for, or not at all */
+static void fixed_remap(void)
+{
+	const mach_vm_size_t page = getpagesize();
+	mach_vm_address_t source = 0, target = 0, at;
+	vm_prot_t current = 0, maximum = 0;
+	kern_return_t kr;
+	int ok;
+
+	ok = mach_vm_allocate(mach_task_self(), &source, page, VM_FLAGS_ANYWHERE) == KERN_SUCCESS &&
+		mach_vm_allocate(mach_task_self(), &target, page, VM_FLAGS_ANYWHERE) == KERN_SUCCESS;
+	check("remap-setup", ok, ok, 1);
+	if (!ok)
+		return;
+	*(volatile char *)(uintptr_t)source = 7;
+	*(volatile char *)(uintptr_t)target = 5;
+
+	at = target;
+	kr = mach_vm_remap(mach_task_self(), &at, page, 0, VM_FLAGS_FIXED, mach_task_self(), source, FALSE, &current,
+		&maximum, VM_INHERIT_SHARE);
+	check("remap-used-refused", kr == KERN_NO_SPACE, kr, KERN_NO_SPACE);
+	check("remap-used-kept", *(volatile char *)(uintptr_t)target == 5, *(volatile char *)(uintptr_t)target, 5);
+
+	at = target;
+	kr = mach_vm_remap(mach_task_self(), &at, page, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), source,
+		FALSE, &current, &maximum, VM_INHERIT_SHARE);
+	check("remap-overwrite", kr == KERN_SUCCESS && at == target, kr == KERN_SUCCESS ? at != target : kr, 0);
+	*(volatile char *)(uintptr_t)source = 9;
+	check("remap-shared", *(volatile char *)(uintptr_t)target == 9, *(volatile char *)(uintptr_t)target, 9);
+	mach_vm_deallocate(mach_task_self(), source, page);
+	mach_vm_deallocate(mach_task_self(), target, page);
+}
+/* END_FIXED_REMAP */
+
 int main(void)
 {
 	alarm(40);
@@ -244,6 +279,7 @@ int main(void)
 	mincore_range();
 	fixed_in_self();
 	fixed_in_child();
+	fixed_remap();
 	if (failed[0] != '\0') {
 		printf("PROBE-FAIL shm-residency:%s\n", failed);
 		return 1;

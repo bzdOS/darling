@@ -31,11 +31,12 @@ static double (*media_time)(void);
 static int failed, total;
 static id delegate;
 /* what the delegate and the completion block have heard since start() */
-static int starts, stops, finished_stops, blocks, sequence, last_stop, last_block;
+static int starts, stops, finished_stops, blocks, sequence, last_start, last_stop, last_block;
 
 static void did_start(id self, SEL cmd, id animation)
 {
 	starts++;
+	last_start = ++sequence;
 }
 
 static void did_stop(id self, SEL cmd, id animation, signed char finished)
@@ -87,7 +88,7 @@ static void pump(double seconds)
 static void start(void)
 {
 	pump(0.2);
-	starts = stops = finished_stops = blocks = sequence = last_stop = last_block = 0;
+	starts = stops = finished_stops = blocks = sequence = last_start = last_stop = last_block = 0;
 }
 
 static id string(const char *text) { return string_create(0, text, 0x08000100 /* kCFStringEncodingUTF8 */); }
@@ -205,6 +206,14 @@ static void layer_cases(void)
 
 	start();
 	add(layer, animation_of(30), "a");
+	pump(0.2);
+	add(layer, animation_of(30), "a");
+	pump(0.3);
+	res("layer-replaces", starts == 2 && stops == 1 && finished_stops == 0 && last_stop < last_start);
+	remove_animation(layer, "a");
+
+	start();
+	add(layer, animation_of(30), "a");
 	add(layer, animation_of(30), "b");
 	pump(0.2);
 	SEND(void)(layer, S("removeAllAnimations"));
@@ -315,7 +324,8 @@ static void window_cases(void)
 	pump(0.2);
 	set_alpha_animated(1.0);
 	pump(0.3);
-	res("animator-replaces", starts == 2 && stops == 1 && finished_stops == 0);
+	// the stop of the replaced animation is heard before the start of the one that replaces it
+	res("animator-replaces", starts == 2 && stops == 1 && finished_stops == 0 && last_stop < last_start);
 	SEND(void, id)(window, S("setAnimations:"), SEND(id)(C("NSDictionary"), S("dictionary")));
 
 	start();
