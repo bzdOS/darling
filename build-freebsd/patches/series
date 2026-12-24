@@ -1022,3 +1022,6 @@ darlingserver darlingserver-psynch-errors.patch
 darlingserver darlingserver-audit-token.patch
 # chown, extended chmod, chmod of a link and F_FULLFSYNC do their work and return its result
 xnu xnu-file-calls-true.patch
+# cocotron-wayland-connection-lost.patch: an application that loses the compositor says why and ends, instead of waiting for
+# events that cannot come
+cocotron cocotron-wayland-connection-lost.patch

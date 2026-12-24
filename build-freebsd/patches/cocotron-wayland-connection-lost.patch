@@ -1,0 +1,75 @@
+--- a/AppKit/Wayland.backend/WaylandDisplay.m
++++ b/AppKit/Wayland.backend/WaylandDisplay.m
+@@ -45,6 +45,7 @@
+ #import <stdio.h>
+ #import <stdlib.h>
+ #import <string.h>
++#import <unistd.h>
+ 
+ /* evdev mouse button codes. Deliberately hand-copied rather than
+  * `#include <linux/input-event-codes.h>` — this tree targets FreeBSD,
+@@ -60,6 +61,7 @@
+ 
+ @interface WaylandDisplay ()
+ - (void) _applyCursor;
++- (void) _connectionLost __attribute__((noreturn));
+ /* START_WAYLAND_RUNLOOP */
+ - (BOOL) _attachToRunLoop;
+ - (void) _addToRunLoopMode: (NSString *) mode;
+@@ -1084,13 +1086,35 @@
+     return result;
+ }
+ 
++/* START_WAYLAND_CONNECTION_LOST */
++/* An error of the connection is final: every later read fails at once, and the socket stays readable for ever. An
++ * application ends when it loses the window server, and so does this one, without its exit handlers: they would talk to
++ * the display that is gone. */
++- (void) _connectionLost {
++    const struct wl_interface *interface = NULL;
++    uint32_t object = 0;
++    int error = wl_display_get_error(_display);
++    uint32_t code = wl_display_get_protocol_error(_display, &interface, &object);
++
++    if (interface != NULL)
++        NSLog(@"WaylandDisplay: protocol error %u on %s@%u (errno %d), terminating", code, interface->name, object,
++              error);
++    else
++        NSLog(@"WaylandDisplay: connection to the compositor lost (errno %d), terminating", error);
++    _exit(1);
++}
++/* END_WAYLAND_CONNECTION_LOST */
++
+ - (void) queueReleasesOfBuffer: (struct wl_buffer *) buffer {
+     wl_proxy_set_queue((struct wl_proxy *) buffer, _bufferQueue);
+ }
+ 
+ - (void) takeBufferReleases {
+     /* what was read for the other listeners no longer shows on the socket: the run loop has to be told */
+-    if ([self _readEvents] > 0)
++    int result = [self _readEvents];
++    if (result < 0)
++        [self _connectionLost];
++    if (result > 0)
+         [self wakeEventLoop];
+ }
+ /* END_WAYLAND_BUFFER_RELEASE */
+@@ -1102,17 +1126,14 @@
+     int result = [self _readEvents];
+     if (result >= 0)
+         result = wl_display_dispatch_pending(_display);
++    if (result < 0)
++        [self _connectionLost];
+     /* the listeners only record, and a caller may be a timer, which does not end the event wait */
+     if (result > 0)
+         [self wakeEventLoop];
+     if (wl_display_flush(_display) < 0 && errno != EAGAIN) {
+         NSLog(@"WaylandDisplay: wl_display_flush failed: %s", strerror(errno));
+     }
+-    /* a broken connection stays readable for ever */
+-    if (result < 0 && _waylandSocket != NULL) {
+-        CFSocketInvalidate(_waylandSocket);
+-        [self wakeEventLoop];
+-    }
+     /* END_WAYLAND_RUNLOOP */
+ }
+ 
