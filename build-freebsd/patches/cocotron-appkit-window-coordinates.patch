@@ -1,0 +1,310 @@
+--- a/AppKit/NSResponder.m
++++ b/AppKit/NSResponder.m
+@@ -30,6 +30,7 @@
+ 
+ // NSView, NSWindow and NSApplication keep a menu in a variable of their own.
+ static char responderMenuKey;
++static char responderTouchBarKey;
+ 
+ @implementation NSResponder
+ 
+@@ -73,6 +74,27 @@
+ - (void) setMenu: (NSMenu *) menu {
+     objc_setAssociatedObject(self, &responderMenuKey, menu,
+                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++}
++
++// No machine here has the bar. What a program sets is kept and given back, and
++// a responder which makes its own is asked once.
++- (NSTouchBar *) touchBar {
++    NSTouchBar *touchBar =
++            objc_getAssociatedObject(self, &responderTouchBarKey);
++
++    if (touchBar == nil && (touchBar = [self makeTouchBar]) != nil)
++        [self setTouchBar: touchBar];
++
++    return touchBar;
++}
++
++- (void) setTouchBar: (NSTouchBar *) touchBar {
++    objc_setAssociatedObject(self, &responderTouchBarKey, touchBar,
++                             OBJC_ASSOCIATION_RETAIN);
++}
++
++- (NSTouchBar *) makeTouchBar {
++    return nil;
+ }
+ 
+ - validRequestorForSendType: (NSString *) sendType
+--- a/AppKit/NSScreen.m
++++ b/AppKit/NSScreen.m
+@@ -68,6 +68,34 @@
+     return 1.0;
+ }
+ 
++// Every backend draws one pixel for a point. This is the only place which says
++// so: windows and views ask their screen.
++- (CGFloat) backingScaleFactor {
++    return 1.0;
++}
++
++- (NSRect) convertRectToBacking: (NSRect) rect {
++    CGFloat scale = [self backingScaleFactor];
++
++    return NSMakeRect(rect.origin.x * scale, rect.origin.y * scale,
++                      rect.size.width * scale, rect.size.height * scale);
++}
++
++- (NSRect) convertRectFromBacking: (NSRect) rect {
++    CGFloat scale = [self backingScaleFactor];
++
++    return NSMakeRect(rect.origin.x / scale, rect.origin.y / scale,
++                      rect.size.width / scale, rect.size.height / scale);
++}
++
++- (NSRect) backingAlignedRect: (NSRect) rect
++                      options: (NSAlignmentOptions) options
++{
++    rect = NSIntegralRectWithOptions([self convertRectToBacking: rect],
++                                     options);
++    return [self convertRectFromBacking: rect];
++}
++
+ - (id) description {
+     return [NSString stringWithFormat: @"< %@ - frame %@, visible %@ >",
+                                        [super description],
+--- a/AppKit/NSView.m
++++ b/AppKit/NSView.m
+@@ -3674,6 +3674,83 @@
+     return aRect;
+ }
+ 
++// How many pixels one point of this view takes along each axis: the scale of
++// the bounds against the window, times the scale of the window.
++- (NSSize) _pixelsPerPoint {
++    CGAffineTransform toWindow = [self transformToWindow];
++    CGFloat scale = (_window != nil) ? [_window backingScaleFactor] : 1.0;
++
++    return NSMakeSize(hypot(toWindow.a, toWindow.b) * scale,
++                      hypot(toWindow.c, toWindow.d) * scale);
++}
++
++- (NSSize) convertSizeToBacking: (NSSize) size {
++    NSSize pixels = [self _pixelsPerPoint];
++
++    return NSMakeSize(size.width * pixels.width, size.height * pixels.height);
++}
++
++- (NSSize) convertSizeFromBacking: (NSSize) size {
++    NSSize pixels = [self _pixelsPerPoint];
++
++    // bounds without a size have no scale to divide by
++    return NSMakeSize(
++            pixels.width != 0.0 ? size.width / pixels.width : 0.0,
++            pixels.height != 0.0 ? size.height / pixels.height : 0.0);
++}
++
++- (NSPoint) convertPointToBacking: (NSPoint) point {
++    NSSize size = [self convertSizeToBacking: NSMakeSize(point.x, point.y)];
++
++    return NSMakePoint(size.width, size.height);
++}
++
++- (NSPoint) convertPointFromBacking: (NSPoint) point {
++    NSSize size = [self convertSizeFromBacking: NSMakeSize(point.x, point.y)];
++
++    return NSMakePoint(size.width, size.height);
++}
++
++- (NSRect) convertRectToBacking: (NSRect) rect {
++    rect.origin = [self convertPointToBacking: rect.origin];
++    rect.size = [self convertSizeToBacking: rect.size];
++    return rect;
++}
++
++- (NSRect) convertRectFromBacking: (NSRect) rect {
++    rect.origin = [self convertPointFromBacking: rect.origin];
++    rect.size = [self convertSizeFromBacking: rect.size];
++    return rect;
++}
++
++// The pixels are those of the window, and a view may begin between two of them.
++- (NSRect) backingAlignedRect: (NSRect) rect
++                      options: (NSAlignmentOptions) options
++{
++    if (_window == nil) {
++        rect = NSIntegralRectWithOptions([self convertRectToBacking: rect],
++                                         options);
++        return [self convertRectFromBacking: rect];
++    }
++
++    if ([self transformToWindow].d < 0) {
++        // the lower edge of a flipped view is the upper one in the window
++        const NSAlignmentOptions minY =
++                NSAlignMinYInward | NSAlignMinYOutward | NSAlignMinYNearest;
++        const NSAlignmentOptions maxY =
++                NSAlignMaxYInward | NSAlignMaxYOutward | NSAlignMaxYNearest;
++
++        options = (options & ~(minY | maxY)) | ((options & minY) << 2) |
++                  ((options & maxY) >> 2);
++        // and a half goes to the same side of the screen as before
++        options ^= NSAlignRectFlipped;
++    }
++
++    rect = [self convertRect: rect toView: nil];
++    rect = [_window backingAlignedRect: rect options: options];
++    return [self convertRect: rect fromView: nil];
++}
++
+ - (void) showDefinitionForAttributedString: (NSAttributedString *) string
+                                    atPoint: (NSPoint) origin
+ {
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -1611,6 +1611,71 @@
+     return point;
+ }
+ 
++- (NSRect) convertRectToScreen: (NSRect) rect {
++    rect.origin = [self convertBaseToScreen: rect.origin];
++    return rect;
++}
++
++- (NSRect) convertRectFromScreen: (NSRect) rect {
++    rect.origin = [self convertScreenToBase: rect.origin];
++    return rect;
++}
++
++- (NSPoint) convertPointToScreen: (NSPoint) point {
++    return [self convertBaseToScreen: point];
++}
++
++- (NSPoint) convertPointFromScreen: (NSPoint) point {
++    return [self convertScreenToBase: point];
++}
++
++// A window which is on no screen is drawn for the main one.
++- (NSScreen *) _backingScreen {
++    NSScreen *screen = [self screen];
++
++    return (screen != nil) ? screen : [NSScreen mainScreen];
++}
++
++- (CGFloat) backingScaleFactor {
++    NSScreen *screen = [self _backingScreen];
++
++    return (screen != nil) ? [screen backingScaleFactor] : 1.0;
++}
++
++- (NSRect) convertRectToBacking: (NSRect) rect {
++    CGFloat scale = [self backingScaleFactor];
++
++    return NSMakeRect(rect.origin.x * scale, rect.origin.y * scale,
++                      rect.size.width * scale, rect.size.height * scale);
++}
++
++- (NSRect) convertRectFromBacking: (NSRect) rect {
++    CGFloat scale = [self backingScaleFactor];
++
++    return NSMakeRect(rect.origin.x / scale, rect.origin.y / scale,
++                      rect.size.width / scale, rect.size.height / scale);
++}
++
++- (NSPoint) convertPointToBacking: (NSPoint) point {
++    CGFloat scale = [self backingScaleFactor];
++
++    return NSMakePoint(point.x * scale, point.y * scale);
++}
++
++- (NSPoint) convertPointFromBacking: (NSPoint) point {
++    CGFloat scale = [self backingScaleFactor];
++
++    return NSMakePoint(point.x / scale, point.y / scale);
++}
++
++- (NSRect) backingAlignedRect: (NSRect) rect
++                      options: (NSAlignmentOptions) options
++{
++    rect = NSIntegralRectWithOptions([self convertRectToBacking: rect],
++                                     options);
++    return [self convertRectFromBacking: rect];
++}
++
+ - (NSRect) frameRectForContentRect: (NSRect) contentRect {
+     // hasMainMenu is an instance method so we can't just use the class method
+     //  frameRectForContentRect:styleMask:
+--- a/AppKit/include/AppKit/NSResponder.h
++++ b/AppKit/include/AppKit/NSResponder.h
+@@ -20,7 +20,7 @@
+ #import <AppKit/NSEvent.h>
+ #import <Foundation/Foundation.h>
+ 
+-@class NSMenu, NSUndoManager;
++@class NSMenu, NSTouchBar, NSUndoManager;
+ 
+ @interface NSResponder : NSObject <NSCoding> {
+     id _nextResponder;
+@@ -33,6 +33,9 @@
+ 
+ - (void) setNextResponder: (NSResponder *) responder;
+ - (void) setMenu: (NSMenu *) menu;
++
++@property(strong) NSTouchBar *touchBar;
++- (NSTouchBar *) makeTouchBar;
+ 
+ - validRequestorForSendType: (NSString *) sendType
+                  returnType: (NSString *) returnType;
+--- a/AppKit/include/AppKit/NSScreen.h
++++ b/AppKit/include/AppKit/NSScreen.h
+@@ -47,6 +47,12 @@
+ 
+ - (CGFloat) userSpaceScaleFactor;
+ 
++@property(readonly) CGFloat backingScaleFactor;
++- (NSRect) convertRectToBacking: (NSRect) rect;
++- (NSRect) convertRectFromBacking: (NSRect) rect;
++- (NSRect) backingAlignedRect: (NSRect) rect
++                      options: (NSAlignmentOptions) options;
++
+ @end
+ 
+ @interface NSScreen (Darling)
+--- a/AppKit/include/AppKit/NSView.h
++++ b/AppKit/include/AppKit/NSView.h
+@@ -452,6 +452,15 @@
+ - (NSRect) convertRectFromBase: (NSRect) aRect;
+ - (NSRect) convertRectToBase: (NSRect) aRect;
+ 
++- (NSPoint) convertPointToBacking: (NSPoint) point;
++- (NSPoint) convertPointFromBacking: (NSPoint) point;
++- (NSSize) convertSizeToBacking: (NSSize) size;
++- (NSSize) convertSizeFromBacking: (NSSize) size;
++- (NSRect) convertRectToBacking: (NSRect) rect;
++- (NSRect) convertRectFromBacking: (NSRect) rect;
++- (NSRect) backingAlignedRect: (NSRect) rect
++                      options: (NSAlignmentOptions) options;
++
+ - (void) showDefinitionForAttributedString: (NSAttributedString *) string
+                                    atPoint: (NSPoint) origin;
+ // Blocks aren't supported by the compiler yet.
+--- a/AppKit/include/AppKit/NSWindow.h
++++ b/AppKit/include/AppKit/NSWindow.h
+@@ -467,6 +467,18 @@
+ 
+ - (NSPoint) convertBaseToScreen: (NSPoint) point;
+ - (NSPoint) convertScreenToBase: (NSPoint) point;
++- (NSRect) convertRectToScreen: (NSRect) rect;
++- (NSRect) convertRectFromScreen: (NSRect) rect;
++- (NSPoint) convertPointToScreen: (NSPoint) point;
++- (NSPoint) convertPointFromScreen: (NSPoint) point;
++
++@property(readonly) CGFloat backingScaleFactor;
++- (NSRect) convertRectToBacking: (NSRect) rect;
++- (NSRect) convertRectFromBacking: (NSRect) rect;
++- (NSPoint) convertPointToBacking: (NSPoint) point;
++- (NSPoint) convertPointFromBacking: (NSPoint) point;
++- (NSRect) backingAlignedRect: (NSRect) rect
++                      options: (NSAlignmentOptions) options;
+ 
+ - (NSRect) frameRectForContentRect: (NSRect) rect;
+ - (NSRect) contentRectForFrameRect: (NSRect) rect;

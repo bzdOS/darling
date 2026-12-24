@@ -992,3 +992,6 @@ darlingserver darlingserver-fileport-no-trace.patch
 # foundation-integral-rect-with-options.patch: NSIntegralRectWithOptions, which was declared and not defined.
 # Checked by window-coordinates-probe.
 foundation foundation-integral-rect-with-options.patch
+# cocotron-appkit-window-coordinates.patch: view, window and screen convert points, rectangles and pixels into each other,
+# with the scale known to NSScreen alone; a responder keeps its touch bar. Checked by window-coordinates-probe.
+cocotron cocotron-appkit-window-coordinates.patch
