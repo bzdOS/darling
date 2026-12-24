@@ -652,3 +652,5 @@ darlingserver darlingserver-region-named-shm.patch
 # cocotron-wayland-window-remap.patch: a window ordered out and in again broke the Wayland connection.
 # Applies after cocotron-window-context-surface-release.patch.
 cocotron cocotron-wayland-window-remap.patch
+# cocotron-layer-walk-snapshot.patch: delegates changed the layer and view lists while they were walked.
+cocotron cocotron-layer-walk-snapshot.patch

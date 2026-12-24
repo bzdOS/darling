@@ -1,0 +1,80 @@
+diff --git a/AppKit/NSView.m b/AppKit/NSView.m
+--- a/AppKit/NSView.m
++++ b/AppKit/NSView.m
+@@ -2088,7 +2088,8 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+ - (void) _syncLayerGeometry {
+     configureLayerGeometry(self);
+ 
+-    for (NSView *child in _subviews)
++    // over a copy: see -[CALayer sublayers]
++    for (NSView *child in [[_subviews copy] autorelease])
+         [child _syncLayerGeometry];
+ }
+ 
+@@ -2108,18 +2109,22 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+         setThreadValue(&ownWritesKey, own);
+         [_layer _setDisplayObserver: self];
+ 
+-        if ([_layer respondsToSelector: @selector
++        // kept: a delegate drawing into the tree can give the view another layer
++        CALayer *layer = [[_layer retain] autorelease];
++
++        if ([layer respondsToSelector: @selector
+                     (_renderContentsInContext:flipped:)]) {
+             CGContextSaveGState(context);
+             CGContextSetCTM(context, [self transformToWindow]);
+             CGContextClipToRect(context, [self visibleRect]);
+-            [_layer _renderContentsInContext: context flipped: [self isFlipped]];
++            [layer _renderContentsInContext: context flipped: [self isFlipped]];
+             CGContextRestoreGState(context);
+         }
+         return;
+     }
+ 
+-    for (NSView *child in _subviews)
++    // over a copy: the same delegates can add and remove views
++    for (NSView *child in [[_subviews copy] autorelease])
+         [child _compositeLayerTreesInContext: context];
+ }
+ 
+diff --git a/QuartzCore/CALayer.m b/QuartzCore/CALayer.m
+--- a/QuartzCore/CALayer.m
++++ b/QuartzCore/CALayer.m
+@@ -376,9 +376,14 @@ static void *repeatedDraw(void) {
+     return _superlayer;
+ }
+ 
++// START_CALAYER_SUBLAYER_SNAPSHOT
++// Delegates and actions run while the tree is walked, and they change it. So every walk that can
++// reach them goes over a copy, which also keeps the children alive until the walk ends. The copy of
++// an immutable array is the array itself.
+ - (NSArray *) sublayers {
+-    return _sublayers;
++    return [[_sublayers copy] autorelease];
+ }
++// END_CALAYER_SUBLAYER_SNAPSHOT
+ 
+ // START_CALAYER_SUBLAYER_LIST
+ - (void) setSublayers: (NSArray *) sublayers {
+@@ -465,9 +470,11 @@ static void *repeatedDraw(void) {
+ 
+     _bounds = value;
+ 
++    // START_CALAYER_AUTORESIZE_WALK
+     if (delta.width != 0 || delta.height != 0)
+-        for (CALayer *child in _sublayers)
++        for (CALayer *child in [self sublayers])
+             [child _resizeWithSuperlayerSizeDelta: delta];
++    // END_CALAYER_AUTORESIZE_WALK
+ 
+     [self _didChange];
+ }
+@@ -1048,7 +1055,7 @@ static void autoresizeSpan(CGFloat *origin, CGFloat *size, CGFloat delta,
+         traceLayer(self, context, before, background, alpha);
+     // END_CALAYER_FRAME_TRACE
+ 
+-    for (CALayer *child in _sublayers) {
++    for (CALayer *child in [self sublayers]) {
+         CGContextSaveGState(context);
+         [child _applyGeometryInContext: context superlayer: self];
+         [child _renderInContext: context
