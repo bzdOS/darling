@@ -6,7 +6,8 @@ buffer in rdi and reads that: both get garbage. The return types of stubbed func
 this check refuses the tree when
   1. the table cannot be read;
   2. a row disagrees with the header it names, or that header no longer declares the function, or its return type is
-     one this check does not know;
+     one this check does not know; an api row disagrees with its own type column, or with a declaration that a
+     framework header of the tree has after all;
   3. a python script under this directory writes a stub body of its own instead of taking it from stub_data_rules,
      or a stub generator emits C stubs without checking the type;
   4. a hand written C definition of a double or struct returning function is declared with another kind of type;
@@ -34,7 +35,10 @@ MEM = {"CGRect": 32, "NSRect": 32, "NSEdgeInsets": 32, "CMTime": 24, "CMTimeRang
        "CGAffineTransform": 48, "CATransform3D": 128}
 INTEGER = {"int", "char", "short", "long", "unsigned", "signed", "bool", "Boolean", "BOOL", "UInt8", "UInt16",
            "UInt32", "UInt64", "SInt16", "SInt32", "SInt64", "OSStatus", "OSErr", "CGError", "CGLError", "DAReturn",
-           "CFIndex", "CFTypeID", "CTFontSymbolicTraits", "FSEventStreamEventId", "AudioComponent"}
+           "CFIndex", "CFTypeID", "CTFontSymbolicTraits", "FSEventStreamEventId", "AudioComponent", "CVReturn",
+           "CGDirectDisplayID", "IOSurfaceID", "OSType"}
+# where the declaration of an api row is looked for
+API_HEADERS = ("src/frameworks/**/*.h", "src/external/cocotron/**/*.h")
 
 # generators of function stubs; each must take the body (or at least the type) from the shared rules
 GENERATORS = ("gen-cg-supl.py", "rebuild-stub-data.py", "build-extras-objc-classes.py", "gen-iokit-stubs.py")
@@ -127,9 +131,9 @@ def class_of_type(words, stars):
     return None
 
 
-def declarations(text, name):
-    """return classes of every declaration of the function in a header text"""
-    text, found = clean(text), []
+def declared(text, name):
+    """(class, type, line, parameters) of every declaration of the function in a cleaned header text"""
+    found = []
     for m in re.finditer(r"(?<![\w])%s(?=\s*\()" % re.escape(name), text):
         k = max(text.rfind(c, 0, m.start()) for c in ";{}")
         seg = text[k + 1:m.start()]
@@ -137,8 +141,15 @@ def declarations(text, name):
             continue
         words, stars = return_type(seg)
         if words or stars:
-            found.append((class_of_type(words, stars), " ".join(words) + "*" * stars))
+            start = text.index("(", m.end())
+            found.append((class_of_type(words, stars), " ".join(words) + "*" * stars,
+                          text.count("\n", 0, m.start()) + 1, text[start + 1:after_group(text, start) - 1].strip()))
     return found
+
+
+def declarations(text, name):
+    """return classes of every declaration of the function in a header text"""
+    return [d[:2] for d in declared(clean(text), name)]
 
 
 def check_rows(rows, read_header):
@@ -162,6 +173,38 @@ def check_rows(rows, read_header):
             elif got != cls:
                 bad.append("table: %s: class %s, but %s returns %s (%s)" % (sym, cls, path, spelled, got))
     return bad
+
+
+# START_API_ROWS: a row without a header of its own is held to its type column, and to a declaration if one turns up
+def check_api_rows(rows, headers):
+    """rows as in check_rows; headers: (path, text) pairs"""
+    bad, api = [], {}
+    for sym, cls, ctype, evidence in rows:
+        if evidence != "api":
+            continue
+        api[sym[1:]] = cls
+        fits = cls in ("int", "data") if ctype == "-" else class_of_type(*return_type(ctype)) == cls
+        if not fits:
+            bad.append("table: %s: class %s does not follow from the type %s" % (sym, cls, ctype))
+    word, names = re.compile(r"[A-Za-z_]\w*"), set(api)
+    for path, text in headers:
+        here = names.intersection(word.findall(text))
+        if not here:
+            continue
+        text = clean(text)
+        for name in sorted(here):
+            for got, spelled, line, parameters in declared(text, name):
+                # "void* name(void)" is what a placeholder header says of every function: it proves nothing
+                if spelled == "void*" and parameters in ("", "void"):
+                    continue
+                if got is None:
+                    bad.append("table: _%s: %s:%d returns %s, a type this check does not know"
+                               % (name, path, line, spelled))
+                elif got != api[name]:
+                    bad.append("table: _%s: class %s, but %s:%d returns %s (%s)"
+                               % (name, api[name], path, line, spelled, got))
+    return bad
+# END_API_ROWS
 
 
 def without_prose(text):
@@ -258,6 +301,13 @@ def run(root, sdk):
         return ["table: %s" % e], 0
     rows = [tuple(l.split("\t")) for l in text.splitlines() if l.strip() and not l.startswith("#")]
     bad = check_rows(rows, lambda p: read(os.path.join(root if p.startswith("src/") else sdk, p)))
+    headers = []
+    for pattern in API_HEADERS:
+        paths = sorted(glob.glob(os.path.join(root, pattern), recursive=True))
+        if not paths:
+            bad.append("table: nothing matches %s under %s" % (pattern, root))
+        headers += paths
+    bad += check_api_rows(rows, ((os.path.relpath(p, root), read(p) or "") for p in headers))
     for g in GENERATORS:
         t = read(os.path.join(HERE, g))
         bad += check_generator(g, t) if t is not None else ["generator: %s cannot be read" % g]
@@ -284,6 +334,7 @@ def selftest():
     hdr = lambda _p: header
     stret_bad = '"_ext_fwd_handler_stret:\\n"\n"    movq %rdi, %rax\\n"\n"    ret\\n");\n'
     stret_good = '"_ext_fwd_handler_stret:\\n"\n"    call _ext_fwd_zero_stret\\n"\n"    ret\\n");\n'
+    api = lambda name, cls, ctype, text=header: check_api_rows([("_" + name, cls, ctype, "api")], [("h.h", text)])
     cases = [
         ("double typed int", check_rows(row("Seconds", "int"), hdr), True),
         ("double typed fp", check_rows(row("Seconds", "fp"), hdr), False),
@@ -306,6 +357,13 @@ def selftest():
         ("unlisted script body", check_generator("g", 'w("    xorl %eax, %eax\\n    ret\\n")', listed=False), True),
         ("unlisted script clean", check_generator("g", "x = 1", listed=False), False),
         ("docstring only", check_generator("g", '"""xorl %eax, %eax; ret"""\nx = 1', listed=False), False),
+        ("api class of its type", api("Absent", "mem:32", "CGRect"), False),
+        ("api class not of its type", api("Absent", "mem:24", "CGRect"), True),
+        ("api struct without a type", api("Absent", "mem:32", "-"), True),
+        ("api integer without a type", api("Absent", "int", "-"), False),
+        ("api against a declaration", api("Seconds", "int", "-"), True),
+        ("api with its declaration", api("Seconds", "fp", "double"), False),
+        ("api under a placeholder", api("Seconds", "fp", "double", "void* Seconds(void);\n"), False),
     ]
     failed = [name for name, result, wanted in cases if bool(result) != wanted]
     for name in failed:
