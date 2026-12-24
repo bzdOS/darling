@@ -80,6 +80,8 @@ stage_images() {
 configure() {
 	[ -x "$SRC/build-host-tools/ld64/x86_64-apple-darwin20-ld" ] ||
 		fail "no ld64 under $SRC/build-host-tools: cmake would take another linker"
+	[ -x "$SRC/build-host-tools/build-mig" ] ||
+		fail "no build-mig under $SRC/build-host-tools: cmake would leave out the rule for the Mach stubs"
 	_cache="$BUILD/CMakeCache.txt"
 	if [ -f "$_cache" ]; then
 		_home=$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$_cache")
@@ -97,6 +99,7 @@ configure() {
 # Contract: every file of $SRC that the build of image $3 read is under a source of its row. A source the
 # row does not name would never make the image stale. What was read comes from ninja ($1=ninja, $2 the
 # target) or from the compiler depfiles of a make tree ($1=depfiles, $2 its directory). $4 is the list of the row.
+# A host tool of the list that wrote a part of the image counts as its submodules.
 covered() {
 	python3 - "$SRC" "$BUILD" "${4:-$LIST}" "$1" "$2" "$3" <<'PY'
 import os
@@ -144,6 +147,9 @@ rows = [line.split("|", 2) for line in open(listfile) if not line.startswith("#"
 names = next((srcs.split() for images, srcs, _ in rows if image in images.split()), None)
 if names is None:
     sys.exit("BUILD-FAIL guest-images: no row for %s" % image)
+# host tools of the list, by path: the submodules they are built from
+tools = {image[len("src:"):]: [s for s in srcs.split() if s.startswith("submodule:")]
+         for images, srcs, _ in rows for image in images.split() if image.startswith("src:")}
 prefixes, files = [], set()
 for name in names:
     if name.startswith("submodule:"):
@@ -164,6 +170,9 @@ for path in read:
     if not os.path.isfile(real) or real.startswith(bd + os.sep) or not real.startswith(src + os.sep):
         continue
     rel = real[len(src) + 1:]
+    for name in tools.get(rel, ()):
+        if name not in names:
+            missing.setdefault(name, rel)
     # build-host-tools: compiler-side tools of the host, not sources of the branch
     if rel.startswith("build-host-tools/") or rel in files or rel.startswith(tuple(prefixes)):
         continue

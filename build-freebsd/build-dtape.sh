@@ -4,7 +4,7 @@
 #   sh build-freebsd/build-dtape.sh 2>&1 | tee /tmp/dtape-build.log
 #
 # Steps:
-#   1. Build mig (Mach Interface Generator) from bootstrap_cmds
+#   1. Build mig (Mach Interface Generator) from bootstrap_cmds (build-mig.sh)
 #   2. Generate MIG stubs matching CMakeLists.txt add_library() exactly
 #   3. Compile all duct-tape source files, report errors per file
 #
@@ -26,104 +26,17 @@ DRPC="${DARLING_BUILD_DIR:?set DARLING_BUILD_DIR (darling.toml [env])}/dserver/g
 python3 "${DS}/scripts/generate-rpc-wrappers.py" "${DRPC}/include/darlingserver/rpc.h" \
   "${DRPC}/internal-include/darlingserver/rpc.internal.h" "${DRPC}/src/rpc.c" '"../include/darlingserver/rpc.h"' || exit 1
 DT=${DS}/duct-tape
-BOOT=${ROOT}/external/bootstrap_cmds
 COMPAT=${ROOT}/startup/compat-includes
 BUILD="${DARLING_BUILD_DIR:?set DARLING_BUILD_DIR (darling.toml [env])}/dtape"
 
 mkdir -p "${BUILD}"
 
-MIGBUILD=${BUILD}/mig-build
-MIGSCRIPT=${MIGBUILD}/build-mig
 DTBUILD=${BUILD}/dtape-build
 
 # ─── Step 1: Build mig ────────────────────────────────────────────────────────
-# Build migcom manually (not via cmake) to avoid dangling macOS SDK symlinks
-# in bootstrap_cmds/darling/include/. Use duct-tape xnu/osfmk for <mach/...>.
+# The generator of the guest images, not one of its own: the two write the two ends of the same messages.
 echo "=== Step 1: Building mig ==="
-mkdir -p "${MIGBUILD}" && cd "${MIGBUILD}"
-
-MIGCOMSRC="${BOOT}/migcom.tproj"
-DARLING_SRC="${BOOT}/darling/src"
-# Host-build shim headers (mig_version.h), tracked in build-freebsd/mig-includes
-MACH_INC="${SCRIPT_DIR}/build-freebsd/mig-includes"
-
-MIGDEFS="-Du_int=unsigned -D__int64_t=int64_t -D__int32_t=int32_t \
-  -D__uint32_t=uint32_t \
-  -D__uint16_t=uint16_t -D__uint64_t=uint64_t \
-  -D_BSD_I386__TYPES_H_ \
-  -DDARLING -DDARLING_FREEBSD \
-  -DMIG_VERSION_UNUSED"
-
-# Create fake arch/_types.h so duct-tape's mach/i386/vm_types.h is satisfied.
-# migcom only needs the types at parse time; we just need the include to work.
-mkdir -p "${MIGBUILD}/i386"
-cat > "${MIGBUILD}/i386/_types.h" << 'EOFH'
-#pragma once
-/* Minimal Apple arch/_types.h stub for migcom host build on FreeBSD */
-#include <stdint.h>
-typedef unsigned int      __darwin_natural_t;
-typedef int               __darwin_ct_rune_t;
-typedef unsigned char     __darwin_uint8_t;
-typedef unsigned short    __darwin_uint16_t;
-typedef unsigned int      __darwin_uint32_t;
-typedef unsigned long long __darwin_uint64_t;
-typedef signed char       __darwin_int8_t;
-typedef short             __darwin_int16_t;
-typedef int               __darwin_int32_t;
-typedef long long         __darwin_int64_t;
-typedef long              __darwin_ssize_t;
-typedef unsigned long     __darwin_size_t;
-EOFH
-mkdir -p "${MIGBUILD}/arm"
-cp "${MIGBUILD}/i386/_types.h" "${MIGBUILD}/arm/_types.h"
-
-MIGCFLAGS="-std=c99 -Wno-dangling-else -Wno-implicit-function-declaration \
-  -include ${MACH_INC}/mig_version.h \
-  -I${MIGCOMSRC} -I${MACH_INC} -I${MIGBUILD} -I${DT}/xnu/osfmk -I${DT}/xnu/libkern -I${DT}/xnu/EXTERNAL_HEADERS -idirafter ${DT}/xnu/bsd ${MIGDEFS}"
-
-# Run bison on parser.y
-bison -d -o "${MIGBUILD}/parser.c" "${MIGCOMSRC}/parser.y"
-# Run flex on lexxer.l
-flex -o "${MIGBUILD}/lexer.c" "${MIGCOMSRC}/lexxer.l"
-
-# Compile migcom (handler.c and xtracemig.c excluded — cmake had handler.c commented out)
-clang ${MIGCFLAGS} -c "${MIGCOMSRC}/error.c"     -o "${MIGBUILD}/error.o"
-clang ${MIGCFLAGS} -c "${MIGCOMSRC}/global.c"    -o "${MIGBUILD}/global.o"
-clang ${MIGCFLAGS} -c "${MIGCOMSRC}/header.c"    -o "${MIGBUILD}/header.o"
-clang ${MIGCFLAGS} -c "${MIGCOMSRC}/mig.c"       -o "${MIGBUILD}/mig.o"
-clang ${MIGCFLAGS} -c "${MIGCOMSRC}/routine.c"   -o "${MIGBUILD}/routine.o"
-clang ${MIGCFLAGS} -c "${MIGCOMSRC}/server.c"    -o "${MIGBUILD}/server.o"
-clang ${MIGCFLAGS} -c "${MIGCOMSRC}/statement.c" -o "${MIGBUILD}/statement.o"
-clang ${MIGCFLAGS} -c "${MIGCOMSRC}/string.c"    -o "${MIGBUILD}/string.o"
-clang ${MIGCFLAGS} -c "${MIGCOMSRC}/type.c"      -o "${MIGBUILD}/type.o"
-clang ${MIGCFLAGS} -c "${MIGCOMSRC}/user.c"      -o "${MIGBUILD}/user.o"
-clang ${MIGCFLAGS} -c "${MIGCOMSRC}/utils.c"     -o "${MIGBUILD}/utils.o"
-clang ${MIGCFLAGS} -c "${DARLING_SRC}/xtracemig.c" -o "${MIGBUILD}/xtracemig.o"
-clang ${MIGCFLAGS} -c "${MIGBUILD}/parser.c"     -o "${MIGBUILD}/parser.o"
-clang ${MIGCFLAGS} -c "${MIGBUILD}/lexer.c"      -o "${MIGBUILD}/lexer.o"
-
-# Link migcom
-clang -o "${MIGBUILD}/migcom" \
-  "${MIGBUILD}/error.o" "${MIGBUILD}/global.o" "${MIGBUILD}/header.o" \
-  "${MIGBUILD}/mig.o" "${MIGBUILD}/routine.o" "${MIGBUILD}/server.o" \
-  "${MIGBUILD}/statement.o" "${MIGBUILD}/string.o" "${MIGBUILD}/type.o" \
-  "${MIGBUILD}/user.o" "${MIGBUILD}/utils.o" \
-  "${MIGBUILD}/xtracemig.o" \
-  "${MIGBUILD}/parser.o" "${MIGBUILD}/lexer.o"
-
-echo "migcom: built"
-
-# Generate build-mig shell wrapper (what cmake's migexe target would produce)
-# build-mig wraps migcom: adds CC and correct invocation
-awk -v "migcc=clang" \
-    -v "migcom=${MIGBUILD}/migcom" \
-    -f "${BOOT}/darling/src/mig.awk" \
-    "${MIGCOMSRC}/mig.sh" > "${MIGSCRIPT}"
-# FreeBSD: bash is at /usr/local/bin/bash, not /bin/bash
-sed -i '' 's|#!/bin/bash|#!/usr/local/bin/bash|' "${MIGSCRIPT}"
-chmod 0755 "${MIGSCRIPT}"
-echo "mig wrapper: ${MIGSCRIPT}"
-ls -la "${MIGSCRIPT}" || { echo "ERROR: mig script not built"; exit 1; }
+DARLING_SRC_DIR="${ROOT%/src}" sh "${SCRIPT_DIR}/build-freebsd/build-mig.sh"
 
 # ─── Step 2: Generate MIG stubs ───────────────────────────────────────────────
 echo ""
@@ -134,7 +47,7 @@ DEVD="${DTBUILD}/xnu/osfmk/device"
 UNDD="${DTBUILD}/xnu/osfmk/UserNotification"
 mkdir -p "${MACHD}" "${DEVD}" "${UNDD}"
 
-MIGCOM="${MIGBUILD}/migcom"
+MIGCOM="${ROOT%/src}/build-host-tools/migcom/migcom"
 # Include paths for clang -E preprocessing of .defs files
 # KERNEL_USER/KERNEL_SERVER needed so multiline subsystem{#if KERNEL_USER...#endif} works
 CPP_MIGFLAGS="-I${DT}/defines -I${DT}/xnu/osfmk -I${DT}/xnu/bsd -I${DT}/xnu -I${DT}/xnu/EXTERNAL_HEADERS \

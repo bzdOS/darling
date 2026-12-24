@@ -112,15 +112,12 @@ add_subdirectory(startup)
 
 include_directories(${CMAKE_SOURCE_DIR}/basic-headers)
 
-# Host tools built separately — prebuilt binaries used instead
-# Host tools are built separately — prebuilt binaries in build-host-tools are used
-# instead (bootstrap_cmds is intentionally not part of the CMake graph on this port).
+# Host tools are built apart from this graph, into build-host-tools (guest-image-list.txt names their build scripts).
 # libsystem_kernel/libsyscall's mig() (cmake/mig.cmake) runs ${CMAKE_BINARY_DIR}/build-mig
-# to generate MIG sources (.defs -> .c/.h); that wrapper uses the port's prebuilt
-# migcom (build-host-tools/migcom/migcom, a runnable FreeBSD ELF). Stage
-# the prebuilt build-mig into the CMake build dir and expose migcom/migexe targets so
-# add_dependencies(system_kernel migcom/migexe) and the mig() custom commands resolve
-# without building bootstrap_cmds here.
+# to generate MIG sources (.defs -> .c/.h); that wrapper runs build-host-tools/migcom/migcom,
+# which build-freebsd/build-mig.sh builds from bootstrap_cmds. Stage the wrapper into the
+# CMake build dir and expose migcom/migexe targets so add_dependencies(system_kernel migcom/migexe)
+# and the mig() custom commands resolve without building bootstrap_cmds here.
 get_filename_component(_PORT_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 set(_PORT_BUILD_MIG "${_PORT_ROOT}/build-host-tools/build-mig")
 if(EXISTS "${_PORT_BUILD_MIG}" AND NOT TARGET migexe)
@@ -128,7 +125,7 @@ if(EXISTS "${_PORT_BUILD_MIG}" AND NOT TARGET migexe)
 		COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_PORT_BUILD_MIG}" "${CMAKE_BINARY_DIR}/build-mig"
 		COMMAND chmod +x "${CMAKE_BINARY_DIR}/build-mig"
 		DEPENDS "${_PORT_BUILD_MIG}"
-		COMMENT "Staging prebuilt port build-mig -> ${CMAKE_BINARY_DIR}/build-mig"
+		COMMENT "Staging build-mig -> ${CMAKE_BINARY_DIR}/build-mig"
 		VERBATIM)
 	add_custom_target(migexe DEPENDS ${CMAKE_BINARY_DIR}/build-mig)
 	add_custom_target(migcom DEPENDS ${CMAKE_BINARY_DIR}/build-mig)

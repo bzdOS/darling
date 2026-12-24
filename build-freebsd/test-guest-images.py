@@ -50,6 +50,10 @@ FAKE_CC = r"""#!/bin/sh
 echo cc >>"$FAKE/compiles"
 { echo '#!/bin/sh'; sed 's/^/# /' "$3"; } >"$2"
 """
+# llvm-objdump --macho --lazy-bind <image>: a stand-in image is not a file it can read, its table is $FAKE/lazy-bind
+FAKE_OBJDUMP = """#!/bin/sh
+[ ! -f "$FAKE/lazy-bind" ] || cat "$FAKE/lazy-bind"
+"""
 FAKE_CMAKE = """#!/bin/sh
 [ "$1" != . ] || exit 0
 while [ $# -gt 0 ]; do case "$1" in -S) s=$2; shift ;; -B) b=$2; shift ;; esac; shift; done
@@ -99,6 +103,8 @@ class GuestImages(unittest.TestCase):
         self.put(self.src + "/src/libsimple/a.c", "one\n")
         self.put(self.src + "/src/other/x.h", "x\n")
         self.put(self.src + "/build-host-tools/ld64/x86_64-apple-darwin20-ld", "", 0o755)
+        self.put(self.src + "/build-host-tools/build-mig", "", 0o755)
+        self.put(self.top + "/bin/llvm-objdump", FAKE_OBJDUMP, 0o755)
         self.put(self.top + "/bin/ninja", FAKE_NINJA, 0o755)
         self.put(self.top + "/bin/cmake", FAKE_CMAKE, 0o755)
         self.put(self.top + "/bin/cc", FAKE_CC, 0o755)
@@ -252,6 +258,12 @@ class GuestImages(unittest.TestCase):
         self.put(self.src + "/src/libsimple/a.c", "\0__simple_dprintf\0___write_nocancel\0_write\0")
         self.run_guest("--rebuild")
 
+    def test_library_of_signal_handlers_with_lazy_binds_is_not_installed(self):
+        self.put(self.od + "/" + PLATFORM, "old platform\n")
+        self.put(self.top + "/lazy-bind", "Lazy bind table:\n__DATA __la_symbol_ptr 0x1000 0x0000 libSystem _write\n")
+        self.assertIn("libsystem_platform.dylib has 1 lazy bind entries", self.run_guest("--rebuild", rc=1))
+        self.assertEqual(self.get(self.od + "/" + PLATFORM), b"old platform\n")
+
     def test_changed_source_stops_the_check_until_rebuilt(self):
         self.run_guest("--rebuild")
         self.put(self.src + "/src/libsimple/a.c", "two\n")
@@ -322,6 +334,21 @@ class GuestImages(unittest.TestCase):
         self.assertIn("reads src/other/x.h, the row of %s names no source for it" % KERNEL, self.run_guest("--rebuild", rc=1))
         self.assertEqual(self.get(self.od + "/" + KERNEL), b"old kernel\n")
         self.run_guest("--check", rc=1)
+
+    def test_image_made_with_a_host_tool_names_the_submodules_of_the_tool(self):
+        tool = "build-host-tools/migcom/migcom"
+        row = "src:%s | submodule:bootstrap_cmds | :\n" % tool
+        self.put(self.src + "/" + tool, "", 0o755)
+        self.put(self.src + "/src/external/bootstrap_cmds/user.c", "one\n")
+        self.put(self.top + "/inputs", "%s/src/libsimple/a.c\n%s/%s\n" % (self.src, self.src, tool))
+        self.rows(row, KERNEL_ROW)
+        self.assertIn("reads %s, the row of %s names no source for it (submodule:bootstrap_cmds)" % (tool, KERNEL),
+                      self.run_guest("--rebuild", rc=1))
+        self.assertEqual(self.get(self.od + "/" + KERNEL), b"old kernel\n")
+        self.rows(row, KERNEL_ROW.replace(" | src/", " | submodule:bootstrap_cmds src/"))
+        self.run_guest("--rebuild")
+        self.put(self.src + "/src/external/bootstrap_cmds/user.c", "two\n")
+        self.assertIn("framework=libsystem_kernel.dylib", self.run_guest("--check", rc=1))
 
     def test_image_of_the_wrong_type_stays_out_of_the_overlay(self):
         self.rows(KERNEL_ROW, TREE_ROW)
@@ -436,44 +463,50 @@ class GuestImages(unittest.TestCase):
         self.put(self.bd + "/" + MLDR, "of somebody else\n", 0o755)
         self.assertRegex(self.run_guest("--check", rc=1), "framework=mldr installed=[0-9a-f]+ reason=md5-drift")
 
-    def test_change_of_the_loader_leaves_the_guest_images_of_this_tree_current(self):
+    def tree_of_all_images(self):
+        """The rows of this tree for the loader and every guest image, built. Returns the names of the guest images."""
         self.mldr_tree()
         self.checked_against("# rules one\n")   # the prebuilt dyld row, against the generator of this tree
         self.real_rows(("usr/", "build:"))
-
-        def stale():
-            out = self.run_guest("--provenance")
-            return sorted(re.findall(r"PROVENANCE \w+ image=(\S+) .* state=(?!current)", out))
-
         self.run_guest("--rebuild")
-        self.assertEqual(stale(), [])
+        self.assertEqual(self.stale(), [])
+        text = self.get(HERE + "/guest-image-list.txt").decode()
+        return {os.path.basename(image) for line in text.splitlines() if line.startswith("usr/")
+                for image in line.split("|")[0].split()}
+
+    def stale(self):
+        out = self.run_guest("--provenance")
+        return sorted(re.findall(r"PROVENANCE \w+ image=(\S+) .* state=(?!current)", out))
+
+    # An image of the list that does not follow the source is named here; a new row follows all of them.
+    def test_change_of_the_loader_leaves_the_guest_images_of_this_tree_current(self):
+        images = self.tree_of_all_images()
         self.put(self.src + "/src/startup/mldr/mldr.c", "mldr two\n")
-        self.assertEqual(stale(), ["mldr"])
+        self.assertEqual(self.stale(), ["mldr"])
         self.run_guest("--rebuild")
         # the other sources of elfcalls/ are the loader's alone, the headers there are compiled by both sides
         self.put(self.src + "/src/startup/mldr/elfcalls/threads.c", "two\n")
-        self.assertEqual(stale(), ["mldr"])
+        self.assertEqual(self.stale(), ["mldr"])
         self.run_guest("--rebuild")
-        guest = ["libSystem.B.dylib", "libsystem_asl.dylib", "libsystem_c.dylib", "libsystem_info.dylib",
-                 "libsystem_kernel.dylib", "libsystem_platform.dylib"]
-        both = guest + ["mldr"]
         self.put(self.src + "/src/startup/mldr/elfcalls/elfcalls.h", "two\n")
-        self.assertEqual(stale(), both)
+        self.assertEqual(self.stale(), sorted(images - {"dyld", "libsystem_m.dylib"} | {"mldr"}))
         self.run_guest("--rebuild")
         self.put(self.src + "/src/external/darlingserver/include/darlingserver/shared.h", "two\n")
-        self.assertEqual(stale(), both)
-        self.run_guest("--rebuild")
+        self.assertEqual(self.stale(), sorted(images - {"dyld"} | {"mldr"}))
+
+    def test_change_of_a_guest_library_of_this_tree_leaves_the_loader_current(self):
+        images = self.tree_of_all_images()
         self.put(self.src + "/src/external/Libinfo/lookup.subproj/two.c", "two\n")
-        self.assertEqual(stale(), ["libSystem.B.dylib", "libsystem_asl.dylib", "libsystem_c.dylib",
-                                   "libsystem_info.dylib"])
+        self.assertEqual(self.stale(), sorted(images - {"dyld", "libsystem_kernel.dylib", "libsystem_m.dylib",
+                                                        "libsystem_platform.dylib"}))
         self.run_guest("--rebuild")
         # the event queue is linked into the C library and the umbrella, the other images compile its headers:
         # rows name whole submodules, so all of them follow it, and the loader does not
         self.put(self.src + "/src/external/libkqueue/src/linux/kqchan.c", "two\n")
-        self.assertEqual(stale(), guest)
+        self.assertEqual(self.stale(), sorted(images - {"dyld"}))
         self.run_guest("--rebuild")
         self.put(self.src + "/src/startup/rtsig.c", "two\n")
-        self.assertEqual(stale(), guest)
+        self.assertEqual(self.stale(), sorted(images - {"dyld", "libsystem_m.dylib"}))
         # a guest build that starts to read the directory of the loader is refused, not left unseen
         header = self.src + "/src/startup/mldr/include/new.h"
         self.put(header, "new\n")
@@ -574,9 +607,11 @@ class GuestImages(unittest.TestCase):
         src = os.environ.get("DARLING_SRC_DIR") or os.path.dirname(HERE)
         text = self.get(HERE + "/guest-image-list.txt").decode()
         rows = [line.lstrip("#").split("|") for line in text.splitlines() if line.count("|") == 2]
-        self.assertEqual(sorted({i for r in rows for i in r[0].split() if i.startswith(("usr/", "build:", "src:"))}),
-                         ["build:./" + LAUNCHER, "build:" + MLDR, "src:build-host-tools/ld64/x86_64-apple-darwin20-ld",
-                          DYLD, UMBRELLA, ASL, LIBC, INFO, KERNEL, PLATFORM])
+        # a row of one of these may move, never go; the list may grow
+        self.assertLessEqual({"build:./" + LAUNCHER, "build:" + MLDR, "src:build-host-tools/build-mig",
+                              "src:build-host-tools/ld64/x86_64-apple-darwin20-ld", "src:build-host-tools/migcom/migcom",
+                              DYLD, UMBRELLA, ASL, LIBC, INFO, KERNEL, PLATFORM},
+                             {i for r in rows for i in r[0].split()})
         links = subprocess.run(["git", "-C", src, "ls-files", "-s", "src/external"],
                                capture_output=True, text=True, check=True).stdout
         for row in (r for r in rows if r[0].strip().startswith(("usr/", "build:", "src:"))):

@@ -77,6 +77,9 @@ function(mig defFileName)
 				touch ${CMAKE_CURRENT_BINARY_DIR}/${relativeName}${MIG_ARCH_SUFFIX}${MIG_XTRACE_SUFFIX}
 			DEPENDS
 				migexe migcom
+				# the targets only order the commands: a new generator makes the stubs of the old one stale
+				${MIG_EXECUTABLE}
+				${CMAKE_SOURCE_DIR}/build-host-tools/migcom/migcom
 		)
 
 		if (NOT TARGET ${bareName}_xtrace_mig AND NOT MIG_NO_XTRACE)
