@@ -909,3 +909,6 @@ xnu xnu-emulation-root-prefix.patch
 cocotron cocotron-appkit-window-size-limits.patch
 # xnu-emulation-stop-blocks-signals.patch: a thread stopped by thread_suspend ran the signal handlers of the application, and could not be stopped again from inside them. Checked by stopped-thread-signal-probe and interrupt-left-altstack-probe.
 xnu xnu-emulation-stop-blocks-signals.patch
+# xnu-emulation-workq-stack-top.patch: a workqueue thread which was used again kept the frames of its earlier uses, until
+# its stack was used up. Checked by guest-workqueue-stack-probe.
+xnu xnu-emulation-workq-stack-top.patch

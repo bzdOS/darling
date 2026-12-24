@@ -1,0 +1,94 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.c
+index 9189768..fc3679a 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.c
+@@ -175,6 +175,7 @@ void wqueue_entry_point_asm_jump(void* self, int thread_port, void* stackaddr,
+ 	register void* arg4 asm("rcx") = item;
+ 	register int   arg5 asm("r8d") = reuse;
+ 	register int   arg6 asm("r9d") = nevents;
++	register void* entry asm("rax") = wqueue_entry_point;
+ #elif __i386__
+ 	register void* arg1 asm("eax") = self;
+ 	register int   arg2 asm("ebx") = thread_port;
+@@ -189,41 +190,58 @@ void wqueue_entry_point_asm_jump(void* self, int thread_port, void* stackaddr,
+ 	register void* arg4 asm("x3") = item;
+ 	register int   arg5 asm("w4") = reuse;
+ 	register int   arg6 asm("w5") = nevents;
++	register void* entry asm("x16") = wqueue_entry_point;
+ #endif
+ 
++// START_WORKQ_THREAD_STACK_TOP
++	// XNU enters _start_wqthread with the stack pointer at the top of the stack, which is where the pthread structure
++	// begins, and with no frame below: for a new thread and for one which is used again (workq_thread_get_addrs and
++	// workq_set_register_state in libpthread/kern/kern_support.c). A reuse comes here from the call by which the thread
++	// went idle: entered at the stack pointer of that call, every reuse would leave the frames of the one before it,
++	// until the stack is used up. Nothing on the stack is read after the switch.
++
+ #if __x86_64__
+ 	__asm__ __volatile__ (
+-		// `_start_wqthread` does not expect the stack to be aligned (using the
+-		// call instruction will add the return address to the stack, causing
+-		// it to be aligned).
++		"movq %[self], %%rsp\n"
++		"andq $-16, %%rsp\n"
++		"xorl %%ebp, %%ebp\n"
+ 		"jmpq *%[wqueue_entry_point]\n"
+ 		::
+ 		// Arguments follow the usual x86_64 calling conventions.
+-		"r"(arg1),"r"(arg2),"r"(arg3),"r"(arg4),"r"(arg5),"r"(arg6),
+-		[wqueue_entry_point] "r"(wqueue_entry_point)
++		[self] "r"(arg1),"r"(arg2),"r"(arg3),"r"(arg4),"r"(arg5),"r"(arg6),
++		[wqueue_entry_point] "r"(entry)
+ 	);
+ #elif __i386__
+ 	__asm__ __volatile__ (
+-		// `_start_wqthread` does not expect the stack to be aligned.
+-		"jmpl *%[wqueue_entry_point]\n"
++		// the arguments take every other register, so the address goes through %ebp and the new stack
++		"movl %[wqueue_entry_point], %%ebp\n"
++		"movl %[self], %%esp\n"
++		"andl $-16, %%esp\n"
++		"pushl %%ebp\n"
++		"xorl %%ebp, %%ebp\n"
++		"ret\n"
+ 		::
+ 		// `_start_wqthread` does not follow the i386 calling conventions
+ 		// for arguments. Instead of storing the arguments into the stack,
+ 		// the arguments are stored in the registers.
+-		"r"(arg1),"r"(arg2),"r"(arg3),"r"(arg4),"r"(arg5),"r"(arg6),
++		[self] "r"(arg1),"r"(arg2),"r"(arg3),"r"(arg4),"r"(arg5),"r"(arg6),
+ 		[wqueue_entry_point] "rmi"(wqueue_entry_point)
+ 	);
+ #elif defined(__aarch64__) || defined(__arm64__)
+ 	__asm__ __volatile__ (
++		"and sp, %[self], #-16\n"
++		"mov x29, #0\n"
++		"mov x30, #0\n"
+ 		"br %[wqueue_entry_point]\n"
+ 		::
+-		"r"(arg1),"r"(arg2),"r"(arg3),"r"(arg4),"r"(arg5),"r"(arg6),
+-		[wqueue_entry_point] "r"(wqueue_entry_point)
++		[self] "r"(arg1),"r"(arg2),"r"(arg3),"r"(arg4),"r"(arg5),"r"(arg6),
++		[wqueue_entry_point] "r"(entry)
+ 	);
+ #else
+ 	#error "Missing assembly for architecture"
+ 	// wqueue_entry_point(self, thread_port, stackaddr, item, reuse, nevents);
+ #endif
++// END_WORKQ_THREAD_STACK_TOP
+ 
+ 	// _start_wqthread never returns
+ 	__builtin_unreachable();
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.c
+index 1ecce70..c9b10ed 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.c
+@@ -284,7 +284,7 @@ wakeup: // we actually want to go back into the thread to do work
+ 				wq_event_pending = me.event;
+ 
+ resume_thread: // we want the thread to resume, but it might be just to die
+-			// reset stack and call entry point again with WQ_FLAG_THREAD_REUSE
++			// call the entry point again with WQ_FLAG_THREAD_REUSE; the jump puts the stack pointer back to the top
+ 			thread_self = _pthread_getspecific_direct(_PTHREAD_TSD_SLOT_MACH_THREAD_SELF);
+ 			dthread = _pthread_getspecific_direct(_PTHREAD_TSD_SLOT_PTHREAD_SELF);
+ 
