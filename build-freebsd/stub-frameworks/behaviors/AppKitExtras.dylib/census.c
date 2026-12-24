@@ -1,17 +1,13 @@
-/* AppKitExtras behaviour: the NSWindow / NSScroller / NSView methods that this AppKit declares but implements as
+/* AppKitExtras behaviour: the NSWindow / NSScroller methods that this AppKit declares but implements as
  * NSUnimplementedMethod() (a log line, then a zero or nothing), replaced here with working answers.
  *   -[NSWindow isOnActiveSpace]                   YES (there are no Spaces: the window is always on the active one)
  *   -[NSWindow collectionBehavior] / -setCollectionBehavior:   the value is stored (associated object), default 0
  *   +[NSScroller preferredScrollerStyle]          NSScrollerStyleLegacy (0): classic always-visible scrollers
- *   -[NSView sortSubviewsUsingFunction:context:]  the subviews array is put in the order the function gives
- *                                                  (stable sort of the array's own sortedArrayUsingFunction:context:)
  * Installed with class_replaceMethod once AppKit is mapped (add-image retry as in alert.c). */
 #include "../objc-proto.h"
 #include <stddef.h>
 extern Class object_getClass(id obj);
 extern IMP class_replaceMethod(Class cls, SEL name, IMP imp, const char *types);
-extern void *class_getInstanceVariable(Class cls, const char *name);
-extern long ivar_getOffset(void *iv);
 extern void objc_setAssociatedObject(id object, const void *key, id value, unsigned long policy);
 extern id objc_getAssociatedObject(id object, const void *key);
 struct mach_header;
@@ -42,36 +38,15 @@ static void win_set_collection_behavior(id self, SEL cmd, unsigned long v)
 
 static long scroller_preferred_style(id self, SEL cmd) { (void)self; (void)cmd; return 0; /* NSScrollerStyleLegacy */ }
 
-static void view_sort_subviews(id self, SEL cmd, void *fn, void *ctx)
-{
-    id subs, sorted;
-    void *iv;
-    (void)cmd;
-    if (!fn)
-        return;
-    subs = MSG(id, id, SEL)(self, S("subviews"));
-    if (!subs)
-        return;
-    sorted = MSG(id, id, SEL, void *, void *)(subs, S("sortedArrayUsingFunction:context:"), fn, ctx);
-    iv = class_getInstanceVariable(object_getClass(self), "_subviews");
-    if (iv && sorted) {
-        id *slot = (id *)((char *)self + ivar_getOffset(iv));
-        if (*slot)
-            MSG(void, id, SEL, id)(*slot, S("setArray:"), sorted);
-    }
-    MSG(void, id, SEL, signed char)(self, S("setNeedsDisplay:"), 1);
-}
-
 static void try_add(void)
 {
-    Class w = objc_getClass("NSWindow"), s = objc_getClass("NSScroller"), v = objc_getClass("NSView");
-    if (done || !w || !s || !v)
+    Class w = objc_getClass("NSWindow"), s = objc_getClass("NSScroller");
+    if (done || !w || !s)
         return;
     class_replaceMethod(w, S("isOnActiveSpace"), (IMP)win_on_active_space, "c16@0:8");
     class_replaceMethod(w, S("collectionBehavior"), (IMP)win_collection_behavior, "Q16@0:8");
     class_replaceMethod(w, S("setCollectionBehavior:"), (IMP)win_set_collection_behavior, "v24@0:8Q16");
     class_replaceMethod(object_getClass((id)s), S("preferredScrollerStyle"), (IMP)scroller_preferred_style, "q16@0:8");
-    class_replaceMethod(v, S("sortSubviewsUsingFunction:context:"), (IMP)view_sort_subviews, "v32@0:8^?16^v24");
     done = 1;
 }
 
