@@ -595,3 +595,7 @@ xnu xnu-guest-altstack.patch
 # xnu-guest-thread-stack-free.patch: nothing called sigexc_thread_exit(), so the signal stack of the library stayed
 # mapped after its thread was gone, 52 KB for each thread. Applies after xnu-guest-altstack.patch.
 xnu xnu-guest-thread-stack-free.patch
+# xnu-guest-resethand.patch: sig_flags[] holds the flags the application passed, in the BSD numbering, and the handler
+# path tested the Linux bit of SA_RESETHAND, so sigaction() kept reporting a handler which was to be gone after one
+# delivery, and it kept running. Applies after xnu-guest-thread-stack-free.patch.
+xnu xnu-guest-resethand.patch

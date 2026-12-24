@@ -5,7 +5,9 @@
  * PURPOSE: the description of a signal is translated twice (host to loader, loader to guest library) and each step keeps
  *   only the fields it knows about. Cases: SIGCHLD of a child that exited and of one that a signal killed, SIGSEGV on an
  *   unmapped page, SIGBUS past the end of a mapped file, integer division by zero, kill(2) to itself, waitid(2) of both
- *   children. Each fault handler removes the cause and returns, so the faulting instruction runs again.
+ *   children. Each fault handler removes the cause and returns, so the faulting instruction runs again. Then the flags
+ *   of sigaction(): a handler with SA_NODEFER raises its own signal, a handler with SA_RESETHAND is gone after one
+ *   delivery, for a signal which terminates by default and for SIGCHLD.
  * INTERFACE: env PROBE_CASE - run only the named case. Each case is announced on stderr and every wrong field is listed
  *   there; one verdict line, exit 0 or 3:
  *   PROBE-OK guest-siginfo-probe cases=<N>
@@ -304,6 +306,79 @@ static void case_waitid_killed(void) {
 }
 /* END_CASE_WAITID */
 
+/* START_CASE_FLAGS */
+static volatile sig_atomic_t depth, deepest;
+
+static void raise_once_more(int signo) {
+	if (++depth > deepest) {
+		deepest = depth;
+	}
+	if (++caught == 1) {
+		raise(signo);
+		for (int i = 0; i < 200 && caught == 1; ++i) {
+			usleep(1000);
+		}
+	}
+	--depth;
+}
+
+static void count_signal(int signo) {
+	(void)signo;
+	++caught;
+}
+
+static void install(int signo, void (*handler)(int), int flags) {
+	struct sigaction action;
+
+	memset(&action, 0, sizeof(action));
+	sigemptyset(&action.sa_mask);
+	action.sa_handler = handler;
+	action.sa_flags = flags;
+	caught = 0;
+	if (sigaction(signo, &action, NULL) != 0) {
+		fail_now("sigaction", errno);
+	}
+}
+
+static long handler_of(int signo) {
+	struct sigaction now;
+
+	if (sigaction(signo, NULL, &now) != 0) {
+		fail_now("sigaction query", errno);
+	}
+	return (long)now.sa_handler;
+}
+
+static void case_nodefer(void) {
+	install(SIGUSR2, raise_once_more, SA_NODEFER);
+	raise(SIGUSR2);
+	wait_caught();
+	expect("deliveries", caught, 2);
+	expect("handlers on the stack at once", deepest, 2);
+}
+
+static void case_resethand(void) {
+	install(SIGUSR1, count_signal, SA_RESETHAND);
+	raise(SIGUSR1);
+	wait_caught();
+	expect("the handler after its delivery", handler_of(SIGUSR1), (long)SIG_DFL);
+}
+
+/* XNU reports SIG_DFL after the reset, for a signal which is ignored by default too; the second child must not run
+ * anything */
+static void case_resethand_chld(void) {
+	install(SIGCHLD, count_signal, SA_RESETHAND);
+	pid_t pid = exiting_child(0);
+
+	wait_caught();
+	expect("the handler after its delivery", handler_of(SIGCHLD), (long)SIG_DFL);
+	reap(pid);
+	reap(exiting_child(0));
+	usleep(100000);
+	expect("deliveries", caught, 1);
+}
+/* END_CASE_FLAGS */
+
 static const struct {
 	const char* name;
 	void (*run)(void);
@@ -316,6 +391,9 @@ static const struct {
 	{ "kill", case_kill },
 	{ "waitid-exit", case_waitid_exit },
 	{ "waitid-killed", case_waitid_killed },
+	{ "nodefer", case_nodefer },
+	{ "resethand", case_resethand },
+	{ "resethand-chld", case_resethand_chld },
 };
 
 int main(void) {

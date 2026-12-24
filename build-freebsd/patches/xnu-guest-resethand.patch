@@ -1,0 +1,32 @@
+--- a/darling/src/libsystem_kernel/emulation/src/conversion/signal/sigaction.c
++++ b/darling/src/libsystem_kernel/emulation/src/conversion/signal/sigaction.c
+@@ -102,19 +102,18 @@
+ 	// __simple_printf("Handling signal %d\n", linux_signum);
+ 
+ 	bsd_sig_handler* handler = sig_handlers[linux_signum];
+-	if (sig_flags[linux_signum] & LINUX_SA_RESETHAND)
++	// another delivery of the signal can have reset the handler
++	if (handler == (bsd_sig_handler*) SIG_DFL || handler == (bsd_sig_handler*) SIG_IGN)
++		return;
++// START_SIGACTION_RESETHAND
++	// sig_flags[] holds what the application passed, in the BSD numbering. As XNU does it: every signal but SIGILL and
++	// SIGTRAP goes back to SIG_DFL, the ones which are ignored by default included
++	if ((sig_flags[linux_signum] & BSD_SA_RESETHAND) && linux_signum != LINUX_SIGILL && linux_signum != LINUX_SIGTRAP)
+ 	{
+-		switch (linux_signum)
+-		{
+-			case LINUX_SIGWINCH:
+-			case LINUX_SIGCHLD:
+-			case LINUX_SIGURG:
+-				sig_handlers[linux_signum] = (bsd_sig_handler*) SIG_IGN;
+-				break;
+-			default:
+-				sig_handlers[linux_signum] = NULL; // SIG_DFL
+-		}
++		sig_handlers[linux_signum] = NULL; // SIG_DFL
++		sig_flags[linux_signum] &= ~(BSD_SA_SIGINFO | BSD_SA_NODEFER);
+ 	}
++// END_SIGACTION_RESETHAND
+ 
+ 	handler(bsd_signum, info ? &binfo : NULL, (lc != NULL) ? &bc : NULL);
+ 
