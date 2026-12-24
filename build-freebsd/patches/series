@@ -558,3 +558,5 @@ darlingserver darlingserver-cpu-time-runtime.patch
 # it. Checked by monitor-selftest. Applies after darlingserver-peer-closed-sockets.patch and
 # darlingserver-interrupt-frames.patch.
 darlingserver darlingserver-monitor-callback-errors.patch
+# darlingserver-kqchan-modify-refused-ack.patch: a modify refused for an unknown thread left the channel muted.
+darlingserver darlingserver-kqchan-modify-refused-ack.patch

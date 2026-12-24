@@ -1,0 +1,19 @@
+diff --git a/src/kqchan.cpp b/src/kqchan.cpp
+index 2c11a85..db72da0 100644
+--- a/src/kqchan.cpp
++++ b/src/kqchan.cpp
+@@ -358,7 +358,13 @@ void DarlingServer::Kqchan::MachPort::_modify(uint64_t receiveBuffer, uint64_t r
+ 		// which thread to name is up to the client, so a wrong name is refused in the reply it is waiting for
+ 		kqchanMachPortLog.warning() << *this << ": modification request for unknown thread " << nstid << kqchanMachPortLog.endLog;
+ 
+-		Message msg(sizeof(dserver_kqchan_reply_mach_port_modify_t), 0);
++		// a refused modify still acknowledges the notification its sender skipped
++		{
++			std::unique_lock lock(_notificationMutex);
++			_canSendNotification = true;
++		}
++
++		Message msg(sizeof(dserver_kqchan_reply_mach_port_modify_t), 0, _checkForEventsAsyncFactory());
+ 		auto reply = reinterpret_cast<dserver_kqchan_reply_mach_port_modify_t*>(msg.data().data());
+ 
+ 		reply->header.number = dserver_kqchan_msgnum_mach_port_modify;
