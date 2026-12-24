@@ -549,3 +549,5 @@ cocotron cocotron-appkit-frame-setters.patch
 darlingserver darlingserver-peer-closed-sockets.patch
 # darlingserver-dead-thread-unwind.patch: a thread that dies while it is parked never ran again, so it kept its task and the dead process kept every port right (no dead name, no no-senders, sends still succeeded); its death now ends the wait as XNU's thread_terminate() does, and the thread is released when it reaches its return point; on the way it finishes an exchange with a client already under way, starts no other and reaches no guest memory, which after exec() is another image
 darlingserver darlingserver-dead-thread-unwind.patch
+# darlingserver-cpu-time-runtime.patch: the CPU time of a task went down when a thread exited and a thread's could exceed its own clock: the host's user and system times do not add up to the time spent. Checked by host-facts-probe. Applies after darlingserver-host-times.patch.
+darlingserver darlingserver-cpu-time-runtime.patch

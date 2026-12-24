@@ -1,0 +1,155 @@
+diff --git a/internal-include/darlingserver/process.hpp b/internal-include/darlingserver/process.hpp
+index 71f0d9c..a00f3fd 100644
+--- a/internal-include/darlingserver/process.hpp
++++ b/internal-include/darlingserver/process.hpp
+@@ -132,6 +132,21 @@ namespace DarlingServer {
+ 		bool _dead = false;
+ 		std::shared_ptr<Process> _selfReference = nullptr;
+ 		std::vector<uint32_t> _groups;
++		/* START_PROCESS_CPU_TIMES_KEPT */
++		// What has been said of the CPU time spent, so that no later answer says less: the runtime of each thread as last
++		// read and that of the threads that have exited. Under _cpuTimesMutex.
++		struct ThreadRuntime {
++			uint64_t micros = 0;
++			uint64_t reading = 0;
++		};
++		mutable std::mutex _cpuTimesMutex;
++		mutable std::unordered_map<pid_t, ThreadRuntime> _threadRuntimes;
++		mutable uint64_t _threadReading = 0;
++		mutable uint64_t _exitedRuntime = 0;
++
++		// reads the host's table of the process' threads into the above; returns the number of threads in the table
++		size_t readThreadRuntimes() const;
++		/* END_PROCESS_CPU_TIMES_KEPT */
+ 
+ #if DSERVER_EXTENDED_DEBUG
+ 		std::unordered_map<uint32_t, uintptr_t> _registeredNames;
+diff --git a/src/process.cpp b/src/process.cpp
+index fae7c59..df82121 100644
+--- a/src/process.cpp
++++ b/src/process.cpp
+@@ -913,6 +913,40 @@ static thread_local std::vector<struct kinfo_proc> threadTable(64);
+ static uint64_t microseconds(const struct timeval& time) {
+ 	return static_cast<uint64_t>(time.tv_sec) * 1000000 + time.tv_usec;
+ };
++
++// The user part of `runtime`, the rest of which is system time. ki_runtime is the time spent. The kernel divides it
++// into user and system time by its clock ticks and keeps each of the two from going back on its own, so their sum can
++// be more or less than the runtime: they serve as a proportion only.
++static uint64_t userPart(uint64_t runtime, uint64_t user, uint64_t system) {
++	if (user + system == 0) {
++		return 0;
++	}
++	return static_cast<uint64_t>(static_cast<unsigned __int128>(runtime) * user / (user + system));
++};
++
++size_t DarlingServer::Process::readThreadRuntimes() const {
++	size_t count = readThreadTable(_pid, threadTable);
++	++_threadReading;
++
++	for (size_t i = 0; i < count; ++i) {
++		ThreadRuntime& kept = _threadRuntimes[threadTable[i].ki_tid];
++		// never back: the kernel may correct the tick rate it converts with
++		kept.micros = std::max<uint64_t>(kept.micros, threadTable[i].ki_runtime);
++		kept.reading = _threadReading;
++	}
++
++	// a thread that is gone since the last reading stays counted with what it was last seen to have spent
++	for (auto it = _threadRuntimes.begin(); it != _threadRuntimes.end();) {
++		if (it->second.reading == _threadReading) {
++			++it;
++		} else {
++			_exitedRuntime += it->second.micros;
++			it = _threadRuntimes.erase(it);
++		}
++	}
++
++	return count;
++};
+ #endif
+ 
+ DarlingServer::Process::CPUUsage DarlingServer::Process::cpuUsage() const {
+@@ -924,28 +958,51 @@ DarlingServer::Process::CPUUsage DarlingServer::Process::cpuUsage() const {
+ 	CPUUsage usage = {};
+ 
+ #if defined(DARLING_FREEBSD)
++	// readings are recorded in the order they were taken
++	std::lock_guard<std::mutex> lock(_cpuTimesMutex);
++
+ 	// The whole process first, its threads second: time the live threads spend in between must not count as exited.
+ 	struct kinfo_proc* proc = kinfo_getproc(_pid);
+ 	if (!proc) {
+ 		throw std::system_error(errno, std::generic_category(), "kinfo_getproc");
+ 	}
++	uint64_t wholeRuntime = proc->ki_runtime;
+ 	uint64_t wholeUser = microseconds(proc->ki_rusage.ru_utime);
+ 	uint64_t wholeSystem = microseconds(proc->ki_rusage.ru_stime);
+ 	free(proc);
+ 
+-	size_t count = readThreadTable(_pid, threadTable);
++	size_t count = readThreadRuntimes();
++	uint64_t live = 0;
++	// the live threads' times as the kernel divides them
++	uint64_t liveUser = 0;
++	uint64_t liveSystem = 0;
+ 	for (size_t i = 0; i < count; ++i) {
+-		usage.liveUserMicros += microseconds(threadTable[i].ki_rusage.ru_utime);
+-		usage.liveSystemMicros += microseconds(threadTable[i].ki_rusage.ru_stime);
++		const struct kinfo_proc& entry = threadTable[i];
++		uint64_t runtime = _threadRuntimes.at(entry.ki_tid).micros;
++		uint64_t user = microseconds(entry.ki_rusage.ru_utime);
++		uint64_t system = microseconds(entry.ki_rusage.ru_stime);
++		uint64_t inUser = userPart(runtime, user, system);
++
++		live += runtime;
++		usage.liveUserMicros += inUser;
++		usage.liveSystemMicros += runtime - inUser;
++		liveUser += user;
++		liveSystem += system;
+ 	}
+ 
+-	// What the process has spent and its threads have not is what exited threads spent. The kernel divides the two
+-	// sums into user and system time separately, so only the total is exact: the division is kept within it.
+-	uint64_t live = usage.liveUserMicros + usage.liveSystemMicros;
+-	uint64_t exited = (wholeUser + wholeSystem > live) ? wholeUser + wholeSystem - live : 0;
+-	uint64_t exitedUser = (wholeUser > usage.liveUserMicros) ? wholeUser - usage.liveUserMicros : 0;
+-	usage.exitedUserMicros = std::min(exited, exitedUser);
+-	usage.exitedSystemMicros = exited - usage.exitedUserMicros;
++	// What the process has spent and its live threads have not is what exited threads spent. The difference falls short
++	// by what the live threads spent after the process was read, so it only raises what readThreadRuntimes() counted.
++	if (wholeRuntime > live) {
++		_exitedRuntime = std::max(_exitedRuntime, wholeRuntime - live);
++	}
++	uint64_t exitedUser = (wholeUser > liveUser) ? wholeUser - liveUser : 0;
++	uint64_t exitedSystem = (wholeSystem > liveSystem) ? wholeSystem - liveSystem : 0;
++	if (exitedUser + exitedSystem == 0) {
++		exitedUser = wholeUser;
++		exitedSystem = wholeSystem;
++	}
++	usage.exitedUserMicros = userPart(_exitedRuntime, exitedUser, exitedSystem);
++	usage.exitedSystemMicros = _exitedRuntime - usage.exitedUserMicros;
+ #endif
+ 
+ 	return usage;
+@@ -957,7 +1014,8 @@ std::optional<DarlingServer::Process::ThreadUsage> DarlingServer::Process::threa
+ 		throw std::system_error(ESRCH, std::generic_category(), "dead process; can't call threadUsage");
+ 	}
+ 
+-	size_t count = readThreadTable(_pid, threadTable);
++	std::lock_guard<std::mutex> lock(_cpuTimesMutex);
++	size_t count = readThreadRuntimes();
+ 	for (size_t i = 0; i < count; ++i) {
+ 		const struct kinfo_proc& entry = threadTable[i];
+ 		if (entry.ki_tid != tid) {
+@@ -965,8 +1023,9 @@ std::optional<DarlingServer::Process::ThreadUsage> DarlingServer::Process::threa
+ 		}
+ 
+ 		ThreadUsage usage;
+-		usage.userMicros = microseconds(entry.ki_rusage.ru_utime);
+-		usage.systemMicros = microseconds(entry.ki_rusage.ru_stime);
++		uint64_t runtime = _threadRuntimes.at(tid).micros;
++		usage.userMicros = userPart(runtime, microseconds(entry.ki_rusage.ru_utime), microseconds(entry.ki_rusage.ru_stime));
++		usage.systemMicros = runtime - usage.userMicros;
+ 		usage.cpuPermille = std::min<uint64_t>(static_cast<uint64_t>(entry.ki_pctcpu) * 1000 / FSCALE, 1000);
+ 		switch (entry.ki_stat) {
+ 			case SSTOP:
