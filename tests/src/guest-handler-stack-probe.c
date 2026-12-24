@@ -14,9 +14,14 @@
  *   PROBE_CASE=nested-msg instead: the main thread waits in mach_msg, a handler without SA_ONSTACK waits in another
  *   mach_msg on top of it, the reply of the first arrives and a second signal interrupts the handler. Both waits
  *   have to get their message, with the second handler on the interrupted stack and on the sigaltstack.
- * INTERFACE: env STORM_SECONDS (20) - how long to run; PROBE_CASE - nested-msg. Prints one verdict line, exit 0 or 3:
+ *   PROBE_CASE=held-return and held-left instead: a handler on a small sigaltstack is cut by a second one, which takes
+ *   a third signal 1000 times in turn, far more than the loader can set aside at once. Each third handler returns
+ *   (held-return) or leaves by siglongjmp (held-left). Then the second handler has to return.
+ * INTERFACE: env STORM_SECONDS (20) - how long to run; PROBE_CASE - nested-msg, held-return, held-left. Prints one
+ *   verdict line, exit 0 or 3:
  *   PROBE-OK guest-handler-stack-probe calls=<N> chld=<N> usr1=<N> usr2=<N> nested=<N> libstack_left=<2>/<3>/<5>
  *   PROBE-OK guest-handler-stack-probe case=nested-msg rounds=2
+ *   PROBE-OK guest-handler-stack-probe case=held-return|held-left rounds=1000
  *   PROBE-FAIL guest-handler-stack-probe <what is wrong> ...
  * END_AI_HEADER
  */
@@ -28,6 +33,7 @@
 #include <signal.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <setjmp.h>
 #include <pthread.h>
 #include <sys/select.h>
 #include <sys/time.h>
@@ -389,6 +395,77 @@ static int case_nested_msg(void) {
 }
 /* END_CASE_NESTED_MSG */
 
+/* START_CASE_HELD_FRAMES */
+/* What a signal cuts in the loader is set aside while its handler runs, apart from the alternate stack when that one
+ * is small. SIGUSR1 puts a handler on such a stack and SIGUSR2 cuts it: what is set aside for the SIGUSR2 handler has
+ * to be there when it returns, whatever that handler took in between. */
+#define SMALL_STACK (20 * 1024)
+#define HELD_ROUNDS 1000
+
+static char small_stack[SMALL_STACK];
+static volatile sig_atomic_t held_leave, held_taken, held_done;
+static sigjmp_buf held_back;
+
+static void on_held_inner(int number) {
+	(void)number;
+	++held_taken;
+	if (held_leave) {
+		siglongjmp(held_back, 1);
+	}
+}
+
+static void on_held_middle(int number) {
+	volatile char here = 0;
+	volatile int round;
+
+	(void)number;
+	if (!inside(&here, small_stack, SMALL_STACK)) {
+		fail_now("case=held the handler is not on the small stack", 0, &here);
+	}
+	for (round = 0; round < HELD_ROUNDS; ++round) {
+		if (sigsetjmp(held_back, 1) == 0) {
+			raise(SIGHUP);
+		}
+	}
+	held_done = 1;
+}
+
+static void on_held_outer(int number) {
+	(void)number;
+	raise(SIGUSR2);
+}
+
+static int case_held_frames(int leave) {
+	static const int signals[] = { SIGUSR1, SIGUSR2, SIGHUP };
+	void (*const handlers[])(int) = { on_held_outer, on_held_middle, on_held_inner };
+	struct sigaction action;
+	stack_t alt;
+	int i;
+
+	memset(&alt, 0, sizeof(alt));
+	alt.ss_sp = small_stack;
+	alt.ss_size = SMALL_STACK;
+	if (sigaltstack(&alt, NULL) != 0) {
+		fail_now("sigaltstack, errno", errno, small_stack);
+	}
+	held_leave = leave;
+	for (i = 0; i < 3; ++i) {
+		memset(&action, 0, sizeof(action));
+		action.sa_handler = handlers[i];
+		action.sa_flags = SA_ONSTACK;
+		if (sigaction(signals[i], &action, NULL) != 0) {
+			fail_now("sigaction, errno", errno, NULL);
+		}
+	}
+	raise(SIGUSR1);
+	if (!held_done || held_taken != HELD_ROUNDS) {
+		fail_now("case=held not every signal was taken", (int)held_taken, NULL);
+	}
+	printf("PROBE-OK " NAME " case=%s rounds=%d\n", leave ? "held-left" : "held-return", (int)held_taken);
+	return 0;
+}
+/* END_CASE_HELD_FRAMES */
+
 static double now(void) {
 	struct timeval t;
 	gettimeofday(&t, NULL);
@@ -408,6 +485,12 @@ int main(void) {
 	setvbuf(stdout, NULL, _IONBF, 0);
 	if (getenv("PROBE_CASE") != NULL && strcmp(getenv("PROBE_CASE"), "nested-msg") == 0) {
 		return case_nested_msg();
+	}
+	if (getenv("PROBE_CASE") != NULL && strcmp(getenv("PROBE_CASE"), "held-return") == 0) {
+		return case_held_frames(0);
+	}
+	if (getenv("PROBE_CASE") != NULL && strcmp(getenv("PROBE_CASE"), "held-left") == 0) {
+		return case_held_frames(1);
 	}
 	measure_library_stack();
 	for (i = 0; i < sizeof(signals) / sizeof(signals[0]); ++i) {

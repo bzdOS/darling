@@ -402,11 +402,15 @@ struct mldr_sigstk_hdr {
     int       g_flags;         /* Linux SS_* flags; LINUX_SS_DISABLE when unset */
     volatile uint32_t sig_guest;   /* signals of the guest delivered to this thread */
     volatile uint32_t sig_server;  /* the server's stop and call requests delivered to it */
-    uint64_t  spill_pos;       /* bytes ever taken from the spill ring */
+    uint64_t  spill_pos;       /* where in the spill ring the next record goes, */
+    uint64_t  spill_top;       /* the newest record not given back, or MLDR_SPILL_NONE, */
+    uint64_t  spill_serial;    /* and how many have ever been taken */
 };
 
-/* one record is at most what the signal stack holds */
-#define MLDR_SPILL_SIZE      SIGSYS_ALTSTACK_SIZE
+#define MLDR_SPILL_NONE      UINT64_MAX
+#define MLDR_SPILL_ALIGN     64
+/* one record is at most what the signal stack holds, and its header */
+#define MLDR_SPILL_SIZE      (SIGSYS_ALTSTACK_SIZE + MLDR_SIGSTK_PAGE)
 #define MLDR_SIGSTK_TOTAL    (2 * MLDR_SIGSTK_PAGE + SIGSYS_ALTSTACK_SIZE + MLDR_SPILL_SIZE)
 
 /* The header of the signal stack that `ss` names, or NULL if it is none of ours. */
@@ -727,7 +731,8 @@ struct mldr_guest_frame {
     size_t held_len;        /* and how much; 0 when guest code was interrupted */
     sigset_t *below;        /* uc_sigmask of the trap frame among them, or NULL */
     int spilled;            /* held is in the spill ring, */
-    uint64_t spill_pos;     /* taken at this position */
+    uint64_t spill_pos;     /* as the record at this position */
+    uint64_t spill_serial;  /* with this number */
 };
 
 /* Set before the abort() below. The crash handler must not offer that SIGABRT to the
@@ -793,21 +798,68 @@ mldr_app_stack_at(const struct mldr_sigstk_hdr *h, uintptr_t rsp)
 
 /* START_MLDR_HELD_SPILL */
 /* Held frames that the application's alternate stack has no room for wait in a ring above the signal stack.
- * Records are taken in delivery order and nothing frees them, because a handler may leave by siglongjmp; one that
- * returns finds out whether later ones have come round over it. */
-static void *
-mldr_spill_take(struct mldr_sigstk_hdr *h, size_t len, uint64_t *pos)
-{
-    size_t need = (len + 63) & ~(size_t)63;
-    size_t off = h->spill_pos % MLDR_SPILL_SIZE;
+ * The records form a stack, as the handlers that own them nest: a handler that returns gives back its record and
+ * whatever was taken after it. One left by siglongjmp gives nothing back itself; the next signal that cuts the
+ * application's code at or above the place it was taken from does, or the return of an enclosing handler.
+ * Contexts switched by hand do not nest: a record of theirs may be taken over, and its serial number then stops
+ * the process when its handler returns, so that it does not go on with another's frames. */
+struct mldr_spill_rec {
+    uint64_t  pos;             /* its place, */
+    uint64_t  serial;          /* and which record this is */
+    uint64_t  prev;            /* the one below, or MLDR_SPILL_NONE */
+    uintptr_t cut_rsp;         /* the application's rsp that the signal cut, */
+    uintptr_t cut_stack;       /* and the alternate stack it was on */
+};
+_Static_assert(sizeof(struct mldr_spill_rec) <= MLDR_SPILL_ALIGN, "spill record header");
 
-    if (off + need > MLDR_SPILL_SIZE) {
-        h->spill_pos += MLDR_SPILL_SIZE - off;
-        off = 0;
+static struct mldr_spill_rec *
+mldr_spill_rec_at(const struct mldr_sigstk_hdr *h, uint64_t pos)
+{
+    return (struct mldr_spill_rec *)(h->base + h->size + pos % MLDR_SPILL_SIZE);
+}
+
+static void *
+mldr_spill_take(struct mldr_sigstk_hdr *h, size_t len, uintptr_t cut_rsp, uintptr_t cut_stack,
+                uint64_t *pos, uint64_t *serial)
+{
+    size_t need = MLDR_SPILL_ALIGN + ((len + MLDR_SPILL_ALIGN - 1) & ~(size_t)(MLDR_SPILL_ALIGN - 1));
+
+    /* a live handler runs below what its signal cut: the others were left by siglongjmp */
+    while (h->spill_top != MLDR_SPILL_NONE) {
+        const struct mldr_spill_rec *top = mldr_spill_rec_at(h, h->spill_top);
+        if (top->pos != h->spill_top || top->cut_stack != cut_stack || cut_rsp < top->cut_rsp)
+            break;
+        h->spill_pos = top->pos;
+        h->spill_top = top->prev;
     }
-    *pos = h->spill_pos;
+
+    size_t off = h->spill_pos % MLDR_SPILL_SIZE;
+    if (off + need > MLDR_SPILL_SIZE)
+        h->spill_pos += MLDR_SPILL_SIZE - off;
+
+    struct mldr_spill_rec *rec = mldr_spill_rec_at(h, h->spill_pos);
+    rec->pos = h->spill_pos;
+    rec->serial = ++h->spill_serial;
+    rec->prev = h->spill_top;
+    rec->cut_rsp = cut_rsp;
+    rec->cut_stack = cut_stack;
+    *pos = rec->pos;
+    *serial = rec->serial;
+    h->spill_top = h->spill_pos;
     h->spill_pos += need;
-    return (void *)(h->base + h->size + off);
+    return (char *)rec + MLDR_SPILL_ALIGN;
+}
+
+/* The handler that owns the record at pos returns. Signals are blocked. */
+static void
+mldr_spill_give_back(struct mldr_sigstk_hdr *h, uint64_t pos, uint64_t serial)
+{
+    const struct mldr_spill_rec *rec = mldr_spill_rec_at(h, pos);
+
+    if (rec->pos != pos || rec->serial != serial)
+        mldr_stack_switch_fatal("[darling-mldr] FATAL: nested signal handlers overran the held frames\n");
+    h->spill_pos = pos;
+    h->spill_top = rec->prev;
 }
 /* END_MLDR_HELD_SPILL */
 
@@ -884,8 +936,8 @@ mldr_guest_frame_run(struct mldr_guest_frame *f)
     /* A signal taken after the copy would build its frame over what was just put back. */
     sigfillset(&all);
     freebsd_raw_syscall(SYS_sigprocmask, SIG_SETMASK, (long)&all, 0, 0, 0, 0);
-    if (f->spilled && f->hdr->spill_pos - f->spill_pos > MLDR_SPILL_SIZE)
-        mldr_stack_switch_fatal("[darling-mldr] FATAL: nested signal handlers overran the held frames\n");
+    if (f->spilled)
+        mldr_spill_give_back(f->hdr, f->spill_pos, f->spill_serial);
     if (f->held_len != 0)
         memcpy(f->held_from, f->held, f->held_len);
     /* A signal that interrupted a system call: the mask the guest returns to is the
@@ -927,7 +979,7 @@ mldr_deliver_guest_signal(void *uctx, int sa_onstack,
         uintptr_t held_from = 0, held = 0;
         size_t held_len = 0;
         const struct mldr_app_stack *app = mldr_app_stack_at(h, ir);
-        uint64_t spill_pos = 0;
+        uint64_t spill_pos = 0, spill_serial = 0;
         int spilled = 0;
 
         /* Interrupted mldr frames go to the interrupted stack even when the handler
@@ -941,7 +993,7 @@ mldr_deliver_guest_signal(void *uctx, int sa_onstack,
             held_len = h->base + h->size - held_from;
             spilled = app != NULL && sp < app->sp + held_len + MLDR_APP_STACK_ROOM;
             if (spilled)
-                held = (uintptr_t)mldr_spill_take(h, held_len, &spill_pos);
+                held = (uintptr_t)mldr_spill_take(h, held_len, ir, app->sp, &spill_pos, &spill_serial);
             else
                 sp = held = (sp - held_len) & ~(uintptr_t)63;
         }
@@ -989,6 +1041,7 @@ mldr_deliver_guest_signal(void *uctx, int sa_onstack,
         f->below = guest_uc != uc ? &guest_uc->uc_sigmask : NULL;
         f->spilled = spilled;
         f->spill_pos = spill_pos;
+        f->spill_serial = spill_serial;
         /* unwinders see the handler called from the guest code it interrupted */
         *(uintptr_t *)sp = guest->mc_rip;
 
@@ -7945,6 +7998,8 @@ mldr_setup_thread_signal_stack(void)
     h->trap_guest_rsp = 0;
     h->g_sp = 0; h->g_size = 0; h->g_flags = LINUX_SS_DISABLE;
     h->spill_pos = 0;
+    h->spill_top = MLDR_SPILL_NONE;
+    h->spill_serial = 0;
 
     stack_t altss = {
         .ss_sp    = (void *)h->base,
