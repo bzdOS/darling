@@ -212,6 +212,16 @@ leftover_report() {
 	LEFT=$(ps -axww -o pid,command | awk '$2 ~ /(^|\/)darlingserver$/ && ($3 ~ /^\/tmp\/darling-run\./ || $3 == "/tmp/darling-dynamic-smoke-fresh") {n++} END{print n+0}')
 	echo "LEFTOVER dservers=$LEFT"
 	[ "$LEFT" -eq 0 ] || _rc=1
+	if [ "$_rc" -ne 0 ] && [ -n "${P:-}" ] && [ -n "${DARLING_BUILD_DIR:-}" ]; then
+		set -- "$DARLING_BUILD_DIR"/chrome-sr-"$P"*.log
+		if [ ! -e "$1" ]; then
+			SERIES_STAGE=${SERIES_STAGE:-unknown}
+			_fail_line="SERIES-FAIL reason=no-inner-log stage=$SERIES_STAGE rc=$_rc"
+			echo "$_fail_line"
+			printf '%s\n' "$_fail_line" >> "$DARLING_BUILD_DIR/chrome-sr-$P.out" 2>/dev/null || true
+			printf 'pid=%s stage=%s rc=%s reason=no-inner-log\n' "$$" "$SERIES_STAGE" "$_rc" > "$DARLING_BUILD_DIR/chrome-sr-$P.status" 2>/dev/null || true
+		fi
+	fi
 	# stale mldr RPC sockets of dead pids (older than 30 min); live ones are kept
 	sh "$DARLING_SRC_DIR/build-freebsd/keep-one-check.sh" --clean-sockets 2>&1 || true
 	# unconditional guard block (every canon run, any outcome)
@@ -238,16 +248,24 @@ series_pidwait() {
 }
 # END series_pidwait
 trap leftover_report EXIT
+SERIES_STAGE=start
 export CHROME_EXTRA_ARGS; P=${1:?}; N=${2:?}; T=${3:-120}
 : "${DARLING_SRC_DIR:?}" "${DARLING_BUILD_DIR:?}"
+SERIES_STAGE=args
+SERIES_WRAPPER_OUT="$DARLING_BUILD_DIR/chrome-sr-$P.out"
+SERIES_WRAPPER_STATUS="$DARLING_BUILD_DIR/chrome-sr-$P.status"
+: >> "$SERIES_WRAPPER_OUT" 2>/dev/null || true
+printf 'pid=%s stage=%s rc=\n' "$$" "$SERIES_STAGE" > "$SERIES_WRAPPER_STATUS" 2>/dev/null || true
 # cores_prune (EXIT) must judge a core against this series' start, not against whatever is left in CORE_DIR
 CORE_SINCE=${CORE_SINCE:-$(date +%s)}; export CORE_SINCE
 # disk guard: one threshold, refuse to start at >= SERIES_DISK_MAX (default DARLING_DISK_MAX, else 85) % root use
 # (the batch loop stops at the same value, SERIES_DISK_STOP default 85, see chrome-sr-batch.sh)
 DISK_USE=$(df -P / | awk 'NR==2{gsub("%","",$5); print $5+0}')
 [ "$DISK_USE" -ge "${SERIES_DISK_MAX:-${DARLING_DISK_MAX:-85}}" ] && { echo "SERIES-ABORT reason=disk use=${DISK_USE}%"; exit 1; }
+SERIES_STAGE=tmp-sweep
 . "$DARLING_SRC_DIR/build-freebsd/tmp-run-sweep.sh"
 # CHROME_APP default: the CfT bundle (without it every run is invalid, valid=0); a path that does not exist aborts loudly
+SERIES_STAGE=chrome-app
 CHROME_APP=${CHROME_APP:-$(dirname "$DARLING_BUILD_DIR")/chrome-cft/chrome-mac-x64/Google Chrome for Testing.app}; export CHROME_APP
 . "$DARLING_SRC_DIR/build-freebsd/series-count.sh"
 if [ ! -d "$CHROME_APP" ]; then
@@ -266,17 +284,21 @@ M=$(md5 -q "$MLDR" 2>/dev/null || md5sum "$MLDR" | cut -d' ' -f1)
 D=$(md5 -q "$DS" 2>/dev/null || md5sum "$DS" | cut -d' ' -f1)
 echo "mldr md5=$M"; echo "darlingserver md5=$D"
 # environment preflight (leftover servers, dserver md5, load, N=1 probe); see env-preflight.sh
+SERIES_STAGE=env-preflight
 sh "$DARLING_SRC_DIR/build-freebsd/env-preflight.sh" || exit 1
 # supplement images: the guest root must carry exactly the images the build overlay holds
 # (a stale or mixed suppl pair kills the framework at dlopen, before any counter means anything)
+SERIES_STAGE=stale-overlay
 sh "$DARLING_SRC_DIR/build-freebsd/stale-overlay-check.sh" || exit 1
 # guest kernel library and dyld: a run on images older than the tree measures code the tree does not have
+SERIES_STAGE=guest-images
 sh "$DARLING_SRC_DIR/build-freebsd/guest-images.sh" --check || exit 1
 # md5 gate: built vs overlay vs staged copy of mldr and every rebuilt stub image (stage-gate.sh); mismatch -> exit 1
 # TMPDIR is swept between runs; gate probe markers live in scratch (stage-gate.sh:23-24,118-122) — ensure it exists
 [ -n "$DARLING_BUILD_DIR" ] && mkdir -p "$DARLING_BUILD_DIR/scratch"
 # the gate runs inside the batch, after the series' sway is up: the font probes launch guests that need a
 # window server (the batch exports XDG_RUNTIME_DIR/WAYLAND_DISPLAY), a headless gate fails them
+SERIES_STAGE=stage-gate
 CHROME_SERIES_GATE=1; export CHROME_SERIES_GATE
 if [ -n "$EXPECT_MLDR_MD5" ] && [ "$EXPECT_MLDR_MD5" != "$M" ]; then
 	echo "GATE FAIL: expected mldr md5 $EXPECT_MLDR_MD5, installed $M"; exit 1
@@ -284,10 +306,13 @@ fi
 # was a foreground call; now background + wait by pid (the batch's own per-run timeouts still apply, this is the outer bound)
 SERIES_PIDWAIT_MAX=${SERIES_PIDWAIT_MAX:-$((N*(T+600)+600))}
 export OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
+SERIES_STAGE=batch-launch
 sh "$DARLING_SRC_DIR/build-freebsd/chrome-sr-batch.sh" "$P" "$N" "$T" &
 BP=$!
+SERIES_STAGE=batch-wait
 series_pidwait "$BP" "$SERIES_PIDWAIT_MAX" || { echo "SERIES-PIDWAIT-TIMEOUT pid=$BP after=${SERIES_PIDWAIT_MAX}s"; kill -TERM "$BP" 2>/dev/null; sleep 5; kill -KILL "$BP" 2>/dev/null; }
 wait "$BP"
+SERIES_STAGE=series-count
 . "$DARLING_SRC_DIR/build-freebsd/series-count.sh"
 series_count "$DARLING_BUILD_DIR" "$P" "$N" || exit 1
 top="rc?x0"

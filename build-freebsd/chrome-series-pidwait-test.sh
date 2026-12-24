@@ -28,6 +28,15 @@ kill "$p" 2>/dev/null; wait "$p" 2>/dev/null
 # check 3: the exit trap prints SERIES-EXIT rc=<n> pid=<series pid> as the last line (fake ps: no leftover servers)
 out=$( ( ps() { :; }; . "$T/leftover.sh"; (exit 3); leftover_report ) 2>&1 )
 chk '[ "$(printf "%s\n" "$out" | tail -1)" = "SERIES-EXIT rc=3 pid=$$" ]' series-exit-line
+# check 4: early death before any inner chrome-sr log names stage/reason and leaves wrapper artifacts
+mkdir -p "$T/fakesrc/build-freebsd"
+printf '#!/bin/sh\nexit 0\n' > "$T/fakesrc/build-freebsd/keep-one-check.sh"
+chmod +x "$T/fakesrc/build-freebsd/keep-one-check.sh"
+empty=$(mktemp -d "$T/empty.XXXXXX")
+out4=$( ( ps() { :; }; DARLING_SRC_DIR="$T/fakesrc"; P=earlyfail; DARLING_BUILD_DIR="$empty"; SERIES_STAGE=env-preflight; . "$T/leftover.sh"; (exit 1); leftover_report ) 2>&1 )
+chk '[ -f "$empty/chrome-sr-earlyfail.out" ] && [ -f "$empty/chrome-sr-earlyfail.status" ]' early-no-inner-log-files
+chk 'printf "%s\n" "$out4" | grep -q "SERIES-FAIL reason=no-inner-log stage=env-preflight rc=1"' early-no-inner-log-line
+chk 'grep -q "reason=no-inner-log" "$empty/chrome-sr-earlyfail.status"' early-no-inner-log-status
 # the series itself starts the batch in the background and waits by pid
 chk 'grep -q "^BP=\$!" "$S" && grep -q "series_pidwait \"\$BP\"" "$S"' batch-waited-by-pid
 if [ "$CHROME_SERIES_PIDWAIT_NEGCTL" = 1 ]; then
