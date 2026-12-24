@@ -635,3 +635,6 @@ xnu xnu-emulation-workq-request-kept.patch
 # not kept after the server has dropped its record. Applies after xnu-sigexc-interrupt-frame.patch and the guest
 # signal stack patches.
 xnu xnu-emulation-signal-left-frame.patch
+# xnu-emulation-left-frame-zero.patch: the handler's own frame is not restored in place of a left one either.
+# Applies after xnu-emulation-signal-left-frame.patch.
+xnu xnu-emulation-left-frame-zero.patch

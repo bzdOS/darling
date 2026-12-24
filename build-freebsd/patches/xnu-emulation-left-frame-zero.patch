@@ -1,0 +1,19 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -239,12 +239,13 @@
+ 		interrupt->inner = app_frame;
+ 		/* START_SIGEXC_LEFT_FRAME */
+ 		// A value which this enter shows the server as left (the rule of darlingserver, thread.cpp) loses its record: it
+-		// must not come back at our exit, or a later signal names it and the server drops live records for it
++		// must not come back at our exit, or a later signal names it and the server drops live records for it. Nothing
++		// takes its place: our own frame is gone after our exit too, and on the alternate stack it is the same address
+ 		const uint64_t left = interrupt->outer;
+ 		if (left != 0 && (app_frame - (uintptr_t)stack.ss_sp < stack.ss_size
+ 				? left - (uintptr_t)stack.ss_sp < stack.ss_size && left <= app_frame
+ 				: left - (uintptr_t)stack.ss_sp < stack.ss_size || left <= app_frame))
+-			interrupt->outer = app_frame;
++			interrupt->outer = 0;
+ 		/* END_SIGEXC_LEFT_FRAME */
+ 	}
+ #endif
