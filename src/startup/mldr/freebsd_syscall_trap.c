@@ -5127,21 +5127,31 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
                 " old=%p new=%p\n",
                 atid, cb, mldr_sat_sigtrap_disposition(), newh);
         }
-        if (mldr_trap_log_enabled && (int)a1 >= 32) {
-            /* real-time signal audit (DARLING_TRAP_LOG): who registers a
-             * handler for a signal number above 31, and what mldr answers. */
+        {
             void *newh = (a2 != NULL) ? *(void **)a2 : (void *)0;
             long rr = mldr_sys_rt_sigaction((int)a1, (const void *)a2,
                                             (void *)a3, (size_t)a4);
-            char cb[256];
-            mldr_describe_addr((uintptr_t)__builtin_return_address(0), cb, sizeof(cb));
-            TRAPLOG(
-                "[darling-mldr] RTSIG-AUDIT: rt_sigaction(%d) handler=%p"
-                " ret=%ld from %s\n", (int)a1, newh, rr, cb);
+            /* START_TRACEE_STOP_ARRIVES */
+            /* a stop held across the exec (mldr_sigaction_execve) is taken as
+             * soon as the image can: the mask is the one of the trap frame */
+            if (rr == 0 && (int)a1 == MLDR_TRACEE_STOP_SIGNAL && newh != NULL) {
+                sigset_t stop;
+                sigemptyset(&stop);
+                sigaddset(&stop, MLDR_TRACEE_STOP_SIGNAL);
+                (void)mldr_guest_sigprocmask(mc, SIG_UNBLOCK, &stop, NULL, NULL);
+            }
+            /* END_TRACEE_STOP_ARRIVES */
+            if (mldr_trap_log_enabled && (int)a1 >= 32) {
+                /* real-time signal audit (DARLING_TRAP_LOG): who registers a
+                 * handler for a signal number above 31, and what mldr answers. */
+                char cb[256];
+                mldr_describe_addr((uintptr_t)__builtin_return_address(0), cb, sizeof(cb));
+                TRAPLOG(
+                    "[darling-mldr] RTSIG-AUDIT: rt_sigaction(%d) handler=%p"
+                    " ret=%ld from %s\n", (int)a1, newh, rr, cb);
+            }
             return rr;
         }
-        return mldr_sys_rt_sigaction((int)a1, (const void *)a2,
-                                     (void *)a3, (size_t)a4);
     case LINUX_SYS_rt_sigprocmask: {
         /*
          * Passing this through was wrong in two ways at once, and the

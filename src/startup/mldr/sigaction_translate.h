@@ -78,6 +78,9 @@
 #include <stddef.h> /* size_t */
 #include <stdint.h> /* uintptr_t */
 
+/* the stop a tracer sends its tracee: SIGNAL_TRACEE_STOP of the guest's sigexc.h */
+#define MLDR_TRACEE_STOP_SIGNAL 67
+
 /*
  * purpose:  Translate and execute a Linux `rt_sigaction(signum, act, oldact,
  *           sigsetsize)` syscall against the real FreeBSD `sigaction(2)`,

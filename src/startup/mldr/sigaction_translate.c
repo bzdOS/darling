@@ -932,6 +932,7 @@ mldr_sigaction_execve(const char *path, char *const argv[], char *const envp[],
                       uint32_t ignored)
 {
     struct sigaction ignore, saved[31];
+    sigset_t stop, before;
     uint32_t changed = 0;
     long ret;
 
@@ -952,8 +953,21 @@ mldr_sigaction_execve(const char *path, char *const argv[], char *const envp[],
             changed |= 1u << (ls - 1);
     }
 
+    /* START_TRACEE_STOP_HELD */
+    /* A tracee stop that arrives before the new image has a handler for it
+     * ends the process. The mask and what is pending live through execve: it
+     * stays blocked until the image installs one (LINUX_SYS_rt_sigaction). */
+    sigemptyset(&stop);
+    sigaddset(&stop, MLDR_TRACEE_STOP_SIGNAL);
+    (void)freebsd_raw_syscall(SYS_sigprocmask, SIG_BLOCK, (long)&stop,
+                              (long)&before, 0, 0, 0);
+
     ret = freebsd_raw_syscall(SYS_execve, (long)path, (long)argv, (long)envp,
                               0, 0, 0);
+
+    (void)freebsd_raw_syscall(SYS_sigprocmask, SIG_SETMASK, (long)&before,
+                              0, 0, 0, 0);
+    /* END_TRACEE_STOP_HELD */
 
     for (int ls = 1; ls <= 31; ls++) {
         if (changed & (1u << (ls - 1)))
