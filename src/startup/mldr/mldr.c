@@ -58,6 +58,7 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
 #endif
 #include <pthread.h>
 #include <sys/utsname.h>
+#include "../../include/darling/env_switch.h"
 #ifdef DARLING_FREEBSD
 #include "freebsd_syscall_trap.h"
 #include <signal.h>
@@ -267,7 +268,12 @@ int main(int argc, char** argv, char** envp)
 			ENV_VAR_MATCHES("__mldr_bprefs=")   ||
 			ENV_VAR_MATCHES("__mldr_sockpath=") ||
 			ENV_VAR_MATCHES("__mldr_lifetime_pipe=") ||
-			ENV_VAR_MATCHES("__mldr_sigign=")
+			ENV_VAR_MATCHES("__mldr_sigign=") ||
+			/* START_MLDR_STUB_SWITCH */
+			// the stubs only ask whether STUB_VERBOSE is there, so a value that means off must not reach them
+			(ENV_VAR_MATCHES("STUB_VERBOSE=") &&
+				!darling_env_value_on(mldr_load_results.envp[i] + sizeof("STUB_VERBOSE=") - 1))
+			/* END_MLDR_STUB_SWITCH */
 		) {
 			size_t len_after = 0;
 			char* removed = mldr_load_results.envp[i];
