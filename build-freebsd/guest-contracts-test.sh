@@ -380,6 +380,7 @@ SMOKE="$HERE/../tests/launch-dynamic-smoke.c"
 # directories and the links into them, one made without them is not reused, one made with them is
 {
 	printf '#include <errno.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/stat.h>\n#include <unistd.h>\n'
+	printf '#include "%s"\n' "$HERE/../src/include/darling/env_switch.h"
 	sed -n '/\/\* START_GUEST_ROOT_LAYOUT/,/\/\* END_STAGE_KEEP_POLICY/p' "$SMOKE"
 	printf 'int main(int argc, char **argv) {\n(void)argv;\nif (argc > 1) return lay_out_guest_root() != 0;\n'
 	printf 'const char *why = full_stage_reason();\nputs(why ? why : "keep");\nreturn 0;\n}\n'

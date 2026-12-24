@@ -13,6 +13,7 @@
 #include "elfcalls.h"
 #include "threads.h"
 #include "trap_log.h"
+#include "../../../include/darling/env_switch.h"
 #include "../freebsd_syscall_trap.h" /* MLDR_GUEST_ENTRY */
 #include <sys/un.h>
 #include <sys/socket.h>
@@ -24,10 +25,7 @@
  * never run inside a signal handler), getenv per call is fine there. */
 static int mldr_trap_log_enabled_elf(void)
 {
-	const char *v = getenv("DARLING_TRAP_LOG");
-
-	/* set, non-empty and not "0" (as DARLING_TRAP_LOG_HANDLERS) */
-	return v != NULL && v[0] != '\0' && v[0] != '0';
+	return darling_env_switch("DARLING_TRAP_LOG");
 }
 
 static void* dlopen_simple(const char* name)

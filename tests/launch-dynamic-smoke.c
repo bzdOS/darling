@@ -45,6 +45,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <dirent.h>
+#include "../src/include/darling/env_switch.h"
 
 /* Per-run darlingserver prefix: DARLING_PREFIX (must be /tmp/darling-run.*, made
  * by the run script, which also kills the server and removes the directory) or a
@@ -157,7 +158,7 @@ static void stage_tree(const char *od, const char *rel) {
         snprintf(mark, sizeof(mark), "%s/.stage-tree-done", dst);
         /* The link pass creates dst before this runs, so a directory alone
          * proves nothing; only the marker written after a finished copy does. */
-        if (getenv("DARLING_SMOKE_REFRESH") == NULL && stat(mark, &kst) == 0) {
+        if (!darling_env_switch("DARLING_SMOKE_REFRESH") && stat(mark, &kst) == 0) {
             /* Reuse is keyed on the marker, not on content: a copy cut short by
              * an interrupted transfer left a short file behind and every later
              * run kept it (the truncated CFT framework past end of file). Verify
@@ -461,8 +462,7 @@ static void stage_symlinks(const char *od, const char *rel) {
     char src[1024], dst[1024];
     struct stat st;
     struct stage_symlinks_stats stats = {0};
-    const char *flag = getenv("DARLING_STAGE_SYMLINKS");
-    int enabled = (flag == NULL || strcmp(flag, "0") != 0);
+    int enabled = darling_env_value_on_by_default(getenv("DARLING_STAGE_SYMLINKS"));
 
     if (!enabled) {
         printf("staging: symlinks OFF (DARLING_STAGE_SYMLINKS=0) -- regular"
@@ -757,7 +757,7 @@ static int lay_out_guest_root(void) {
  * cleanup cannot disagree. */
 static const char *full_stage_reason(void) {
     struct stat st;
-    if (getenv("DARLING_SMOKE_REFRESH") != NULL) return "DARLING_SMOKE_REFRESH=1";
+    if (darling_env_switch("DARLING_SMOKE_REFRESH")) return "DARLING_SMOKE_REFRESH=1";
     if (stat(LOCAL_OVERLAY "/usr/lib/libSystem.B.dylib", &st) < 0)
         return "sentinel missing: " LOCAL_OVERLAY "/usr/lib/libSystem.B.dylib";
     if (!guest_root_laid_out()) return "guest root without the /private layout";
@@ -1053,7 +1053,7 @@ fprintf(stderr, "[launch] STAGE-STEP etc t=%lds\n", (long)(time(NULL) - launch_t
         /* Same reuse as stage_tree: a finished copy (marker) is kept unless a
          * full stage was asked for; the overlay wipe above already removed it
          * under DARLING_SMOKE_REFRESH=1. */
-        if (getenv("DARLING_SMOKE_REFRESH") == NULL &&
+        if (!darling_env_switch("DARLING_SMOKE_REFRESH") &&
             stat(tz_mark, &tz_st) == 0) {
             printf("time zone data kept locally: %s/var/db/timezone\n", LOCAL_OVERLAY);
         } else if (stat(tz_src, &tz_st) == 0) {
@@ -1130,7 +1130,7 @@ fprintf(stderr, "[launch] STAGE-STEP binary t=%lds\n", (long)(time(NULL) - launc
                 snprintf(fw_src_file, sizeof(fw_src_file), "%s/Versions/Current/Google Chrome for Testing Framework", fw_src);
                 int fw_missing = (stat(fw_file, &fw_st) < 0) || (stat(fw_src_file, &fw_src_st) < 0);
                 int fw_size_mismatch = (!fw_missing) && (fw_st.st_size != fw_src_st.st_size);
-                int need_stage = (getenv("DARLING_SMOKE_REFRESH") != NULL) || fw_missing || fw_size_mismatch;
+                int need_stage = darling_env_switch("DARLING_SMOKE_REFRESH") || fw_missing || fw_size_mismatch;
                 if (need_stage) {
                     char stage_cmd[1536];
                     /* The framework's top-level entry is itself a symlink
@@ -1630,7 +1630,7 @@ fprintf(stderr, "[launch] STAGE-STEP pre-dserver t=%lds\n", (long)(time(NULL) - 
     /* No launchd in this prefix: guests start with a NULL bootstrap port. darling-bootstrap.dylib (built by
      * build-freebsd/build-bootstrap-shim.sh) serves bootstrap_check_in/look_up from inside the guest.
      * DARLING_NO_BOOTSTRAP_SHIM=1 turns the insertion off. */
-    if (!getenv("DARLING_NO_BOOTSTRAP_SHIM") &&
+    if (!darling_env_switch("DARLING_NO_BOOTSTRAP_SHIM") &&
         (strcmp(test_bin, "chrome-macho") == 0 || strcmp(test_bin, "bootstrap-probe-macho") == 0 ||
          strcmp(test_bin, "rendezvous-bootstrap-probe-macho") == 0 ||
          strcmp(test_bin, "fileport-makefd-probe-macho") == 0)) {

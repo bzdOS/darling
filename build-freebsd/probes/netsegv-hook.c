@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stdarg.h>
+#include "../../src/include/darling/env_switch.h"
 #include <errno.h>
 
 typedef unsigned int u32;
@@ -83,7 +84,7 @@ static void on_segv(int sig, void *info, void *uc)
 }
 __attribute__((constructor)) static void init(void)
 {
-	g_on = getenv("DARLING_NETSEGV_PROBE") != 0;
+	g_on = darling_env_switch("DARLING_NETSEGV_PROBE");
 	if (!g_on) return;
 	struct my_sa sa = { on_segv, 0, 0x40 };
 	sigaction(11, &sa, 0);

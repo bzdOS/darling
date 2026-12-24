@@ -9,6 +9,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <stdio.h>
+#include "../../src/include/darling/env_switch.h"
 
 extern void objc_exception_throw(void *);
 extern void __cxa_throw(void *, void *, void (*)(void *));
@@ -21,7 +22,7 @@ extern int class_respondsToSelector(void *, void *);
 static int on(void)
 {
 	static int v = -1;
-	if (v < 0) v = getenv("DARLING_THROW_TRACE") != 0;
+	if (v < 0) v = darling_env_switch("DARLING_THROW_TRACE");
 	return v;
 }
 static const char *str_of(void *o)

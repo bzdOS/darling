@@ -28,17 +28,19 @@ unsigned char _CFIsCFObject(const void *cf) {
 /* ___CFInitialize needs no help: CFRuntime.c declares it
  * __attribute__((constructor)), and dyld runs image constructors. */
 
-/* Runtime-gated diagnostic print: enabled when CFDBG is set in the guest env,
+/* Runtime-gated diagnostic print: enabled by the CFDBG switch in the guest env,
  * unbuffered via write(2) so output survives a crash, single-line friendly.
  * Declared in cf-deritem-force.h, which is force-included into every CF TU. */
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <unistd.h>
+#include "../../src/include/darling/env_switch.h"
 
 void _CFDBG(const char *fmt, ...) {
     static int on = -1;
-    if (on < 0) on = (getenv("CFDBG") != NULL);
+    if (on < 0) on = darling_env_switch("CFDBG");
     if (!on) return;
     char buf[512];
     va_list ap;

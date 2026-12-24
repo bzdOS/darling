@@ -13,6 +13,7 @@
 #include <pthread.h>
 #include <string.h>
 #include <stdlib.h>
+#include "../../src/include/darling/env_switch.h"
 #include <unistd.h>
 
 #define NAMELEN 128
@@ -97,7 +98,7 @@ static void *serve(void *arg)
 __attribute__((constructor)) static void bootstrap_shim_init(void)
 {
 	mach_port_t cur = MACH_PORT_NULL;
-	if (getenv("DARLING_NO_BOOTSTRAP_SHIM")) return;
+	if (darling_env_switch("DARLING_NO_BOOTSTRAP_SHIM")) return;
 	if (task_get_special_port(mach_task_self(), TASK_BOOTSTRAP_PORT, &cur) == KERN_SUCCESS && cur != MACH_PORT_NULL) {
 		mach_port_type_t t = 0;
 		if (mach_port_type(mach_task_self(), cur, &t) == KERN_SUCCESS && !(t & MACH_PORT_TYPE_DEAD_NAME)) return;
@@ -123,7 +124,7 @@ static void shim_trace(const char *fmt, long a, long b, long c, const char *s)
 {
 	char buf[256];
 	int n;
-	if (!getenv("DARLING_SHIM_TRACE") || __sync_fetch_and_sub(&shim_trace_budget, 1) <= 0) return;
+	if (!darling_env_switch("DARLING_SHIM_TRACE") || __sync_fetch_and_sub(&shim_trace_budget, 1) <= 0) return;
 	n = snprintf(buf, sizeof buf, fmt, a, b, c, s ? s : "(null)");
 	if (n > 0) write(2, buf, n < (int)sizeof buf ? n : (int)sizeof buf - 1);
 }
@@ -263,7 +264,7 @@ static int shim_kevent64_call(int kq, const struct shim_kevent64 *cl, int nch, s
 	for (i = 0; i < nch; i++) if (cl[i].filter == SHIM_EVFILT_VNODE) any = 1;
 	if (!any) {
 		r = kevent64(kq, cl, nch, el, nev, fl, ts);
-		if (nch > 0 && cl && getenv("DARLING_SHIM_TRACE") && (r < 0 || (cl[0].flags & 1)))
+		if (nch > 0 && cl && darling_env_switch("DARLING_SHIM_TRACE") && (r < 0 || (cl[0].flags & 1)))
 			shim_trace("SHIM-TRACE kevent64 nch=%ld filter=%ld ret=%ld %.0s\n", nch, cl[0].filter, r, 0);
 		return r;
 	}

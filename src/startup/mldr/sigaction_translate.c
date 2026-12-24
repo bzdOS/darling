@@ -32,6 +32,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include <errno.h>
+#include "../../include/darling/env_switch.h"
 
 /* ── Linux wire-format struct sigaction (SPEC §1) ─────────────────────────
  *
@@ -403,7 +404,7 @@ sat_deliver_to_guest(int native_signo, siginfo_t *native_info,
         unsigned long c = __atomic_add_fetch(&mldr_sig65_tramp_count, 1, __ATOMIC_RELAXED);
         static int sig65_print = -1;   /* DARLING_SIG65_COUNT=1 prints every entry (the process may leave without an exit hook we see) */
         if (sig65_print < 0)
-            sig65_print = getenv("DARLING_SIG65_COUNT") != NULL;
+            sig65_print = darling_env_switch("DARLING_SIG65_COUNT");
         if (sig65_print)
             dprintf(2, "[sig65-count] tramp=%lu\n", c);
     }
@@ -567,7 +568,7 @@ sat_deliver_to_guest(int native_signo, siginfo_t *native_info,
          * nothing changes. */
         static int int3_resume_armed = -1;
         if (int3_resume_armed < 0)
-            int3_resume_armed = getenv("DARLING_INT3_RESUME") != NULL;
+            int3_resume_armed = darling_env_switch("DARLING_INT3_RESUME");
         if (int3_resume_armed && si_code == TRAP_BRKPT &&
             (uintptr_t)si_addr == (uintptr_t)rip) {
             uint8_t *at = (uint8_t *)(uintptr_t)rip;

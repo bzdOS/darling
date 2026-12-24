@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stdarg.h>
+#include "../../src/include/darling/env_switch.h"
 static void out_chain_note(void *);
 
 typedef struct { uint64_t cls; void *cleanup; uintptr_t p1, p2; } uexc;
@@ -158,7 +159,7 @@ static void out_chain_note(void *h)
 }
 __attribute__((constructor)) static void init(void)
 {
-	g_on = getenv("DARLING_UNWIND_PROBE") != 0;
+	g_on = darling_env_switch("DARLING_UNWIND_PROBE");
 	if (!g_on) return;
 	struct my_sa sa = { on_trap, 0, 0x40 };
 	sigaction(5, &sa, 0);

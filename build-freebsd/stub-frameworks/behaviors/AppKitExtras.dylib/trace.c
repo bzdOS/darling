@@ -15,6 +15,7 @@
  * entries are located by offset from the image header (tests/vendor/wayland-backend/Wayland, sha256 b918e22e...).
  * Compositor events and wl_display_dispatch are not traced (their entries have another prologue). */
 #include "../objc-proto.h"
+#include "../../../../src/include/darling/env_switch.h"
 typedef void *Method;
 struct mach_header;
 extern const char *getenv(const char *);
@@ -512,8 +513,8 @@ static void on_image(const struct mach_header *mh, long slide)
 __attribute__((constructor)) static void appkit_extras_trace(void)
 {
     unsigned int i, n;
-    const char *v = getenv("DARLING_APPKIT_TRACE");
-    if (!v || !*v || (v[0] == '0' && !v[1]))
+    const char *v;
+    if (!darling_env_value_on(v = getenv("DARLING_APPKIT_TRACE")))
         return;
     tr("DARLING_APPKIT_TRACE=%s on\n", v);
     try_window();

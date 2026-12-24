@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stdarg.h>
+#include "../../src/include/darling/env_switch.h"
 
 typedef struct { const char *dli_fname; void *dli_fbase; const char *dli_sname; void *dli_saddr; } dlinfo;
 extern int dladdr(const void *, dlinfo *);
@@ -82,7 +83,7 @@ static void on_trap(int sig, void *info, void *uc)
 }
 __attribute__((constructor)) static void init(void)
 {
-	g_on = getenv("DARLING_NULLSRC_PROBE") != 0;
+	g_on = darling_env_switch("DARLING_NULLSRC_PROBE");
 	if (!g_on) return;
 	struct my_sa sa = { on_trap, 0, 0x40 };
 	sigaction(5, &sa, 0);

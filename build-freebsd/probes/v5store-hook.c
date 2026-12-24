@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stdarg.h>
+#include "../../src/include/darling/env_switch.h"
 #include <errno.h>
 #include <time.h>
 #include <sys/time.h>
@@ -129,7 +130,7 @@ static void on_trap(int sig, void *info, void *uc)
 }
 __attribute__((constructor)) static void init(void)
 {
-	g_on = getenv("DARLING_V5STORE_PROBE") != 0;
+	g_on = darling_env_switch("DARLING_V5STORE_PROBE");
 	if (!g_on) return;
 	struct my_sa sa = { on_trap, 0, 0x40 };
 	sigaction(5, &sa, 0);

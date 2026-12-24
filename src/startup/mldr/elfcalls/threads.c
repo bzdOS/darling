@@ -18,6 +18,7 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
 */
 
 #include "threads.h"
+#include "../../../include/darling/env_switch.h"
 #include <pthread.h>
 #include <sys/mman.h>
 #include <semaphore.h>
@@ -496,7 +497,7 @@ int __darling_thread_rpc_socket(void) {
 		static int log_enabled = -1;
 
 		if (log_enabled < 0)
-			log_enabled = (getenv("MLDR_LOG_RPC_SOCKET") != NULL);
+			log_enabled = darling_env_switch("MLDR_LOG_RPC_SOCKET");
 		if (log_enabled) {
 			long tid = 0;
 			thr_self(&tid);

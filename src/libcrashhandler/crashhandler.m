@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <stdio.h>
+#include "../include/darling/env_switch.h"
 //#include "../../config.h"
 
 #ifndef TEST
@@ -26,7 +27,7 @@ static char* g_originalCwd = NULL;
 
 void setSignalHandlers()
 {
-	if (getenv("DARLING_NO_HANDLER") == NULL)
+	if (!darling_env_switch("DARLING_NO_HANDLER"))
 	{
 		struct sigaction act;
 

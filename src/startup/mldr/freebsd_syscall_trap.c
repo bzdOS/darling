@@ -142,6 +142,7 @@
 #include "sigaction_translate.h" /* mldr_sys_rt_sigaction — see LINUX_SYS_rt_sigaction */
 #include "linux_ucontext.h"      /* struct linux_stack_compat, see mldr_deliver_guest_signal */
 #include "trap_log.h"            /* exit-caller logging slice — write(2) markers */
+#include "../../include/darling/env_switch.h"
 #include "elfcalls/dthreads.h"    /* dthread stack list for the FATAL anon-owner line */
 #include "crash_dump.h"           /* guarded reads for the diagnostics of the trap and of the crash handler */
 #include "elfcalls/elfcalls.h"    /* elfcalls_cut_short_by_server */
@@ -3253,7 +3254,7 @@ mldr_note_mapping(void *base, size_t size, int fd, bool executable)
         path = "<path unavailable>";
 
     if (log_enabled < 0)
-        log_enabled = (getenv("MLDR_LOG_MAPPINGS") != NULL);
+        log_enabled = darling_env_switch("MLDR_LOG_MAPPINGS");
     if (log_enabled)
         TRAPLOG("[darling-mldr] %s-mapping %p+0x%zx fd=%d %s\n",
                 executable ? "exec" : "data", base, size, fd, path);
@@ -4365,7 +4366,7 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          */
         static int log_epoll = -1;
         if (log_epoll < 0)
-            log_epoll = (getenv("MLDR_LOG_EPOLL") != NULL);
+            log_epoll = darling_env_switch("MLDR_LOG_EPOLL");
         if (log_epoll) {
             TRAPLOG("[darling-mldr] epoll_wait(kq=%d) -> %ld event(s)\n",
                     epfd, n);
@@ -6583,7 +6584,7 @@ static int
 mldr_dupdiag_enabled(void)
 {
     if (mldr_dupdiag_on < 0)
-        mldr_dupdiag_on = getenv("DARLING_SIG65_COUNT") != NULL;
+        mldr_dupdiag_on = darling_env_switch("DARLING_SIG65_COUNT");
     return mldr_dupdiag_on;
 }
 
@@ -6760,7 +6761,7 @@ mldr_sigill_dup_write_report(void)
     char tmp[24];
     char *lo;
     static const char tag[] = "[sigill-dup] dups=";
-    if (getenv("DARLING_SIG65_COUNT") == NULL)
+    if (!darling_env_switch("DARLING_SIG65_COUNT"))
         return;
     if (__atomic_exchange_n(&mldr_sigill_dups_reported, 1, __ATOMIC_RELAXED))
         return;
@@ -8079,16 +8080,12 @@ setup_macos_syscall_trap(void)
 {
     /* exit-caller logging slice: capture the gate before any thread exists */
     {
-        /* set, non-empty and not "0" (as DARLING_TRAP_LOG_HANDLERS below) */
-        const char *tl = getenv("DARLING_TRAP_LOG");
-
-        mldr_trap_log_enabled = (tl != NULL && tl[0] != '\0' && tl[0] != '0');
+        mldr_trap_log_enabled = darling_env_switch("DARLING_TRAP_LOG");
     }
     /* survive-window slice: handler-side sub-gate; DARLING_TRAP_LOG_HANDLERS=0
      * silences only the in-handler write(2) markers. */
     {
-        const char *h = getenv("DARLING_TRAP_LOG_HANDLERS");
-        mldr_trap_log_handlers = (h == NULL || h[0] != '0');
+        mldr_trap_log_handlers = darling_env_value_on_by_default(getenv("DARLING_TRAP_LOG_HANDLERS"));
     }
 
     /* Alternate stack: prevents the handler from clobbering the Mach-O stack */
