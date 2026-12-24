@@ -807,3 +807,5 @@ xnu xnu-emulation-host-clock.patch
 xnu xnu-emulation-boottime-commpage.patch
 # madvise() answered success for MADV_FREE and MADV_FREE_REUSABLE without releasing anything
 xnu emulation-madvise-release.patch
+# mincore() refused what Darwin accepts: an unaligned address, a range with a hole
+xnu emulation-mincore-range.patch
