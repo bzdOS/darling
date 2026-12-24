@@ -1,0 +1,43 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/time/gettimeofday.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/time/gettimeofday.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/time/gettimeofday.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/time/gettimeofday.c
+@@ -10,26 +10,22 @@
+ long sys_gettimeofday(struct bsd_timeval* tv, struct timezone* tz, uint64_t* mach_time)
+ {
+ 	int ret;
+-	struct linux_timeval ltv;
+ 
+-	ret = LINUX_SYSCALL(__NR_gettimeofday, &ltv, tz);
++	/* START_GETTIMEOFDAY_OUTPUTS */
++	// Every output is optional. The host writes the date and the time zone itself, its timeval being laid out like
++	// ours, so it answers EFAULT for one it cannot write. With no time zone asked for, it writes one, eight bytes, over
++	// the mach time: EFAULT for that too, at no call of its own.
++	void* zone = tz != NULL ? (void*)tz : (void*)mach_time;
++
++	ret = LINUX_SYSCALL(__NR_gettimeofday, tv, zone);
++	if (ret >= 0 && tz != NULL && mach_time != NULL)
++		ret = LINUX_SYSCALL(__NR_gettimeofday, NULL, mach_time);
++
+ 	if (ret < 0)
+-	{
+ 		ret = errno_linux_to_bsd(ret);
+-	}
+-	else
+-	{
+-		/* START_GETTIMEOFDAY_OUTPUTS */
+-		// every output is optional; the third takes the mach time that goes with the date
+-		if (tv != NULL)
+-		{
+-			tv->tv_sec = ltv.tv_sec;
+-			tv->tv_usec = ltv.tv_usec;
+-		}
+-		if (mach_time != NULL)
+-			*mach_time = mach_absolute_time();
+-		/* END_GETTIMEOFDAY_OUTPUTS */
+-	}
++	else if (mach_time != NULL)
++		*mach_time = mach_absolute_time(); // the third argument takes the mach time that goes with the date
++	/* END_GETTIMEOFDAY_OUTPUTS */
+ 
+ 	return ret;
+ }

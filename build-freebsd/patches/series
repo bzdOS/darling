@@ -756,3 +756,5 @@ darlingserver darlingserver-kqchan-reply-order.patch
 darlingserver darlingserver-kqchan-callback-lifetime.patch
 # xnu-emulation-getdirentries-refused.patch: errno for a directory read of what is not a directory.
 xnu xnu-emulation-getdirentries-refused.patch
+# xnu-emulation-gettimeofday-mach-time-fault.patch: an unwritable output faulted the caller instead of EFAULT.
+xnu xnu-emulation-gettimeofday-mach-time-fault.patch
