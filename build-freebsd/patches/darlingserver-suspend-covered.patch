@@ -1,0 +1,71 @@
+diff --git a/internal-include/darlingserver/thread.hpp b/internal-include/darlingserver/thread.hpp
+index 71c5ac7..ef206ea 100644
+--- a/internal-include/darlingserver/thread.hpp
++++ b/internal-include/darlingserver/thread.hpp
+@@ -150,6 +150,8 @@ namespace DarlingServer {
+ 			bool priorOverride = false;
+ 			// thread_suspended was called by this handler: its interrupt_exit re-checks the suspend count
+ 			bool suspendHandlerSeen = false;
++			// its interrupt_suspend was answered under a level opened above it: the exit of that level closes this one
++			bool answered = false;
+ 			int signal = 0;
+ 			/* START_INTERRUPT_FRAME */
+ 			// an address in the handler's frame, the same in its interrupt_enter and its interrupt_exit; 0 if the client
+diff --git a/src/call.cpp b/src/call.cpp
+index fc3a567..e4d48a3 100644
+--- a/src/call.cpp
++++ b/src/call.cpp
+@@ -929,6 +929,23 @@ void DarlingServer::Call::noteSignalArrival(const std::shared_ptr<Thread>& t) {
+ void DarlingServer::Call::closeInterruptLevel(const std::shared_ptr<Call>& self, const std::shared_ptr<Thread>& thread, uint64_t frame, int code) {
+ 	std::unique_lock lock(thread->_rwlock);
+ 
++	/* START_CLOSE_COVERED_SUSPEND */
++	// a signal the suspend handler does not block, as the stop a debugger sends to its tracee, opens a level above ours
++	// while we wait. Its handler waits for this call to end, so our reply is held for that level's exit, which closes
++	// our level too. What the client gave back goes behind what our level holds
++	if (self->number() == Call::Number::InterruptSuspend && thread->_interrupts.size() > thread->_runningLevel) {
++		auto& own = thread->_interrupts[thread->_runningLevel - 1];
++		own.answered = true;
++		lock.unlock();
++		self->sendBasicReply(code);
++		lock.lock();
++		for (auto& reply : thread->_takeReturnedRepliesLocked(self.get())) {
++			own.heldReplies.push_back(std::move(reply));
++		}
++		return;
++	}
++	/* END_CLOSE_COVERED_SUSPEND */
++
+ 	/* START_INTERRUPT_EXIT_WITHOUT_ENTER */
+ 	// the client's enters and exits do not match: there is no record to take and no duct-taped state to pop
+ 	if (!thread->_unwindToInterruptLocked(frame)) {
+@@ -946,6 +963,20 @@ void DarlingServer::Call::closeInterruptLevel(const std::shared_ptr<Call>& self,
+ 	// take our own record before anything can park: a signal that arrives meanwhile pushes its record on top of ours
+ 	auto tmp = std::move(thread->_interrupts.back());
+ 	thread->_interrupts.pop_back();
++	/* START_CLOSE_ANSWERED_BELOW */
++	while (!thread->_interrupts.empty() && thread->_interrupts.back().answered) {
++		auto& below = thread->_interrupts.back();
++		tmp.suspendHandlerSeen |= below.suspendHandlerSeen;
++		for (auto* replies : { &below.pushedReplies, &below.heldReplies }) {
++			for (auto& reply : *replies) {
++				tmp.heldReplies.push_back(std::move(reply));
++			}
++		}
++		// its state lies under ours and both go
++		++thread->_abandonedStates;
++		thread->_interrupts.pop_back();
++	}
++	/* END_CLOSE_ANSWERED_BELOW */
+ 	thread->_runningLevel = thread->_interrupts.size();
+ 	lock.unlock();
+ 
+@@ -1027,7 +1058,7 @@ void DarlingServer::Call::InterruptSuspend::processCall() {
+ 		code = -e.code().value();
+ 	}
+ 
+-	// doWork() opened the level for this call and nothing opens another above it while the client waits: it is the newest
++	// doWork() opened the level for this call. closeInterruptLevel() also handles one opened above it meanwhile
+ 	closeInterruptLevel(shared_from_this(), thread, 0, code);
+ };
+ // END_INTERRUPT_SUSPEND

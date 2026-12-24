@@ -846,3 +846,5 @@ libkqueue libkqueue-take-under-lock.patch
 darlingserver darlingserver-suspend-frame.patch
 # the stop of thread_suspend names the frame of its handler
 xnu xnu-emulation-suspend-frame.patch
+# interrupt_suspend closes its level when a handler nested into its wait holds another one above
+darlingserver darlingserver-suspend-covered.patch
