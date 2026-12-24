@@ -1,6 +1,6 @@
 #!/bin/sh
-# guest-contracts-test.sh - the list mode of guest-probe.sh, its runner, the gate line and the launcher's copy of the
-# extra programs, without a guest: the probes are shell scripts and one C file, the "compiler" copies or builds them
+# guest-contracts-test.sh - the list mode of guest-probe.sh, its runner, the gate line, the run lock and the link lines
+# of a probe, and the launcher's copy of the extra programs, without a guest: the probes are shell scripts and one C file, the "compiler" copies or builds them
 # for the host, the "launcher" copies what it is asked for into a directory and runs the runner built for the host.
 # Prints one line: GUEST-CONTRACTS-TEST pass|fail [checks]; exit 0 on pass.
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -46,6 +46,7 @@ sed -n '/^# START_SERVER_CRASH/,/^# END_SERVER_CRASH/p' "$HERE/probe-launch.sh" 
 sed -n '/^# START_SERVER_END/,/^# END_SERVER_END/p' "$HERE/probe-launch.sh" >>"$SRC/build-freebsd/probe-launch.sh"
 cat >"$T/cc" <<'EOT'
 #!/bin/sh
+echo "$*" >>"$FAKE_DIR/cc.seen"
 out=; in=
 while [ $# -gt 0 ]; do
 	case "$1" in -o) out=$2; shift ;; *.c|*.o) in=$1 ;; *libSystem*) ;; esac
@@ -65,6 +66,8 @@ printf '%s\n' "$DARLING_TEST_BINARY" >"$FAKE_DIR/binary.seen"
 printf '%s\n' "$DARLING_TEST_EXTRA_BINARIES" >"$FAKE_DIR/extra.seen"
 printf '%s\n' "$GUEST_CONTRACTS_PLAN" >"$FAKE_DIR/plan.seen"
 [ -z "$FAKE_NO_GUEST" ] || { echo "the guest did not start"; exit 1; }
+# one probe alone is the test binary itself
+[ "$DARLING_TEST_BINARY" = guest-contracts-runner-macho ] || exec "$DARLING_SRC_DIR/tests/$DARLING_TEST_BINARY"
 rm -rf "$FAKE_DIR/guest"; mkdir -p "$FAKE_DIR/guest"
 for _b in $(printf '%s' "$DARLING_TEST_EXTRA_BINARIES" | tr ':' ' '); do
 	cp "$DARLING_SRC_DIR/tests/$_b" "$FAKE_DIR/guest/$_b"
@@ -283,6 +286,43 @@ if command -v lockf >/dev/null 2>&1; then
 	[ "$rc" = 2 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT FAIL not run: another run holds the lock" ]; ck lock-busy $?
 	run_list 'ok-probe 10'
 	[ "$rc" = 0 ]; ck lock-held-by-the-caller $?
+	wait
+fi
+
+# one probe alone: it takes the same lock, and leaves it to a caller that says it holds it
+run_one() { # probe [VAR=value ...]; sets rc, the output is in $T/out
+	_p=$1; shift
+	rm -f "$T/launched" "$T/cc.seen"
+	env "DARLING_SRC_DIR=$SRC" "DARLING_BUILD_DIR=$T/bd" "DARLING_OVERLAY=$T/overlay" "BSD_SDK_FLAT=$T/sdk" \
+		"FAKE_DIR=$T" "PROBE_SUDO=" "PROBE_CC=$T/cc" "PROBE_LD=$T/cc" DARLING_LOCK_HELD=1 "$@" \
+		sh "$SRC/build-freebsd/guest-probe.sh" "$_p" 10 ${_word:-} >"$T/out" 2>"$T/err"
+	rc=$?
+}
+probe linked-probe <<'EOT'
+: <<'HEAD'
+ * PROBE-LINK: usr/lib/libfirst.dylib
+ * PROBE-LINK: usr/lib/libsecond.dylib */
+HEAD
+echo "PROBE-OK linked: all cases"
+EOT
+run_one linked-probe
+[ "$rc" = 0 ] && has "$T/out" "PROBE-OK linked: all cases"; ck one-probe $?
+has "$T/cc.seen" "$T/overlay/usr/lib/libfirst.dylib $T/overlay/usr/lib/libsecond.dylib $T/overlay/usr/lib/libSystem.B.dylib"
+ck link-lines $?
+# a probe with a verdict word of its own says why it failed, in capitals too
+probe worded-probe <<'EOT'
+echo "WORD-VERDICT FAIL signal=11 stage=2"
+EOT
+_word=WORD-VERDICT; run_one worded-probe; _word=
+[ "$rc" = 1 ] && has "$T/out" "WORD-VERDICT FAIL signal=11 stage=2" && has "$T/pattern.seen" "^WORD-VERDICT FAIL"
+ck one-probe-fail-in-capitals $?
+if command -v lockf >/dev/null 2>&1; then
+	lockf -k "$T/bd/.darling-run.lock" sleep 8 &
+	sleep 1
+	run_one linked-probe DARLING_LOCK_HELD= PROBE_LOCK_WAIT=1
+	[ "$rc" = 2 ] && [ ! -f "$T/launched" ] && has "$T/out" "PROBE-FAIL linked-probe not run: another run holds the lock"; ck one-lock-busy $?
+	run_one linked-probe PROBE_LOCK_WAIT=1
+	[ "$rc" = 0 ]; ck one-lock-held-by-the-caller $?
 	wait
 fi
 

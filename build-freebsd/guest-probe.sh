@@ -6,11 +6,14 @@
 #   this run started, the verdict) is the same for all of them and lives here.
 # INTERFACE: sh build-freebsd/guest-probe.sh <probe> [wait-secs] [verdict]
 #   <probe>    tests/src/<probe>.c, built into tests/<probe>-macho
-#   <verdict>  how the probe starts its verdict line; default PROBE. Pass is "<verdict>-OK ..." or "<verdict> pass ..."
+#   <verdict>  how the probe starts its verdict line; default PROBE. Pass is "<verdict>-OK ..." or "<verdict> pass ...",
+#   fail is "<verdict>-FAIL ..." or "<verdict> fail ...", the word in either case
 #   A probe that cannot see from inside the guest whether the case it tests happened says in the header of its source
 #   what the run must hold: "PROBE-ENV: VAR=value ..." (added to the guest launch, PROBE_ENV overrides it) and
 #   "PROBE-EVIDENCE: <fixed string>" (in the run log). It ends with "<verdict>-RAN ...": "<verdict>-OK ... hits=<N>" when
 #   the log holds the string, "<verdict>-UNTESTED ..." when it does not.
+#   A probe that needs more than the system library names each other one in its header, a line "PROBE-LINK:
+#   <path under the overlay>".
 #   Env: DARLING_SRC_DIR, DARLING_BUILD_DIR, DARLING_OVERLAY; PROBE_ENV - extra VAR=value words for the guest;
 #   DARLING_NODE_LOCK - lock of the guest root when several build directories share it; DARLING_SMOKE_REFRESH=1 - stage
 #   the guest root anew (over a minute); by default it is reused, each tree checked against the overlay by md5.
@@ -38,8 +41,8 @@ SUDO="${PROBE_SUDO-sudo}"
 # runner as one more process that has to say why it ends. The guest ends with its server, so such a line runs last,
 # wherever it is written, and there is one at most. It runs as "<probe>.server-kill", so the probe may have an ordinary
 # line too.
-# Env also: DARLING_LOCK_HELD - the caller holds the run lock of the build directory already; PROBE_SUDO, PROBE_CC,
-# PROBE_LD - the commands to use (the self-test has no guest and no compiler).
+# Env also: DARLING_LOCK_HELD - the caller holds the run lock of the build directory already (the run of one probe
+# honours it too); PROBE_SUDO, PROBE_CC, PROBE_LD - the commands to use (the self-test has no guest and no compiler).
 # Contract: a list that is empty or has a line nobody can read is a failure, never a pass of nothing.
 LIST=; NAMES=; PLAN=; FULL_ONLY=0
 case "$NAME" in
@@ -91,11 +94,15 @@ trap 'probe_owned_kill; rm -rf "$WORK"' EXIT
 trap 'exit 2' INT TERM HUP
 build_probe() { # name [entry]: tests/src/<name>.c -> tests/<entry>-macho; the entry is the name unless given
 	_as=${2:-$1}
+	_link=
+	for _l in $(sed -n 's/^ \* *PROBE-LINK: *\([^ ]*\).*/\1/p' "${SRC}/tests/src/$1.c" 2>/dev/null); do
+		_link="$_link ${OD}/$_l"
+	done
 	"${PROBE_CC:-clang}" -target x86_64-apple-macos10.12 -nostdinc -D__DARWIN_ONLY_UNIX_CONFORMANCE=1 -O1 -w \
 		-I"${SRC}/tests/vendor/fakesdk" -I"${SDK_FLAT}/usr/include" \
 		-c "${SRC}/tests/src/$1.c" -o "${WORK}/${_as}.o" &&
 	"${PROBE_LD:-ld64.lld}" -w -arch x86_64 -platform_version macos 10.12 10.12 -syslibroot "${OD}" -Z \
-		-o "${WORK}/${_as}" "${WORK}/${_as}.o" "${OD}/usr/lib/libSystem.B.dylib" &&
+		-o "${WORK}/${_as}" "${WORK}/${_as}.o" ${_link} "${OD}/usr/lib/libSystem.B.dylib" &&
 	install -m 755 "${WORK}/${_as}" "${SRC}/tests/${_as}-macho"
 }
 BROKEN=
@@ -217,15 +224,22 @@ server_departure() {
 }
 # END_SERVER_DEPARTURE
 
-# START_RUN_LIST
-if [ -n "$LIST" ]; then
-	# this shell holds the locks on its descriptors, so they are freed however the run ends
+# START_RUN_LOCKS
+# Contract: the shell holds the locks on its descriptors, so they are freed however the run ends. A caller that holds
+# the run lock of the build directory says so with DARLING_LOCK_HELD: asking for it again would wait on the caller.
+take_locks() {
 	exec 8>>"${DARLING_NODE_LOCK:-/dev/null}" 9>>"${BD}/.darling-run.lock"
 	_fds="${DARLING_NODE_LOCK:+8}"
-	[ -n "$DARLING_LOCK_HELD" ] || _fds="$_fds 9"
+	[ -n "${DARLING_LOCK_HELD:-}" ] || _fds="$_fds 9"
 	for _fd in $_fds; do
 		lockf -t "${PROBE_LOCK_WAIT:-300}" $_fd || not_run "another run holds the lock"
 	done
+}
+# END_RUN_LOCKS
+
+# START_RUN_LIST
+if [ -n "$LIST" ]; then
+	take_locks
 	LOG="${BD}/${NAME}.log"
 	: >"$LOG"
 	DEPARTURE=; DEPARTED=
@@ -258,18 +272,14 @@ fi
 # END_RUN_LIST
 
 # START_RUN_PROBE
-# this shell holds the locks on its descriptors, so they are freed however the probe ends
-exec 8>>"${DARLING_NODE_LOCK:-/dev/null}" 9>>"${BD}/.darling-run.lock"
-for _fd in ${DARLING_NODE_LOCK:+8} 9; do
-	lockf -t "${PROBE_LOCK_WAIT:-300}" $_fd || { echo "${VERDICT}-FAIL ${NAME} not run: another run holds the lock"; exit 2; }
-done
+take_locks
 LOG="${BD}/${NAME}.log"
 DECLARED_ENV=$(sed -n 's/^ \* *PROBE-ENV: *//p' "${SRC}/tests/src/${NAME}.c")
 EVIDENCE=$(sed -n 's/^ \* *PROBE-EVIDENCE: *//p' "${SRC}/tests/src/${NAME}.c" | head -1)
-_wait_for="^${VERDICT}-OK\|^${VERDICT}-RAN \|^${VERDICT}-FAIL\|^${VERDICT} pass\|^${VERDICT} fail\|FATAL signal\|Terminating due to uncaught"
+_wait_for="^${VERDICT}-OK\|^${VERDICT}-RAN \|^${VERDICT}-FAIL\|^${VERDICT} pass\|^${VERDICT} fail\|^${VERDICT} FAIL\|FATAL signal\|Terminating due to uncaught"
 [ -z "${PROBE_SERVER_KILL:-}" ] || _wait_for="${_wait_for}\|^${VERDICT} kill-server"
 probe_launch "$LOG" "$WAIT" "$_wait_for" \
-	sudo timeout -k 5 "$((WAIT + 30))" env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
+	$SUDO timeout -k 5 "$((WAIT + 30))" env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
 	"DARLING_TEST_BINARY=${NAME}-macho" ${DARLING_SMOKE_REFRESH:+"DARLING_SMOKE_REFRESH=$DARLING_SMOKE_REFRESH"} ${DECLARED_ENV} ${PROBE_ENV} \
 	${PROBE_SERVER_KILL:+PROBE_SERVER_KILL=$PROBE_SERVER_KILL} \
 	"${BD}/launch-dynamic" 8>&- 9>&-
@@ -291,7 +301,7 @@ fi
 probe_owned_kill
 echo "log=$LOG" >&2
 # the fixed-string filter goes first: an alternation over a log of this size takes minutes
-_line=$(grep -aF "${VERDICT}" "$LOG" | grep -a "^${VERDICT}-OK\|^${VERDICT}-RAN \|^${VERDICT}-FAIL\|^${VERDICT} pass\|^${VERDICT} fail" | head -1)
+_line=$(grep -aF "${VERDICT}" "$LOG" | grep -a "^${VERDICT}-OK\|^${VERDICT}-RAN \|^${VERDICT}-FAIL\|^${VERDICT} pass\|^${VERDICT} fail\|^${VERDICT} FAIL" | head -1)
 _crash=$(probe_server_crash "$LOG") && { echo "${VERDICT}-FAIL ${NAME} the server crashed: ${_crash} (verdict: ${_line:-none})"; exit 1; }
 # START_EVIDENCE_VERDICT
 # why: a run that never met the case under test says nothing about it, so it must not read as green
