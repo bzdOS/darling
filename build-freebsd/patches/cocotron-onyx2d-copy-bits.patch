@@ -1,0 +1,165 @@
+diff -ru a/AppKit/NSBitmapImageRep.m b/AppKit/NSBitmapImageRep.m
+--- a/AppKit/NSBitmapImageRep.m	2026-12-24 15:32:40.707164687 +0300
++++ b/AppKit/NSBitmapImageRep.m	2026-12-24 15:32:40.708996791 +0300
+@@ -281,9 +281,9 @@
+         return nil;
+     }
+ 
+-    [self initWithData: (NSData *) CGContextCaptureBitmap(graphicsPort, rect)];
+-
+-    return self;
++    // nil, and self is gone, when there is nothing to capture
++    return [self initWithData: (NSData *) CGContextCaptureBitmap(graphicsPort,
++                                                                 rect)];
+ }
+ 
+ - initWithData: (NSData *) data {
+diff -ru a/Onyx2D/O2Context_builtin.m b/Onyx2D/O2Context_builtin.m
+--- a/Onyx2D/O2Context_builtin.m	2026-12-24 15:32:40.707099024 +0300
++++ b/Onyx2D/O2Context_builtin.m	2026-12-24 15:32:40.708926042 +0300
+@@ -27,6 +27,7 @@
+ #import <Onyx2D/O2Exceptions.h>
+ #import <Onyx2D/O2GraphicsState.h>
+ #import <Onyx2D/O2Image.h>
++#import <Onyx2D/O2ImageDestination.h>
+ #import <Onyx2D/O2MutablePath.h>
+ #import <Onyx2D/O2Paint_axialGradient.h>
+ #import <Onyx2D/O2Paint_color.h>
+@@ -44,6 +45,121 @@
+ 
+ @implementation O2Context_builtin
+ 
++// START_DEVICE_PIXELS
++// where drawing goes now: the transparency layer on top, or the surface of the context
++static O2Surface *targetSurface(O2Context_builtin *self) {
++    if ([self->_layerStack count] > 0)
++        return O2LayerGetSurface([self->_layerStack lastObject]);
++    return self->_surface;
++}
++
++typedef struct {
++    int x0, y0, x1, y1;
++} DevicePixels;
++
++// the pixels a rectangle of user space touches. An axis of the device may run the other way, so the corners are sorted
++static DevicePixels devicePixels(O2Rect rect, O2AffineTransform toDevice) {
++    O2Point a = O2PointApplyAffineTransform(rect.origin, toDevice);
++    O2Point b = O2PointApplyAffineTransform(
++            O2PointMake(rect.origin.x + rect.size.width,
++                        rect.origin.y + rect.size.height),
++            toDevice);
++    DevicePixels result = {
++            (int) floor(MIN(a.x, b.x)), (int) floor(MIN(a.y, b.y)),
++            (int) ceil(MAX(a.x, b.x)), (int) ceil(MAX(a.y, b.y))};
++
++    return result;
++}
++
++// Moves pixels that are drawn already. rect.origin comes to point; what the surface does not hold is not copied, and
++// nothing changes outside the clip.
++- (void) copyBitsInRect: (O2Rect) rect
++                toPoint: (O2Point) point
++                 gState: (int) gState
++{
++    O2AffineTransform toDevice =
++            O2ContextGetUserSpaceToDeviceSpaceTransform(self);
++    O2Point from = O2PointApplyAffineTransform(rect.origin, toDevice);
++    O2Point to = O2PointApplyAffineTransform(point, toDevice);
++    int dx = (int) lround(to.x - from.x), dy = (int) lround(to.y - from.y);
++    DevicePixels source = devicePixels(rect, toDevice);
++    O2Surface *surface = targetSurface(self);
++    unsigned char *bytes = O2SurfaceGetPixelBytes(surface);
++    size_t rowBytes = O2ImageGetBytesPerRow(surface);
++    size_t pixelBytes = O2ImageGetBitsPerPixel(surface) / 8;
++
++    if (bytes == NULL || self->_vpwidth <= 0 || self->_vpheight <= 0)
++        return;
++
++    int x0 = MAX(MAX(source.x0, 0), self->_vpx - dx);
++    int y0 = MAX(MAX(source.y0, 0), self->_vpy - dy);
++    int x1 = MIN(MIN(source.x1, (int) O2ImageGetWidth(surface)),
++                 self->_vpx + self->_vpwidth - dx);
++    int y1 = MIN(MIN(source.y1, (int) O2ImageGetHeight(surface)),
++                 self->_vpy + self->_vpheight - dy);
++
++    if (x0 >= x1 || y0 >= y1)
++        return;
++
++    O2SurfaceLock(surface);
++    for (int i = 0; i < y1 - y0; i++) {
++        // a row is read before the copy of another one lands on it
++        int y = dy > 0 ? y1 - 1 - i : y0 + i;
++
++        memmove(bytes + (y + dy) * rowBytes + (x0 + dx) * pixelBytes,
++                bytes + y * rowBytes + x0 * pixelBytes,
++                (x1 - x0) * pixelBytes);
++    }
++    O2SurfaceUnlock(surface);
++}
++
++// A picture of the pixels in the rectangle, transparent where the surface ends; nil for an empty rectangle.
++- (NSData *) captureBitmapInRect: (NSRect) rect {
++    DevicePixels wanted =
++            devicePixels(rect, O2ContextGetUserSpaceToDeviceSpaceTransform(self));
++    O2Surface *surface = targetSurface(self);
++    const unsigned char *bytes = O2SurfaceGetPixelBytes(surface);
++
++    if (bytes == NULL || wanted.x0 >= wanted.x1 || wanted.y0 >= wanted.y1)
++        return nil;
++
++    O2Surface *copy = [self createSurfaceWithWidth: wanted.x1 - wanted.x0
++                                            height: wanted.y1 - wanted.y0];
++    unsigned char *copyBytes = O2SurfaceGetPixelBytes(copy);
++    size_t rowBytes = O2ImageGetBytesPerRow(surface);
++    size_t copyRowBytes = O2ImageGetBytesPerRow(copy);
++    size_t pixelBytes = O2ImageGetBitsPerPixel(surface) / 8;
++    int x0 = MAX(wanted.x0, 0);
++    int x1 = MIN(wanted.x1, (int) O2ImageGetWidth(surface));
++    int y1 = MIN(wanted.y1, (int) O2ImageGetHeight(surface));
++
++    if (copyBytes == NULL) {
++        [copy release];
++        return nil;
++    }
++
++    O2SurfaceLock(surface);
++    for (int y = MAX(wanted.y0, 0); y < y1 && x0 < x1; y++)
++        memcpy(copyBytes + (y - wanted.y0) * copyRowBytes +
++                       (x0 - wanted.x0) * pixelBytes,
++               bytes + y * rowBytes + x0 * pixelBytes, (x1 - x0) * pixelBytes);
++    O2SurfaceUnlock(surface);
++
++    NSMutableData *result = [NSMutableData data];
++    O2ImageRef image = O2SurfaceCreateImage(copy);
++    O2ImageDestinationRef destination = O2ImageDestinationCreateWithData(
++            (CFMutableDataRef) result, CFSTR("public.png"), 1, NULL);
++
++    O2ImageDestinationAddImage(destination, image, NULL);
++    bool written = O2ImageDestinationFinalize(destination);
++
++    CFRelease(destination);
++    O2ImageRelease(image);
++    [copy release];
++    return written ? result : nil;
++}
++// END_DEVICE_PIXELS
++
+ + (BOOL) canInitBitmap {
+     return YES;
+ }
+@@ -1319,14 +1435,8 @@
+ void O2DContextClipAndFillEdges(O2Context_builtin *self, int fillRuleMask) {
+     O2Image *mask =
+             (self->_clipContext != nil) ? self->_clipContext->_surface : nil;
+-    O2Surface *surface;
+-
+-    if ([self->_layerStack count] > 0)
+-        surface = O2LayerGetSurface([self->_layerStack lastObject]);
+-    else
+-        surface = self->_surface;
+ 
+-    O2DContextFillEdgesOnSurface(self, surface, mask, self->_paint,
++    O2DContextFillEdgesOnSurface(self, targetSurface(self), mask, self->_paint,
+                                  fillRuleMask);
+ }
+ 

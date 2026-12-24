@@ -1,7 +1,8 @@
 /* composite-only-probe: a change of a layer is composited without any view drawing, a view marked for display is
  * drawn alone and once, and the pixels of the window after either are those of a full redraw. A view that moves,
  * resizes or leaves takes the picture of its layers with it, and a pass that moved pixels on the window while it drew
- * is followed by a full one.
+ * is followed by a full one. Pixels that are drawn already can be moved, inside the clip and over their own old place,
+ * and read back as a picture.
  * Needs a Wayland compositor: WAYLAND_DISPLAY and XDG_RUNTIME_DIR. The only link dependency is libSystem;
  * everything else is loaded at run time.
  * Prints "COMPOSITE-ONLY <case> ok|FAIL (...)" and then "PROBE-OK composite-only: N cases" or
@@ -38,6 +39,11 @@ static void *(*bitmap_image)(void *);
 static unsigned char *(*bitmap_data)(void *);
 static size_t (*bitmap_height)(void *);
 static size_t (*bitmap_stride)(void *);
+static void (*save_state)(void *);
+static void (*restore_state)(void *);
+static void (*clip_to)(void *, Rect);
+static void (*draw_image)(void *, Rect, void *);
+static void (*copy_bits)(long, Rect, Point);
 
 /* the content view, two layer backed views and a view hosting a layer */
 enum { CONTENT, FIRST, SECOND, HOST, VIEWS };
@@ -46,6 +52,7 @@ static int draws[VIEWS];
 static int version; /* selects the colour the content view draws */
 static int translucent; /* the second view draws at half alpha */
 static int scrolls; /* the second view moves pixels, by nothing, the next time it draws */
+static int moves; /* the content view moves and reads back pixels the next time it draws */
 static int failed, total;
 
 static void die(const char *what)
@@ -80,6 +87,8 @@ static int which(id self)
 	return -1;
 }
 
+static void move_pixels(void *port);
+
 static void draw_view(id self, SEL cmd, Rect dirty)
 {
 	int i = which(self);
@@ -91,6 +100,10 @@ static void draw_view(id self, SEL cmd, Rect dirty)
 	if (i < 0)
 		return;
 	draws[i]++;
+	if (i == CONTENT && moves) {
+		moves = 0;
+		move_pixels(port); /* the view is painted over what this leaves */
+	}
 	if (i == CONTENT)
 		fill_color(port, version ? 0.9 : 0.2, 0.2, version ? 0.2 : 0.9, 1);
 	else
@@ -173,6 +186,160 @@ static void res(const char *name, int ok, const char *detail)
 	if (!ok)
 		failed++;
 }
+
+/* START_MOVED_PIXELS */
+#define CELLS 4 /* the picture is CELLS x CELLS squares, each of its own colour */
+#define CELL 10
+#define SIDE (CELLS * CELL)
+
+static uint32_t cell(double x, double y, int cx, int cy)
+{
+	return pixel(CONTENT, x + cx * CELL + CELL / 2, y + cy * CELL + CELL / 2);
+}
+
+/* draws the picture and reads it; 0 when two squares look the same, for then no case would tell a wrong place */
+static int picture(void *port, double x, double y, uint32_t colours[CELLS][CELLS])
+{
+	for (int cy = 0; cy < CELLS; cy++)
+		for (int cx = 0; cx < CELLS; cx++) {
+			Rect square = { x + cx * CELL, y + cy * CELL, CELL, CELL };
+
+			fill_color(port, 0.1 + 0.25 * cx, 0.1 + 0.25 * cy, 0.5, 1);
+			fill_rect(port, square);
+			colours[cy][cx] = cell(x, y, cx, cy);
+			for (int i = 0; i < cy * CELLS + cx; i++)
+				if (colours[i / CELLS][i % CELLS] == colours[cy][cx])
+					return 0;
+		}
+	return 1;
+}
+
+static void background(void *port)
+{
+	Rect all = { 0, 0, 2000, 2000 };
+
+	fill_color(port, 0.9, 0.9, 0.9, 1);
+	fill_rect(port, all);
+}
+
+/* a picture goes over its own old place, so a row or a pixel written too early spoils one not yet read */
+static void moved_over_itself(void *port)
+{
+	char detail[128];
+	uint32_t want[CELLS][CELLS], plain;
+	int wrong = 0, spilled = 0, told_apart = 1;
+
+	background(port);
+	plain = pixel(CONTENT, 200, 90);
+	for (int k = 0; k < 4; k++) {
+		int dx = k & 1 ? -CELL : CELL, dy = k & 2 ? -CELL : CELL;
+		double x = 210 + (k & 1) * 100, y = 100 + (k >> 1) * 100;
+		Rect from = { x, y, SIDE, SIDE };
+		Point to = { x + dx, y + dy };
+
+		told_apart &= picture(port, x, y, want);
+		copy_bits(0, from, to);
+		for (int i = 0; i < CELLS * CELLS; i++)
+			wrong += cell(x + dx, y + dy, i % CELLS, i / CELLS) != want[i / CELLS][i % CELLS];
+		/* the two corners beside the way were neither read nor written */
+		spilled += cell(x, y, dx > 0 ? CELLS : -1, dy > 0 ? 0 : CELLS - 1) != plain;
+		spilled += cell(x, y, dx > 0 ? 0 : CELLS - 1, dy > 0 ? CELLS : -1) != plain;
+	}
+	snprintf(detail, sizeof detail, "%d of %d squares wrong, %d of 8 corners changed, squares told apart %d", wrong,
+			4 * CELLS * CELLS, spilled, told_apart);
+	res("pixels-move-over-their-old-place", !wrong && !spilled && told_apart, detail);
+}
+
+static void moved_inside_the_clip(void *port)
+{
+	char detail[128];
+	uint32_t want[CELLS][CELLS], plain;
+	double x = 210, y = 100;
+	Rect from = { x, y, SIDE, SIDE }, clip = { x + CELL, y + CELL, 2 * CELL, 2 * CELL };
+	Point to = { x + CELL, y + CELL };
+	int inside = 0, outside = 0, told_apart;
+
+	background(port);
+	plain = pixel(CONTENT, 200, 90);
+	told_apart = picture(port, x, y, want);
+	save_state(port);
+	clip_to(port, clip);
+	copy_bits(0, from, to);
+	restore_state(port);
+	for (int cy = 0; cy <= CELLS; cy++)
+		for (int cx = 0; cx <= CELLS; cx++) {
+			uint32_t is = cell(x, y, cx, cy);
+
+			if (cx >= 1 && cx <= 2 && cy >= 1 && cy <= 2)
+				inside += is != want[cy - 1][cx - 1];
+			else
+				outside += is != (cx < CELLS && cy < CELLS ? want[cy][cx] : plain);
+		}
+	snprintf(detail, sizeof detail, "%d of 4 squares inside the clip wrong, %d outside changed, told apart %d", inside,
+			outside, told_apart);
+	res("pixels-move-inside-the-clip-only", !inside && !outside && told_apart, detail);
+}
+
+/* the colours went through an image file and a drawing: one step of a channel is no difference */
+static int alike(uint32_t a, uint32_t b)
+{
+	for (int shift = 0; shift < 32; shift += 8)
+		if (abs((int)(a >> shift & 255) - (int)(b >> shift & 255)) > 1)
+			return 0;
+	return 1;
+}
+
+/* the picture of a rectangle of the view is the pixels of the window, and clear where the window ends */
+static void read_back(const char *name, Rect rect, int beyond)
+{
+	char detail[160];
+	size_t w = (size_t)rect.w, h = (size_t)rect.h;
+	id rep = SEND(id, Rect)(SEND(id)(C("NSBitmapImageRep"), S("alloc")), S("initWithFocusedViewRect:"), rect);
+	void *picture_of = rep ? SEND(void *)(rep, S("CGImage")) : 0;
+	void *copy = bitmap_create(0, w, h, 8, 0, color_space(), 2 | (2 << 12));
+	Rect all = { 0, 0, rect.w, rect.h };
+	int wrong = 0, clear = 0;
+
+	if (!picture_of || !copy) {
+		res(name, 0, rep ? "no image of the picture" : "no picture");
+		return;
+	}
+	draw_image(copy, all, picture_of);
+	for (int y = 0; y < (int)h; y++)
+		for (int x = 0; x < (int)w; x++) {
+			uint32_t is;
+
+			memcpy(&is, bitmap_data(copy) + (h - 1 - y) * bitmap_stride(copy) + x * 4, 4);
+			if (x < beyond || y < beyond)
+				clear += is >> 24 == 0;
+			else
+				wrong += !alike(is, pixel(CONTENT, rect.x + x + 0.5, rect.y + y + 0.5));
+		}
+	int outside = (int)(w * h - (w - beyond) * (h - beyond));
+	snprintf(detail, sizeof detail, "%d of %zu pixels wrong, %d of %d beyond the window are clear", wrong,
+			w * h - outside, clear, outside);
+	res(name, !wrong && clear == outside, detail);
+}
+
+static void move_pixels(void *port)
+{
+	uint32_t want[CELLS][CELLS];
+	Point zero = { 0, 0 };
+	Point corner = SEND(Point, Point, id)(view[CONTENT], S("convertPoint:toView:"), zero, 0);
+	Rect around = { 205, 95, SIDE + 20, SIDE + 20 };
+	Rect over_the_corner = { -corner.x - 10, -corner.y - 10, 30, 30 };
+
+	moved_over_itself(port);
+	moved_inside_the_clip(port);
+	background(port);
+	if (!picture(port, 210, 100, want))
+		res("a-picture-of-the-view", 0, "the squares look the same");
+	else
+		read_back("a-picture-of-the-view", around, 0);
+	picture(port, 0, 0, want);
+	read_back("a-picture-over-the-corner-of-the-window", over_the_corner, 10);
+}
+/* END_MOVED_PIXELS */
 
 static void forget_draws(void) { memset(draws, 0, sizeof draws); }
 
@@ -273,6 +440,11 @@ int main(void)
 	bitmap_data = need(graphics, "CGBitmapContextGetData");
 	bitmap_height = need(graphics, "CGBitmapContextGetHeight");
 	bitmap_stride = need(graphics, "CGBitmapContextGetBytesPerRow");
+	save_state = need(graphics, "CGContextSaveGState");
+	restore_state = need(graphics, "CGContextRestoreGState");
+	clip_to = need(graphics, "CGContextClipToRect");
+	draw_image = need(graphics, "CGContextDrawImage");
+	copy_bits = need(appkit, "NSCopyBits");
 	id (*allocate_class)(id, const char *, size_t) = need(objc, "objc_allocateClassPair");
 	signed char (*add_method)(id, SEL, void *, const char *) = need(objc, "class_addMethod");
 	void (*register_class)(id) = need(objc, "objc_registerClassPair");
@@ -425,6 +597,13 @@ int main(void)
 	SEND(void)(view[HOST], S("removeFromSuperview"));
 	check("a-removed-layer-view-leaves-nothing-behind", 1, 0, 0,
 			pixel(CONTENT, 230, 150) == pixel(CONTENT, 12, 200));
+
+	int cases = total;
+	moves = 1;
+	mark(CONTENT);
+	pump(0.6);
+	if (total != cases + 4)
+		res("the-view-moves-pixels", 0, "it did not draw to the end");
 
 	if (failed)
 		printf("PROBE-FAIL composite-only: %d of %d cases failed\n", failed, total);

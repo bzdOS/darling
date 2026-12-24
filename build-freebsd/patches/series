@@ -944,3 +944,6 @@ libc libc-drop-membership-shim.patch
 # darlingserver-dyld-info-death-wake.patch: a wait for TASK_DYLD_INFO ends when the task ends or is replaced by exec, and a
 # forked child has the address of its parent; the wait had no other end than the address of a task that no longer runs.
 darlingserver darlingserver-dyld-info-death-wake.patch
+# cocotron-onyx2d-copy-bits.patch: NSCopyBits and initWithFocusedViewRect: move and read the pixels of the surface; the
+# context left both methods abstract, and the first raised an exception.
+cocotron cocotron-onyx2d-copy-bits.patch
