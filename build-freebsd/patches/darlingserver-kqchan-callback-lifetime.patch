@@ -1,0 +1,78 @@
+diff --git a/duct-tape/include/darlingserver/duct-tape.h b/duct-tape/include/darlingserver/duct-tape.h
+--- a/duct-tape/include/darlingserver/duct-tape.h
++++ b/duct-tape/include/darlingserver/duct-tape.h
+@@ -110,7 +110,6 @@
+ void dtape_timer_fired(void);
+ 
+ void dtape_kqchan_mach_port_modify(dtape_kqchan_mach_port_t* kqchan, uint64_t receive_buffer, uint64_t receive_buffer_size, uint64_t saved_filter_flags);
+-void dtape_kqchan_mach_port_disable_notifications(dtape_kqchan_mach_port_t* kqchan);
+ bool dtape_kqchan_mach_port_fill(dtape_kqchan_mach_port_t* kqchan, dserver_kqchan_reply_mach_port_read_t* reply, uint64_t default_buffer, uint64_t default_buffer_size);
+ bool dtape_kqchan_mach_port_has_events(dtape_kqchan_mach_port_t* kqchan);
+ 
+diff --git a/duct-tape/src/kqchan.c b/duct-tape/src/kqchan.c
+--- a/duct-tape/src/kqchan.c
++++ b/duct-tape/src/kqchan.c
+@@ -77,11 +77,6 @@
+ 	/* END_KQCHAN_WAITER_REARM */
+ };
+ 
+-void dtape_kqchan_mach_port_disable_notifications(dtape_kqchan_mach_port_t* kqchan) {
+-	kqchan->callback = NULL;
+-	kqchan->context = NULL;
+-};
+-
+ bool dtape_kqchan_mach_port_fill(dtape_kqchan_mach_port_t* kqchan, dserver_kqchan_reply_mach_port_read_t* reply, uint64_t default_buffer, uint64_t default_buffer_size) {
+ 	struct kevent_qos_s kev;
+ 	bool maybe_used_default_buffer = false;
+diff --git a/internal-include/darlingserver/kqchan.hpp b/internal-include/darlingserver/kqchan.hpp
+--- a/internal-include/darlingserver/kqchan.hpp
++++ b/internal-include/darlingserver/kqchan.hpp
+@@ -76,6 +76,8 @@
+ 		uint64_t _receiveBufferSize;
+ 		uint64_t _savedFilterFlags;
+ 		dtape_kqchan_mach_port_t* _dtapeKqchan = nullptr;
++		// what the duct-taped kqchan calls back with; it lives as long as that one does, not as long as we do
++		std::shared_ptr<std::weak_ptr<MachPort>> _notificationTarget;
+ 
+ 		void _modify(uint64_t receiveBuffer, uint64_t receiveBufferSize, uint64_t savedFilterFlags, pid_t nstid);
+ 		void _read(uint64_t defaultBuffer, uint64_t defaultBufferSize, pid_t nstid);
+diff --git a/src/kqchan.cpp b/src/kqchan.cpp
+--- a/src/kqchan.cpp
++++ b/src/kqchan.cpp
+@@ -255,12 +255,11 @@
+ 	if (_dtapeKqchan) {
+ 		auto kqchan = _dtapeKqchan;
+ 
+-		// disable notifications so that `this` won't be used after we're destroyed
+-		dtape_kqchan_mach_port_disable_notifications(kqchan);
+-
+-		// and schedule the duct-taped kqchan to be destroyed on a microthread
++		// schedule the duct-taped kqchan to be destroyed on a microthread; a notification may be under way
++		// on another one until then, so its target has to stay around
+ 		auto debugID = _debugID;
+-		Thread::kernelAsync([=]() {
++		auto target = _notificationTarget;
++		Thread::kernelAsync([debugID, kqchan, target]() {
+ 			kqchanMachPortLog.debug() << "Destroying duct-taped Mach port kqchan with ID " << debugID << kqchanMachPortLog.endLog;
+ 			dtape_kqchan_mach_port_destroy(kqchan);
+ 		});
+@@ -284,13 +283,13 @@
+ 
+ 	kqchanMachPortLog.debug() << *this << ": Setting up Mach port kqchan" << kqchanMachPortLog.endLog;
+ 
+-	// NOTE: the duct-taped kqchan will never notify us after we die
+-	//       since we disable notifications upon destruction,
+-	//       so using `this` here is safe
++	// notifications come from other microthreads, which may be running while the last reference to us goes away
++	_notificationTarget = std::make_shared<std::weak_ptr<MachPort>>(weak_from_this());
+ 	_dtapeKqchan = dtape_kqchan_mach_port_create(proc->_dtapeTask, _port, _receiveBuffer, _receiveBufferSize, _savedFilterFlags, [](void* context) {
+-		auto self = reinterpret_cast<MachPort*>(context);
+-		self->_notify();
+-	}, this);
++		if (auto self = static_cast<std::weak_ptr<MachPort>*>(context)->lock()) {
++			self->_notify();
++		}
++	}, _notificationTarget.get());
+ 	if (!_dtapeKqchan) {
+ 		kqchanMachPortLog.debug() << *this << ": Failed to create duct-taped Mach port kqchan for port " << _port << kqchanMachPortLog.endLog;
+ // START_KQCHAN_PORT_LC_CREATE_FAIL

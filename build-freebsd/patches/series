@@ -752,3 +752,5 @@ cocotron cocotron-appkit-animation-context.patch
 cocotron cocotron-quartzcore-layer-animation-lifetime.patch
 # darlingserver-kqchan-reply-order.patch: a notification could overtake the reply of the next request.
 darlingserver darlingserver-kqchan-reply-order.patch
+# darlingserver-kqchan-callback-lifetime.patch: a notification could be delivered to a destroyed channel.
+darlingserver darlingserver-kqchan-callback-lifetime.patch
