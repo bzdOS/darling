@@ -2,8 +2,8 @@
  * first code, with XNU's verdicts: a special port, an exception port and the registered ports are read back there and
  * a message sent to each arrives at the receive right it was made from; a right that died arrives as a dead name; a
  * name that holds no send right and a port the task may not be given refuse the launch and leave no child; a kind
- * that cannot be done says so. SETEXEC changes the caller only when the new image starts. Prints SPA lines and one
- * PROBE-OK / PROBE-FAIL line. */
+ * that cannot be done says so. SETEXEC changes the caller only when the new image starts: a launch that fails leaves
+ * it its ports and no request to start suspended. Prints SPA lines and one PROBE-OK / PROBE-FAIL line. */
 #include <errno.h>
 #include <signal.h>
 #include <spawn.h>
@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <mach/mach.h>
@@ -21,6 +22,9 @@ extern char **environ;
 #endif
 #ifndef POSIX_SPAWN_CLOEXEC_DEFAULT
 #define POSIX_SPAWN_CLOEXEC_DEFAULT 0x4000
+#endif
+#ifndef POSIX_SPAWN_START_SUSPENDED
+#define POSIX_SPAWN_START_SUSPENDED 0x0080
 #endif
 #ifndef TASK_PORT_REGISTER_MAX
 #define TASK_PORT_REGISTER_MAX 3 /* the kernel's limit, which its user headers do not carry */
@@ -43,6 +47,7 @@ extern int posix_spawnattr_set_subsystem_root_path_np(posix_spawnattr_t *, char 
 #define HOST_SLOT 2 /* TASK_HOST_PORT */
 #define KERNEL_SLOT 1 /* TASK_KERNEL_PORT */
 #define DEBUG_CONTROL_SLOT 10 /* TASK_DEBUG_CONTROL_PORT */
+#define BAD_IMAGE "/tmp/spawn-port-actions.bad" /* there and readable, and no kind of program */
 
 static const char *self;
 static char failed[1024];
@@ -293,8 +298,20 @@ static void hold(struct held *h)
 	registered(h->reg);
 }
 
-/* mode 0: the image starts with its rights; 1: there is no image; 2: an action is refused.
- * Three registered ports are all that comes over fork, so the first two serve twice. */
+static int bad_image(void)
+{
+	static const unsigned char bytes[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+	FILE *f = fopen(BAD_IMAGE, "w");
+	int ok = f && fwrite(bytes, 1, sizeof(bytes), f) == sizeof(bytes);
+
+	if (f)
+		ok &= !fclose(f);
+	return ok && !chmod(BAD_IMAGE, 0755);
+}
+
+/* mode 0: the image starts with its rights; 1: there is no image, and it was to start suspended; 2: an action is
+ * refused; 3: the exec itself refuses the image. Three registered ports are all that comes over fork, so the first two
+ * serve twice. */
 static int setexec_child(int mode)
 {
 	mach_port_t parents[TASK_PORT_REGISTER_MAX];
@@ -302,6 +319,8 @@ static int setexec_child(int mode)
 	posix_spawnattr_t attr;
 	struct held before, after;
 	char *argv[] = { (char *) self, (char *) "all", NULL };
+	char *next[] = { (char *) self, (char *) "nothing", NULL };
+	const char *image = mode == 1 ? "/nonexistent/spawn-port-actions" : mode == 3 ? BAD_IMAGE : self;
 	mach_port_t own, dead;
 	int ret, wanted;
 
@@ -316,17 +335,19 @@ static int setexec_child(int mode)
 	watched[0] = own;
 	dead = receive_right(); /* a name of the parent means nothing here */
 	mach_port_mod_refs(mach_task_self(), dead, MACH_PORT_RIGHT_RECEIVE, -1);
+	if (mode == 3 && !bad_image())
+		return 94;
 
 	hold(&before);
 	posix_spawnattr_init(&attr);
-	posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETEXEC);
+	posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETEXEC | (mode == 1 ? POSIX_SPAWN_START_SUSPENDED : 0));
 	add_all(&attr, dead);
 	posix_spawnattr_set_importancewatch_port_np(&attr, 1, watched);
 	if (mode == 2)
 		posix_spawnattr_setspecialport_np(&attr, own, HOST_SLOT);
 
-	ret = posix_spawn(NULL, mode == 1 ? "/nonexistent/spawn-port-actions" : self, NULL, &attr, argv, environ);
-	wanted = mode == 1 ? ENOENT : EINVAL;
+	ret = posix_spawn(NULL, image, NULL, &attr, argv, environ);
+	wanted = mode == 1 ? ENOENT : mode == 3 ? ENOEXEC : EINVAL;
 	hold(&after);
 	printf("SPA setexec mode=%d ret=%d bootstrap=0x%x->0x%x access=0x%x->0x%x handler=0x%x->0x%x reg0=0x%x->0x%x\n",
 			mode, ret, before.bootstrap, after.bootstrap, before.access, after.access, before.handler,
@@ -336,31 +357,30 @@ static int setexec_child(int mode)
 		return 91; /* returning at all is a failure */
 	if (ret != wanted)
 		return 92;
-	/* an access port cannot be taken back once set: it stays when only the image was missing, and is not set
-	 * at all when an action is refused */
-	if (mode == 1)
+	/* an access port cannot be taken back once set, so it stays when only the exec itself refused; a missing
+	 * image and a refused action are answered before it is set */
+	if (mode == 3)
 		after.access = before.access;
-	return memcmp(&before, &after, sizeof(before)) ? 93 : 0;
+	if (memcmp(&before, &after, sizeof(before)))
+		return 93;
+	if (mode == 1) {
+		/* a request to start suspended left behind would stop this image, and the parent would give up on it */
+		execv(self, next);
+		return 95;
+	}
+	return 0;
 }
 
 static int setexec(int mode)
 {
-	mach_port_t saved[TASK_PORT_REGISTER_MAX];
-	mach_port_t mine[TASK_PORT_REGISTER_MAX] = { box[0], box[1], box[2] };
 	pid_t pid;
-	int code;
 
 	memset(got, 0, sizeof(got));
-	registered(saved);
-	if (mach_ports_register(mach_task_self(), mine, TASK_PORT_REGISTER_MAX) != KERN_SUCCESS)
-		return -2;
 	fflush(stdout);
 	pid = fork();
 	if (pid == 0)
 		_exit(setexec_child(mode));
-	mach_ports_register(mach_task_self(), saved, TASK_PORT_REGISTER_MAX);
-	code = pid < 0 ? -3 : finish(pid);
-	return code;
+	return pid < 0 ? -3 : finish(pid);
 }
 
 int main(int argc, char **argv)
@@ -466,14 +486,35 @@ int main(int argc, char **argv)
 	check("watch-and-ptrauth", ret == 0 && code == 0, ret ? ret : code);
 	posix_spawnattr_destroy(&attr);
 
-	code = setexec(0);
-	check("setexec-delivered", code == 0, code);
-	check("setexec-arrived", got[0] == (1u << 0 | 1u << 3) && got[1] == (1u << 1 | 1u << 4) && got[2] == 1u << 2,
-			got[0] | got[1] << 8 | got[2] << 16);
-	code = setexec(1);
-	check("setexec-no-image-keeps-ports", code == 0, code);
-	code = setexec(2);
-	check("setexec-refused-keeps-ports", code == 0, code);
+	{
+		mach_port_t saved[TASK_PORT_REGISTER_MAX], none[TASK_PORT_REGISTER_MAX] = { MACH_PORT_NULL };
+		mach_port_t mine[TASK_PORT_REGISTER_MAX] = { box[0], box[1], box[2] };
+		kern_return_t kr;
+
+		/* the registered ports are what the forked children get; they are set once, before the first fork */
+		registered(saved);
+		kr = mach_ports_register(mach_task_self(), mine, TASK_PORT_REGISTER_MAX);
+		check("setexec-ports-registered", kr == KERN_SUCCESS, kr);
+
+		code = setexec(0);
+		check("setexec-delivered", code == 0, code);
+		check("setexec-arrived", got[0] == (1u << 0 | 1u << 3) && got[1] == (1u << 1 | 1u << 4) && got[2] == 1u << 2,
+				got[0] | got[1] << 8 | got[2] << 16);
+		code = setexec(1);
+		check("setexec-no-image-keeps-ports", code == 0, code);
+		code = setexec(2);
+		check("setexec-refused-keeps-ports", code == 0, code);
+		code = setexec(3);
+		check("setexec-bad-image-gives-ports-back", code == 0, code);
+		unlink(BAD_IMAGE);
+
+		/* a caller that has forked still changes its own ports: the empty names first, which need no right */
+		kr = mach_ports_register(mach_task_self(), none, TASK_PORT_REGISTER_MAX);
+		check("register-after-fork", kr == KERN_SUCCESS, kr);
+		kr = mach_ports_register(mach_task_self(), mine, TASK_PORT_REGISTER_MAX);
+		check("register-rights-after-fork", kr == KERN_SUCCESS, kr);
+		mach_ports_register(mach_task_self(), saved, TASK_PORT_REGISTER_MAX);
+	}
 
 	if (failed[0])
 		printf("PROBE-FAIL spawn-port-actions:%s\n", failed);
