@@ -20,7 +20,9 @@ rebuilds such an image from its own export list and load commands:
   * an image that re-exports a REAL_FRAMEWORKS image exports none of its names, functions included: its own
     copy is what a two level bind to the wrapper would get instead of the framework;
   * everything else stays a function (`xorl %eax,%eax; ret`).
-Install name, versions, re-exports and dependencies are kept. An image with nothing
+Install name, versions, re-exports and dependencies are kept. An llvm tool that fails on an image, and a
+REAL_FRAMEWORKS image that is needed and not in the overlay, end the run with the file name: read as an image without
+names, either one would emit what a provider already defines. An image with nothing
 to fix is left alone. With --install the old file is copied to
 <backup-dir>/<image file name>/pre-dataascode (one per image, never overwritten, nothing is written
 into the overlay besides the image itself; backup-dir defaults to ../backup next to the overlay) and
@@ -52,9 +54,17 @@ def run(*a, check=False):
     return r.stdout
 
 
+def inspect(path, *tool):
+    """output of an llvm tool that reads `path`"""
+    r = subprocess.run(tool + (path,), capture_output=True, text=True)
+    if r.returncode:
+        sys.exit("FATAL %s failed on %s: %s" % (tool[0], path, r.stderr.strip()[:400]))
+    return r.stdout
+
+
 def exports(path):
     out = {}
-    for l in run("llvm-nm", "-m", "--defined-only", "-U", path).splitlines():
+    for l in inspect(path, "llvm-nm", "-m", "--defined-only", "-U").splitlines():
         m = re.match(r"^[0-9a-f]+ \((\S+),(\S+)\) external (\S+)", l)
         if m:
             out[m.group(3)] = (m.group(1), m.group(2))
@@ -63,7 +73,7 @@ def exports(path):
 
 def load_info(path):
     """install name, versions, [(kind, name)] of the dependencies"""
-    txt = run("llvm-otool", "-l", path)
+    txt = inspect(path, "llvm-otool", "-l")
     info = {"deps": []}
     blocks = re.split(r"\n(?=Load command )", txt)
     for b in blocks:
@@ -98,6 +108,13 @@ SHADOW_FROM = ("CoreText", "CoreTextExtras.dylib")
 REAL_FRAMEWORKS = tuple("/System/Library/Frameworks/%s.framework/Versions/A/%s" % (n, n)
                         for n in ("IOSurface", "CoreVideo", "QuartzCore"))
 BEHAVIORS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stub-frameworks", "behaviors")
+
+
+def real_exports(overlay, name, image):
+    """names of a framework built from its sources, which `image` has to leave to it"""
+    if not os.path.exists(overlay + name):
+        sys.exit("FATAL %s: %s is not in the overlay" % (os.path.basename(image), overlay + name))
+    return set(exports(overlay + name))
 
 
 def compile_behaviors(img_name, work):
@@ -168,7 +185,7 @@ def main():
     os.makedirs(a.work, exist_ok=True)
     libsys = os.path.join(ov, "usr/lib/libSystem.B.dylib")
     closure = []
-    for l in run("llvm-objdump", "--macho", "--dylibs-used", libsys).splitlines():
+    for l in inspect(libsys, "llvm-objdump", "--macho", "--dylibs-used").splitlines():
         l = l.strip()
         if l.endswith("reexport)") and l.startswith("/"):
             closure.append(ov + l.split(" (")[0])
@@ -215,8 +232,8 @@ def main():
         # an image that re-exports a framework built from its sources has none of its names of its own
         owned_by_real = set()
         for k, n in info["deps"]:
-            if k == "LC_REEXPORT_DYLIB" and n in REAL_FRAMEWORKS and ov + n in pcache:
-                owned_by_real |= set(pcache[ov + n])
+            if k == "LC_REEXPORT_DYLIB" and n in REAL_FRAMEWORKS:
+                owned_by_real |= real_exports(ov, n, path)
         # END_REAL_FRAMEWORK_OWNS
         funcs, datas, drop = [], [], []
         for n, (sg, sn) in sorted(ex.items()):
@@ -260,8 +277,7 @@ def main():
         if os.path.basename(path) in INJECTED:
             real = behavior_names(a.work, skip=os.path.basename(path))
             for p in REAL_FRAMEWORKS:
-                if os.path.exists(ov + p):
-                    real |= set(exports(ov + p))
+                real |= real_exports(ov, p, path)
             shadow = sorted(n for n in funcs + datas if n in real)
             funcs = [n for n in funcs if n not in real]
             datas = [n for n in datas if n not in real]
