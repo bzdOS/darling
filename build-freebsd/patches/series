@@ -785,3 +785,4 @@ libkqueue libkqueue-wait-timeout.patch
 libkqueue libkqueue-copyout-error.patch
 libkqueue libkqueue-map-bound.patch
 libkqueue libkqueue-wait-deadline.patch
+libkqueue libkqueue-vnode-mask.patch

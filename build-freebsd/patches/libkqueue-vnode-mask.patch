@@ -1,0 +1,102 @@
+diff --git a/src/linux/vnode.c b/src/linux/vnode.c
+--- a/src/linux/vnode.c
++++ b/src/linux/vnode.c
+@@ -82,19 +82,13 @@
+     return (0);
+ }
+ 
+-static int
+-add_watch(struct filter *filt, struct knote *kn)
++/* START_VNODE_MASK */
++/* Convert the fflags to the inotify mask */
++static uint32_t
++watch_mask(const struct knote *kn)
+ {
+-    struct epoll_event ev;
+-    int ifd;
+-    char path[PATH_MAX];
+     uint32_t mask;
+ 
+-    /* Convert the fd to a pathname */
+-    if (linux_fd_to_path(&path[0], sizeof(path), kn->kev.ident) < 0)
+-        return (-1);
+-
+-    /* Convert the fflags to the inotify mask */
+     mask = IN_CLOSE;
+     if (kn->kev.fflags & NOTE_DELETE)
+         mask |= IN_ATTRIB | IN_DELETE_SELF;
+@@ -110,6 +104,24 @@
+     if (kn->kev.flags & EV_ONESHOT)
+         mask |= IN_ONESHOT;
+ 
++    return (mask);
++}
++/* END_VNODE_MASK */
++
++static int
++add_watch(struct filter *filt, struct knote *kn)
++{
++    struct epoll_event ev;
++    int ifd;
++    char path[PATH_MAX];
++    uint32_t mask;
++
++    /* Convert the fd to a pathname */
++    if (linux_fd_to_path(&path[0], sizeof(path), kn->kev.ident) < 0)
++        return (-1);
++
++    mask = watch_mask(kn);
++
+     /* Create an inotify descriptor */
+     ifd = inotify_init();
+     if (ifd < 0) {
+@@ -146,6 +158,25 @@
+     return (-1);
+ }
+ 
++/* START_VNODE_MASK_REPLACE */
++// A watch added again on the same file replaces its mask and keeps the events already queued.
++static int
++change_watch(struct filter *filt, struct knote *kn)
++{
++    char path[PATH_MAX];
++
++    if (kn->kdata.kn_inotifyfd < 0)
++        return add_watch(filt, kn);
++    if (linux_fd_to_path(&path[0], sizeof(path), kn->kev.ident) < 0)
++        return (-1);
++    if (inotify_add_watch(kn->kdata.kn_inotifyfd, path, watch_mask(kn)) < 0) {
++        dbg_perror("inotify_add_watch(2)");
++        return (-1);
++    }
++    return (0);
++}
++/* END_VNODE_MASK_REPLACE */
++
+ static int
+ delete_watch(struct filter *filt, struct knote *kn)
+ {
+@@ -252,15 +283,19 @@
+         const struct kevent64_s *kev)
+ {
+     /* START_VNODE_TOUCH */
+-    // the watch is made again only for other notes: a new one has none of the events the old one holds
+-    if (kn->kev.fflags == kev->fflags)
++    // the watch keeps its queue when its notes change: a new one has none of the events the old one holds
++    unsigned int old = kn->kev.fflags;
++
++    if (old == kev->fflags)
+         return (0);
+     kn->kev.fflags = kev->fflags;
+     if (kn->kev.flags & EV_DISABLE)
+         return (0);
+-    if (delete_watch(filt, kn) < 0)
++    if (change_watch(filt, kn) < 0) {
++        kn->kev.fflags = old;
+         return (-1);
+-    return add_watch(filt, kn);
++    }
++    return (0);
+     /* END_VNODE_TOUCH */
+ }
+ 
