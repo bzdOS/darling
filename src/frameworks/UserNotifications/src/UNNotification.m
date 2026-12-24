@@ -19,8 +19,8 @@
 
 #import <UserNotifications/UNNotification.h>
 
-NSString* const UNNotificationDefaultActionIdentifier = @"UNNotificationDefaultActionIdentifier";
-NSString* const UNNotificationDismissActionIdentifier = @"UNNotificationDismissActionIdentifier";
+NSString* const UNNotificationDefaultActionIdentifier = @"com.apple.UNNotificationDefaultActionIdentifier";
+NSString* const UNNotificationDismissActionIdentifier = @"com.apple.UNNotificationDismissActionIdentifier";
 
 @implementation UNNotification
 
