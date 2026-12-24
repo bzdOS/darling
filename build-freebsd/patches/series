@@ -938,3 +938,6 @@ cocotron cocotron-appkit-menu-strip.patch
 # cocotron-fallback-font-file.patch: with no answer from fontconfig any font of the system directories is taken; the
 # fallback named one font by its file, which is not part of the system.
 cocotron cocotron-fallback-font-file.patch
+# libc-drop-membership-shim.patch: libsystem_c carried its own mbr_uid_to_uuid family with an encoding of its own, so an
+# ACL written through one library did not read through the other; libsystem_info has the real one.
+libc libc-drop-membership-shim.patch
