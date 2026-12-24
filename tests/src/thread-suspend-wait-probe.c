@@ -6,6 +6,8 @@
  *   message, post                   a message sent / a semaphore signalled while the sleeper is stopped arrives
  *   *-signal                        a signal with a handler, sent to the stopped sleeper in the middle of the stops,
  *                                   still interrupts the call, and nothing before it does
+ * How long the stops take is up to the load of the machine, so the call is timed from the moment it has to return: its
+ * timeout, or the message, post or signal. late= is what passed after that, held= the part of it spent stopped.
  * Output: TSW lines, then one line PROBE-OK/PROBE-FAIL thread-suspend-wait: ... A watchdog ends a hung case. */
 #include <errno.h>
 #include <poll.h>
@@ -27,7 +29,8 @@
 #define STOPS 50
 #define STOP_PAUSE_US 6000
 #define TIMED_MS 1000
-#define ARRIVAL_MS 3000
+#define ARRIVAL_MS 10000 /* never runs out: an event ends these calls */
+#define ANSWER_MS 750 /* for the return after the event */
 
 enum during { NOTHING, SEND_MESSAGE, SIGNAL_SEMAPHORE, RAISE_SIGNAL };
 
@@ -35,7 +38,6 @@ static const char *volatile current_case = "start";
 static int failures;
 static volatile int entering, stops_over, handled;
 static int wait_ms;
-static uint64_t raised_at;
 static int quiet_pipe[2], quiet_kq;
 static mach_port_t port;
 static semaphore_t sem;
@@ -48,6 +50,11 @@ static double milliseconds(uint64_t ticks)
 	mach_timebase_info_data_t tb;
 	mach_timebase_info(&tb);
 	return (double)ticks * tb.numer / tb.denom / 1e6;
+}
+
+static uint64_t ticks(double ms)
+{
+	return (uint64_t)(ms / milliseconds(1));
 }
 
 static void *watchdog(void *arg)
@@ -121,19 +128,18 @@ static long sleep_cond(void)
 struct sleeper {
 	long (*call)(void);
 	long result;
-	double elapsed;
+	uint64_t started;
 	uint64_t ended;
 };
 
 static void *sleeper_main(void *arg)
 {
 	struct sleeper *s = arg;
-	uint64_t start = mach_absolute_time();
 
+	s->started = mach_absolute_time();
 	entering = 1;
 	s->result = s->call();
 	s->ended = mach_absolute_time();
-	s->elapsed = milliseconds(s->ended - start);
 	/* stay: a thread on its way out is not what the stops are about */
 	while (!stops_over)
 		usleep(5000);
@@ -157,17 +163,33 @@ static void send_message(void)
 
 static void on_signal(int sig) { handled++; }
 
-/* expected: the call's result. timeout_ms: what it sleeps for; bounded: it must sleep that long, and not 20 % longer. */
-static void run(const char *name, long (*call)(void), int timeout_ms, enum during during, long expected, int bounded)
+/* The part of from..to that the stops covered, in milliseconds. */
+static double held_ms(const uint64_t *began, const uint64_t *over, int stops, uint64_t from, uint64_t to)
 {
-	struct sleeper s = { call, -12345, 0, 0 };
+	double held = 0;
+
+	for (int i = 0; i < stops; i++) {
+		uint64_t a = began[i] > from ? began[i] : from, b = over[i] < to ? over[i] : to;
+		if (b > a)
+			held += milliseconds(b - a);
+	}
+	return held;
+}
+
+/*
+ * expected: the call's result. timeout_ms: what the call is given. With NOTHING during the stops it must sleep that long
+ * and return at most 20 % of it later; an event must end it within ANSWER_MS.
+ */
+static void run(const char *name, long (*call)(void), int timeout_ms, enum during during, long expected)
+{
+	struct sleeper s = { call, -12345 };
 	pthread_t thread;
 	int stops = 0, unread = 0;
+	uint64_t began[STOPS], over[STOPS], event_at = 0;
 
 	current_case = name;
 	wait_ms = timeout_ms;
 	entering = stops_over = handled = 0;
-	raised_at = 0;
 	pthread_create(&thread, NULL, sleeper_main, &s);
 	while (!entering)
 		usleep(1000);
@@ -177,42 +199,48 @@ static void run(const char *name, long (*call)(void), int timeout_ms, enum durin
 		x86_thread_state64_t state;
 		mach_msg_type_number_t count = x86_THREAD_STATE64_COUNT;
 
+		began[stops] = mach_absolute_time();
 		if (thread_suspend(target) != KERN_SUCCESS)
 			break;
 		if (thread_get_state(target, x86_THREAD_STATE64, (thread_state_t)&state, &count) != KERN_SUCCESS ||
 		    state.__rip == 0)
 			unread++;
-		if (i == STOPS && during == SEND_MESSAGE)
-			send_message();
-		if (i == STOPS && during == SIGNAL_SEMAPHORE)
-			semaphore_signal(sem);
-		if (i == STOPS / 2 && during == RAISE_SIGNAL) {
-			raised_at = mach_absolute_time();
-			pthread_kill(thread, SIGUSR1);
+		if (during != NOTHING && i == (during == RAISE_SIGNAL ? STOPS / 2 : STOPS)) {
+			event_at = mach_absolute_time();
+			if (during == SEND_MESSAGE)
+				send_message();
+			else if (during == SIGNAL_SEMAPHORE)
+				semaphore_signal(sem);
+			else
+				pthread_kill(thread, SIGUSR1);
 		}
 		thread_resume(target);
-		stops++;
+		over[stops++] = mach_absolute_time();
 		usleep(STOP_PAUSE_US);
 	}
 	stops_over = 1;
 	pthread_join(thread, NULL);
 
+	const uint64_t due = during == NOTHING ? s.started + ticks(timeout_ms) : event_at;
+	const double elapsed = milliseconds(s.ended - s.started);
+	const double late = s.ended > due ? milliseconds(s.ended - due) : 0;
+	const double held = s.ended > due ? held_ms(began, over, stops, due, s.ended) : 0;
 	const char *bad = NULL;
-	if (s.result != expected)
+	if (during == NOTHING ? elapsed < timeout_ms - 1 : event_at == 0 || s.ended < event_at)
+		bad = "early";
+	else if (s.result != expected)
 		bad = "result";
 	else if (stops != STOPS || unread != 0)
 		bad = "stops";
-	else if (bounded && (s.elapsed < timeout_ms - 1 || s.elapsed > timeout_ms * 1.2))
-		bad = "time";
-	else if (!bounded && during != RAISE_SIGNAL && s.elapsed >= timeout_ms)
+	else if (late - held > (during == NOTHING ? timeout_ms * 0.2 : ANSWER_MS))
 		bad = "late";
-	else if (during == RAISE_SIGNAL && (handled != 1 || s.ended < raised_at || s.elapsed >= timeout_ms / 2))
+	else if (handled != (during == RAISE_SIGNAL))
 		bad = "signal";
 	if (bad)
 		failures++;
-	printf("TSW%s case=%s result=%ld/0x%lx expected=%ld ms=%.0f of %d stops=%d unread=%d handled=%d%s%s\n",
-		bad ? "-BAD" : "", name, s.result, (unsigned long)s.result, expected, s.elapsed, timeout_ms, stops, unread,
-		handled, bad ? " wrong=" : "", bad ? bad : "");
+	printf("TSW%s case=%s result=%ld/0x%lx expected=%ld ms=%.0f of %d late=%.1f held=%.1f stops=%d "
+		"unread=%d handled=%d%s%s\n", bad ? "-BAD" : "", name, s.result, (unsigned long)s.result, expected, elapsed, timeout_ms, late, held, stops,
+		unread, handled, bad ? " wrong=" : "", bad ? bad : "");
 	fflush(stdout);
 }
 
@@ -236,19 +264,19 @@ int main(void)
 	EV_SET(&change, quiet_pipe[0], EVFILT_READ, EV_ADD, 0, 0, NULL);
 	kevent(quiet_kq, &change, 1, NULL, 0, NULL);
 
-	run("poll", sleep_poll, TIMED_MS, NOTHING, 0, 1);
-	run("kevent", sleep_kevent, TIMED_MS, NOTHING, 0, 1);
-	run("nanosleep", sleep_nanosleep, TIMED_MS, NOTHING, 0, 1);
-	run("mach-msg", sleep_mach_msg, TIMED_MS, NOTHING, MACH_RCV_TIMED_OUT, 1);
-	run("mach-msg-plain", sleep_mach_msg_plain, TIMED_MS, NOTHING, MACH_RCV_TIMED_OUT, 1);
-	run("semaphore", sleep_semaphore, TIMED_MS, NOTHING, KERN_OPERATION_TIMED_OUT, 1);
-	run("cond", sleep_cond, TIMED_MS, NOTHING, ETIMEDOUT, 1);
-	run("message", sleep_mach_msg, ARRIVAL_MS, SEND_MESSAGE, MACH_MSG_SUCCESS, 0);
-	run("post", sleep_semaphore, ARRIVAL_MS, SIGNAL_SEMAPHORE, KERN_SUCCESS, 0);
-	run("poll-signal", sleep_poll, ARRIVAL_MS, RAISE_SIGNAL, -EINTR, 0);
-	run("nanosleep-signal", sleep_nanosleep, ARRIVAL_MS, RAISE_SIGNAL, -EINTR, 0);
-	run("mach-msg-signal", sleep_mach_msg, ARRIVAL_MS, RAISE_SIGNAL, MACH_RCV_INTERRUPTED, 0);
-	run("semaphore-signal", sleep_semaphore, ARRIVAL_MS, RAISE_SIGNAL, KERN_ABORTED, 0);
+	run("poll", sleep_poll, TIMED_MS, NOTHING, 0);
+	run("kevent", sleep_kevent, TIMED_MS, NOTHING, 0);
+	run("nanosleep", sleep_nanosleep, TIMED_MS, NOTHING, 0);
+	run("mach-msg", sleep_mach_msg, TIMED_MS, NOTHING, MACH_RCV_TIMED_OUT);
+	run("mach-msg-plain", sleep_mach_msg_plain, TIMED_MS, NOTHING, MACH_RCV_TIMED_OUT);
+	run("semaphore", sleep_semaphore, TIMED_MS, NOTHING, KERN_OPERATION_TIMED_OUT);
+	run("cond", sleep_cond, TIMED_MS, NOTHING, ETIMEDOUT);
+	run("message", sleep_mach_msg, ARRIVAL_MS, SEND_MESSAGE, MACH_MSG_SUCCESS);
+	run("post", sleep_semaphore, ARRIVAL_MS, SIGNAL_SEMAPHORE, KERN_SUCCESS);
+	run("poll-signal", sleep_poll, ARRIVAL_MS, RAISE_SIGNAL, -EINTR);
+	run("nanosleep-signal", sleep_nanosleep, ARRIVAL_MS, RAISE_SIGNAL, -EINTR);
+	run("mach-msg-signal", sleep_mach_msg, ARRIVAL_MS, RAISE_SIGNAL, MACH_RCV_INTERRUPTED);
+	run("semaphore-signal", sleep_semaphore, ARRIVAL_MS, RAISE_SIGNAL, KERN_ABORTED);
 
 	printf("TSW spurious cond wakeups=%ld\n", spurious);
 	if (failures)
