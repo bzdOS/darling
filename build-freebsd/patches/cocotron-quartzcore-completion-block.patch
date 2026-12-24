@@ -1,0 +1,374 @@
+diff --git a/QuartzCore/CALayer.m b/QuartzCore/CALayer.m
+--- a/QuartzCore/CALayer.m
++++ b/QuartzCore/CALayer.m
+@@ -1,11 +1,16 @@
++#import "CATransactionGroup.h"
+ #import <CoreGraphics/CoreGraphics.h>
+ #import <Foundation/NSDictionary.h>
+ #import <IOSurface/IOSurfaceRef.h>
+ #import <Foundation/NSObjCRuntime.h>
+ #import <objc/runtime.h>
++#include <math.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <dispatch/dispatch.h>
++#include <objc/runtime.h>
+ #import <QuartzCore/CAAnimation.h>
++#import <QuartzCore/CABase.h>
+ #import <QuartzCore/CALayer.h>
+ #import <QuartzCore/CALayerContext.h>
+ #import <QuartzCore/CATransaction.h>
+@@ -40,6 +45,81 @@ NSString *const kCAContentsFormatGray8Uint = @"Gray8";
+ - (void) _layerTreeDidChange;
+ @end
+ 
++// START_CALAYER_ANIMATION_COMPLETION
++// per layer: animation key -> CAAnimationCompletionToken
++static char kCompletionTokens;
++
++// Seconds from now to the end of the animation, negative when it has no end.
++static double secondsToEnd(CAAnimation *animation) {
++    double seconds = [animation repeatDuration];
++
++    if (seconds <= 0) {
++        double repeats = [animation repeatCount];
++
++        seconds = [animation duration] * (repeats > 0 ? repeats : 1) *
++                  ([animation autoreverses] ? 2 : 1);
++    }
++    if (isinf(seconds))
++        return -1;
++    if ([animation speed] > 0)
++        seconds /= [animation speed];
++    if ([animation beginTime] > 0)
++        seconds += [animation beginTime] - CACurrentMediaTime();
++
++    return seconds > 0 ? seconds : 0;
++}
++
++static void finishCompletionTokens(CALayer *layer) {
++    NSMutableDictionary *tokens =
++            objc_getAssociatedObject(layer, &kCompletionTokens);
++
++    for (CAAnimationCompletionToken *token in [tokens allValues])
++        [token finish];
++    [tokens removeAllObjects];
++}
++
++static void finishCompletionToken(CALayer *layer, NSString *key) {
++    NSMutableDictionary *tokens =
++            objc_getAssociatedObject(layer, &kCompletionTokens);
++
++    [(CAAnimationCompletionToken *) [tokens objectForKey: key] finish];
++    [tokens removeObjectForKey: key];
++}
++
++// The token is finished when the animation leaves the layer. Only a context with a surface drops expired
++// animations, so the end time is kept here as well, a little later than the frame timer would act.
++static void trackCompletion(CALayer *layer, CAAnimation *animation,
++                            NSString *key) {
++    // taken before the old one is finished, so that a block the two share does not see a moment with none
++    CAAnimationCompletionToken *token =
++            [CATransaction _completionTokenForNewAnimation];
++
++    finishCompletionToken(layer, key);
++    if (token == nil)
++        return;
++
++    NSMutableDictionary *tokens =
++            objc_getAssociatedObject(layer, &kCompletionTokens);
++
++    if (tokens == nil) {
++        tokens = [NSMutableDictionary dictionary];
++        objc_setAssociatedObject(layer, &kCompletionTokens, tokens,
++                                 OBJC_ASSOCIATION_RETAIN);
++    }
++    [tokens setObject: token forKey: key];
++
++    double seconds = secondsToEnd(animation);
++
++    if (seconds >= 0)
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
++                                     (int64_t) ((seconds + 0.05) *
++                                                NSEC_PER_SEC)),
++                       dispatch_get_main_queue(), ^{
++                           [token finish];
++                       });
++}
++// END_CALAYER_ANIMATION_COMPLETION
++
+ // START_CALAYER_CONTENTS_IMAGE
+ // IOSurface is linked, not looked up by name: an image inserted into the process may export the same
+ // names as no-ops, and a lookup across all images finds those first.
+@@ -787,6 +867,9 @@ static void autoresizeSpan(CGFloat *origin, CGFloat *size, CGFloat delta,
+     [_contentsGravity release];
+     [_name release];
+     [_textureId release];
++    // START_CALAYER_ANIMATION_COMPLETION
++    finishCompletionTokens(self);
++    // END_CALAYER_ANIMATION_COMPLETION
+     [_animations release];
+     [_minificationFilter release];
+     [_magnificationFilter release];
+@@ -1117,6 +1200,9 @@ static void autoresizeSpan(CGFloat *origin, CGFloat *size, CGFloat delta,
+         return;
+ 
+     [_animations setObject: animation forKey: key];
++    // START_CALAYER_ANIMATION_COMPLETION
++    trackCompletion(self, animation, key);
++    // END_CALAYER_ANIMATION_COMPLETION
+     [_context startTimerIfNeeded];
+ }
+ 
+@@ -1126,10 +1212,16 @@ static void autoresizeSpan(CGFloat *origin, CGFloat *size, CGFloat delta,
+ 
+ - (void) removeAllAnimations {
+     [_animations removeAllObjects];
++    // START_CALAYER_ANIMATION_COMPLETION
++    finishCompletionTokens(self);
++    // END_CALAYER_ANIMATION_COMPLETION
+ }
+ 
+ - (void) removeAnimationForKey: (NSString *) key {
+     [_animations removeObjectForKey: key];
++    // START_CALAYER_ANIMATION_COMPLETION
++    finishCompletionToken(self, key);
++    // END_CALAYER_ANIMATION_COMPLETION
+ }
+ 
+ - (NSArray *) animationKeys {
+diff --git a/QuartzCore/CATransaction.m b/QuartzCore/CATransaction.m
+--- a/QuartzCore/CATransaction.m
++++ b/QuartzCore/CATransaction.m
+@@ -93,21 +93,30 @@ static void runCommitHandlers() {
+ // END_CATRANSACTION_COMMIT_HANDLERS
+ 
+ // START_CATRANSACTION_COMPLETION
+-// Nothing here animates, so a transaction is complete once it is committed. The block runs on the
+-// main thread and never inside +commit, as with the real framework.
+-static void deliverCompletionBlock(CATransactionGroup *group) {
+-    id block = [group valueForKey: kCATransactionCompletionBlock];
+-
+-    if (block != nil)
+-        [CATransaction
+-                performSelectorOnMainThread: @selector(_runCompletionBlock:)
+-                                 withObject: block
+-                              waitUntilDone: NO];
++// A committed transaction takes no more animations: its block runs once those added to it have finished, at once
++// when there are none.
++static void sealCompletionBlock(CATransactionGroup *group) {
++    [[group completion] seal];
+ }
+ 
+ + (void) _runCompletionBlock: (id) block {
+     ((void (^)(void)) block)();
+ }
++
++// the blocks set in the open transactions of this thread wait for an animation added now, a nested one included
+++ (CAAnimationCompletionToken *) _completionTokenForNewAnimation {
++    NSMutableArray *completions = [NSMutableArray array];
++
++    for (CATransactionGroup *group in transactionStack())
++        if ([group completion] != nil)
++            [completions addObject: [group completion]];
++
++    if ([completions count] == 0)
++        return nil;
++
++    return [[[CAAnimationCompletionToken alloc]
++            initWithCompletions: completions] autorelease];
++}
+ // END_CATRANSACTION_COMPLETION
+ 
+ + (BOOL) disableActions {
+@@ -198,7 +207,7 @@ static void deliverCompletionBlock(CATransactionGroup *group) {
+     NSMutableArray *stack = transactionStack();
+ 
+     if ([stack count] > 0) {
+-        deliverCompletionBlock([stack lastObject]);
++        sealCompletionBlock([stack lastObject]);
+         [stack removeLastObject];
+     }
+ 
+@@ -216,7 +225,7 @@ static void deliverCompletionBlock(CATransactionGroup *group) {
+     if ([stack count] == 0 || ![[stack objectAtIndex: 0] isImplicit])
+         return;
+ 
+-    deliverCompletionBlock([stack objectAtIndex: 0]);
++    sealCompletionBlock([stack objectAtIndex: 0]);
+     [stack removeObjectAtIndex: 0];
+ 
+     if ([stack count] == 0)
+diff --git a/QuartzCore/CATransactionGroup.h b/QuartzCore/CATransactionGroup.h
+--- a/QuartzCore/CATransactionGroup.h
++++ b/QuartzCore/CATransactionGroup.h
+@@ -1,12 +1,45 @@
+ #import <Foundation/NSObject.h>
++#import <QuartzCore/CATransaction.h>
+ 
+-@class NSMutableDictionary;
++@class NSArray, NSMutableDictionary;
++
++// START_CATRANSACTION_COMPLETION_COUNT
++// One completion block and the number of animations it waits for. It is sealed once no animation can join any
++// more (its transaction was committed, or got another block); the block runs when it is sealed and waits for none.
++@interface CATransactionCompletion : NSObject {
++    id _block;
++    NSUInteger _pending;
++    BOOL _sealed;
++}
++- initWithBlock: (id) block;
++- (void) addAnimation;
++- (void) finishAnimation;
++- (void) seal;
++@end
++
++// The share one animation in a layer has in the completion blocks of the transactions it was added in.
++@interface CAAnimationCompletionToken : NSObject {
++    NSArray *_completions;
++}
++- initWithCompletions: (NSArray *) completions;
++// counts the animation as finished, once however often it is called
++- (void) finish;
++@end
++
++@interface CATransaction (CAAnimationCompletion)
++// nil when no completion block waits for an animation added now
+++ (CAAnimationCompletionToken *) _completionTokenForNewAnimation;
++@end
++// END_CATRANSACTION_COMPLETION_COUNT
+ 
+ @interface CATransactionGroup : NSObject {
+     NSMutableDictionary *_values;
+     BOOL _implicit;
++    CATransactionCompletion *_completion;
+ }
+ 
++- (CATransactionCompletion *) completion;
++
+ - (BOOL) isImplicit;
+ - (void) setImplicit: (BOOL) value;
+ 
+diff --git a/QuartzCore/CATransactionGroup.m b/QuartzCore/CATransactionGroup.m
+--- a/QuartzCore/CATransactionGroup.m
++++ b/QuartzCore/CATransactionGroup.m
+@@ -1,8 +1,84 @@
+ #import "CATransactionGroup.h"
++#import <Foundation/NSArray.h>
+ #import <Foundation/NSDictionary.h>
+ #import <Foundation/NSNumber.h>
++#import <Foundation/NSThread.h>
+ #import <QuartzCore/CATransaction.h>
+ 
++// START_CATRANSACTION_COMPLETION_COUNT
++@implementation CATransactionCompletion
++
++- initWithBlock: (id) block {
++    _block = [block copy];
++    return self;
++}
++
++- (void) dealloc {
++    [_block release];
++    [super dealloc];
++}
++
++// on the main thread and never inside the caller, as with the real framework
++- (void) _runIfComplete {
++    if (!_sealed || _pending != 0 || _block == nil)
++        return;
++
++    [CATransaction performSelectorOnMainThread: @selector(_runCompletionBlock:)
++                                    withObject: _block
++                                 waitUntilDone: NO];
++    [_block release];
++    _block = nil;
++}
++
++- (void) addAnimation {
++    @synchronized(self) {
++        _pending++;
++    }
++}
++
++- (void) finishAnimation {
++    @synchronized(self) {
++        _pending--;
++        [self _runIfComplete];
++    }
++}
++
++- (void) seal {
++    @synchronized(self) {
++        _sealed = YES;
++        [self _runIfComplete];
++    }
++}
++
++@end
++
++@implementation CAAnimationCompletionToken
++
++- initWithCompletions: (NSArray *) completions {
++    _completions = [completions copy];
++    [_completions makeObjectsPerformSelector: @selector(addAnimation)];
++    return self;
++}
++
++- (void) finish {
++    NSArray *completions;
++
++    @synchronized(self) {
++        completions = _completions;
++        _completions = nil;
++    }
++    [completions makeObjectsPerformSelector: @selector(finishAnimation)];
++    [completions release];
++}
++
++- (void) dealloc {
++    [self finish];
++    [super dealloc];
++}
++
++@end
++// END_CATRANSACTION_COMPLETION_COUNT
++
+ @implementation CATransactionGroup
+ 
+ - init {
+@@ -18,9 +94,14 @@
+ 
+ - (void) dealloc {
+     [_values release];
++    [_completion release];
+     [super dealloc];
+ }
+ 
++- (CATransactionCompletion *) completion {
++    return _completion;
++}
++
+ - (BOOL) isImplicit {
+     return _implicit;
+ }
+@@ -34,6 +115,19 @@
+ }
+ 
+ - (void) setValue: value forKey: (NSString *) key {
++    // START_CATRANSACTION_COMPLETION_COUNT
++    // another block: the previous one gets no more animations
++    if ([key isEqualToString: kCATransactionCompletionBlock] &&
++        value != [_values objectForKey: key]) {
++        [_completion seal];
++        [_completion release];
++        _completion = value != nil
++                              ? [[CATransactionCompletion alloc]
++                                        initWithBlock: value]
++                              : nil;
++    }
++    // END_CATRANSACTION_COMPLETION_COUNT
++
+     // nil clears: no timing function and no completion block are ordinary values
+     if (value == nil)
+         [_values removeObjectForKey: key];

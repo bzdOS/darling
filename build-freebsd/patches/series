@@ -729,3 +729,5 @@ xnu xnu-emulation-spawn-port-actions.patch
 cocotron cocotron-wayland-event-wait.patch
 # cocotron-appkit-occlusion-state.patch: the occlusion state notification did not follow the state.
 cocotron cocotron-appkit-occlusion-state.patch
+# cocotron-quartzcore-completion-block.patch: a completion block did not wait for the animations of its transaction.
+cocotron cocotron-quartzcore-completion-block.patch
