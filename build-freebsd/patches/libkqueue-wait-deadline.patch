@@ -1,0 +1,52 @@
+diff --git a/src/common/kevent.c b/src/common/kevent.c
+--- a/src/common/kevent.c
++++ b/src/common/kevent.c
+@@ -25,6 +25,7 @@
+ #include <stdio.h>
+ #include <sys/types.h>
+ #include <string.h>
++#include <mach/mach_time.h>
+ 
+ #include "private.h"
+ 
+@@ -415,6 +416,21 @@
+         nevents = MAX_KEVENT;
+     if ((flags & KEVENT_FLAG_ERROR_EVENTS) == 0 && nevents > 0) {
+         const struct timespec* ts = (flags & KEVENT_FLAG_IMMEDIATE) ? (&timeout_zero) : timeout;
++        /* START_WAIT_DEADLINE */
++        // every collected event may be dropped at copyout: the wait then goes on for the rest of its time
++        mach_timebase_info_data_t timebase;
++        struct timespec rest;
++        uint64_t deadline = 0;
++
++        if (ts != NULL && ts->tv_sec >= 0 && (ts->tv_sec > 0 || ts->tv_nsec > 0)) {
++            // bounded so that the nanoseconds below fit in 64 bits
++            uint64_t sec = ts->tv_sec < (1 << 30) ? ts->tv_sec : (1 << 30);
++
++            mach_timebase_info(&timebase);
++            deadline = mach_absolute_time()
++                + (sec * 1000000000ULL + ts->tv_nsec) * timebase.denom / timebase.numer;
++        }
++        /* END_WAIT_DEADLINE */
+ again:
+         rv = kqops.kevent_wait(kq, nevents, ts);
+         dbg_printf("kqops.kevent_wait returned %d", rv);
+@@ -443,6 +459,18 @@
+             /* Avoid returning 0 when waiting indefinitely in case of spurious wakeups */
+             if (ts == NULL)
+                 goto again;
++            /* START_WAIT_REST */
++            uint64_t now = (deadline != 0) ? mach_absolute_time() : 0;
++
++            if (now < deadline) {
++                uint64_t left = (deadline - now) * timebase.numer / timebase.denom;
++
++                rest.tv_sec = left / 1000000000ULL;
++                rest.tv_nsec = left % 1000000000ULL;
++                ts = &rest;
++                goto again;
++            }
++            /* END_WAIT_REST */
+         } else {
+             dbg_printf("(%u) kevent_wait failed", myid);
+             goto out;
