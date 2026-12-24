@@ -317,15 +317,6 @@ linux_waitid(int idtype, long id, struct linux_siginfo_compat *info, long option
 /* END_WAIT_CALLS */
 
 /* START_FD_CALLS */
-/* Same redirection as write(2): see the eventfd registry. */
-static long
-linux_writev(long fd, long iov, long cnt)
-{
-    int peer = mldr_eventfd_peer((int)fd);
-
-    return freebsd_raw_syscall(SYS_writev, peer >= 0 ? peer : fd, iov, cnt, 0, 0, 0);
-}
-
 /* eventfd2(2): FreeBSD's native eventfd, with its own flag values. */
 static long
 linux_eventfd2(long initval, long flags)

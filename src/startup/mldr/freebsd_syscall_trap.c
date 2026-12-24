@@ -2465,74 +2465,6 @@ static struct {
 static int _mldr_timerfd_count;
 
 /*
- * eventfd registry.
- *
- * FreeBSD has no eventfd(2), and the property callers actually depend on is a
- * single fd that can be written to wake up whoever is polling it and read to
- * drain that wakeup. A socketpair provides it, but only if BOTH ends stay
- * open and writes are redirected to the peer, so the bytes arrive in the
- * returned fd's own receive queue.
- *
- * Closing the peer instead — as this originally did — produces an fd that is
- * permanently at EOF: EVFILT_READ reports it ready forever with EV_EOF set and
- * zero bytes available. libkqueue registers exactly such an eventfd for
- * self-wakeup, so every epoll_wait returned it as ready, and libkqueue's
- * copyout then ran against a knote with nothing behind it and aborted the
- * process. Hence this table: read/write/close have to know which fds are
- * eventfds and which peer belongs to each.
- */
-#define MLDR_MAX_EVENTFDS 32
-static struct {
-    int fd;
-    int peer;
-} _mldr_eventfds[MLDR_MAX_EVENTFDS];
-static int _mldr_eventfd_count;
-
-/*
- * purpose:  Find the peer socket of an eventfd handed out by the shim.
- * input:    fd — descriptor to look up.
- * output:   the peer fd, or -1 if this is not one of ours.
- * sideEffects: none.
- */
-static int
-mldr_eventfd_peer(int fd)
-{
-    for (int i = 0; i < _mldr_eventfd_count; i++) {
-        if (_mldr_eventfds[i].fd == fd)
-            return _mldr_eventfds[i].peer;
-    }
-    return -1;
-}
-
-/*
- * purpose:  Record / forget an eventfd pair.
- * input:    fd, peer; add — true to record, false to forget (on close).
- * output:   the peer that was forgotten, or -1.
- * sideEffects: mutates the registry.
- */
-static int
-mldr_eventfd_track(int fd, int peer, bool add)
-{
-    if (add) {
-        if (_mldr_eventfd_count < MLDR_MAX_EVENTFDS) {
-            _mldr_eventfds[_mldr_eventfd_count].fd = fd;
-            _mldr_eventfds[_mldr_eventfd_count].peer = peer;
-            _mldr_eventfd_count++;
-        }
-        return peer;
-    }
-
-    for (int i = 0; i < _mldr_eventfd_count; i++) {
-        if (_mldr_eventfds[i].fd == fd) {
-            int old = _mldr_eventfds[i].peer;
-            _mldr_eventfds[i] = _mldr_eventfds[--_mldr_eventfd_count];
-            return old;
-        }
-    }
-    return -1;
-}
-
-/*
  * purpose:  Test whether an fd was handed out by the timerfd_create shim.
  * input:    fd — descriptor to test.
  * output:   true if this is one of ours.
@@ -3765,16 +3697,8 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         if (mldr_is_timerfd((int)a1))
             return mldr_timerfd_read((int)a1, (void *)a2, (size_t)a3);
         return freebsd_raw_syscall(SYS_read, a1, a2, a3, 0, 0, 0);
-    case LINUX_SYS_write: {
-        /* An eventfd is written to wake up whoever polls it. Writing to the
-         * fd itself would send the bytes AWAY from it (a socketpair end is
-         * full-duplex), leaving it unreadable; writing to the peer puts them
-         * in this fd's receive queue, which is the wakeup callers expect. */
-        int peer = mldr_eventfd_peer((int)a1);
-        if (peer >= 0)
-            return freebsd_raw_syscall(SYS_write, peer, a2, a3, 0, 0, 0);
+    case LINUX_SYS_write:
         return freebsd_raw_syscall(SYS_write, a1, a2, a3, 0, 0, 0);
-    }
     case LINUX_SYS_open:
         /* openat below translated its flags; this one did not, though the two
          * take the same flag word. Any guest open() asking for O_CREAT got
@@ -3784,14 +3708,9 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
                                    mldr_open_flags_linux_to_freebsd(a2),
                                    a3, 0, 0, 0);
     case LINUX_SYS_close:
-        /* Drop any timerfd/eventfd registration first: fd numbers get reused,
-         * and a stale entry would make an unrelated later fd behave as one. */
+        /* Drop any timerfd registration first: fd numbers get reused, and a
+         * stale entry would make an unrelated later fd behave as one. */
         mldr_timerfd_track((int)a1, 0, false);
-        {
-            int peer = mldr_eventfd_track((int)a1, -1, false);
-            if (peer >= 0)
-                freebsd_raw_syscall(SYS_close, peer, 0, 0, 0, 0, 0);
-        }
         return freebsd_raw_syscall(SYS_close, a1, 0, 0, 0, 0, 0);
     /* START_LINUX_CLOSE_RANGE */
     case LINUX_SYS_close_range:
@@ -4805,27 +4724,10 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
     }
     case LINUX_SYS_fcntl:
         return mldr_linux_fcntl(a1, a2, a3, mc);
-    case LINUX_SYS_eventfd: {
-        /* FreeBSD has no eventfd(2) at all — no native counter-semantics fd
-         * exists to translate this to. socketpair(2) gives back a real,
-         * valid fd that (unlike a pipe's two one-directional ends) supports
-         * both read() and write() on the SAME fd, which is the one property
-         * callers actually depend on when they only use an eventfd as a
-         * generic self-wakeup handle rather than for its exact add-to-counter
-         * semantics. initval (a1) is dropped — nothing here recreates the
-         * counter behavior, just a working bidirectional fd. */
-        int fds[2];
-        long r = freebsd_raw_syscall(SYS_socketpair, AF_UNIX, SOCK_STREAM, 0, (long)fds, 0, 0);
-        if (r < 0)
-            return r;
-
-        /* Both ends stay open — see the eventfd registry comment. Writes to
-         * the returned fd are redirected to the peer (LINUX_SYS_write) so the
-         * bytes land in this fd's own receive queue and it becomes readable,
-         * which is the wakeup an eventfd exists to deliver. */
-        mldr_eventfd_track(fds[0], fds[1], true);
-        return fds[0];
-    }
+    case LINUX_SYS_eventfd:
+        /* The call without flags. One descriptor of the host's own: nothing
+         * stays behind it at close or exec. */
+        return linux_eventfd2(a1, 0);
     case LINUX_SYS_sigaltstack:
         /* Guest altstack is stored per thread for mldr_deliver_guest_signal; the
          * native altstack (mldr's own signal stack) is never touched. */
@@ -5356,7 +5258,7 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
     case LINUX_SYS_readv:
         return freebsd_raw_syscall(SYS_readv, a1, a2, a3, 0, 0, 0);
     case LINUX_SYS_writev:
-        return linux_writev(a1, a2, a3);
+        return freebsd_raw_syscall(SYS_writev, a1, a2, a3, 0, 0, 0);
     case LINUX_SYS_eventfd2:
         return linux_eventfd2(a1, a2);
     case LINUX_SYS_inotify_init:
