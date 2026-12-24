@@ -837,3 +837,5 @@ cocotron cocotron-appkit-view-tree-events.patch
 cocotron cocotron-appkit-window-notes.patch
 # cocotron-appkit-window-resize-animation.patch: an animated window resize outlived the call that asked for it.
 cocotron cocotron-appkit-window-resize-animation.patch
+# cocotron-appkit-composite-only.patch: a change of a layer drew views that had not asked to be drawn.
+cocotron cocotron-appkit-composite-only.patch

@@ -1,0 +1,618 @@
+diff --git a/AppKit/NSView.m b/AppKit/NSView.m
+index 15783e4..aae7673 100644
+--- a/AppKit/NSView.m
++++ b/AppKit/NSView.m
+@@ -22,6 +22,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #include <pthread.h>
+ #include <stdint.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include "../../../include/darling/env_switch.h"
+ #import <AppKit/NSApplication.h>
+ #import <AppKit/NSClipView.h>
+@@ -70,14 +71,43 @@ const NSViewFullScreenModeOptionKey NSFullScreenModeApplicationPresentationOptio
+ - (CGAffineTransform) transformToLayer;
+ - (void) _trackingAreasChanged;
+ - (void) _layerTreeDidChange;
+-- (void) _compositeLayersInRect: (NSRect) rect;
++- (void) _compositeLayersInWindowRect: (NSRect) rect;
++- (void) _noteDrawingOfRect: (NSRect) rect outermost: (BOOL) outermost;
++- (void) _compositeDrawnRect: (NSRect) rect;
++- (void) _presentPendingLayers;
++- (BOOL) _layerStoreIsCurrent;
++- (void) _displaySubviewsInRect: (NSRect) rect;
+ - (void) _compositeLayerTreesInContext: (CGContextRef) context;
+ - (void) _syncLayerGeometry;
+ - (void) _displayViewTreeRect: (NSRect) rect;
+ @end
+ 
++// START_NSVIEW_SOFTWARE_COMPOSITE
++// What the surface of a window holds under the layers, kept by its top view. With it a changed layer
++// is composited again without any view drawing. Rects are in window coordinates.
++typedef struct NSViewComposite {
++    unsigned char *base;    // the surface as the views left it, without the layers
++    unsigned char *surface; // the pixels it was taken from
++    size_t width, height, stride;
++    BOOL valid;     // base covers all of the window
++    NSRect pending; // layer changes still to be composited
++    NSRect painted; // what the views of the running pass draw into
++    NSRect stores;  // the layer trees whose stores the running pass drew
++    NSRect covered; // what the running composite of the layers draws into
++} NSViewComposite;
++// END_NSVIEW_SOFTWARE_COMPOSITE
++
+ @interface NSView () {
+     BOOL _layerPresentScheduled;
++    // START_NSVIEW_SOFTWARE_COMPOSITE
++    NSViewComposite *_composite; // top view only
++    // what the store of a layer backed view was last drawn for
++    NSRect _storeRect;
++    NSRect _storeBounds;
++    NSSize _storeSize;
++    // where the layer tree under this view was last composited
++    NSRect _composedRect;
++    // END_NSVIEW_SOFTWARE_COMPOSITE
+ }
+ @end
+ 
+@@ -99,11 +129,14 @@ static BOOL layersInUse = NO;
+ static pthread_key_t displayDepthKey;
+ // non-zero while the pass writes layers itself, which is not a reason to display again
+ static pthread_key_t ownWritesKey;
++// non-zero while a pass for marks runs: the stores of views without one are kept
++static pthread_key_t keepStoresKey;
+ static pthread_once_t displayKeysOnce = PTHREAD_ONCE_INIT;
+ 
+ static void createDisplayKeys(void) {
+     pthread_key_create(&displayDepthKey, NULL);
+     pthread_key_create(&ownWritesKey, NULL);
++    pthread_key_create(&keepStoresKey, NULL);
+ }
+ 
+ static uintptr_t threadValue(pthread_key_t *key) {
+@@ -116,20 +149,20 @@ static void setThreadValue(pthread_key_t *key, uintptr_t value) {
+     pthread_setspecific(*key, (void *) value);
+ }
+ 
+-static BOOL windowNeedsSoftwareLayers(NSWindow *window) {
+-    static int answer = -1;
++static int softwareLayersAnswer = -1;
+ 
+-    if (answer < 0) {
++static BOOL windowNeedsSoftwareLayers(NSWindow *window) {
++    if (softwareLayersAnswer < 0) {
+         CGWindow *platformWindow = [window platformWindow];
+ 
+         if (platformWindow == nil)
+             return NO;
+-        answer = [platformWindow
+-                         createSubWindowWithFrame: CGRectMake(0, 0, 1, 1)] ==
+-                 nil;
++        softwareLayersAnswer =
++                [platformWindow
++                        createSubWindowWithFrame: CGRectMake(0, 0, 1, 1)] == nil;
+     }
+ 
+-    return answer;
++    return softwareLayersAnswer;
+ }
+ // END_NSVIEW_SOFTWARE_LAYERS_STATE
+ 
+@@ -521,6 +554,12 @@ typedef struct __VFlags {
+     }
+     [_layer _setDisplayObserver: nil];
+     [_layer release];
++    // START_NSVIEW_SOFTWARE_COMPOSITE
++    if (_composite != NULL) {
++        free(_composite->base);
++        free(_composite);
++    }
++    // END_NSVIEW_SOFTWARE_COMPOSITE
+ 
+     [_layerContext invalidate];
+     [_layerContext release];
+@@ -2084,6 +2123,109 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+     }
+ }
+ 
++// START_NSVIEW_SOFTWARE_COMPOSITE
++static NSView *topViewOf(NSView *view) {
++    while (view->_superview != nil)
++        view = view->_superview;
++
++    return view;
++}
++
++// the view whose layer tree this one is composited with
++static NSView *layerRootOf(NSView *view) {
++    while (view->_superview != nil && view->_superview->_layer != nil)
++        view = view->_superview;
++
++    return view;
++}
++
++static NSRect windowRectOf(NSView *view, NSRect rect) {
++    return NSIntegralRect([view convertRect: rect toView: nil]);
++}
++
++// the window area of the whole layer tree view belongs to, now and as last composited
++static NSRect layerTreeRectOf(NSView *view) {
++    NSView *root = layerRootOf(view);
++
++    return NSUnionRect(windowRectOf(root, [root visibleRect]),
++                       root->_composedRect);
++}
++
++// such a view draws into a store of its own, not over its ancestors
++static BOOL drawsIntoOwnStore(NSView *view) {
++    return view->_layer != nil && view->_window != nil &&
++           softwareLayersAnswer == 1;
++}
++
++static NSRect surfaceRectOf(const NSViewComposite *composite) {
++    return NSMakeRect(0, 0, composite->width, composite->height);
++}
++
++// copies the pixels of rect between the surface and its base
++static void copyPixels(unsigned char *to, const unsigned char *from,
++                       const NSViewComposite *composite, NSRect rect)
++{
++    rect = NSIntersectionRect(rect, surfaceRectOf(composite));
++    if (NSIsEmptyRect(rect))
++        return;
++
++    size_t left = (size_t) NSMinX(rect) * 4;
++    size_t length = (size_t) NSWidth(rect) * 4;
++    size_t first = composite->height - (size_t) NSMaxY(rect);
++    size_t last = composite->height - (size_t) NSMinY(rect);
++
++    for (size_t row = first; row < last; row++)
++        memcpy(to + row * composite->stride + left,
++               from + row * composite->stride + left, length);
++}
++
++// The composite state of the window under top, or NULL where none can be kept.
++static NSViewComposite *windowCompositeOf(NSView *top) {
++    if (![NSThread isMainThread] || [NSGraphicsContext inQuartzDebugMode] ||
++        top->_window == nil || top->_layer != nil) {
++        if (top->_composite != NULL)
++            top->_composite->valid = NO;
++        return NULL;
++    }
++
++    CGContextRef context = [[top->_window graphicsContext] graphicsPort];
++
++    if (context == NULL || CGBitmapContextGetBitsPerPixel(context) != 32)
++        return NULL;
++
++    unsigned char *surface = CGBitmapContextGetData(context);
++    size_t width = CGBitmapContextGetWidth(context);
++    size_t height = CGBitmapContextGetHeight(context);
++    size_t stride = CGBitmapContextGetBytesPerRow(context);
++
++    if (surface == NULL)
++        return NULL;
++
++    if (top->_composite == NULL)
++        top->_composite = calloc(1, sizeof(NSViewComposite));
++
++    NSViewComposite *composite = top->_composite;
++
++    if (composite == NULL)
++        return NULL;
++
++    if (composite->base == NULL || composite->surface != surface ||
++        composite->width != width || composite->height != height ||
++        composite->stride != stride) {
++        free(composite->base);
++        composite->base = malloc(height * stride);
++        composite->surface = surface;
++        composite->width = width;
++        composite->height = height;
++        composite->stride = stride;
++        composite->valid = NO;
++        composite->painted = NSZeroRect;
++    }
++
++    return composite->base != NULL ? composite : NULL;
++}
++// END_NSVIEW_SOFTWARE_COMPOSITE
++
+ // START_NSVIEW_SOFTWARE_LAYERS
+ // macOS brings layer geometry in line with the views when it commits, not when -setLayer: is called.
+ // Doing it right before drawing lets sublayers that were added to a zero sized hosted layer follow
+@@ -2111,6 +2253,22 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+         [self _syncLayerGeometry];
+         setThreadValue(&ownWritesKey, own);
+         [_layer _setDisplayObserver: self];
++        // START_NSVIEW_SOFTWARE_COMPOSITE
++        // What an earlier pass composited outside this one is still on the surface, and the change of
++        // this tree that is queued has to restore it too: a tree may move before it is told
++        NSRect composed = windowRectOf(self, [self visibleRect]);
++        NSViewComposite *composite = topViewOf(self)->_composite;
++
++        if (composite != NULL) {
++            NSRect before = NSIntersectionRect(_composedRect,
++                                               surfaceRectOf(composite));
++
++            if (!NSIsEmptyRect(before) &&
++                !NSContainsRect(composite->covered, before))
++                composed = NSUnionRect(composed, before);
++        }
++        _composedRect = composed;
++        // END_NSVIEW_SOFTWARE_COMPOSITE
+ 
+         // kept: a delegate drawing into the tree can give the view another layer
+         CALayer *layer = [[_layer retain] autorelease];
+@@ -2131,28 +2289,133 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+         [child _compositeLayerTreesInContext: context];
+ }
+ 
+-// Draws the layer trees of the window over what the views have just drawn inside rect.
+-- (void) _compositeLayersInRect: (NSRect) rect {
+-    NSView *top = self;
+-
+-    while ([top superview] != nil)
+-        top = [top superview];
+-
++// Draws the layer trees of the window inside rect, given in window coordinates.
++- (void) _compositeLayersInWindowRect: (NSRect) rect {
+     CGContextRef context = [[_window graphicsContext] graphicsPort];
+ 
+-    if (context == NULL)
++    if (context == NULL || NSIsEmptyRect(rect))
+         return;
+ 
+     CGContextSaveGState(context);
+     CGContextResetClip(context);
+     CGContextSetCTM(context, CGAffineTransformIdentity);
+-    CGContextClipToRect(context, [self convertRect: rect toView: nil]);
++    CGContextClipToRect(context, rect);
++
++    // START_NSVIEW_SOFTWARE_COMPOSITE
++    NSViewComposite *composite = topViewOf(self)->_composite;
+ 
+-    [top _compositeLayerTreesInContext: context];
++    if (composite != NULL)
++        composite->covered = rect;
++    // END_NSVIEW_SOFTWARE_COMPOSITE
++
++    [topViewOf(self) _compositeLayerTreesInContext: context];
+ 
+     CGContextRestoreGState(context);
+ }
+ 
++// START_NSVIEW_SOFTWARE_COMPOSITE
++// Called before the views of a pass draw rect.
++- (void) _noteDrawingOfRect: (NSRect) rect outermost: (BOOL) outermost {
++    NSViewComposite *composite = windowCompositeOf(topViewOf(self));
++
++    if (composite == NULL)
++        return;
++
++    if (outermost)
++        composite->painted = composite->stores = NSZeroRect;
++
++    if (_layer != nil) {
++        composite->stores =
++                NSUnionRect(composite->stores, layerTreeRectOf(self));
++    } else if (outermost) {
++        composite->painted = windowRectOf(self, rect);
++        // the views draw over what they drew before, not over the layers
++        if (composite->valid)
++            copyPixels(composite->surface, composite->base, composite,
++                       composite->painted);
++    } else if (!NSContainsRect(NSInsetRect(composite->painted, -1, -1),
++                               [self convertRect: rect toView: nil])) {
++        // drawn outside what the pass saves
++        composite->valid = NO;
++    }
++}
++
++// Saves what the views of the pass drew and composites the layers over it and over the stores drawn.
++- (void) _compositeDrawnRect: (NSRect) rect {
++    NSView *top = topViewOf(self);
++    NSViewComposite *composite = windowCompositeOf(top);
++
++    if (composite == NULL) {
++        [self _compositeLayersInWindowRect: [self convertRect: rect toView: nil]];
++        return;
++    }
++
++    copyPixels(composite->base, composite->surface, composite,
++               composite->painted);
++
++    if (NSContainsRect(composite->painted,
++                       NSIntersectionRect(windowRectOf(top, [top visibleRect]),
++                                          surfaceRectOf(composite))))
++        composite->valid = YES;
++
++    NSRect stale = NSUnionRect(
++            composite->painted,
++            NSUnionRect(composite->stores, composite->pending));
++
++    composite->pending = NSZeroRect;
++    if (composite->valid) {
++        copyPixels(composite->surface, composite->base, composite, stale);
++    } else {
++        // Drawn outside what the pass saves: the layers go over their own previous picture here, so
++        // the next pass draws the whole window
++        composite->pending = stale;
++        [_window setViewsNeedDisplay: YES];
++    }
++    [self _compositeLayersInWindowRect: stale];
++}
++
++// Composites again where layers changed, with no view drawing. Sent to the top view.
++- (void) _presentPendingLayers {
++    NSWindow *window = _window;
++
++    if (_composite == NULL || NSIsEmptyRect(_composite->pending) ||
++        window == nil || threadValue(&displayDepthKey) != 0)
++        return;
++
++    NSRect stale = _composite->pending;
++
++    _composite->pending = NSZeroRect;
++
++    NSViewComposite *composite = windowCompositeOf(self);
++
++    if (composite == NULL || !composite->valid) {
++        [self setNeedsDisplay: YES];
++        return;
++    }
++
++    [window disableFlushWindow];
++    setThreadValue(&displayDepthKey, 1);
++    @try {
++        copyPixels(composite->surface, composite->base, composite, stale);
++        [self _compositeLayersInWindowRect: stale];
++    } @finally {
++        setThreadValue(&displayDepthKey, 0);
++        [window enableFlushWindow];
++        [window flushWindow];
++    }
++}
++
++// Nothing marked the view and its geometry is what its store was drawn for.
++- (BOOL) _layerStoreIsCurrent {
++    return drawsIntoOwnStore(self) && !_needsDisplay &&
++           !([_layer isKindOfClass: [NSViewBackingLayer class]] &&
++             [_layer contents] == nil) &&
++           NSEqualRects(_storeBounds, _bounds) &&
++           NSEqualSizes(_storeSize, _frame.size) &&
++           NSContainsRect(_storeRect, [self visibleRect]);
++}
++// END_NSVIEW_SOFTWARE_COMPOSITE
++
+ - (void) _presentLayerTree {
+     // cleared before anything is read: a change from here on asks for a pass of its own
+     __atomic_store_n(&_layerPresentScheduled, NO, __ATOMIC_SEQ_CST);
+@@ -2163,8 +2426,22 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+ 
+     // A window that is not on screen is marked all the same: it draws the mark once it is. Its
+     // layer mode is not asked for, as the answer would make its platform window.
+-    if ([_window isVisible] && !windowNeedsSoftwareLayers(_window))
+-        return;
++    if ([_window isVisible]) {
++        if (!windowNeedsSoftwareLayers(_window))
++            return;
++
++        // START_NSVIEW_SOFTWARE_COMPOSITE
++        // no view has anything to draw: the layers alone are composited again
++        NSViewComposite *composite = windowCompositeOf(topViewOf(self));
++
++        if (composite != NULL) {
++            composite->pending =
++                    NSUnionRect(composite->pending, layerTreeRectOf(self));
++            [_window setViewsNeedDisplay: YES];
++            return;
++        }
++        // END_NSVIEW_SOFTWARE_COMPOSITE
++    }
+ 
+     if (_superview != nil)
+         [_superview setNeedsDisplayInRect: _frame];
+@@ -2338,6 +2615,8 @@ static void clearNeedsDisplay(NSView *self) {
+ 
+ - (void) setNeedsDisplay: (BOOL) flag {
+     _needsDisplay = flag;
++    if (flag)
++        _storeRect = NSZeroRect;
+ 
+     // We removed them for YES to indicate entire view, and NO for obvious
+     // reasons
+@@ -2348,6 +2627,9 @@ static void clearNeedsDisplay(NSView *self) {
+ }
+ 
+ - (void) setNeedsDisplayInRect: (NSRect) rect {
++    // also when the rect is out of sight: the store no longer shows the view
++    _storeRect = NSZeroRect;
++
+     // We only add rects if its not the entire view
+     if (!_needsDisplay || _invalidRects != NULL) {
+         NSRect visibleRect = [self visibleRect];
+@@ -2372,7 +2654,8 @@ static void clearNeedsDisplay(NSView *self) {
+         // this area, even if they are smart about what to redraw (using
+         // needsDisplayInRect:)
+         NSView *opaqueAncestor = [self opaqueAncestor];
+-        if (opaqueAncestor != self) {
++        // a view with a store of its own is composited over them instead
++        if (opaqueAncestor != self && !drawsIntoOwnStore(self)) {
+             NSRect dirtyRect = [self convertRect: rect toView: opaqueAncestor];
+             [opaqueAncestor setNeedsDisplayInRect: dirtyRect];
+         }
+@@ -2530,6 +2813,15 @@ static NSView *viewBeingPrinted = nil;
+     // from the superview that might have caused the redraw.
+     // Since invalidating a rect also invalidates the first opaque superview,
+     // only the opaque views need to be checked
++
++    // a store is drawn whole, whatever is marked above the view
++    if (drawsIntoOwnStore(self)) {
++        [self visibleRect]; // brings _visibleRect up to date
++        *rects = &_visibleRect;
++        *count = 1;
++        return;
++    }
++
+     *rects = _rectsBeingRedrawn;
+     *count = _rectsBeingRedrawnCount;
+ 
+@@ -2647,7 +2939,20 @@ static NSView *viewBeingPrinted = nil;
+ 
+ - (void) displayIfNeeded {
+     [self viewWillDraw];
+-    [self _displayIfNeededWithoutViewWillDraw];
++
++    // START_NSVIEW_SOFTWARE_COMPOSITE
++    uintptr_t keeping = threadValue(&keepStoresKey);
++
++    setThreadValue(&keepStoresKey, 1);
++    @try {
++        [self _displayIfNeededWithoutViewWillDraw];
++    } @finally {
++        setThreadValue(&keepStoresKey, keeping);
++    }
++
++    if (_superview == nil)
++        [self _presentPendingLayers];
++    // END_NSVIEW_SOFTWARE_COMPOSITE
+ }
+ 
+ - (void) displayIfNeededInRect: (NSRect) rect {
+@@ -2703,7 +3008,8 @@ static NSView *viewBeingPrinted = nil;
+ }
+ 
+ - (void) displayRect: (NSRect) rect {
+-    NSView *opaque = [self opaqueAncestor];
++    // a view with a store of its own draws without its ancestors
++    NSView *opaque = drawsIntoOwnStore(self) ? self : [self opaqueAncestor];
+ 
+     if (opaque != self)
+         rect = [self convertRect: rect toView: opaque];
+@@ -2733,15 +3039,31 @@ static NSView *viewBeingPrinted = nil;
+ 
+     uintptr_t depth = threadValue(&displayDepthKey);
+     BOOL outermost = depth == 0;
++    NSView *drawn = self;
+ 
+     // nothing may reach the screen before the layers are on top
+-    if (outermost)
++    if (outermost) {
+         [window disableFlushWindow];
++
++        // START_NSVIEW_SOFTWARE_COMPOSITE
++        // until all of the window has been saved without layers, a pass draws all of it
++        NSView *top = topViewOf(self);
++        NSViewComposite *composite = windowCompositeOf(top);
++
++        if (composite != NULL && !composite->valid) {
++            top->_needsDisplay = YES;
++            clearInvalidRects(top);
++            drawn = top;
++            rect = [top visibleRect];
++        }
++        // END_NSVIEW_SOFTWARE_COMPOSITE
++    }
+     setThreadValue(&displayDepthKey, depth + 1);
+     @try {
+-        [self _displayViewTreeRect: rect];
++        [drawn _noteDrawingOfRect: rect outermost: outermost];
++        [drawn _displayViewTreeRect: rect];
+         if (outermost)
+-            [self _compositeLayersInRect: rect];
++            [drawn _compositeDrawnRect: rect];
+     } @finally {
+         setThreadValue(&displayDepthKey, depth);
+         if (outermost) {
+@@ -2782,7 +3104,23 @@ static NSView *viewBeingPrinted = nil;
+             [[NSColor yellowColor] set];
+             NSRectFill(rect);
+         } else {
+-            [self drawRect: rect];
++            // START_NSVIEW_SOFTWARE_COMPOSITE
++            if (_layer != nil) {
++                _storeRect = visibleRect;
++                _storeBounds = _bounds;
++                _storeSize = _frame.size;
++            }
++
++            // what drawRect: displays itself is drawn whether marked or not
++            uintptr_t keeping = threadValue(&keepStoresKey);
++
++            setThreadValue(&keepStoresKey, 0);
++            @try {
++                [self drawRect: rect];
++            } @finally {
++                setThreadValue(&keepStoresKey, keeping);
++            }
++            // END_NSVIEW_SOFTWARE_COMPOSITE
+             if (NSShowAllViews) {
+                 [[self _borderColorForNSShowAllViews] set];
+                 NSFrameRect(rect);
+@@ -2791,17 +3129,7 @@ static NSView *viewBeingPrinted = nil;
+ 
+         [self unlockFocus];
+ 
+-        NSEnumerator *viewEnumerator = [self _subviewsInDisplayOrderEnumerator];
+-
+-        NSView *child = nil;
+-        while ((child = [viewEnumerator nextObject])) {
+-            NSRect check = [self convertRect: rect toView: child];
+-
+-            check = NSIntersectionRect(check, [child bounds]);
+-
+-            if (!NSIsEmptyRect(check))
+-                [child displayRectIgnoringOpacity: check];
+-        }
++        [self _displaySubviewsInRect: rect];
+     }
+ 
+     [_layerContext render];
+@@ -2827,6 +3155,31 @@ static NSView *viewBeingPrinted = nil;
+     }
+ }
+ 
++// START_NSVIEW_SOFTWARE_COMPOSITE
++- (void) _displaySubviewsInRect: (NSRect) rect {
++    if (![self canDraw])
++        return;
++
++    BOOL keeping = threadValue(&keepStoresKey) != 0;
++    NSEnumerator *viewEnumerator = [self _subviewsInDisplayOrderEnumerator];
++
++    NSView *child = nil;
++    while ((child = [viewEnumerator nextObject])) {
++        NSRect check = [self convertRect: rect toView: child];
++
++        check = NSIntersectionRect(check, [child bounds]);
++
++        if (NSIsEmptyRect(check))
++            continue;
++
++        if (keeping && [child _layerStoreIsCurrent])
++            [child _displaySubviewsInRect: check];
++        else
++            [child displayRectIgnoringOpacity: check];
++    }
++}
++// END_NSVIEW_SOFTWARE_COMPOSITE
++
+ - (void) displayRectIgnoringOpacity: (NSRect) rect
+                           inContext: (NSGraphicsContext *) context
+ {
+@@ -2850,6 +3203,14 @@ static NSView *viewBeingPrinted = nil;
+     if ([self lockFocusIfCanDraw]) {
+         NSCopyBits([self gState], rect, point);
+         [self unlockFocus];
++
++        // START_NSVIEW_SOFTWARE_COMPOSITE
++        // the copy moved pixels that the saved window contents know nothing of
++        NSViewComposite *composite = topViewOf(self)->_composite;
++
++        if (composite != NULL)
++            composite->valid = NO;
++        // END_NSVIEW_SOFTWARE_COMPOSITE
+     }
+ }
+ 
