@@ -39,6 +39,9 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
 #include "../shellspawn/shellspawn.h"
 #include "darling.h"
 #include "darling-config.h"
+#ifdef __FreeBSD__
+#include "xlate/bsdos_linux_xlate.h"
+#endif
 
 // Between Linux 4.9 and 4.11, a strange bug has been introduced
 // which prevents connecting to Unix sockets if the socket was
@@ -351,6 +354,15 @@ static void signalHandler(int signo)
 	// because Bash will not terminate on SIGINT.
 	if (pty_master == -1 && signo == SIGINT)
 		signo = SIGTERM;
+
+#ifdef __FreeBSD__
+	/* START_SHELL_SIGNAL_NUMBER */
+	// shellspawn names signals as Linux does: SIGTSTP of this host is SIGCONT there
+	signo = bsdos_signo_host_to_guest(signo);
+	if (signo < 0)
+		return;
+	/* END_SHELL_SIGNAL_NUMBER */
+#endif
 
 	pushShellspawnCommandData(_shSockfd, SHELLSPAWN_SIGNAL, &signo, sizeof(signo));
 }

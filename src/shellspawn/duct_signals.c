@@ -27,6 +27,10 @@ int signum_linux_to_bsd(int signum)
 			return SIGSEGV;
 		case LINUX_SIGSYS:
 			return SIGSYS;
+		case LINUX_SIGSTKFLT: // Linux has no SIGEMT and no SIGINFO: they travel under these numbers
+			return SIGEMT;
+		case LINUX_SIGPWR:
+			return SIGINFO;
 		case LINUX_SIGPIPE:
 			return SIGPIPE;
 		case LINUX_SIGALRM:

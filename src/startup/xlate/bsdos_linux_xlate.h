@@ -67,15 +67,16 @@ struct bsdos_signo_pair { int host; int guest; };
 static const struct bsdos_signo_pair bsdos_signo_table[] = {
 	{ SIGHUP, 1 }, { SIGINT, 2 }, { SIGQUIT, 3 }, { SIGILL, 4 }, { SIGTRAP, 5 }, { SIGABRT, 6 },
 	{ SIGBUS, 7 }, { SIGFPE, 8 }, { SIGKILL, 9 }, { SIGUSR1, 10 }, { SIGSEGV, 11 }, { SIGUSR2, 12 },
-	{ SIGPIPE, 13 }, { SIGALRM, 14 }, { SIGTERM, 15 }, { SIGCHLD, 17 }, { SIGCONT, 18 },
+	{ SIGPIPE, 13 }, { SIGALRM, 14 }, { SIGTERM, 15 }, { SIGEMT, 16 }, { SIGCHLD, 17 }, { SIGCONT, 18 },
 	{ SIGSTOP, 19 }, { SIGTSTP, 20 }, { SIGTTIN, 21 }, { SIGTTOU, 22 }, { SIGURG, 23 },
 	{ SIGXCPU, 24 }, { SIGXFSZ, 25 }, { SIGVTALRM, 26 }, { SIGPROF, 27 }, { SIGWINCH, 28 },
-	{ SIGIO, 29 }, { SIGSYS, 31 },
+	{ SIGIO, 29 }, { SIGINFO, 30 }, { SIGSYS, 31 },
 };
 #define BSDOS_SIGNO_COUNT ((int)(sizeof(bsdos_signo_table) / sizeof(bsdos_signo_table[0])))
 
 /* Guest signal numbers 65..126 name the FreeBSD real-time signals directly (the same numbers on both
- * sides of the boundary); 32..64 and the Linux-only STKFLT/PWR have no counterpart. */
+ * sides of the boundary); 32..64 have no counterpart. 16 and 30 are STKFLT and PWR on Linux, which this
+ * host does not have; they carry SIGEMT and SIGINFO, which Linux does not have. */
 #define BSDOS_SIGNO_RT_FIRST 65
 #define BSDOS_SIGNO_RT_LAST 126
 
@@ -88,7 +89,7 @@ static inline int bsdos_signo_guest_to_host(int guest) {
 	return -1;
 }
 
-/* host signal -> guest (Linux) signal; no counterpart (SIGEMT, SIGINFO, ...) -> -1. */
+/* host signal -> guest (Linux) signal; no counterpart (SIGTHR, SIGLIBRT, ...) -> -1. */
 static inline int bsdos_signo_host_to_guest(int host) {
 	if (host == 0) return 0;
 	if (host >= BSDOS_SIGNO_RT_FIRST && host <= BSDOS_SIGNO_RT_LAST) return host;

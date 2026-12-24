@@ -106,7 +106,7 @@ _Static_assert(sizeof(struct linux_sigaction_wire) == 32,
  *           linux_sigset_t, not the 64-word kernel one rt_sigprocmask
  *           uses, so signals above 31 cannot appear in it at all).
  * output:   the FreeBSD signal number, or 0 when there is no counterpart
- *           (Linux SIGSTKFLT=16 and SIGPWR=30 have none).
+ *           (16 and 30, STKFLT and PWR on Linux, name SIGEMT and SIGINFO).
  * sideEffects: none.
  */
 static int
@@ -301,7 +301,7 @@ mldr_sat_sigtrap_disposition(void)
  */
 
 /* inverse of sat_linux_signo_to_freebsd() over 1..31; 0 when there is no
- * counterpart (SIGSTKFLT/SIGPWR — never installed through this file). */
+ * counterpart. */
 static int
 sat_freebsd_signo_to_linux(int native_signo)
 {
@@ -789,9 +789,8 @@ mldr_sys_rt_sigaction(int linux_signo, const void *act, void *oldact,
         ? linux_signo : sat_linux_signo_to_freebsd(linux_signo);
 
     if (native_signo == 0 || sat_is_reserved_freebsd_signo(native_signo)) {
-        /* SIGSTKFLT/SIGPWR have no FreeBSD counterpart at all: a quiet
-         * success, and the registry is the only place their disposition can
-         * be read back from.
+        /* A number with no FreeBSD counterpart: a quiet success, and the
+         * registry is the only place its disposition can be read back from.
          *
          * SIGILL/SIGBUS/SIGSEGV/SIGSYS carry mldr's own syscall-trap
          * machinery (sigill_handler/sigsys_handler/crash_debug_handler).

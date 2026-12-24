@@ -39,7 +39,8 @@ int main(void) {
 		CHECK(bsdos_signo_host_to_guest(p->host) == p->guest, "sig-h2g");
 	}
 	CHECK(bsdos_signo_guest_to_host(10) == SIGUSR1 && SIGUSR1 != 10, "sigusr1");
-	CHECK(bsdos_signo_guest_to_host(16) == -1 && bsdos_signo_guest_to_host(30) == -1, "sig-nocounterpart");
+	CHECK(bsdos_signo_guest_to_host(16) == SIGEMT && bsdos_signo_guest_to_host(30) == SIGINFO, "sig-emt-info");
+	CHECK(bsdos_signo_guest_to_host(32) == -1 && bsdos_signo_guest_to_host(64) == -1, "sig-nocounterpart");
 	CHECK(bsdos_signo_guest_to_host(65) == SIGRTMIN && bsdos_signo_guest_to_host(126) == SIGRTMAX, "sig-rt");
 	CHECK(PROT_READ == 1 && PROT_WRITE == 2 && PROT_EXEC == 4, "prot-same");
 	int all = BSDOS_G_MAP_SHARED | BSDOS_G_MAP_PRIVATE | BSDOS_G_MAP_FIXED | BSDOS_G_MAP_ANONYMOUS | BSDOS_G_MAP_STACK;

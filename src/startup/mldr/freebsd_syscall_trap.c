@@ -1410,8 +1410,8 @@ mldr_mmap_log(const char *path, long len, long prot, long gflags, long gfd,
  *           naming a different signal entirely.
  * input:    linux_signo — 1..64.
  * output:   the FreeBSD signal number, or 0 when there is no counterpart
- *           (Linux SIGSTKFLT and SIGPWR have none, and the realtime signals
- *           from 32 up do not exist on FreeBSD at all).
+ *           (the realtime signals from 32 up to 64 do not exist on FreeBSD
+ *           at all; 16 and 30 carry SIGEMT and SIGINFO).
  * sideEffects: none.
  */
 static int

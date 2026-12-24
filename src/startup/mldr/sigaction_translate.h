@@ -117,7 +117,7 @@
  *             other    — whatever FreeBSD's sigaction(2) returns via
  *                        freebsd_raw_syscall(), unmodified.
  *           For Linux signals with no FreeBSD counterpart at all
- *           (SIGSTKFLT=16, SIGPWR=30, or any realtime signal >31 — none of
+ *           (any realtime signal from 32 to 64 — none of
  *           which this ABI's 8-byte sigsetsize can even represent past bit
  *           63) this returns 0 and, if oldact != NULL, writes an all-zero
  *           `struct linux_sigaction_wire` — mirroring the existing guest-
