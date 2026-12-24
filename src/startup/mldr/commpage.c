@@ -11,7 +11,9 @@
 #include <unistd.h>
 #ifdef DARLING_FREEBSD
 #include <sys/sysctl.h>
+#include <sys/time.h>
 #include <sys/elf_common.h>
+#include "freebsd_syscall_trap.h"
 #else
 #include <sys/sysinfo.h>
 #if defined(__aarch64__)
@@ -138,6 +140,19 @@ void commpage_setup(bool _64bit)
 			*memsize = physmem;
 		}
 	}
+	/* START_COMMPAGE_BOOTTIME */
+	/* mach_boottime_usec(): the guest's CLOCK_MONOTONIC is the wall clock less this. With nothing here its
+	 * libc asks sysctl kern.boottime twice around every reading, system calls each time. */
+	{
+		struct timeval boottime;
+		size_t boottime_size = sizeof(boottime);
+		if (sysctlbyname("kern.boottime", &boottime, &boottime_size, NULL, 0) == 0) {
+			uint64_t* usec = (uint64_t*)CGET(_COMM_PAGE_BOOTTIME_USEC);
+			*usec = (uint64_t)boottime.tv_sec * 1000000 + boottime.tv_usec;
+			mldr_boottime_usec_slot = usec;
+		}
+	}
+	/* END_COMMPAGE_BOOTTIME */
 #else
 	if (sysinfo(&si) == 0)
 	{

@@ -66,6 +66,10 @@ MLDR_GUEST_ENTRY uint64_t mldr_signal_counts(void);
  * 0 or -(Linux errno). Safe in a signal handler; timespec must be writable. */
 MLDR_GUEST_ENTRY int mldr_host_clock_gettime(int linux_clockid, void *timespec);
 
+/* The commpage word holding the host's boot time, NULL until commpage_setup() has filled it.
+ * Rewritten when a reading of the wall clock shows the clock was stepped. */
+extern uint64_t *mldr_boottime_usec_slot;
+
 /*
  * purpose:   Make the first use of the host clock before any guest code runs: the vDSO
  *            maps its data then (it opens a device for that) and the symbols get bound,

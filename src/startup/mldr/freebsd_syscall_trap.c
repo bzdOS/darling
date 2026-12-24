@@ -128,6 +128,7 @@
 #include <fcntl.h> /* AT_FDCWD / AT_SYMLINK_NOFOLLOW — #198 stat/lstat via fstatat */
 #include <sys/stat.h> /* native struct stat — #198 stat/fstat/lstat translation */
 #include <time.h> /* CLOCK_MONOTONIC — #198 clock_gettime translation */
+#include <sys/time.h> /* struct timeval — the published boot time, gettimeofday */
 #include <sys/mman.h> /* mprotect — #198 raw-syscall trampoline patching */
 #include <dirent.h> /* native struct dirent — #198 getdents64 translation */
 #include <sys/resource.h> /* struct rlimit, getrlimit/setrlimit — #198 prlimit64 translation */
@@ -1376,6 +1377,38 @@ mldr_clockid_linux_to_freebsd(long linux_clockid)
     /* END_CLOCKID_XLATE */
 }
 
+/* START_MLDR_BOOTTIME_FOLLOW
+ * why: XNU moves the published boot time when the wall clock is stepped. The guest's libc
+ * makes CLOCK_MONOTONIC out of the two and reads the published value before and after the
+ * date, so it starts over on the new pair. Every reading of the wall clock made for the
+ * guest, through the entry or through the trap, ends here. */
+uint64_t *mldr_boottime_usec_slot;
+
+/* The wall clock less the uptime is the boot time, short of what passes between the two
+ * reads: tens of nanoseconds, more only when the thread is interrupted there. */
+#define MLDR_BOOTTIME_SLACK_USEC 10
+
+static void
+mldr_host_boottime_follow(int64_t wall_usec)
+{
+    struct timespec up;
+    struct timeval boottime;
+    size_t size = sizeof(boottime);
+    int64_t off;
+
+    if (mldr_boottime_usec_slot == NULL || clock_gettime(CLOCK_UPTIME, &up) != 0)
+        return;
+    off = wall_usec - ((int64_t)up.tv_sec * 1000000 + up.tv_nsec / 1000)
+        - (int64_t)__atomic_load_n(mldr_boottime_usec_slot, __ATOMIC_RELAXED);
+    /* this only says when to ask: what gets published is the host's own value */
+    if (off > -MLDR_BOOTTIME_SLACK_USEC && off < MLDR_BOOTTIME_SLACK_USEC)
+        return;
+    if (sysctlbyname("kern.boottime", &boottime, &size, NULL, 0) == 0)
+        __atomic_store_n(mldr_boottime_usec_slot,
+            (uint64_t)boottime.tv_sec * 1000000 + boottime.tv_usec, __ATOMIC_RELAXED);
+}
+/* END_MLDR_BOOTTIME_FOLLOW */
+
 /* START_MLDR_HOST_CLOCK
  * why: a guest clock read made as a system call costs a trap, a signal frame and its
  * return; made through libc it stays in user space (vDSO). The guest calls this on its
@@ -1390,6 +1423,11 @@ mldr_host_clock_gettime(int linux_clockid, void *timespec)
         return -bsdos_errno_host_to_guest(EINVAL);
     if (clock_gettime((clockid_t)clockid, timespec) != 0)
         return -bsdos_errno_host_to_guest(errno);
+    if (clockid == CLOCK_REALTIME) {
+        const struct timespec *wall = timespec;
+
+        mldr_host_boottime_follow((int64_t)wall->tv_sec * 1000000 + wall->tv_nsec / 1000);
+    }
     return 0;
 }
 
@@ -3826,15 +3864,28 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         long clockid = mldr_clockid_linux_to_freebsd(a1);
         if (clockid < 0)
             return -EINVAL;
-        return freebsd_raw_syscall(SYS_clock_gettime, clockid, a2, 0, 0, 0, 0);
+        long ret = freebsd_raw_syscall(SYS_clock_gettime, clockid, a2, 0, 0, 0, 0);
+        if (ret == 0 && clockid == CLOCK_REALTIME) {
+            const struct timespec *wall = (const struct timespec *)a2;
+
+            mldr_host_boottime_follow((int64_t)wall->tv_sec * 1000000 + wall->tv_nsec / 1000);
+        }
+        return ret;
     }
-    case LINUX_SYS_gettimeofday:
+    case LINUX_SYS_gettimeofday: {
         /* gettimeofday(tv, tz) — struct timeval is the same layout on both
          * OSes, and the tz argument has been unused/ignored by both kernels
          * for decades (glibc/libc long ago hardcoded NULL for it) — pure
          * passthrough. Surfaced by real SQLite (#198): it timestamps its
          * B-tree/journal operations with this rather than clock_gettime. */
-        return freebsd_raw_syscall(SYS_gettimeofday, a1, a2, 0, 0, 0, 0);
+        long ret = freebsd_raw_syscall(SYS_gettimeofday, a1, a2, 0, 0, 0, 0);
+        if (ret == 0 && a1 != 0) {
+            const struct timeval *tv = (const struct timeval *)a1;
+
+            mldr_host_boottime_follow((int64_t)tv->tv_sec * 1000000 + tv->tv_usec);
+        }
+        return ret;
+    }
     case LINUX_SYS_openat: {
         /* openat(dirfd, path, flags, mode) — dirfd's AT_FDCWD (-100)
          * coincides between the two OSes and access-mode bits (RDONLY/
