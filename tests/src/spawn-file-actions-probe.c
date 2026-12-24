@@ -2,8 +2,10 @@
  * hands the new image the file behind the port, also when its target number is one the launch uses itself; a dead port
  * and an action of an unknown type refuse the launch; a refused launch leaves no child, no pid to wait for and no
  * descriptor; a dup2 from a closed number fails with EBADF also when the launch itself would stand on that number;
- * POSIX_SPAWN_SETEXEC reports the BSD error number; POSIX_SPAWN_SETSID takes effect. Prints SFA lines and one
- * PROBE-OK / PROBE-FAIL line. */
+ * POSIX_SPAWN_SETEXEC reports the BSD error number, and a launch that failed leaves the session and the signal mask
+ * of the caller alone; a directory is not an image; a descriptor taken from a port is close-on-exec from its first
+ * moment; POSIX_SPAWN_SETSID takes effect; a persona, the driver process type and credentials are refused or done.
+ * Prints SFA lines and one PROBE-OK / PROBE-FAIL line. */
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -21,6 +23,10 @@ extern char **environ;
 extern int fileport_makeport(int fd, mach_port_t *port);
 extern int fileport_makefd(mach_port_t port);
 extern int posix_spawn_file_actions_add_fileportdup2_np(posix_spawn_file_actions_t *, mach_port_t, int);
+extern int posix_spawnattr_set_persona_np(const posix_spawnattr_t *, uid_t, unsigned int);
+extern int posix_spawnattr_setprocesstype_np(posix_spawnattr_t *, int);
+extern int posix_spawnattr_set_uid_np(const posix_spawnattr_t *, uid_t);
+extern int posix_spawnattr_set_gid_np(const posix_spawnattr_t *, gid_t);
 #ifndef POSIX_SPAWN_SETEXEC
 #define POSIX_SPAWN_SETEXEC 0x0040
 #endif
@@ -95,6 +101,11 @@ static int child_write(int argc, char **argv)
 static int child_state(void)
 {
 	return getsid(0) == getpid() ? 0 : 4;
+}
+
+static int child_identity(void)
+{
+	return getuid() == 501 && getgid() == 502 ? 0 : 5;
 }
 /* END_CHILD_ROLES */
 
@@ -220,14 +231,15 @@ static void console_flags(void)
 	close(fd);
 }
 
-static void refused(const char *name, const char *path, posix_spawn_file_actions_t *acts, int expect)
+static void refused_with(const char *name, const char *path, posix_spawn_file_actions_t *acts,
+		posix_spawnattr_t *attr, int expect)
 {
 	char *argv[] = { (char *)self, (char *)"state", NULL };
 	char label[64];
 	int before = open_count(), rc;
 	pid_t pid = -1;
 
-	rc = posix_spawn(&pid, path, acts, NULL, argv, environ);
+	rc = posix_spawn(&pid, path, acts, attr, argv, environ);
 	check(name, rc == expect, rc);
 	if (rc == 0)
 		wait_code(pid);
@@ -235,6 +247,57 @@ static void refused(const char *name, const char *path, posix_spawn_file_actions
 	check(label, no_child(), errno);
 	snprintf(label, sizeof label, "%s-no-leak", name);
 	check(label, open_count() == before, open_count() - before);
+}
+
+static void refused(const char *name, const char *path, posix_spawn_file_actions_t *acts, int expect)
+{
+	refused_with(name, path, acts, NULL, expect);
+}
+
+/* A persona and the driver process type are for holders of entitlements, credentials are for the superuser and go to
+ * a new process only: each is done or refused, and a refused launch has made nothing. */
+static void restricted_attributes(void)
+{
+	char *argv[] = { (char *)self, (char *)"identity", NULL };
+	posix_spawnattr_t attr;
+	pid_t pid, child;
+	int rc, code;
+
+	posix_spawnattr_init(&attr);
+	posix_spawnattr_set_persona_np(&attr, 99, 0);
+	refused_with("persona", self, NULL, &attr, EPERM);
+	posix_spawnattr_destroy(&attr);
+
+	posix_spawnattr_init(&attr);
+	posix_spawnattr_setprocesstype_np(&attr, 0x700);
+	refused_with("driver-type", self, NULL, &attr, EPERM);
+	posix_spawnattr_destroy(&attr);
+
+	posix_spawnattr_init(&attr);
+	posix_spawnattr_set_uid_np(&attr, 501);
+	posix_spawnattr_set_gid_np(&attr, 502);
+	if (getuid() != 0) {
+		refused_with("credentials", self, NULL, &attr, EPERM);
+		posix_spawnattr_destroy(&attr);
+		return;
+	}
+	rc = spawn_role(NULL, &attr, argv, &pid);
+	check("credentials-spawn", rc == 0, rc);
+	if (rc == 0) {
+		code = wait_code(pid);
+		check("credentials", code == 0, code);
+	}
+	check("credentials-caller-unchanged", getuid() == 0, getuid());
+
+	posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETEXEC);
+	child = fork();
+	if (child == 0) {
+		rc = posix_spawn(&pid, self, NULL, &attr, argv, environ);
+		_exit(rc == ENOTSUP && getuid() == 0 ? 0 : 100 + rc);
+	}
+	code = wait_code(child);
+	check("setexec-credentials", code == 0, code);
+	posix_spawnattr_destroy(&attr);
 }
 
 static void refusals(void)
@@ -428,6 +491,8 @@ int main(int argc, char **argv)
 		return child_write(argc, argv);
 	if (argc > 1 && strcmp(argv[1], "state") == 0)
 		return child_state();
+	if (argc > 1 && strcmp(argv[1], "identity") == 0)
+		return child_identity();
 	if (argc > 1 && strcmp(argv[1], "linger") == 0) {
 		sleep(LINGER_SECONDS);
 		return 0;
@@ -442,6 +507,7 @@ int main(int argc, char **argv)
 	setexec_untouched();
 	directory_image();
 	attributes();
+	restricted_attributes();
 	if (failed[0])
 		printf("PROBE-FAIL spawn-file-actions:%s\n", failed);
 	else
