@@ -241,12 +241,6 @@ linux_rt_sigtimedwait(const uint64_t *set, struct linux_siginfo_compat *info, lo
         guest = (int)r;
     if (info != NULL) {
         mldr_siginfo_freebsd_to_linux(&si, guest, info);
-        /* The converter picks the payload by host signal numbers; SIGCHLD differs. */
-        if (r == SIGCHLD) {
-            info->_sifields._sigchld.si_pid = si.si_pid;
-            info->_sifields._sigchld.si_uid = si.si_uid;
-            info->_sifields._sigchld.si_status = si.si_status;
-        }
     }
     return guest;
 }
@@ -315,20 +309,8 @@ linux_waitid(int idtype, long id, struct linux_siginfo_compat *info, long option
         return r;
     if (info != NULL) {
         memset(info, 0, sizeof(*info));
-        if (r > 0) {
-            int status = si.si_status;
-            int sig;
-
-            if (si.si_code == CLD_EXITED)
-                status &= 0xff;
-            else if ((sig = bsdos_signo_host_to_guest(status)) > 0)
-                status = sig;
-            info->si_signo = bsdos_signo_host_to_guest(SIGCHLD);
-            info->si_code = si.si_code;
-            info->_sifields._sigchld.si_pid = si.si_pid;
-            info->_sifields._sigchld.si_uid = si.si_uid;
-            info->_sifields._sigchld.si_status = status;
-        }
+        if (r > 0)
+            mldr_siginfo_freebsd_to_linux(&si, bsdos_signo_host_to_guest(SIGCHLD), info);
     }
     return 0;
 }

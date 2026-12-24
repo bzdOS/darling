@@ -1,0 +1,111 @@
+--- a/darling/src/libsystem_kernel/emulation/src/conversion/signal/sigaction.c
++++ b/darling/src/libsystem_kernel/emulation/src/conversion/signal/sigaction.c
+@@ -12,6 +12,61 @@
+ static void mcontext_bsd_to_linux(const struct bsd_mcontext *bm, struct linux_mcontext *lm);
+ static void ucontext_linux_to_bsd(const struct linux_ucontext *lc, struct bsd_ucontext *bc, struct bsd_mcontext *bm);
+ 
++// START_SIGINFO_PAYLOAD
++#define LINUX_SI_KERNEL 0x80
++#define LINUX_SI_QUEUE  (-1)
++
++// Fault subcodes XNU numbers differently from Linux, indexed by the Linux code.
++static const unsigned char fpe_code_linux_to_bsd[] = {
++	0, FPE_INTDIV, FPE_INTOVF, FPE_FLTDIV, FPE_FLTOVF, FPE_FLTUND, FPE_FLTRES, FPE_FLTINV, FPE_FLTSUB
++};
++static const unsigned char ill_code_linux_to_bsd[] = {
++	0, ILL_ILLOPC, ILL_ILLOPN, ILL_ILLADR, ILL_ILLTRP, ILL_PRVOPC, ILL_PRVREG, ILL_COPROC, ILL_BADSTK
++};
++
++// The Linux siginfo is a union: what raised the signal says which fields it holds. Zero, a negative
++// code and SI_KERNEL mean the signal was sent, and XNU reports si_code 0 for every sent signal.
++static void siginfo_payload_linux_to_bsd(const struct linux_siginfo* info, struct bsd_siginfo* binfo)
++{
++	int code = info->si_code;
++
++	if (code <= 0 || code == LINUX_SI_KERNEL)
++	{
++		binfo->si_pid = info->si_pid;
++		binfo->si_uid = info->si_uid;
++		if (code == LINUX_SI_QUEUE)
++			binfo->si_val_ptr = (void*) info->si_value;
++		return;
++	}
++
++	binfo->si_code = code;
++	switch (info->si_signo)
++	{
++		case LINUX_SIGCHLD:
++			binfo->si_pid = info->si_pid;
++			binfo->si_uid = info->si_uid;
++			// si_status follows pid and uid; a signal number for every code but CLD_EXITED
++			binfo->si_status = code == CLD_EXITED ? info->_pad[0] : signum_linux_to_bsd(info->_pad[0]);
++			break;
++		case LINUX_SIGFPE:
++			if (code < (int) sizeof(fpe_code_linux_to_bsd))
++				binfo->si_code = fpe_code_linux_to_bsd[code];
++			binfo->si_addr = info->si_addr;
++			break;
++		case LINUX_SIGILL:
++			if (code < (int) sizeof(ill_code_linux_to_bsd))
++				binfo->si_code = ill_code_linux_to_bsd[code];
++			binfo->si_addr = info->si_addr;
++			break;
++		case LINUX_SIGSEGV:
++		case LINUX_SIGBUS:
++		case LINUX_SIGTRAP:
++			binfo->si_addr = info->si_addr;
++			break;
++	}
++}
++// END_SIGINFO_PAYLOAD
++
+ void handler_linux_to_bsd(int linux_signum, struct linux_siginfo* info, void* ctxt)
+ {
+ 	int bsd_signum;
+@@ -26,15 +81,8 @@
+ 		memset(&binfo, 0, sizeof(binfo));
+ 		binfo.si_signo = signum_linux_to_bsd(info->si_signo);
+ 		binfo.si_errno = errno_linux_to_bsd(info->si_errno);
+-		binfo.si_code = info->si_code;
+-		binfo.si_pid = info->si_pid;
+-		binfo.si_uid = info->si_uid;
+-		binfo.si_addr = info->si_addr;
+-		binfo.si_val_ptr = (void*) info->si_value;
+-		
+-		// TODO: The following exist on Linux, but it's a mess to extract them
+-		binfo.si_status = 0;
+-		binfo.si_band = 0;
++		// fields the signal does not have stay zero; XNU never sets si_band
++		siginfo_payload_linux_to_bsd(info, &binfo);
+ 	}
+ 	
+ 	if (lc != NULL)
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/waitid.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/waitid.c
+@@ -11,6 +11,8 @@
+ 
+ static void siginfo_linux_to_bsd(const linux_siginfo_t* linux_si, siginfo_t* si);
+ 
++extern void* memset(void* dest, int v, __SIZE_TYPE__ len);
++
+ long sys_waitid(int idtype, int id, siginfo_t* si, int options)
+ {
+ 	int ret, linux_options;
+@@ -32,6 +34,9 @@
+ 
+ static void siginfo_linux_to_bsd(const linux_siginfo_t* linux_si, siginfo_t* si)
+ {
++	// The result describes a child and nothing else: the other members of the Linux union alias these
++	// fields, and XNU leaves si_addr, si_value and si_band zero.
++	memset(si, 0, sizeof(*si));
+ 	si->si_signo = signum_linux_to_bsd(linux_si->si_signo);
+ 	si->si_errno = errno_linux_to_bsd(linux_si->si_errno);
+ 	si->si_code = linux_si->si_code;
+@@ -40,7 +45,4 @@
+ 	// si_status is a signal number for every code but CLD_EXITED
+ 	si->si_status = (linux_si->si_code == CLD_EXITED) ? linux_si->linux_si_status
+ 		: signum_linux_to_bsd(linux_si->linux_si_status);
+-	si->si_addr = linux_si->linux_si_addr;
+-	si->si_value = linux_si->linux_si_value;
+-	si->si_band = linux_si->linux_si_band;
+ }

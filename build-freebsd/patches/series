@@ -569,3 +569,8 @@ darlingserver darlingserver-debug-list-names.patch
 xnu xnu-emulation-signal-handler-return.patch
 # xnu-emulation-signal-fault-address.patch: a fault handler was given the instruction pointer as the faulting address.
 xnu xnu-emulation-signal-fault-address.patch
+# xnu-guest-siginfo-fields.patch: the guest copied every member of the Linux siginfo union whatever the signal
+# was: si_status of SIGCHLD was always 0 and si_addr aliased si_pid and si_uid. Each signal now gets the members
+# it has, with the si_code values XNU uses; waitid leaves the ones it does not report zero.
+# Applies after xnu-handler-uc-sigmask-write-back.patch and xnu-guest-syscall-wrapper-args.patch.
+xnu xnu-guest-siginfo-fields.patch

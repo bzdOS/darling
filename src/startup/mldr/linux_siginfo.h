@@ -89,19 +89,11 @@
  * looked up from there by linux_siginfo.c, never restated here.
  */
 
-/* SIGILL si_code (ILL_*) — POSIX.1b-standardized values, identical on
- * Linux and FreeBSD (both derive them from the same POSIX RT signals
- * extension numbering), so no translation table is needed for these —
- * si_code is passed through unchanged for SIGILL. Listed here only for
- * documentation / future-proofing if that assumption ever needs revisiting. */
-/* ILL_ILLOPC=1 ILL_ILLOPN=2 ILL_ILLADR=3 ILL_ILLTRP=4 ILL_PRVOPC=5
- * ILL_PRVREG=6 ILL_COPROC=7 ILL_BADSTK=8 */
-
-/* SIGFPE (FPE_*), SIGSEGV (SEGV_*), SIGBUS (BUS_*), SIGCHLD (CLD_*),
- * SIGTRAP (TRAP_*): same story as ILL_* above — POSIX-standardized integer
- * values, passed through unchanged. See mldr_siginfo_freebsd_to_linux()
- * for the one place this assumption is called out again next to the code
- * that relies on it. */
+/* Fault and child subcodes (ILL_*, SEGV_*, BUS_*, TRAP_*, CLD_*, FPE_*) are
+ * small numbers that mostly agree. Where they do not (FPE_INTDIV and FPE_INTOVF
+ * are swapped, FreeBSD has BUS_OBJERR for a page past the end of a file where
+ * Linux has BUS_ADRERR) the schema tables mldr_xlate_siginfo_*_code translate
+ * them. */
 
 /*
  * purpose:    Linux-kernel-ABI-compatible siginfo_t as delivered by a real

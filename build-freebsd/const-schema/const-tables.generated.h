@@ -18,7 +18,7 @@ typedef struct {
 } mldr_const_xlate_entry;
 
 /* START_CONST_SCHEMA_TABLES */
-/* 345 records, 27 domains */
+/* 353 records, 30 domains */
 
 static const mldr_const_xlate_entry mldr_xlate_arch_prctl[4] = {
 	{ "LINUX_ARCH_SET_GS", 4097, NULL, "mc->mc_gsbase", 0, NULL, "error(ENOSYS) no-migrate", "linux_to_freebsd" },
@@ -184,6 +184,17 @@ static const mldr_const_xlate_entry mldr_xlate_sigaltstack[2] = {
 	{ "LINUX_SS_DISABLE", 2, NULL, "SS_DISABLE", 4, NULL, "error(EINVAL)", "bidirectional" },
 };
 
+static const mldr_const_xlate_entry mldr_xlate_siginfo_bus_code[2] = {
+	{ "BUS_OBJERR", 3, NULL, "MLDR_LINUX_BUS_ADRERR", 2, NULL, "keep_number", "freebsd_to_linux" },
+	{ "BUS_OOMERR", 100, NULL, "MLDR_LINUX_BUS_ADRERR", 2, NULL, "keep_number", "freebsd_to_linux" },
+};
+
+static const mldr_const_xlate_entry mldr_xlate_siginfo_fpe_code[3] = {
+	{ "FPE_INTOVF", 1, NULL, "MLDR_LINUX_FPE_INTOVF", 2, NULL, "keep_number", "freebsd_to_linux" },
+	{ "FPE_INTDIV", 2, NULL, "MLDR_LINUX_FPE_INTDIV", 1, NULL, "keep_number", "freebsd_to_linux" },
+	{ "FPE_FLTIDO", 9, NULL, "MLDR_LINUX_FPE_FLTUND", 5, NULL, "keep_number", "freebsd_to_linux" },
+};
+
 static const mldr_const_xlate_entry mldr_xlate_siginfo_layout[6] = {
 	{ "SIGCHLD", 20, NULL, "_sifields._sigchld", 0, "si_pid,si_uid,si_status", "default_value(zeroed)", "freebsd_to_linux" },
 	{ "SIGSEGV", 11, NULL, "_sifields._sigfault.si_addr", 0, NULL, "default_value(zeroed)", "freebsd_to_linux" },
@@ -193,7 +204,11 @@ static const mldr_const_xlate_entry mldr_xlate_siginfo_layout[6] = {
 	{ "SIGTRAP", 5, NULL, "_sifields._sigfault.si_addr", 0, NULL, "default_value(zeroed)", "freebsd_to_linux" },
 };
 
-static const mldr_const_xlate_entry mldr_xlate_siginfo_si_code[18] = {
+static const mldr_const_xlate_entry mldr_xlate_siginfo_segv_code[1] = {
+	{ "SEGV_PKUERR", 100, NULL, "MLDR_LINUX_SEGV_ACCERR", 2, NULL, "keep_number", "freebsd_to_linux" },
+};
+
+static const mldr_const_xlate_entry mldr_xlate_siginfo_si_code[20] = {
 	{ "MLDR_LINUX_SI_USER", 0, NULL, "", 0, NULL, "none", "linux_to_freebsd" },
 	{ "MLDR_LINUX_SI_KERNEL", 128, NULL, "", 0, NULL, "none", "linux_to_freebsd" },
 	{ "MLDR_LINUX_SI_QUEUE", -1, NULL, "", 0, NULL, "none", "linux_to_freebsd" },
@@ -212,6 +227,8 @@ static const mldr_const_xlate_entry mldr_xlate_siginfo_si_code[18] = {
 	{ "MLDR_FREEBSD_SI_TIMER", 65539, NULL, "MLDR_LINUX_SI_TIMER", -2, NULL, "default_value(MLDR_LINUX_SI_USER)", "freebsd_to_linux" },
 	{ "MLDR_FREEBSD_SI_ASYNCIO", 65540, NULL, "MLDR_LINUX_SI_ASYNCIO", -4, NULL, "default_value(MLDR_LINUX_SI_USER)", "freebsd_to_linux" },
 	{ "MLDR_FREEBSD_SI_MESGQ", 65541, NULL, "MLDR_LINUX_SI_MESGQ", -3, NULL, "default_value(MLDR_LINUX_SI_USER)", "freebsd_to_linux" },
+	{ "SI_KERNEL", 65542, NULL, "MLDR_LINUX_SI_KERNEL", 128, NULL, "default_value(MLDR_LINUX_SI_USER)", "freebsd_to_linux" },
+	{ "SI_LWP", 65543, NULL, "MLDR_LINUX_SI_TKILL", -6, NULL, "default_value(MLDR_LINUX_SI_USER)", "freebsd_to_linux" },
 };
 
 static const mldr_const_xlate_entry mldr_xlate_signal[37] = {
