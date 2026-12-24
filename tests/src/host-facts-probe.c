@@ -5,7 +5,9 @@
  *   second. Libraries choose their code by the processor capability word, so it must say what cpuid says, and
  *   hw.optional.* must say what the word says. The other questions about the machine and the task are held to the same
  *   rule: a true answer or an error, never a made-up success, and never the end of the server. The CPU times of the
- *   task and of its threads and the load of the processors were all zero.
+ *   task and of its threads and the load of the processors were all zero. How much of a mapping is in memory was
+ *   refused or zero, peak resident sizes came in the host's units, and limits and processor words asked by name were
+ *   made up or missing.
  * INTERFACE: sh build-freebsd/guest-probe.sh host-facts-probe 60
  *   PROBE-OK host-facts: <N> cases
  *   PROBE-FAIL host-facts: <case> ... (every case has its own HOSTF line above)
@@ -14,6 +16,7 @@
  * END_AI_HEADER */
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <semaphore.h>
 #include <signal.h>
@@ -26,6 +29,7 @@
 #include <sys/resource.h>
 #include <sys/time.h>
 #include <sys/sysctl.h>
+#include <sys/wait.h>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 
@@ -311,6 +315,7 @@ static void regions(void)
 	int state = 0;
 	kern_return_t kr;
 
+	*(volatile char *)written_page = 2; // a private page of this process, not the file's any more
 	address = (mach_vm_address_t)(uintptr_t)written_page;
 	count = VM_REGION_SUBMAP_INFO_COUNT_64;
 	memset(&full, 0xaa, sizeof full);
@@ -735,6 +740,133 @@ static void processor_load(const host_basic_info_data_t *info)
 }
 /* END_PROCESSOR_LOAD */
 
+/* START_RESIDENCY: the kernel counts the pages of a mapping that are in memory, private ones apart from shared */
+static int top_info(const void *at, vm_region_top_info_data_t *top, mach_vm_size_t *size)
+{
+	mach_vm_address_t address = (mach_vm_address_t)(uintptr_t)at;
+	mach_msg_type_number_t count = VM_REGION_TOP_INFO_COUNT;
+	mach_port_t object = MACH_PORT_NULL;
+	kern_return_t kr;
+
+	memset(top, 0, sizeof *top);
+	*size = 0;
+	kr = mach_vm_region(mach_task_self(), &address, size, VM_REGION_TOP_INFO, (vm_region_info_t)top, &count, &object);
+	return kr == KERN_SUCCESS && count == VM_REGION_TOP_INFO_COUNT && address <= (mach_vm_address_t)(uintptr_t)at;
+}
+
+static void residency(void)
+{
+	vm_region_top_info_data_t top;
+	vm_region_submap_info_data_64_t full;
+	mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+	mach_vm_address_t address;
+	mach_vm_size_t size = 0;
+	natural_t depth = 0;
+	uint64_t pages = TOUCHED / getpagesize(), got;
+	struct rusage usage;
+	char *own, *both, byte = 0;
+	int go[2], status = 0, ok;
+	kern_return_t kr;
+	pid_t child;
+
+	own = mmap(NULL, TOUCHED, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+	both = mmap(NULL, TOUCHED, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+	ok = own != MAP_FAILED && both != MAP_FAILED && pipe(go) == 0;
+	check("residency-setup", ok, errno, 0);
+	if (!ok)
+		return;
+	memset(own, 1, TOUCHED);
+	memset(both, 1, TOUCHED);
+	burn(); // the host samples the resident set on its clock ticks
+
+	ok = top_info(own, &top, &size);
+	check("region-top-info", ok, ok, 1);
+	got = top.private_pages_resident;
+	check("region-top-private", ok && top.share_mode == SM_PRIVATE && got >= pages && got <= size / getpagesize() &&
+		top.shared_pages_resident == 0, got, pages);
+	address = (mach_vm_address_t)(uintptr_t)own;
+	memset(&full, 0, sizeof full);
+	kr = mach_vm_region_recurse(mach_task_self(), &address, &size, &depth, (vm_region_recurse_info_t)&full, &count);
+	check("region-recurse-resident", kr == KERN_SUCCESS && full.pages_resident >= pages && full.ref_count >= 1,
+		full.pages_resident, pages);
+
+	memset(&usage, 0, sizeof usage);
+	ok = getrusage(RUSAGE_SELF, &usage) == 0;
+	check("maxrss-bytes", ok && (uint64_t)usage.ru_maxrss >= TOUCHED && (uint64_t)usage.ru_maxrss < COMMPAGE_MEMORY,
+		usage.ru_maxrss, TOUCHED);
+
+	child = fork();
+	if (child == 0) {
+		close(go[1]);
+		// fork need not map everything into the child: it is its own touching that the peak has to show
+		for (size_t at = 0; at < TOUCHED; at += getpagesize())
+			(void)*(volatile char *)(both + at);
+		burn();
+		read(go[0], &byte, 1);
+		_exit(0);
+	}
+	ok = child > 0 && top_info(both, &top, &size);
+	got = top.shared_pages_resident;
+	check("region-top-shared", ok && top.share_mode == SM_SHARED && top.ref_count >= 2 && got >= pages &&
+		top.private_pages_resident == 0, got, pages);
+	close(go[1]);
+	close(go[0]);
+	memset(&usage, 0, sizeof usage);
+	ok = child > 0 && wait4(child, &status, 0, &usage) == child && WIFEXITED(status);
+	check("wait-maxrss-bytes", ok && (uint64_t)usage.ru_maxrss >= TOUCHED &&
+		(uint64_t)usage.ru_maxrss < COMMPAGE_MEMORY, usage.ru_maxrss, TOUCHED);
+	munmap(own, TOUCHED);
+	munmap(both, TOUCHED);
+}
+/* END_RESIDENCY */
+
+/* START_NAMED_WORDS: asked by name, a count, a limit or a processor word is the true one or an error */
+static int cpu_word(const char *leaf, void *value, size_t size)
+{
+	char name[64];
+	size_t len = size;
+
+	snprintf(name, sizeof name, "machdep.cpu.%s", leaf);
+	return sysctlbyname(name, value, &len, NULL, 0) == 0 && len == size;
+}
+
+static void named_words(void)
+{
+	uint32_t regs[4], signature = 0;
+	uint64_t word, want;
+	unsigned int pages = 0;
+	struct rlimit limit = { 0, 0 };
+	int most = 0, known, r;
+	size_t len = sizeof pages;
+
+	r = sysctlbyname("vm.page_pageable_internal_count", &pages, &len, NULL, 0);
+	check("vm-internal-pages", r != 0 || pages != 0, pages, 1);
+	len = 2; // no room for the count
+	r = sysctlbyname("vm.page_purgeable_count", &pages, &len, NULL, 0);
+	check("vm-purgeable-short", r != 0, r, 1);
+
+	known = getrlimit(RLIMIT_NPROC, &limit) == 0 && limit.rlim_max <= INT_MAX;
+	len = sizeof most;
+	r = sysctlbyname("kern.maxproc", &most, &len, NULL, 0);
+	check("maxproc", known ? r == 0 && (rlim_t)most == limit.rlim_max : r != 0, most, limit.rlim_max);
+
+	cpuid(1, regs);
+	want = (uint64_t)regs[2] << 32 | regs[3];
+	check("cpu-signature", cpu_word("signature", &signature, sizeof signature) && signature == regs[0], signature,
+		regs[0]);
+	word = 0;
+	check("cpu-feature-bits", cpu_word("feature_bits", &word, sizeof word) && word == want, word, want);
+	cpuid(0x80000001u, regs);
+	want = (uint64_t)regs[2] << 32 | regs[3];
+	word = 0;
+	check("cpu-extfeature-bits", cpu_word("extfeature_bits", &word, sizeof word) && word == want, word, want);
+	cpuid(7, regs);
+	want = (uint64_t)regs[2] << 32 | regs[1];
+	word = 0;
+	check("cpu-leaf7-bits", cpu_word("leaf7_feature_bits", &word, sizeof word) && word == want, word, want);
+}
+/* END_NAMED_WORDS */
+
 int main(void)
 {
 	host_basic_info_data_t info;
@@ -755,6 +887,8 @@ int main(void)
 	cpu_times();
 	sizes_known();
 	processor_load(&info);
+	named_words();
+	residency();
 	if (failed[0] != '\0') {
 		printf("PROBE-FAIL host-facts:%s\n", failed);
 		return 1;
