@@ -611,7 +611,7 @@ host_checks() { # "NAME script" ...
 host_checks "RPC-REPLY rpc-own-reply-check.sh" "SHARED-MEMORY shared-memory-selftest/run.sh" \
 	"SEND-QUEUE message-selftest/run.sh" "EVENT-LOOP monitor-selftest/run.sh" "BUILD-INPUTS test-build-inputs.sh" \
 	"CPU-TIMES cpu-times-check.sh" "TREE-OWNER tree-owner-test.sh" "FIXED-TMP-NAMES fixed-tmp-names-check.sh" \
-	"MEDIA-WORDS media-words-check.sh"
+	"MEDIA-WORDS media-words-check.sh" "CSOPS-SIGNATURE csops-signature-test.sh"
 # END_SERVER_HOST_CHECKS
 # START_GUEST_COPY_CHECK
 # Host check of mldr's guest copy primitive and its fault recovery (guest-copy-test.sh):
