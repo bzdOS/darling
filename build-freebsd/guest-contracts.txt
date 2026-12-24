@@ -6,6 +6,7 @@
 # "PROBE_SERVER_KILL=<secs>": the server is killed under this probe and every guest process must end by itself within
 # <secs>. One such line at most; it runs after all the others, wherever it is written.
 kqchan-probe 120 PROBE_SERVER_KILL=20
+cg-bitmap-format-probe 60
 msg-x-probe 60
 guest-syscall-coverage-probe 60
 nonblocking-connect-probe 90
