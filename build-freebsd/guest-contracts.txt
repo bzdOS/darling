@@ -121,6 +121,7 @@ spawn-port-actions-probe 60
 dyld-info-death-probe 60
 libinfo-probe 60
 appkit-display-defaults-probe 60
+appkit-color-conversion-probe 60
 dns-probe 60 DYLD_INSERT_LIBRARIES=/usr/lib/darling-bootstrap.dylib
 guest-handler-stack-probe 90
 interrupt-jump-probe 60

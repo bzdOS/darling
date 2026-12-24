@@ -958,3 +958,7 @@ cocotron cocotron-appkit-display-defaults.patch
 # darlingserver-pset-extract-of-several.patch: taking a port out of one of its port sets is a success and leaves nothing of
 # it there; it answered KERN_NOT_IN_SET, and next to a destroyed set the port stayed. Checked by pset-members-probe.
 darlingserver darlingserver-pset-extract-of-several.patch
+# cocotron-appkit-color-conversions.patch: every colour converts with and without a device, a converted catalog colour does not
+# replace the shared entry, white is the sum of the three luminance parts and not the blue one, a secure field takes no
+# pictures. Checked by appkit-color-conversion-probe.
+cocotron cocotron-appkit-color-conversions.patch

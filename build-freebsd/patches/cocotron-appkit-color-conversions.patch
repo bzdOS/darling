@@ -1,0 +1,53 @@
+--- a/AppKit/NSTextView.subproj/NSSecureTextView.m
++++ b/AppKit/NSTextView.subproj/NSSecureTextView.m
+@@ -65,4 +65,9 @@
+ - (void) paste: sender {
+ }
+ 
++- (BOOL) importsGraphics {
++    // A secure text field never accepts dragged or pasted graphics.
++    return NO;
++}
++
+ @end
+--- a/AppKit/NSColor.subproj/NSColor_catalog.m
++++ b/AppKit/NSColor.subproj/NSColor_catalog.m
+@@ -129,9 +129,9 @@
+     if ([colorSpace isEqualToString: [self colorSpaceName]])
+         return self;
+ 
+-    _color = [_color colorUsingColorSpaceName: colorSpace device: device];
+-
+-    return _color;
++    // Do not mutate the shared catalog/dynamic color: return the conversion of the
++    // currently resolved named color without caching over the catalog entry.
++    return [_color colorUsingColorSpaceName: colorSpace device: device];
+ }
+ 
+ - (CGColorRef) CGColorRef {
+--- a/AppKit/NSColor.subproj/NSColor_CGColor.m
++++ b/AppKit/NSColor.subproj/NSColor_CGColor.m
+@@ -184,8 +184,8 @@
+ #define REC601_LUMINANCE_B 0.114f
+ 
+ static inline CGFloat calibratedWhiteFromRGB(CGFloat r, CGFloat g, CGFloat b) {
+-    return (REC601_LUMINANCE_R * r, REC601_LUMINANCE_G * g,
+-            REC601_LUMINANCE_B * b);
++    return REC601_LUMINANCE_R * r + REC601_LUMINANCE_G * g +
++           REC601_LUMINANCE_B * b;
+ }
+ 
+ - (NSColor *) colorUsingColorSpaceName: (NSString *) otherSpaceName
+--- a/AppKit/NSColor.subproj/NSColor.m
++++ b/AppKit/NSColor.subproj/NSColor.m
+@@ -904,9 +904,8 @@
+     return nil;
+ }
+ 
+ - (NSColor *) colorUsingColorSpaceName: (NSColorSpaceName) colorSpace {
+-    NSInvalidAbstractInvocation();
+-    return nil;
++    return [self colorUsingColorSpaceName: colorSpace device: nil];
+ }
+ 
+ - (NSColor *) colorUsingColorSpaceName: (NSColorSpaceName) colorSpace
