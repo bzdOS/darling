@@ -18,7 +18,7 @@ case ${WL_DEBUG:-} in 0*|[Nn][Oo]|[Oo][Ff][Ff]|[Ff][Aa][Ll][Ss][Ee]) WL_DEBUG= ;
 [ -n "$SRC" ] && [ -n "$BD" ] && [ -n "$OD" ] || fail "env not set"
 export PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
 # START_WINDOW_GATE
-# window gate probes: animation-delegate-probe display-mode-probe frame-pacing-probe tracking-area-probe wayland-event-wake-probe window-occlusion-probe appkit-window-notes-probe window-resize-animation-probe composite-only-probe window-query-quiet-probe window-size-limits-probe field-editor-probe
+# window gate probes: animation-delegate-probe display-mode-probe frame-pacing-probe tracking-area-probe wayland-event-wake-probe window-occlusion-probe appkit-window-notes-probe window-resize-animation-probe composite-only-probe window-query-quiet-probe window-size-limits-probe field-editor-probe own-window-activation-probe
 if [ "${1:-}" = "--gate" ]; then
 	GV=WINDOW-GATE-VERDICT
 	GUEST_PROBE="${WINDOW_GATE_GUEST_PROBE:-$SRC/build-freebsd/guest-probe.sh}"
@@ -101,8 +101,21 @@ F
 		rm -rf "$RUN"; rm -f "$_list"
 	}
 	trap cleanup_gate EXIT INT TERM HUP
+	# START_WAYLAND_ACTIVATION_GATE
+	# sway only marks urgent by default; own-window activation needs focus_on_window_activation focus.
+	GATE_SWAY_CONF="$RUN/sway-gate.conf"
+	: > "$GATE_SWAY_CONF"
+	for _sysconf in "$HOME/.sway/config" "${XDG_CONFIG_HOME:-$HOME/.config}/sway/config" /usr/local/etc/sway/config /etc/sway/config; do
+		if [ -r "$_sysconf" ]; then
+			echo "include $_sysconf" >> "$GATE_SWAY_CONF"
+			break
+		fi
+	done
+	echo "focus_on_window_activation focus" >> "$GATE_SWAY_CONF"
+	# END_WAYLAND_ACTIVATION_GATE
+
 	XDG_RUNTIME_DIR=$XR WAYLAND_DISPLAY=wayland-wg WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman \
-		sway --unsupported-gpu > "$RUN/sway.log" 2>&1 &
+		sway -c "$GATE_SWAY_CONF" --unsupported-gpu > "$RUN/sway.log" 2>&1 &
 	SWAYPID=$!
 	i=0; while [ ! -S "$XR/wayland-1" ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
 	WD=$(ls "$XR" | grep -E "^wayland-[0-9]+$" | head -1)
