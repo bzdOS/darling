@@ -1,0 +1,48 @@
+diff --git a/src/linux/user.c b/src/linux/user.c
+--- a/src/linux/user.c
++++ b/src/linux/user.c
+@@ -127,6 +127,12 @@ linux_evfilt_user_knote_create(struct filter *filt, struct knote *kn)
+     }
+     (void) _private_fd_4libkqueue(evfd);
+ 
++    /* START_USER_PENDING_TRIGGER */
++    // NOTE_TRIGGER came with EV_ADD, or while the knote was disabled: it is active from the start
++    if ((kn->kev.fflags & NOTE_TRIGGER) && eventfd_raise(evfd) < 0)
++        goto errout;
++    /* END_USER_PENDING_TRIGGER */
++
+     /* Add the eventfd to the epoll set */
+     memset(&ev, 0, sizeof(ev));
+     ev.events = EPOLLIN;
+@@ -177,11 +183,14 @@ linux_evfilt_user_knote_modify(struct filter *filt UNUSED, struct knote *kn,
+             break;
+     }
+ 
+-    if ((!(kn->kev.flags & EV_DISABLE)) && kev->fflags & NOTE_TRIGGER) {
++    /* START_USER_TRIGGER */
++    if (kev->fflags & NOTE_TRIGGER) {
+         kn->kev.fflags |= NOTE_TRIGGER;
+-        if (eventfd_raise(kn->kdata.kn_eventfd) < 0)
++        // a disabled knote has no eventfd: enable raises the new one
++        if (!(kn->kev.flags & EV_DISABLE) && eventfd_raise(kn->kdata.kn_eventfd) < 0)
+             return (-1);
+     }
++    /* END_USER_TRIGGER */
+ 
+     return (0);
+ }
+@@ -207,9 +216,12 @@ linux_evfilt_user_knote_delete(struct filter *filt, struct knote *kn)
+ int
+ linux_evfilt_user_knote_enable(struct filter *filt, struct knote *kn)
+ {
+-    /* FIXME: what happens if NOTE_TRIGGER is in fflags?
+-       should the event fire? */
++    /* START_USER_ENABLE */
++    // EV_ENABLE of an enabled knote keeps its eventfd and the trigger in it
++    if (kn->kdata.kn_eventfd >= 0)
++        return (0);
+     return linux_evfilt_user_knote_create(filt, kn);
++    /* END_USER_ENABLE */
+ }
+ 
+ int
