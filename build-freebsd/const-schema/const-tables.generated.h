@@ -42,7 +42,7 @@ static const mldr_const_xlate_entry mldr_xlate_epoll_event[10] = {
 	{ "LINUX_EPOLLIN", 1, NULL, "EVFILT_READ", 0, NULL, "drop_bit", "linux_to_freebsd" },
 	{ "LINUX_EPOLLOUT", 4, NULL, "EVFILT_WRITE", 0, NULL, "drop_bit", "linux_to_freebsd" },
 	{ "LINUX_EPOLLRDHUP", 8192, NULL, "EVFILT_READ", 0, NULL, "drop_bit", "linux_to_freebsd" },
-	{ "LINUX_EPOLLONESHOT", 1073741824, NULL, "EV_ONESHOT", 16, NULL, "drop_bit", "linux_to_freebsd" },
+	{ "LINUX_EPOLLONESHOT", 1073741824, NULL, "EV_DISPATCH", 128, NULL, "drop_bit", "linux_to_freebsd" },
 	{ "LINUX_EPOLLET", 2147483648, NULL, "EV_CLEAR", 32, NULL, "drop_bit", "linux_to_freebsd" },
 	{ "EVFILT_READ", 0, NULL, "LINUX_EPOLLIN", 1, NULL, "drop_bit", "freebsd_to_linux" },
 	{ "EVFILT_WRITE", 0, NULL, "LINUX_EPOLLOUT", 4, NULL, "drop_bit", "freebsd_to_linux" },

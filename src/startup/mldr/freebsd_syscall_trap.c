@@ -1664,25 +1664,34 @@ mldr_wait_options_to_freebsd(long guest_options, int guest_is_linux)
 
 /* START_EPOLL_KNOTES
  * An epoll registration is nothing but the knotes of the descriptor on the kqueue: close() and EPOLL_CTL_DEL take
- * all of it with them. What else the guest asked for is kept in ext[2], which the kernel hands back with every event.
+ * all of it with them. So no filter here may remove its own knote -- EPOLLONESHOT is EV_DISPATCH, which only
+ * disables it -- or the registration Linux keeps would be gone and EPOLL_CTL_DEL could not answer for it. What else
+ * the guest asked for is kept in ext[2], which the kernel hands back with every event.
  */
 #define MLDR_EPOLL_RDHUP    1u /* report the peer's half-close as EPOLLRDHUP */
 #define MLDR_EPOLL_DEADPIPE 2u /* a read knote standing for the write end of a pipe without a reader */
 /* bits of epoll_event.events Linux leaves unused: the errno of a socket that came up with EPOLLERR */
 #define MLDR_EPOLL_SOERROR_SHIFT 16
 
-static void
+/* 0 when a knote was there to delete; else -errno, -ENOENT for a descriptor that is not registered. */
+static long
 mldr_epoll_drop(int epfd, int fd)
 {
     static const short filters[] = { EVFILT_READ, EVFILT_WRITE };
     struct kevent kev;
+    long res = -ENOENT;
     size_t i;
 
     /* One at a time: deleting a filter that is not there fails, and a failed change stops the rest of a list. */
     for (i = 0; i < sizeof(filters) / sizeof(filters[0]); i++) {
         EV_SET(&kev, fd, filters[i], EV_DELETE, 0, 0, NULL);
-        (void)freebsd_raw_syscall(SYS_kevent, epfd, (long)&kev, 1, 0, 0, 0);
+        long r = freebsd_raw_syscall(SYS_kevent, epfd, (long)&kev, 1, 0, 0, 0);
+        if (r == 0)
+            res = 0;
+        else if (res == -ENOENT)
+            res = r;
     }
+    return res;
 }
 
 static long
@@ -4235,13 +4244,13 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          * registers); EPOLLRDHUP is registered as EVFILT_READ interest and
          * marked on the knote so epoll_wait can surface a half-close as
          * EPOLLRDHUP. EPOLLET becomes EV_CLEAR and EPOLLONESHOT becomes
-         * EV_ONESHOT on the filter. Other bits are silently dropped rather
+         * EV_DISPATCH on the filter. Other bits are silently dropped rather
          * than rejected, matching this file's general stance of covering the
          * calls actually seen in practice over a from-scratch semantic
          * redesign.
          *
          * ADD and MOD both delete the two filters and add the requested ones:
-         * the set is replaced, EV_CLEAR and EV_ONESHOT follow the new mask
+         * the set is replaced, EV_CLEAR and EV_DISPATCH follow the new mask
          * (EV_ADD on an existing knote never updates them, kqueue_register
          * keeps kn_flags) and a one-shot registration is re-armed. */
         struct linux_epoll_event {
@@ -4254,10 +4263,8 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         int fd = (int)a3;
         struct linux_epoll_event *ev = (struct linux_epoll_event *)a4;
 
-        if (op == (int)mldr_epoll_op_bit("LINUX_EPOLL_CTL_DEL")) {
-            mldr_epoll_drop(epfd, fd);
-            return 0;
-        }
+        if (op == (int)mldr_epoll_op_bit("LINUX_EPOLL_CTL_DEL"))
+            return mldr_epoll_drop(epfd, fd);
 
         if (ev == NULL)
             return -EFAULT;
