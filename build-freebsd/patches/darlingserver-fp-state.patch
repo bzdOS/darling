@@ -1,0 +1,320 @@
+diff --git a/duct-tape/internal-include/darlingserver/duct-tape/thread.h b/duct-tape/internal-include/darlingserver/duct-tape/thread.h
+index 023fe60..45d61c6 100644
+--- a/duct-tape/internal-include/darlingserver/duct-tape/thread.h
++++ b/duct-tape/internal-include/darlingserver/duct-tape/thread.h
+@@ -28,6 +28,12 @@ typedef struct dtape_thread_user_state {
+ #if __x86_64__
+ 	x86_thread_state_t thread_state;
+ 	x86_float_state_t float_state;
++	/* START_AVX_STATE */
++	// what AVX adds to float_state: the upper halves of ymm0..ymm15
++	uint8_t ymmh[16][16];
++	// the client passed the AVX structure, so it takes one back
++	bool client_has_avx;
++	/* END_AVX_STATE */
+ #endif
+ } dtape_thread_user_state_t;
+ 
+diff --git a/duct-tape/src/thread.c b/duct-tape/src/thread.c
+index fba240f..e98d9f3 100644
+--- a/duct-tape/src/thread.c
++++ b/duct-tape/src/thread.c
+@@ -5,6 +5,7 @@
+ #include <darlingserver/duct-tape/hooks.internal.h>
+ #include <darlingserver/duct-tape/log.h>
+ #include <darlingserver/duct-tape/psynch.h>
++#include <darlingserver/rpc-supplement.h>
+ 
+ #include <kern/thread.h>
+ #include <kern/ipc_tt.h>
+@@ -45,6 +46,29 @@ kern_return_t thread_set_state(register thread_t thread, int flavor, thread_stat
+ 
+ kern_return_t thread_get_state(thread_t thread, int flavor, thread_state_t state, mach_msg_type_number_t* state_count);
+ 
++/* START_AVX_STATE */
++// The AVX structure is the float state followed by 64 reserved bytes and the upper halves of
++// ymm0..ymm15. Kernel and user headers name its members differently, so they are found by size.
++#define YMMH_SIZE64 (16 * 16)
++#define YMMH_OFFSET64 (sizeof(x86_avx_state64_t) - YMMH_SIZE64)
++_Static_assert(YMMH_OFFSET64 == sizeof(x86_float_state64_t) + 64, "x86_avx_state64_t layout");
++
++static bool dtape_host_has_avx(void) {
++#if __x86_64__
++	uint32_t eax, ebx, ecx, edx;
++
++	__asm__ volatile("cpuid" : "=a" (eax), "=b" (ebx), "=c" (ecx), "=d" (edx) : "a" (1), "c" (0));
++	// OSXSAVE and AVX: only then does xgetbv tell whether the system keeps both halves
++	if ((ecx & (1u << 27)) == 0 || (ecx & (1u << 28)) == 0)
++		return false;
++	__asm__ volatile("xgetbv" : "=a" (eax), "=d" (edx) : "c" (0));
++	return (eax & 6) == 6;
++#else
++	return false;
++#endif
++};
++/* END_AVX_STATE */
++
+ // wake everyone waiting for this thread to report its registers, to park or to die
+ static void dtape_thread_state_changed(dtape_thread_t* thread) {
+ 	thread_wakeup((event_t)&thread->user_states);
+@@ -232,13 +256,34 @@ int dtape_thread_load_state_from_user(dtape_thread_t* thread, uintptr_t thread_s
+ 	if (task->architecture == dserver_rpc_architecture_x86_64) {
+ 		x86_thread_state64_t tstate;
+ 		x86_float_state64_t fstate;
++		/* START_AVX_STATE */
++		uint32_t marker[2];
++		uint8_t ymmh[YMMH_SIZE64];
++		/* END_AVX_STATE */
+ 
+ 		if (copyin(thread_state_address, &tstate, sizeof(tstate)) || copyin(float_state_address, &fstate, sizeof(fstate))) {
+ 			return -LINUX_EFAULT;
+ 		}
+ 
++		/* START_AVX_STATE */
++		memcpy(marker, &fstate, sizeof(marker));
++		bool has_avx = marker[0] == DSERVER_FLOAT_STATE_AVX_0 && marker[1] == DSERVER_FLOAT_STATE_AVX_1;
++		if (has_avx && copyin(float_state_address + YMMH_OFFSET64, ymmh, sizeof(ymmh))) {
++			return -LINUX_EFAULT;
++		}
++		memset(&fstate, 0, sizeof(marker));
++		/* END_AVX_STATE */
++
+ 		thread_set_state(current_thread(), x86_THREAD_STATE64, (thread_state_t) &tstate, x86_THREAD_STATE64_COUNT);
+ 		thread_set_state(current_thread(), x86_FLOAT_STATE64, (thread_state_t) &fstate, x86_FLOAT_STATE64_COUNT);
++
++		/* START_AVX_STATE: after the float state, which clears the upper halves */
++		dtape_thread_user_state_t* level = LIST_FIRST(&thread->user_states);
++		level->client_has_avx = has_avx;
++		if (has_avx) {
++			memcpy(level->ymmh, ymmh, sizeof(level->ymmh));
++		}
++		/* END_AVX_STATE */
+ 	} else if (task->architecture == dserver_rpc_architecture_i386) {
+ 		x86_thread_state32_t tstate;
+ 		x86_float_state32_t fstate;
+@@ -284,6 +329,13 @@ int dtape_thread_save_state_to_user(dtape_thread_t* thread, uintptr_t thread_sta
+ 		if (copyout(&tstate, thread_state_address, sizeof(tstate)) || copyout(&fstate, float_state_address, sizeof(fstate))) {
+ 			return -LINUX_EFAULT;
+ 		}
++
++		/* START_AVX_STATE */
++		dtape_thread_user_state_t* level = LIST_FIRST(&thread->user_states);
++		if (level->client_has_avx && copyout(level->ymmh, float_state_address + YMMH_OFFSET64, sizeof(level->ymmh))) {
++			return -LINUX_EFAULT;
++		}
++		/* END_AVX_STATE */
+ 	} else if (task->architecture == dserver_rpc_architecture_i386) {
+ 		x86_thread_state32_t tstate;
+ 		x86_float_state32_t fstate;
+@@ -908,7 +960,7 @@ thread_set_state(
+ 			{
+ 				x86_float_state_t* s = (x86_float_state_t*) state;
+ 
+-				if (state_count < x86_FLOAT_STATE_COUNT)
++				if (state_count != x86_FLOAT_STATE_COUNT)
+ 					return KERN_INVALID_ARGUMENT;
+ 
+ 				if (s->fsh.flavor == x86_FLOAT_STATE32)
+@@ -933,6 +985,26 @@ thread_set_state(
+ 				flavor = s->fsh.flavor;
+ 				break;
+ 			}
++			/* START_AVX_STATE */
++			case x86_AVX_STATE:
++			{
++				x86_avx_state_t* s = (x86_avx_state_t*) state;
++
++				if (state_count != x86_AVX_STATE_COUNT)
++					return KERN_INVALID_ARGUMENT;
++
++				if (s->ash.flavor == x86_AVX_STATE32 && dtask->architecture != dserver_rpc_architecture_x86_64)
++					state = (thread_state_t) &s->ufs.as32;
++				else if (s->ash.flavor == x86_AVX_STATE64 && dtask->architecture == dserver_rpc_architecture_x86_64)
++					state = (thread_state_t) &s->ufs.as64;
++				else
++					return KERN_INVALID_ARGUMENT;
++
++				state_count = s->ash.count;
++				flavor = s->ash.flavor;
++				break;
++			}
++			/* END_AVX_STATE */
+ 			case x86_DEBUG_STATE:
+ 			{
+ 				x86_debug_state_t* s = (x86_debug_state_t*) state;
+@@ -994,7 +1066,7 @@ thread_set_state(
+ 			}
+ 			case x86_FLOAT_STATE32:
+ 			{
+-				if (state_count < x86_FLOAT_STATE32_COUNT)
++				if (state_count != x86_FLOAT_STATE32_COUNT)
+ 					return KERN_INVALID_ARGUMENT;
+ 				if (dtask->architecture == dserver_rpc_architecture_x86_64)
+ 					return KERN_INVALID_ARGUMENT;
+@@ -1007,7 +1079,7 @@ thread_set_state(
+ 
+ 			case x86_FLOAT_STATE64:
+ 			{
+-				if (state_count < x86_FLOAT_STATE64_COUNT)
++				if (state_count != x86_FLOAT_STATE64_COUNT)
+ 					return KERN_INVALID_ARGUMENT;
+ 				if (dtask->architecture != dserver_rpc_architecture_x86_64)
+ 					return KERN_INVALID_ARGUMENT;
+@@ -1015,8 +1087,47 @@ thread_set_state(
+ 				const x86_float_state64_t* s = (x86_float_state64_t*) state;
+ 
+ 				memcpy(&user_state->float_state.ufs.fs64, s, sizeof(*s));
++				/* START_AVX_STATE: a state without the upper halves leaves them clear */
++				memset(user_state->ymmh, 0, sizeof(user_state->ymmh));
++				/* END_AVX_STATE */
++				return KERN_SUCCESS;
++			}
++			/* START_AVX_STATE */
++			case x86_AVX_STATE64:
++			{
++				if (state_count != x86_AVX_STATE64_COUNT)
++					return KERN_INVALID_ARGUMENT;
++				if (dtask->architecture != dserver_rpc_architecture_x86_64)
++					return KERN_INVALID_ARGUMENT;
++				if (!dtape_host_has_avx())
++					return KERN_FAILURE;
++
++				memcpy(&user_state->float_state.ufs.fs64, state, sizeof(x86_float_state64_t));
++				memcpy(user_state->ymmh, (const uint8_t*) state + YMMH_OFFSET64, sizeof(user_state->ymmh));
+ 				return KERN_SUCCESS;
+ 			}
++			// the upper halves of a 32-bit thread and the AVX-512 registers are not carried to the server
++			case x86_AVX_STATE32:
++			{
++				if (state_count != x86_AVX_STATE32_COUNT || dtask->architecture == dserver_rpc_architecture_x86_64)
++					return KERN_INVALID_ARGUMENT;
++				return KERN_FAILURE;
++			}
++			case x86_AVX512_STATE32:
++			{
++				if (state_count != x86_AVX512_STATE32_COUNT || dtask->architecture == dserver_rpc_architecture_x86_64)
++					return KERN_INVALID_ARGUMENT;
++				return KERN_FAILURE;
++			}
++			case x86_AVX512_STATE64:
++			{
++				if (state_count != x86_AVX512_STATE64_COUNT || dtask->architecture != dserver_rpc_architecture_x86_64)
++					return KERN_INVALID_ARGUMENT;
++				return KERN_FAILURE;
++			}
++			case x86_AVX512_STATE:
++				return state_count != x86_AVX512_STATE_COUNT ? KERN_INVALID_ARGUMENT : KERN_FAILURE;
++			/* END_AVX_STATE */
+ 			case x86_DEBUG_STATE32:
+ 			{
+ 				if (dtask->architecture == dserver_rpc_architecture_x86_64)
+@@ -1176,6 +1287,32 @@ thread_get_state_internal(
+ 				state_count = &s->fsh.count;
+ 				break;
+ 			}
++			/* START_AVX_STATE */
++			case x86_AVX_STATE:
++			{
++				x86_avx_state_t* s = (x86_avx_state_t*) state;
++
++				if (*state_count < x86_AVX_STATE_COUNT)
++					return KERN_INVALID_ARGUMENT;
++
++				memset(s, 0, sizeof(*s));
++				if (dtask->architecture == dserver_rpc_architecture_x86_64)
++				{
++					s->ash.flavor = flavor = x86_AVX_STATE64;
++					s->ash.count = x86_AVX_STATE64_COUNT;
++					state = (thread_state_t) &s->ufs.as64;
++				}
++				else
++				{
++					s->ash.flavor = flavor = x86_AVX_STATE32;
++					s->ash.count = x86_AVX_STATE32_COUNT;
++					state = (thread_state_t) &s->ufs.as32;
++				}
++				*state_count = x86_AVX_STATE_COUNT;
++				state_count = &s->ash.count;
++				break;
++			}
++			/* END_AVX_STATE */
+ 			case x86_DEBUG_STATE:
+ 			{
+ 				x86_debug_state_t* s = (x86_debug_state_t*) state;
+@@ -1236,6 +1373,8 @@ thread_get_state_internal(
+ 			{
+ 				if (*state_count < x86_FLOAT_STATE64_COUNT)
+ 					return KERN_INVALID_ARGUMENT;
++				if (dtask->architecture != dserver_rpc_architecture_x86_64)
++					return KERN_INVALID_ARGUMENT;
+ 
+ 				x86_float_state64_t* s = (x86_float_state64_t*) state;
+ 
+@@ -1244,6 +1383,42 @@ thread_get_state_internal(
+ 
+ 				return KERN_SUCCESS;
+ 			}
++			/* START_AVX_STATE */
++			case x86_AVX_STATE64:
++			{
++				if (*state_count != x86_AVX_STATE64_COUNT)
++					return KERN_INVALID_ARGUMENT;
++				if (dtask->architecture != dserver_rpc_architecture_x86_64)
++					return KERN_INVALID_ARGUMENT;
++				if (!dtape_host_has_avx())
++					return KERN_FAILURE;
++
++				memset(state, 0, sizeof(x86_avx_state64_t));
++				memcpy(state, &user_state->float_state.ufs.fs64, sizeof(x86_float_state64_t));
++				memcpy((uint8_t*) state + YMMH_OFFSET64, user_state->ymmh, sizeof(user_state->ymmh));
++				return KERN_SUCCESS;
++			}
++			case x86_AVX_STATE32:
++			{
++				if (*state_count != x86_AVX_STATE32_COUNT || dtask->architecture == dserver_rpc_architecture_x86_64)
++					return KERN_INVALID_ARGUMENT;
++				return KERN_FAILURE;
++			}
++			case x86_AVX512_STATE32:
++			{
++				if (*state_count != x86_AVX512_STATE32_COUNT || dtask->architecture == dserver_rpc_architecture_x86_64)
++					return KERN_INVALID_ARGUMENT;
++				return KERN_FAILURE;
++			}
++			case x86_AVX512_STATE64:
++			{
++				if (*state_count != x86_AVX512_STATE64_COUNT || dtask->architecture != dserver_rpc_architecture_x86_64)
++					return KERN_INVALID_ARGUMENT;
++				return KERN_FAILURE;
++			}
++			case x86_AVX512_STATE:
++				return *state_count < x86_AVX512_STATE_COUNT ? KERN_INVALID_ARGUMENT : KERN_FAILURE;
++			/* END_AVX_STATE */
+ 			case x86_THREAD_STATE64:
+ 			{
+ 				if (*state_count < x86_THREAD_STATE64_COUNT)
+diff --git a/include/darlingserver/rpc-supplement.h b/include/darlingserver/rpc-supplement.h
+index db3b804..fe7917a 100644
+--- a/include/darlingserver/rpc-supplement.h
++++ b/include/darlingserver/rpc-supplement.h
+@@ -228,6 +228,20 @@ typedef union dserver_s2c_call {
+         dserver_s2c_call_msync_t msync;
+ } dserver_s2c_call_t;
+ 
++//
++// thread state
++//
++
++/*
++ * The calls that hand the registers of a thread to the server and take them back (thread_suspended,
++ * sigprocess) pass the float state by address, as an x86_float_state64_t. x86_avx_state64_t starts
++ * with the same members: a client that also has the upper halves of the ymm registers passes that
++ * one and puts these two words into the reserved pair at its start. The server then reads the rest
++ * of the structure as well, and writes all of it back.
++ */
++#define DSERVER_FLOAT_STATE_AVX_0 0x31585641
++#define DSERVER_FLOAT_STATE_AVX_1 0x45544154
++
+ #if __cplusplus
+ };
+ #endif
