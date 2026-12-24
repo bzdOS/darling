@@ -698,3 +698,7 @@ xnu xnu-emulation-peer-pid.patch
 xnu xnu-emulation-signal-watch.patch
 # EVFILT_SIGNAL watches the loader's signal queue
 libkqueue libkqueue-signal-watch.patch
+# xnu-emulation-setexec-header-errno.patch: a SETEXEC whose image could not be read left the image open, and a
+# directory reported EISDIR where XNU reports EACCES; a refused checkout left the exec pipe open. Applies after
+# xnu-emulation-spawn-sigign.patch. Checked by spawn-file-actions-probe.
+xnu xnu-emulation-setexec-header-errno.patch

@@ -1,0 +1,46 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/execve.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/execve.c
+index afa33f5..dd34113 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/execve.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/execve.c
+@@ -94,11 +94,16 @@ long sys_execve_sigdefault(const char* fname, const char** argvp, const char** e
+ 	if (fd < 0)
+ 		return fd;
+ 
++	/* START_EXEC_HEADER_READ */
++	// SETEXEC leaves the caller alive: its descriptor goes back whatever the read says
+ 	ret = sys_read_nocancel(fd, shebang, sizeof(shebang));
++	close_internal(fd);
++	// XNU executes regular files only and answers EACCES for the rest, a directory among them
++	if (ret == -EISDIR)
++		return -EACCES;
+ 	if (ret < 0)
+ 		return ret;
+-
+-	close_internal(fd);
++	/* END_EXEC_HEADER_READ */
+ 
+ 	bool is_script = false;
+ 	bool is_macho = false;
+@@ -265,11 +270,19 @@ long sys_execve_sigdefault(const char* fname, const char** argvp, const char** e
+ 
+ 	// send a copy of the read end to the server (along with whether or not we're executing another Darling-managed binary)
+ 	ret = dserver_rpc_checkout(dserver_execve_pipe[0], is_script || is_macho);
+-	if (ret < 0)
+-		return errno_linux_to_bsd(ret);
+ 
+-	// close the read end for ourselves
++	/* START_EXEC_PIPE_GIVE_BACK */
++	// a refused SETEXEC keeps the caller, so both ends go. The server may have taken the read end all the same (a lost
++	// reply), and takes a bare close for an exec that worked: say it failed, while our own read end keeps SIGPIPE away
++	if (ret < 0) {
++		sys_write_nocancel(dserver_execve_pipe[1], "\x01", 1);
++		close_internal(dserver_execve_pipe[1]);
++	}
++	// the read end is the server's now, or nobody's
+ 	close_internal(dserver_execve_pipe[0]);
++	if (ret < 0)
++		return errno_linux_to_bsd(ret);
++	/* END_EXEC_PIPE_GIVE_BACK */
+ 
+ 	LINUX_SYSCALL(__NR_rt_sigprocmask, 0 /* LINUX_SIG_BLOCK */,
+ 			&set, NULL, sizeof(linux_sigset_t));
