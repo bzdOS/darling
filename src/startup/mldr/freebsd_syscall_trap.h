@@ -126,7 +126,7 @@ int mldr_deliver_guest_signal(void *uctx, int sa_onstack,
  *              found a suspicious number of times (0 is not logged: not
  *              every EXEC segment contains these trampolines).
  */
-void mldr_patch_linux_raw_syscalls(void *base, size_t size);
+void mldr_patch_linux_raw_syscalls(void *base, size_t size, const char *image_name);
 
 /*
  * purpose:   Register a guest image mapping in mldr's image registry and arm

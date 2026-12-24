@@ -370,10 +370,9 @@ int main(int argc, char** argv, char** envp)
 		 * line to build a pseudo-segment for dyld, and on FreeBSD there
 		 * was no such line to read. */
 		fprintf(stderr,
-		    "[darling-mldr] DEBUG dyld mh=0x%lx\n",
-		    (unsigned long)mldr_load_results.dyld_mh);
-		fprintf(stderr,
+		    "[darling-mldr] DEBUG dyld mh=0x%lx\n"
 		    "[darling-mldr] DEBUG pre-start: mh=0x%lx entry=0x%lx stack_top=0x%lx stack_size=0x%lx\n",
+		    (unsigned long)mldr_load_results.dyld_mh,
 		    (unsigned long)mldr_load_results.mh,
 		    (unsigned long)mldr_load_results.entry_point,
 		    st,
@@ -1310,10 +1309,11 @@ static void setup_space(struct load_results* lr, bool is_64_bit) {
 			}
 		}
 		if (!occupied) {
-			fprintf(stderr,
-			    "[darling-mldr] stack region %p..%p (%lu bytes) is free%s\n",
-			    (void *) (lr->stack_top - size), (void *) lr->stack_top, size,
-			    mincore_err == ENOMEM ? " (no vm entry under it at all)" : "");
+			if (mldr_trap_log_enabled)
+				fprintf(stderr,
+				    "[darling-mldr] stack region %p..%p (%lu bytes) is free%s\n",
+				    (void *) (lr->stack_top - size), (void *) lr->stack_top, size,
+				    mincore_err == ENOMEM ? " (no vm entry under it at all)" : "");
 		} else {
 			fprintf(stderr,
 			    "[darling-mldr] FATAL: the %lu-byte guest stack cannot go at %p:"
