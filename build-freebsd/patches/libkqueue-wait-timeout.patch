@@ -1,0 +1,39 @@
+diff --git a/src/linux/platform.c b/src/linux/platform.c
+--- a/src/linux/platform.c
++++ b/src/linux/platform.c
+@@ -16,6 +16,7 @@
+ 
+ # define _GNU_SOURCE
+ # include <poll.h>
++#include <limits.h>
+ #include <pthread.h>
+ #include <stdio.h>
+ #include <unistd.h>
+@@ -208,8 +209,11 @@ linux_kevent_wait(
+     int timeout, nret;
+ 	struct epoll_event* epevt;
+ 
++    /* START_WAIT_TIMEOUT */
+     /* Use a high-resolution syscall if the timeout value is less than one millisecond.  */
+-    if (ts != NULL && ts->tv_sec == 0 && ts->tv_nsec > 0 && ts->tv_nsec < 1000000) {
++    // pselect() cannot watch a descriptor from FD_SETSIZE on: its fd_set ends there
++    if (ts != NULL && ts->tv_sec == 0 && ts->tv_nsec > 0 && ts->tv_nsec < 1000000
++            && kqueue_epfd(kq) < FD_SETSIZE) {
+         nret = linux_kevent_wait_hires(kq, ts);
+         if (nret <= 0)
+             return (nret);
+@@ -220,9 +224,12 @@ linux_kevent_wait(
+         /* Convert timeout to the format used by epoll_wait() */
+         if (ts == NULL) 
+             timeout = -1;
+-        else
+-            timeout = (1000 * ts->tv_sec) + (ts->tv_nsec / 1000000);
++        else if (ts->tv_sec >= INT_MAX / 1000)
++            timeout = INT_MAX;
++        else // rounded up: a wait does not end before its time
++            timeout = (1000 * ts->tv_sec) + ((ts->tv_nsec + 999999) / 1000000);
+     }
++    /* END_WAIT_TIMEOUT */
+ 
+ 	epevt = epevt_get();
+     dbg_puts("waiting for events");
