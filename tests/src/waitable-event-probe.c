@@ -9,7 +9,8 @@
  *   signalled-first a signal sent before the wait is seen at once, with and without a timeout
  *   port-set        the set wait names the signalled member and leaves the message queued
  *   kqueue          EVFILT_MACHPORT reports an already signalled port and one signalled later, to every new kqueue
- *   storm-untimed   the waiter is signalled with SIGUSR1 every millisecond; no wakeup is lost, no error leaks out
+ *   storm-untimed   the waiter is signalled with SIGUSR1 a millisecond after it handled the last one; no wakeup is
+ *                   lost, no error leaks out
  *   storm-timed     the same for a timed wait that asks for MACH_RCV_INTERRUPT and retries with the time left
  *   storm-kqueue    the same for kevent64, retried on EINTR
  *   timeout         without a signal a timed wait ends at its deadline, quiet and under the signal storm
@@ -62,7 +63,8 @@ extern int kqueue(void);
 
 #define ROUNDS 200
 #define WAITERS 4
-#define WATCHDOG_S 60
+/* less than the time limit of the run, or the run is cut before the watchdog can say which step is stuck */
+#define WATCHDOG_S 15
 
 static const char *current = "setup";
 static volatile sig_atomic_t handled;
@@ -82,6 +84,8 @@ static long long now_ms(void)
 }
 
 static volatile int progress;
+/* what the main thread and the thread that sends the late signal are doing, for the watchdog */
+static const char *volatile step = "start", *volatile helper = "none";
 
 /* A lost wakeup shows as a step that never ends: a case, or one round under the signal storm. */
 static void *watchdog(void *arg)
@@ -93,7 +97,10 @@ static void *watchdog(void *arg)
 		}
 		sleep(1);
 	}
-	fail("a wait never returned, handled signals", handled);
+	printf("PROBE-FAIL waitable-event %s: no progress for %d s, main thread: %s, sender: %s, step %d, handled=%d\n",
+		current, WATCHDOG_S, step, helper, progress, (int)handled);
+	fflush(stdout);
+	_exit(1);
 	return arg;
 }
 
@@ -161,10 +168,13 @@ struct delayed { mp_t port; int delay_us; };
 static void *signal_later(void *arg)
 {
 	struct delayed *d = arg;
+	helper = "sleeping";
 	usleep(d->delay_us);
+	helper = "sending";
 	int kr = event_signal(d->port);
 	if (kr)
 		fail("signal", kr);
+	helper = "sent";
 	return 0;
 }
 
@@ -173,6 +183,7 @@ static pthread_t later(struct delayed *d, mp_t port, int delay_us)
 	pthread_t t;
 	d->port = port;
 	d->delay_us = delay_us;
+	helper = "starting";
 	if (pthread_create(&t, 0, signal_later, d))
 		fail("pthread_create", errno);
 	return t;
@@ -315,10 +326,14 @@ static pthread_t storm_target;
 
 static void on_signal(int sig) { (void)sig; handled++; }
 
+/* The next signal goes out only after the last one was handled: signals sent faster than the guest handles them keep
+ * the target in its handler for good, on XNU too, and the wait under test never runs */
 static void *storm(void *arg)
 {
+	sig_atomic_t sent = handled;
 	while (storming) {
-		pthread_kill(storm_target, SIGUSR1);
+		if (handled >= sent && pthread_kill(storm_target, SIGUSR1) == 0)
+			sent = handled + 1;
 		usleep(1000);
 	}
 	return arg;
@@ -345,25 +360,37 @@ enum mode { UNTIMED, TIMED, KQ };
 static void case_storm(enum mode mode)
 {
 	int interrupts = 0;
+	long long slowest = 0;
 	sig_atomic_t before = handled;
 	pthread_t s = storm_start();
 	for (int i = 0; i < ROUNDS; i++) {
 		struct delayed d;
+		long long start = now_ms();
+		step = "making the port";
 		mp_t e = event_new();
 		progress++;
 		/* 0..19 ms: the signal lands before, during and between the restarts of the wait */
+		step = "starting the sender";
 		pthread_t t = later(&d, e, (i * 7919) % 20000);
+		step = "waiting";
 		if (mode == UNTIMED)
 			expect(wait_once(e, 0, 0), RCV_TOO_LARGE, "wait under signals");
 		else if (mode == TIMED)
 			expect(wait_until(e, 10000, &interrupts), RCV_TOO_LARGE, "timed wait under signals");
 		else
 			expect(kq_wait(e, 0, &interrupts), 1, "kevent64 under signals");
+		step = "joining the sender";
 		pthread_join(t, 0);
+		step = "freeing the port";
 		event_free(e);
+		if (now_ms() - start > slowest)
+			slowest = now_ms() - start;
 	}
+	step = "stopping the storm";
 	storm_stop(s);
-	printf("waitable-event %s: handled=%d interrupted-returns=%d\n", current, (int)(handled - before), interrupts);
+	step = "between cases";
+	printf("waitable-event %s: handled=%d interrupted-returns=%d slowest-round=%lld ms\n", current,
+		(int)(handled - before), interrupts, slowest);
 	if (handled - before < ROUNDS)
 		fail("too few signals arrived for the case to mean anything", handled - before);
 }
