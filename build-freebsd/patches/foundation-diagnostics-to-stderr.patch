@@ -1,0 +1,49 @@
+diff --git a/src/NSAppleEventManager.m b/src/NSAppleEventManager.m
+index 194c5d0..381e997 100644
+--- a/src/NSAppleEventManager.m
++++ b/src/NSAppleEventManager.m
+@@ -1,6 +1,7 @@
+ #import <Foundation/NSAppleEventManager.h>
+ #import <Foundation/NSMethodSignature.h>
+ #import <Foundation/NSInvocation.h>
++#include <stdio.h>
+ 
+ static NSAppleEventManager* instance = nil;
+ 
+@@ -29,7 +30,7 @@ static NSAppleEventManager* instance = nil;
+            forEventClass: (AEEventClass) eventClass
+               andEventID: (AEEventID) eventID
+ {
+-    printf("STUB %s\n", __PRETTY_FUNCTION__);
++    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+ }
+ 
+ @end
+diff --git a/src/NSPredicateLexer.lm b/src/NSPredicateLexer.lm
+index 8a0f35f..f13717c 100644
+--- a/src/NSPredicateLexer.lm
++++ b/src/NSPredicateLexer.lm
+@@ -20,6 +20,9 @@
+     CF_PRIVATE void _predicate_lexer_create(const char *string, yyscan_t *lexer, YY_BUFFER_STATE *state);
+     CF_PRIVATE void _predicate_lexer_destroy(yyscan_t lexer, YY_BUFFER_STATE state);
+ 
++    /* what no rule matches is diagnostic, not the output of the program */
++    #define ECHO fwrite(yytext, yyleng, 1, stderr)
++
+     static int predicate_get_column(yyscan_t scanner);
+     static void predicate_set_column(int column_no, yyscan_t scanner);
+ 
+diff --git a/src/NSPredicateLexer.m b/src/NSPredicateLexer.m
+index 4abd616..d34500b 100644
+--- a/src/NSPredicateLexer.m
++++ b/src/NSPredicateLexer.m
+@@ -634,6 +634,9 @@ static yyconst flex_int16_t yy_chk[551] =
+     CF_PRIVATE void _predicate_lexer_create(const char *string, yyscan_t *lexer, YY_BUFFER_STATE *state);
+     CF_PRIVATE void _predicate_lexer_destroy(yyscan_t lexer, YY_BUFFER_STATE state);
+ 
++    /* what no rule matches is diagnostic, not the output of the program */
++    #define ECHO fwrite(yytext, yyleng, 1, stderr)
++
+     static int predicate_get_column(yyscan_t scanner);
+     static void predicate_set_column(int column_no, yyscan_t scanner);
+ 

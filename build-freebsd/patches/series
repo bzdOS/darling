@@ -791,3 +791,6 @@ xnu xnu-emulation-tty-ioctl.patch
 # cocotron-diagnostics-to-stderr.patch: cocotron: the frameworks say what they have to say on standard error. Applies
 # after every earlier cocotron patch.
 cocotron cocotron-diagnostics-to-stderr.patch
+# foundation-diagnostics-to-stderr.patch: foundation: the same, with the default rule of the predicate lexer. Applies
+# after foundation-nslog-stderr.patch.
+foundation foundation-diagnostics-to-stderr.patch
