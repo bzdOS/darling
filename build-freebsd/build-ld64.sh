@@ -17,6 +17,8 @@ OUT="$SRC/build-host-tools/ld64/$TRIPLET-ld"
 
 # START_LINKER_BUILD
 # Contract: configured from nothing each time, so no cache of other sources or another toolchain decides it.
+# ld64 compiles its build date in (__DATE__). Held still, the same sources give the same bytes.
+export SOURCE_DATE_EPOCH=0
 cmake --fresh -G Ninja -S "$SRC/src/external/cctools-port/cctools/ld64/src" -B "$W" \
 	-DCMAKE_TOOLCHAIN_FILE="$SRC/build-host-tools/ld64-toolchain.cmake" -DCMAKE_BUILD_TYPE=Release \
 	-DAPPLE_TARGET_TRIPLET_PRIMARY="$TRIPLET" -DTARGET_x86_64=ON
