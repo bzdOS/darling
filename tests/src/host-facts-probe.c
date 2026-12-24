@@ -42,6 +42,8 @@
 #define MEMORY_SIZE_CAP     0x80000000ULL
 #define MOST_CPUS           4096
 #define TOUCHED             (32ULL << 20)
+// twice what gets touched: a mapped size passed off as the resident one must not fit
+#define MAPPED              (2 * TOUCHED)
 
 static int in_commpage(int count)
 {
@@ -284,7 +286,7 @@ static void task_memory(void)
 
 	kr = task_sizes(&before);
 	check("task-info", kr == KERN_SUCCESS, kr, 0);
-	block = mmap(NULL, TOUCHED, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+	block = mmap(NULL, MAPPED, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
 	if (block == MAP_FAILED) {
 		check("task-memory-map", 0, errno, 0);
 		return;
@@ -293,9 +295,10 @@ static void task_memory(void)
 	kr = task_sizes(&after);
 	check("resident-plausible", kr == KERN_SUCCESS && after.resident_size > 0 && after.resident_size < COMMPAGE_MEMORY &&
 		after.virtual_size >= after.resident_size, after.resident_size, COMMPAGE_MEMORY);
-	check("resident-follows-use", after.resident_size >= before.resident_size + TOUCHED / 2, after.resident_size,
+	check("resident-follows-use", after.resident_size >= before.resident_size + TOUCHED / 2 &&
+		after.resident_size < before.resident_size + TOUCHED + TOUCHED / 2, after.resident_size,
 		before.resident_size + TOUCHED);
-	munmap(block, TOUCHED);
+	munmap(block, MAPPED);
 }
 /* END_TASK_MEMORY */
 
@@ -769,8 +772,8 @@ static void residency(void)
 	kern_return_t kr;
 	pid_t child;
 
-	own = mmap(NULL, TOUCHED, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-	both = mmap(NULL, TOUCHED, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+	own = mmap(NULL, MAPPED, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+	both = mmap(NULL, MAPPED, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
 	ok = own != MAP_FAILED && both != MAP_FAILED && pipe(go) == 0;
 	check("residency-setup", ok, errno, 0);
 	if (!ok)
@@ -781,14 +784,15 @@ static void residency(void)
 
 	ok = top_info(own, &top, &size);
 	check("region-top-info", ok, ok, 1);
+	// the untouched half is in nobody's resident count, whatever neighbours the host has joined to the region
 	got = top.private_pages_resident;
-	check("region-top-private", ok && top.share_mode == SM_PRIVATE && got >= pages && got <= size / getpagesize() &&
-		top.shared_pages_resident == 0, got, pages);
+	check("region-top-private", ok && top.share_mode == SM_PRIVATE && got >= pages &&
+		got <= size / getpagesize() - pages && top.shared_pages_resident == 0, got, pages);
 	address = (mach_vm_address_t)(uintptr_t)own;
 	memset(&full, 0, sizeof full);
 	kr = mach_vm_region_recurse(mach_task_self(), &address, &size, &depth, (vm_region_recurse_info_t)&full, &count);
-	check("region-recurse-resident", kr == KERN_SUCCESS && full.pages_resident >= pages && full.ref_count >= 1,
-		full.pages_resident, pages);
+	check("region-recurse-resident", kr == KERN_SUCCESS && full.pages_resident >= pages &&
+		full.pages_resident <= size / getpagesize() - pages && full.ref_count >= 1, full.pages_resident, pages);
 
 	memset(&usage, 0, sizeof usage);
 	ok = getrusage(RUSAGE_SELF, &usage) == 0;
@@ -808,15 +812,15 @@ static void residency(void)
 	ok = child > 0 && top_info(both, &top, &size);
 	got = top.shared_pages_resident;
 	check("region-top-shared", ok && top.share_mode == SM_SHARED && top.ref_count >= 2 && got >= pages &&
-		top.private_pages_resident == 0, got, pages);
+		got <= size / getpagesize() - pages && top.private_pages_resident == 0, got, pages);
 	close(go[1]);
 	close(go[0]);
 	memset(&usage, 0, sizeof usage);
 	ok = child > 0 && wait4(child, &status, 0, &usage) == child && WIFEXITED(status);
 	check("wait-maxrss-bytes", ok && (uint64_t)usage.ru_maxrss >= TOUCHED &&
 		(uint64_t)usage.ru_maxrss < COMMPAGE_MEMORY, usage.ru_maxrss, TOUCHED);
-	munmap(own, TOUCHED);
-	munmap(both, TOUCHED);
+	munmap(own, MAPPED);
+	munmap(both, MAPPED);
 }
 /* END_RESIDENCY */
 
@@ -840,10 +844,14 @@ static void named_words(void)
 	size_t len = sizeof pages;
 
 	r = sysctlbyname("vm.page_pageable_internal_count", &pages, &len, NULL, 0);
-	check("vm-internal-pages", r != 0 || pages != 0, pages, 1);
-	len = 2; // no room for the count
+	check("vm-internal-pages", r == 0 && pages != 0, pages, 1);
+	len = sizeof pages;
 	r = sysctlbyname("vm.page_purgeable_count", &pages, &len, NULL, 0);
-	check("vm-purgeable-short", r != 0, r, 1);
+	check("vm-purgeable-pages", r == 0 && len == sizeof pages, len, sizeof pages);
+	len = 2; // no room for the count: that, and not a name nobody knows, is what has to be refused
+	errno = 0;
+	r = sysctlbyname("vm.page_purgeable_count", &pages, &len, NULL, 0);
+	check("vm-purgeable-short", r != 0 && (errno == EINVAL || errno == ENOMEM), r ? errno : 0, EINVAL);
 
 	known = getrlimit(RLIMIT_NPROC, &limit) == 0 && limit.rlim_max <= INT_MAX;
 	len = sizeof most;
