@@ -571,8 +571,9 @@ python3 "$HERE/linux-syscall-coverage.py" --check --src "$SRCD/src/startup/mldr/
 # START_SERVER_HOST_CHECKS
 # Host checks, no guest: which call a reply of darlingserver belongs to (rpc-own-reply-check.sh), how long the memory
 # of a shared region lives (shared-memory-selftest), what a message with descriptors, a refused one or a full peer does
-# to the send queue (message-selftest), what a kqueue channel client may do to the event loop (monitor-selftest), and
-# that the build goes red on a failing step and builds an image again when its inputs changed (test-build-inputs.sh).
+# to the send queue (message-selftest), what a kqueue channel client may do to the event loop (monitor-selftest), that
+# the build goes red on a failing step and builds an image again when its inputs changed (test-build-inputs.sh), and
+# that the CPU time told of tasks and threads never goes back (cpu-times-check.sh).
 # One line each, <NAME> pass|FAIL; a check that could not be built is a FAIL too.
 # They share nothing (each works in its own temporary directory), so they run side by side; the lines come out in the
 # order of the list once all of them have ended, and a check that leaves no status is a FAIL.
@@ -597,7 +598,8 @@ host_checks() { # "NAME script" ...
 	[ "$_hcf" = 0 ] || stage_fail
 }
 host_checks "RPC-REPLY rpc-own-reply-check.sh" "SHARED-MEMORY shared-memory-selftest/run.sh" \
-	"SEND-QUEUE message-selftest/run.sh" "EVENT-LOOP monitor-selftest/run.sh" "BUILD-INPUTS test-build-inputs.sh"
+	"SEND-QUEUE message-selftest/run.sh" "EVENT-LOOP monitor-selftest/run.sh" "BUILD-INPUTS test-build-inputs.sh" \
+	"CPU-TIMES cpu-times-check.sh"
 # END_SERVER_HOST_CHECKS
 # One tree, one final build, nothing grows: keep-one-check.sh --clean-sockets first removes stale mldr sockets (dead pid, unheld, >5 min; line KEEP-ONE sockets ...), the check itself is read-only.
 # keepone is reported as exactly three outcomes (decision 22.11 19:14; the gate never applies, only --clean-sockets):
