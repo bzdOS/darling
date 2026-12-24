@@ -1,0 +1,345 @@
+--- a/internal-include/darlingserver/thread.hpp
++++ b/internal-include/darlingserver/thread.hpp
+@@ -86,6 +86,13 @@
+ 		std::shared_ptr<Call> _pendingCall;
+ 		Address _address;
+ 		mutable std::shared_mutex _rwlock;
++		/* START_CANCEL_STATE */
++		// The cancellation flags of XNU's uthread (UT_CANCELDISABLE, UT_CANCEL, UT_CANCELED) and the wake of a cancel which
++		// reached the thread inside a cancellation point. One lock: the thread itself asks and another thread marks.
++		struct CancelState { bool disabled = false; bool marked = false; bool canceled = false; bool wake = false; };
++		mutable std::mutex _cancelMutex;
++		CancelState _cancelState;
++		/* END_CANCEL_STATE */
+ 		StackPool::Stack _stack;
+ 		bool _suspended = false;
+ 		// calls received from this thread (checkin included); checkin trace: next expected call index = _callSeq + 1
+@@ -263,6 +270,14 @@
+ 		using ID = pid_t;
+ 		using NSID = ID;
+ 
++		// true: the thread has to be woken. false: marked before, canceled already, or it does not accept it now
++		bool markCancel();
++		// 1 enables, 2 disables, 3 asks and changes nothing, 4 a cancel reached a cancellation point (ends the next wait),
++		// 5 the point is left (drops that wake), anything else takes the mark. returns 0, or EINVAL when nothing is pending
++		int cancelAction(int action);
++		// true once after action 4: the wait the thread is about to start is the one the cancel ends
++		bool takeCancelWake();
++
+ 		struct KernelThreadConstructorTag {};
+ 
+ 		Thread(std::shared_ptr<Process> process, NSID nsid, void* stackHint = nullptr);
+--- a/src/thread.cpp
++++ b/src/thread.cpp
+@@ -2298,7 +2298,72 @@
+ 		throw std::system_error(ESRCH, std::generic_category());
+ 	}
+ };
++
++// START_CANCEL_STATE
++bool DarlingServer::Thread::markCancel() {
++	bool wake;
++	{
++		std::lock_guard<std::mutex> lock(_cancelMutex);
++		if (_cancelState.marked || _cancelState.canceled)
++			return false;
++		_cancelState.marked = true;
++		wake = !_cancelState.disabled;
++	}
++	if (wake) {
++		// SIGNAL_CANCEL (guest LINUX_SIGRTMIN+3 = 68): the handler in the guest knows whether the thread is inside a
++		// cancellation point, and there ends the wait in the host or in this server.
++		try {
++			sendSignal(LINUX_SIGRTMIN + 3);
++		} catch (const std::system_error& e) {
++			// the thread died between the lookup and the signal; its exit needs no wake
++			if (e.code().value() != ESRCH)
++				throw;
++		}
++	}
++	return wake;
++}
+ 
++int DarlingServer::Thread::cancelAction(int action) {
++	std::lock_guard<std::mutex> lock(_cancelMutex);
++	CancelState &s = _cancelState;
++	const bool pending = s.marked && !s.disabled && !s.canceled;
++
++	switch (action) {
++	case 1: // enable cancellation
++		s.disabled = false;
++		return 0;
++	case 2: // disable cancellation
++		s.disabled = true;
++		s.wake = false;
++		return 0;
++	case 3: // peek, change nothing (XNU __pthread_testcancel)
++		return pending ? 0 : EINVAL;
++	case 4: // the cancel reached a cancellation point before or during its wait
++		if (!pending)
++			return EINVAL;
++		s.wake = true;
++		return 0;
++	case 5: // the point is left
++		s.wake = false;
++		return 0;
++	default: // 0 / anything else: take the mark, CANCEL -> CANCELED, once
++		if (!pending)
++			return EINVAL;
++		s.marked = false;
++		s.canceled = true;
++		s.wake = false;
++		return 0;
++	}
++}
++
++bool DarlingServer::Thread::takeCancelWake() {
++	std::lock_guard<std::mutex> lock(_cancelMutex);
++	const bool wake = _cancelState.wake;
++	_cancelState.wake = false;
++	return wake;
++}
++// END_CANCEL_STATE
++
+ // START_JUMP_TO_RESUME
+ void DarlingServer::Thread::jumpToResume(const ucontext_t& context, void* stack, size_t stackSize) {
+ #if DSERVER_ASAN
+--- a/src/call.cpp
++++ b/src/call.cpp
+@@ -768,8 +768,13 @@
+ void DarlingServer::Call::PthreadCanceled::processCall() {
+ 	int code = 0;
+ 
+-	callLog.warning() << "TODO: " << __PRETTY_FUNCTION__ << callLog.endLog;
+-	code = DSERVER_GUEST_ENOSYS;
++	// the calling thread asks about its own cancellation state; the actions are those of Thread::cancelAction
++	if (auto thread = _thread.lock()) {
++		int ret = thread->cancelAction(_body.action);
++		code = (ret == 0) ? 0 : DSERVER_GUEST_ERR(ret);
++	} else {
++		code = -ESRCH;
++	}
+ 
+ 	_sendReply(code);
+ };
+@@ -778,8 +783,8 @@
+ 	int code = 0;
+ 
+ 	if (auto targetThread = Thread::threadForPort(_body.thread_port)) {
+-		callLog.warning() << "TODO: " << __PRETTY_FUNCTION__ << callLog.endLog;
+-		code = DSERVER_GUEST_ENOSYS;
++		targetThread->markCancel();
++		code = 0;
+ 	} else {
+ 		code = -ESRCH;
+ 	}
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -391,6 +391,14 @@
+ 
+ 	static bool dtape_hook_thread_has_pending_call(void* thread_context) {
+ 		return static_cast<DarlingServer::Thread*>(thread_context)->hasPendingCall();
++	};
++
++	static bool dtape_hook_thread_is_cancel_pending(void* thread_context) {
++		return static_cast<DarlingServer::Thread*>(thread_context)->cancelAction(3) == 0;
++	};
++
++	static bool dtape_hook_thread_take_cancel_wake(void* thread_context) {
++		return static_cast<DarlingServer::Thread*>(thread_context)->takeCancelWake();
+ 	};
+ 
+ 	static dtape_eternal_id_t dtape_hook_thread_eternal_id(void* thread_context) {
+@@ -713,6 +721,8 @@
+ 		.thread_eternal_id = dtape_hook_thread_eternal_id,
+ 
+ 		.thread_has_pending_call = dtape_hook_thread_has_pending_call,
++		.thread_is_cancel_pending = dtape_hook_thread_is_cancel_pending,
++		.thread_take_cancel_wake = dtape_hook_thread_take_cancel_wake,
+ 		.current_thread_interrupt_disable = dtape_hook_current_thread_interrupt_disable,
+ 		.current_thread_interrupt_enable = dtape_hook_current_thread_interrupt_enable,
+ 		.current_thread_syscall_return = dtape_hook_current_thread_syscall_return,
+--- a/duct-tape/include/darlingserver/duct-tape/hooks.h
++++ b/duct-tape/include/darlingserver/duct-tape/hooks.h
+@@ -49,6 +49,8 @@
+ typedef void (*dtape_hook_thread_diag_record_f)(void* thread_context, int kind, uint64_t ret, uint64_t n);
+ typedef void (*dtape_hook_thread_context_dispose_f)(void* thread_context);
+ typedef dtape_eternal_id_t (*dtape_hook_thread_eternal_id_f)(void* thread_context);
++typedef bool (*dtape_hook_thread_is_cancel_pending_f)(void* thread_context);
++typedef bool (*dtape_hook_thread_take_cancel_wake_f)(void* thread_context);
+ 
+ typedef bool (*dtape_hook_thread_has_pending_call_f)(void* thread_context);
+ typedef void (*dtape_hook_current_thread_interrupt_disable_f)(void);
+@@ -109,6 +111,8 @@
+ 	dtape_hook_thread_eternal_id_f thread_eternal_id;
+ 
+ 	dtape_hook_thread_has_pending_call_f thread_has_pending_call;
++	dtape_hook_thread_is_cancel_pending_f thread_is_cancel_pending;
++	dtape_hook_thread_take_cancel_wake_f thread_take_cancel_wake;
+ 	dtape_hook_current_thread_interrupt_disable_f current_thread_interrupt_disable;
+ 	dtape_hook_current_thread_interrupt_enable_f current_thread_interrupt_enable;
+ 	dtape_hook_current_thread_syscall_return_f current_thread_syscall_return;
+--- a/duct-tape/internal-include/darlingserver/duct-tape/thread.h
++++ b/duct-tape/internal-include/darlingserver/duct-tape/thread.h
+@@ -75,9 +75,19 @@
+ 	bool handshake_wait;
+ 	/* END_THREAD_HANDSHAKE_WAITS */
+ 
++	/* START_THREAD_CANCEL_WAITS */
++	// cancelable_wait: the wait about to be marked is one a cancel ends (semaphore trap, psynch condition).
++	// cancel_abort: the call in progress met a pending cancel before it slept. thread_mark_wait_locked takes both
++	bool cancelable_wait;
++	bool cancel_abort;
++	/* END_THREAD_CANCEL_WAITS */
++
+ 	struct thread xnu_thread;
+ };
+ 
++// the wait the thread marks next is one a cancel of the thread ends
++void dtape_thread_expect_cancelable_wait(thread_t thread);
++
+ __attribute__((always_inline))
+ static dtape_thread_t* dtape_thread_for_xnu_thread(thread_t xnu_thread) {
+ 	if (!xnu_thread) {
+--- a/duct-tape/src/thread.c
++++ b/duct-tape/src/thread.c
+@@ -101,6 +101,8 @@
+ 	thread->mutex_link.queued = false;
+ 	/* END_THREAD_CREATE_LINK_INIT */
+ 	thread->handshake_wait = false;
++	thread->cancelable_wait = false;
++	thread->cancel_abort = false;
+ 	thread->processing_signal = false;
+ 	thread->name = NULL;
+ 	thread->waiting_suspended = false;
+@@ -832,6 +834,10 @@
+ 	return TRUE;
+ };
+ /* END_THREAD_UNBLOCK */
++
++void dtape_thread_expect_cancelable_wait(thread_t thread) {
++	dtape_thread_for_xnu_thread(thread)->cancelable_wait = true;
++};
+ 
+ // thread locked
+ kern_return_t thread_go(thread_t thread, wait_result_t wresult, waitq_options_t option) {
+@@ -853,6 +859,23 @@
+ 		thread->wait_result = THREAD_INTERRUPTED;
+ 		return THREAD_INTERRUPTED;
+ 	}
++	/* START_MARK_WAIT_CANCELED */
++	// the cancel came before this wait was marked: like the sticky abort of XNU's thread_abort_safely, it ends the wait
++	dtape_thread_t* marked = dtape_thread_for_xnu_thread(thread);
++	if (marked->cancelable_wait) {
++		marked->cancelable_wait = false;
++		bool canceled = marked->cancel_abort;
++		marked->cancel_abort = false;
++		if (marked->context && dtape_hooks->thread_take_cancel_wake(marked->context)) {
++			canceled = true;
++		}
++		if (canceled && !uninterruptible) {
++			thread->state = TH_RUN;
++			thread->wait_result = THREAD_INTERRUPTED;
++			return THREAD_INTERRUPTED;
++		}
++	}
++	/* END_MARK_WAIT_CANCELED */
+ 	// clear_wait_internal() refuses to interrupt a wait marked TH_UNINT
+ 	thread->state = uninterruptible ? (TH_WAIT | TH_UNINT) : TH_WAIT;
+ 	/* END_MARK_WAIT_TERMINATED */
+--- a/duct-tape/src/psynch.c
++++ b/duct-tape/src/psynch.c
+@@ -41,7 +41,10 @@
+ };
+ 
+ int dtape_psynch_cvwait(uint64_t cv, uint64_t cvlsgen, uint32_t cvugen, uint64_t mutex, uint64_t mugen, uint32_t flags, int64_t sec, uint32_t nsec, uint32_t* retval) {
+-	return _psynch_cvwait(current_proc(), cv, cvlsgen, cvugen, mutex, mugen, flags, sec, nsec, retval);
++	int error = _psynch_cvwait(current_proc(), cv, cvlsgen, cvugen, mutex, mugen, flags, sec, nsec, retval);
++	// a call which did not sleep leaves no abort behind for a later wait
++	dtape_thread_for_xnu_thread(current_thread())->cancel_abort = false;
++	return error;
+ };
+ 
+ int dtape_psynch_mutexdrop(uint64_t mutex, uint32_t mgen, uint32_t ugen, uint64_t tid, uint32_t flags, uint32_t* retval) {
+@@ -544,6 +547,14 @@
+ 	turnstile_complete(kwq, tstore, NULL, TURNSTILE_PTHREAD_MUTEX);
+ };
+ 
++/* START_PSYNCH_CANCELABLE_WAIT */
++// of the psynch waits XNU lets a cancel end only the one on a condition variable
++static void shim_expect_cancelable(block_hint_t block_hint) {
++	if (block_hint == kThreadWaitPThreadCondVar)
++		dtape_thread_expect_cancelable_wait(current_thread());
++};
++/* END_PSYNCH_CANCELABLE_WAIT */
++
+ static wait_result_t shim_psynch_wait_prepare(uintptr_t kwq, struct turnstile** tstore, thread_t owner, block_hint_t block_hint, uint64_t deadline) {
+ 	struct turnstile *ts;
+ 	wait_result_t wr;
+@@ -556,11 +567,13 @@
+ 		    (TURNSTILE_DELAYED_UPDATE | TURNSTILE_INHERITOR_THREAD));
+ 
+ 		thread_set_pending_block_hint(current_thread(), block_hint);
++		shim_expect_cancelable(block_hint);
+ 
+ 		wr = waitq_assert_wait64_leeway(&ts->ts_waitq, (event64_t)kwq,
+ 		    THREAD_ABORTSAFE, TIMEOUT_URGENCY_USER_NORMAL, deadline, 0);
+ 	} else {
+ 		thread_set_pending_block_hint(current_thread(), block_hint);
++		shim_expect_cancelable(block_hint);
+ 
+ 		wr = assert_wait_deadline_with_leeway((event_t)kwq, THREAD_ABORTSAFE,
+ 		    TIMEOUT_URGENCY_USER_NORMAL, deadline, 0);
+@@ -619,7 +632,14 @@
+ //
+ 
+ static void shim___pthread_testcancel(int presyscall) {
+-	dtape_stub();
++	// XNU __pthread_testcancel: psynch_cvwait makes the test inside the call, so that the mutex is dropped all the same
++	dtape_thread_t* thread = dtape_thread_for_xnu_thread(current_thread());
++	if (presyscall) {
++		dtape_stub();
++		return;
++	}
++	if (thread && thread->context && dtape_hooks->thread_is_cancel_pending(thread->context))
++		thread->cancel_abort = true;
+ };
+ 
+ static void* shim_uthread_get_uukwe(struct uthread* uthread) {
+@@ -628,8 +648,11 @@
+ };
+ 
+ static int shim_uthread_is_cancelled(struct uthread* uthread) {
+-	dtape_stub();
+-	return 0;
++	dtape_thread_t* thread = (void*)uthread;
++	if (!thread || !thread->context)
++		return 0;
++	// a cancelled thread must not be chosen by cvsignal: that would spend the signal on a wake nobody waits for
++	return dtape_hooks->thread_is_cancel_pending(thread->context) ? 1 : 0;
+ };
+ 
+ void shim_uthread_set_returnval(struct uthread* uthread, int retval) {
+--- a/duct-tape/xnu/osfmk/kern/sync_sema.c
++++ b/duct-tape/xnu/osfmk/kern/sync_sema.c
+@@ -60,6 +60,9 @@
+ 
+ #include <libkern/OSAtomic.h>
+ 
++/* duct-tape/src/thread.c: the wait marked next is one a cancel of the thread ends */
++extern void dtape_thread_expect_cancelable_wait(thread_t thread);
++
+ static unsigned int semaphore_event;
+ #define SEMAPHORE_EVENT CAST_EVENT64_T(&semaphore_event)
+ 
+@@ -701,6 +704,10 @@
+ 		wait_semaphore->count = -1;  /* we don't keep an actual count */
+ 
+ 		thread_set_pending_block_hint(self, kThreadWaitSemaphore);
++		/* a continuation is given by the traps only: their waits are cancellation points, the kernel's own are not */
++		if (caller_cont) {
++			dtape_thread_expect_cancelable_wait(self);
++		}
+ 		(void)waitq_assert_wait64_locked(
+ 			&wait_semaphore->waitq,
+ 			SEMAPHORE_EVENT,

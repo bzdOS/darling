@@ -1006,3 +1006,6 @@ darlingserver darlingserver-nofile-freebsd.patch
 # darlingserver-direct-reply.patch: a worker sends its reply itself; the event loop sends only what the peer had no room for.
 # Checked by message-selftest.
 darlingserver darlingserver-direct-reply.patch
+# darlingserver-thread-cancel.patch: the cancellation state of XNU threads, and a wait that a cancel ends. Goes with
+# xnu-emulation-thread-cancel.patch. Checked by thread-cancel-probe.
+darlingserver darlingserver-thread-cancel.patch
