@@ -6,9 +6,15 @@
  *                                                      creates the platform window on the main thread) was asked
  *   NSSTART-PROBE: _createPlatformWindowOnMainThread enter/exit - the actual window creation
  *                                                      ([[NSDisplay currentDisplay] newWindowWithDelegate:])
- * Silence on a line means that step never ran. Remove together with the startup fix. */
+ * Silence on a line means that step never ran. The queries (isVisible, occlusionState, surface, the current display, the
+ * screens) print when their answer changes, and update, sendEvent:, updateWindows and postEvent:atStart: print the first
+ * call for each object: silence after such a line does not mean that the calls stopped. Remove together with the startup
+ * fix. */
 /* START_APPKIT_NSSTART_PROBE */
 #include "../objc-proto.h"
+#include "probe-print.h"
+extern id objc_getAssociatedObject(id obj, const void *key);
+extern void objc_setAssociatedObject(id obj, const void *key, id value, unsigned long policy);
 extern IMP class_replaceMethod(Class cls, SEL name, IMP imp, const char *types);
 extern Class object_getClass(id obj);
 extern long write(int, const void *, unsigned long);
@@ -58,6 +64,20 @@ static void visprobe_caller(const char *sel, id self)
     }
     dprintf(2, "VISPROBE: %s self=%p caller=%s+0x%lx\n", sel, self, img, off);
 }
+
+/* START_APPKIT_PROBE_CHANGE */
+/* one key per probe: the last answer printed for an object lives with the object and goes away with it */
+static char said_visible, said_occlusion, said_surface, said_update, said_sendevent, said_updwindows, said_postevent;
+
+static int answer_changed(id obj, const void *key, unsigned long answer)
+{
+    id now = (id)((answer << 1) | 1); /* never nil, which is what a key that was never set answers */
+    if (objc_getAssociatedObject(obj, key) == now)
+        return probe_every_call();
+    objc_setAssociatedObject(obj, key, now, 0 /* assign: the value is a number, not an object */);
+    return 1;
+}
+/* END_APPKIT_PROBE_CHANGE */
 
 static unsigned long window_count(void)
 {
@@ -237,16 +257,20 @@ static void my_create(id self, SEL cmd)
 static signed char my_isvis(id self, SEL cmd)
 {
     signed char r = orig_isvis ? ((signed char (*)(id, SEL))orig_isvis)(self, cmd) : 0;
-    visprobe_caller("isVisible", self);
-    dprintf(2, "VISPROBE: isVisible self=%p -> %d\n", self, (int)r);
+    if (answer_changed(self, &said_visible, (unsigned char)r)) {
+        visprobe_caller("isVisible", self);
+        dprintf(2, "VISPROBE: isVisible self=%p -> %d\n", self, (int)r);
+    }
     return r;
 }
 
 static unsigned long my_occ(id self, SEL cmd)
 {
     unsigned long r = orig_occ ? ((unsigned long (*)(id, SEL))orig_occ)(self, cmd) : 0;
-    visprobe_caller("occlusionState", self);
-    dprintf(2, "VISPROBE: occlusionState self=%p -> %lu\n", self, r);
+    if (answer_changed(self, &said_occlusion, r)) {
+        visprobe_caller("occlusionState", self);
+        dprintf(2, "VISPROBE: occlusionState self=%p -> %lu\n", self, r);
+    }
     return r;
 }
 
@@ -322,8 +346,10 @@ static id my_wwinit(id self, SEL cmd, id delegate)
 static void *my_wwsurface(id self, SEL cmd)
 {
     void *s = orig_wwsurface ? ((void *(*)(id, SEL))orig_wwsurface)(self, cmd) : 0;
-    visprobe_caller("surface", self);
-    dprintf(2, "WLPROBE: surface self=%p -> %p\n", self, s);
+    if (answer_changed(self, &said_surface, (unsigned long)s)) {
+        visprobe_caller("surface", self);
+        dprintf(2, "WLPROBE: surface self=%p -> %p\n", self, s);
+    }
     return s;
 }
 
@@ -466,7 +492,11 @@ static void trh_setlevel(id self, SEL cmd, long l)
 }
 
 static void trh_update(id self, SEL cmd)
-{ show_caller("update", self); ((void (*)(id, SEL))tr_update)(self, cmd); }
+{
+    if (trace_on && answer_changed(self, &said_update, 0))
+        show_caller("update", self);
+    ((void (*)(id, SEL))tr_update)(self, cmd);
+}
 
 static char trh_makefirst(id self, SEL cmd, id r)
 {
@@ -490,28 +520,52 @@ static long trh_setpol(id self, SEL cmd, long p)
 }
 
 static void trh_sendevent(id self, SEL cmd, id e)
-{ show_caller("sendEvent:", self); ((void (*)(id, SEL, id))tr_sendevent)(self, cmd, e); }
+{
+    if (trace_on && answer_changed(self, &said_sendevent, 0))
+        show_caller("sendEvent:", self);
+    ((void (*)(id, SEL, id))tr_sendevent)(self, cmd, e);
+}
 
 static void trh_updwindows(id self, SEL cmd)
-{ show_caller("updateWindows", self); ((void (*)(id, SEL))tr_updwindows)(self, cmd); }
+{
+    if (trace_on && answer_changed(self, &said_updwindows, 0))
+        show_caller("updateWindows", self);
+    ((void (*)(id, SEL))tr_updwindows)(self, cmd);
+}
 
 static void trh_postevent(id self, SEL cmd, id e, char atstart)
-{ show_caller("postEvent:atStart:", self); ((void (*)(id, SEL, id, char))tr_postevent)(self, cmd, e, atstart); }
+{
+    if (trace_on && answer_changed(self, &said_postevent, 0))
+        show_caller("postEvent:atStart:", self);
+    ((void (*)(id, SEL, id, char))tr_postevent)(self, cmd, e, atstart);
+}
 
 static id trh_screens(id self, SEL cmd)
 {
+    static long said_count = -2;
+    static int said_traced;
     id a = ((id (*)(id, SEL))tr_screens)(self, cmd);
     long n = a ? MSG(long, id, SEL)(a, S("count")) : -1;
-    show_caller("+screens", self);
-    dprintf(2, "SHOW-TRACE: screens count=%ld\n", n);
+    if (n != said_count || trace_on != said_traced || probe_every_call()) {
+        said_count = n;
+        said_traced = trace_on;
+        show_caller("+screens", self);
+        dprintf(2, "SHOW-TRACE: screens count=%ld\n", n);
+    }
     return a;
 }
 
 static id trh_mainscreen(id self, SEL cmd)
 {
+    static id said_screen;
+    static int said_traced;
     id a = ((id (*)(id, SEL))tr_mainscreen)(self, cmd);
-    show_caller("+mainScreen", self);
-    dprintf(2, "SHOW-TRACE: mainScreen %p\n", (void *)a);
+    if (a != said_screen || trace_on != said_traced || probe_every_call()) {
+        said_screen = a;
+        said_traced = trace_on;
+        show_caller("+mainScreen", self);
+        dprintf(2, "SHOW-TRACE: mainScreen %p\n", (void *)a);
+    }
     return a;
 }
 
@@ -542,11 +596,17 @@ static void wl_install(Class dispClass)
 
 static id my_curdisp(id self, SEL cmd)
 {
+    static id said_display;
+    static int said_traced;
     id d = orig_curdisp ? ((id (*)(id, SEL))orig_curdisp)(self, cmd) : 0;
     if (d) {
-        dprintf(2, "WLPROBE: currentDisplay class=%s\n", class_getName(object_getClass(d)));
-        if (trace_on)
-            show_caller("currentDisplay", self);
+        if (d != said_display || trace_on != said_traced || probe_every_call()) {
+            said_display = d;
+            said_traced = trace_on;
+            dprintf(2, "WLPROBE: currentDisplay class=%s\n", class_getName(object_getClass(d)));
+            if (trace_on)
+                show_caller("currentDisplay", self);
+        }
         wl_install(object_getClass(d));
     }
     return d;

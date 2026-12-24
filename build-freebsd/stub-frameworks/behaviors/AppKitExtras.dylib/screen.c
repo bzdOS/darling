@@ -15,6 +15,7 @@
  *   screens[0] = 1), NSDeviceSize, NSDeviceResolution 72x72, NSDeviceIsScreen YES;
  *   -[NSWindow backingScaleFactor] is the screen's (1.0). */
 #include "../objc-proto.h"
+#include "probe-print.h"
 extern unsigned char class_addMethod(Class cls, SEL name, IMP imp, const char *types);
 extern unsigned char class_respondsToSelector(Class cls, SEL sel);
 struct mach_header;
@@ -89,10 +90,19 @@ static id screens_cached(id self, SEL cmd)
         cache_n = (int)n;
         r = fresh;
     }
-    /* SCREEN-DUMP: who asks for screens and what this AppKit answers, one line per call.
-     * The CHECK crash at the Chrome framework fired right after two +screens calls that
-     * answered count=1; the caller address names the asker (symbolize against vmmap). */
-    {
+    /* START_APPKIT_SCREEN_DUMP */
+    /* SCREEN-DUMP: what this AppKit answers and who asked, printed when the answer changes (AppKit and the program ask on
+     * every turn of the event loop); the caller address names the asker (symbolize against vmmap). */
+    static long said_n = -1;
+    static Rc said_fr[16];
+    int news = n != said_n;
+    said_n = n;
+    for (i = 0; i < n && i < 16; i++) {
+        if (fr[i].x != said_fr[i].x || fr[i].y != said_fr[i].y || fr[i].w != said_fr[i].w || fr[i].h != said_fr[i].h)
+            news = 1;
+        said_fr[i] = fr[i];
+    }
+    if (news || probe_every_call()) {
         Dl_info_x di;
         const char *img = "?";
         if (dladdr(ra, &di) && di.dli_fname)
@@ -103,6 +113,7 @@ static id screens_cached(id self, SEL cmd)
             dprintf(2, " [%.0f,%.0f %.0fx%.0f]", fr[i].x, fr[i].y, fr[i].w, fr[i].h);
         dprintf(2, "\n");
     }
+    /* END_APPKIT_SCREEN_DUMP */
     return r;
 }
 
