@@ -986,3 +986,6 @@ xnu xnu-emulation-spawn-new-program.patch
 # cocotron-appkit-restored-before-key.patch: a miniaturized window that the compositor showed again meanwhile is said to be
 # restored before it becomes key and main. Checked by appkit-window-notes-probe.
 cocotron cocotron-appkit-restored-before-key.patch
+# darlingserver-fileport-no-trace.patch: a descriptor that travels as a port is received without printing four lines into the
+# journal of the server.
+darlingserver darlingserver-fileport-no-trace.patch

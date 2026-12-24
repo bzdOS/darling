@@ -1,0 +1,85 @@
+--- a/duct-tape/xnu/osfmk/kern/ipc_misc.c
++++ b/duct-tape/xnu/osfmk/kern/ipc_misc.c
+@@ -56,10 +56,8 @@
+ {
+ 	ipc_port_t port;
+ 
+-	printf("FILEPORT-TRACE fileport_alloc enter fg=%p\n", (void *)fg);
+ 	port = ipc_kobject_alloc_port((ipc_kobject_t)fg, IKOT_FILEPORT,
+ 	           IPC_KOBJECT_ALLOC_MAKE_SEND | IPC_KOBJECT_ALLOC_NSREQUEST);
+-	printf("FILEPORT-TRACE fileport_alloc exit fg=%p port=%p\n", (void *)fg, (void *)port);
+ 	return port;
+ }
+ 
+@@ -83,9 +81,7 @@
+ {
+ 	struct fileglob *fg = NULL;
+ 
+-	printf("FILEPORT-TRACE fileport_port_to_fileglob enter port=%p\n", (void *)port);
+ 	if (!IP_VALID(port)) {
+-		printf("FILEPORT-TRACE fileport_port_to_fileglob invalid port\n");
+ 		return NULL;
+ 	}
+ 
+@@ -95,7 +91,6 @@
+ 	}
+ 	ip_unlock(port);
+ 
+-	printf("FILEPORT-TRACE fileport_port_to_fileglob exit port=%p fg=%p\n", (void *)port, (void *)fg);
+ 	return fg;
+ }
+ 
+@@ -116,7 +111,6 @@
+ 	ipc_port_t port = notification->not_header.msgh_remote_port;
+ 	struct fileglob *fg = NULL;
+ 
+-	printf("FILEPORT-TRACE fileport_notify enter msg=%p\n", (void *)msg);
+ 	if (!IP_VALID(port)) {
+ 		panic("Invalid port passed to fileport_notify()\n");
+ 	}
+@@ -144,7 +138,6 @@
+ 		ip_unlock(port);
+ 	}
+ 
+-	printf("FILEPORT-TRACE fileport_notify exit msg=%p fg=%p\n", (void *)msg, (void *)fg);
+ }
+ 
+ /*
+@@ -167,22 +160,18 @@
+ 	ipc_port_t fileport;
+ 	struct fileglob *fg;
+ 
+-	printf("FILEPORT-TRACE fileport_invoke enter task=%p\n", (void *)task);
+ 	kr = ipc_object_copyin(task->itk_space, name,
+ 	    MACH_MSG_TYPE_COPY_SEND, (ipc_object_t *)&fileport, 0, NULL,
+ 	    IPC_OBJECT_COPYIN_FLAGS_ALLOW_IMMOVABLE_SEND);
+ 	if (kr != KERN_SUCCESS) {
+-		printf("FILEPORT-TRACE fileport_invoke copyin error kr=%d\n", kr);
+ 		return kr;
+ 	}
+ 
+ 	if ((fg = fileport_port_to_fileglob(fileport)) != NULL) {
+ 		*rval = (*action)(name, fg, arg);
+ 	} else {
+-		printf("FILEPORT-TRACE fileport_invoke no fileglob for port\n");
+ 		kr = KERN_FAILURE;
+ 	}
+-	printf("FILEPORT-TRACE fileport_invoke exit kr=%d\n", kr);
+ 	ipc_port_release_send(fileport);
+ 	return kr;
+ }
+@@ -215,7 +204,6 @@
+ 	uint_t i;
+ 	int rval;
+ 
+-	printf("FILEPORT-TRACE fileport_walk enter task=%p\n", (void *)task);
+ 
+ 	/*
+ 	 * mach_port_names returns the 'name' and 'types' in copied-in
+@@ -247,6 +235,5 @@
+ 	}
+ 	vm_deallocate(ipc_kernel_map,
+ 	    (vm_address_t)names, ncnt * sizeof(*names));
+-	printf("FILEPORT-TRACE fileport_walk exit\n");
+ 	return KERN_SUCCESS;
+ }
