@@ -858,3 +858,5 @@ libxpc libxpc-stub-notice-stderr.patch
 # corefoundation-cfsocket-flush.patch: a CFSocket log message kept the flush of standard output it needed before
 # it moved to standard error. Applies after every earlier corefoundation patch.
 corefoundation corefoundation-cfsocket-flush.patch
+# xnu-emulation-unix-address-echo.patch: a unix socket address comes back as bound, not expanded through the guest root's links.
+xnu xnu-emulation-unix-address-echo.patch

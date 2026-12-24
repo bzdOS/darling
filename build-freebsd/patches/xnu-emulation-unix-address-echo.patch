@@ -1,0 +1,167 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/linux_premigration/vchroot_expand.h b/darling/src/libsystem_kernel/emulation/include/linux_premigration/vchroot_expand.h
+index 49dd7d5..cf0fff0 100644
+--- a/darling/src/libsystem_kernel/emulation/include/linux_premigration/vchroot_expand.h
++++ b/darling/src/libsystem_kernel/emulation/include/linux_premigration/vchroot_expand.h
+@@ -27,6 +27,11 @@ int vchroot_expand(struct vchroot_expand_args* args);
+ // Copy a guest's path into args->path and expand it. Negative Linux errno, like vchroot_expand().
+ int vchroot_expand_path(struct vchroot_expand_args* args, const char* path);
+ int vchroot_unexpand(struct vchroot_unexpand_args* args);
++// sun_path of XNU and of the BSD hosts
++#define VCHROOT_SOCKET_PATH_MAX 104
++// For a unix socket address: args->path, vchroot_expand()'s answer for `given`, becomes `given` itself under the root
++// when the host finds the same directory entry by that name; otherwise it stays.
++void vchroot_socket_name(struct vchroot_expand_args* args, const char* given);
+ int vchroot_fdpath(struct vchroot_fdpath_args* args);
+ 
+ #endif // _VCHROOT_EXPAND_H
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/vchroot_userspace.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/vchroot_userspace.c
+index ece13d7..8d36377 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/vchroot_userspace.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/vchroot_userspace.c
+@@ -543,6 +543,12 @@ int vchroot_fdpath(struct vchroot_fdpath_args* args)
+ 
+ int vchroot_unexpand(struct vchroot_unexpand_args* args)
+ {
++#ifndef TEST
++	// a socket address may arrive before the process has expanded any path of its own
++	if (prefix_path_len == -1)
++		init_vchroot_path();
++#endif
++
+ 	if (memcmp(args->path, prefix_path, prefix_path_len) == 0)
+ 	{
+ 		int bytes = strlen(args->path + prefix_path_len) + 1;
+@@ -561,6 +567,59 @@ int vchroot_unexpand(struct vchroot_unexpand_args* args)
+ 	return 0;
+ }
+ 
++/* START_VCHROOT_SOCKET_NAME */
++// stat(2) of the directory that holds the last name of `path`; returns that name, NULL if there is no such directory
++static const char* stat_holder(char* path, stat_t* st)
++{
++	char* name = path + strlen(path);
++	const char* holder = path;
++
++	while (name > path && name[-1] != '/')
++		name--;
++	if (name == path)
++		holder = ".";
++	else if (name == path + 1)
++		holder = "/";
++	else
++		name[-1] = '\0';
++
++	// fstatat64 goes first: i386's plain stat fills an older structure than linux_stat
++#if defined(__NR_fstatat64)
++	int status = LINUX_SYSCALL(__NR_fstatat64, LINUX_AT_FDCWD, holder, st, 0);
++#elif defined(__NR_stat)
++	int status = LINUX_SYSCALL(__NR_stat, holder, st);
++#else
++	int status = LINUX_SYSCALL(__NR_newfstatat, LINUX_AT_FDCWD, holder, st, 0);
++#endif
++
++	if (holder == path)
++		name[-1] = '/';
++	return (status == 0) ? name : NULL;
++}
++
++// The host stores a unix address as it gets it and hands it back, so it should read as the guest wrote it. A relative
++// link of the root such as /tmp leads the host where it leads the guest; an absolute link, `..` above the root and the
++// way out through EXIT_PATH do not, and there only the expanded path names the file.
++void vchroot_socket_name(struct vchroot_expand_args* args, const char* given)
++{
++	char literal[VCHROOT_SOCKET_PATH_MAX + 1];
++	const unsigned int root = (given[0] == '/') ? prefix_path_len : 0;
++	stat_t literal_st, expanded_st;
++
++	if (root + strlen(given) > VCHROOT_SOCKET_PATH_MAX)
++		return;
++	memcpy(literal, prefix_path, root);
++	strcpy(literal + root, given);
++
++	const char* literal_name = stat_holder(literal, &literal_st);
++	const char* expanded_name = stat_holder(args->path, &expanded_st);
++
++	if (literal_name != NULL && expanded_name != NULL && strcmp(literal_name, expanded_name) == 0
++		&& literal_st.st_dev == expanded_st.st_dev && literal_st.st_ino == expanded_st.st_ino)
++		strcpy(args->path, literal);
++}
++/* END_VCHROOT_SOCKET_NAME */
++
+ #ifdef TEST
+ int main(int argc, const char** argv)
+ {
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/network/duct.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/network/duct.c
+index a688cc1..162ce96 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/network/duct.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/network/duct.c
+@@ -20,6 +20,7 @@ unsigned long sockaddr_fixup_size_from_bsd(const void* bsd_sockaddr, int bsd_soc
+ int sockaddr_fixup_from_bsd(struct sockaddr_fixup* out, const void* bsd_sockaddr, int bsd_sockaddr_len) {
+ 	const struct sockaddr_fixup* in = bsd_sockaddr;
+ 	struct vchroot_expand_args vc;
++	char given[SOCK_MAXADDRLEN];
+ 	int ret, path_len;
+ 
+ 	// XNU getsockaddr: an address is at least its two header bytes and at most SOCK_MAXADDRLEN
+@@ -45,13 +46,17 @@ int sockaddr_fixup_from_bsd(struct sockaddr_fixup* out, const void* bsd_sockaddr
+ 	out->linux_family = LINUX_PF_LOCAL;
+ 	vc.flags = VCHROOT_FOLLOW;
+ 	vc.dfd = get_perthread_wd();
+-	memcpy(vc.path, (const char*)bsd_sockaddr + 2, path_len);
+-	vc.path[path_len] = '\0';
++	// our own copy: the name is read twice and the guest may be rewriting its buffer
++	memcpy(given, (const char*)bsd_sockaddr + 2, path_len);
++	given[path_len] = '\0';
++	strcpy(vc.path, given);
+ 
+ 	ret = vchroot_expand(&vc);
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
++	vchroot_socket_name(&vc, given);
++
+ 	// a path cut short would quietly name another file; what the host cannot hold the loader refuses
+ 	if (strlen(vc.path) >= sizeof(out->sun_path))
+ 		return -ENAMETOOLONG;
+@@ -60,6 +65,7 @@ int sockaddr_fixup_from_bsd(struct sockaddr_fixup* out, const void* bsd_sockaddr
+ }
+ /* END_SOCKADDR_FROM_BSD */
+ 
++/* START_SOCKADDR_FROM_LINUX */
+ int sockaddr_fixup_from_linux(struct sockaddr_fixup* out, const void* linux_sockaddr, int linux_sockaddr_len) {
+ 	int ret = linux_sockaddr_len;
+ 
+@@ -68,15 +74,18 @@ int sockaddr_fixup_from_linux(struct sockaddr_fixup* out, const void* linux_sock
+ 	out->bsd_family = sfamily_linux_to_bsd(out->linux_family);
+ 
+ 	if (out->bsd_family == PF_LOCAL) {
+-		struct vchroot_unexpand_args vc;
+-		strcpy(vc.path, out->sun_path);
++		// a relative name stays as its owner bound it: only a path from the host's root has a guest spelling
++		if (out->sun_path[0] == '/') {
++			struct vchroot_unexpand_args vc;
++			strcpy(vc.path, out->sun_path);
+ 
+-		ret = vchroot_unexpand(&vc);
+-		if (ret < 0)
+-			return errno_linux_to_bsd(ret);
++			ret = vchroot_unexpand(&vc);
++			if (ret < 0)
++				return errno_linux_to_bsd(ret);
+ 
+-		strncpy(out->sun_path, vc.path, sizeof(out->sun_path) - 1);
+-		out->sun_path[sizeof(out->sun_path) - 1] = '\0';
++			strncpy(out->sun_path, vc.path, sizeof(out->sun_path) - 1);
++			out->sun_path[sizeof(out->sun_path) - 1] = '\0';
++		}
+ 		ret = sizeof(*out) - sizeof(out->sun_path) + strlen(out->sun_path) + 1;
+ 	}
+ 
+@@ -86,6 +95,7 @@ int sockaddr_fixup_from_linux(struct sockaddr_fixup* out, const void* linux_sock
+ 
+ 	return ret;
+ }
++/* END_SOCKADDR_FROM_LINUX */
+ 
+ /* START_SOCKADDR_COPYOUT */
+ // XNU copyout_sa: write no more than the caller's buffer holds and report the full length.
