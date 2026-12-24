@@ -1,0 +1,70 @@
+diff --git a/src/linux/signal.c b/src/linux/signal.c
+index cdd275f..2449c3b 100644
+--- a/src/linux/signal.c
++++ b/src/linux/signal.c
+@@ -239,10 +239,13 @@ evfilt_signal_knote_delete(struct filter *filt, struct knote *kn)
+     if (kn->kdata.kn_signalfd == -1)
+         return (0);
+ 
+-    if (epoll_ctl(filter_epfd(filt), EPOLL_CTL_DEL, sigfd, NULL) < 0) {
++    /* START_SIGNAL_UNREGISTER */
++    // a disabled knote of the host queue is not registered any more
++    if (!(kn->kev.flags & EV_DISABLE) && epoll_ctl(filter_epfd(filt), EPOLL_CTL_DEL, sigfd, NULL) < 0) {
+         dbg_perror("epoll_ctl(2)");
+         return (-1);
+     }
++    /* END_SIGNAL_UNREGISTER */
+ 
+     if (__close_for_kqueue(sigfd) < 0) {
+         dbg_perror("close(2)");
+diff --git a/src/linux/user.c b/src/linux/user.c
+index def43d6..225e609 100644
+--- a/src/linux/user.c
++++ b/src/linux/user.c
+@@ -198,6 +198,12 @@ linux_evfilt_user_knote_modify(struct filter *filt UNUSED, struct knote *kn,
+ int
+ linux_evfilt_user_knote_delete(struct filter *filt, struct knote *kn)
+ {
++    /* START_USER_DELETE_DISABLED */
++    // disable removes the eventfd: a disabled knote has nothing left to take out
++    if (kn->kdata.kn_eventfd < 0)
++        return (0);
++    /* END_USER_DELETE_DISABLED */
++
+     if (epoll_ctl(filter_epfd(filt), EPOLL_CTL_DEL, 
+                 kn->kdata.kn_eventfd, NULL) < 0) {
+         dbg_perror("epoll_ctl(2)");
+diff --git a/src/linux/read.c b/src/linux/read.c
+index 5789c49..d502487 100644
+--- a/src/linux/read.c
++++ b/src/linux/read.c
+@@ -255,10 +255,13 @@ evfilt_read_knote_delete(struct filter *filt, struct knote *kn)
+     }
+ 
+     if ((kn->kn_flags & KNFL_REGULAR_FILE) && (kn->kdata.kn_eventfd != -1)) {
+-        if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_DEL, kn->kdata.kn_eventfd, NULL) < 0) {
++        /* START_READ_FILE_DELETE */
++        // copyout takes the eventfd out at the end of the file: ENOENT is that
++        if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_DEL, kn->kdata.kn_eventfd, NULL) < 0 && errno != ENOENT) {
+             dbg_perror("epoll_ctl(2)");
+             return (-1);
+         }
++        /* END_READ_FILE_DELETE */
+         (void) __close_for_kqueue(kn->kdata.kn_eventfd);
+         kn->kdata.kn_eventfd = -1;
+     } else {
+@@ -301,10 +304,13 @@ int
+ evfilt_read_knote_disable(struct filter *filt, struct knote *kn)
+ {
+     if (kn->kn_flags & KNFL_REGULAR_FILE) {
+-        if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_DEL, kn->kdata.kn_eventfd, NULL) < 0) {
++        /* START_READ_FILE_DISABLE */
++        // copyout takes the eventfd out at the end of the file: ENOENT is that
++        if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_DEL, kn->kdata.kn_eventfd, NULL) < 0 && errno != ENOENT) {
+             dbg_perror("epoll_ctl(2)");
+             return (-1);
+         }
++        /* END_READ_FILE_DISABLE */
+         return (0);
+     } else {
+         if (epoll_ctl(kn->kn_epollfd, EPOLL_CTL_DEL, kn->kdata.kn_dupfd, NULL) < 0) {
