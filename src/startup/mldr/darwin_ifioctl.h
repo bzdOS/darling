@@ -20,6 +20,7 @@
 #include <net/if_var.h>
 #include <netinet/in.h>
 #include <netinet6/in6_var.h>
+#include "darwin_media.h"
 #include "guest_copy.h"
 
 /* START_DARWIN_IN6_LAYOUT
@@ -110,6 +111,94 @@ dif_in6_ifstat(long fd, uint32_t cmd, void *guest)
     return mldr_copyout(guest, &req, sizeof(req)) == 0 ? 0 : -EFAULT;
 }
 
+/* START_DIF_IFMEDIA
+ * Darwin's struct ifmediareq is packed to 4 bytes, so it is 44 bytes long where the host's is 48, and the size
+ * is a part of the command number: the host knows neither SIOCGIFMEDIA nor SIOCGIFXMEDIA of Darwin.
+ *
+ * The answer is the one of XNU and its network family: an interface without media is EOPNOTSUPP; count 0 asks
+ * for the number of words; a list shorter than that is filled and is not an error, and count comes back as the
+ * number of words written; ifm_mask is not touched. SIOCGIFMEDIA shows an extended subtype as IFM_OTHER.
+ * The host is always asked with room for the whole list, because it returns nothing but E2BIG otherwise.
+ */
+#pragma pack(push, 4)
+struct darwin_ifmediareq {
+    char     ifm_name[IFNAMSIZ];
+    int32_t  ifm_current;
+    int32_t  ifm_mask;
+    int32_t  ifm_status;
+    int32_t  ifm_active;
+    int32_t  ifm_count;
+    uint64_t ifm_ulist;
+};
+#pragma pack(pop)
+
+_Static_assert(sizeof(struct darwin_ifmediareq) == 44, "Darwin's struct ifmediareq is 44 bytes");
+
+#define DARWIN_SIOCGIFMEDIA  _IOWR('i', 56, struct darwin_ifmediareq)
+#define DARWIN_SIOCGIFXMEDIA _IOWR('i', 72, struct darwin_ifmediareq)
+#define DIF_MEDIA_LIST_MAX   256
+
+static int32_t
+dif_media_word(int32_t host, int extended)
+{
+    int32_t word = darwin_media_word(host);
+    return extended ? word : darwin_media_compat(word);
+}
+
+/* purpose: how a host driver answers a command it does not have. */
+static int
+dif_media_refused(long r)
+{
+    return r == -EINVAL || r == -ENOTTY || r == -EOPNOTSUPP;
+}
+
+static long
+dif_ifmedia(long fd, int extended, void *guest)
+{
+    struct darwin_ifmediareq req;
+    struct ifmediareq host = { 0 };
+    int32_t list[DIF_MEDIA_LIST_MAX];
+    long r;
+
+    if (mldr_copyin(&req, guest, sizeof(req)) != 0)
+        return -EFAULT;
+    memcpy(host.ifm_name, req.ifm_name, sizeof(host.ifm_name));
+    if (req.ifm_count > 0) {
+        host.ifm_count = DIF_MEDIA_LIST_MAX;
+        host.ifm_ulist = list;
+    }
+    r = freebsd_raw_syscall(SYS_ioctl, fd, (long)SIOCGIFXMEDIA, (long)&host, 0, 0, 0);
+    if (dif_media_refused(r)) /* a driver may know the older command only */
+        r = freebsd_raw_syscall(SYS_ioctl, fd, (long)SIOCGIFMEDIA, (long)&host, 0, 0, 0);
+    if (dif_media_refused(r))
+        return -EOPNOTSUPP;
+    if (r < 0)
+        return r;
+    if (req.ifm_count < 0)
+        return -EINVAL;
+
+    if (req.ifm_count > 0) {
+        int32_t count = req.ifm_count < host.ifm_count ? req.ifm_count : host.ifm_count;
+
+        for (int32_t i = 0; i < count; i++)
+            list[i] = dif_media_word(list[i], extended);
+        if (req.ifm_ulist != 0) {
+            if (mldr_copyout((void *)(uintptr_t)req.ifm_ulist, list, (size_t)count * sizeof(list[0])) != 0)
+                return -EFAULT;
+        } else if (count < host.ifm_count) {
+            return -E2BIG;
+        }
+        req.ifm_count = count;
+    } else {
+        req.ifm_count = host.ifm_count;
+    }
+    req.ifm_current = dif_media_word(host.ifm_current, extended);
+    req.ifm_active = dif_media_word(host.ifm_active, extended);
+    req.ifm_status = host.ifm_status & (IFM_AVALID | IFM_ACTIVE);
+    return mldr_copyout(guest, &req, sizeof(req)) == 0 ? 0 : -EFAULT;
+}
+/* END_DIF_IFMEDIA */
+
 /* START_MLDR_DARWIN_IF_IOCTL
  * input:    a guest ioctl; cmd is the low 32 bits of the request, as the host kernel takes it.
  * output:   1 with *result when the command is answered here, 0 to pass it to the host unchanged.
@@ -127,6 +216,10 @@ mldr_darwin_if_ioctl(long fd, uint32_t cmd, long arg, long *result)
         return 1;
     case (uint32_t)SIOCGIFSTAT_IN6:
         *result = dif_in6_ifstat(fd, cmd, (void *)arg);
+        return 1;
+    case (uint32_t)DARWIN_SIOCGIFMEDIA:
+    case (uint32_t)DARWIN_SIOCGIFXMEDIA:
+        *result = dif_ifmedia(fd, cmd == (uint32_t)DARWIN_SIOCGIFXMEDIA, (void *)arg);
         return 1;
     /* Darwin's command -> what the host does under the same number. Nothing on the host answers the Darwin one. */
     case (uint32_t)_IOWR('i', 38, struct ifreq):  /* SIOCAUTOADDR     -> SIOCGIFMAC */
