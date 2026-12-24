@@ -2524,95 +2524,83 @@ translate_native_stat_to_linux(const struct stat *nst, struct linux_stat *out)
  * mldr_patch_linux_raw_syscalls further down. */
 #define MLDR_PATCH_PAGE_SIZE 4096u
 
-/* ── timerfd registry ──────────────────────────────────────────────────────── */
+/* ── timerfd ───────────────────────────────────────────────────────────────── */
 
 /*
  * A Linux timerfd is a file descriptor that becomes readable when the timer
- * fires and yields a u64 expiration count when read. FreeBSD's equivalent
+ * fires. Linux implements it as its own object; the closest FreeBSD object for
  * timer is EVFILT_TIMER, which lives inside a kqueue and is not a readable
  * descriptor at all, so the two halves have to be bridged: timerfd_create
  * hands back a kqueue fd (pollable, and nestable inside the outer kqueue our
- * epoll shim uses), while read() on that fd has to be recognised and answered
- * with the expiration count rather than passed to the kernel, which would
- * fail on a kqueue fd.
+ * epoll shim uses), while read() on that fd has to be answered with the
+ * expiration count from the timer.
  *
- * Recognising it needs this table — an fd carries no marker saying it came
- * from timerfd_create. Fixed-size and lock-free: it is written from the
- * syscall dispatch path, which runs inside the SIGILL handler.
- *
- * The clockid the guest asked for is stored with the fd: Linux timerfd_settime
- * with TFD_TIMER_ABSTIME takes the deadline as an absolute time on that clock,
- * so converting it to a relative EVFILT_TIMER delay must subtract "now" read on
- * the same clock. EVFILT_TIMER itself runs on the monotonic clock, so a
- * CLOCK_REALTIME timerfd still cannot observe wall-clock steps — only the
- * ABSTIME conversion is made clock-correct here.
+ * The clockid the guest asked for is kept with the descriptor: Linux
+ * timerfd_settime with TFD_TIMER_ABSTIME takes the deadline as an absolute
+ * time on that clock, so converting it to a relative EVFILT_TIMER delay must
+ * subtract "now" read on the same clock. EVFILT_TIMER itself runs on the
+ * monotonic clock, so a CLOCK_REALTIME timerfd still cannot observe wall-clock
+ * steps — only the ABSTIME conversion is made clock-correct here.
  */
-#define MLDR_MAX_TIMERFDS 32
-static struct {
-    int fd;
-    int clockid; /* FreeBSD clock id (CLOCK_REALTIME / CLOCK_MONOTONIC / ...) */
-} _mldr_timerfds[MLDR_MAX_TIMERFDS];
-static int _mldr_timerfd_count;
 
-/*
- * purpose:  Test whether an fd was handed out by the timerfd_create shim.
- * input:    fd — descriptor to test.
- * output:   true if this is one of ours.
- * sideEffects: none.
+/* START_TIMERFD_MARK
+ * What makes a kqueue a timerfd is written into the kqueue itself, as two EVFILT_USER knotes nobody triggers: one
+ * says that it is a timerfd, the other which clock it was created with. The kernel then keeps the mark exactly as
+ * long as a descriptor means that kqueue (dup, SCM_RIGHTS, up to the last close), so there is no table to size, to
+ * lock against other threads from the SIGILL handler, or to leave stale when a descriptor number is reused after
+ * close, fork or exec.
  */
+#define MLDR_TIMERFD_MARK ((uintptr_t)0x7466640000000000ULL)
+/* the clock knote of FreeBSD clock id c is MLDR_TIMERFD_MARK + 1 + c */
+
+/* A change with no flags only looks the knote up: it fails on anything that is not a kqueue holding it. */
+static bool
+mldr_timerfd_has(int fd, uintptr_t ident)
+{
+    struct kevent kev;
+
+    EV_SET(&kev, ident, EVFILT_USER, 0, 0, 0, NULL);
+    return freebsd_raw_syscall(SYS_kevent, fd, (long)&kev, 1, 0, 0, 0) == 0;
+}
+
 static bool
 mldr_is_timerfd(int fd)
 {
-    for (int i = 0; i < _mldr_timerfd_count; i++) {
-        if (_mldr_timerfds[i].fd == fd)
-            return true;
-    }
-    return false;
+    return mldr_timerfd_has(fd, MLDR_TIMERFD_MARK);
 }
 
-/*
- * purpose:  Return the FreeBSD clock id recorded for a timerfd, so ABSTIME
- *           deadlines are converted against the same clock the guest armed.
- * input:    fd — a registered timerfd.
- * output:   the stored clock id, or CLOCK_MONOTONIC if the fd is unknown.
- * sideEffects: none.
- */
+/* The FreeBSD clock id a timerfd was created with. */
 static int
 mldr_timerfd_clockid(int fd)
 {
-    for (int i = 0; i < _mldr_timerfd_count; i++) {
-        if (_mldr_timerfds[i].fd == fd)
-            return _mldr_timerfds[i].clockid;
+    for (size_t i = 0; i < sizeof(mldr_xlate_clockid) / sizeof(mldr_xlate_clockid[0]); i++) {
+        int clockid = (int)mldr_xlate_dst_value(&mldr_xlate_clockid[i]);
+
+        if (mldr_timerfd_has(fd, MLDR_TIMERFD_MARK + 1 + (uintptr_t)clockid))
+            return clockid;
     }
     return CLOCK_MONOTONIC;
 }
 
-/*
- * purpose:  Record / forget an fd as a timerfd.
- * input:    fd; clockid — FreeBSD clock id the guest requested (meaningful when
- *           add is true); add — true to record, false to forget (on close).
- * output:   none.
- * sideEffects: mutates the registry.
- */
-static void
-mldr_timerfd_track(int fd, int clockid, bool add)
+/* Returns the new descriptor or -errno; a full descriptor table is EMFILE, as on Linux. */
+static long
+mldr_timerfd_open(int clockid, unsigned int kqueue_flags)
 {
-    if (add) {
-        if (!mldr_is_timerfd(fd) && _mldr_timerfd_count < MLDR_MAX_TIMERFDS) {
-            _mldr_timerfds[_mldr_timerfd_count].fd = fd;
-            _mldr_timerfds[_mldr_timerfd_count].clockid = clockid;
-            _mldr_timerfd_count++;
-        }
-        return;
-    }
+    struct kevent kev[2];
+    long fd = freebsd_raw_syscall(SYS_kqueuex, kqueue_flags, 0, 0, 0, 0, 0);
 
-    for (int i = 0; i < _mldr_timerfd_count; i++) {
-        if (_mldr_timerfds[i].fd == fd) {
-            _mldr_timerfds[i] = _mldr_timerfds[--_mldr_timerfd_count];
-            return;
-        }
+    if (fd < 0)
+        return fd;
+    EV_SET(&kev[0], MLDR_TIMERFD_MARK, EVFILT_USER, EV_ADD, 0, 0, NULL);
+    EV_SET(&kev[1], MLDR_TIMERFD_MARK + 1 + (uintptr_t)clockid, EVFILT_USER, EV_ADD, 0, 0, NULL);
+    long r = freebsd_raw_syscall(SYS_kevent, fd, (long)kev, 2, 0, 0, 0);
+    if (r < 0) {
+        freebsd_raw_syscall(SYS_close, fd, 0, 0, 0, 0, 0);
+        return r;
     }
+    return fd;
 }
+/* END_TIMERFD_MARK */
 
 /*
  * purpose:  Answer a read(2) on a timerfd with the u64 expiration count Linux
@@ -3781,12 +3769,16 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
     switch (linux_nr) {
 
     case LINUX_SYS_read:
-        /* A timerfd is a kqueue fd here (see timerfd_create), and read(2) on
-         * a kqueue fails — so reads of one have to be answered from the
-         * timer itself rather than passed to the kernel. */
-        if (mldr_is_timerfd((int)a1))
-            return mldr_timerfd_read((int)a1, (void *)a2, (size_t)a3);
-        return freebsd_raw_syscall(SYS_read, a1, a2, a3, 0, 0, 0);
+        /* START_TIMERFD_READ
+         * A timerfd is a kqueue fd here (see timerfd_create), and the kernel answers read(2) on a kqueue with
+         * EOPNOTSUPP: only then is the descriptor asked whether it is one, so ordinary reads cost nothing extra. */
+        {
+            long r = freebsd_raw_syscall(SYS_read, a1, a2, a3, 0, 0, 0);
+            if (r == -EOPNOTSUPP && mldr_is_timerfd((int)a1))
+                return mldr_timerfd_read((int)a1, (void *)a2, (size_t)a3);
+            return r;
+        }
+        /* END_TIMERFD_READ */
     case LINUX_SYS_write:
         return freebsd_raw_syscall(SYS_write, a1, a2, a3, 0, 0, 0);
     case LINUX_SYS_open:
@@ -3798,9 +3790,6 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
                                    mldr_open_flags_linux_to_freebsd(a2),
                                    a3, 0, 0, 0);
     case LINUX_SYS_close:
-        /* Drop any timerfd registration first: fd numbers get reused, and a
-         * stale entry would make an unrelated later fd behave as one. */
-        mldr_timerfd_track((int)a1, 0, false);
         return freebsd_raw_syscall(SYS_close, a1, 0, 0, 0, 0, 0);
     /* START_LINUX_CLOSE_RANGE */
     case LINUX_SYS_close_range:
@@ -4544,7 +4533,7 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          * kernel cannot serve a read from a kqueue.
          *
          * The clockid is translated to the host id (same helper as
-         * clock_gettime above) and recorded with the fd, so
+         * clock_gettime above) and kept with the descriptor, so
          * TFD_TIMER_ABSTIME converts the deadline against the clock the guest
          * actually asked for — Linux 4..7 stored raw would name FreeBSD's
          * CLOCK_MONOTONIC/CLOCK_UPTIME/... instead. EVFILT_TIMER itself runs
@@ -4553,13 +4542,12 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          * clock-correct.
          */
         {
+            /* TFD_NONBLOCK needs nothing: a read here never blocks. */
+            enum { LINUX_TFD_NONBLOCK = 04000, LINUX_TFD_CLOEXEC = 02000000 };
             long clockid = mldr_clockid_linux_to_freebsd(a1);
-            if (clockid < 0)
+            if (clockid < 0 || (a2 & ~(long)(LINUX_TFD_NONBLOCK | LINUX_TFD_CLOEXEC)) != 0)
                 return -EINVAL; /* no counterpart — Linux also rejects these */
-            long fd = freebsd_raw_syscall(SYS_kqueue, 0, 0, 0, 0, 0, 0);
-            if (fd >= 0)
-                mldr_timerfd_track((int)fd, (int)clockid, true);
-            return fd;
+            return mldr_timerfd_open((int)clockid, (a2 & LINUX_TFD_CLOEXEC) != 0 ? KQUEUE_CLOEXEC : 0);
         }
     case LINUX_SYS_timerfd_settime: {
         enum { LINUX_TFD_TIMER_ABSTIME = 1 };
@@ -4592,8 +4580,8 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             long r = freebsd_raw_syscall(SYS_kevent, fd, (long)&kev, 1,
                                          0, 0, 0);
             /* Disarming a timer that was never armed is a no-op, not an
-             * error — same reasoning as EPOLL_CTL_DEL above. */
-            return (r < 0) ? 0 : 0;
+             * error. */
+            return r == -ENOENT ? 0 : r;
         }
 
         int64_t first_ns = (int64_t)nv->it_value.tv_sec * 1000000000LL
