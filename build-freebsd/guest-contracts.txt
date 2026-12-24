@@ -132,3 +132,4 @@ guest-handler-stack-probe 90
 interrupt-jump-probe 60
 pset-members-probe 120
 waitable-event-probe 60
+open-flags-probe 60

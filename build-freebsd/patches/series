@@ -974,3 +974,6 @@ cocotron cocotron-appkit-event-monitors.patch
 # cocotron-appkit-own-window-activation.patch: makeKey asks the compositor for the focus through xdg_activation_v1 when
 # another window of the application has it. Checked by own-window-activation-probe.
 cocotron cocotron-appkit-own-window-activation.patch
+# xnu-open-flags.patch: open(2) flags cross to the host as they are: sync, locks, NOFOLLOW_ANY, and O_SYMLINK of a
+# link. Checked by open-flags-probe.
+xnu xnu-open-flags.patch

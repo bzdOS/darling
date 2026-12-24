@@ -1336,6 +1336,19 @@ mldr_open_flags_linux_to_freebsd(long linux_flags)
     /* END_OPEN_FLAG_XLATE */
 }
 
+/* openat(2) with the guest's flag word. The host answers EMLINK when O_NOFOLLOW meets a symbolic link;
+ * Linux and XNU call that ELOOP. */
+static long
+mldr_openat(long dirfd, long path, long linux_flags, long mode)
+{
+    long flags = mldr_open_flags_linux_to_freebsd(linux_flags);
+    long ret = freebsd_raw_syscall(SYS_openat, dirfd, path, flags, mode, 0, 0);
+
+    if (ret == -EMLINK && (flags & O_NOFOLLOW) != 0)
+        return -ELOOP;
+    return ret;
+}
+
 /*
  * purpose:  Translate a Linux clockid(2) value to the FreeBSD clock id of the
  *           same semantics. Checked against the host header
@@ -3845,9 +3858,7 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          * take the same flag word. Any guest open() asking for O_CREAT got
          * O_ASYNC instead and failed with ENOENT, and one asking for O_APPEND
          * got O_TRUNC — losing the contents of a file it meant to extend. */
-        return freebsd_raw_syscall(SYS_open, a1,
-                                   mldr_open_flags_linux_to_freebsd(a2),
-                                   a3, 0, 0, 0);
+        return mldr_openat(AT_FDCWD, a1, a2, a3);
     case LINUX_SYS_close:
         return freebsd_raw_syscall(SYS_close, a1, 0, 0, 0, 0, 0);
     /* START_LINUX_CLOSE_RANGE */
@@ -3957,8 +3968,7 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          * coincides between the two OSes and access-mode bits (RDONLY/
          * WRONLY/RDWR) are identical; the rest of the flag bits are NOT
          * (see LINUX_O_* above) and must be translated explicitly. */
-        long freebsd_oflags = mldr_open_flags_linux_to_freebsd(a3);
-        return freebsd_raw_syscall(SYS_openat, a1, a2, freebsd_oflags, a4, 0, 0);
+        return mldr_openat(a1, a2, a3, a4);
     }
     case LINUX_SYS_mmap: {
         /* Linux mmap(addr,len,prot,flags,fd,off) — same arg layout as
@@ -4331,10 +4341,14 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
     case LINUX_SYS_epoll_create1:
         /* FreeBSD has no epoll — kqueue is the native readiness-notification
          * primitive, and the epoll fd is a kqueue fd throughout (see
-         * epoll_ctl and epoll_wait below). epoll_create's size hint and
-         * epoll_create1's flags are both dropped: kqueue sizes itself, and
-         * the only defined flag, EPOLL_CLOEXEC, has no kqueue equivalent to
-         * set at creation. */
+         * epoll_ctl and epoll_wait below). epoll_create's size hint is
+         * dropped, kqueue sizes itself; EPOLL_CLOEXEC (0x80000) is the only
+         * flag epoll_create1 has. */
+        if (linux_nr == LINUX_SYS_epoll_create1) {
+            if ((a1 & ~0x80000L) != 0)
+                return -EINVAL;
+            return freebsd_raw_syscall(SYS_kqueuex, a1 != 0 ? KQUEUE_CLOEXEC : 0, 0, 0, 0, 0, 0);
+        }
         return freebsd_raw_syscall(SYS_kqueue, 0, 0, 0, 0, 0, 0);
     case LINUX_SYS_epoll_ctl: {
         /* Translate onto the kqueue fd LINUX_SYS_epoll_create1 handed back
@@ -5557,8 +5571,14 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         return freebsd_raw_syscall(SYS_fchdir, a1, 0, 0, 0, 0, 0);
     case LINUX_SYS_chmod:
         return freebsd_raw_syscall(SYS_chmod, a1, a2, 0, 0, 0, 0);
-    case LINUX_SYS_fchmod:
-        return freebsd_raw_syscall(SYS_fchmod, a1, a2, 0, 0, 0, 0);
+    case LINUX_SYS_fchmod: {
+        /* A descriptor of a symbolic link is an O_PATH one here and fchmod(2) refuses it with EBADF; XNU
+         * changes the link itself. A descriptor that is not open gets EBADF from both calls. */
+        long ret = freebsd_raw_syscall(SYS_fchmod, a1, a2, 0, 0, 0, 0);
+        if (ret == -EBADF)
+            ret = freebsd_raw_syscall(SYS_fchmodat, a1, (long)"", a2, AT_EMPTY_PATH, 0, 0);
+        return ret;
+    }
     case LINUX_SYS_chown:
         return freebsd_raw_syscall(SYS_chown, a1, a2, a3, 0, 0, 0);
     case LINUX_SYS_fchown:

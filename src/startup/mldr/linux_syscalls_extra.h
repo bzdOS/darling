@@ -779,7 +779,11 @@ linux_utimensat(long dfd, long path, const struct timespec *uts, long flags)
     if (path == 0) {
         if (flags != 0)
             return -EINVAL;
-        return freebsd_raw_syscall(SYS_futimens, dfd, times, 0, 0, 0, 0);
+        long ret = freebsd_raw_syscall(SYS_futimens, dfd, times, 0, 0, 0, 0);
+        /* an O_PATH descriptor (a symbolic link's), as in fchmod */
+        if (ret == -EBADF)
+            ret = freebsd_raw_syscall(SYS_utimensat, dfd, (long)"", times, AT_EMPTY_PATH, 0, 0);
+        return ret;
     }
     return freebsd_raw_syscall(SYS_utimensat, dfd, path, times,
                                (flags & 0x100) ? AT_SYMLINK_NOFOLLOW : 0, 0, 0);
