@@ -1,6 +1,7 @@
 #!/bin/sh
 # build-all.sh — one-shot rebuild + smoke for the entire darlinsg-FreeBSD stack.
-# Handles: CF (+ stubs), mldr, launch-dynamic, Foundation, test binary, overlay, smoke.
+# Handles: mldr, darlingserver, guest images, stage-list images (CF and Foundation first), launch-dynamic,
+# test binary, overlay, smoke.
 #
 # Usage: sh build-freebsd/build-all.sh [test-binary]
 # Flags: set CFDBG=1 MLDRTACE=1 etc as env vars (forwarded to smoke).
@@ -55,12 +56,6 @@ brief() {
 }
 # END_STEP_OUTPUT
 
-# ── 1. CoreFoundation ──────────────────────────────────────────────────────
-log "CF"
-rm -rf "${B}/cf-build"
-brief 3 sh "${SRC}/build-freebsd/build-cf-only.sh"
-echo "CF OK"
-
 # ── 2. mldr (macOS→FreeBSD open-flags translation, MLDRTACE, open_nocancel) ─
 # sudo resets the environment: the installed-libexec override must be passed
 # explicitly, or a slot build installs into the host prefix shared by all slots.
@@ -103,10 +98,11 @@ log "guest images"
 DARLING_SRC_DIR="${SRC}" DARLING_OVERLAY="${OD}" DARLING_BUILD_DIR="${BD}" sh "${SRC}/build-freebsd/guest-images.sh" --rebuild
 # END_BUILD_GUEST_IMAGES
 
-# ── 3. Foundation ──────────────────────────────────────────────────────────
-log "Foundation"
-brief 2 sh "${SRC}/build-freebsd/build-foundation-only.sh"
-echo "Foundation OK"
+# ── 3. stand-in data ───────────────────────────────────────────────────────
+# CoreFoundation and Foundation are rows of the stage list below and are built only when their inputs changed; the
+# pass over the stand-ins that depend on Foundation runs in every build.
+log "stand-in data"
+brief 2 sh "${SRC}/build-freebsd/build-foundation-only.sh" --stand-ins
 
 # START_BUILD_STAGED_IMAGES
 # Contract: every image of framework-stage-list.txt follows its sources, and the overlay defines every

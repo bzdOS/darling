@@ -4,8 +4,9 @@
 # PURPOSE: an installed image follows its sources: rebuild it when their content changed, and prove it.
 # INTENT: one row of the stage list = one build command, all the images it installs, all the sources it reads.
 #         Staleness is content only: a branch switch touches files without changing them.
-#         An image is a path under the overlay, or build:<path> under $BUILD.
-# DEPENDENCIES: framework-stage-list.txt, submodule-sync.py --key, md5, stat.
+#         An image is a path under the overlay, or build:<path> under $BUILD. A source is a path under the tree,
+#         build:<path> under $BUILD, submodule:<name> or tool:<name>.
+# DEPENDENCIES: framework-stage-list.txt, submodule-sync.py --key, md5, stat, freebsd-version.
 # PUBLIC_API: framework-rebuild-guard.sh [--rebuild|--check|--key|--nm <binary> <expected-kct>]
 #             framework-rebuild-guard.sh --inputs <image> | --record <image> <inputs>
 #   --rebuild  run the command of every stale row once and record md5 + sources of each image
@@ -14,7 +15,8 @@
 #   --inputs   fingerprint of the sources of the row that lists <image>, for a build that records itself
 #   --record   record the md5 of <image> as built from the sources with fingerprint <inputs>
 #   Env: DARLING_SRC_DIR, OVERLAY, BUILD (as in build-gui.sh); FRAMEWORK_LIST, FRAMEWORK_MD5, FRAMEWORK_LOG,
-#        FRAMEWORK_BUILD_MD5 (record of the build: images; default FRAMEWORK_MD5).
+#        FRAMEWORK_BUILD_MD5 (record of the build: images; default FRAMEWORK_MD5), FRAMEWORK_TOOL_PATH (where
+#        tool:<name> is looked up).
 # END_AI_HEADER
 
 mode="${1:---check}"
@@ -73,18 +75,37 @@ load_keys() {
 }
 # END_SUBMODULE_KEYS
 
+# START_TOOL_ID
+# Contract: tool:<name> is the program a build script finds under that name: its version, its file and the release
+# of the system it runs on. TOOL_PATH is the PATH that those scripts set for themselves.
+TOOL_PATH="${FRAMEWORK_TOOL_PATH:-/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin}"
+tool_id() {
+	_tp=$(PATH=$TOOL_PATH; command -v "$1") || return 1
+	_tv=$("$_tp" --version 2>/dev/null) || return 1
+	printf '%s\n%s\n%s\n' "$_tv" "$(stat -L -f '%z %m' "$_tp")" "$(freebsd-version -u)" | md5 -q
+}
+# END_TOOL_ID
+
 # START_SOURCE_HASH
-# Contract: a source is a file, a directory (trailing /) or submodule:<name> (its recorded commit + patches/series).
-# A directory is its files and where its symlinks point. A source that is not there is an error: a hash of
+# Contract: a source is a file or a directory (trailing /) of the tree, build:<the same> under $BUILD,
+# submodule:<name> (its recorded commit + patches/series) or tool:<name>. A directory is its files and where its
+# symlinks point; one that cannot be read in full is an error. A source that is not there is an error: a hash of
 # nothing never changes and would keep the image forever.
+path_id() {
+	case "$1" in
+	# LC_ALL=C: the order of the files is part of the hash, and the gate and a run do not share a locale
+	*/) [ -d "$1" ] && (set -o pipefail; cd "$1" && { find . -type f -print0 | LC_ALL=C sort -z |
+		xargs -0 md5 -r && find . -type l -print0 | LC_ALL=C sort -z | xargs -0 stat -f '%N %Y'; } | md5 -q) ;;
+	*) md5 -q "$1" 2>/dev/null ;;
+	esac
+}
 source_id() {
 	case "$1" in
 	submodule:*) printf '%s\n' "$KEYS" | awk -v s="${1#submodule:}" \
 		'$1 == s && length($2) == 64 && $2 !~ /[^0-9a-f]/ { print $2; ok = 1 } END { exit !ok }' ;;
-	# LC_ALL=C: the order of the files is part of the hash, and the gate and a run do not share a locale
-	*/) [ -d "$SRC/$1" ] && (set -o pipefail; cd "$SRC/$1" && { find . -type f -print0 | LC_ALL=C sort -z |
-		xargs -0 md5 -r && find . -type l -print0 | LC_ALL=C sort -z | xargs -0 stat -f '%N %Y'; } | md5 -q) ;;
-	*) md5 -q "$SRC/$1" 2>/dev/null ;;
+	tool:*) tool_id "${1#tool:}" ;;
+	build:*) [ -n "$BUILD" ] && path_id "$BUILD/${1#build:}" ;;
+	*) path_id "$SRC/$1" ;;
 	esac
 }
 src_hash() {

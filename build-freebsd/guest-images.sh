@@ -11,14 +11,15 @@
 #         python3, md5.
 # PUBLIC_API: guest-images.sh --rebuild | --check | --provenance
 #             guest-images.sh --build <target> <image> <filetype> | --covered <target> <image>
-#             guest-images.sh --inputs <image> | --covered-deps <image> <dir> | --record <image> <inputs>
+#             guest-images.sh --inputs <image> | --covered-deps <image> <dir> [list] | --record <image> <inputs>
 #   --rebuild     sync the submodules, then build and install every image whose sources changed since its record
 #   --check       fail when an installed image is not the recorded build of the sources in this tree
 #   --provenance  one line per image: installed md5, fingerprint of the sources it was built from, state
 #   --build       where the list commands end; it records nothing, --rebuild does
 #   --covered     fail when ninja reads a source file that the row of <image> does not name
 #   --inputs      fingerprint of the sources of <image>, which a build script takes before it compiles
-#   --covered-deps  --covered for a make tree in <dir>, from the compiler depfiles (*.o.d)
+#   --covered-deps  --covered for the objects in <dir>, from the compiler depfiles (*.o.d), against the row of
+#                 <image> in [list] (default guest-image-list.txt)
 #   --record      record <image> as built from the sources with the fingerprint <inputs>
 #   A built image that lacks a name of guest-exports/<image>.txt is not installed.
 #   Env: DARLING_SRC_DIR, DARLING_BUILD_DIR, DARLING_OVERLAY (not needed by the last three).
@@ -65,9 +66,9 @@ configure() {
 # START_SOURCES_COVERED
 # Contract: every file of $SRC that the build of image $3 read is under a source of its row. A source the
 # row does not name would never make the image stale. What was read comes from ninja ($1=ninja, $2 the
-# target) or from the compiler depfiles of a make tree ($1=depfiles, $2 its directory).
+# target) or from the compiler depfiles of a make tree ($1=depfiles, $2 its directory). $4 is the list of the row.
 covered() {
-	python3 - "$SRC" "$BUILD" "$LIST" "$1" "$2" "$3" <<'PY'
+	python3 - "$SRC" "$BUILD" "${4:-$LIST}" "$1" "$2" "$3" <<'PY'
 import os
 import shlex
 import subprocess
@@ -285,7 +286,7 @@ case "$mode" in
 	} ;;
 --provenance) provenance ;;
 --covered) covered ninja "$2" "$3" ;;
---covered-deps) covered depfiles "$3" "$2" ;;
+--covered-deps) covered depfiles "$3" "$2" "${4:-}" ;;
 --inputs) guard --inputs "$2" ;;
 --record) guard --record "$2" "$3" ;;
 --build)
@@ -298,5 +299,5 @@ case "$mode" in
 	exports_covered "$BUILD/$2" "$3"
 	install_image "$BUILD/$2" "$OVERLAY/$3" ;;
 *) echo "usage: guest-images.sh --rebuild|--check|--provenance|--build <target> <image> <filetype>|--covered <target> <image>"
-	echo "       guest-images.sh --inputs <image>|--covered-deps <image> <dir>|--record <image> <inputs>"; exit 2 ;;
+	echo "       guest-images.sh --inputs <image>|--covered-deps <image> <dir> [list]|--record <image> <inputs>"; exit 2 ;;
 esac
