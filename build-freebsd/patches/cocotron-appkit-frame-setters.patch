@@ -1,0 +1,234 @@
+diff --git a/AppKit/NSOpenGL/NSOpenGLView.m b/AppKit/NSOpenGL/NSOpenGLView.m
+--- a/AppKit/NSOpenGL/NSOpenGLView.m
++++ b/AppKit/NSOpenGL/NSOpenGLView.m
+@@ -160,8 +160,14 @@
+     _context = nil;
+ }
+ 
+-- (void) setFrame: (NSRect) frame {
+-    [super setFrame: frame];
++- (void) setFrameOrigin: (NSPoint) origin {
++    [super setFrameOrigin: origin];
++    _needsReshape = YES;
++    [self update];
++}
++
++- (void) setFrameSize: (NSSize) size {
++    [super setFrameSize: size];
+     _needsReshape = YES;
+     [self update];
+ }
+diff --git a/AppKit/NSScroller.m b/AppKit/NSScroller.m
+--- a/AppKit/NSScroller.m
++++ b/AppKit/NSScroller.m
+@@ -94,8 +94,8 @@
+     return NO;
+ }
+ 
+-- (void) setFrame: (NSRect) frame {
+-    [super setFrame: frame];
++- (void) setFrameSize: (NSSize) size {
++    [super setFrameSize: size];
+     [self checkSpaceForParts];
+ }
+ 
+diff --git a/AppKit/NSTabView.m b/AppKit/NSTabView.m
+--- a/AppKit/NSTabView.m
++++ b/AppKit/NSTabView.m
+@@ -369,13 +369,13 @@
+     return _selectedItem;
+ }
+ 
+-- (void) setFrame: (NSRect) frame {
++- (void) setFrameSize: (NSSize) size {
+     /* A tab view will autoresize the selected view regardless of whether
+        autoresizesSubviews is enabled We do it here because
+        resizeSubviewsWithOldSize: won't be called if autoresizesSubviews is off.
+      */
+ 
+-    [super setFrame: frame];
++    [super setFrameSize: size];
+     if (_selectedItem != nil)
+         [[_selectedItem view] setFrame: [self contentRect]];
+ }
+diff --git a/AppKit/NSTextView.subproj/NSTextView.m b/AppKit/NSTextView.subproj/NSTextView.m
+--- a/AppKit/NSTextView.subproj/NSTextView.m
++++ b/AppKit/NSTextView.subproj/NSTextView.m
+@@ -3004,11 +3004,6 @@
+     [self sizeToFit];
+ }
+ 
+-- (void) setFrame: (NSRect) frame {
+-    [super setFrame: frame];
+-    [self _configureTextContainerSize];
+-}
+-
+ - (void) setFrameSize: (NSSize) size {
+     [super setFrameSize: size];
+     [self _configureTextContainerSize];
+diff --git a/AppKit/NSToolbar.subproj/NSToolbarItemView.m b/AppKit/NSToolbar.subproj/NSToolbarItemView.m
+--- a/AppKit/NSToolbar.subproj/NSToolbarItemView.m
++++ b/AppKit/NSToolbar.subproj/NSToolbarItemView.m
+@@ -53,14 +53,6 @@
+     _toolbarItem = item;
+ }
+ 
+-- (void) setSubview: (NSView *) view {
+-    while ([[self subviews] count])
+-        [[[self subviews] lastObject] removeFromSuperview];
+-
+-    if (view != nil)
+-        [self addSubview: view];
+-}
+-
+ - (NSRect) availableRectForSubview {
+     NSRect rect = [self bounds];
+     CGFloat labelHeight = [_toolbarItem _labelSize].height;
+@@ -71,8 +63,7 @@
+     return rect;
+ }
+ 
+-- (void) setFrame: (NSRect) frame {
+-    [super setFrame: frame];
++- (void) _placeItemView {
+     if ([_toolbarItem view] != nil) {
+         // Fix up the item viewWe
+         NSView *view = [_toolbarItem view];
+@@ -88,6 +79,23 @@
+         [view setFrame: viewRect];
+     }
+ }
++
++- (void) setSubview: (NSView *) view {
++    while ([[self subviews] count])
++        [[[self subviews] lastObject] removeFromSuperview];
++
++    if (view != nil)
++        [self addSubview: view];
++
++    // the layout gives an item whose view has the size of the previous one the same frame
++    [self _placeItemView];
++}
++
++- (void) setFrameSize: (NSSize) size {
++    [super setFrameSize: size];
++    [self _placeItemView];
++}
++
+ - (NSView *) view {
+     return [[self subviews] lastObject];
+ }
+diff --git a/AppKit/NSView.m b/AppKit/NSView.m
+--- a/AppKit/NSView.m
++++ b/AppKit/NSView.m
+@@ -1110,18 +1110,36 @@
+     return NSMakeRect(minx, miny, maxx - minx, maxy - miny);
+ }
+ 
++// START_NSVIEW_FRAME_SETTERS
++// Contract: the two setters below do the work and -setFrame: goes through both, as in AppKit. A subclass that has to
++// hear of a new size overrides -setFrameSize: alone, and the size reaches it whoever changes the frame.
+ - (void) setFrame: (NSRect) frame {
+     // Cocoa does not post the notification if the frames are equal
+-    // Possible that resizeSubviewsWithOldSize is not called if the sizes are
+-    // equal
+     if (NSEqualRects(_frame, frame))
+         return;
+ 
++    NSRect oldFrame = _frame;
++    BOOL posts = _postsNotificationOnFrameChange;
++
++    // one change of the frame is one notification
++    _postsNotificationOnFrameChange = NO;
++    [self setFrameOrigin: frame.origin];
++    [self setFrameSize: frame.size];
++    _postsNotificationOnFrameChange = posts;
++
++    if (!NSEqualRects(_frame, oldFrame))
++        [self _postFrameDidChange];
++}
++
++- (void) setFrameSize: (NSSize) size {
++    if (NSEqualSizes(_frame.size, size))
++        return;
++
+     NSSize oldSize = _bounds.size;
+ 
+     if (_bounds.size.width == 0 || _bounds.size.height == 0) {
+         // No valid current bounds value - just update it to use the frame size
+-        _bounds.size = frame.size;
++        _bounds.size = size;
+     } else {
+         // Get the bounds->frame transform
+         CGAffineTransform transform = concatViewTransform(
+@@ -1130,17 +1148,32 @@
+         // frame size
+         transform = CGAffineTransformInvert(transform);
+ 
+-        _bounds.size = CGSizeApplyAffineTransform(frame.size, transform);
++        _bounds.size = CGSizeApplyAffineTransform(size, transform);
+     }
+-    _frame = frame;
++    _frame.size = size;
++    // the subviews convert through this view while they are resized
++    invalidateTransform(self);
++
++    if (_autoresizesSubviews)
++        [self resizeSubviewsWithOldSize: oldSize];
++
++    [self _frameDidChange];
++}
++
++- (void) setFrameOrigin: (NSPoint) origin {
++    if (NSEqualPoints(_frame.origin, origin))
++        return;
++
++    _frame.origin = origin;
++    [self _frameDidChange];
++}
++
++- (void) _frameDidChange {
++    invalidateTransform(self);
+ 
+     [_window invalidateCursorRectsForView: self]; // this also invalidates
+                                                   // tracking areas
+ 
+-    if (_autoresizesSubviews) {
+-        [self resizeSubviewsWithOldSize: oldSize];
+-    }
+-
+     NSRect layerFrame = _frame;
+ 
+     if (_superview != nil)
+@@ -1148,27 +1181,16 @@
+ 
+     [_layerContext setFrame: layerFrame];
+ 
+-    invalidateTransform(self);
++    [self _postFrameDidChange];
++}
+ 
++- (void) _postFrameDidChange {
+     if (_postsNotificationOnFrameChange)
+         [[NSNotificationCenter defaultCenter]
+                 postNotificationName: NSViewFrameDidChangeNotification
+                               object: self];
+ }
+-
+-- (void) setFrameSize: (NSSize) size {
+-    NSRect frame = _frame;
+-
+-    frame.size = size;
+-    [self setFrame: frame];
+-}
+-
+-- (void) setFrameOrigin: (NSPoint) origin {
+-    NSRect frame = [self frame];
+-
+-    frame.origin = origin;
+-    [self setFrame: frame];
+-}
++// END_NSVIEW_FRAME_SETTERS
+ 
+ - (void) setFrameRotation: (CGFloat) angle {
+     NSUnimplementedMethod();

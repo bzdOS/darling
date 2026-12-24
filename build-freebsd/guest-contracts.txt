@@ -25,6 +25,7 @@ kqueue-portset-probe 90
 kqueue-listen-probe 90
 sigign-drop-probe 120
 layer-redraw-probe 60
+frame-setters-probe 60
 kqchan-probe 120
 syscall-size-width-probe 120
 dead-task-ports-probe 130

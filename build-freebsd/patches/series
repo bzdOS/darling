@@ -539,6 +539,9 @@ cocotron cocotron-quartzcore-frame-trace.patch
 # cocotron-quartzcore-frame-trace-layers.patch: diagnostic only, says which layer covers the middle of the window and when the background of
 # a layer changes. Applies after cocotron-quartzcore-frame-trace.patch.
 cocotron cocotron-quartzcore-frame-trace-layers.patch
+# cocotron-appkit-frame-setters.patch: -setFrame: did its work past -setFrameSize: and -setFrameOrigin:, so a view that sizes its children in
+# -setFrameSize: left them empty: the page of a browser window lived in a viewport of 0x0 and never drew.
+cocotron cocotron-appkit-frame-setters.patch
 # darlingserver-peer-closed-sockets.patch: a send to a kqueue channel the guest had closed raised SIGPIPE and ended the
 # server, and the end of that channel was queued as an empty message over and over, without the loop ever returning. An
 # mmap call sent without its refused descriptor announced one, on which the client aborts. Checked by message-selftest.
