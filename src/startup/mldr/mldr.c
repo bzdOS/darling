@@ -901,6 +901,13 @@ static pid_t __mldr_rpc_socket_pid(int fd) {
 #include <time.h>
 void __mldr_unlink_rpc_sockets(void) {
 	char path[108];
+	sigset_t every_signal;
+
+	// the server answers to these paths. A handler that asks it from here on (a thread_suspend of this thread arrives as
+	// a signal) would wait for a reply that has nowhere to go, and the process would never leave
+	sigfillset(&every_signal);
+	sigprocmask(SIG_BLOCK, &every_signal, NULL);
+
 	for (int i = 0; i < __mldr_rpc_socket_count; ++i) {
 		if (__mldr_rpc_socket_pids[i] != getpid()) continue;
 		snprintf(path, sizeof(path), "/tmp/darling-mldr-%d-%d", (int)__mldr_rpc_socket_pids[i], __mldr_rpc_socket_fds[i]);

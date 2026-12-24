@@ -9,10 +9,14 @@
  *   _exit in a signal handler           status 7
  *   exit(5)                             status 5; the guest's own stream is flushed, the host's is not
  *   last thread                         pthread_exit of the last thread ends the child with status 0, as exit(0)
+ *   suspended                           a thread that another one suspends and resumes all the time still leaves with
+ *                                       status 7, every time: the reply to a stop that arrives on the way out is not
+ *                                       waited for
  *   spawn-missing                       posix_spawn of a missing program: ENOENT, nothing runs, nothing is sent
  *
  * Output: one GEXIT line per case, then  PROBE-OK guest-exit-probe  or  PROBE-FAIL guest-exit-probe bad=N  */
 #include <errno.h>
+#include <mach/mach.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
@@ -20,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 extern char **environ;
@@ -151,10 +156,70 @@ static int one_case(const char *name, void (*child)(void), int want_status, cons
 }
 /* END_ONE_CASE */
 
+/* START_LEAVE_WHILE_SUSPENDED */
+enum { LEAVERS = 150, LEAVE_SECONDS = 10 };
+
+static mach_port_t leaving;
+static volatile int stops;
+
+static void *suspender(void *arg)
+{
+	for (;;) {
+		if (thread_suspend(leaving) == KERN_SUCCESS)
+			thread_resume(leaving);
+		stops++;
+	}
+	return arg;
+}
+
+static void child_exit_suspended(int number)
+{
+	pthread_t thread;
+	leaving = mach_thread_self();
+	if (pthread_create(&thread, NULL, suspender, NULL) != 0)
+		_exit(98);
+	while (stops == 0)
+		usleep(100);
+	/* the moment of the exit wanders over the cycle of a stop */
+	usleep((number * 37) % 700);
+	_exit(7);
+}
+
+static int leave_while_suspended(void)
+{
+	int number, status = 0, hung = 0;
+
+	for (number = 0; number < LEAVERS; number++) {
+		const time_t until = time(NULL) + LEAVE_SECONDS;
+		pid_t got, pid = fork();
+		if (pid == 0) {
+			child_exit_suspended(number);
+			_exit(99);
+		}
+		if (pid < 0)
+			break;
+		while ((got = waitpid(pid, &status, WNOHANG)) == 0 || (got < 0 && errno == EINTR)) {
+			if (time(NULL) > until) {
+				hung = 1;
+				kill(pid, SIGKILL);
+				waitpid(pid, &status, 0);
+				break;
+			}
+			usleep(500);
+		}
+		if (hung || got != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 7)
+			break;
+	}
+	printf("GEXIT suspended left=%d of=%d status=0x%x hung=%d %s\n", number, LEAVERS, status, hung,
+	       number == LEAVERS ? "ok" : "BAD");
+	return number != LEAVERS;
+}
+/* END_LEAVE_WHILE_SUSPENDED */
+
 int main(void)
 {
 	signal(SIGALRM, on_hang);
-	alarm(45);
+	alarm(75);
 	parent_pid = getpid();
 
 	void *libc = _elfcalls->dlopen("libc.so.7");
@@ -178,6 +243,8 @@ int main(void)
 	bad += one_case("exit(5)", child_libc_exit, 5, "onceonce");
 	bad += one_case("last-thread", child_last_thread, 0, "onceonce");
 	bad += one_case("spawn-missing", NULL, 0, "once");
+	fflush(stdout);
+	bad += leave_while_suspended();
 
 	if (bad) {
 		printf("PROBE-FAIL guest-exit-probe bad=%d\n", bad);
