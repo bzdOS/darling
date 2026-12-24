@@ -109,9 +109,9 @@ OSStatus AudioConverter::create(const AudioStreamBasicDescription* inSourceForma
 		cIn->sample_rate = inSourceFormat->mSampleRate;
 
 #if LIBAVCODEC_VERSION_MAJOR >= 61
-		std::cout << "Converting from PCM with " << cIn->ch_layout.nb_channels << " channels at " << cIn->sample_rate << " Hz\n";
+		std::cerr << "Converting from PCM with " << cIn->ch_layout.nb_channels << " channels at " << cIn->sample_rate << " Hz\n";
 #else
-		std::cout << "Converting from PCM with " << cIn->channels << " channels at " << cIn->sample_rate << " Hz\n";
+		std::cerr << "Converting from PCM with " << cIn->channels << " channels at " << cIn->sample_rate << " Hz\n";
 #endif
 	}
 	
@@ -152,10 +152,10 @@ void AudioConverter::initEncoder()
 	m_encoder->sample_fmt = CACodecSampleFormat(&m_destinationFormat);
 
 #ifdef DEBUG_AUDIOCONVERTER
-	std::cout << "ENCODER FORMAT:\n";
-	std::cout << "\tSample rate: " << m_encoder->sample_rate << std::endl;
-	std::cout << "\tChannels: " << m_destinationFormat.mChannelsPerFrame << std::endl;
-	std::cout << "\tFormat: 0x" << std::hex << m_encoder->sample_fmt << std::dec << std::endl;
+	std::cerr << "ENCODER FORMAT:\n";
+	std::cerr << "\tSample rate: " << m_encoder->sample_rate << std::endl;
+	std::cerr << "\tChannels: " << m_destinationFormat.mChannelsPerFrame << std::endl;
+	std::cerr << "\tFormat: 0x" << std::hex << m_encoder->sample_fmt << std::dec << std::endl;
 #endif
 	
 	err = avcodec_open2(m_encoder, m_codecOut, 0);
@@ -350,11 +350,11 @@ void AudioConverter::setupResampler(const AVFrame* frame)
 	av_opt_set_int(m_resampler, "out_sample_fmt", m_targetFormat, 0);
 
 #ifdef DEBUG_AUDIOCONVERTER
-	std::cout << "RESAMPLER:\n";
-	std::cout << "\tInput rate: " << frame->sample_rate << std::endl;
-	std::cout << "\tInput format: 0x" << std::hex << frame->format << std::dec <<std::endl;
-	std::cout << "\tOutput rate: " << m_destinationFormat.mSampleRate << std::endl;
-	std::cout << "\tOutput format: 0x" << std::hex << CACodecSampleFormat(&m_destinationFormat) << std::dec << std::endl;
+	std::cerr << "RESAMPLER:\n";
+	std::cerr << "\tInput rate: " << frame->sample_rate << std::endl;
+	std::cerr << "\tInput format: 0x" << std::hex << frame->format << std::dec <<std::endl;
+	std::cerr << "\tOutput rate: " << m_destinationFormat.mSampleRate << std::endl;
+	std::cerr << "\tOutput format: 0x" << std::hex << CACodecSampleFormat(&m_destinationFormat) << std::dec << std::endl;
 
 	m_resamplerInput.open("/tmp/resampler.in.raw", std::ios_base::binary | std::ios_base::out);
 	m_resamplerOutput.open("/tmp/resampler.out.raw", std::ios_base::binary | std::ios_base::out);
