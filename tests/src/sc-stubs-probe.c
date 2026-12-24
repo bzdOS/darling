@@ -1,5 +1,9 @@
 /* sc-stubs-probe: resolve, through /usr/lib/suppl.dylib (where Chrome binds them), every SystemConfiguration
- * symbol Chrome imports at startup, call the functions and print SCCHK <name> ok|NULL. */
+ * symbol Chrome imports at startup, call the functions and print SCCHK <name> ok|NULL.
+ * PROBE-LINK: System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation
+ * PROBE-LINK: usr/lib/libobjc.A.dylib
+ * PROBE-LINK: usr/lib/libicucore.A.dylib
+ */
 #include <dlfcn.h>
 #include <stdio.h>
 typedef const void *(*f0)(void);
@@ -15,7 +19,7 @@ int main(void)
 	{ extern char __CFInitialized; extern void __CFInitialize(void); printf("SCCHK cfinit=%d\n", __CFInitialized); fflush(stdout); if (!__CFInitialized) __CFInitialize(); }
 	{ extern const void *CFNumberCreate(const void *, int, const void *); int z = 0; printf("SCCHK cfnum=%p\n", CFNumberCreate(0, 3, &z)); fflush(stdout); }
 	void *h = dlopen("/usr/lib/suppl.dylib", RTLD_NOW);
-	if (!h) { printf("SCCHK dlopen failed: %s\n", dlerror()); printf("SCCHK DONE fail=1\n"); return 1; }
+	if (!h) { printf("SCCHK dlopen failed: %s\n", dlerror()); printf("PROBE-FAIL sc-stubs-probe: dlopen\n"); printf("SCCHK DONE fail=1\n"); return 1; }
 	const char *consts[] = { "kSCDynamicStoreDomainState", "kSCDynamicStorePropNetPrimaryInterface", "kSCEntNetIPv4", "kSCEntNetIPv6",
 		"kSCEntNetInterface", "kSCPropNetProxiesExceptionsList", "kSCPropNetProxiesExcludeSimpleHostnames", "kSCPropNetProxiesFTPEnable",
 		"kSCPropNetProxiesFTPPort", "kSCPropNetProxiesFTPProxy", "kSCPropNetProxiesHTTPEnable", "kSCPropNetProxiesHTTPPort",
@@ -70,6 +74,7 @@ int main(void)
 			res("IOPSNotificationCreateRunLoopSource", pn ? pn(0, 0) : 0);
 		}
 	}
+	printf("PROBE-%s sc-stubs-probe: fail=%d\n", bad ? "FAIL" : "OK", bad);
 	printf("SCCHK DONE fail=%d\n", bad);
 	return bad ? 1 : 0;
 }

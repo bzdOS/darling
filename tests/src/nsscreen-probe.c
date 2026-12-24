@@ -1,5 +1,14 @@
 /* nsscreen-probe: NSScreen identity must be stable and match CGMainDisplayID; NSWindow backingScaleFactor/occlusionState exist.
- * Prints NSS <step> ok|FAIL. */
+ * Prints NSS <step> ok|FAIL.
+ * PROBE-LINK: usr/lib/libobjc.A.dylib
+ * PROBE-LINK: System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation
+ * PROBE-LINK: System/Library/Frameworks/Foundation.framework/Versions/C/Foundation
+ * PROBE-LINK: System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics
+ * PROBE-LINK: System/Library/Frameworks/AppKit.framework/Versions/C/AppKit
+ * PROBE-LINK: usr/lib/AppKitExtras.dylib
+ * PROBE-LINK: usr/lib/CoreFoundationExtras.dylib
+ * PROBE-LINK: usr/lib/FoundationExtras.dylib
+ * PROBE-LINK: usr/lib/UniformTypeIdentifiersExtras.dylib */
 typedef void *id; typedef void *SEL; typedef void *Class;
 extern int printf(const char *, ...);
 extern int fflush(void *);
@@ -30,6 +39,7 @@ int main(void)
 	double (*dbl)(id, SEL) = (double (*)(id, SEL))objc_msgSend;
 	res("window-backingScaleFactor", dbl(win, S("backingScaleFactor")) == 1.0);
 	res("window-occlusionState", ((unsigned long)objc_msgSend(win, S("occlusionState")) & 2) == 2);
+	printf("PROBE-%s nsscreen-probe: fail=%d\n", bad ? "FAIL" : "OK", bad);
 	printf("NSS DONE fail=%d\n", bad); fflush(0);
 	return bad != 0;
 }

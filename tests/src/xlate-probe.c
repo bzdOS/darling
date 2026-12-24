@@ -228,6 +228,7 @@ int main(void)
 	sig_pthread_kill("sig-pthread_kill-other-SIGUSR1", SIGUSR1, 1);
 	sig_pthread_kill("sig-pthread_kill-other-SIGCHLD", SIGCHLD, 1);
 	printf("XLATE-VERDICT %s n=%d bad=%d [%s]\n", nbad ? "FAIL" : "pass", n, nbad, badlist);
+	printf("PROBE-%s xlate-probe n=%d bad=%d\n", nbad ? "FAIL" : "OK", n, nbad);
 	fflush(stdout);
 	return nbad != 0;
 }

@@ -4,7 +4,15 @@
  *   NSCGCOLOR name=<sel> class=<class> cg=<ok|nil|missing|crash> n=<components>
  * then the null-reference line and the summary:
  *   NSCGCOLOR-NULL survived=<yes|no>
- *   NSCGCOLOR-SUMMARY colors=<n> bad=<n> first=<name> null=<yes|no> */
+ *   NSCGCOLOR-SUMMARY colors=<n> bad=<n> first=<name> null=<yes|no>
+ * PROBE-LINK: usr/lib/AppKitExtras.dylib
+ * PROBE-LINK: System/Library/Frameworks/AppKit.framework/Versions/C/AppKit
+ * PROBE-LINK: System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics
+ * PROBE-LINK: System/Library/Frameworks/Foundation.framework/Versions/C/Foundation
+ * PROBE-LINK: System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation
+ * PROBE-LINK: usr/lib/libobjc.A.dylib
+ * PROBE-LINK: usr/lib/libicucore.A.dylib
+ */
 #include <stdio.h>
 #include <string.h>
 #include <setjmp.h>
@@ -71,7 +79,7 @@ int main(void)
     sigaction(SIGBUS, &sa, 0);
     setvbuf(stdout, 0, _IOLBF, 0);
     install_display();
-    if (!nscolor) { printf("NSCGCOLOR-SUMMARY colors=0 bad=0 first=none null=no\nNSCGCOLOR-PROBE DONE\n"); return 0; }
+    if (!nscolor) { printf("PROBE-FAIL nscgcolor-probe: no NSColor\n"); printf("NSCGCOLOR-SUMMARY colors=0 bad=0 first=none null=no\nNSCGCOLOR-PROBE DONE\n"); return 0; }
     for (i = 0; names[i]; i++) {
         const char *cg = "missing", *cls = "nil";
         long n = -1;
@@ -98,6 +106,8 @@ int main(void)
     }
     printf("NSCGCOLOR-NULL survived=%s\n", null_ok ? "yes" : "no");
     printf("NSCGCOLOR-SUMMARY colors=%d bad=%d first=%s null=%s\n", total, bad, first, null_ok ? "yes" : "no");
+    printf("PROBE-%s nscgcolor-probe: colors=%d bad=%d null=%s\n", total && !bad && null_ok ? "OK" : "FAIL",
+           total, bad, null_ok ? "yes" : "no");
     printf("NSCGCOLOR-PROBE DONE\n");
     fflush(stdout);
     return 0;

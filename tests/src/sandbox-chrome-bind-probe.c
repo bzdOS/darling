@@ -1,5 +1,7 @@
 /* sandbox-chrome-bind-probe: the sandbox profile API is imported two-level and bound at link time to
- * /usr/lib/libsandbox.1.dylib, where the Chrome framework and helper bind it (no dlsym). Prints SBXBIND <name> ok|FAIL. */
+ * /usr/lib/libsandbox.1.dylib, where the Chrome framework and helper bind it (no dlsym). Prints SBXBIND <name> ok|FAIL.
+ * PROBE-LINK: usr/lib/libsandbox.1.dylib
+ */
 #include <stdio.h>
 extern void *sandbox_create_params(void);
 extern int sandbox_set_param(void *, const char *, const char *);
@@ -23,6 +25,7 @@ int main(void)
 	err = (char *)1;
 	res("sandbox_init_with_parameters", sandbox_init_with_parameters("(version 1)", 0, 0, &err) == 0 && err == 0);
 	sandbox_free_error(err); sandbox_free_profile(pr); sandbox_free_params(p);
+	printf("PROBE-%s sandbox-chrome-bind-probe: fail=%d\n", bad ? "FAIL" : "OK", bad);
 	printf("SBXBIND DONE fail=%d\n", bad); fflush(stdout);
 	return bad != 0;
 }

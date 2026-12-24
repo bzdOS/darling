@@ -23,6 +23,7 @@ int main(void)
 	chk("heap", malloc(100));
 	chk("stack", &local);
 	chk("text", (void *)main);
+	printf("PROBE-%s vmregion-probe: fail=%d\n", bad ? "FAIL" : "OK", bad);
 	printf("VMR DONE fail=%d\n", bad); fflush(0);
 	return bad != 0;
 }

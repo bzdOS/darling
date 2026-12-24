@@ -1,7 +1,12 @@
 /* sc-chrome-bind-probe: the SystemConfiguration dynamic store and IOPowerSources symbols are imported
  * two-level and bound at link time to /usr/lib/IOKitExtras.dylib, which is where the Chrome framework binds
  * them (lib ordinal IOKitExtras); no dlsym. Calls them the way network_config_watcher_apple.cc and
- * battery_status_manager_mac.cc do and prints SCBIND <name> ok|NULL. */
+ * battery_status_manager_mac.cc do and prints SCBIND <name> ok|NULL.
+ * PROBE-LINK: System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation
+ * PROBE-LINK: usr/lib/IOKitExtras.dylib
+ * PROBE-LINK: usr/lib/libobjc.A.dylib
+ * PROBE-LINK: usr/lib/libicucore.A.dylib
+ */
 #include <stdio.h>
 typedef const void *R;
 extern R SCDynamicStoreCreate(R, R, void *, void *);
@@ -29,6 +34,7 @@ int main(void)
 	res("IOPSGetPowerSourceDescription", IOPSGetPowerSourceDescription(info, 0));
 	res("IOPSNotificationCreateRunLoopSource", IOPSNotificationCreateRunLoopSource(0, 0));
 	if (store) CFRelease(store);
+	printf("PROBE-%s sc-chrome-bind-probe: fail=%d\n", bad ? "FAIL" : "OK", bad);
 	printf("SCBIND DONE fail=%d\n", bad); fflush(stdout);
 	return bad != 0;
 }

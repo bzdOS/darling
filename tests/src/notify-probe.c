@@ -22,6 +22,7 @@ int main(void)
 	unsigned long long st = 7;
 	res("notify_get_state", notify_get_state(t2, &st));
 	res("notify_cancel", notify_cancel(t1));
+	printf("PROBE-%s notify-probe: fail=%d\n", bad ? "FAIL" : "OK", bad);
 	printf("NTFY DONE fail=%d\n", bad); fflush(0);
 	return bad != 0;
 }

@@ -1,6 +1,14 @@
 /* appkit-census-probe: -[NSWindow isOnActiveSpace], -[NSWindow collectionBehavior]/setCollectionBehavior:,
  * +[NSScroller preferredScrollerStyle] and -[NSView sortSubviewsUsingFunction:context:] must work (they were
- * NSUnimplementedMethod stubs). Prints AKC <step> ok|FAIL. */
+ * NSUnimplementedMethod stubs). Prints AKC <step> ok|FAIL.
+ * PROBE-LINK: usr/lib/libobjc.A.dylib
+ * PROBE-LINK: System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation
+ * PROBE-LINK: System/Library/Frameworks/Foundation.framework/Versions/C/Foundation
+ * PROBE-LINK: System/Library/Frameworks/AppKit.framework/Versions/C/AppKit
+ * PROBE-LINK: usr/lib/AppKitExtras.dylib
+ * PROBE-LINK: usr/lib/CoreFoundationExtras.dylib
+ * PROBE-LINK: usr/lib/FoundationExtras.dylib
+ * PROBE-LINK: usr/lib/UniformTypeIdentifiersExtras.dylib */
 typedef void *id; typedef void *SEL; typedef void *Class;
 extern int printf(const char *, ...);
 extern int fflush(void *);
@@ -28,6 +36,7 @@ int main(void)
 	int ok = 1; long prev = 0x7fffffffffffffffL, n = (long)objc_msgSend(subs, S("count"));
 	for (long i = 0; i < n; i++) { long p = (long)objc_msgSend(subs, S("objectAtIndex:"), i); if (p > prev) ok = 0; prev = p; }
 	res("sortSubviews", ok && n == 3);
+	printf("PROBE-%s appkit-census-probe: fail=%d\n", bad ? "FAIL" : "OK", bad);
 	printf("AKC DONE fail=%d\n", bad); fflush(0);
 	return bad != 0;
 }

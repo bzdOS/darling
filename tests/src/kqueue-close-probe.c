@@ -14,6 +14,12 @@
 #include <time.h>
 #include <poll.h>
 static void msleep(int ms) { poll(0, 0, ms); }
+static int verdict(int ok) /* said on every way out; returns the exit status */
+{
+	printf("PROBE-%s kqueue-close-probe\n", ok ? "OK" : "FAIL");
+	fflush(stdout);
+	return ok ? 0 : 1;
+}
 typedef unsigned int mp_t;
 extern mp_t mach_task_self_;
 extern int mach_port_allocate(mp_t, int, mp_t *);
@@ -58,7 +64,7 @@ static void *watchdog(void *arg)
 	msleep((int)(long)arg * 1000);
 	printf("KQCHK RESULT fail close blocked while a thread sits in kevent64 (closers done=%d/3, waiter events=%d)\n", closers_done, got);
 	fflush(stdout);
-	_exit(1);
+	_exit(verdict(0));
 	return NULL;
 }
 static void send_one(void)
@@ -81,7 +87,7 @@ static void *closer(void *arg)
 	for (i = 0; i < 300; i++) {
 		int pp[2];
 		FILE *f;
-		if (pipe(pp) < 0) { printf("KQCHK RESULT fail pipe\n"); _exit(1); }
+		if (pipe(pp) < 0) { printf("KQCHK RESULT fail pipe\n"); _exit(verdict(0)); }
 		close(pp[1]);
 		if (i & 1) close(pp[0]);
 		else if ((f = fdopen(pp[0], "r"))) fclose(f);
@@ -96,11 +102,11 @@ int main(void)
 	int i, kr;
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	kr = mach_port_allocate(mach_task_self_, 1, &port);
-	if (kr || !port) { printf("KQCHK RESULT fail port_allocate kr=0x%x\n", kr); return 1; }
+	if (kr || !port) { printf("KQCHK RESULT fail port_allocate kr=0x%x\n", kr); return verdict(0); }
 	kr = mach_port_insert_right(mach_task_self_, port, port, 20);
-	if (kr) { printf("KQCHK RESULT fail insert_right kr=0x%x\n", kr); return 1; }
+	if (kr) { printf("KQCHK RESULT fail insert_right kr=0x%x\n", kr); return verdict(0); }
 	kq = kqueue();
-	if (kq < 0) { printf("KQCHK RESULT fail kqueue\n"); return 1; }
+	if (kq < 0) { printf("KQCHK RESULT fail kqueue\n"); return verdict(0); }
 	pthread_create(&w, NULL, watchdog, (void *)30L);
 	pthread_create(&a, NULL, waiter, NULL);
 	msleep(100);
@@ -113,5 +119,6 @@ int main(void)
 	pthread_join(s, NULL);
 	printf("KQCHK closers finished (3 x 300 fds), waiter handled %d events\n", got);
 	printf("KQCHK RESULT pass\n");
+	verdict(1);
 	return 0;
 }

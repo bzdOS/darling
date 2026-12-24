@@ -4,8 +4,16 @@
  * and prints one BITMAP-DRAW-PROBE line:
  * (0.2,0.4,0.6,1 = 51,102,153,255), then asks [NSColor colorUsingColorSpace:[NSColorSpace sRGBColorSpace]] of a
  * calibrated colour and of a gray colour: Chrome falls back to drawing into a 1x1 rep and recurses until it is non-nil.
- *   BITMAP-DRAW-PROBE lockfocus=<r,g,b,a> ctx=<r,g,b,a> ctxnil=<0|1> srgb=<ok|nil> srgbgray=<ok|nil> */
+ *   BITMAP-DRAW-PROBE lockfocus=<r,g,b,a> ctx=<r,g,b,a> ctxnil=<0|1> srgb=<ok|nil> srgbgray=<ok|nil>
+ * PROBE-LINK: usr/lib/AppKitExtras.dylib
+ * PROBE-LINK: System/Library/Frameworks/AppKit.framework/Versions/C/AppKit
+ * PROBE-LINK: System/Library/Frameworks/Foundation.framework/Versions/C/Foundation
+ * PROBE-LINK: System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation
+ * PROBE-LINK: usr/lib/libobjc.A.dylib
+ * PROBE-LINK: usr/lib/libicucore.A.dylib
+ */
 #include <stdio.h>
+#include <string.h>
 typedef struct { double x, y, w, h; } R;
 extern void *objc_getClass(const char *);
 extern void *sel_registerName(const char *);
@@ -42,7 +50,8 @@ int main(void)
     void *rep1 = mkrep(), *rep2 = mkrep(), *img, *ctx;
     struct { double w, h; } sz = {4, 4};
     void (*setsz)(void *, void *, double, double) = (void *)objc_msgSend;
-    if (!rep1 || !rep2) { printf("BITMAP-DRAW-PROBE lockfocus=none ctx=none ctxnil=1 [no rep]\n"); printf("BITMAP-DRAW-PROBE DONE\n"); return 0; }
+    int all = 0;
+    if (!rep1 || !rep2) { printf("BITMAP-DRAW-PROBE lockfocus=none ctx=none ctxnil=1 [no rep]\n"); printf("PROBE-FAIL bitmap-draw-probe: no rep\n"); printf("BITMAP-DRAW-PROBE DONE\n"); return 0; }
     img = M(M(C("NSImage"), S("alloc")), S("init"));
     setsz(img, S("setSize:"), sz.w, sz.h);
     M(img, S("addRepresentation:"), rep1);
@@ -67,9 +76,11 @@ int main(void)
         int ok1 = 0, ok2 = 0;
         if (M(c1, S("respondsToSelector:"), S("colorUsingColorSpace:"))) ok1 = M(c1, S("colorUsingColorSpace:"), srgb) != 0;
         if (c2 && M(c2, S("respondsToSelector:"), S("colorUsingColorSpace:"))) ok2 = M(c2, S("colorUsingColorSpace:"), srgb) != 0;
+        all = strcmp(a, "51,102,153,255") == 0 && strcmp(b, a) == 0 && ok1 && ok2;
         fprintf(stderr, "cs=%p c2=%p\n", srgb, c2); printf("BITMAP-DRAW-PROBE lockfocus=%s ctx=%s ctxnil=%d srgb=%s srgbgray=%s\n", a, b, ctx ? 0 : 1, ok1 ? "ok" : "nil", ok2 ? "ok" : "nil");
     }
     fflush(stdout);
+    printf("PROBE-%s bitmap-draw-probe\n", all ? "OK" : "FAIL");
     printf("BITMAP-DRAW-PROBE DONE\n");
     fflush(stdout);
     return 0;

@@ -62,6 +62,7 @@ int main(void)
 		int r64 = kevent64(kq, &e64, 1, 0, 0, 0, 0);
 		res("kevent64-vnode", r64 >= 0, *__error());
 	}
+	printf("PROBE-%s dns-probe: fail=%d\n", bad ? "FAIL" : "OK", bad);
 	printf("DNSW DONE fail=%d\n", bad); fflush(0);
 	return bad != 0;
 }

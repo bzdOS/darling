@@ -1,7 +1,11 @@
 /* tz-probe: time zone setup must terminate and work in the guest, on the main thread and on a small-stack thread.
  * tzset + localtime_r + CFTimeZoneCopySystem + CFTimeZoneGetName, each bounded by a call counter on open() of the
  * zone files (a runaway re-entry of tzload shows up as a count above the bound, a stack overflow as a fault).
- * Prints TZPROBE lines and one TZ-VERDICT line. */
+ * Prints TZPROBE lines, one TZ-VERDICT line and one PROBE line.
+ * PROBE-LINK: System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation
+ * PROBE-LINK: usr/lib/libobjc.A.dylib
+ * PROBE-LINK: usr/lib/libicucore.A.dylib
+ */
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -36,9 +40,14 @@ static void onsig(int s, siginfo_t *si, void *uc)
 	k = 0;
 	int n = snprintf(b, sizeof b, "TZPROBE fault addr=%p frames=%d\n", si->si_addr, k); write(1, b, n);
 	backtrace_symbols_fd(bt, k > 24 ? 24 : k, 1);
-	n = snprintf(b, sizeof b, "TZ-VERDICT FAIL signal=%d stage=%d\n", s, stage); write(1, b, n); _exit(1);
+	n = snprintf(b, sizeof b, "TZ-VERDICT FAIL signal=%d stage=%d\n", s, stage); write(1, b, n);
+	n = snprintf(b, sizeof b, "PROBE-FAIL tz-probe: signal=%d stage=%d\n", s, stage); write(1, b, n); _exit(1);
 }
-static void onalrm(int s) { char b[96]; int n = snprintf(b, sizeof b, "TZ-VERDICT FAIL hang stage=%d\n", stage); (void)s; write(1, b, n); _exit(1); }
+static void onalrm(int s)
+{
+	char b[96]; int n = snprintf(b, sizeof b, "TZ-VERDICT FAIL hang stage=%d\n", stage); (void)s; write(1, b, n);
+	n = snprintf(b, sizeof b, "PROBE-FAIL tz-probe: hang stage=%d\n", stage); write(1, b, n); _exit(1);
+}
 
 static int work(const char *who)
 {
@@ -79,5 +88,6 @@ int main(void)
 	if (pthread_create(&th, &at, thr, &r2) == 0) pthread_join(th, 0);
 	if (!r1 && !r2) puts("TZ-VERDICT pass main=ok thread64k=ok");
 	else printf("TZ-VERDICT FAIL main=%d thread64k=%d\n", r1, r2);
+	printf("PROBE-%s tz-probe: main=%d thread64k=%d\n", r1 | r2 ? "FAIL" : "OK", r1, r2);
 	return r1 | r2;
 }

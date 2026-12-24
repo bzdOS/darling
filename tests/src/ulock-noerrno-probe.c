@@ -48,6 +48,7 @@ int main(void)
 	result("no-errno-bad-op", rc == -EINVAL, rc, errno);
 
 	printf("ULOCK-VERDICT %s n=%d bad=%d [%s]\n", nbad ? "FAIL" : "pass", n, nbad, badlist);
+	printf("PROBE-%s ulock-noerrno-probe n=%d bad=%d\n", nbad ? "FAIL" : "OK", n, nbad);
 	fflush(stdout);
 	return nbad != 0;
 }

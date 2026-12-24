@@ -125,6 +125,7 @@ int main(void)
 	race_probe();
 	printf("ULOCK-TRAP-VERDICT %s n=%d bad=%d\n",
 		nbad ? "FAIL" : "pass", nchecks, nbad);
+	printf("PROBE-%s ulock-trap-probe n=%d bad=%d\n", nbad ? "FAIL" : "OK", nchecks, nbad);
 	fflush(stdout);
 	return nbad != 0;
 }

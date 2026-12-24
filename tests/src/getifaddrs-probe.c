@@ -34,6 +34,7 @@ int main(void)
 	for (p = ifa; p; p = p->ifa_next) { n++; printf("GIFA if %s flags=%x fam=%d\n", p->ifa_name, p->ifa_flags, p->ifa_addr ? p->ifa_addr->sa_family : -1); }
 	res("count", n > 0);
 	if (ifa) freeifaddrs(ifa);
+	printf("PROBE-%s getifaddrs-probe: fail=%d\n", bad ? "FAIL" : "OK", bad);
 	printf("GIFA DONE fail=%d\n", bad); fflush(0);
 	return bad != 0;
 }

@@ -4,7 +4,11 @@
  * Parent prints getpid, registers a bootstrap service name carrying its pid,
  * forks; child prints getppid and bootstrap_look_up of the same name.
  * Expected (healthy): child getppid == parent pid, lookup kr=0.
- * Output: RBP lines and final "RBP RESULT pass|fail ..." */
+ * Output: RBP lines and final "RBP RESULT pass|fail ..."
+ * PROBE-LINK: System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation
+ * PROBE-LINK: usr/lib/libobjc.A.dylib
+ * PROBE-LINK: usr/lib/libicucore.A.dylib
+ */
 #include <stdio.h>
 #include <unistd.h>
 #include <string.h>
@@ -65,6 +69,7 @@ int main(void)
 	if (child < 0) {
 		printf("RBP child fork=failed errno=%d\n", (int)child);
 		printf("RBP RESULT fail fork\n");
+		printf("PROBE-FAIL rendezvous-bootstrap-probe\n");
 		return 1;
 	}
 	if (child == 0) {
@@ -90,6 +95,7 @@ int main(void)
 		if (errno == EINTR) continue;
 		printf("RBP waitpid failed errno=%d\n", errno);
 		printf("RBP RESULT fail waitpid\n");
+		printf("PROBE-FAIL rendezvous-bootstrap-probe\n");
 		return 1;
 	}
 	{
@@ -101,6 +107,7 @@ int main(void)
 			printf("RBP RESULT pass\n");
 		else
 			printf("RBP RESULT fail child_code=%d\n", code);
+		printf("PROBE-%s rendezvous-bootstrap-probe\n", exited && code == 0 ? "OK" : "FAIL");
 		fflush(stdout);
 		return (exited && code == 0) ? 0 : 1;
 	}

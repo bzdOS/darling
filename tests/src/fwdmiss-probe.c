@@ -4,7 +4,13 @@
  *   ubiquity      -[NSFileManager ubiquityIdentityToken] is implemented and answers nil
  *   utype         +[UTType typeWithMIMEType:] is implemented
  *   constdict-enc -[NSConstantDictionary _encodingCantBeStoredInEightBitCFString] is implemented (NO)
- *   constdict-chr -[NSConstantDictionary getCharacters:range:] is implemented and fills the buffer (zero characters) */
+ *   constdict-chr -[NSConstantDictionary getCharacters:range:] is implemented and fills the buffer (zero characters)
+ * PROBE-LINK: usr/lib/libobjc.A.dylib
+ * PROBE-LINK: System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation
+ * PROBE-LINK: System/Library/Frameworks/Foundation.framework/Versions/C/Foundation
+ * PROBE-LINK: usr/lib/CoreFoundationExtras.dylib
+ * PROBE-LINK: usr/lib/FoundationExtras.dylib
+ * PROBE-LINK: usr/lib/UniformTypeIdentifiersExtras.dylib */
 typedef void *id; typedef void *SEL; typedef void *Class;
 extern int printf(const char *, ...);
 extern int fflush(void *);
@@ -51,6 +57,7 @@ int main(void)
 	res("constdict-chr", cd && class_respondsToSelector(cd, S("getCharacters:range:")) ? 1 : 0);
 	if (cd) ((void (*)(id, SEL, unsigned short *, long, long))objc_msgSend)((id)rec, S("getCharacters:range:"), buf, rg.loc, rg.len);
 	res("constdict-chr-filled", buf[0] == 0 && buf[2] == 0 && buf[3] == 0x5a5a);
+	printf("PROBE-%s fwdmiss-probe: fail=%d\n", bad ? "FAIL" : "OK", bad);
 	printf("FWDM DONE fail=%d\n", bad); fflush(0);
 	return bad != 0;
 }

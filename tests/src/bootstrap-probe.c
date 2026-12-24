@@ -1,6 +1,10 @@
 /* bootstrap-probe: bootstrap port of this task, then bootstrap_check_in of a unique name and bootstrap_look_up of it.
  * Prints BOOTCHK lines and a final "BOOTCHK RESULT pass|fail ..." line. Exit 0 on pass, 1 otherwise. No headers:
- * the few Mach prototypes are declared here (all exported by libSystem). */
+ * the few Mach prototypes are declared here (all exported by libSystem).
+ * PROBE-LINK: System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation
+ * PROBE-LINK: usr/lib/libobjc.A.dylib
+ * PROBE-LINK: usr/lib/libicucore.A.dylib
+ */
 #include <stdio.h>
 #include <unistd.h>
 typedef unsigned int mp_t;
@@ -33,5 +37,6 @@ int main(void)
 	if (!c) printf("BOOTCHK look_up kr=0x%x (%s) port=0x%x\n", l, mach_error_string(l), lp);
 	int ok = !c && !l && sp && lp;
 	printf("BOOTCHK RESULT %s bootstrap=%s check_in=0x%x look_up=0x%x\n", ok ? "pass" : "fail", kind(bp), c, l);
+	printf("PROBE-%s bootstrap-probe\n", ok ? "OK" : "FAIL");
 	return ok ? 0 : 1;
 }

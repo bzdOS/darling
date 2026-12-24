@@ -133,12 +133,12 @@ int main(int argc, char **argv)
 		void *h = dlopen("/usr/lib/system/libsystem_platform.dylib",
 			RTLD_NOW | RTLD_NOLOAD);
 		if (!h) h = dlopen("/usr/lib/system/libsystem_platform.dylib", RTLD_NOW);
-		if (!h) { printf("ULOCK-RT dlopen-platform failed: %s\n", dlerror()); return 2; }
+		if (!h) { printf("ULOCK-RT dlopen-platform failed: %s\n", dlerror()); printf("PROBE-FAIL ulock-race-trace-probe: dlopen\n"); return 2; }
 		p_lock = (lock_fn)dlsym(h, "os_unfair_lock_lock");
 		if (!p_lock) p_lock = (lock_fn)dlsym(h, "_os_unfair_lock_lock");
 		p_unlock = (lock_fn)dlsym(h, "os_unfair_lock_unlock");
 		if (!p_unlock) p_unlock = (lock_fn)dlsym(h, "_os_unfair_lock_unlock");
-		if (!p_lock || !p_unlock) { printf("ULOCK-RT dlsym failed lock=%p unlock=%p err=%s\n", (void*)p_lock,(void*)p_unlock, dlerror()); return 2; }
+		if (!p_lock || !p_unlock) { printf("ULOCK-RT dlsym failed lock=%p unlock=%p err=%s\n", (void*)p_lock,(void*)p_unlock, dlerror()); printf("PROBE-FAIL ulock-race-trace-probe: dlsym\n"); return 2; }
 		g_mode = "real";
 		if (argc > 2) iters = atoi(argv[2]);
 	} else {
@@ -161,6 +161,8 @@ int main(int argc, char **argv)
 	}
 	printf("ULOCK-RT-VERDICT %s n=%d bad=%d\n",
 		nbad ? "FAIL" : "pass", iters, nbad);
+	printf("PROBE-%s ulock-race-trace-probe mode=%s n=%d bad=%d\n",
+		nbad ? "FAIL" : "OK", g_mode, iters, nbad);
 	fflush(stdout);
 	return nbad != 0;
 }
