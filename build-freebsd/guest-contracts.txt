@@ -103,9 +103,8 @@ bitmap-draw-probe 60
 bitmap-probe 60
 appkit-census-probe 60
 tz-probe 60
-libinfo-probe 60
 host-call-cost-probe 60
-thread-stacks-probe 120 full
+guest-siginfo-probe 60
 interrupt-left-altstack-probe 120 full
 guest-workqueue-nothread-probe 120 full
 guest-workqueue-stack-probe 60

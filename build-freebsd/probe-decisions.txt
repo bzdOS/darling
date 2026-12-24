@@ -58,7 +58,7 @@ appkit-census-probe waits first green run in the guest
 bitmap-draw-probe waits first green run in the guest
 bitmap-probe waits first green run in the guest
 catransaction-handlers-probe waits first green run in the guest
-crashpad-handshake-probe waits first green run in the guest
+crashpad-handshake-probe waits the handler of the program under test leaves before it answers
 debug-list-probe waits first green run in the guest
 dns-probe waits first green run in the guest
 framework-short-path-probe waits first green run in the guest
@@ -71,11 +71,11 @@ interrupt-jump-probe waits first green run in the guest
 interrupt-left-altstack-probe waits first green run in the guest
 kqueue-changes-probe waits first green run in the guest
 kqueue-last-close-probe waits first green run in the guest
-libinfo-probe waits first green run in the guest
+libinfo-probe waits libsystem_c keeps a copy of mbr_uid_to_uuid of its own, in front of the one of libsystem_info
 nscgcolor-probe waits first green run in the guest
 pset-members-probe waits first green run in the guest
 spawn-port-actions-probe waits first green run in the guest
-thread-stacks-probe waits first green run in the guest
+thread-stacks-probe waits libsystem_pthread binds its calls at the first use, and in a handler on an 8 KB stack the binder does not fit
 thread-state-in-call-probe waits first green run in the guest
 thread-state-running-probe waits first green run in the guest
 thread-suspend-wait-probe waits first green run in the guest

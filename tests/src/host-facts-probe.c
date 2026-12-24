@@ -922,8 +922,10 @@ static void named_words(void)
 	int most = 0, known, r;
 	size_t len = sizeof pages;
 
+	// a host which does not count its anonymous pages has no such name; any other error, or zero, is no answer
+	errno = 0;
 	r = sysctlbyname("vm.page_pageable_internal_count", &pages, &len, NULL, 0);
-	check("vm-internal-pages", r == 0 && pages != 0, pages, 1);
+	check("vm-internal-pages", r == 0 ? pages != 0 : errno == ENOENT, r ? errno : pages, r ? ENOENT : 1);
 	len = sizeof pages;
 	r = sysctlbyname("vm.page_purgeable_count", &pages, &len, NULL, 0);
 	check("vm-purgeable-pages", r == 0 && len == sizeof pages, len, sizeof pages);
