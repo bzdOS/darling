@@ -295,6 +295,8 @@ int mldr_trap_log_handlers = 1;
 #define LINUX_SYS_symlinkat     266
 #define LINUX_SYS_readlinkat    267
 #define LINUX_SYS_fchmodat      268
+#define LINUX_SYS_fchownat      260
+#define LINUX_SYS_lchown        94
 #define LINUX_SYS_statfs        137
 #define LINUX_SYS_fstatfs       138
 #define LINUX_SYS_timerfd_create 283
@@ -4641,6 +4643,13 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             freebsd_flags |= AT_SYMLINK_NOFOLLOW;
         return freebsd_raw_syscall(SYS_fchmodat, a1, a2, a3, freebsd_flags, 0, 0);
     }
+    case LINUX_SYS_fchownat: {
+        /* the AT_* values differ, see LINUX_SYS_fchmodat */
+        long freebsd_flags = 0;
+        if (a5 & 0x100)  freebsd_flags |= AT_SYMLINK_NOFOLLOW;
+        if (a5 & 0x1000) freebsd_flags |= AT_EMPTY_PATH;
+        return freebsd_raw_syscall(SYS_fchownat, a1, a2, a3, a4, freebsd_flags, 0);
+    }
     case LINUX_SYS_statfs:
     case LINUX_SYS_fstatfs: {
         /*
@@ -5645,6 +5654,8 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         return freebsd_raw_syscall(SYS_chown, a1, a2, a3, 0, 0, 0);
     case LINUX_SYS_fchown:
         return freebsd_raw_syscall(SYS_fchown, a1, a2, a3, 0, 0, 0);
+    case LINUX_SYS_lchown:
+        return freebsd_raw_syscall(SYS_lchown, a1, a2, a3, 0, 0, 0);
     case LINUX_SYS_umask:
         return freebsd_raw_syscall(SYS_umask, a1, 0, 0, 0, 0, 0);
     case LINUX_SYS_truncate:
