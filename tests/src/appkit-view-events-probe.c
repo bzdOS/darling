@@ -1,6 +1,6 @@
 /* appkit-view-events-probe: what a view is told when it enters, leaves and is hidden in a view tree, in which order and
- * what it can already see at that moment, and that sorting the subviews orders their layers too. An application that
- * starts its work in -viewDidMoveToWindow or -viewDidHide depends on it.
+ * what it can already see at that moment, and that sorting the subviews or placing one of them again orders their
+ * layers too. An application that starts its work in -viewDidMoveToWindow or -viewDidHide depends on it.
  * Needs no compositor: the window is allocated and never initialised. The only link dependency is libSystem; everything
  * else is loaded at run time. Prints "VIEW-EVENTS <case> ok|FAIL [log]" and then "PROBE-OK view-events: N cases" or
  * "PROBE-FAIL view-events: F of N cases failed"; exit code 0 / 1. */
@@ -108,6 +108,31 @@ static void order_of(char *out, int layers)
 	out[at] = 0;
 }
 
+/* appends the order as it is now to what was seen, and tells whether it is the expected one for views and layers */
+static int order_is(const char *expected)
+{
+	char order[VIEWS + 1], layers[VIEWS + 1];
+	order_of(order, 0);
+	order_of(layers, 1);
+	size_t used = strlen(seen);
+	snprintf(seen + used, sizeof seen - used, "views=%s layers=%s ", order, layers);
+	return !strcmp(order, expected) && !strcmp(layers, expected);
+}
+
+/* NSWindowAbove is 1, NSWindowBelow -1; a relative of -1 stands for nil */
+static void place(int view, long ordering, int relative)
+{
+	seen[0] = 0;
+	SEND(void, id, long, id)(views[r], S("addSubview:positioned:relativeTo:"), views[view], ordering,
+			relative < 0 ? 0 : views[relative]);
+}
+
+static void replace(int old, int view)
+{
+	seen[0] = 0;
+	SEND(void, id, id)(views[r], S("replaceSubview:with:"), views[old], views[view]);
+}
+
 int main(void)
 {
 	void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOW | RTLD_GLOBAL);
@@ -197,6 +222,34 @@ int main(void)
 	order_of(layers, 1);
 	snprintf(seen + strlen(seen), sizeof seen - strlen(seen), "views=%s layers=%s", order, layers);
 	res("sorting-orders-views-and-layers-and-moves-nothing", was("views=cba layers=cba"));
+
+	/* a view already among the subviews is taken out before it is put back: the places move by one under it */
+	place(c, 1, b);
+	res("a-view-moved-above-a-sibling-lands-just-above-it", order_is("bca"));
+	place(b, -1, a);
+	res("a-view-moved-below-a-sibling-lands-just-below-it", order_is("cba"));
+	place(c, 1, c);
+	res("a-view-placed-relative-to-itself-stays", order_is("cba"));
+	int lowest, highest;
+	place(a, -1, -1);
+	lowest = order_is("acb");
+	SEND(void, id, long, id)(views[r], S("addSubview:positioned:relativeTo:"), views[a], 1, 0);
+	highest = order_is("cba");
+	res("relative-to-nothing-is-under-or-over-all", lowest && highest);
+	/* i is a subview of h */
+	place(a, -1, i);
+	lowest = order_is("acb");
+	SEND(void, id, long, id)(views[r], S("addSubview:positioned:relativeTo:"), views[a], 1, views[i]);
+	highest = order_is("cba");
+	res("relative-to-a-view-of-another-parent-is-the-same", lowest && highest);
+	/* s is a subview of q */
+	place(s, -1, b);
+	res("a-view-of-another-parent-comes-in-at-the-place-named",
+			order_is("csba") && superview_of(views[s]) == views[r]);
+	replace(b, c);
+	res("a-lower-sibling-takes-the-place-of-the-replaced-one", order_is("sca"));
+	replace(a, s);
+	res("a-lower-sibling-takes-the-place-of-the-topmost-one", order_is("cs"));
 
 	if (failed)
 		printf("PROBE-FAIL view-events: %d of %d cases failed\n", failed, total);

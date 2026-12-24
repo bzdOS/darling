@@ -1,6 +1,6 @@
 /* window-resize-animation-probe: an animated change of a window frame is complete when the call returns, one made
- * from an observer of the notifications of another does not raise, the later change wins, and the resize time grows
- * with the distance.
+ * from an observer of the notifications of another does not raise, the later change wins, an animated change announces
+ * itself around the change and a plain one does not, and the resize time grows with the distance.
  * Needs a Wayland compositor: WAYLAND_DISPLAY and XDG_RUNTIME_DIR. The only link dependency is libSystem;
  * everything else is loaded at run time.
  * Prints "WINDOW-RESIZE <case> ok|FAIL (...)" and then "PROBE-OK window-resize-animation: N cases" or
@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <string.h>
 #include <dlfcn.h>
 #include <mach/mach_time.h>
 
@@ -33,6 +34,8 @@ static int finished;       /* NSWindowDidAnimateNotification seen */
 static int on_resize;      /* set next_frame from the next didResize */
 static int on_finish;      /* animate to next_frame from the next didAnimate */
 static Rect next_frame;
+/* the notifications of the window, a letter each: will animate, resized, moved, animating, did animate */
+static char heard[32];
 static int failed, total;
 
 static void die(const char *what)
@@ -85,11 +88,25 @@ static void set(Rect frame, int animate)
 	SEND(void, Rect, signed char, signed char)(window, S("setFrame:display:animate:"), frame, 1, animate);
 }
 
+static void hear(char letter)
+{
+	size_t used = strlen(heard);
+	if (used + 1 < sizeof heard) {
+		heard[used] = letter;
+		heard[used + 1] = 0;
+	}
+}
+
+static void will_animate(id self, SEL cmd, id note) { hear('w'); }
+static void did_move(id self, SEL cmd, id note) { hear('m'); }
+static void animating(id self, SEL cmd, id note) { hear('g'); }
+
 static void did_resize(id self, SEL cmd, id note)
 {
 	(void)self;
 	(void)cmd;
 	(void)note;
+	hear('r');
 	if (on_resize) {
 		on_resize = 0;
 		set(next_frame, 0);
@@ -101,6 +118,7 @@ static void did_animate(id self, SEL cmd, id note)
 	(void)self;
 	(void)cmd;
 	(void)note;
+	hear('d');
 	finished++;
 	if (on_finish) {
 		on_finish = 0;
@@ -116,11 +134,35 @@ static void expect_frame(const char *name, Rect wanted, int notified)
 	msg_stret(&at_once, window, S("frame"));
 	pump(1.0);
 	msg_stret(&later, window, S("frame"));
-	snprintf(detail, sizeof detail, "%.0fx%.0f at once, %.0fx%.0f later, wanted %.0fx%.0f; %d finished, wanted %d",
-			at_once.w, at_once.h, later.w, later.h, wanted.w, wanted.h, finished, notified);
-	int ok = at_once.w == wanted.w && at_once.h == wanted.h && later.w == wanted.w && later.h == wanted.h &&
+	snprintf(detail, sizeof detail,
+			"%.0fx%.0f+%.0f+%.0f at once, %.0fx%.0f+%.0f+%.0f later, wanted %.0fx%.0f+%.0f+%.0f; "
+			"%d finished, wanted %d",
+			at_once.w, at_once.h, at_once.x, at_once.y, later.w, later.h, later.x, later.y,
+			wanted.w, wanted.h, wanted.x, wanted.y, finished, notified);
+	int ok = !memcmp(&at_once, &wanted, sizeof wanted) && !memcmp(&later, &wanted, sizeof wanted) &&
 			finished == notified;
 	printf("WINDOW-RESIZE %s %s (%s)\n", name, ok ? "ok" : "FAIL", detail);
+	fflush(stdout);
+	total++;
+	failed += !ok;
+}
+
+/* what is heard while the frame changes, with and without animation */
+static void expect_announced(const char *name, Rect from, Rect to)
+{
+	char animated[sizeof heard];
+
+	set(from, 0);
+	heard[0] = 0;
+	set(to, 1);
+	strcpy(animated, heard);
+	set(from, 0);
+	heard[0] = 0;
+	set(to, 0);
+
+	int ok = !strcmp(animated, "wrmgd") && !strcmp(heard, "rm");
+
+	printf("WINDOW-RESIZE %s %s (animated [%s], plain [%s])\n", name, ok ? "ok" : "FAIL", animated, heard);
 	fflush(stdout);
 	total++;
 	failed += !ok;
@@ -164,6 +206,9 @@ int main(void)
 	id observer_class = allocate_class(C("NSObject"), "ResizeProbeObserver", 0);
 	add_method(observer_class, S("didResize:"), (void *)did_resize, "v24@0:8@16");
 	add_method(observer_class, S("didAnimate:"), (void *)did_animate, "v24@0:8@16");
+	add_method(observer_class, S("willAnimate:"), (void *)will_animate, "v24@0:8@16");
+	add_method(observer_class, S("didMove:"), (void *)did_move, "v24@0:8@16");
+	add_method(observer_class, S("animating:"), (void *)animating, "v24@0:8@16");
 	register_class(observer_class);
 
 	app = SEND(id)(C("NSApplication"), S("sharedApplication"));
@@ -184,8 +229,14 @@ int main(void)
 			*(id *)need(appkit, "NSWindowDidResizeNotification"), window);
 	SEND(void, id, SEL, id, id)(center, S("addObserver:selector:name:object:"), observer, S("didAnimate:"),
 			*(id *)need(appkit, "NSWindowDidAnimateNotification"), window);
+	SEND(void, id, SEL, id, id)(center, S("addObserver:selector:name:object:"), observer, S("willAnimate:"),
+			*(id *)need(appkit, "NSWindowWillAnimateNotification"), window);
+	SEND(void, id, SEL, id, id)(center, S("addObserver:selector:name:object:"), observer, S("didMove:"),
+			*(id *)need(appkit, "NSWindowDidMoveNotification"), window);
+	SEND(void, id, SEL, id, id)(center, S("addObserver:selector:name:object:"), observer, S("animating:"),
+			*(id *)need(appkit, "NSWindowAnimatingNotification"), window);
 
-	Rect start = { 100, 100, 320, 260 }, grown = { 100, 100, 470, 390 }, other = { 100, 100, 600, 390 };
+	Rect start = { 100, 100, 320, 260 }, grown = { 130, 80, 470, 390 }, other = { 100, 100, 600, 390 };
 
 	set(start, 0);
 	finished = 0;
@@ -195,6 +246,8 @@ int main(void)
 
 	set(grown, 1);
 	expect_frame("complete-on-return", grown, 1);
+
+	expect_announced("an-animated-change-is-announced-around-the-change", start, grown);
 
 	set(start, 0);
 	finished = 0;

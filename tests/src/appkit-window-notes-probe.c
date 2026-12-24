@@ -1,13 +1,18 @@
 /* appkit-window-notes-probe: a child window is ordered in next to its parent and leaves the main window as it was, and a
  * delegate hears of the screen, backing and full screen changes of its window. A closed child stays closed, and a window
- * closed before a change of full screen ends is not told of the end.
+ * closed before a change of full screen ends is not told of the end, nor one that left the screen of a screen change.
+ * Miniaturizing is announced, takes the key and the main status and then is done; restoring is done and then gives them
+ * back, and the children leave and return with the window. The compositor is told to have said that it minimizes, so
+ * that one which does not (sway) runs the same AppKit path; and to hold the window active already, so that the focus it
+ * gets back when the children leave is no news.
  * Needs a Wayland compositor, a headless one is enough: give XDG_RUNTIME_DIR, WAYLAND_DISPLAY and DARLING_GUEST_EXPOSE
  * in PROBE_ENV. With SCREEN_CHANGE_SECS=<n> it also waits that long for the delegate to hear of another output size,
  * which the host has to make meanwhile (swaymsg output HEADLESS-1 resolution ...). The only link dependency is
- * libSystem; everything else is loaded at run time. Prints "WINDOW-NOTES <case> ok|FAIL" and then
+ * libSystem; everything else is loaded at run time. Prints "WINDOW-NOTES <case> ok|FAIL [log]" and then
  * "PROBE-OK window-notes: N cases" or "PROBE-FAIL window-notes: F of N cases failed"; exit code 0 / 1. */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <dlfcn.h>
 
 #define FW "/System/Library/Frameworks/"
@@ -25,7 +30,10 @@ static SEL (*selector)(const char *);
 
 static int failed, total;
 static int screen, backing, will_enter, did_enter, will_exit, did_exit;
-static id app, run_mode;
+static id app, run_mode, parent;
+/* what the delegate heard about miniaturizing, key and main, a letter each, while it is recorded */
+static char heard[32];
+static int recording;
 
 static void die(const char *what)
 {
@@ -51,6 +59,36 @@ static void res(const char *name, int ok)
 		failed++;
 }
 
+static void hear(char letter)
+{
+	size_t used = strlen(heard);
+	if (recording && used + 1 < sizeof heard) {
+		heard[used] = letter;
+		heard[used + 1] = 0;
+	}
+}
+
+static void record(void)
+{
+	heard[0] = 0;
+	recording = 1;
+}
+
+static void res_heard(const char *name, int ok)
+{
+	printf("WINDOW-NOTES %s heard [%s]\n", name, heard);
+	res(name, ok);
+	recording = 0;
+}
+
+static void on_will_miniaturize(id self, SEL cmd, id note) { hear('W'); }
+static void on_did_miniaturize(id self, SEL cmd, id note) { hear('M'); }
+static void on_did_deminiaturize(id self, SEL cmd, id note) { hear('D'); }
+/* capitals: the application still named the window when it was said to have lost the status */
+static void on_resign_key(id self, SEL cmd, id note) { hear(SEND(id)(app, S("keyWindow")) == parent ? 'K' : 'k'); }
+static void on_resign_main(id self, SEL cmd, id note) { hear(SEND(id)(app, S("mainWindow")) == parent ? 'N' : 'm'); }
+static void on_become_key(id self, SEL cmd, id note) { hear('b'); }
+static void on_become_main(id self, SEL cmd, id note) { hear('a'); }
 static void on_screen(id self, SEL cmd, id note) { screen++; }
 static void on_backing(id self, SEL cmd, id note) { backing++; }
 static void on_will_enter(id self, SEL cmd, id note) { will_enter++; }
@@ -76,6 +114,13 @@ static id new_window(double x, double y)
 	/* titled, so that it may become the key and the main window */
 	return SEND(id, Rect, unsigned long, unsigned long, signed char)(SEND(id)(C("NSWindow"), S("alloc")),
 	    S("initWithContentRect:styleMask:backing:defer:"), frame, 15UL, 2UL, 0);
+}
+
+/* what a backend does for each window on screen when the screen they are on changes */
+static void queue_screen_change(id window)
+{
+	SEND(void, SEL, id, signed char)(window, S("performSelectorOnMainThread:withObject:waitUntilDone:"),
+	    S("_postScreenChange"), 0, 0);
 }
 
 static void post(id window, void *appkit, const char *name)
@@ -108,12 +153,20 @@ int main(void)
 	add_method(delegate_class, S("windowDidEnterFullScreen:"), (void *)on_did_enter, "v24@0:8@16");
 	add_method(delegate_class, S("windowWillExitFullScreen:"), (void *)on_will_exit, "v24@0:8@16");
 	add_method(delegate_class, S("windowDidExitFullScreen:"), (void *)on_did_exit, "v24@0:8@16");
+	add_method(delegate_class, S("windowWillMiniaturize:"), (void *)on_will_miniaturize, "v24@0:8@16");
+	add_method(delegate_class, S("windowDidMiniaturize:"), (void *)on_did_miniaturize, "v24@0:8@16");
+	add_method(delegate_class, S("windowDidDeminiaturize:"), (void *)on_did_deminiaturize, "v24@0:8@16");
+	add_method(delegate_class, S("windowDidResignKey:"), (void *)on_resign_key, "v24@0:8@16");
+	add_method(delegate_class, S("windowDidResignMain:"), (void *)on_resign_main, "v24@0:8@16");
+	add_method(delegate_class, S("windowDidBecomeKey:"), (void *)on_become_key, "v24@0:8@16");
+	add_method(delegate_class, S("windowDidBecomeMain:"), (void *)on_become_main, "v24@0:8@16");
 	register_class(delegate_class);
 
 	app = SEND(id)(C("NSApplication"), S("sharedApplication"));
 	run_mode = SEND(id, const char *)(C("NSString"), S("stringWithUTF8String:"), "kCFRunLoopDefaultMode");
 
-	id parent = new_window(100, 100), child = new_window(120, 120), under = new_window(140, 140);
+	parent = new_window(100, 100);
+	id child = new_window(120, 120), under = new_window(140, 140);
 	id delegate = SEND(id)(SEND(id)(C("NotesProbeDelegate"), S("alloc")), S("init"));
 	SEND(void, id)(parent, S("setDelegate:"), delegate);
 	SEND(void, id)(parent, S("makeKeyAndOrderFront:"), 0);
@@ -149,6 +202,57 @@ int main(void)
 		pump(atoi(wait) * 10, &screen);
 		res("another-output-size-is-a-screen-change", screen > 0);
 	}
+
+	SEND(void, id)(parent, S("makeKeyAndOrderFront:"), 0);
+	pump(10, 0);
+	id platform = SEND(id)(parent, S("platformWindow"));
+	int was_both = SEND(id)(app, S("keyWindow")) == parent && SEND(id)(app, S("mainWindow")) == parent;
+
+	/* nothing is heard from the compositor between a call and what is looked at after it */
+	SEND(void, signed char)(platform, S("_setActivated:"), 1);
+	SEND(void, signed char)(platform, S("_setCompositorMinimizes:"), 0);
+	record();
+	SEND(void, id)(parent, S("miniaturize:"), 0);
+	res_heard("a-window-that-cannot-be-miniaturized-is-not-told-that-it-will",
+	    was_both && !SEND(signed char)(parent, S("isMiniaturized")) && !heard[0]);
+
+	SEND(void, signed char)(platform, S("_setCompositorMinimizes:"), 1);
+	record();
+	SEND(void, id)(parent, S("miniaturize:"), 0);
+	res_heard("miniaturizing-is-announced-takes-key-and-main-and-is-done", !strcmp(heard, "WkmM"));
+	res("a-child-leaves-with-its-miniaturized-parent", !SEND(signed char)(under, S("isVisible")));
+	/* the deactivation a backend reports for a window that left orders the children in again: not now */
+	SEND(void, id, signed char)(parent, S("platformWindowDeactivated:checkForAppDeactivation:"), 0, 0);
+	res("a-deactivation-leaves-the-children-of-a-miniaturized-window-away",
+	    !SEND(signed char)(under, S("isVisible")));
+	record();
+	SEND(void, id)(parent, S("deminiaturize:"), 0);
+	res_heard("restoring-is-done-and-then-gives-key-and-main-back", !strcmp(heard, "Dba"));
+	res("a-child-comes-back-with-its-restored-parent",
+	    SEND(signed char)(under, S("isVisible")) && SEND(signed char)(child, S("isVisible")));
+	pump(5, 0);
+	SEND(void, signed char)(platform, S("_setActivated:"), 1);
+	SEND(void, id)(parent, S("miniaturize:"), 0);
+	record();
+	SEND(void, id)(parent, S("makeKeyAndOrderFront:"), 0);
+	res_heard("ordering-a-miniaturized-window-front-restores-it-and-says-so",
+	    !SEND(signed char)(parent, S("isMiniaturized")) && heard[0] == 'D');
+	SEND(void, signed char)(platform, S("_setCompositorMinimizes:"), 0);
+	pump(5, 0);
+
+	id other = new_window(160, 160);
+	SEND(void, id)(other, S("setDelegate:"), delegate);
+	SEND(void, id)(other, S("orderFront:"), 0);
+	pump(5, 0);
+	screen = 0;
+	queue_screen_change(other);
+	pump(20, &screen);
+	res("a-window-on-screen-is-told-of-a-queued-screen-change", screen == 1);
+	screen = 0;
+	queue_screen_change(other);
+	SEND(void, id)(other, S("orderOut:"), 0);
+	pump(5, 0);
+	res("a-window-that-left-the-screen-meanwhile-is-not-told", screen == 0);
 
 	/* the activation a backend reports orders the children in again: a closed one is none of them */
 	SEND(void)(child, S("close"));

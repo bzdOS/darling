@@ -1,5 +1,7 @@
 /* composite-only-probe: a change of a layer is composited without any view drawing, a view marked for display is
- * drawn alone and once, and the pixels of the window after either are those of a full redraw.
+ * drawn alone and once, and the pixels of the window after either are those of a full redraw. A view that moves,
+ * resizes or leaves takes the picture of its layers with it, and a pass that moved pixels on the window while it drew
+ * is followed by a full one.
  * Needs a Wayland compositor: WAYLAND_DISPLAY and XDG_RUNTIME_DIR. The only link dependency is libSystem;
  * everything else is loaded at run time.
  * Prints "COMPOSITE-ONLY <case> ok|FAIL (...)" and then "PROBE-OK composite-only: N cases" or
@@ -17,6 +19,7 @@ typedef void *id;
 typedef void *SEL;
 typedef struct { double x, y, w, h; } Rect;
 typedef struct { double x, y; } Point;
+typedef struct { double w, h; } Size;
 
 static void *msg;
 static id (*getClass)(const char *);
@@ -41,6 +44,8 @@ enum { CONTENT, FIRST, SECOND, HOST, VIEWS };
 static id app, default_mode, window, view[VIEWS], hosted;
 static int draws[VIEWS];
 static int version; /* selects the colour the content view draws */
+static int translucent; /* the second view draws at half alpha */
+static int scrolls; /* the second view moves pixels, by nothing, the next time it draws */
 static int failed, total;
 
 static void die(const char *what)
@@ -89,8 +94,15 @@ static void draw_view(id self, SEL cmd, Rect dirty)
 	if (i == CONTENT)
 		fill_color(port, version ? 0.9 : 0.2, 0.2, version ? 0.2 : 0.9, 1);
 	else
-		fill_color(port, 0.1 * i, 0.7, 0.3, 1);
+		fill_color(port, 0.1 * i, 0.7, 0.3, i == SECOND && translucent ? 0.5 : 1);
 	fill_rect(port, all);
+	if (i == SECOND && scrolls) {
+		Rect some = { 0, 0, 10, 10 };
+		Size none = { 0, 0 };
+
+		scrolls = 0;
+		SEND(void, Rect, Size)(self, S("scrollRect:by:"), some, none);
+	}
 }
 
 /* only the content view paints everything under the others */
@@ -353,6 +365,58 @@ int main(void)
 	forget_draws();
 	set_contents(image(0, 0.6, 0.6, 1));
 	check("layer-change-after-a-resize", 0, 0, 0, 1);
+
+	/* a half transparent store composited over its own earlier picture shows it */
+	translucent = 1;
+	mark(SECOND);
+	pump(0.6);
+	mark(CONTENT);
+	pump(0.6);
+	forget_draws();
+	scrolls = 1;
+	mark(SECOND);
+	check("pixels-moved-while-drawing-are-repaired-by-a-full-pass", 1, 0, 1, !scrolls);
+	translucent = 0;
+	mark(SECOND);
+	pump(0.6);
+	mark(CONTENT);
+	pump(0.6);
+	forget_draws();
+
+	/* nothing but the frame changes from here on: no layer is told and no view is marked by hand */
+	Point away = { 190, 120 };
+	SEND(void, Point)(view[HOST], S("setFrameOrigin:"), away);
+	check("a-moved-layer-view-is-composited-at-its-new-place", 0, 0, 0,
+			pixel(HOST, 40, 30) != pixel(CONTENT, 12, 200) && pixel(CONTENT, 230, 40) == pixel(CONTENT, 12, 200));
+
+	Size smaller = { 60, 40 };
+	SEND(void, Size)(view[FIRST], S("setFrameSize:"), smaller);
+	check("a-resized-layer-view-draws-again", 0, 1, 0, pixel(CONTENT, 80, 60) == pixel(CONTENT, 12, 200));
+
+	Rect spot = { 20, 150, 100, 70 }, inside = { 10, 10, 40, 30 };
+	id box = SEND(id, Rect)(SEND(id)(C("NSView"), S("alloc")), S("initWithFrame:"), spot);
+	id carried = SEND(id, Rect)(SEND(id)(C("NSView"), S("alloc")), S("initWithFrame:"), inside);
+	id carried_layer = SEND(id)(SEND(id)(C("CALayer"), S("alloc")), S("init"));
+	SEND(void, id)(carried_layer, S("setContents:"), image(0, 0.9, 0.9, 1));
+	SEND(void, id)(carried, S("setLayer:"), carried_layer);
+	SEND(void, id)(box, S("addSubview:"), carried);
+	SEND(void, id)(view[CONTENT], S("addSubview:"), box);
+	mark(CONTENT);
+	pump(0.6);
+	forget_draws();
+	uint32_t shown_there = pixel(CONTENT, 40, 175);
+	if (shown_there == pixel(CONTENT, 12, 200))
+		die("the layer under a plain view was never composited");
+	Point lower = { 20, 250 };
+	SEND(void, Point)(box, S("setFrameOrigin:"), lower);
+	check("a-layer-under-a-moved-plain-view-follows", 0, 0, 0,
+			pixel(CONTENT, 40, 175) == pixel(CONTENT, 12, 200) && pixel(CONTENT, 40, 275) == shown_there);
+
+	/* moved and taken out before anything is composited: what is left is at the old place */
+	SEND(void, Point)(view[HOST], S("setFrameOrigin:"), back);
+	SEND(void)(view[HOST], S("removeFromSuperview"));
+	check("a-removed-layer-view-leaves-nothing-behind", 1, 0, 0,
+			pixel(CONTENT, 230, 150) == pixel(CONTENT, 12, 200));
 
 	if (failed)
 		printf("PROBE-FAIL composite-only: %d of %d cases failed\n", failed, total);
