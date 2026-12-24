@@ -12,7 +12,7 @@
  * from the sources has a wait loop of its own, and going through it would lift a due modal deadline twice. The
  * replacement waits on the Wayland socket and the run loop in slices of at most 20 ms until an event is queued, a run
  * loop source ran, or the deadline passed; a deadline that is already due in NSModalPanelRunLoopMode is lifted to 50 ms.
- * Reads events with wl_display_dispatch once poll reports the socket readable.
+ * Reads events with wl_display_dispatch once poll reports the socket readable. A connection error ends the process.
  * If the wl_* functions cannot be resolved the original method runs unchanged. */
 #include "../objc-proto.h"
 typedef void *Ivar;
@@ -30,15 +30,17 @@ extern int poll(struct pollfd *fds, unsigned long nfds, int timeout);
 extern int strcmp(const char *a, const char *b);
 extern char *strstr(const char *a, const char *b);
 extern unsigned long strlen(const char *a);
-extern int *__error(void);
 extern long write(int, const void *, unsigned long);
+extern int snprintf(char *buf, unsigned long size, const char *fmt, ...);
+extern void _exit(int status);
 struct mach_header;
 extern void _dyld_register_func_for_add_image(void (*func)(const struct mach_header *, long));
 
 #define RTLD_NOLOAD 0x10
 #define RTLD_LAZY 1
 #define POLLIN 1
-#define EAGAIN_ 35
+#define POLLERR 8
+#define POLLHUP 0x10
 
 /* Compositor-driven resize. The backend's xdg_toplevel.configure callback ignores width/height, so after sway tiled the
  * window the shm buffer stayed at the size it was created with. -[WaylandWindow initWithDelegate:] is wrapped: once it has
@@ -154,7 +156,34 @@ static int (*p_dispatch)(void *);
 static int (*p_dispatch_pending)(void *);
 static int (*p_flush)(void *);
 static int (*p_get_fd)(void *);
+static int (*p_get_error)(void *);
+static unsigned int (*p_get_protocol_error)(void *, const void **, unsigned int *);
 static long display_off = -1;
+
+/* START_WAYLAND_DISCONNECT
+ * A connection error is final: every later read and dispatch fails at once and the socket stays readable, so waiting
+ * on would only spin. An AppKit application ends when it loses the window server, and so does this one, without exit
+ * handlers: they would talk to the display that is gone. Numbers are the host's (errno of the host libwayland). */
+static void check_connection(void *d)
+{
+    char line[160];
+    const struct { const char *name; } *iface = 0;
+    unsigned int id = 0, code = 0;
+    int err, n;
+    if (!p_get_error || !(err = p_get_error(d)))
+        return;
+    if (p_get_protocol_error)
+        code = p_get_protocol_error(d, (const void **)&iface, &id);
+    if (iface)
+        n = snprintf(line, sizeof(line), "WAYLAND-EVENTS: protocol error %u on %s@%u (errno %d), terminating\n", code,
+                     iface->name, id, err);
+    else
+        n = snprintf(line, sizeof(line), "WAYLAND-EVENTS: connection to the compositor lost (errno %d), terminating\n", err);
+    if (n > 0)
+        write(2, line, n < (int)sizeof(line) ? (unsigned long)n : sizeof(line) - 1);
+    _exit(1);
+}
+/* END_WAYLAND_DISCONNECT */
 
 static double now_ref(void)
 {
@@ -173,15 +202,17 @@ static void wait_wayland(void *d, double seconds)
     struct pollfd pfd;
     int ms, r;
     p_dispatch_pending(d);
-    if (p_flush(d) < 0 && *__error() != EAGAIN_)
-        return;
+    /* a flush that fails with a broken pipe leaves no error behind: only reading the socket finds it, and the
+     * compositor's last words with it */
+    p_flush(d);
     pfd.fd = p_get_fd(d);
     pfd.events = POLLIN;
     pfd.revents = 0;
     ms = seconds <= 0 ? 0 : (int)(seconds * 1000.0 + 0.5);
     r = poll(&pfd, 1, ms);
-    if (r > 0 && (pfd.revents & POLLIN))
+    if (r > 0 && (pfd.revents & (POLLIN | POLLERR | POLLHUP)))
         p_dispatch(d);
+    check_connection(d);
     apply_pending();
 }
 
@@ -195,6 +226,7 @@ static id wayland_next_event(id self, SEL cmd, unsigned long mask, id untilDate,
         return ((id (*)(id, SEL, unsigned long, id, id, char))orig_next)(self, cmd, mask, untilDate, mode, dequeue);
     queue = *(id *)((char *)self + ivar_getOffset(qv));
     p_dispatch_pending(d);
+    check_connection(d);
     apply_pending();
     p_flush(d);
     now = now_ref();
@@ -223,6 +255,7 @@ static id wayland_next_event(id self, SEL cmd, unsigned long mask, id untilDate,
     /* what the previous binary's method did before the base class: run loop sources may have queued requests */
     p_dispatch_pending(d);
     p_flush(d);
+    check_connection(d);
     return ((id (*)(id, SEL, unsigned long, id, id, char))class_getMethodImplementation(objc_getClass("NSDisplay"), cmd))(
         self, cmd, mask, date_now(), mode, dequeue);
     /* END_WAYLAND_EVENTS_BASE_CALL */
@@ -273,6 +306,8 @@ static void try_add(void)
     p_dispatch_pending = dlsym(h, "wl_display_dispatch_pending");
     p_flush = dlsym(h, "wl_display_flush");
     p_get_fd = dlsym(h, "wl_display_get_fd");
+    p_get_error = dlsym(h, "wl_display_get_error");
+    p_get_protocol_error = dlsym(h, "wl_display_get_protocol_error");
     iv = class_getInstanceVariable(c, "_display");
     if (iv)
         display_off = ivar_getOffset(iv);
@@ -294,6 +329,8 @@ static void try_add(void)
         if (toplevel_off >= 0 && wdelegate_off >= 0)
             orig_win_init = class_replaceMethod(c, S("initWithDelegate:"), (IMP)win_init, "@24@0:8@16");
     }
+    if (done && !p_get_error)
+        NOTE("WAYLAND-EVENTS: wl_display_get_error not found, a lost connection goes unnoticed");
     if (done)
         write(2, "WAYLAND-EVENTS installed: blocking event wait in -[WaylandDisplay nextEventMatchingMask:...]\n", 93);
 }
