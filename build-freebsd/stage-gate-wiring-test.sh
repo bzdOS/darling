@@ -7,6 +7,8 @@
 #       the marker md5 is preserved, and staged==build md5-пара is green while the base overlay is older;
 #   (а)/(б) an empty staged tree scans red pre-staging, then a post-STAGE-ONCE re-scan of the populated
 #       tree clears it (re-eval);
+#   reference: an image without a build reference is red by name; the framework-rebuild-guard record
+#       wins over a stub-data copy; the copy is looked up under the name the generator writes;
 #   non-keep refresh creates nested target dirs before the copy (mkdir -p), privileged cp overridden
 #       to plain cp via STAGE_GATE_SUDO="" so the test needs no sudo.
 # Prints one line: STAGE-GATE-WIRING-TEST pass|fail [checks]; exit 0 on pass.
@@ -32,6 +34,9 @@ printf 'pre-marker-overlay-bytes' > "$OV/usr/lib/darling-extras.dylib"
 printf 'avfoundation-image-bytes' > "$OV/System/Library/Frameworks/AVFoundation.framework/Versions/A/AVFoundation"
 printf 'marker-build-bytes-fresh' > "$REF/usr/lib/darling-extras.dylib"
 MARK_MD5=$(m "$REF/usr/lib/darling-extras.dylib")
+# the build references the generator leaves in stub-data
+printf 'pre-marker-overlay-bytes' > "$W/darling_extras_dylib"
+printf 'avfoundation-image-bytes' > "$W/AVFoundation"
 IMG="$W/images.txt"
 {
 	echo "$OV/usr/lib/darling-extras.dylib"
@@ -82,11 +87,41 @@ printf 'runtime-lib-bytes' > "$RUN4/usr/lib/libSystem.B.dylib"
 printf 'runtime-lib-bytes' > "$SO4/usr/lib/libSystem.B.dylib"
 BAKED_ROOT="/images-generation/overlay"
 echo "$BAKED_ROOT/usr/lib/libSystem.B.dylib" > "$W4/images.txt"
+printf 'runtime-lib-bytes' > "$W4/libSystem_B_dylib"
 DARLING_OVERLAY="$RUN4"; SO="$SO4"; W="$W4"
 DARLING_KEEP_LOCAL=1; STAGE_GATE_KEEP_STAGED=0; export DARLING_OVERLAY SO W DARLING_KEEP_LOCAL STAGE_GATE_KEEP_STAGED
 gate_image_scan
 [ -z "$bad" ]; ck deprefix-any-overlay-green $?
 case "$bad" in *images-generation*) false;; *) true;; esac; ck deprefix-no-baked-abspath $?
+
+# === CASE 5: no reference for an image -> red by name, staged == overlay or not
+DARLING_OVERLAY="$OV"; SO="$T/staged"; W="$BD/stub-data"; export DARLING_OVERLAY SO W
+AV=System/Library/Frameworks/AVFoundation.framework/Versions/A/AVFoundation
+AV_MD5=$(m "$OV/$AV")
+populate_staged
+rm "$W/AVFoundation"
+for kl in 1 0; do
+	DARLING_KEEP_LOCAL=$kl; export DARLING_KEEP_LOCAL
+	gate_image_scan
+	case "$bad" in *"$AV(built=none "*) true;; *) false;; esac; ck "noref-red-keep$kl" $?
+done
+
+# === CASE 6: the guard record is the reference; a stub-data copy left from an older build does not count
+printf 'left-from-an-older-build' > "$W/AVFoundation"
+echo "$AV $AV_MD5 sources" > "$BD/framework-build-md5.txt"
+gate_image_scan
+case "$bad" in *AVFoundation*) false;; *) true;; esac; ck record-over-stale-copy $?
+printf 'avfoundation-image-bytes' > "$W/AVFoundation"
+echo "$AV 00000000000000000000000000000000 sources" > "$BD/framework-build-md5.txt"
+gate_image_scan
+case "$bad" in *"$AV(built=00000000000000000000000000000000 "*) true;; *) false;; esac; ck record-mismatch-red $?
+rm "$BD/framework-build-md5.txt"
+
+# === CASE 7: the copy of a dashed name is darling_extras_dylib: one that differs from the overlay is red
+printf 'another-build' > "$W/darling_extras_dylib"
+printf 'pre-marker-overlay-bytes' > "$SO/usr/lib/darling-extras.dylib"
+gate_image_scan
+case "$bad" in *"darling-extras.dylib(built=$(m "$W/darling_extras_dylib") "*) true;; *) false;; esac; ck dashed-name-reference $?
 
 sh -n "$GATE"; ck syntax-gate $?
 sh -n "$HERE/chrome-sr-batch.sh"; ck syntax-batch $?

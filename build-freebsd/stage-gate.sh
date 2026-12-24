@@ -195,12 +195,15 @@ fi
 # (ImageIO: build-imageio.sh, which keeps its build reference in stub-data: an overlay copy that is not that build is red)
 # (IOSurface, CoreVideo: build-gui.sh, which keeps their build references in stub-data: an overlay copy that is not that
 # build is red)
-# (AppKit: build-appkit.sh stages it into the overlay only; there is no stub-data copy, so the line compares overlay vs staged:
-# a missing built file leaves built=overlay below, a stale staged copy is refreshed or reported like any other image)
+# (AppKit: built from its sources by build-gui.sh, its reference is the framework-rebuild-guard.sh record like that of every
+# image of framework-stage-list.txt)
 EXTRA_IMAGES="usr/lib/SystemConfigurationExtras.dylib System/Library/Frameworks/AppKit.framework/Versions/C/AppKit System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo"
 # START_GATE_IMAGE_SCAN
-# Contract: gate_image_scan hashes every gated image (images.txt + EXTRA_IMAGES) as built
-# (stub-data), overlay ($DARLING_OVERLAY) and staged ($SO). images.txt stores absolute paths
+# Contract: gate_image_scan hashes every gated image (images.txt + EXTRA_IMAGES) as built (the
+# reference), overlay ($DARLING_OVERLAY) and staged ($SO). The reference is the build record of
+# framework-rebuild-guard.sh for an image of the stage list, else the copy its builder left in
+# stub-data; an image with neither is red, because the overlay compared with itself proves nothing.
+# images.txt stores absolute paths
 # baked at generation time, so the guest-relative r is the $DARLING_OVERLAY prefix when present
 # and otherwise the suffix from the guest root (usr/System/private) — de-prefixed for any overlay.
 # DARLING_KEEP_LOCAL=1 (or STAGE_GATE_KEEP_STAGED) makes the pre-staged tree the intended run
@@ -216,6 +219,7 @@ gate_image_scan() {
 	_gis_kl=0; _gis_extras_build=none; _gis_extras_ref=""
 	_gis_extras_ref="${EXTRAS_BUILD_REF:-$DARLING_BUILD_DIR/real-macho/staged-overlay/usr/lib/darling-extras.dylib}"
 	_gis_extras_build=$(m "$_gis_extras_ref")
+	_gis_rec="${FRAMEWORK_MD5:-$DARLING_BUILD_DIR/framework-build-md5.txt}"
 	if [ "${DARLING_KEEP_LOCAL:-0}" = 1 ] || [ "${STAGE_GATE_KEEP_STAGED:-0}" = 1 ]; then
 		_gis_kl=1
 	fi
@@ -225,10 +229,11 @@ gate_image_scan() {
 			"$DARLING_OVERLAY"/*) r=${p#"$DARLING_OVERLAY"/} ;;
 			*) r=$(printf '%s' "$p" | sed -E 's#^.*/(usr|System|private)/#\1/#') ;;
 		esac
-		base=$(basename "$p" | tr . _)
+		base=$(printf '%s' "${p##*/}" | tr -c 'A-Za-z0-9_' _) # the name rebuild-stub-data.py writes
 		op="$DARLING_OVERLAY/$r"
-		o=$(m "$op"); s=$(m "$SO/$r"); b=$o
-		[ -f "$W/$base" ] && b=$(m "$W/$base")
+		o=$(m "$op"); s=$(m "$SO/$r")
+		b=$(awk -v k="$r" '$1 == k { print $2; exit }' "$_gis_rec" 2>/dev/null)
+		[ -n "$b" ] || b=$(m "$W/$base")
 		if [ "$_gis_kl" = 1 ]; then
 			: # KEEP_LOCAL: staged tree is run truth; no overlay->staged downgrade refresh
 		else
@@ -259,6 +264,7 @@ gate_image_scan() {
 				: # staged extras matches the fresh build output (md5-пара), not the stale overlay
 			elif [ "$o" != "$s" ] || [ "$o" != "$b" ]; then _gis_red=1; fi
 		fi
+		[ "$b" != none ] || _gis_red=1 # no reference: nothing says this is the built image
 		if [ "$_gis_red" = 1 ]; then bad="$bad $r(built=$b overlay=$o staged=$s)"; fi
 		case "$r" in */Security.framework/*|usr/lib/AppKitExtras.dylib|usr/lib/FoundationExtras.dylib|usr/lib/IOKitExtras.dylib)
 			sel="$sel $(basename "$r")=$o" ;; esac

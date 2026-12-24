@@ -4,7 +4,8 @@
 # 1. the tree: no image that a script builds is in the generator's list (image_owners.py --check);
 # 2. the generator run over a fake overlay with fake llvm tools: naming an image that has a builder fails
 #    the run before anything is rebuilt; with --skip-owned it is left alone; an image without a builder,
-#    a renamed copy and the builder's own pass (--owner) are processed;
+#    a renamed copy and the builder's own pass (--owner) are processed, and an image left alone gets its
+#    build reference in --work (a skipped one does not);
 # 3. the data check still covers the stand-ins that are not in the generator's list.
 # Prints IMAGE-OWNERS-TEST pass|fail; exit 0 only on the green path.
 set -e
@@ -38,6 +39,8 @@ out=$(gen --skip-owned "$OWNED" "$PLAIN" "$COPY") || fail "generator --skip-owne
 case "$out" in *"skipped $OWNED"*) ;; *) fail "the generator did not skip an image that has a builder" ;; esac
 case "$out" in *"unchanged $PLAIN"*) ;; *) fail "the generator did not process its own image" ;; esac
 case "$out" in *"unchanged $COPY"*) ;; *) fail "the generator did not process a renamed copy" ;; esac
+cmp -s "$T/work/Cocoa" "$T/overlay/$PLAIN" || fail "an image left alone has no build reference in --work"
+[ ! -e "$T/work/CoreImage" ] || fail "the generator wrote a reference for an image that has another builder"
 out=$(gen --owner "$OWNED") || fail "generator --owner failed: $out"
 case "$out" in *"unchanged $OWNED"*) ;; *) fail "--owner did not process the builder's image" ;; esac
 
