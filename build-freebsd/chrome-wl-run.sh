@@ -406,7 +406,7 @@ _tree_of() {
 _run_end_watch() {
 	trap - EXIT INT TERM HUP # the teardown belongs to the wrapper, not to this subshell
 	trap '' PIPE
-	_due=$(($(date +%s) + T + 1)) # +1: whole seconds must not end the run early
+	_due=$((LAUNCHED + T + 1)) # +1: whole seconds must not end the run early
 	while [ "$(date +%s)" -lt "$_due" ]; do
 		kill -0 "$BGP" 2>/dev/null || return 0
 		sleep 1
@@ -448,6 +448,9 @@ _run_end_watch() {
 }
 exec 3> "$FIFO" 4> "$FIFO2"
 # END_RUN_END
+# TIMEOUT counts from here, for the end of the run and for the hang dump alike: what the log header takes before the
+# launch is not time of the run. The "t=" and "at=" of the marks count from WRAPPER_START.
+LAUNCHED=$(date +%s)
 # DARLING_TRAP_LOG from the environment, default 0; an empty value leaves the variable out of the guest
 # environment altogether. The default was 1: the flood's per-syscall marker lines share guest stderr
 # (one write(2) per marker) with dyld's own stderr output, and interleaving with dyld's larger stdio
@@ -666,7 +669,7 @@ while kill -0 $BGP 2>/dev/null; do
 			SEGVP=$!
 		fi
 	fi
-	if [ $DUMPED -eq 0 ] && [ "${CHROME_SR_DUMP:-1}" != 0 ] && [ $(( $(date +%s) - START )) -ge $((T-LEAD)) ]; then
+	if [ $DUMPED -eq 0 ] && [ "${CHROME_SR_DUMP:-1}" != 0 ] && [ $(( $(date +%s) - LAUNCHED )) -ge $((T-LEAD)) ]; then
 		DUMPED=1
 		SPID=$(grep -a '^\[launch\] DSERVER pid=' "$LOG" | tail -1 | sed 's/.*pid=\([0-9]*\).*/\1/')
 		WPID=$(grep -a 'GUEST-EXEC pid=' "$LOG" | tail -1 | sed 's/.*GUEST-EXEC pid=\([0-9]*\).*/\1/')
@@ -689,7 +692,8 @@ while kill -0 $BGP 2>/dev/null; do
 		fi
 		# attach-pid guard: liveness check at attach time via proc-tree (same source
 		# as GUEST-PID V1). If SPID is not alive or not a darlingserver, re-resolve
-		# from the live process tree; if still unresolvable, print ATTACH-PID-STALE
+		# from the live processes of this run (another run on the host has a server of its own); if still
+		# unresolvable, print ATTACH-PID-STALE
 		# and skip attach (no fallback garbage).
 		_ATTACH_PID=""
 		if [ -n "$SPID" ] && ps -p "$SPID" >/dev/null 2>&1; then
@@ -697,10 +701,9 @@ while kill -0 $BGP 2>/dev/null; do
 			case "$_SP_COMM" in *darlingserver*) _ATTACH_PID="$SPID" ;; esac
 		fi
 		if [ -z "$_ATTACH_PID" ]; then
-			_ATTACH_PID=$(ps -axo pid,comm 2>/dev/null | awk '$2 ~ /darlingserver/ { print $1; exit }')
-			if [ -n "$_ATTACH_PID" ] && ! ps -p "$_ATTACH_PID" >/dev/null 2>&1; then
-				_ATTACH_PID=""
-			fi
+			for _p in $(_tree_of "$BGP"); do
+				case "$(ps -p "$_p" -o comm= 2>/dev/null)" in *darlingserver*) _ATTACH_PID=$_p; break ;; esac
+			done
 		fi
 		if [ -z "$_ATTACH_PID" ]; then
 			echo "ATTACH-PID-STALE spid=${SPID:-none} resolved=none" >> "$LOG"
