@@ -67,12 +67,15 @@ int mldr_setup_thread_signal_stack(void);
  *            them (rip already past the trapping instruction), else NULL. Registers
  *            written there are the ones the guest resumes with, except those the
  *            system call itself returns.
+ *            free_top — NULL, or a uc_stack inside data: filled when the handler
+ *            goes to the guest's signal stack (see MLDR_UC_STACK_FREE_TOP).
  * output:    1 — uctx now leads to fn: return from the signal handler without touching
  *            it; 0 — the signal was not on mldr's stack and fn has already run.
  */
+struct linux_stack_compat;
 int mldr_deliver_guest_signal(void *uctx, int sa_onstack,
                               void (*fn)(void *data, void *interrupted, void *trapped),
-                              void *data, size_t len);
+                              void *data, size_t len, struct linux_stack_compat *free_top);
 
 #if defined(__x86_64__)
 /*

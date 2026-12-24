@@ -660,7 +660,7 @@ sat_deliver_to_guest(int native_signo, siginfo_t *native_info,
     /* Never run the guest handler on mldr's signal stack, nor on top of its frames. */
     mldr_deliver_guest_signal(native_uctx,
                               (ent->wire.sa_flags & SAT_LINUX_SA_ONSTACK) != 0,
-                              sat_delivery_run, &d, sizeof(d));
+                              sat_delivery_run, &d, sizeof(d), &d.uctx.uc_stack);
 }
 
 /* START_SAT_HANDLER_REGISTERS */

@@ -97,6 +97,13 @@ struct linux_stack_compat {
     unsigned long  ss_size;
 };
 
+/* In uc_stack.ss_flags of a handler's context: the handler was moved to the guest's
+ * signal stack, uc_stack.ss_sp is the address below which the stack it interrupted
+ * is free and uc_stack.ss_size is the guest rsp there. The context's rsp does not
+ * say either when mldr's own frames were interrupted. Not an SS_* bit; the guest's
+ * sigexc.c knows the value. */
+#define MLDR_UC_STACK_FREE_TOP 0x40000000
+
 /* ── Linux x86-64 general-purpose register set ──────────────────────────────
  * Field order and sizes copied verbatim from struct linux_gregset at
  * sigaction.h:118-124 (see file header comment above for the full citation

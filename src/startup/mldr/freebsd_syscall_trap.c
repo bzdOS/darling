@@ -139,6 +139,7 @@
 #include <sys/sysctl.h> /* CTL_HW/CTL_VM mibs, struct loadavg — sysinfo(2) */
 #include <bsdos_linux_xlate.h> /* the one host<->guest constant table: errno, signals, mmap/msync flags */
 #include "sigaction_translate.h" /* mldr_sys_rt_sigaction — see LINUX_SYS_rt_sigaction */
+#include "linux_ucontext.h"      /* struct linux_stack_compat, see mldr_deliver_guest_signal */
 #include "trap_log.h"            /* exit-caller logging slice — write(2) markers */
 #include "elfcalls/dthreads.h"    /* dthread stack list for the FATAL anon-owner line */
 #include "crash_dump.h"           /* guarded reads for the diagnostics of the trap and of the crash handler */
@@ -729,7 +730,7 @@ mldr_guest_frame_run(struct mldr_guest_frame *f)
 int
 mldr_deliver_guest_signal(void *uctx, int sa_onstack,
                           void (*fn)(void *data, void *interrupted, void *trapped),
-                          void *data, size_t len)
+                          void *data, size_t len, struct linux_stack_compat *free_top)
 {
 #if defined(__x86_64__)
     ucontext_t *uc = uctx;
@@ -760,8 +761,17 @@ mldr_deliver_guest_signal(void *uctx, int sa_onstack,
             held_len = h->base + h->size - held_from;
             sp = held = (sp - held_len) & ~(uintptr_t)63;
         }
-        if (to_alt)
+        if (to_alt) {
+            /* The guest may move on from its signal stack to the one interrupted
+             * here (a handler without SA_ONSTACK): tell it where that one is free,
+             * before data is copied. */
+            if (free_top != NULL) {
+                free_top->ss_sp = (void *)sp;
+                free_top->ss_flags = MLDR_UC_STACK_FREE_TOP;
+                free_top->ss_size = ir;
+            }
             sp = h->g_sp + h->g_size;
+        }
 
         size_t xlen = (uc->uc_mcontext.mc_flags & _MC_HASFPXSTATE)
                           ? (size_t)uc->uc_mcontext.mc_xfpustate_len : 0;
@@ -812,7 +822,7 @@ mldr_deliver_guest_signal(void *uctx, int sa_onstack,
         return 1;
     }
 #else
-    (void)sa_onstack; (void)len;
+    (void)sa_onstack; (void)len; (void)free_top;
 #endif
     fn(data, uctx, NULL);
     return 0;
