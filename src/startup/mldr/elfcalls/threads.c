@@ -27,6 +27,7 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
 #include <stdlib.h>
 #include <signal.h>
 #include <unistd.h>
+#include <errno.h>
 #include <sys/syscall.h>
 #include <setjmp.h>
 #include <sys/syscall.h>
@@ -90,7 +91,8 @@ struct arg_struct
 	uintptr_t stack_bottom;
 	uintptr_t stack_addr;
 	bool is_workqueue;
-	bool refused; // set by the new thread, before it clears `pth`, when it cannot run
+	bool refused; // set by the new thread, before it posts `started`, when it cannot run
+	sem_t started; // posted by the new thread when it runs or cannot run; the last thing it does with this structure
 };
 
 static void* darling_thread_entry(void* p);
@@ -241,12 +243,14 @@ MLDR_GUEST_ENTRY void* __darling_thread_create(unsigned long stack_size, unsigne
 	//pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
 
 	args.pth = pth;
+	sem_init(&args.started, 0, 0);
 	int failed = pthread_create(&nativeLibcThread, &attr, darling_thread_entry, &args);
 	pthread_attr_destroy(&attr);
 
 	if (failed == 0) {
-		while (__atomic_load_n(&args.pth, __ATOMIC_ACQUIRE) != NULL)
-			sched_yield();
+		// the new thread talks to the server meanwhile: sleep, a spinning creator takes a processor from both
+		while (sem_wait(&args.started) != 0 && errno == EINTR)
+			;
 		if (args.refused) {
 			pthread_join(nativeLibcThread, NULL);
 			failed = 1;
@@ -254,7 +258,7 @@ MLDR_GUEST_ENTRY void* __darling_thread_create(unsigned long stack_size, unsigne
 	}
 
 	if (failed != 0) {
-		// no thread will clear args.pth, and none will free what was allocated for it
+		// there is no thread to free what was allocated for it
 		if (allocated != NULL) {
 			struct _dthread* dthread = (struct _dthread*)allocated;
 			munmap(dthread->freeaddr, dthread->freesize);
@@ -282,7 +286,7 @@ static void* darling_thread_refuse(struct arg_struct* shared)
 	mldr_release_thread_signal_stack();
 #endif
 	shared->refused = true;
-	__atomic_store_n(&shared->pth, NULL, __ATOMIC_RELEASE);
+	sem_post(&shared->started);
 	return NULL;
 }
 // END_THREAD_REFUSED
@@ -339,7 +343,7 @@ static void* darling_thread_entry(void* p)
 	dthread->tsd[DTHREAD_TSD_SLOT_MACH_THREAD_SELF] = (void*)(intptr_t)thread_self_port;
 	args.port = thread_self_port;
 
-	in_args->pth = NULL;
+	sem_post(&in_args->started);
 
 	if (_setjmp(t_jmpbuf))
 	{

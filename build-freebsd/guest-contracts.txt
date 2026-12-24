@@ -114,6 +114,7 @@ guest-workqueue-nothread-probe 120 full
 guest-workqueue-stack-probe 60
 thread-no-memory-probe 120
 thread-stacks-probe 60
+thread-create-wait-probe 30
 guest-pointer-fault-probe 90
 execv-signal-probe 90
 tty-ioctl-probe 60
