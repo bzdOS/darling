@@ -714,3 +714,6 @@ xnu xnu-emulation-spawn-attribute-order.patch
 # requests and dropped them in silence. Applies after xnu-emulation-spawn-attribute-order.patch. Checked by
 # spawn-file-actions-probe.
 xnu xnu-emulation-spawn-restricted-attributes.patch
+# xnu-emulation-saved-file-reference.patch: FSPathMakeRef failed for every path on a host without file handles, and a
+# made-up reference was taken as an index. Checked by fsref-path-probe.
+xnu xnu-emulation-saved-file-reference.patch
