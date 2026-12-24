@@ -173,6 +173,7 @@ S=$T/scratch
 mkdir -p "$S/src/build-freebsd" "$S/src/tests" "$S/bin" "$S/overlay/usr/lib" "$S/build"
 cp "$HERE/build-mldr-only.sh" "$HERE/install-under-canon-lock.sh" "$HERE/tree-owner.sh" "$S/src/build-freebsd/"
 echo 'exit 0' >"$S/src/build-freebsd/guest-images.sh"
+echo 'exit 0' >"$S/src/build-freebsd/xlate-table-check.sh"
 # build-crash-probe.sh sets its own PATH: the stand-in tools go in front of it
 sed "s|^PATH=\"|PATH=\"$S/bin:|" "$HERE/build-crash-probe.sh" >"$S/src/build-freebsd/build-crash-probe.sh"
 grep -qF "PATH=\"$S/bin:" "$S/src/build-freebsd/build-crash-probe.sh" || bad "build-crash-probe.sh: no PATH line"

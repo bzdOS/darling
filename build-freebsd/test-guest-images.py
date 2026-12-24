@@ -175,6 +175,7 @@ class GuestImages(unittest.TestCase):
         for name in ("build-mldr-only.sh", "install-under-canon-lock.sh", "tree-owner.sh"):
             shutil.copy(os.path.join(HERE, name), self.src + "/build-freebsd")
         self.generator("# rules one\n")
+        self.put(self.src + "/build-freebsd/xlate-table-check.sh", "exit 0\n")
         self.put(self.src + "/src/startup/mldr/mldr.c", "mldr one\n")
         self.put(self.top + "/bin/make", FAKE_MAKE, 0o755)
         self.put(self.top + "/bin/sysctl", "#!/bin/sh\necho 1\n", 0o755)
