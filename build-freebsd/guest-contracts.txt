@@ -3,6 +3,9 @@
 # <probe> <limit seconds> [full] [VAR=value ...]
 # <probe> is tests/src/<probe>.c. The limit is for that probe alone; the words after it are its environment in the guest.
 # "full": only with STAGE_GATE_FULL=1 (GUEST_CONTRACTS_FULL=1), for the probes that alone take tens of seconds.
+# "PROBE_SERVER_KILL=<secs>": the server is killed under this probe and every guest process must end by itself within
+# <secs>. One such line at most; it runs after all the others, wherever it is written.
+kqchan-probe 120 PROBE_SERVER_KILL=20
 msg-x-probe 60
 guest-syscall-coverage-probe 60
 nonblocking-connect-probe 90

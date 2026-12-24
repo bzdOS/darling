@@ -33,6 +33,11 @@ SUDO="${PROBE_SUDO-sudo}"
 # its own "PROBE-OK"/"PROBE-FAIL" line. The last line is "GUEST-CONTRACTS-VERDICT pass|FAIL ok=N [fail=M probe:why ...]
 # [full-only=K]", with "PROBE-DETAIL GUEST-CONTRACTS: ..." lines for every failed probe before it. A probe whose source
 # declares PROBE-ENV or PROBE-EVIDENCE cannot be listed.
+# A line with PROBE_SERVER_KILL=<secs> among its words is the departure of the server: the probe asks for the kill with a
+# "PROBE kill-server" line, and the verdict of the line is what happens then, as in a run of that probe alone, with the
+# runner as one more process that has to say why it ends. The guest ends with its server, so such a line runs last,
+# wherever it is written, and there is one at most. It runs as "<probe>.server-kill", so the probe may have an ordinary
+# line too.
 # Env also: DARLING_LOCK_HELD - the caller holds the run lock of the build directory already; PROBE_SUDO, PROBE_CC,
 # PROBE_LD - the commands to use (the self-test has no guest and no compiler).
 # Contract: a list that is empty or has a line nobody can read is a failure, never a pass of nothing.
@@ -45,14 +50,21 @@ case "$NAME" in
 		/^[[:space:]]*(#|$)/ { next }
 		{
 			marked = $3 == "full"
-			bad = NF < 2 || $1 !~ /^[a-z0-9][a-z0-9_-]*$/ || $2 !~ /^[1-9][0-9]*$/ || seen[$1]++
-			for (i = marked ? 4 : 3; i <= NF; i++) if ($i !~ /^[A-Za-z_][A-Za-z0-9_]*=/) bad = 1
+			bad = NF < 2 || $1 !~ /^[a-z0-9][a-z0-9_-]*$/ || $2 !~ /^[1-9][0-9]*$/
+			departs = 0
+			for (i = marked ? 4 : 3; i <= NF; i++) {
+				if ($i !~ /^[A-Za-z_][A-Za-z0-9_]*=/) bad = 1
+				if ($i ~ /^PROBE_SERVER_KILL=/) { departs++; if ($i !~ /=[1-9][0-9]*$/) bad = 1 }
+			}
+			entry = departs ? $1 ".server-kill" : $1
+			if (departs > 1 || (departs && departures++) || seen[entry]++) bad = 1
 			if (bad) { print "bad line " NR ": " $0 > "/dev/stderr"; failed = 1; next }
 			if (marked && full != 1) { left++; next }
 			if (marked) $3 = ""
-			$1 = $1; print
+			$1 = entry
+			if (departs) departure = $0; else print
 		}
-		END { if (left) print "full-only " left; exit failed }' "$LIST") &&
+		END { if (departure != "") print departure; if (left) print "full-only " left; exit failed }' "$LIST") &&
 		FULL_ONLY=$(printf '%s\n' "$PLAN" | awk '$1 == "full-only" { n = $2 } END { print n + 0 }') &&
 		PLAN=$(printf '%s\n' "$PLAN" | awk '$1 != "full-only"') && [ -n "$PLAN" ] ||
 		{ echo "GUEST-CONTRACTS-VERDICT FAIL not run: the list is empty or unreadable: $LIST"; exit 2; }
@@ -77,13 +89,14 @@ SDK_FLAT="${BSD_SDK_FLAT:-${BD}/bundle-principal-class-test/sdk-flat}"
 WORK=$(mktemp -d "${BD}/${NAME}-test.XXXXXX") || exit 2
 trap 'probe_owned_kill; rm -rf "$WORK"' EXIT
 trap 'exit 2' INT TERM HUP
-build_probe() { # name: tests/src/<name>.c -> tests/<name>-macho
+build_probe() { # name [entry]: tests/src/<name>.c -> tests/<entry>-macho; the entry is the name unless given
+	_as=${2:-$1}
 	"${PROBE_CC:-clang}" -target x86_64-apple-macos10.12 -nostdinc -D__DARWIN_ONLY_UNIX_CONFORMANCE=1 -O1 -w \
 		-I"${SRC}/tests/vendor/fakesdk" -I"${SDK_FLAT}/usr/include" \
-		-c "${SRC}/tests/src/$1.c" -o "${WORK}/$1.o" &&
+		-c "${SRC}/tests/src/$1.c" -o "${WORK}/${_as}.o" &&
 	"${PROBE_LD:-ld64.lld}" -w -arch x86_64 -platform_version macos 10.12 10.12 -syslibroot "${OD}" -Z \
-		-o "${WORK}/$1" "${WORK}/$1.o" "${OD}/usr/lib/libSystem.B.dylib" &&
-	install -m 755 "${WORK}/$1" "${SRC}/tests/$1-macho"
+		-o "${WORK}/${_as}" "${WORK}/${_as}.o" "${OD}/usr/lib/libSystem.B.dylib" &&
+	install -m 755 "${WORK}/${_as}" "${SRC}/tests/${_as}-macho"
 }
 BROKEN=
 if [ -z "$LIST" ]; then
@@ -94,9 +107,9 @@ else
 		# a probe that does not build fails alone, and the build of an earlier tree must not run in its place
 		rm -f "${SRC}/tests/${_n}-macho"
 		# one run has one launch environment and one log: it cannot hold what such a probe declares
-		if grep -qE '^ \* *PROBE-(ENV|EVIDENCE):' "${SRC}/tests/src/${_n}.c" 2>/dev/null; then
+		if grep -qE '^ \* *PROBE-(ENV|EVIDENCE):' "${SRC}/tests/src/${_n%.server-kill}.c" 2>/dev/null; then
 			BROKEN="$BROKEN ${_n}:needs-own-launch"
-		elif ! build_probe "$_n" >&2; then
+		elif ! build_probe "${_n%.server-kill}" "$_n" >&2; then
 			BROKEN="$BROKEN ${_n}:build"
 		fi
 	done
@@ -108,7 +121,8 @@ fi
 # line, and it ended with status 0. Every listed probe is reported, whatever happened to the others. A server that
 # crashed fails the list even when every probe had its say before that.
 contracts_verdict() {
-	LC_ALL=C awk -v names="$NAMES" -v broken="$BROKEN" -v full_only="$FULL_ONLY" '
+	LC_ALL=C awk -v names="$NAMES" -v broken="$BROKEN" -v full_only="$FULL_ONLY" \
+		-v departure="$DEPARTURE" -v departed="$DEPARTED" '
 	{ tail1 = tail2; tail2 = tail3; if (NF) tail3 = $0 }
 	# anywhere in the line: the launcher may write after a line the guest has not finished
 	{ at = index($0, "[launch] DSERVER-CRASH ") }
@@ -129,6 +143,9 @@ contracts_verdict() {
 			if (x in not_built) why = not_built[x]
 			else if (failed[x] != "") why = "fail"
 			else if (!(x in began)) why = "not-started"
+			# the guest ends with its server: the host says how that went, the probe has no END and no verdict
+			else if (x == departure && index(departed, "PROBE-OK ") == 1) passed[x] = departed
+			else if (x == departure) why = departed == "" ? "no-kill-request" : "departure"
 			else if (!(x in ended)) why = "did-not-end"
 			else if (passed[x] == "") why = "no-verdict(" ended[x] ")"
 			else if (ended[x] != "exit=0") why = ended[x]
@@ -136,6 +153,7 @@ contracts_verdict() {
 			bad = bad " " x ":" why
 			say = "PROBE-DETAIL GUEST-CONTRACTS: " x ": "
 			if (failed[x] != "") { print say failed[x]; continue }
+			if (why == "departure") { print say departed; continue }
 			print say why
 			for (k = 1; k <= 3; k++) if (last[x, k] != "") print say last[x, k]
 			if (why == "not-started") lost = 1
@@ -155,39 +173,10 @@ contracts_verdict() {
 }
 # END_CONTRACT_VERDICT
 
-# START_RUN_LIST
-if [ -n "$LIST" ]; then
-	# this shell holds the locks on its descriptors, so they are freed however the run ends
-	exec 8>>"${DARLING_NODE_LOCK:-/dev/null}" 9>>"${BD}/.darling-run.lock"
-	_fds="${DARLING_NODE_LOCK:+8}"
-	[ -n "$DARLING_LOCK_HELD" ] || _fds="$_fds 9"
-	for _fd in $_fds; do
-		lockf -t "${PROBE_LOCK_WAIT:-300}" $_fd || not_run "another run holds the lock"
-	done
-	LOG="${BD}/${NAME}.log"
-	: >"$LOG"
-	# the probes that were built; the limit of the whole run is what their own limits add up to, plus the guest start
-	RUN_PLAN=$(printf '%s\n' "$PLAN" | awk -v broken="$BROKEN " '!index(" " broken, " " $1 ":")')
-	WAIT="${2:-$(printf '%s\n' "$PLAN" | awk '{ sum += $2 } END { print sum + 60 }')}"
-	if [ -n "$RUN_PLAN" ]; then
-		EXTRA=$(printf '%s\n' "$RUN_PLAN" | awk '{ printf "%s%s-macho", (NR > 1 ? ":" : ""), $1 }')
-		# only the end of the whole plan ends the wait: a crash that one probe logs must not stop the next ones
-		probe_launch "$LOG" "$WAIT" '^CONTRACT-DONE ' \
-			$SUDO timeout -k 5 "$((WAIT + 30))" env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" \
-			"DARLING_BUILD_DIR=${BD}" "DARLING_TEST_BINARY=guest-contracts-runner-macho" \
-			${DARLING_SMOKE_REFRESH:+DARLING_SMOKE_REFRESH=1} "DARLING_TEST_EXTRA_BINARIES=${EXTRA}" \
-			"GUEST_CONTRACTS_PLAN=${RUN_PLAN}" ${PROBE_ENV} "${BD}/launch-dynamic" 8>&- 9>&-
-		probe_owned_kill
-		echo "log=$LOG" >&2
-	fi
-	contracts_verdict
-	exit $?
-fi
-# END_RUN_LIST
-
 # START_SERVER_DEPARTURE
-# Contract: the run loses its darlingserver the hard way and every guest process ends by itself. The tree is taken
-# before the kill, orphans leave it. What is still running after the wait is killed by pid.
+# Contract: the run loses its darlingserver the hard way and every guest process ends by itself, _need of them (2 when
+# unset) saying why. The tree is taken before the kill, orphans leave it. What is still running after the wait is
+# killed by pid.
 server_departure() {
 	_server= _guests=
 	for _p in $(_pl_descendants "$_pl_pid"); do
@@ -215,18 +204,58 @@ server_departure() {
 	if [ -n "$_left" ]; then
 		for _p in $_left; do
 			echo "still running: $(ps -o pid=,state=,command= -p "$_p" 2>/dev/null)" >&2
-			/usr/local/bin/sudo -n kill -KILL "$_p" 2>/dev/null
+			${SUDO:+$SUDO -n} kill -KILL "$_p" 2>/dev/null
 		done
 		echo "${VERDICT}-FAIL ${NAME} still running ${PROBE_SERVER_KILL}s after the server was killed:$_left"
 		return 1
 	fi
-	if [ "$_said" -lt 2 ]; then
+	if [ "$_said" -lt "${_need:-2}" ]; then
 		echo "${VERDICT}-FAIL ${NAME} processes ended without saying that the server is gone ($_said lines)"
 		return 1
 	fi
 	echo "${VERDICT}-OK ${NAME} server killed: $(echo $_guests | wc -w | tr -d ' ') processes ended, $_said said why"
 }
 # END_SERVER_DEPARTURE
+
+# START_RUN_LIST
+if [ -n "$LIST" ]; then
+	# this shell holds the locks on its descriptors, so they are freed however the run ends
+	exec 8>>"${DARLING_NODE_LOCK:-/dev/null}" 9>>"${BD}/.darling-run.lock"
+	_fds="${DARLING_NODE_LOCK:+8}"
+	[ -n "$DARLING_LOCK_HELD" ] || _fds="$_fds 9"
+	for _fd in $_fds; do
+		lockf -t "${PROBE_LOCK_WAIT:-300}" $_fd || not_run "another run holds the lock"
+	done
+	LOG="${BD}/${NAME}.log"
+	: >"$LOG"
+	DEPARTURE=; DEPARTED=
+	# the probes that were built; the limit of the whole run is what their own limits add up to, plus the guest start
+	RUN_PLAN=$(printf '%s\n' "$PLAN" | awk -v broken="$BROKEN " '!index(" " broken, " " $1 ":")')
+	WAIT="${2:-$(printf '%s\n' "$PLAN" | awk '{ sum += $2 } END { print sum + 60 }')}"
+	if [ -n "$RUN_PLAN" ]; then
+		EXTRA=$(printf '%s\n' "$RUN_PLAN" | awk '{ printf "%s%s-macho", (NR > 1 ? ":" : ""), $1 }')
+		# only the end of the whole plan ends the wait: a crash that one probe logs must not stop the next ones. The
+		# request to kill the server is such an end: it comes from the entry that runs last.
+		DEPARTURE=$(printf '%s\n' "$RUN_PLAN" | awk '$1 ~ /[.]server-kill$/ { print $1 }')
+		_end='^CONTRACT-DONE '
+		[ -z "$DEPARTURE" ] || _end="${_end}\|^PROBE kill-server"
+		probe_launch "$LOG" "$WAIT" "$_end" \
+			$SUDO timeout -k 5 "$((WAIT + 30))" env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" \
+			"DARLING_BUILD_DIR=${BD}" "DARLING_TEST_BINARY=guest-contracts-runner-macho" \
+			${DARLING_SMOKE_REFRESH:+DARLING_SMOKE_REFRESH=1} "DARLING_TEST_EXTRA_BINARIES=${EXTRA}" \
+			"GUEST_CONTRACTS_PLAN=${RUN_PLAN}" ${PROBE_ENV} "${BD}/launch-dynamic" 8>&- 9>&-
+		if [ -n "$DEPARTURE" ] && grep -qa '^PROBE kill-server' "$LOG"; then
+			_secs=$(printf '%s\n' "$RUN_PLAN" | sed -n 's/^[^ ]*[.]server-kill .* PROBE_SERVER_KILL=\([0-9]*\).*/\1/p')
+			# the runner waits for the probe: in a list it is one more process that has to say it
+			DEPARTED=$(NAME=$DEPARTURE; VERDICT=PROBE; PROBE_SERVER_KILL=$_secs; _need=3; server_departure)
+		fi
+		probe_owned_kill
+		echo "log=$LOG" >&2
+	fi
+	contracts_verdict
+	exit $?
+fi
+# END_RUN_LIST
 
 # START_RUN_PROBE
 # this shell holds the locks on its descriptors, so they are freed however the probe ends

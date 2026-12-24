@@ -7,11 +7,14 @@
  * INTERFACE: env GUEST_CONTRACTS_PLAN - lines "<name> <limit seconds> [VAR=value ...]"; the program of <name> is
  *   /<name>-macho. Prints for each line "CONTRACT-BEGIN <name>", the output of the probe and
  *   "CONTRACT-END <name> <how it ended>": exit=<n>, signal=<n>, timeout=<limit>, spawn=<errno> or wait=<errno>.
+ *   A line with PROBE_SERVER_KILL=<secs> among its words has to be the last: the server is killed under its probe, so
+ *   what the probe leaves behind is left alone, and the runner stays until its own watch on the server has ended it.
  *   Last line "CONTRACT-DONE <count>". The verdicts are read by whoever reads the output; exit 0 when the plan ran.
  *   GUEST_CONTRACTS_DIR - where the programs are instead of the guest root (the self-test runs on the host).
  * END_AI_HEADER
  */
 #include <errno.h>
+#include <poll.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -23,6 +26,7 @@
 
 #define MAX_WORDS 32
 #define KILLED_WAIT_SECONDS 5
+#define DEPARTURE_STAY_SECONDS 3
 
 extern char** environ;
 
@@ -84,6 +88,27 @@ static int wait_within(pid_t pid, double limit, int* status) {
 }
 /* END_WAIT_WITHIN */
 
+/* START_SERVER_DEPARTURE */
+/* the server is going to be killed under the probe of this line */
+static int server_departs(char** words, int count) {
+	int j;
+
+	for (j = 0; j < count; j++)
+		if (strncmp(words[j], "PROBE_SERVER_KILL=", 18) == 0)
+			return 1;
+	return 0;
+}
+
+/* the probe of a departure is over because the server is gone, and the watch of the runner is about to say so and end it.
+ * By the clock: a sleep in the guest needs the server */
+static void stay_for_the_watch(void) {
+	const time_t until = time(NULL) + DEPARTURE_STAY_SECONDS;
+
+	while (time(NULL) <= until)
+		poll(NULL, 0, 100);
+}
+/* END_SERVER_DEPARTURE */
+
 /* START_RUN_PROBE */
 static void run_probe(const char* name, unsigned long limit, char** words, int count) {
 	const char* dir = getenv("GUEST_CONTRACTS_DIR");
@@ -93,6 +118,7 @@ static void run_probe(const char* name, unsigned long limit, char** words, int c
 	posix_spawnattr_t attr;
 	pid_t pid = -1;
 	int status = 0, error, waited;
+	const int departs = server_departs(words, count);
 
 	/* every line of the runner starts its own line, whatever was written to the log before it */
 	printf("\nCONTRACT-BEGIN %s\n", name);
@@ -115,8 +141,12 @@ static void run_probe(const char* name, unsigned long limit, char** words, int c
 	}
 
 	waited = wait_within(pid, (double)limit, &status);
-	/* the whole group: what the probe left behind must not write into the output of the next one */
-	kill(-pid, SIGKILL);
+	/* the whole group: what the probe left behind must not write into the output of the next one. Nothing comes after a
+	 * departure, and its processes have to end by themselves */
+	if (!departs)
+		kill(-pid, SIGKILL);
+	else if (waited == 0)
+		stay_for_the_watch();
 	if (waited == -1) {
 		kill(pid, SIGKILL);
 		/* bounded too: a process that cannot be reaped must not hold the probes after it */

@@ -9,7 +9,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/guest-contracts-test.XXXXXX") || { echo "GUEST-CO
 trap 'rm -rf "$T"' EXIT
 ulimit -c 0
 unset DARLING_LOCK_HELD DARLING_NODE_LOCK PROBE_ENV DARLING_SMOKE_REFRESH GUEST_CONTRACTS_FULL STAGE_GATE_FULL \
-	STAGE_GATE_CONTRACTS_RUN STAGE_GATE_RUN_ALL
+	STAGE_GATE_CONTRACTS_RUN STAGE_GATE_RUN_ALL FAKE_SERVER
 tfail=""
 ck() { # name rc-of-the-condition(0 = ok)
 	[ "$2" = 0 ] || tfail="$tfail $1"
@@ -24,14 +24,26 @@ cp "$HERE/guest-probe.sh" "$SRC/build-freebsd/"
 echo 'exit ${FAKE_IMAGES_RC:-0}' >"$SRC/build-freebsd/guest-images.sh"
 cat >"$SRC/build-freebsd/probe-launch.sh" <<'EOT'
 probe_launch() {
-	_pl_log=$1; printf '%s\n' "$2" >"$FAKE_DIR/wait.seen"; printf '%s\n' "$3" >"$FAKE_DIR/pattern.seen"; shift 3
-	"$@" >"$_pl_log" 2>&1
-	return 0
+	_pl_log=$1; printf '%s\n' "$2" >"$FAKE_DIR/wait.seen"; printf '%s\n' "$3" >"$FAKE_DIR/pattern.seen"
+	_pat=$3; shift 3
+	[ -n "$FAKE_SERVER" ] || { "$@" >"$_pl_log" 2>&1; return 0; }
+	# as the real one: the run stays behind when the pattern is there
+	"$@" >"$_pl_log" 2>&1 &
+	_pl_pid=$!
+	_until=$(($(date +%s) + 20))
+	while ! grep -q "$_pat" "$_pl_log"; do
+		case "$(ps -o state= -p "$_pl_pid" 2>/dev/null)" in ""|Z*) return 1 ;; esac
+		[ "$(date +%s)" -lt "$_until" ] || return 2
+		sleep 1
+	done
 }
 probe_owned_kill() { :; }
 EOT
+# the walk over the processes of the run is the real one
+sed -n '/^_pl_descendants() {/,/^}/p' "$HERE/probe-launch.sh" >>"$SRC/build-freebsd/probe-launch.sh"
 # the functions that look for a crash of the server are the real ones
 sed -n '/^# START_SERVER_CRASH/,/^# END_SERVER_CRASH/p' "$HERE/probe-launch.sh" >>"$SRC/build-freebsd/probe-launch.sh"
+sed -n '/^# START_SERVER_END/,/^# END_SERVER_END/p' "$HERE/probe-launch.sh" >>"$SRC/build-freebsd/probe-launch.sh"
 cat >"$T/cc" <<'EOT'
 #!/bin/sh
 out=; in=
@@ -57,9 +69,17 @@ rm -rf "$FAKE_DIR/guest"; mkdir -p "$FAKE_DIR/guest"
 for _b in $(printf '%s' "$DARLING_TEST_EXTRA_BINARIES" | tr ':' ' '); do
 	cp "$DARLING_SRC_DIR/tests/$_b" "$FAKE_DIR/guest/$_b"
 done
+if [ -n "$FAKE_SERVER" ]; then
+	"$FAKE_DIR/darlingserver" </dev/null >/dev/null 2>&1 &
+	echo $! >"$FAKE_DIR/server.pid"
+fi
 GUEST_CONTRACTS_DIR="$FAKE_DIR/guest" exec "$FAKE_DIR/runner"
 EOT
 chmod 755 "$T/cc" "$T/bd/launch-dynamic"
+# a process that the wrapper takes for the server of the run by its name
+printf '#include <unistd.h>\nint main(void) { alarm(60); pause(); return 0; }\n' >"$T/darlingserver.c"
+"${CC:-cc}" -o "$T/darlingserver" "$T/darlingserver.c" 2>"$T/cc.log" ||
+	{ cat "$T/cc.log" >&2; echo "GUEST-CONTRACTS-TEST fail server-does-not-build"; exit 1; }
 
 probe() { # name, the body from stdin
 	{ echo '#!/bin/sh'; cat; } >"$SRC/tests/src/$1.c"
@@ -118,6 +138,31 @@ FAKE-BROKEN
 EOT
 probe env-probe <<'EOT'
  * PROBE-ENV: X=1
+EOT
+# with PROBE_SERVER_KILL: asks for the kill, then FAKE_SAY processes say that the server is gone and end, as the guest's
+# watch on its server makes each of them do (one of them stands for the runner, which has no such watch here); with
+# FAKE_SAY=never nothing notices. The probe itself is the first to end, as it may be in the guest: the others are left alone
+probe departing-probe <<'EOT'
+[ -n "${PROBE_SERVER_KILL:-}" ] || { echo "PROBE-OK departing: all cases"; exit 0; }
+[ "${FAKE_SAY:-3}" != never ] || { echo "PROBE kill-server"; exec sleep 60; }
+watch() {
+	while :; do
+		case "$(ps -o state= -p "$(cat "$FAKE_DIR/server.pid")" 2>/dev/null)" in ""|Z*) break ;; esac
+		sleep 1
+	done
+	sleep "$2"
+	echo "darling: darlingserver is gone, terminating process $1"
+}
+n=1
+while [ "$n" -lt "${FAKE_SAY:-3}" ]; do watch "$n" 1 & n=$((n + 1)); done
+sleep 1
+echo "PROBE kill-server"
+watch 0 0
+EOT
+# ends without asking for the kill, and looks two seconds later whether the runner is still there and left this alone
+probe early-probe <<'EOT'
+( sleep 2; kill -0 "$PPID" && : >"$FAKE_DIR/extra.stayed" ) >/dev/null 2>&1 &
+echo "PROBE-OK early: all cases"
 EOT
 run_list() { # list text [VAR=value ...]; sets rc, the output is in $T/out
 	printf '%s\n' "$1" >"$T/list"; shift
@@ -192,8 +237,38 @@ two-probe 20' GUEST_CONTRACTS_FULL=1
 [ "$rc" = 0 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT pass ok=2" ]; ck full-line-runs $?
 has "$T/out" "PROBE-OK ok: env=marked"; ck env-after-full $?
 
+# the server departs: the line runs last under a name of its own, and its verdict is what the host saw
+run_list 'departing-probe 10 PROBE_SERVER_KILL=10
+ok-probe 10
+departing-probe 10' FAKE_SERVER=1
+[ "$rc" = 0 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT pass ok=3" ]; ck departure-green $?
+has "$T/out" "PROBE-OK departing-probe.server-kill server killed: "; ck departure-says-what-was-seen $?
+[ "$(cat "$T/extra.seen")" = ok-probe-macho:departing-probe-macho:departing-probe.server-kill-macho ]; ck departure-runs-last $?
+pat=$(cat "$T/pattern.seen")
+echo "PROBE kill-server" | grep -q "$pat" && echo "CONTRACT-DONE 3" | grep -q "$pat"; ck departure-pattern $?
+! kill -0 "$(cat "$T/server.pid")" 2>/dev/null; ck departure-server-killed $?
+run_list 'departing-probe 10 PROBE_SERVER_KILL=2 FAKE_SAY=never' FAKE_SERVER=1
+[ "$rc" = 1 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT FAIL ok=0 fail=1 departing-probe.server-kill:departure" ]; ck departure-unnoticed $?
+has "$T/out" "PROBE-DETAIL GUEST-CONTRACTS: departing-probe.server-kill: PROBE-FAIL departing-probe.server-kill still running 2s"
+ck departure-unnoticed-detail $?
+! kill -0 "$(cat "$T/server.pid")" 2>/dev/null; ck departure-unnoticed-server-killed $?
+run_list 'ok-probe 10
+departing-probe 10 PROBE_SERVER_KILL=10 FAKE_SAY=2' FAKE_SERVER=1
+[ "$rc" = 1 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT FAIL ok=1 fail=1 departing-probe.server-kill:departure" ]; ck departure-silent $?
+has "$T/out" "processes ended without saying that the server is gone (2 lines)"; ck departure-silent-detail $?
+# a probe that never asks for the kill showed nothing about it
+run_list 'early-probe 10 PROBE_SERVER_KILL=5' FAKE_SERVER=1
+[ "$rc" = 1 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT FAIL ok=0 fail=1 early-probe.server-kill:no-kill-request" ]; ck departure-not-asked $?
+[ -f "$T/extra.stayed" ]; ck departure-runner-stays $?
+kill "$(cat "$T/server.pid")" 2>/dev/null
+# without such a line the request is not an end of the wait
+run_list 'ok-probe 10'
+! echo "PROBE kill-server" | grep -q "$(cat "$T/pattern.seen")"; ck no-departure-pattern $?
+
 for bad in '# only a comment' '' 'ok-probe' 'ok-probe ten' 'ok-probe 0' 'ok-probe 10 nonsense' '../ok 10' 'ok-probe 10
-ok-probe 10' 'ok-probe 10 full nonsense' 'ok-probe 10 full' 'ok-probe 10 WHAT=1 full'; do
+ok-probe 10' 'ok-probe 10 full nonsense' 'ok-probe 10 full' 'ok-probe 10 WHAT=1 full' 'ok-probe 10 PROBE_SERVER_KILL=5
+two-probe 10 PROBE_SERVER_KILL=5' 'ok-probe 10 PROBE_SERVER_KILL=5 PROBE_SERVER_KILL=6' 'ok-probe 10 PROBE_SERVER_KILL=0' \
+	'ok-probe 10 PROBE_SERVER_KILL=soon' 'ok-probe.server-kill 10'; do
 	run_list "$bad"
 	{ [ "$rc" != 0 ] && [ ! -f "$T/launched" ] && verdict | grep -q "^GUEST-CONTRACTS-VERDICT FAIL "; } || ck "bad-list[$bad]" 1
 done
