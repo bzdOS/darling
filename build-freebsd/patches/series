@@ -833,3 +833,5 @@ xnu xnu-emulation-env-switch.patch
 darlingserver darlingserver-libc-memfd.patch
 # a view is told of its window and superview in AppKit's order, hiding reaches its subtree, subviews can be sorted
 cocotron cocotron-appkit-view-tree-events.patch
+# a child window is ordered in without becoming main, the delegate hears of screen and full screen changes
+cocotron cocotron-appkit-window-notes.patch

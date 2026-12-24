@@ -1,0 +1,259 @@
+diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
+index 7209891..0782bba 100644
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -412,6 +412,11 @@ static BOOL _allowsAutomaticWindowTabbing;
+ 
+ - (void) dealloc {
+     [[NSNotificationCenter defaultCenter] removeObserver: self];
++    /* START_NSWINDOW_CHILD_ORDER */
++    // a child that outlives its parent must not keep a pointer to it
++    [_childWindows makeObjectsPerformSelector: @selector(setParentWindow:)
++                                   withObject: nil];
++    /* END_NSWINDOW_CHILD_ORDER */
+     [_childWindows release];
+     [_title release];
+     [_miniwindowTitle release];
+@@ -786,6 +791,20 @@ static BOOL _allowsAutomaticWindowTabbing;
+             {NSWindowWillMiniaturizeNotification,
+              @selector(windowWillMiniaturize:)},
+             {NSWindowWillMoveNotification, @selector(windowWillMove:)},
++            /* START_NSWINDOW_DELEGATE_SCREEN */
++            {NSWindowDidChangeScreenNotification,
++             @selector(windowDidChangeScreen:)},
++            {NSWindowDidChangeBackingPropertiesNotification,
++             @selector(windowDidChangeBackingProperties:)},
++            {NSWindowWillEnterFullScreenNotification,
++             @selector(windowWillEnterFullScreen:)},
++            {NSWindowDidEnterFullScreenNotification,
++             @selector(windowDidEnterFullScreen:)},
++            {NSWindowWillExitFullScreenNotification,
++             @selector(windowWillExitFullScreen:)},
++            {NSWindowDidExitFullScreenNotification,
++             @selector(windowDidExitFullScreen:)},
++            /* END_NSWINDOW_DELEGATE_SCREEN */
+             {nil, NULL}};
+ 
+     if (_delegate != nil) {
+@@ -1677,7 +1696,11 @@ static BOOL _allowsAutomaticWindowTabbing;
+ 
+     [_childWindows addObject: child];
+     [child setParentWindow: self];
+-    [child makeKeyAndOrderFront: nil];
++    /* START_NSWINDOW_CHILD_ORDER */
++    // the child is ordered in next to the receiver; the key and main windows stay as they are
++    child->_childOrdering = ordered;
++    [child _orderAsChildWindow];
++    /* END_NSWINDOW_CHILD_ORDER */
+ }
+ 
+ - (void) removeChildWindow: (NSWindow *) child {
+@@ -1690,12 +1713,22 @@ static BOOL _allowsAutomaticWindowTabbing;
+     [self orderOut: nil];
+ }
+ 
++/* START_NSWINDOW_CHILD_ORDER */
++- (void) _orderAsChildWindow {
++    // a handler of the same event may have closed this child; ordering next to no window would show it again
++    if (_parentWindow == nil)
++        return;
++    [self orderWindow: _childOrdering == NSWindowBelow ? NSWindowBelow : NSWindowAbove
++           relativeTo: [_parentWindow windowNumber]];
++}
++/* END_NSWINDOW_CHILD_ORDER */
++
+ - (void) _parentWindowDidActivate: (NSWindow *) parent {
+-    [self orderWindow: NSWindowAbove relativeTo: [_parentWindow windowNumber]];
++    [self _orderAsChildWindow];
+ }
+ 
+ - (void) _parentWindowDidDeactivate: (NSWindow *) parent {
+-    [self orderWindow: NSWindowAbove relativeTo: [_parentWindow windowNumber]];
++    [self _orderAsChildWindow];
+ }
+ 
+ - (void) _parentWindowDidMiniaturize: (NSWindow *) parent {
+@@ -1706,7 +1739,7 @@ static BOOL _allowsAutomaticWindowTabbing;
+ }
+ 
+ - (void) _parentWindowDidExitMove: (NSWindow *) parent {
+-    [self orderWindow: NSWindowAbove relativeTo: [_parentWindow windowNumber]];
++    [self _orderAsChildWindow];
+ }
+ 
+ - (BOOL) acceptsFirstResponder {
+@@ -2198,6 +2231,10 @@ static BOOL _allowsAutomaticWindowTabbing;
+ }
+ 
+ - (void) close {
++    /* START_NSWINDOW_DEFERRED_NOTES */
++    _closedDuringFullScreenChange = YES;
++    /* END_NSWINDOW_DEFERRED_NOTES */
++
+     /*
+       I am not sure if orderOut comes before the notification or not. If we
+       order out after the notification, Windows sends the window a bunch of
+@@ -2215,13 +2252,28 @@ static BOOL _allowsAutomaticWindowTabbing;
+     [self _postOcclusionStateChange];
+     // END_NSWINDOW_OCCLUSION
+ 
+-    [_childWindows makeObjectsPerformSelector: @selector(_parentWindowDidClose:)
+-                                   withObject: self];
++    /* START_NSWINDOW_CHILD_ORDER */
++    // over a copy, here and below: what a child is told may close one, which takes it off the list
++    [[[_childWindows copy] autorelease]
++            makeObjectsPerformSelector: @selector(_parentWindowDidClose:)
++                            withObject: self];
++    /* END_NSWINDOW_CHILD_ORDER */
+     [_drawers makeObjectsPerformSelector: @selector(parentWindowDidClose:)
+                               withObject: self];
+ 
+     [self postNotificationName: NSWindowWillCloseNotification];
+ 
++    /* START_NSWINDOW_CHILD_ORDER */
++    // a closed child leaves its parent, which would order it in again on its next activation
++    if (_parentWindow != nil) {
++        NSWindow *parent = _parentWindow;
++
++        [[self retain] autorelease];
++        [self setParentWindow: nil];
++        [parent->_childWindows removeObjectIdenticalTo: self];
++    }
++    /* END_NSWINDOW_CHILD_ORDER */
++
+     if (_releaseWhenClosed)
+         [self autorelease];
+ }
+@@ -2769,6 +2821,13 @@ static BOOL _allowsAutomaticWindowTabbing;
+ 
+ - (void) toggleFullScreen: (id) sender {
+     NSWindowStyleMask mask = _styleMask;
++    /* START_NSWINDOW_FULLSCREEN_NOTES */
++    BOOL entering = !(mask & NSWindowStyleMaskFullScreen);
++
++    _closedDuringFullScreenChange = NO;
++    [self postNotificationName: entering ? NSWindowWillEnterFullScreenNotification
++                                         : NSWindowWillExitFullScreenNotification];
++    /* END_NSWINDOW_FULLSCREEN_NOTES */
+ 
+     if (mask & NSWindowStyleMaskFullScreen) {
+         mask &= ~NSWindowStyleMaskFullScreen;
+@@ -2777,7 +2836,28 @@ static BOOL _allowsAutomaticWindowTabbing;
+     }
+ 
+     [self setStyleMask: mask];
++    /* START_NSWINDOW_FULLSCREEN_NOTES */
++    // the end of the change is told from the run loop: an application waits for it after this method returns
++    [self performSelectorOnMainThread: @selector(_postFullScreenEnd:)
++                           withObject: entering ? NSWindowDidEnterFullScreenNotification
++                                                : NSWindowDidExitFullScreenNotification
++                        waitUntilDone: NO];
++    /* END_NSWINDOW_FULLSCREEN_NOTES */
++}
++
++/* START_NSWINDOW_DEFERRED_NOTES */
++// Told from the run loop, so a handler of what was told before may have closed the window: it hears nothing more.
++- (void) _postFullScreenEnd: (NSNotificationName) name {
++    if (!_closedDuringFullScreenChange)
++        [self postNotificationName: name];
++}
++
++// queued by a backend for the windows on screen; one that left the screen meanwhile is not told
++- (void) _postScreenChange {
++    if ([self isVisible])
++        [self postNotificationName: NSWindowDidChangeScreenNotification];
+ }
++/* END_NSWINDOW_DEFERRED_NOTES */
+ 
+ - (void) toggleToolbarShown: (id) sender {
+     [_toolbar setVisible: ![_toolbar isVisible]];
+@@ -3057,7 +3137,7 @@ static BOOL _allowsAutomaticWindowTabbing;
+     [NSApp _windowWillBecomeActive: self];
+ 
+     [self _setSheetOriginAndFront];
+-    [_childWindows
++    [[[_childWindows copy] autorelease]
+             makeObjectsPerformSelector: @selector(_parentWindowDidActivate:)
+                             withObject: self];
+     [_drawers makeObjectsPerformSelector: @selector(parentWindowDidActivate:)
+@@ -3085,7 +3165,7 @@ static BOOL _allowsAutomaticWindowTabbing;
+ {
+     [NSApp _windowWillBecomeDeactive: self];
+ 
+-    [_childWindows
++    [[[_childWindows copy] autorelease]
+             makeObjectsPerformSelector: @selector(_parentWindowDidDeactivate:)
+                             withObject: self];
+     [_drawers makeObjectsPerformSelector: @selector(parentWindowDidDeactivate:)
+@@ -3137,7 +3217,7 @@ static BOOL _allowsAutomaticWindowTabbing;
+         [self resignMainWindow];
+     }
+ 
+-    [_childWindows
++    [[[_childWindows copy] autorelease]
+             makeObjectsPerformSelector: @selector(_parentWindowDidMiniaturize:)
+                             withObject: self];
+     [_drawers makeObjectsPerformSelector: @selector(parentWindowDidMiniaturize:)
+@@ -3181,7 +3261,7 @@ static BOOL _allowsAutomaticWindowTabbing;
+     _makeSureIsOnAScreen = YES;
+ 
+     [self _setSheetOriginAndFront];
+-    [_childWindows
++    [[[_childWindows copy] autorelease]
+             makeObjectsPerformSelector: @selector(_parentWindowDidChangeFrame:)
+                             withObject: self];
+     [_drawers makeObjectsPerformSelector: @selector(parentWindowDidChangeFrame:)
+@@ -3202,7 +3282,7 @@ static BOOL _allowsAutomaticWindowTabbing;
+ 
+ - (void) platformWindowExitMove: (CGWindow *) window {
+     [self _setSheetOriginAndFront];
+-    [_childWindows
++    [[[_childWindows copy] autorelease]
+             makeObjectsPerformSelector: @selector(_parentWindowDidExitMove:)
+                             withObject: self];
+     [_drawers makeObjectsPerformSelector: @selector(parentWindowDidExitMove:)
+diff --git a/AppKit/Wayland.backend/WaylandDisplay.m b/AppKit/Wayland.backend/WaylandDisplay.m
+index 10fe06f..b07681d 100644
+--- a/AppKit/Wayland.backend/WaylandDisplay.m
++++ b/AppKit/Wayland.backend/WaylandDisplay.m
+@@ -206,6 +206,7 @@ static void _wayland_output_done(void *data, struct wl_output *output) {
+     int32_t state[4] = { self->_outputWidthPx, self->_outputHeightPx,
+                          self->_outputRefreshMilliHz, self->_outputScale };
+     BOOL changed = haveReported && memcmp(state, reported, sizeof state) != 0;
++    BOOL resized = haveReported && (state[0] != reported[0] || state[1] != reported[1]);
+     memcpy(reported, state, sizeof state);
+     haveReported = YES;
+     if (!changed)
+@@ -215,6 +216,17 @@ static void _wayland_output_done(void *data, struct wl_output *output) {
+         post(1u << 0);               /* kCGDisplayBeginConfigurationFlag */
+         post(1u << 3 | 1u << 12);    /* SetMode, DesktopShapeChanged */
+     }
++    /* START_WAYLAND_SCREEN_CHANGE */
++    if (!resized)
++        return;
++    /* the screen the windows are on has another frame; told from the run loop, as this runs application code */
++    for (NSWindow *window in [NSApp windows]) {
++        if ([window isVisible])
++            [window performSelectorOnMainThread: @selector(_postScreenChange)
++                                     withObject: nil
++                                  waitUntilDone: NO];
++    }
++    /* END_WAYLAND_SCREEN_CHANGE */
+ }
+ /* END_WAYLAND_OUTPUT_RECONFIGURATION */
+ 
+diff --git a/AppKit/include/AppKit/NSWindow.h b/AppKit/include/AppKit/NSWindow.h
+index d76a6ae..2eefa98 100644
+--- a/AppKit/include/AppKit/NSWindow.h
++++ b/AppKit/include/AppKit/NSWindow.h
+@@ -164,6 +164,10 @@ APPKIT_EXPORT const NSNotificationName NSWindowDidExposeNotification;
+ 
+     NSWindow *_parentWindow;
+     NSMutableArray<NSWindow *> *_childWindows;
++    // above or below the parent, as given to -addChildWindow:ordered:
++    NSWindowOrderingMode _childOrdering;
++    // the window was closed since the latest change of full screen began
++    BOOL _closedDuringFullScreenChange;
+ 
+     NSString *_representedFilename;
+     NSString *_title;
