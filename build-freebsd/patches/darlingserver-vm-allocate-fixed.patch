@@ -1,0 +1,27 @@
+diff --git a/duct-tape/src/memory.c b/duct-tape/src/memory.c
+--- a/duct-tape/src/memory.c
++++ b/duct-tape/src/memory.c
+@@ -633,10 +633,21 @@
+ 		return kr;
+ 	} else {
+ 		// mach_vm_allocate_kernel allocates with default protection
+-		uintptr_t tmp = dtape_hooks->task_allocate_pages(map->dtape_task->context, dtape_byte_count_to_page_count_round_up(size), PROT_READ | PROT_WRITE, 0, 0);
++		/* START_ALLOCATE_FIXED: without VM_FLAGS_ANYWHERE the address is the caller's: the pages go there or nowhere */
++		dtape_memory_flags_t memflags = dtape_memory_flag_none;
++		uintptr_t wanted = 0;
++		if (!(flags & VM_FLAGS_ANYWHERE)) {
++			wanted = *addr & ~((uintptr_t)sysconf(_SC_PAGESIZE) - 1);
++			memflags |= dtape_memory_flag_fixed;
++			if (flags & VM_FLAGS_OVERWRITE) {
++				memflags |= dtape_memory_flag_overwrite;
++			}
++		}
++		uintptr_t tmp = dtape_hooks->task_allocate_pages(map->dtape_task->context, dtape_byte_count_to_page_count_round_up(size), PROT_READ | PROT_WRITE, wanted, memflags);
+ 		if (tmp == 0) {
+-			return KERN_RESOURCE_SHORTAGE;
++			return (flags & VM_FLAGS_ANYWHERE) ? KERN_RESOURCE_SHORTAGE : KERN_NO_SPACE;
+ 		}
++		/* END_ALLOCATE_FIXED */
+ 		*addr = tmp;
+ 		return KERN_SUCCESS;
+ 	}

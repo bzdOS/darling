@@ -809,3 +809,5 @@ xnu xnu-emulation-boottime-commpage.patch
 xnu emulation-madvise-release.patch
 # mincore() refused what Darwin accepts: an unaligned address, a range with a hole
 xnu emulation-mincore-range.patch
+# a fixed vm_allocate() in another task succeeded at another address
+darlingserver darlingserver-vm-allocate-fixed.patch
