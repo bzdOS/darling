@@ -888,3 +888,5 @@ xnu xnu-emulation-cpu-identity.patch
 darlingserver darlingserver-send-timeout-trace.patch
 # the stop of PT_ATTACHEXC is resumed past only when the target was stopped before the attach
 darlingserver darlingserver-attach-resume-only-stopped.patch
+# a fixed vm_remap() of shared pages succeeded at another address
+darlingserver darlingserver-vm-remap-fixed.patch

@@ -1,0 +1,44 @@
+diff --git a/duct-tape/src/memory.c b/duct-tape/src/memory.c
+--- a/duct-tape/src/memory.c
++++ b/duct-tape/src/memory.c
+@@ -426,7 +426,7 @@
+ };
+ 
+ kern_return_t vm_allocate_kernel(vm_map_t map, vm_offset_t* addr, vm_size_t size, int flags, vm_tag_t tag) {
+-	mach_vm_offset_t tmp;
++	mach_vm_offset_t tmp = *addr; // the address asked for, unless VM_FLAGS_ANYWHERE
+ 	kern_return_t status = mach_vm_allocate_kernel(map, &tmp, size, flags, tag);
+ 	if (status == KERN_SUCCESS) {
+ 		*addr = tmp;
+@@ -1442,6 +1442,8 @@
+ 	dtape_map_shared_entry_t* target_shared_entry = NULL;
+ 	uint64_t window_offset = 0; // of the remapped range in the descriptor's object
+ 	int window_protection = VM_PROT_ALL;
++	dtape_memory_flags_t target_flags = dtape_memory_flag_none;
++	uintptr_t wanted = 0; // the target address, unless VM_FLAGS_ANYWHERE
+ 
+ 	uintptr_t end_memaddr = mach_vm_round_page(memory_address + size);
+ 	uintptr_t start_memaddr = mach_vm_trunc_page(memory_address);
+@@ -1530,11 +1532,20 @@
+ 	src_shared_entry = NULL; // the map now owns the shared entry
+ 
+ src_setup_done:
+-	target_addr = dtape_hooks->task_map_file(target_map->dtape_task->context, descriptor->memfd, dtape_byte_count_to_page_count_round_up(map_size), prot, 0, window_offset / sysconf(_SC_PAGESIZE), dtape_memory_flag_none);
++	/* START_REMAP_FIXED_TARGET: without VM_FLAGS_ANYWHERE the address is the caller's: the window goes there or nowhere */
++	if (!(flags & VM_FLAGS_ANYWHERE)) {
++		wanted = mach_vm_trunc_page(*address);
++		target_flags |= dtape_memory_flag_fixed;
++		if (flags & VM_FLAGS_OVERWRITE) {
++			target_flags |= dtape_memory_flag_overwrite;
++		}
++	}
++	target_addr = dtape_hooks->task_map_file(target_map->dtape_task->context, descriptor->memfd, dtape_byte_count_to_page_count_round_up(map_size), prot, wanted, window_offset / sysconf(_SC_PAGESIZE), target_flags);
+ 	if (!target_addr) {
+-		kr = KERN_FAILURE;
++		kr = (flags & VM_FLAGS_ANYWHERE) ? KERN_FAILURE : KERN_NO_SPACE;
+ 		goto out;
+ 	}
++	/* END_REMAP_FIXED_TARGET */
+ 
+ 	target_shared_entry = dtape_map_shared_entry_create(target_addr, map_size, window_offset / sysconf(_SC_PAGESIZE), descriptor);
+ 	if (!target_shared_entry) {
