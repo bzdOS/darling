@@ -7,6 +7,8 @@
 # <source> to <destination> under the canon lock; returns 0 on success, 1 on
 # lock timeout or when neither the user nor the root install succeeds.
 # START_INSTALL_CANON_LOCK
+# taken when this file is read: $0 may be relative, and the script changes its directory before it installs
+_icl_here=$(cd "$(dirname "$0")" && pwd)
 install_canon_locked() {
     _icl_src=$1
     _icl_dst=$2
@@ -14,7 +16,6 @@ install_canon_locked() {
     _icl_dir=$(dirname "$_icl_dst")
     _icl_lock=${INSTALL_CANON_LOCK:-}
     if [ -z "$_icl_lock" ]; then
-        _icl_here=$(cd "$(dirname "$0")" && pwd)
         _icl_canon_root=$(sed -n 's/^BUILD_ROOT="${DARLING_BUILD_DIR:-\(.*\)}"$/\1/p' "$_icl_here/build-appkit.sh" | head -n 1)
         _icl_lock=${_icl_canon_root:?no canonical build root in build-appkit.sh}/.install-canon.lock
     fi
