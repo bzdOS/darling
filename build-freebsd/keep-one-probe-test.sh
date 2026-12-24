@@ -3,9 +3,9 @@
 # and a probe trace does not push the newest series ktrace trace out of section 1c.
 # The first two checks run with KEEPONE_RECENT_RUNS=1; the newest run takes the window slot, the middle one is kept as the newest of its kind, so only the oldest is a candidate; the default window (5 runs) protects all three.
 D=$(dirname "$0")
-R=$(mktemp -d /tmp/keepone-probe.XXXXXX) || exit 2
+R=$(mktemp -d "${TMPDIR:-/tmp}/keepone-probe.XXXXXX") || exit 2
+. "$D/keep-one-sandbox.sh"; keepone_sandbox "$R"
 mkdir -p "$R/build" "$R/backup"; B=$R/build
-KEEPONE_SOCKETS=$B; export KEEPONE_SOCKETS # the sockets of this machine are not under test
 echo x >"$B/fork-fail-probe-1120-100000.log"; touch -t 202001010000 "$B/fork-fail-probe-1120-100000.log"
 echo x >"$B/fork-fail-probe-1121-100000.log"; touch -t 202001020000 "$B/fork-fail-probe-1121-100000.log"
 echo x >"$B/fix37-ktrace.out"; touch -t 202001010000 "$B/fix37-ktrace.out"

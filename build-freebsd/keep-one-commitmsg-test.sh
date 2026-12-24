@@ -3,7 +3,8 @@
 # candidate of section 6 — listed by --list, counted in scratch_files, removable by --apply — and no other
 # .txt in build/ is. Written once and never re-read, so a series must not leave it for a hand cleanup.
 D=$(dirname "$0")
-R=$(mktemp -d /tmp/keepone-commitmsg.XXXXXX) || exit 2
+R=$(mktemp -d "${TMPDIR:-/tmp}/keepone-commitmsg.XXXXXX") || exit 2
+. "$D/keep-one-sandbox.sh"; keepone_sandbox "$R"
 mkdir -p "$R/build" "$R/backup"
 echo x >"$R/build/commitmsg-appkit-kg.txt"; echo x >"$R/build/commitmsg-561d.txt"; echo x >"$R/build/notes.txt"
 touch -t 202001010000 "$R"/build/*.txt

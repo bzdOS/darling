@@ -157,11 +157,12 @@ run_gates() {
 		else
 			failed=$((failed + 1))
 			failed_names="$failed_names $name"
-			echo "GATE $name FAIL rc=$_rc"
-			tail -5 "$td/out.log" 2>/dev/null | sed 's/^/    /'
+			{ echo "GATE $name FAIL rc=$_rc"; tail -5 "$td/out.log" 2>/dev/null | sed 's/^/    /'; } >> "$_tmp/red"
 		fi
 		rm -rf "$td"
 	done < "$_tmp/entries"
+	# the red ones last: a caller that keeps only the end of this output still shows every reason
+	[ -s "$_tmp/red" ] && cat "$_tmp/red"
 	rm -rf "$_tmp"
 	_end=$(date +%s); _secs=$((_end - _start))
 

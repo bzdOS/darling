@@ -14,6 +14,7 @@ mkdir -p "$BD/scratch" || { echo "KEEP-ONE-PREFILE-TEST fail no-scratch"; exit 1
 R=$(mktemp -d "$BD/scratch/keepone-prefile.XXXXXX") || { echo "KEEP-ONE-PREFILE-TEST fail mktemp"; exit 1; }
 trap 'rm -rf "$R"; rm -f "$PRE"' EXIT
 mkdir -p "$R/build" "$R/backup" || { echo "KEEP-ONE-PREFILE-TEST fail mkdir"; exit 1; }
+. "$D/keep-one-sandbox.sh"; keepone_sandbox "$R"
 bad=""; ck() { # name rc-of-the-condition(0 = ok)
 	[ "$2" = 0 ] || bad="$bad $1"
 }
@@ -23,8 +24,8 @@ PRE=$(mktemp "${TMPDIR:-/tmp}/stage-gate-pre.XXXXXX") || { echo "KEEP-ONE-PREFIL
 kill -0 $$; ck owner-alive $?
 [ -f "$PRE" ]; ck pre-created $?
 
-# 1. --list must not name it (default env: no KEEPONE_SCRATCH_TMP override)
-out=$(env KEEPONE_ROOT="$R" sh "$D/keep-one-check.sh" --list 2>&1); rc=$?
+# 1. --list must not name it with the default scratch globs
+out=$(env -u KEEPONE_SCRATCH_TMP KEEPONE_ROOT="$R" sh "$D/keep-one-check.sh" --list 2>&1); rc=$?
 [ "$rc" = 0 ]; ck list-rc $?
 printf '%s\n' "$out" | grep -qF "$PRE" && ck list-names-pre 1 || ck list-names-pre 0
 [ -f "$PRE" ]; ck pre-alive-after-list $?
@@ -34,8 +35,8 @@ env KEEPONE_ROOT="$R" sh "$D/keep-one-check.sh" --clean-sockets >/dev/null 2>&1;
 [ "$rc" = 0 ]; ck clean-sockets-rc $?
 [ -f "$PRE" ]; ck pre-alive-after-clean-sockets $?
 
-# 3. --apply against the sandbox root, scratch globs pointed inside it so no foreign /tmp file is at stake
-env KEEPONE_ROOT="$R" KEEPONE_SCRATCH_TMP="$R/nosuch-scratch/x-*.py" sh "$D/keep-one-check.sh" --apply >/dev/null 2>&1; rc=$?
+# 3. --apply against the sandbox root
+env KEEPONE_ROOT="$R" sh "$D/keep-one-check.sh" --apply >/dev/null 2>&1; rc=$?
 [ "$rc" = 0 ] || [ "$rc" = 4 ]; ck apply-rc $?
 [ -f "$PRE" ]; ck pre-alive-after-apply $?
 

@@ -4,10 +4,13 @@
 #     and start no process (they run with a PATH that finds nothing).
 #  2. --with-apply-check: a failed verdict carries the answer of --apply-check for the same tree (ok / refused), a
 #     passed one carries none, and nothing is deleted.
+#  3. what the machine does counts only through KEEPONE_LIVE_PROCS and KEEPONE_SOCKETS: a live process stops --apply, a
+#     socket of a dead process fails the verdict, and neither is seen elsewhere.
 # Prints one line: KEEPONE-CLASSIFY-TEST pass|fail      exit 0 on pass.
 D=$(cd "$(dirname "$0")" && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/keepone-classify.XXXXXX") || { echo "KEEPONE-CLASSIFY-TEST fail mktemp"; exit 1; }
 trap 'rm -rf "$T"' EXIT
+. "$D/keep-one-sandbox.sh"; keepone_sandbox "$T"
 v=pass; bad() { v=fail; echo "  $*"; }
 
 # --- 1. the classification
@@ -46,15 +49,13 @@ done
 # --- 2. one walk for the verdict and the apply check
 run() { # root args...
 	_r=$1; shift
-	KEEPONE_ROOT="$_r" KEEPONE_STRAY_BUILD= KEEPONE_SCRATCH_TMP="$_r/none-*" sh "$D/keep-one-check.sh" "$@" 2>/dev/null
+	KEEPONE_ROOT="$_r" sh "$D/keep-one-check.sh" "$@" 2>/dev/null
 }
 R="$T/clean"; mkdir -p "$R/build" "$R/backup"
 line=$(run "$R" --with-apply-check)
 case "$line" in
-*" stale_sockets=0 "*)
-	case "$line" in "KEEP-ONE verdict=pass "*) ;; *) bad "clean tree: $line";; esac
-	case "$line" in *apply_check=*) bad "passed verdict has apply_check: $line";; esac;;
-*" stale_sockets="*) ;;	# stale sockets of the host fail the verdict; nothing to say about a clean tree
+*apply_check=*) bad "passed verdict has apply_check: $line";;
+"KEEP-ONE verdict=pass "*" stale_sockets=0 "*) ;;
 *) bad "clean tree: $line";;
 esac
 
@@ -73,6 +74,19 @@ line=$(run "$R" --with-apply-check)
 case "$line" in "KEEP-ONE verdict=fail "*" apply_check=refused") ;; *) bad "refused candidate: $line";; esac
 run "$R" --apply-check >/dev/null; [ $? = 4 ] || bad "--apply-check disagrees with apply_check=refused"
 [ -L "$R/build/link.png" ] && [ -f "$T/outside" ] || bad "the check deleted a file"
+
+# --- 3. the machine
+R="$T/machine"; mkdir -p "$R/build" "$R/backup" "$T/sockets"; echo x >"$R/build/stale.png"; touch -t 202001010000 "$R/build/stale.png"
+line=$(KEEPONE_LIVE_PROCS=sh run "$R" --apply); rc=$?
+case "$line" in "KEEP-ONE apply skipped: live process sh") ;; *) bad "live process: $line";; esac
+[ $rc = 3 ] && [ -f "$R/build/stale.png" ] || bad "live process: rc=$rc"
+sh -c 'exit 0' & dead=$!; wait $dead
+python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).bind(sys.argv[1])' "$T/sockets/darling-mldr-$dead-5"
+touch -t 202001010000 "$T/sockets/darling-mldr-$dead-5"
+line=$(KEEPONE_SOCKETS="$T/sockets" run "$T/clean")
+case "$line" in "KEEP-ONE verdict=fail "*" stale_sockets=1 "*) ;; *) bad "stale socket: $line";; esac
+line=$(run "$R" --apply); rc=$?
+[ $rc = 0 ] && [ ! -e "$R/build/stale.png" ] && [ -S "$T/sockets/darling-mldr-$dead-5" ] || bad "apply: rc=$rc $line"
 
 echo "KEEPONE-CLASSIFY-TEST $v"
 [ $v = pass ]

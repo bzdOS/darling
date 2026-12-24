@@ -7,13 +7,15 @@
 #  3. stage-gate.sh tells the three keepone outcomes apart, with keep-one-check.sh --apply-check stubbed:
 #     pass / fail-apply-ok (total<=max, candidates removable) / FAIL (over=1 or apply check refused);
 #     the apply check comes from the verdict line (apply_check=) or, without the field, from --apply-check.
+#  4. a keep-one test that runs keep-one-check.sh takes keep-one-sandbox.sh: its answer does not depend on the machine.
 #   Prints one line:  KEEPONE-OUTCOME-TEST pass|fail [failed checks]      exit 0 on pass.
 # Env: DARLING_BUILD_DIR or KEEPONE_ROOT for the CWD check (default: skip it when neither is set).
 HERE=$(cd "$(dirname "$0")" && pwd); SRC=$(cd "$HERE/.." && pwd)
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
 bad=""; ck() { [ "$2" = 0 ] || { bad="$bad $1"; echo "FAIL $1"; }; }
-T=$(mktemp -d /tmp/keepone-outcome.XXXXXX) || { echo "KEEPONE-OUTCOME-TEST fail mktemp"; exit 1; }
+T=$(mktemp -d "${TMPDIR:-/tmp}/keepone-outcome.XXXXXX") || { echo "KEEPONE-OUTCOME-TEST fail mktemp"; exit 1; }
 trap 'rm -rf "$T"' EXIT
+. "$HERE/keep-one-sandbox.sh"; keepone_sandbox "$T"
 
 # --- 1. CWD independence (only against a real tree)
 ROOT="${KEEPONE_ROOT:-}"; [ -z "$ROOT" ] && [ -n "${DARLING_BUILD_DIR:-}" ] && ROOT=$(dirname "$DARLING_BUILD_DIR")
@@ -71,6 +73,12 @@ ko=skip; AC_RC=0; export AC_RC
 ko_out "KEEP-ONE usage error: KEEPONE_ROOT or DARLING_BUILD_DIR required" 2 >"$T/line" 2>&1
 [ "$ko" = FAIL ]; ck ko-usage-red $?
 grep -q 'keep-one-check usage error, not a verdict' "$T/line"; ck ko-usage-not-verdict $?
+
+# --- 4. every test that runs keep-one-check.sh takes the sandbox
+for f in "$GATE_DIR"/keep-one-*-test.sh; do
+	grep -v '^[[:space:]]*#' "$f" | grep -q 'keep-one-check\.sh"* ' || continue
+	grep -q '^[^#]*keepone_sandbox "' "$f"; ck "sandbox-${f##*/}" $?
+done
 
 # sh -n of both scripts
 sh -n "$GATE_DIR/keep-one-check.sh"; ck syntax-keepone $?

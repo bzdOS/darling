@@ -42,6 +42,7 @@
 #     default empty): stray redirected output (type srctxt, counted in scratch_files); apply re-checks untracked, top level.
 #     Also files in <root>/src/build-freebsd/patches that are neither named in series nor tracked by git (type
 #     patchstray, counted in scratch_files); apply re-checks both.
+#  --apply refuses while a process named in KEEPONE_LIVE_PROCS (default "darlingserver mldr") runs.
 #  Refinements: files modified within KEEPONE_MIN_AGE_MIN minutes (default 120), files whose name contains
 #  KEEPONE_FOREIGN (default alt2-r, another owner's series) and files open in a live process (fstat) are never candidates.
 # Never flagged: build/dserver/*, last-two-series files, /tmp/rs-* (outside the scanned dirs), and the dir keep-list
@@ -456,7 +457,7 @@ fi
 
 # ---- --apply: delete exactly what --list prints, nothing outside <root>/build and <root>/backup ----
 if [ "$MODE" = apply ]; then
-	for _p in darlingserver mldr; do
+	for _p in ${KEEPONE_LIVE_PROCS-darlingserver mldr}; do
 		pgrep -x "$_p" >/dev/null 2>&1 && { echo "KEEP-ONE apply skipped: live process $_p"; exit 3; }
 	done
 	validate_apply

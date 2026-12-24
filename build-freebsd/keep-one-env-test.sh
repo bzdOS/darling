@@ -1,7 +1,8 @@
 #!/bin/sh
 # keep-one-check.sh must never list build/darling.env for removal, while a stale dummy log is listed.
 D=$(dirname "$0")
-R=$(mktemp -d /opt/darling/build/scratch/keepone-env.XXXXXX) || exit 2
+R=$(mktemp -d "${TMPDIR:-/tmp}/keepone-env.XXXXXX") || exit 2
+. "$D/keep-one-sandbox.sh"; keepone_sandbox "$R"
 mkdir -p "$R/build" "$R/backup" "$R/build/scratch" "$R/build/exp-removable"
 echo x >"$R/build/darling.env"; echo x >"$R/build/dummy-stale.png"
 touch -t 202001010000 "$R/build/darling.env" "$R/build/dummy-stale.png"
