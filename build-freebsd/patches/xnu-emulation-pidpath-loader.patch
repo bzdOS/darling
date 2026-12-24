@@ -1,0 +1,20 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
+@@ -776,9 +776,15 @@
+ 		return -rv;
+ 	}
+ 
+-	rv = vchroot_unexpand(&args);
++	/* START_PROC_PIDPATH_SOURCE */
++	// the loader of a foreign host does not tell the server the path, but knows it itself
++	if (args.path[0] == '\0' && darling_proc_loader())
++		rv = darling_proc_exec_path(pid, &args);
++	else
++		rv = vchroot_unexpand(&args);
+ 	if (rv != 0)
+ 		return rv;
++	/* END_PROC_PIDPATH_SOURCE */
+ 
+ 	if (strlen(args.path) >= (uint32_t) bufsize)
+ 		return -ENOSPC;

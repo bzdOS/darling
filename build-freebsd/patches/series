@@ -690,3 +690,5 @@ libkqueue libkqueue-private-fd.patch
 libkqueue libkqueue-close-releases-knotes.patch
 # KERN_PROCARGS2 into a short buffer succeeds as on XNU
 xnu xnu-emulation-procargs-short-buffer.patch
+# proc_pidpath takes the path from the loader
+xnu xnu-emulation-pidpath-loader.patch
