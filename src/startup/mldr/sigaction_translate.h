@@ -164,6 +164,8 @@ long mldr_sys_rt_sigaction(int linux_signo, const void *act, void *oldact,
  * or NULL when nothing is registered. For the SIGTRAP registration audit. */
 void *mldr_sat_sigtrap_disposition(void);
 int mldr_sat_chain_fatal(int native_signo, siginfo_t *info, void *uctx);
+void *mldr_sat_guest_disposition(int native_signo);
+int mldr_sat_guest_handles(int native_signo);
 
 /* Brings the dispositions of a starting image in line with what the image
  * before it ignored (bit n-1 for Linux signal n): those are ignored, any

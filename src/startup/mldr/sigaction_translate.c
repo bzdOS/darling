@@ -384,7 +384,6 @@ struct sat_delivery {
     int linux_signo;
     int native_signo;
     int slot;
-    int exit_status;    /* fatal chain: a handler that returns ends the process with it */
     int own_fault;      /* the interrupted instruction itself raised the signal */
     struct linux_siginfo_compat info;
     struct linux_ucontext_compat uctx;
@@ -398,7 +397,7 @@ volatile unsigned long mldr_sig65_tramp_count = 0;
 
 static void
 sat_deliver_to_guest(int native_signo, siginfo_t *native_info,
-                     void *native_uctx, int exit_status)
+                     void *native_uctx)
 {
     if (native_signo >= 65) {
         unsigned long c = __atomic_add_fetch(&mldr_sig65_tramp_count, 1, __ATOMIC_RELAXED);
@@ -608,8 +607,7 @@ sat_deliver_to_guest(int native_signo, siginfo_t *native_info,
     }
 
     struct sat_delivery d = { .handler = handler, .linux_signo = linux_signo,
-                              .native_signo = native_signo, .slot = slot,
-                              .exit_status = exit_status };
+                              .native_signo = native_signo, .slot = slot };
     d.own_fault = native_info->si_code > 0 && native_info->si_code < SI_USER &&
                   (native_signo == SIGSEGV || native_signo == SIGBUS ||
                    native_signo == SIGILL || native_signo == SIGFPE ||
@@ -696,27 +694,6 @@ sat_delivery_run(void *data, void *native_uctx, void *trapped)
             (unsigned long long)((ucontext_t *)native_uctx)->uc_mcontext.mc_rip,
             (unsigned long long)((ucontext_t *)native_uctx)->uc_mcontext.mc_rsp);
     }
-
-    if (d->exit_status != 0) {
-        /* START_FATAL_DEFAULT_TAKEN_BACK */
-        /* A handler that put the default disposition back asked to die of the signal,
-         * and the parent must see which one. These signals keep mldr's native handler,
-         * so the default has to be installed here. */
-        if (sat_registry[slot].wire.lsa_handler == SAT_LINUX_SIG_DFL) {
-            struct sigaction sa_dfl;
-            sigset_t one;
-
-            memset(&sa_dfl, 0, sizeof(sa_dfl));
-            sa_dfl.sa_handler = SIG_DFL;
-            sigaction(native_signo, &sa_dfl, NULL);
-            sigemptyset(&one);
-            sigaddset(&one, native_signo);
-            sigprocmask(SIG_UNBLOCK, &one, NULL);
-            raise(native_signo);
-        }
-        /* END_FATAL_DEFAULT_TAKEN_BACK */
-        _exit(d->exit_status);
-    }
 }
 
 /* What FreeBSD calls for a signal the guest handles. */
@@ -724,32 +701,47 @@ static void
 sat_guest_handler_trampoline(int native_signo, siginfo_t *native_info,
                              void *native_uctx)
 {
-    sat_deliver_to_guest(native_signo, native_info, native_uctx, 0);
+    sat_deliver_to_guest(native_signo, native_info, native_uctx);
 }
 
+/* START_GUEST_DISPOSITION */
+/* The handler value the guest has recorded for a native signal; SIG_DFL when it has
+ * recorded none. */
+void *
+mldr_sat_guest_disposition(int native_signo)
+{
+    int slot = sat_slot(sat_freebsd_signo_to_linux(native_signo));
+    if (slot < 0 || !sat_registry[slot].valid)
+        return SAT_LINUX_SIG_DFL;
+    return sat_registry[slot].wire.lsa_handler;
+}
+
+int
+mldr_sat_guest_handles(int native_signo)
+{
+    void *h = mldr_sat_guest_disposition(native_signo);
+    return h != SAT_LINUX_SIG_DFL && h != SAT_LINUX_SIG_IGN && h != SAT_LINUX_SIG_ERR;
+}
+/* END_GUEST_DISPOSITION */
+
 /*
- * purpose:  After mldr's fatal-signal dump, hand a SIGSEGV/SIGBUS/SIGABRT to
- *           the guest's recorded disposition.
+ * purpose:  Hand a signal that arrived in one of mldr's own native handlers (the
+ *           crash handler and the two system call traps) to the guest's recorded
+ *           handler.
  * output:   1 when a guest handler takes the signal (caller returns at once: uctx
- *           may now lead to that handler, and a handler that returns ends the
- *           process with 128+signo); 0 when the guest disposition is
- *           SIG_DFL/IGN/unset (caller restores native SIG_DFL and re-raises).
+ *           may now lead to that handler); 0 when the guest disposition is
+ *           SIG_DFL/IGN/unset.
  *
- * The exit: on this path resuming would only re-execute the faulting instruction
- * and dump again, and a re-delivered signal lands inside mldr's own trap path.
- * One full dump is the trace.
+ * A handler that returns resumes the thread with the context it left, as on XNU:
+ * after a signal somebody sent the program goes on; after a fault the instruction
+ * runs again, and calls the handler again unless the handler mended the cause.
  */
 int
 mldr_sat_chain_fatal(int native_signo, siginfo_t *info, void *uctx)
 {
-    int slot = sat_slot(sat_freebsd_signo_to_linux(native_signo));
-    if (slot < 0 || !sat_registry[slot].valid)
+    if (!mldr_sat_guest_handles(native_signo))
         return 0;
-    void *h = sat_registry[slot].wire.lsa_handler;
-    if (h == SAT_LINUX_SIG_DFL || h == SAT_LINUX_SIG_IGN ||
-        h == SAT_LINUX_SIG_ERR)
-        return 0;
-    sat_deliver_to_guest(native_signo, info, uctx, 128 + native_signo);
+    sat_deliver_to_guest(native_signo, info, uctx);
     return 1;
 }
 

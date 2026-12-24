@@ -5955,7 +5955,8 @@ mldr_trap_rip_pending(const ucontext_t *frame)
 {
     const struct sigframe *sf =
         (const struct sigframe *)((const char *)frame - offsetof(struct sigframe, sf_uc));
-    if (sf->sf_si.si_signo != SIGILL)
+    int code = sf->sf_si.si_code;
+    if (sf->sf_si.si_signo != SIGILL || code == SI_USER || code == SI_QUEUE || code == SI_LWP)
         return 0;
     for (int i = 0; i < _mldr_ud2_site_count; i++)
         if (_mldr_ud2_sites[i] == (uintptr_t)frame->uc_mcontext.mc_rip)
@@ -6105,6 +6106,26 @@ mldr_patch_linux_raw_syscalls(void *base, size_t size)
 }
 #endif /* __x86_64__ */
 
+/* START_SENT_TRAP_SIGNAL */
+/* SIGILL and SIGSYS are mldr's system call traps, so one that a process or a thread
+ * sent arrives in the same handler, where it would run a call nobody made.
+ * output: 1 when info says the signal was sent; it has then been given to the guest,
+ * discarded or left to kill the process, and the caller returns. */
+static int
+mldr_trap_signal_was_sent(int signo, siginfo_t *info, void *uctx_void)
+{
+    if (info->si_code != SI_USER && info->si_code != SI_QUEUE && info->si_code != SI_LWP)
+        return 0;
+    if (mldr_sat_guest_disposition(signo) != (void *)SIG_IGN &&
+        !mldr_sat_chain_fatal(signo, info, uctx_void)) {
+        struct sigaction sa_dfl = { .sa_handler = SIG_DFL };
+        sigaction(signo, &sa_dfl, NULL);
+        raise(signo);
+    }
+    return 1;
+}
+/* END_SENT_TRAP_SIGNAL */
+
 /* ── SIGSYS handler ────────────────────────────────────────────────────────── */
 
 /*
@@ -6147,8 +6168,8 @@ mldr_sysring_dump(const char *why, unsigned int eax, long a1)
 static void
 sigsys_handler_inner(int signo, siginfo_t *info, void *uctx_void)
 {
-    (void)signo;
-    (void)info;
+    if (mldr_trap_signal_was_sent(signo, info, uctx_void))
+        return;
 
     ucontext_t *uctx = (ucontext_t *)uctx_void;
 
@@ -6688,6 +6709,10 @@ sigill_handler_inner(int signo, siginfo_t *info, void *uctx_void)
     if (pc[0] == 0x0f && pc[1] == 0x0b)
         mldr_path_log((unsigned int)mc->mc_rax, (long)mc->mc_rdi, (long)mc->mc_rsi);
 
+    /* whatever rip is: a thread interrupted at a patched site has not made the call */
+    if (mldr_trap_signal_was_sent(signo, info, uctx_void))
+        return;
+
     /* Step 56: a SIGILL whose siginfo names one of our patched ud2 sites, but whose context
      * rip is somewhere else, is not a fresh trap (a real #UD is reported with si_addr equal to
      * the context rip): it is a second delivery of a trap that was already emulated, and the
@@ -6708,10 +6733,8 @@ sigill_handler_inner(int signo, siginfo_t *info, void *uctx_void)
     }
 
     if (pc[0] != 0x0f || pc[1] != 0x0b) {
-        /* Not one of ours — a genuine illegal instruction elsewhere.
-         * Restore default disposition and re-raise so the process gets the
-         * normal SIGILL termination/core dump. */
-        struct sigaction sa_dfl = { .sa_handler = SIG_DFL };
+        /* Not one of ours — a genuine illegal instruction elsewhere: a fault
+         * like any other, for the crash handler to report and hand over. */
         if (mldr_trap_log_enabled && mldr_trap_log_handlers) {
             /* exit-attribution diagnostic: registers, a stack window and
              * the recent SIGSYS ring, so the faulting site is attributable. */
@@ -6750,14 +6773,7 @@ sigill_handler_inner(int signo, siginfo_t *info, void *uctx_void)
         }
         if (mldr_trap_log_enabled && mldr_trap_log_handlers)
             mldr_tlogx("SIGILL RE-RAISE(not-ours)", pc, (long)mc->mc_rax);
-        /* START_ALTSTACK_UCTX_CHAIN_SIGILL */
-        /* Same saved-context chain as the SIGSEGV fatal path: a SIGILL that
-         * interrupted code on the altstack has its ucontext frames above
-         * rsp. */
-        mldr_crash_altstack_uctx("sigill", uctx);
-        /* END_ALTSTACK_UCTX_CHAIN_SIGILL */
-        sigaction(signo, &sa_dfl, NULL);
-        raise(signo);
+        crash_debug_handler(signo, info, uctx);
         return;
     }
 
@@ -7189,15 +7205,18 @@ mldr_vmmap_resolve_addrs(const uintptr_t *addrs, size_t naddrs)
  * while mldr is itself in a trap handler corrupts the delivery state it
  * interrupts. Slot = tid & 63 (no TLS: guest threads rewrite fsbase); the claim
  * is one atomic exchange, no locks or stdio in the handler. */
-static volatile int mldr_crash_taken[64];
+static volatile long mldr_crash_taken[64];  /* the tid that holds the claim, or 0 */
 
 static int
 mldr_crash_claim(void)
 {
     long tid = 0;
     freebsd_raw_syscall(SYS_thr_self, (long)&tid, 0, 0, 0, 0, 0);
-    return __atomic_exchange_n(&mldr_crash_taken[(int)(tid & 63)], 1,
-                               __ATOMIC_ACQ_REL) == 0;
+    long held = 0;
+    if (__atomic_compare_exchange_n(&mldr_crash_taken[(int)(tid & 63)], &held, tid, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return 1;
+    return held != tid;  /* another thread of the slot is not a duplicate */
 }
 
 static void
@@ -7205,9 +7224,40 @@ mldr_crash_release(void)
 {
     long tid = 0;
     freebsd_raw_syscall(SYS_thr_self, (long)&tid, 0, 0, 0, 0, 0);
-    __atomic_store_n(&mldr_crash_taken[(int)(tid & 63)], 0, __ATOMIC_RELEASE);
+    long mine = tid;
+    __atomic_compare_exchange_n(&mldr_crash_taken[(int)(tid & 63)], &mine, 0, 0,
+                                __ATOMIC_RELEASE, __ATOMIC_RELAXED);
 }
 /* END_CRASH_REENTRY_GUARD */
+
+/* START_FAULT_SITE_ONCE */
+/* A handler that returns is called again by the next fault at the same instruction, and
+ * some programs fault and recover as a matter of course. What the guest takes is dumped
+ * once per signal and instruction.
+ * output: 0 on the first call for the pair; after that the number of the repeat; -1 when
+ * the pair is new and the table is full. */
+#define MLDR_FAULT_SITES 256
+static struct {
+    volatile uintptr_t key;
+    volatile unsigned long repeats;
+} mldr_fault_sites[MLDR_FAULT_SITES];
+
+static long
+mldr_fault_repeat(int signo, uintptr_t rip)
+{
+    uintptr_t key = (rip << 8) | (uintptr_t)signo;
+
+    for (int i = 0; i < MLDR_FAULT_SITES; i++) {
+        uintptr_t seen = 0;
+        if (__atomic_compare_exchange_n(&mldr_fault_sites[i].key, &seen, key, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return 0;
+        if (seen == key)
+            return (long)__atomic_add_fetch(&mldr_fault_sites[i].repeats, 1, __ATOMIC_RELAXED);
+    }
+    return -1;
+}
+/* END_FAULT_SITE_ONCE */
 
 /* START_ALTSTACK_UCTX_CHAIN */
 /* Contract: name a crash address for the saved-ucontext chain dump.
@@ -7266,6 +7316,35 @@ mldr_crash_altstack_uctx(const char *label, ucontext_t *uctx)
 }
 /* END_ALTSTACK_UCTX_CHAIN */
 
+/* START_CRASH_CHAIN */
+/* Chain to the guest's recorded disposition (handler), if any.
+ * output: 1 when the context now leads to the guest handler. */
+static int
+mldr_crash_hand_over(int signo, siginfo_t *info, void *uctx_void)
+{
+    if ((signo == SIGSEGV || signo == SIGBUS || signo == SIGABRT || signo == SIGILL) &&
+        !mldr_stack_switch_failed &&
+        mldr_sat_chain_fatal(signo, info, uctx_void)) {
+        /* START_CRASH_HANDOVER */
+        /* Whatever the handler does next, returning or leaving by siglongjmp, the
+         * thread's next fatal signal is a new one, not a duplicate. */
+        mldr_crash_release();
+        return 1;
+        /* END_CRASH_HANDOVER */
+    }
+    return 0;
+}
+/* END_CRASH_CHAIN */
+
+/* Re-raise as default action so the process terminates with correct signal */
+static void
+mldr_crash_die(int signo)
+{
+    struct sigaction sa_dfl = { .sa_handler = SIG_DFL };
+    sigaction(signo, &sa_dfl, NULL);
+    raise(signo);
+}
+
 static void
 crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
 {
@@ -7281,6 +7360,22 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
         freebsd_raw_syscall(SYS_write, 2, (long)mk, (long)(sizeof(mk) - 1), 0, 0, 0);
         _exit(128 + signo);
     }
+    /* START_CRASH_REPEAT */
+    if (!mldr_stack_switch_failed) {
+        long again = mldr_fault_repeat(signo, (uintptr_t)mc->mc_rip);
+        /* dumped already: a repeat at this instruction, or the death that follows it.
+         * With the table full, only what the guest takes goes without a dump. */
+        if (again > 0 || (again < 0 && mldr_sat_guest_handles(signo))) {
+            /* 1, 2, 4, 8, ..., and always for the one that kills */
+            if (again < 0 || (again & (again - 1)) == 0 || !mldr_sat_guest_handles(signo))
+                TRAPLOG("[darling-mldr] signal %d, no new dump: rip=%p addr=%p count=%ld\n",
+                        signo, (void *)(uintptr_t)mc->mc_rip, info->si_addr, again);
+            if (!mldr_crash_hand_over(signo, info, uctx_void))
+                mldr_crash_die(signo);
+            return;
+        }
+    }
+    /* END_CRASH_REPEAT */
     {
         char mk[] = "[darling-mldr] CRASH-HANDLER-ENTER signal=000\n";
         int sn = signo > 999 ? 999 : (signo < 0 ? 0 : signo);
@@ -7741,25 +7836,10 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
                             (uintptr_t)mc->mc_rbp, MLDR_CALLER_DUMP_WORDS);
     /* END_CALLER_STACK_WINDOW */
 
-    /* START_CRASH_CHAIN */
-    /* Chain to the guest's recorded disposition (handler), if any. */
-    if ((signo == SIGSEGV || signo == SIGBUS || signo == SIGABRT) &&
-        !mldr_stack_switch_failed &&
-        mldr_sat_chain_fatal(signo, info, uctx_void)) {
-        /* START_CRASH_HANDOVER */
-        /* The context now leads to the guest handler; the process exits with
-         * 128+signo if that returns. It may also leave by siglongjmp, and the
-         * thread's next fatal signal is then a new one, not a duplicate. */
-        mldr_crash_release();
+    if (mldr_crash_hand_over(signo, info, uctx_void))
         return;
-        /* END_CRASH_HANDOVER */
-    }
-    /* END_CRASH_CHAIN */
 
-    /* Re-raise as default action so the process terminates with correct signal */
-    struct sigaction sa_dfl = { .sa_handler = SIG_DFL };
-    sigaction(signo, &sa_dfl, NULL);
-    raise(signo);
+    mldr_crash_die(signo);
 }
 #endif /* __x86_64__ */
 
