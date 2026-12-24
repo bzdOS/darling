@@ -318,11 +318,9 @@ int main(int argc, char** argv, char** envp)
 	}
 
 #ifndef DARLING_FREEBSD
-	// On FreeBSD, process_vm_readv is shimmed via ptrace(PT_IO) which requires
-	// a stopped process. Since mldr is alive and running when darlingserver tries
-	// to read the path pointer, PT_IO returns EINVAL. The executable path is used
-	// only for debugging; skip this call for now.
-	// TODO: pass path inline via a new RPC body field or use PT_ATTACH/PT_DETACH.
+	// Not on FreeBSD: the server reads the path out of this process, which takes a stopped one there (PT_IO), so the
+	// server has no path to give. The guest takes it from the arguments of this loader instead, for any process
+	// (darling_proc_exec_path), so no second record of it is kept here.
 	if (dserver_rpc_set_executable_path(filename, strlen(filename)) < 0) {
 		fprintf(stderr, "Failed to tell darlingserver about our executable path\n");
 		exit(1);
