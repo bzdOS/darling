@@ -22,7 +22,9 @@ OD="${DARLING_OVERLAY:-${SRC}/../overlay}"
 FIX="${SCRIPT_DIR}/probe-sdk-fix/libDER/DERItem.h"
 TARGET="${SRC}/tests/guest-wl-session-roundtrip-macho"
 SRC_C="${SRC}/tests/src/guest-wl-session-roundtrip.c"
-OBJ=/tmp/guest-wl-session-roundtrip.o
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/guest-wl-probe.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT INT TERM
+OBJ="${WORK}/guest-wl-session-roundtrip.o"
 
 # --- the header fix, idempotent -------------------------------------------
 if [ ! -f "${SDK}/usr/include/libDER/DERItem.h" ]; then
@@ -51,7 +53,7 @@ clang -target x86_64-apple-macos10.12 -nostdinc \
 	-c "${SRC_C}" -o "${OBJ}"
 
 echo "=== link ==="
-LINK_LOG=/tmp/guest-wl-link.log
+LINK_LOG="${WORK}/guest-wl-link.log"
 if ! ld64.lld -arch x86_64 -platform_version macos 10.12 10.12 \
 	-syslibroot "${OD}" -Z \
 	-o "${TARGET}" "${OBJ}" \

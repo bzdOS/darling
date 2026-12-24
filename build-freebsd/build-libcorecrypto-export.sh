@@ -16,20 +16,23 @@ if [ ! -f "$STATIC_LIB" ]; then
     exit 1
 fi
 
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/corecrypto-export.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT INT TERM
+
 # Generate export list from static library
-llvm-nm -g "$STATIC_LIB" 2>/dev/null | awk '{print $3}' | sort > /tmp/corecrypto_all_syms.txt
+llvm-nm -g "$STATIC_LIB" 2>/dev/null | awk '{print $3}' | sort > "$WORK/corecrypto_all_syms.txt"
 
 # Build dylib with all symbols exported
 ld64.lld -dylib -arch x86_64 -platform_version macos 10.12 10.12 \
     -install_name /usr/lib/system/libcorecrypto.dylib \
     -current_version 1.0.0 -compatibility_version 1.0.0 \
-    -exported_symbols_list /tmp/corecrypto_all_syms.txt \
+    -exported_symbols_list "$WORK/corecrypto_all_syms.txt" \
     -undefined dynamic_lookup \
-    -o /tmp/libcorecrypto_export.dylib "$STATIC_LIB"
+    -o "$WORK/libcorecrypto_export.dylib" "$STATIC_LIB"
 
 # Verify exports
-llvm-nm -gU /tmp/libcorecrypto_export.dylib | grep ccchacha
+llvm-nm -gU "$WORK/libcorecrypto_export.dylib" | grep ccchacha
 
 # Install to overlay
-cp /tmp/libcorecrypto_export.dylib "$OVERLAY/usr/lib/system/libcorecrypto.dylib"
+cp "$WORK/libcorecrypto_export.dylib" "$OVERLAY/usr/lib/system/libcorecrypto.dylib"
 echo "Installed to $OVERLAY/usr/lib/system/libcorecrypto.dylib"
