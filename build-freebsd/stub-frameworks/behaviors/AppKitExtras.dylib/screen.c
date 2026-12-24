@@ -13,7 +13,7 @@
  *   -[NSWindow screen] is the cached screen whose frame intersects the window frame (else screens[0]);
  *   -[NSScreen deviceDescription] has NSScreenNumber (the CGDirectDisplayID, = index+1 as CGMainDisplayID gives for
  *   screens[0] = 1), NSDeviceSize, NSDeviceResolution 72x72, NSDeviceIsScreen YES;
- *   -[NSWindow backingScaleFactor] is the screen's (1.0), -[NSWindow occlusionState] is NSWindowOcclusionStateVisible (2). */
+ *   -[NSWindow backingScaleFactor] is the screen's (1.0). */
 #include "../objc-proto.h"
 extern unsigned char class_addMethod(Class cls, SEL name, IMP imp, const char *types);
 extern unsigned char class_respondsToSelector(Class cls, SEL sel);
@@ -160,16 +160,6 @@ static double window_backing_scale(id self, SEL cmd)
     (void)cmd;
     return sc ? MSG(double, id, SEL)(sc, S("backingScaleFactor")) : 1.0;
 }
-/* NSWindowOcclusionStateVisible = 1<<1. Report visible only when the window is
- * actually visible; always-visible lied to Chrome (isVisible=0, occlusion=2) and
- * preceded SIGTRAP CHECK crashes on the window path. */
-static unsigned long window_occlusion(id self, SEL cmd)
-{
-    signed char vis = MSG(signed char, id, SEL)(self, S("isVisible"));
-    (void)cmd;
-    return vis ? 2UL : 0UL;
-}
-
 static int done;
 
 static void try_add(void)
@@ -196,7 +186,6 @@ static void try_add(void)
         class_replaceMethod(c, sel_registerName("deviceDescription"), (IMP)device_description, "@16@0:8");
         class_replaceMethod(w, sel_registerName("screen"), (IMP)window_screen, "@16@0:8");
         class_replaceMethod(w, sel_registerName("backingScaleFactor"), (IMP)window_backing_scale, "d16@0:8");
-        class_replaceMethod(w, sel_registerName("occlusionState"), (IMP)window_occlusion, "Q16@0:8");
     }
     done = 1;
 }

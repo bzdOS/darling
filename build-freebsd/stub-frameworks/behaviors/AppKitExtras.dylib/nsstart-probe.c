@@ -184,10 +184,10 @@ static void probe_spawn(id self, unsigned long delay_s)
 /* The synthetic create-time occlusion force and its content/makefirst repost helpers
  * were removed: they posted Visible=2 before the Chrome factory/registry was ready and
  * fed the degenerate 0xbe8b lookup. The real visibility transition is driven by the
- * Wayland backend map/configure lifecycle in wayland-events.c (OCCL-LOG REAL
- * TRANSITION), which sets AppKit visibility and posts
- * NSWindowDidChangeOcclusionStateNotification when the compositor actually maps the
- * toplevel. The in-binary CFT byte-patch was removed as well: it was a site mask,
+ * Wayland backend map/configure lifecycle in wayland-events.c, which sets AppKit
+ * visibility when the compositor actually maps the toplevel; AppKit posts
+ * NSWindowDidChangeOcclusionStateNotification itself on every change of
+ * -occlusionState. The in-binary CFT byte-patch was removed as well: it was a site mask,
  * measured ineffective (present in r46g201 with the same SIGBUS). */
 
 /* CHECK2 second-check patch (vis2 redo): the second CHECK site in CFT
