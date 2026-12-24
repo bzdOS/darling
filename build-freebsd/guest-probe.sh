@@ -31,7 +31,8 @@ SUDO="${PROBE_SUDO-sudo}"
 # tests/src/guest-contracts-runner.c runs them one after another in one guest, each in its own process group with the
 # words of its line in its environment. A "full" line runs only with GUEST_CONTRACTS_FULL=1. The verdict of a probe is
 # its own "PROBE-OK"/"PROBE-FAIL" line. The last line is "GUEST-CONTRACTS-VERDICT pass|FAIL ok=N [fail=M probe:why ...]
-# [full-only=K]", with "PROBE-DETAIL GUEST-CONTRACTS: ..." lines for every failed probe before it.
+# [full-only=K]", with "PROBE-DETAIL GUEST-CONTRACTS: ..." lines for every failed probe before it. A probe whose source
+# declares PROBE-ENV or PROBE-EVIDENCE cannot be listed.
 # Env also: DARLING_LOCK_HELD - the caller holds the run lock of the build directory already; PROBE_SUDO, PROBE_CC,
 # PROBE_LD - the commands to use (the self-test has no guest and no compiler).
 # Contract: a list that is empty or has a line nobody can read is a failure, never a pass of nothing.
@@ -92,7 +93,12 @@ else
 	for _n in $NAMES; do
 		# a probe that does not build fails alone, and the build of an earlier tree must not run in its place
 		rm -f "${SRC}/tests/${_n}-macho"
-		build_probe "$_n" >&2 || BROKEN="$BROKEN ${_n}:build"
+		# one run has one launch environment and one log: it cannot hold what such a probe declares
+		if grep -qE '^ \* *PROBE-(ENV|EVIDENCE):' "${SRC}/tests/src/${_n}.c" 2>/dev/null; then
+			BROKEN="$BROKEN ${_n}:needs-own-launch"
+		elif ! build_probe "$_n" >&2; then
+			BROKEN="$BROKEN ${_n}:build"
+		fi
 	done
 fi
 # END_BUILD_PROBE

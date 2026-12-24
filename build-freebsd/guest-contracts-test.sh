@@ -109,6 +109,9 @@ EOT
 probe broken-probe <<'EOT'
 FAKE-BROKEN
 EOT
+probe env-probe <<'EOT'
+ * PROBE-ENV: X=1
+EOT
 run_list() { # list text [VAR=value ...]; sets rc, the output is in $T/out
 	printf '%s\n' "$1" >"$T/list"; shift
 	rm -f "$T/launched"
@@ -157,8 +160,9 @@ quiet-probe 10'
 echo stale >"$SRC/tests/broken-probe-macho"
 run_list 'broken-probe 10
 nosuch-probe 10
+env-probe 10
 ok-probe 10'
-[ "$rc" = 1 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT FAIL ok=1 fail=2 broken-probe:build nosuch-probe:build" ]; ck not-built $?
+[ "$rc" = 1 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT FAIL ok=1 fail=3 broken-probe:build nosuch-probe:build env-probe:needs-own-launch" ]; ck not-built $?
 [ ! -f "$SRC/tests/broken-probe-macho" ]; ck old-build-removed $?
 [ "$(cat "$T/extra.seen")" = ok-probe-macho ]; ck plan-has-only-built $?
 
