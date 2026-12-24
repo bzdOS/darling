@@ -15,7 +15,36 @@
 
 #include "linux_ucontext.h"
 
+#include <machine/trap.h>
 #include <string.h>
+
+/* START_TRAP_VECTOR */
+/* Linux and macOS number the processor's traps by x86 vector, FreeBSD by codes of
+ * its own.
+ * output: the vector; 0 for a code with none, which includes the integer divide
+ * fault, vector 0. */
+static long long
+mldr_trap_vector(long code)
+{
+    switch (code) {
+    case T_TRCTRAP:   return 1;
+    case T_BPTFLT:    return 3;
+    case T_OFLOW:     return 4;
+    case T_BOUND:     return 5;
+    case T_PRIVINFLT: return 6;
+    case T_DNA:       return 7;
+    case T_TSSFLT:    return 10;
+    case T_SEGNPFLT:  return 11;
+    case T_STKFLT:    return 12;
+    case T_PROTFLT:   return 13;
+    case T_PAGEFLT:   return 14;
+    case T_ARITHTRAP: return 16;
+    case T_ALIGNFLT:  return 17;
+    case T_XMMFLT:    return 19;
+    default:          return 0;
+    }
+}
+/* END_TRAP_VECTOR */
 
 /*
  * purpose:    Convert a FreeBSD-native ucontext_t into the Linux x86-64
@@ -82,11 +111,13 @@ mldr_ucontext_freebsd_to_linux(const ucontext_t *native,
     g->fs = (short)mc->mc_fs;
     g->__pad0 = 0;
 
-    /* err/trapno/oldmask/cr2: left zeroed. See the field comment on
-     * struct linux_gregset_compat in linux_ucontext.h for why — FreeBSD's
-     * mc_trapno/mc_err exist but are not populated by mldr's existing
-     * SIGSYS/SIGILL handlers, and oldmask is the caller's job (signal-mask
-     * translation table, not register-context conversion). */
+    /* START_FAULT_WORDS */
+    /* A handler that mends a fault reads the address it was at and whether it was a
+     * write. oldmask stays zero: the delivery path translates the signal mask. */
+    g->trapno = mldr_trap_vector(mc->mc_trapno);
+    g->err = g->trapno != 0 ? (long long)mc->mc_err : 0;
+    g->cr2 = mc->mc_trapno == T_PAGEFLT ? (long long)mc->mc_addr : 0;
+    /* END_FAULT_WORDS */
 
     /* uc_flags / uc_link: no equivalent concept is tracked by mldr today;
      * left zero/NULL (already zeroed by the memset above). */

@@ -109,16 +109,9 @@ struct linux_gregset_compat {
     long long rdx, rax, rcx, rsp, rip, efl;
     /* Packed the same as glibc's single 8-byte REG_CSGSFS slot. */
     short cs, gs, fs, __pad0;
-    /* NOT populated by mldr_ucontext_freebsd_to_linux / read back by
-     * mldr_ucontext_linux_to_freebsd — see function contracts below for why
-     * (oldmask: signal-mask translation is out of scope here by design;
-     * err/trapno/cr2: FreeBSD's SIGSYS/SIGILL delivery for the cases mldr
-     * handles does not carry meaningful values for these — mc_trapno/mc_err
-     * exist on the FreeBSD side but are not populated by mldr's existing
-     * SIGSYS/SIGILL handlers in freebsd_syscall_trap.c, so there is nothing
-     * authentic to copy from). Left zeroed; a handler that inspects these
-     * (e.g. to distinguish fault types) will see 0, not the real fault
-     * cause. */
+    /* err, trapno (x86 vector) and cr2 describe a processor fault and are filled
+     * by mldr_ucontext_freebsd_to_linux; nothing reads them back. oldmask stays
+     * zero: signal-mask translation is out of scope here. */
     long long err, trapno, oldmask, cr2;
 };
 
