@@ -18,7 +18,7 @@ typedef struct {
 } mldr_const_xlate_entry;
 
 /* START_CONST_SCHEMA_TABLES */
-/* 353 records, 30 domains */
+/* 354 records, 30 domains */
 
 static const mldr_const_xlate_entry mldr_xlate_arch_prctl[4] = {
 	{ "LINUX_ARCH_SET_GS", 4097, NULL, "mc->mc_gsbase", 0, NULL, "error(ENOSYS) no-migrate", "linux_to_freebsd" },
@@ -127,7 +127,7 @@ static const mldr_const_xlate_entry mldr_xlate_mach_trap[6] = {
 	{ "MACH_TRAP_mach_msg_overwrite", -32, NULL, "", 0, NULL, "error(ENOSYS)", "darwin_to_freebsd" },
 };
 
-static const mldr_const_xlate_entry mldr_xlate_msg_flag[9] = {
+static const mldr_const_xlate_entry mldr_xlate_msg_flag[10] = {
 	{ "SOL_SOCKET", 1, NULL, "SOL_SOCKET", 65535, NULL, "passthrough", "linux_to_freebsd" },
 	{ "SOL_SOCKET", 65535, NULL, "SOL_SOCKET", 1, NULL, "passthrough", "freebsd_to_linux" },
 	{ "MSG_NOSIGNAL", 524288, NULL, "MSG_NOSIGNAL", 131072, NULL, "drop_bit", "darwin_to_freebsd" },
@@ -137,6 +137,7 @@ static const mldr_const_xlate_entry mldr_xlate_msg_flag[9] = {
 	{ "LINUX_MSG_WAITALL", 256, NULL, "MSG_WAITALL", 64, NULL, "drop_bit", "linux_to_freebsd" },
 	{ "LINUX_MSG_FIN", 512, NULL, "MSG_EOF", 256, NULL, "drop_bit", "linux_to_freebsd" },
 	{ "LINUX_MSG_NOSIGNAL", 16384, NULL, "MSG_NOSIGNAL", 131072, NULL, "drop_bit", "linux_to_freebsd" },
+	{ "LINUX_MSG_CMSG_CLOEXEC", 1073741824, NULL, "MSG_CMSG_CLOEXEC", 262144, NULL, "drop_bit", "linux_to_freebsd" },
 };
 
 static const mldr_const_xlate_entry mldr_xlate_open_flag[7] = {

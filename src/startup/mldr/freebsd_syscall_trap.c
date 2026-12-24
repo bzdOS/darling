@@ -1839,9 +1839,10 @@ static int mldr_macos_msg_flags_to_bsd(int fl)
 }
 
 /* Linux -> host: EOR 0x80->0x8, TRUNC 0x20->0x10, DONTWAIT 0x40->0x80,
- * WAITALL 0x100->0x40, FIN 0x200->EOF 0x100, NOSIGNAL 0x4000->0x20000. The
+ * WAITALL 0x100->0x40, FIN 0x200->EOF 0x100, NOSIGNAL 0x4000->0x20000,
+ * CMSG_CLOEXEC 0x40000000->0x40000. The
  * Linux-only bits (CTRUNC 0x8, PROXY 0x10, SYN 0x400, CONFIRM 0x800,
- * RST 0x1000, ERRQUEUE 0x2000, MORE 0x8000, FASTOPEN, CMSG_CLOEXEC) have no
+ * RST 0x1000, ERRQUEUE 0x2000, MORE 0x8000, FASTOPEN) have no
  * host input meaning and are dropped. The CTRUNC pair (Linux 0x8 -> host
  * 0x20) is recv-side output only — the recvmsg case already maps it back for
  * the guest. */

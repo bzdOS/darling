@@ -6,6 +6,7 @@
  * PROBE-OK / PROBE-FAIL line. */
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -18,6 +19,7 @@
 
 extern char **environ;
 extern int fileport_makeport(int fd, mach_port_t *port);
+extern int fileport_makefd(mach_port_t port);
 extern int posix_spawn_file_actions_add_fileportdup2_np(posix_spawn_file_actions_t *, mach_port_t, int);
 #ifndef POSIX_SPAWN_SETEXEC
 #define POSIX_SPAWN_SETEXEC 0x0040
@@ -30,6 +32,7 @@ extern int posix_spawn_file_actions_add_fileportdup2_np(posix_spawn_file_actions
 /* a launch that hangs is given up after the first, an image that should not have started ends after the second */
 #define LAUNCH_LIMIT_SECONDS 10
 #define LINGER_SECONDS 30
+#define RECEIVE_FORKS 300
 
 static int cases;
 static char failed[256];
@@ -147,6 +150,74 @@ static void fileports(void)
 		    len == (ssize_t)strlen(num[i]) && memcmp(buf, num[i], (size_t)len) == 0, (long)len);
 		close(ends[i][0]);
 	}
+}
+
+static mach_port_t receive_port;
+static volatile int receive_stop;
+
+static void *receive_loop(void *arg)
+{
+	while (!receive_stop) {
+		int fd = fileport_makefd(receive_port);
+
+		if (fd >= 0)
+			close(fd);
+	}
+	return arg;
+}
+
+/* A fileport becomes a descriptor that is close-on-exec from its first instant: another thread forks while this one
+ * receives, and no child may see the file on a descriptor that its exec would keep. */
+static void received_marked(void)
+{
+	char name[] = "/private/tmp/sfa-XXXXXX";
+	struct stat file, st;
+	pthread_t thread;
+	int fd, i, status = 0;
+
+	fd = mkstemp(name);
+	if (fd < 0 || fstat(fd, &file) != 0 || fileport_makeport(fd, &receive_port) != 0) {
+		check("received-setup", 0, errno);
+		return;
+	}
+	unlink(name);
+	close(fd);
+	if (pthread_create(&thread, NULL, receive_loop, NULL) != 0) {
+		check("received-thread", 0, errno);
+		return;
+	}
+	for (i = 0; i < RECEIVE_FORKS && status == 0; i++) {
+		pid_t pid = fork();
+
+		if (pid == 0) {
+			for (fd = 3; fd < FD_SCAN; fd++)
+				if (fstat(fd, &st) == 0 && st.st_dev == file.st_dev && st.st_ino == file.st_ino
+				    && !(fcntl(fd, F_GETFD) & FD_CLOEXEC))
+					_exit(1);
+			_exit(0);
+		}
+		status = pid < 0 ? -errno : wait_code(pid);
+	}
+	receive_stop = 1;
+	pthread_join(thread, NULL);
+	mach_port_deallocate(mach_task_self(), receive_port);
+	/* value: the fork that saw an unmarked descriptor, or all of them */
+	check("received-marked", status == 0, i);
+}
+
+/* the console comes from the server the same way, and only an open without O_CLOEXEC may leave it unmarked */
+static void console_flags(void)
+{
+	int flags, fd;
+
+	fd = open("/dev/console", O_WRONLY);
+	flags = fd < 0 ? -errno : fcntl(fd, F_GETFD);
+	check("console-plain", fd >= 0 && flags == 0, flags);
+	close(fd);
+	fd = open("/dev/console", O_WRONLY | O_CLOEXEC);
+	flags = fd < 0 ? -errno : fcntl(fd, F_GETFD);
+	check("console-cloexec", fd >= 0 && flags == FD_CLOEXEC, flags);
+	close(fd);
 }
 
 static void refused(const char *name, const char *path, posix_spawn_file_actions_t *acts, int expect)
@@ -306,6 +377,8 @@ int main(int argc, char **argv)
 	}
 
 	fileports();
+	received_marked();
+	console_flags();
 	refusals();
 	closed_source();
 	setexec_error();
