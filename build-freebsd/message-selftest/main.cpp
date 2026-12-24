@@ -470,6 +470,125 @@ static void refusedMappingKeepsTheClientAlive(int server, int client) {
 	}
 }
 
+// --- direct worker reply (MessageQueue::sendOrPush) ---
+
+// 1) empty queue: sent at once, no event-loop wakeup
+static void directSendOnEmptyQueueArrivesAtOnce(int server, int client) {
+	MessageQueue queue;
+	int wakes = 0;
+	queue.setMessageArrivalNotificationCallback([&] { ++wakes; });
+	queue.sendOrPush(server, textTo("client", "hi"));
+	expect(wakes == 0, "no loop wakeup for a direct send", wakes, 0);
+	expect(next(client) == "hi", "the direct reply arrives immediately");
+	expect(queue.empty(), "nothing stays queued");
+}
+
+// 2) same peer already queued: the direct reply waits behind it, per-peer order kept
+static void queuedSamePeerKeepsOrder(int server, int client) {
+	MessageQueue queue;
+	queue.push(textTo("client", "a"));
+	queue.sendOrPush(server, textTo("client", "b"));
+	expect(next(client).empty(), "queued replies are not overtaken before the flush");
+	sendAll(queue, server);
+	expect(next(client) == "a", "first queued reply");
+	expect(next(client) == "b", "the direct reply queued behind it keeps order");
+	expect(queue.empty(), "the queue drained");
+}
+
+// 3) a non-empty queue for a DIFFERENT peer does not hold back an idle peer's direct reply
+static void otherPeerQueueDoesNotBlockDirectSend(int server, int client) {
+	MessageQueue queue;
+	queue.push(textTo("elsewhere", "z"));
+	queue.sendOrPush(server, textTo("client", "now"));
+	expect(next(client) == "now", "a reply to an idle peer goes out directly");
+	expect(!queue.empty(), "the other peer's queued message is left untouched");
+}
+
+// 4) full connected peer: the direct non-blocking send fails (EAGAIN/ENOBUFS), the reply is queued with one
+//    wakeup; once the peer reads, sendMany delivers it. A SOCK_SEQPACKET socketpair fills deterministically.
+static void fullPeerFallsBackToQueue() {
+	int pair[2];
+	recordPair(pair);
+	char filler[512];
+	memset(filler, 'f', sizeof(filler));
+	for (;;) {
+		if (send(pair[0], filler, sizeof(filler), MSG_DONTWAIT) < 0) {
+			break; // EAGAIN/EWOULDBLOCK/ENOBUFS: peer receive and sender buffers are full
+		}
+	}
+	MessageQueue queue;
+	int wakes = 0;
+	queue.setMessageArrivalNotificationCallback([&] { ++wakes; });
+	const char* answer = "fullq-reply";
+	size_t answerLen = strlen(answer);
+	Message reply(answerLen, 0);
+	memcpy(reply.data().data(), answer, answerLen);
+	// no setAddress: a connected socket has no peer name; prepareOutgoingHeader nulls the empty address
+	queue.sendOrPush(pair[0], std::move(reply));
+	expect(wakes == 1, "a full peer fails the direct send and wakes the loop once", wakes, 1);
+	expect(!queue.empty(), "the reply is kept for sendMany");
+	bool flushed = false;
+	for (int pass = 0; pass < 50 && !flushed; ++pass) {
+		while (!next(pair[1]).empty()) {
+		}
+		sendAll(queue, pair[0]);
+		flushed = queue.empty();
+	}
+	expect(flushed, "sendMany retries the full peer without ending the server");
+	expect(next(pair[1]) == answer, "the queued reply reaches the peer after it reads");
+	expect(queue.empty(), "the queue drained");
+	close(pair[0]);
+	close(pair[1]);
+}
+
+// 5) peer gone / refused: the failed direct send is queued and sendMany owns the error and drop, process stays alive
+static void missingPeerFallsBackToSendMany(int server, int client) {
+	(void)client;
+	MessageQueue queue;
+	int wakes = 0;
+	queue.setMessageArrivalNotificationCallback([&] { ++wakes; });
+	queue.sendOrPush(server, textTo("nobody", "x"));
+	expect(wakes == 1 && !queue.empty(), "a refused direct send queues and wakes the loop", wakes, 1);
+	expect(sendAll(queue, server), "sendMany handles the missing peer and keeps the server alive");
+	expect(queue.empty(), "sendMany drops the refused message");
+}
+
+// 6) a descriptor reply: open at the receiver, the sender closes its own fd exactly once via the Message destructor
+static void directSendHandsDescriptorToReceiver(int server, int client) {
+	int file = someFile();
+	int received = -1;
+	{
+		Message reply(3, 1);
+		reply.replaceDescriptors({ file });
+		memcpy(reply.data().data(), "fdx", 3);
+		reply.setAddress(Address(pathOf("client")));
+		MessageQueue queue;
+		queue.sendOrPush(server, std::move(reply));
+		expect(next(client, &received) == "fdx", "the direct descriptor reply arrives");
+		expect(received >= 0 && sameFile(received, file), "the receiver got the sent descriptor");
+	}
+	expect(!isOpen(file), "the sender closed its descriptor once when the Message was destroyed");
+	if (received >= 0) {
+		close(received);
+	}
+}
+
+// 7) a send callback that re-enters the same queue runs after the lock is released: no deadlock
+static void reentrantSendCallbackDoesNotHang(int server, int client) {
+	MessageQueue queue;
+	Message reply = textTo("client", "re");
+	int reentries = 0;
+	reply.setSendNotificationCallback([&] {
+		++reentries;
+		queue.push(textTo("client", "more"));
+	});
+	queue.sendOrPush(server, std::move(reply));
+	expect(next(client) == "re", "the direct reply with a re-entrant callback was sent");
+	expect(reentries == 1, "the send callback ran once", reentries, 1);
+	sendAll(queue, server);
+	expect(next(client) == "more", "the re-entrant message was queued and delivered");
+}
+
 int main(int argc, char** argv) {
 	if (argc != 2) {
 		return 2;
@@ -494,6 +613,13 @@ int main(int argc, char** argv) {
 	RUN_IN_CHILD(emptyRecordWithADescriptor);
 	RUN(emptyDatagramIsAMessage, server, client);
 	RUN(refusedMappingKeepsTheClientAlive, server, client);
+	RUN(directSendOnEmptyQueueArrivesAtOnce, server, client);
+	RUN(queuedSamePeerKeepsOrder, server, client);
+	RUN(otherPeerQueueDoesNotBlockDirectSend, server, client);
+	RUN(fullPeerFallsBackToQueue);
+	RUN(missingPeerFallsBackToSendMany, server, client);
+	RUN(directSendHandsDescriptorToReceiver, server, client);
+	RUN(reentrantSendCallbackDoesNotHang, server, client);
 	if (failures) {
 		printf("message: FAILED %d\n", failures);
 		return 1;
