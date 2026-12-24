@@ -893,3 +893,5 @@ darlingserver darlingserver-vm-remap-fixed.patch
 # cocotron-quartzcore-animation-start-after-stop.patch: a replaced animation reported its stop after the new start.
 # Applies after cocotron-quartzcore-layer-animation-lifetime.patch.
 cocotron cocotron-quartzcore-animation-start-after-stop.patch
+# darlingserver-log-below-cutoff.patch: a log line below the level was formatted and then dropped; the level is now asked before the line is built
+darlingserver darlingserver-log-below-cutoff.patch

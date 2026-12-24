@@ -1,0 +1,231 @@
+diff --git a/duct-tape/include/darlingserver/duct-tape/hooks.h b/duct-tape/include/darlingserver/duct-tape/hooks.h
+--- a/duct-tape/include/darlingserver/duct-tape/hooks.h
++++ b/duct-tape/include/darlingserver/duct-tape/hooks.h
+@@ -28,6 +28,8 @@ typedef dtape_thread_t* (*dtape_hook_cur
+ typedef void (*dtape_hook_timer_arm_f)(uint64_t absolute_ns, bool override);
+ 
+ typedef void (*dtape_hook_log_f)(dtape_log_level_t level, const char* message);
++// false: the host drops lines of this level, so they need not be formatted
++typedef bool (*dtape_hook_log_enabled_f)(dtape_log_level_t level);
+ typedef void (*dtape_hook_get_load_info_f)(dtape_load_info_t* load_info);
+ 
+ typedef void (*dtape_hook_thread_suspend_f)(void* thread_context, dtape_thread_continuation_callback_f continuation_callback, void* continuation_contex, libsimple_lock_t* unlock_me);
+@@ -85,6 +87,7 @@ typedef struct dtape_hooks {
+ 	dtape_hook_timer_arm_f timer_arm;
+ 
+ 	dtape_hook_log_f log;
++	dtape_hook_log_enabled_f log_enabled;
+ 	dtape_hook_get_load_info_f get_load_info;
+ 
+ 	dtape_hook_thread_suspend_f thread_suspend;
+diff --git a/duct-tape/src/misc.c b/duct-tape/src/misc.c
+--- a/duct-tape/src/misc.c
++++ b/duct-tape/src/misc.c
+@@ -49,6 +49,11 @@ ssize_t getrandom(void* buf, size_t bufl
+ 
+ void dtape_logv(dtape_log_level_t level, const char* format, va_list args) {
+ 	char message[4096];
++	/* START_LOG_CUTOFF */
++	if (!dtape_hooks->log_enabled(level)) {
++		return;
++	}
++	/* END_LOG_CUTOFF */
+ 	vsnprintf(message, sizeof(message), format, args);
+ 	dtape_hooks->log(level, message);
+ };
+diff --git a/internal-include/darlingserver/logging.hpp b/internal-include/darlingserver/logging.hpp
+--- a/internal-include/darlingserver/logging.hpp
++++ b/internal-include/darlingserver/logging.hpp
+@@ -21,6 +21,7 @@
+ #define _DARLINGSERVER_LOGGING_HPP_
+ 
+ #include <fstream>
++#include <optional>
+ #include <string>
+ #include <sstream>
+ #include <memory>
+@@ -43,6 +44,7 @@ namespace DarlingServer {
+ 		std::string _category;
+ 		bool _alwaysLog = false;
+ 
++	public:
+ 		enum class Type {
+ 			Debug = 1,
+ 			Info = 2,
+@@ -50,6 +52,7 @@ namespace DarlingServer {
+ 			Error = 4,
+ 		};
+ 
++	private:
+ 		void _log(Type type, std::string message) const;
+ 		static std::string _typeToString(Type type);
+ 
+@@ -70,6 +73,11 @@ namespace DarlingServer {
+ 		Stream info() const;
+ 		Stream warning() const;
+ 		Stream error() const;
++
++		/* START_LOG_CUTOFF */
++		// false: a line of this type is dropped, so nothing needs to be built for it
++		bool enabled(Type type) const;
++		/* END_LOG_CUTOFF */
+ 	};
+ 
+ 	class Loggable {
+@@ -83,7 +91,8 @@ namespace DarlingServer {
+ 	private:
+ 		Type _type;
+ 		const Log& _log;
+-		std::ostringstream _buffer;
++		// empty below the cut-off: a line that will be dropped is not formatted
++		std::optional<std::ostringstream> _buffer;
+ 
+ 		Stream(Type type, const Log& log);
+ 
+@@ -100,7 +109,9 @@ namespace DarlingServer {
+ 
+ 		template<class T>
+ 		std::enable_if_t<!std::is_base_of_v<Loggable, T>, Stream&> operator<<(const T& value) {
+-			_buffer << value;
++			if (_buffer) {
++				*_buffer << value;
++			}
+ 			return *this;
+ 		};
+ 	};
+diff --git a/src/logging.cpp b/src/logging.cpp
+--- a/src/logging.cpp
++++ b/src/logging.cpp
+@@ -49,24 +49,35 @@ DarlingServer::Log::Log(std::string cate
+ DarlingServer::Log::Stream::Stream(Type type, const Log& log):
+ 	_type(type),
+ 	_log(log)
+-	{};
++{
++	/* START_LOG_CUTOFF */
++	if (_log.enabled(type)) {
++		_buffer.emplace();
++	}
++	/* END_LOG_CUTOFF */
++};
+ 
+ DarlingServer::Log::Stream::~Stream() {
+ 	*this << endLog;
+ };
+ 
+ DarlingServer::Log::Stream& DarlingServer::Log::Stream::operator<<(EndLog value) {
+-	auto str = _buffer.str();
++	if (!_buffer) {
++		return *this;
++	}
++	auto str = _buffer->str();
+ 	if (!str.empty()) {
+ 		_log._log(_type, str);
+-		_buffer.str(std::string());
+-		_buffer.clear();
++		_buffer->str(std::string());
++		_buffer->clear();
+ 	}
+ 	return *this;
+ };
+ 
+ DarlingServer::Log::Stream& DarlingServer::Log::Stream::operator<<(const Loggable& loggable) {
+-	loggable.logToStream(*this);
++	if (_buffer) {
++		loggable.logToStream(*this);
++	}
+ 	return *this;
+ };
+ 
+@@ -86,6 +97,29 @@ DarlingServer::Log::Stream DarlingServer
+ 	return Stream(Type::Error, *this);
+ };
+ 
++/* START_LOG_CUTOFF */
++bool DarlingServer::Log::enabled(Type type) const {
++	static const Type logMinLevel = []() {
++		auto val = getenv("DSERVER_LOG_LEVEL");
++		Type level = DEFAULT_LOG_CUTOFF;
++		if (val) {
++			if (strncmp(val, "err", 3) == 0) {
++				level = Type::Error;
++			} else if (strncmp(val, "warn", 4) == 0) {
++				level = Type::Warning;
++			} else if (strncmp(val, "info", 4) == 0) {
++				level = Type::Info;
++			} else if (strncmp(val, "debug", 5) == 0) {
++				level = Type::Debug;
++			}
++		}
++		return level;
++	}();
++
++	return type >= logMinLevel || _alwaysLog;
++};
++/* END_LOG_CUTOFF */
++
+ std::string DarlingServer::Log::_typeToString(Type type) {
+ 	switch (type) {
+ 		case Type::Debug:
+@@ -115,24 +149,8 @@ void DarlingServer::Log::_log(Type type,
+ 		return val && strlen(val) >= 1 && (val[0] == 't' || val[0] == 'T' || val[0] == '1');
+ 	}();
+ 
+-	static Type logMinLevel = []() {
+-		auto val = getenv("DSERVER_LOG_LEVEL");
+-		Type level = DEFAULT_LOG_CUTOFF;
+-		if (val) {
+-			if (strncmp(val, "err", 3) == 0) {
+-				level = Type::Error;
+-			} else if (strncmp(val, "warn", 4) == 0) {
+-				level = Type::Warning;
+-			} else if (strncmp(val, "info", 4) == 0) {
+-				level = Type::Info;
+-			} else if (strncmp(val, "debug", 5) == 0) {
+-				level = Type::Debug;
+-			}
+-		}
+-		return level;
+-	}();
+-
+-	if ((type < logMinLevel && !_alwaysLog) || logFile < 0) {
++	// below the cut-off no line reaches this point: see enabled()
++	if (logFile < 0) {
+ 		return;
+ 	}
+ 
+diff --git a/src/server.cpp b/src/server.cpp
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -174,6 +174,23 @@ struct DTapeHooks {
+ 		}
+ 	};
+ 
++	/* START_LOG_CUTOFF */
++	static bool dtape_hook_log_enabled(dtape_log_level_t level) {
++		static const auto log = DarlingServer::Log("dtape");
++		switch (level) {
++			case dtape_log_level_debug:
++				return log.enabled(DarlingServer::Log::Type::Debug);
++			case dtape_log_level_info:
++				return log.enabled(DarlingServer::Log::Type::Info);
++			case dtape_log_level_warning:
++				return log.enabled(DarlingServer::Log::Type::Warning);
++			case dtape_log_level_error:
++			default:
++				return log.enabled(DarlingServer::Log::Type::Error);
++		}
++	};
++	/* END_LOG_CUTOFF */
++
+ 	static void dtape_hook_log(dtape_log_level_t level, const char* message) {
+ 		static const auto log = DarlingServer::Log("dtape");
+ 		auto process = DarlingServer::Process::currentProcess();
+@@ -671,6 +688,7 @@ struct DTapeHooks {
+ 		.timer_arm = dtape_hook_timer_arm,
+ 
+ 		.log = dtape_hook_log,
++		.log_enabled = dtape_hook_log_enabled,
+ 		.get_load_info = dtape_hook_get_load_info,
+ 
+ 		.thread_suspend = dtape_hook_thread_suspend,
