@@ -6,6 +6,9 @@
  * With PROBE_SERVER_KILL set (guest-probe.sh passes it on): instead of the cases, a child waits for a reply that will
  * never come, another runs its own code and asks nobody anything, and the parent waits on a knote; then the probe asks
  * for its server to be killed, and all three have to end by themselves.
+ * Every wait of the cases has its own limit of a few seconds, so a call that has not returned in STUCK_SECONDS never
+ * will: the probe then names the call, its round and its case. The time each case took is printed as well: a run that is
+ * only slow, on a machine without a free processor, is not a hung one.
  * Prints "PROBE case ..." lines and a final "PROBE-OK ..." or "PROBE-FAIL ..." line. No Mach headers: the few
  * prototypes are declared here (all exported by libSystem). */
 #include <stdio.h>
@@ -44,24 +47,58 @@ extern int shutdown(int, int);
 #define MACH_RCV_MSG 2
 #define FD_SCAN 4096
 #define VANISH_ROUNDS 500
+#define STUCK_SECONDS 20
+#define RUN_SECONDS 100 /* less than the time limit of the run, or the run is cut before the watch can say where it is */
 
 struct message { unsigned bits, size; mp_t remote, local, voucher; int id; };
 
 static const char *current = "start";
+/* the call the main thread is in, how many calls it has begun, and the round of the case, for the watch */
+static const char *volatile call = "none";
+static volatile unsigned calls;
+static volatile int round_now;
 
 static void msleep(int ms) { poll(0, 0, ms); }
 
-static void *watchdog(void *arg)
+static void enter(const char *name)
 {
-	msleep((int)(long)arg * 1000);
-	printf("PROBE-FAIL kqchan hung in case %s\n", current);
-	fflush(stdout);
-	_exit(1);
+	call = name;
+	calls++;
+}
+
+static long now_ms(void)
+{
+	struct timeval now;
+	gettimeofday(&now, NULL);
+	return now.tv_sec * 1000L + now.tv_usec / 1000;
+}
+
+static void *watch(void *unused)
+{
+	unsigned seen = calls;
+	long begun = now_ms(), moved = begun;
+
+	(void)unused;
+	for (;;) {
+		msleep(500);
+		long now = now_ms();
+		if (seen != calls) {
+			seen = calls;
+			moved = now;
+		}
+		if (now - moved < STUCK_SECONDS * 1000L && now - begun < RUN_SECONDS * 1000L)
+			continue;
+		printf("PROBE-FAIL kqchan %s in case %s: %s, round %d, begun %ld ms ago, %ld ms into the run\n",
+		    now - moved < STUCK_SECONDS * 1000L ? "too slow" : "hung", current, call, round_now, now - moved, now - begun);
+		fflush(stdout);
+		_exit(1);
+	}
 }
 
 static mp_t new_port(void)
 {
 	mp_t port = 0;
+	enter("new port");
 	if (mach_port_allocate(mach_task_self_, 1 /* receive */, &port) != 0 ||
 	    mach_port_insert_right(mach_task_self_, port, port, 20 /* make send */) != 0) {
 		printf("PROBE-FAIL kqchan no port in case %s\n", current);
@@ -77,6 +114,7 @@ static int send_to(mp_t port)
 	m.bits = 19 /* copy send */;
 	m.size = sizeof m;
 	m.remote = port;
+	enter("send");
 	return mach_msg(&m, MACH_SEND_MSG, sizeof m, 0, 0, 0, 0);
 }
 
@@ -84,7 +122,14 @@ static int receive_from(mp_t port)
 {
 	char buffer[512];
 	memset(buffer, 0, sizeof buffer);
+	enter("receive");
 	return mach_msg(buffer, MACH_RCV_MSG, 0, sizeof buffer, port, 0, 0);
+}
+
+static void drop_receive(mp_t port)
+{
+	enter("drop the receive right");
+	mach_port_mod_refs(mach_task_self_, port, 1 /* receive */, -1);
 }
 
 static int change(int kq, uint64_t ident, int filter, unsigned fflags, uint64_t udata)
@@ -97,6 +142,7 @@ static int change(int kq, uint64_t ident, int filter, unsigned fflags, uint64_t 
 	kev.flags = EV_ADD;
 	kev.fflags = fflags;
 	kev.udata = udata;
+	enter("add a knote");
 	return kevent64(kq, &kev, 1, NULL, 0, 0, &now);
 }
 
@@ -108,6 +154,7 @@ static int forget(int kq, uint64_t ident, int filter)
 	kev.ident = ident;
 	kev.filter = filter;
 	kev.flags = EV_DELETE;
+	enter("delete a knote");
 	return kevent64(kq, &kev, 1, NULL, 0, 0, &now);
 }
 
@@ -115,6 +162,7 @@ static int wait_event(int kq, struct kev64 *out, int ms)
 {
 	struct timespec timeout = { ms / 1000, (ms % 1000) * 1000000L };
 	memset(out, 0, sizeof *out);
+	enter("wait for an event");
 	errno = 0;
 	return kevent64(kq, NULL, 0, out, 1, 0, &timeout);
 }
@@ -136,7 +184,7 @@ static int case_vanish(void)
 	memset(&out, 0, sizeof out);
 	if (change(kq, port, EVFILT_MACHPORT, 0, 1) != 0)
 		return report("vanish-add", 0, -1, &out);
-	mach_port_mod_refs(mach_task_self_, port, 1 /* receive */, -1);
+	drop_receive(port);
 	int n = wait_event(kq, &out, 3000);
 	int ok = report("vanish", n == 1 && (out.flags & EV_EOF) && !(out.flags & (EV_VANISHED | EV_ERROR)), n, &out);
 	n = wait_event(kq, &after, 200);
@@ -153,13 +201,15 @@ static int case_vanish_many(void)
 
 	memset(&out, 0, sizeof out);
 	for (int round = 0; round < VANISH_ROUNDS; round++) {
+		round_now = round;
 		mp_t port = new_port();
 		int kq = kqueue();
 		if (change(kq, port, EVFILT_MACHPORT, 0, 1) != 0)
 			return report("vanish-many-add", 0, round, &out);
-		mach_port_mod_refs(mach_task_self_, port, 1 /* receive */, -1);
+		drop_receive(port);
 		if (wait_event(kq, &out, 3000) == 1 && (out.flags & EV_EOF))
 			seen++;
+		enter("close the kqueue");
 		close(kq);
 	}
 	return report("vanish-many", seen == VANISH_ROUNDS, seen, &out);
@@ -215,6 +265,7 @@ static int case_add_process(void)
 	int n = wait_event(kq, &out, 5000);
 	int ok = report("process-add-again", first == 0 && second == 0 && n == 1 && (out.fflags & NOTE_EXIT) && out.udata == 2,
 	    n, &out);
+	enter("wait for the child");
 	waitpid(child, &status, 0);
 	close(kq);
 	return ok;
@@ -272,6 +323,7 @@ static int case_churn(void)
 	if (change(kq, port, EVFILT_MACHPORT, 0, 1) != 0)
 		return report("churn-add", 0, -1, &out);
 	for (round = 0; round < 500; round++) {
+		round_now = round;
 		if (send_to(port) != 0 || change(kq, port, EVFILT_MACHPORT, 0, 1) != 0)
 			break;
 		n = wait_event(kq, &out, 3000);
@@ -282,15 +334,16 @@ static int case_churn(void)
 	printf("PROBE case churn-rearm rounds=%d\n", round);
 	int ok = report("churn-rearm", round == 500, n, &out);
 	close(kq);
-	mach_port_mod_refs(mach_task_self_, port, 1 /* receive */, -1);
+	drop_receive(port);
 
 	// deleting the knote closes its channel, while the server may be about to notify over it
 	kq = kqueue();
 	for (round = 0; round < 200; round++) {
+		round_now = round;
 		port = new_port();
 		if (change(kq, port, EVFILT_MACHPORT, 0, 1) != 0 || send_to(port) != 0 || forget(kq, port, EVFILT_MACHPORT) != 0)
 			break;
-		mach_port_mod_refs(mach_task_self_, port, 1 /* receive */, -1);
+		drop_receive(port);
 	}
 	printf("PROBE case churn-delete rounds=%d\n", round);
 	// the server must still be there and announce
@@ -344,6 +397,17 @@ static int departure(void)
 	}
 }
 
+static int run_case(const char *name, int (*body)(void))
+{
+	long begun = now_ms();
+	current = name;
+	round_now = 0;
+	int ok = body();
+	printf("PROBE case-time %s %ld ms\n", name, now_ms() - begun);
+	fflush(stdout);
+	return ok;
+}
+
 int main(void)
 {
 	setvbuf(stdout, NULL, _IOLBF, 0);
@@ -351,21 +415,18 @@ int main(void)
 		return departure();
 
 	pthread_t guard;
-	pthread_create(&guard, NULL, watchdog, (void *)60L);
+	if (pthread_create(&guard, NULL, watch, NULL) != 0) {
+		printf("PROBE-FAIL kqchan no thread for the watch\n");
+		return 1;
+	}
 
 	int passed = 0;
-	current = "vanish";
-	passed += case_vanish();
-	current = "vanish-many";
-	passed += case_vanish_many();
-	current = "pending";
-	passed += case_add_pending();
-	current = "process";
-	passed += case_add_process();
-	current = "channel";
-	passed += case_channel_closed();
-	current = "churn";
-	passed += case_churn();
+	passed += run_case("vanish", case_vanish);
+	passed += run_case("vanish-many", case_vanish_many);
+	passed += run_case("pending", case_add_pending);
+	passed += run_case("process", case_add_process);
+	passed += run_case("channel", case_channel_closed);
+	passed += run_case("churn", case_churn);
 
 	printf("%s kqchan %d/6 cases\n", passed == 6 ? "PROBE-OK" : "PROBE-FAIL", passed);
 	fflush(stdout);
