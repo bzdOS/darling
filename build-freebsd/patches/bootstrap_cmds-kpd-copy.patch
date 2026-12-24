@@ -1,0 +1,52 @@
+--- a/migcom.tproj/server.c
++++ b/migcom.tproj/server.c
+@@ -1610,6 +1610,7 @@
+   }
+   if (arg->argDeallocate != d_MAYBE)
+     fprintf(file, "\t%sdeallocate =  %s;\n", string, (arg->argDeallocate == d_YES) ? "TRUE" : "FALSE");
++  fprintf(file, "\t%scopy = MACH_MSG_PHYSICAL_COPY;\n", string);
+   fprintf(file, "\t%stype = MACH_MSG_OOL_PORTS_DESCRIPTOR;\n", string);
+   fprintf(file, "#endif\t/* UseStaticTemplates */\n");
+ 
+--- a/migcom.tproj/user.c
++++ b/migcom.tproj/user.c
+@@ -799,6 +799,7 @@
+       fprintf(file, "\t%s = %s;\n", firststring, arg->argTTName);
+       fprintf(file, "#else\t/* UseStaticTemplates */\n");
+       fprintf(file, "\t%sname = MACH_PORT_NULL;\n", string);
++      fprintf(file, "\t%sdisposition = %s;\n", string, it->itInNameStr);
+       fprintf(file, "\t%stype = MACH_MSG_PORT_DESCRIPTOR;\n", string);
+       fprintf(file, "#endif\t/* UseStaticTemplates */\n");
+       fprintf(file, "\t    }\n");
+@@ -908,7 +909,10 @@
+         fprintf(file, "\t%ssize = 0;\n", string);
+       /* otherwise the size in the template would be != 0! */
+       fprintf(file, "#else\t/* UseStaticTemplates */\n");
++      fprintf(file, "\t%saddress = (void *)0;\n", string);
+       fprintf(file, "\t%ssize = 0;\n", string);
++      fprintf(file, "\t%sdeallocate = FALSE;\n", string);
++      fprintf(file, "\t%scopy = MACH_MSG_VIRTUAL_COPY;\n", string);
+       fprintf(file, "\t%stype = MACH_MSG_OOL_DESCRIPTOR;\n", string);
+       fprintf(file, "#endif\t/* UseStaticTemplates */\n");
+       fprintf(file, "\t    }\n");
+@@ -988,6 +992,8 @@
+     fprintf(file, "\t%sdeallocate =  %s;\n", string, arg->argDealloc->argVarName);
+   else
+     fprintf(file, "\t%sdeallocate =  %s;\n", string, (arg->argDeallocate == d_YES) ? "TRUE" : "FALSE");
++  /* the receiver refuses a descriptor whose copy option is none of the known ones */
++  fprintf(file, "\t%scopy = MACH_MSG_PHYSICAL_COPY;\n", string);
+   fprintf(file, "\t%stype = MACH_MSG_OOL_PORTS_DESCRIPTOR;\n", string);
+ 
+   fprintf(file, "#endif\t/* UseStaticTemplates */\n");
+@@ -1004,7 +1010,11 @@
+         fprintf(file, "\t%scount = 0;\n", string);
+       /* otherwise the size in the template would be != 0! */
+       fprintf(file, "#else\t/* UseStaticTemplates */\n");
++      fprintf(file, "\t%saddress = (void *)0;\n", string);
+       fprintf(file, "\t%scount = 0;\n", string);
++      fprintf(file, "\t%sdisposition = %s;\n", string, howstr);
++      fprintf(file, "\t%sdeallocate = FALSE;\n", string);
++      fprintf(file, "\t%scopy = MACH_MSG_PHYSICAL_COPY;\n", string);
+       fprintf(file, "\t%stype = MACH_MSG_OOL_PORTS_DESCRIPTOR;\n", string);
+       fprintf(file, "#endif\t/* UseStaticTemplates */\n");
+       fprintf(file, "\t    }\n");
