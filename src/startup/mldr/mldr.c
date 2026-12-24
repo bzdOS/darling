@@ -62,6 +62,7 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
 #include "freebsd_syscall_trap.h"
 #include <signal.h>
 #include "sigaction_translate.h"
+#include "trap_log.h"
 #endif
 
 #ifndef PAGE_SIZE
@@ -371,15 +372,21 @@ int main(int argc, char** argv, char** envp)
 		    (unsigned long)mldr_load_results.entry_point,
 		    st,
 		    (unsigned long)mldr_load_results.stack_size_mapped);
-		/* Dump first 32 slots of the stack to verify applep pointers */
-		unsigned long *sp = (unsigned long *)st;
-		fprintf(stderr, "[darling-mldr] DEBUG stack slots:\n");
-		for (int _i = 0; _i < 32; _i++) {
-		    const char *label = "";
-		    if (_i == 0) label = " (mh)";
-		    else if (_i == 1) label = " (argc)";
-		    fprintf(stderr, "  [%2d] 0x%016lx%s\n", _i, sp[_i], label);
+		/* START_STACK_DUMP_SWITCH */
+		/* With DARLING_TRAP_LOG, dump first 32 slots of the stack to
+		 * verify applep pointers. The two lines above stay on: the crash
+		 * decoder reads them. */
+		if (mldr_trap_log_enabled) {
+		    unsigned long *sp = (unsigned long *)st;
+		    fprintf(stderr, "[darling-mldr] DEBUG stack slots:\n");
+		    for (int _i = 0; _i < 32; _i++) {
+		        const char *label = "";
+		        if (_i == 0) label = " (mh)";
+		        else if (_i == 1) label = " (argc)";
+		        fprintf(stderr, "  [%2d] 0x%016lx%s\n", _i, sp[_i], label);
+		    }
 		}
+		/* END_STACK_DUMP_SWITCH */
 	}
 #endif
 
