@@ -250,8 +250,7 @@ if [ -n "${PROBE_SERVER_KILL:-}" ]; then
 		probe_owned_kill
 		echo "log=$LOG" >&2
 		# a server that crashed before the request is the finding, not a run that did not happen
-		_crash=$(grep -aF '[launch] DSERVER-CRASH ' "$LOG" | head -1)
-		[ -z "$_crash" ] || { echo "${VERDICT}-FAIL ${NAME} the server crashed: ${_crash#\[launch\] }"; exit 1; }
+		_crash=$(probe_server_crash "$LOG") && { echo "${VERDICT}-FAIL ${NAME} the server crashed: ${_crash}"; exit 1; }
 		echo "${VERDICT}-FAIL ${NAME} not run: the probe never asked for the kill"
 		exit 2
 	fi
