@@ -1,0 +1,42 @@
+diff --git a/src/darlingserver.cpp b/src/darlingserver.cpp
+index 5c1c305..16f8109 100644
+--- a/src/darlingserver.cpp
++++ b/src/darlingserver.cpp
+@@ -47,6 +47,10 @@
+ #include <darlingserver/config.hpp>
+ #include "../../../include/darling/env_switch.h"
+ 
++#ifdef DARLING_FREEBSD
++#include <sys/sysctl.h>
++#endif
++
+ #ifndef DARLINGSERVER_INIT_PROCESS
+ 	#define DARLINGSERVER_INIT_PROCESS "/sbin/launchd"
+ #endif
+@@ -588,6 +592,18 @@ int main(int argc, char** argv) {
+ 		// ASAN uses a rather obtuse way of closing descriptors for child processes it spawns,
+ 		// and increasing the FD limit screws with it (it tries to close every single descriptor up to the FD limit).
+ #if !DSERVER_ASAN
++#ifdef DARLING_FREEBSD
++		/* START_NR_OPEN: the most one process may open here is a sysctl, not /proc. */
++		int perProcess = 0;
++		size_t perProcessSize = sizeof(perProcess);
++		if (sysctlbyname("kern.maxfilesperproc", &perProcess, &perProcessSize, NULL, 0) != 0 || perProcess <= 0) {
++			fprintf(stderr, "Warning: failed to read kern.maxfilesperproc: %s\n", strerror(errno));
++			increased_limit.rlim_cur = increased_limit.rlim_max = default_limit.rlim_max;
++		} else {
++			increased_limit.rlim_cur = increased_limit.rlim_max = (rlim_t)perProcess;
++		}
++		/* END_NR_OPEN */
++#else
+ 		// read the system maximum
+ 		nr_open_file = fopen("/proc/sys/fs/nr_open", "r");
+ 		if (nr_open_file == NULL) {
+@@ -605,6 +621,7 @@ int main(int argc, char** argv) {
+ 				exit(1);
+ 			}
+ 		}
++#endif
+ 
+ 		// now set our increased rlimit
+ 		if (setrlimit(RLIMIT_NOFILE, &increased_limit) != 0) {

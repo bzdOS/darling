@@ -1001,3 +1001,5 @@ cocotron cocotron-appkit-window-compositor-size.patch
 # cocotron-appkit-spell-language.patch: the spell checker keeps one list of preferred languages and sets only a language it
 # has. Checked by appkit-spell-language-probe.
 cocotron cocotron-appkit-spell-language.patch
+# darlingserver-nofile-freebsd.patch: the limit of descriptors is read from kern.maxfilesperproc on a FreeBSD host.
+darlingserver darlingserver-nofile-freebsd.patch
