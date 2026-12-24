@@ -38,10 +38,9 @@ extern int mach_port_allocate(mp_t, int, mp_t *);
 extern int mach_port_insert_member(mp_t, mp_t, mp_t);
 extern int mach_port_extract_member(mp_t, mp_t, mp_t);
 extern int mach_port_mod_refs(mp_t, mp_t, int, int);
-extern int mach_port_deallocate(mp_t, mp_t);
+extern int mach_port_destroy(mp_t, mp_t);
 extern int mach_msg(void *, int, unsigned, unsigned, mp_t, unsigned, mp_t);
 
-#define RIGHT_RECEIVE 1
 #define RIGHT_PORT_SET 3
 #define MPO_QLIMIT 0x2
 #define MPO_INSERT_SEND_RIGHT 0x10
@@ -61,9 +60,10 @@ extern int mach_msg(void *, int, unsigned, unsigned, mp_t, unsigned, mp_t);
 #define PRODUCERS 3
 #define PER_PRODUCER 1000
 #define WAIT_MS 5000
-#define DEADLINE_S 28
+#define CASE_LIMIT_S 30
 
 static const char *current = "setup";
+static volatile int cases_run;
 
 static void fail(const char *what, long long got)
 {
@@ -78,12 +78,18 @@ static void expect(int got, int want, const char *what)
 		fail(what, got);
 }
 
-/* A wait without a timeout of its own that never returns ends the probe here. */
+/* A wait without a timeout of its own that never returns ends the probe here. The limit is for one case, so that the
+ * cases of a slow node do not add up to a failure. */
 static void *watchdog(void *arg)
 {
-	for (int i = 0; i < DEADLINE_S; i++)
+	for (int seen = -1, idle = 0; idle < CASE_LIMIT_S; idle++) {
+		if (seen != cases_run) {
+			seen = cases_run;
+			idle = 0;
+		}
 		sleep(1);
-	fail("the probe did not finish in time, seconds", DEADLINE_S);
+	}
+	fail("the case did not finish in time, seconds", CASE_LIMIT_S);
 	return arg;
 }
 
@@ -95,10 +101,11 @@ static mp_t port_new(unsigned qlimit)
 	return port;
 }
 
+/* A refused send hands the destination right back to the sender, one more reference each time, so the name is
+ * destroyed as a whole: releasing one reference and the receive right would leave a dead name behind. */
 static void port_free(mp_t port)
 {
-	expect(mach_port_deallocate(mach_task_self_, port), 0, "send right release");
-	expect(mach_port_mod_refs(mach_task_self_, port, RIGHT_RECEIVE, -1), 0, "port destroy");
+	expect(mach_port_destroy(mach_task_self_, port), 0, "port destroy");
 }
 
 static mp_t set_new(void)
@@ -576,6 +583,7 @@ int main(void)
 		fail("pthread_create", errno);
 	for (int i = 0; i < count; i++) {
 		current = cases[i].name;
+		cases_run++;
 		printf("pset-members %s\n", current);
 		cases[i].run();
 	}

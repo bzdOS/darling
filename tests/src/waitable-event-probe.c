@@ -37,7 +37,7 @@ extern int mach_port_construct(mp_t, struct port_options *, uint64_t, mp_t *);
 extern int mach_port_allocate(mp_t, int, mp_t *);
 extern int mach_port_insert_member(mp_t, mp_t, mp_t);
 extern int mach_port_mod_refs(mp_t, mp_t, int, int);
-extern int mach_port_deallocate(mp_t, mp_t);
+extern int mach_port_destroy(mp_t, mp_t);
 extern int mach_msg(void *, int, unsigned, unsigned, mp_t, unsigned, mp_t);
 extern int kevent64(int, const struct kev64 *, int, struct kev64 *, int, unsigned, const struct timespec *);
 extern int kqueue(void);
@@ -81,14 +81,14 @@ static long long now_ms(void)
 	return (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
 }
 
-static volatile int cases_run;
+static volatile int progress;
 
-/* A lost wakeup shows as a case that never ends. */
+/* A lost wakeup shows as a step that never ends: a case, or one round under the signal storm. */
 static void *watchdog(void *arg)
 {
 	for (int seen = -1, idle = 0; idle < WATCHDOG_S; idle++) {
-		if (seen != cases_run) {
-			seen = cases_run;
+		if (seen != progress) {
+			seen = progress;
 			idle = 0;
 		}
 		sleep(1);
@@ -107,10 +107,10 @@ static mp_t event_new(void)
 	return port;
 }
 
+/* The whole name: a refused signal leaves the sender one more reference to the send right. */
 static void event_free(mp_t port)
 {
-	mach_port_deallocate(mach_task_self_, port);
-	mach_port_mod_refs(mach_task_self_, port, 1 /* receive */, -1);
+	mach_port_destroy(mach_task_self_, port);
 }
 
 static int event_signal(mp_t port)
@@ -350,6 +350,7 @@ static void case_storm(enum mode mode)
 	for (int i = 0; i < ROUNDS; i++) {
 		struct delayed d;
 		mp_t e = event_new();
+		progress++;
 		/* 0..19 ms: the signal lands before, during and between the restarts of the wait */
 		pthread_t t = later(&d, e, (i * 7919) % 20000);
 		if (mode == UNTIMED)
@@ -402,7 +403,7 @@ int main(void)
 	if (pthread_create(&dog, 0, watchdog, 0))
 		fail("pthread_create", errno);
 
-#define RUN(name, call) do { current = name; cases_run++; printf("waitable-event case %s\n", current); call; } while (0)
+#define RUN(name, call) do { current = name; progress++; printf("waitable-event case %s\n", current); call; } while (0)
 	RUN("blocked-wait", case_blocked_wait());
 	RUN("all-waiters", case_all_waiters());
 	RUN("signalled-first", case_signalled_first());
