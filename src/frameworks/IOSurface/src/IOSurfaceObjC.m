@@ -26,7 +26,11 @@
 #include <stdio.h>
 #include <unistd.h>
 #include <crt_externs.h>
+#include "../../../include/darling/env_switch.h"
 #import "IOSurfaceInternal.h"
+
+// The frame trace switch is asked while drawing: the environment is read once.
+DARLING_ENV_SWITCH_CACHED(frameTraced, "DARLING_FRAME_TRACE")
 
 extern id objc_initWeak(id *location, id value);
 extern id objc_loadWeakRetained(id *location);
@@ -114,7 +118,7 @@ __attribute__((constructor)) static void ios_trace_process(void)
 	char **argv;
 	int i;
 
-	if (getenv("DARLING_FRAME_TRACE") == NULL)
+	if (!frameTraced())
 		return;
 	argv = *_NSGetArgv();
 	for (i = 1; i < *_NSGetArgc(); i++) {
@@ -176,7 +180,7 @@ static void *ios_pixels(const ImplData *impl, const ios_plane *plane)
 
 	if (ios_geometry_from_properties((CFDictionaryRef)properties, &geometry))
 		shared = ios_memory_create(&geometry, &entry);
-	if (getenv("DARLING_FRAME_TRACE") != NULL)
+	if (frameTraced())
 		ios_trace("create", &geometry, shared != NULL);
 	if (shared == NULL) {
 		[self release];
@@ -190,7 +194,7 @@ static void *ios_pixels(const ImplData *impl, const ios_plane *plane)
 	ios_geometry geometry = {0};
 	ios_header *shared = ios_memory_import(port, &geometry);
 
-	if (getenv("DARLING_FRAME_TRACE") != NULL)
+	if (frameTraced())
 		ios_trace("lookup-from-mach-port", &geometry, shared != NULL);
 	if (shared == NULL) {
 		[self release];
@@ -203,7 +207,7 @@ static void *ios_pixels(const ImplData *impl, const ios_plane *plane)
 {
 	id found = ios_registry_copy(surfaceID);
 
-	if (getenv("DARLING_FRAME_TRACE") != NULL) {
+	if (frameTraced()) {
 		ios_geometry missing = { .surface_id = surfaceID };
 
 		ios_trace("lookup-by-id", found != nil ? &((ImplData *)((IOSurface *)found)->_impl)->geometry : &missing,
@@ -258,7 +262,7 @@ static void *ios_pixels(const ImplData *impl, const ios_plane *plane)
 
 	BOOL held = mach_port_mod_refs(mach_task_self(), impl->entry, MACH_PORT_RIGHT_SEND, 1) == KERN_SUCCESS;
 
-	if (getenv("DARLING_FRAME_TRACE") != NULL)
+	if (frameTraced())
 		ios_trace("create-mach-port", &impl->geometry, held);
 	return held ? impl->entry : MACH_PORT_NULL;
 }
