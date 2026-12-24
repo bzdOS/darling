@@ -638,3 +638,6 @@ xnu xnu-emulation-signal-left-frame.patch
 # xnu-emulation-left-frame-zero.patch: the handler's own frame is not restored in place of a left one either.
 # Applies after xnu-emulation-signal-left-frame.patch.
 xnu xnu-emulation-left-frame-zero.patch
+# xnu-emulation-sysctl-machdep-cpu.patch: the x86 machdep.cpu sysctls read cpuid leaf 0 whatever they asked for,
+# answered integers with decimal text, had brand_string registered as "vendor" and took core_count from /proc/cpuinfo.
+xnu xnu-emulation-sysctl-machdep-cpu.patch
