@@ -754,3 +754,5 @@ cocotron cocotron-quartzcore-layer-animation-lifetime.patch
 darlingserver darlingserver-kqchan-reply-order.patch
 # darlingserver-kqchan-callback-lifetime.patch: a notification could be delivered to a destroyed channel.
 darlingserver darlingserver-kqchan-callback-lifetime.patch
+# xnu-emulation-getdirentries-refused.patch: errno for a directory read of what is not a directory.
+xnu xnu-emulation-getdirentries-refused.patch

@@ -1,0 +1,59 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/dirent/getdirentries.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/dirent/getdirentries.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/dirent/getdirentries.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/dirent/getdirentries.c
+@@ -6,6 +6,7 @@
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/dirent/getdirentries.h>
+ #include <darling/emulation/conversion/errno.h>
++#include <darling/emulation/conversion/stat/common.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/lseek.h>
+ 
+@@ -35,6 +36,29 @@
+ 	}
+ }
+ 
++/* START_GETDIRENTRIES_REFUSED */
++// XNU refuses a file that is not a directory with EINVAL, and what is no file of a file system (a socket,
++// a pipe) with ENOTSUP; the host says ENOTDIR and EINVAL. EINVAL is also its answer to a buffer with no
++// room for an entry of a directory, and stays that
++static long getdirentries_refused(int fd, int linux_error)
++{
++	long ret = errno_linux_to_bsd(linux_error);
++	struct linux_stat lstat;
++
++	if (ret == -ENOTDIR)
++		return -EINVAL;
++
++#ifdef __NR_fstat64
++	if (ret == -EINVAL && LINUX_SYSCALL(__NR_fstat64, fd, &lstat) == 0 && (lstat.st_mode & 0170000) != 0040000)
++#else
++	if (ret == -EINVAL && LINUX_SYSCALL(__NR_fstat, fd, &lstat) == 0 && (lstat.st_mode & 0170000) != 0040000)
++#endif
++		return -ENOTSUP;
++
++	return ret;
++}
++/* END_GETDIRENTRIES_REFUSED */
++
+ long sys_getdirentries(int fd, char* ibuf, unsigned int len, long* basep)
+ {
+ 	int ret, bpos = 0, opos = 0;
+@@ -55,7 +79,7 @@
+ 
+ 	ret = LINUX_SYSCALL(__NR_getdents64, fd, buf, sizeof(buf));
+ 	if (ret < 0)
+-		return errno_linux_to_bsd(ret);
++		return getdirentries_refused(fd, ret);
+ 
+ 	while (bpos < ret && opos < len)
+ 	{
+@@ -137,7 +161,7 @@
+ 
+ 	ret = LINUX_SYSCALL(__NR_getdents64, fd, buf, sizeof(buf));
+ 	if (ret < 0)
+-		return errno_linux_to_bsd(ret);
++		return getdirentries_refused(fd, ret);
+ 
+ 	while (bpos < ret && opos < len)
+ 	{
