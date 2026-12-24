@@ -7443,13 +7443,29 @@ mldr_crash_altstack_uctx(const char *label, ucontext_t *uctx)
 /* END_ALTSTACK_UCTX_CHAIN */
 
 /* START_CRASH_CHAIN */
+/* output: 1 when the signal goes to the guest's handler and the process lives on. */
+static int
+mldr_crash_guest_takes(int signo)
+{
+    return (signo == SIGSEGV || signo == SIGBUS || signo == SIGABRT || signo == SIGILL) &&
+        !mldr_stack_switch_failed && mldr_sat_guest_handles(signo);
+}
+
+/* The word of a report line. FATAL: the signal kills the process now. GUEST: a guest
+ * handler gets it and may recover. A handler which gives the signal its default action
+ * sends it again with that disposition recorded, so the death is reported as FATAL. */
+static const char *
+mldr_crash_word(int signo)
+{
+    return mldr_crash_guest_takes(signo) ? "GUEST" : "FATAL";
+}
+
 /* Chain to the guest's recorded disposition (handler), if any.
  * output: 1 when the context now leads to the guest handler. */
 static int
 mldr_crash_hand_over(int signo, siginfo_t *info, void *uctx_void)
 {
-    if ((signo == SIGSEGV || signo == SIGBUS || signo == SIGABRT || signo == SIGILL) &&
-        !mldr_stack_switch_failed &&
+    if (mldr_crash_guest_takes(signo) &&
         mldr_sat_chain_fatal(signo, info, uctx_void)) {
         /* START_CRASH_HANDOVER */
         /* Whatever the handler does next, returning or leaving by siglongjmp, the
@@ -7506,13 +7522,21 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
     /* END_SENT_IGNORED */
 
     if (!mldr_crash_claim()) {
-        char mk[] = "[darling-mldr] duplicate fatal suppressed signal=000\n";
+        /* START_DUPLICATE_FATAL */
+        /* The process ends here, and the report before this one may have given the
+         * signal to the guest: this line says FATAL. The number has no leading zero,
+         * readers compare it as text. */
+        char mk[] = "[darling-mldr] FATAL signal     duplicate fatal suppressed\n";
+        char *d = mk + sizeof("[darling-mldr] FATAL signal ") - 1;
         int sn = signo > 999 ? 999 : (signo < 0 ? 0 : signo);
-        mk[sizeof(mk) - 3] = '0' + sn % 10;
-        mk[sizeof(mk) - 4] = '0' + (sn / 10) % 10;
-        mk[sizeof(mk) - 5] = '0' + sn / 100;
+        if (sn >= 100)
+            *d++ = (char)('0' + sn / 100);
+        if (sn >= 10)
+            *d++ = (char)('0' + (sn / 10) % 10);
+        *d = (char)('0' + sn % 10);
         freebsd_raw_syscall(SYS_write, 2, (long)mk, (long)(sizeof(mk) - 1), 0, 0, 0);
         mldr_die_by_signal(signo);
+        /* END_DUPLICATE_FATAL */
     }
     /* START_CRASH_REPEAT */
     if (!mldr_stack_switch_failed) {
@@ -7521,9 +7545,10 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
          * With the table full, only what the guest takes goes without a dump. */
         if (again > 0 || (again < 0 && mldr_sat_guest_handles(signo))) {
             /* 1, 2, 4, 8, ..., and always for the one that kills */
-            if (again < 0 || (again & (again - 1)) == 0 || !mldr_sat_guest_handles(signo))
-                TRAPLOG("[darling-mldr] signal %d, no new dump: rip=%p addr=%p count=%ld\n",
-                        signo, (void *)(uintptr_t)mc->mc_rip, info->si_addr, again);
+            if (again < 0 || (again & (again - 1)) == 0 || !mldr_crash_guest_takes(signo))
+                TRAPLOG("[darling-mldr] %s signal %d, no new dump: rip=%p addr=%p count=%ld\n",
+                        mldr_crash_word(signo), signo, (void *)(uintptr_t)mc->mc_rip,
+                        info->si_addr, again);
             if (!mldr_crash_hand_over(signo, info, uctx_void))
                 mldr_crash_die(signo);
             return;
@@ -7540,7 +7565,7 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
     }
 
     TRAPLOG(
-        "[darling-mldr] FATAL signal %d (code=%d) at addr=%p\n"
+        "[darling-mldr] %s signal %d (code=%d) at addr=%p\n"
         /* survive-window slice: name the sender — si_pid is the killer for
          * SI_QUEUE/SI_USER signals, si_value carries the queued payload. */
         "  si_pid=%d si_uid=%d si_value=0x%lx sival_ptr=%p\n"
@@ -7550,7 +7575,7 @@ crash_debug_handler(int signo, siginfo_t *info, void *uctx_void)
         "  r8 =0x%016llx  r9 =0x%016llx  r10=0x%016llx\n"
         "  r11=0x%016llx  r12=0x%016llx  r13=0x%016llx\n"
         "  r14=0x%016llx  r15=0x%016llx\n",
-        signo, info->si_code, info->si_addr,
+        mldr_crash_word(signo), signo, info->si_code, info->si_addr,
         (int)info->si_pid, (int)info->si_uid,
         (unsigned long)info->si_value.sival_int, info->si_value.sival_ptr,
         (unsigned long long)mc->mc_rip,
