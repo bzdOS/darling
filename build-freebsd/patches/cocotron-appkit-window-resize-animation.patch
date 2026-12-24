@@ -1,0 +1,382 @@
+diff --git a/AppKit/CMakeLists.txt b/AppKit/CMakeLists.txt
+index ac06cd1..3e76383 100644
+--- a/AppKit/CMakeLists.txt
++++ b/AppKit/CMakeLists.txt
+@@ -197,7 +197,6 @@ set(AppKit_sources
+ 	NSRuleEditor.m
+ 	NSWorkspace.m
+ 	NSBezierPath.m
+-	NSWindowAnimationContext.m
+ 	NSCellUndoManager.m
+ 	NSFontPanelCell.m
+ 	NSThemeFrame.m
+diff --git a/AppKit/NSWindow-Private.h b/AppKit/NSWindow-Private.h
+index 9a4e8ef..41c0556 100644
+--- a/AppKit/NSWindow-Private.h
++++ b/AppKit/NSWindow-Private.h
+@@ -61,7 +61,6 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ - (void) _updateTrackingAreas;
+ - (void) _invalidateTrackingAreas;
+ - (void) _setFrameAutosaveNameNoIO: (NSString *) name;
+-- (NSWindowAnimationContext *) _animationContext;
+ - (void) undo: sender;
+ - (void) redo: sender;
+ - (BOOL) validateMenuItem: (NSMenuItem *) item;
+diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
+index 7209891..fdd9951 100644
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -43,7 +43,6 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <AppKit/NSView.h>
+ #import <AppKit/NSWindow-Private.h>
+ #import <AppKit/NSWindow.h>
+-#import <AppKit/NSWindowAnimationContext.h>
+ #import <ApplicationServices/ApplicationServices.h>
+ #import <CoreGraphics/CGWindow.h>
+ 
+@@ -890,68 +889,20 @@ static BOOL _allowsAutomaticWindowTabbing;
+     [self setFrame: frame display: display animate: NO];
+ }
+ 
+-- (void) _animateWithContext: (NSWindowAnimationContext *) context {
+-    NSRect frame = [self frame];
+-    NSDictionary *userInfo = @{@"NSWindowAnimationContext" : context};
+-
+-    if (_animationContext == nil)
+-        _animationContext = [context retain];
+-
+-    if (_animationContext != context)
+-        [NSException raise: NSInvalidArgumentException
+-                    format: @"-[%@ %@]: attempt to animate frame while "
+-                            @"animation still in progress",
+-                            [self class], NSStringFromSelector(_cmd)];
+-
+-    [[NSNotificationCenter defaultCenter]
+-            postNotificationName: NSWindowWillAnimateNotification
+-                          object: self
+-                        userInfo: userInfo];
+-
+-    [context decrement];
+-
+-    if ([context stepCount] > 0) {
+-        frame.origin.x += [context stepRect].origin.x;
+-        frame.origin.y += [context stepRect].origin.y;
+-        frame.size.width += [context stepRect].size.width;
+-        frame.size.height += [context stepRect].size.height;
+-    } else
+-        frame = [context targetRect];
+-
+-    [self setFrame: frame display: [context display]];
+-
+-    [[NSNotificationCenter defaultCenter]
+-            postNotificationName: NSWindowAnimatingNotification
+-                          object: self
+-                        userInfo: userInfo];
+-
+-    if ([context stepCount] > 0) {
+-        [self performSelector: _cmd
+-                   withObject: context
+-                   afterDelay: [context stepInterval]];
+-    } else {
+-        [[NSNotificationCenter defaultCenter]
+-                postNotificationName: NSWindowDidAnimateNotification
+-                              object: self
+-                            userInfo: userInfo];
+-
+-        [_animationContext release];
+-        _animationContext = nil;
+-#if 0
+-        if ([_backgroundView cachesImageForAnimation])
+-            [_backgroundView invalidateCachedImage];
+-#endif
+-    }
+-}
+-
+-- (NSWindowAnimationContext *) _animationContext {
+-    return _animationContext;
+-}
+-
+ - (void) setFrame: (NSRect) newFrame
+           display: (BOOL) display
+           animate: (BOOL) animate
+ {
++    // START_NSWINDOW_ANIMATED_FRAME
++    // An animated change is complete when this call returns. Stepping it from
++    // the run loop returned early and left an animation in progress that the
++    // next one ran into, so the frame is applied in one step, between the
++    // animation notifications.
++    if (animate) {
++        [self postNotificationName: NSWindowWillAnimateNotification];
++    }
++    // END_NSWINDOW_ANIMATED_FRAME
++
+     BOOL didSize = !NSEqualSizes(newFrame.size, _frame.size);
+     BOOL didMove = !NSEqualPoints(newFrame.origin, _frame.origin);
+ 
+@@ -979,16 +930,12 @@ static BOOL _allowsAutomaticWindowTabbing;
+         [_backgroundView setNeedsDisplay: YES];
+     }
+ 
++    // START_NSWINDOW_ANIMATED_FRAME
+     if (animate) {
+-        NSWindowAnimationContext *context;
+-        context = [NSWindowAnimationContext
+-                contextToTransformWindow: self
+-                               startRect: [self frame]
+-                              targetRect: newFrame
+-                              resizeTime: [self animationResizeTime: newFrame]
+-                                 display: display];
+-        [self _animateWithContext: context];
++        [self postNotificationName: NSWindowAnimatingNotification];
++        [self postNotificationName: NSWindowDidAnimateNotification];
+     }
++    // END_NSWINDOW_ANIMATED_FRAME
+ }
+ 
+ - (void) setContentSize: (NSSize) size {
+@@ -1810,9 +1757,24 @@ static BOOL _allowsAutomaticWindowTabbing;
+     [self postNotificationName: NSWindowDidResignMainNotification];
+ }
+ 
++// START_NSWINDOW_ANIMATED_FRAME
++// The time grows with the distance: NSWindowResizeTime seconds, 0.20 unless the
++// user default says otherwise, for every 150 points the farthest edge travels.
+ - (NSTimeInterval) animationResizeTime: (NSRect) frame {
+-    return 0.20;
++    NSTimeInterval resizeTime = [[NSUserDefaults standardUserDefaults]
++            doubleForKey: @"NSWindowResizeTime"];
++    if (resizeTime <= 0)
++        resizeTime = 0.20;
++
++    CGFloat distance =
++            MAX(MAX(fabs(NSMinX(frame) - NSMinX(_frame)),
++                    fabs(NSMaxX(frame) - NSMaxX(_frame))),
++                MAX(fabs(NSMinY(frame) - NSMinY(_frame)),
++                    fabs(NSMaxY(frame) - NSMaxY(_frame))));
++
++    return resizeTime * distance / 150.0;
+ }
++// END_NSWINDOW_ANIMATED_FRAME
+ 
+ - (void) selectNextKeyView: sender {
+     if ([_firstResponder isKindOfClass: [NSView class]]) {
+diff --git a/AppKit/NSWindowAnimationContext.h b/AppKit/NSWindowAnimationContext.h
+deleted file mode 100644
+index 402271b..0000000
+--- a/AppKit/NSWindowAnimationContext.h
++++ /dev/null
+@@ -1,62 +0,0 @@
+-/* Copyright (c) 2006-2007 Christopher J. W. Lloyd
+-
+-Permission is hereby granted, free of charge, to any person obtaining a copy of
+-this software and associated documentation files (the "Software"), to deal in
+-the Software without restriction, including without limitation the rights to
+-use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+-the Software, and to permit persons to whom the Software is furnished to do so,
+-subject to the following conditions:
+-
+-The above copyright notice and this permission notice shall be included in all
+-copies or substantial portions of the Software.
+-
+-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+-FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+-COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+-IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+-CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+-
+-#import <Foundation/Foundation.h>
+-
+-@interface NSWindowAnimationContext : NSObject {
+-    id _window;
+-    NSRect _targetRect;
+-    NSRect _stepRect;
+-    int _stepCount;
+-    NSTimeInterval _stepInterval;
+-    BOOL _display;
+-}
+-
+-+ (NSWindowAnimationContext *) contextToTransformWindow: (id) window
+-                                              startRect: (NSRect) startRect
+-                                             targetRect: (NSRect) targetRect
+-                                             resizeTime:
+-                                                     (NSTimeInterval) resizeTime
+-                                                display: (BOOL) display;
+-
+-- (id) initWithWindow: (id) window
+-           targetRect: (NSRect) targetRect
+-             stepRect: (NSRect) stepRect
+-            stepCount: (int) stepCount
+-         stepInterval: (NSTimeInterval) stepInterval
+-              display: (BOOL) display;
+-
+-- (id) window;
+-
+-- (NSRect) targetRect;
+-- (NSRect) stepRect;
+-
+-- (int) stepCount;
+-- (NSTimeInterval) stepInterval;
+-
+-- (BOOL) display;
+-
+-- (void) decrement;
+-
+-@end
+-
+-@interface NSObject (NSWindowAnimationContext)
+-- (NSRect) frame;
+-- (void) setFrame: (NSRect) frame display: (BOOL) display;
+-@end
+diff --git a/AppKit/NSWindowAnimationContext.m b/AppKit/NSWindowAnimationContext.m
+deleted file mode 100644
+index e7a9976..0000000
+--- a/AppKit/NSWindowAnimationContext.m
++++ /dev/null
+@@ -1,125 +0,0 @@
+-/* Copyright (c) 2006-2007 Christopher J. W. Lloyd
+-
+-Permission is hereby granted, free of charge, to any person obtaining a copy of
+-this software and associated documentation files (the "Software"), to deal in
+-the Software without restriction, including without limitation the rights to
+-use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+-the Software, and to permit persons to whom the Software is furnished to do so,
+-subject to the following conditions:
+-
+-The above copyright notice and this permission notice shall be included in all
+-copies or substantial portions of the Software.
+-
+-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+-FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+-COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+-IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+-CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+-#import <AppKit/NSWindow.h>
+-#import <AppKit/NSWindowAnimationContext.h>
+-
+-#define FRAMES_PER_STEP 6
+-
+-@implementation NSWindowAnimationContext
+-
+-+ (NSWindowAnimationContext *) contextToTransformWindow: (id) window
+-                                              startRect: (NSRect) startRect
+-                                             targetRect: (NSRect) targetRect
+-                                             resizeTime:
+-                                                     (NSTimeInterval) resizeTime
+-                                                display: (BOOL) display
+-{
+-    NSRect deltaRect, stepRect;
+-    CGFloat totalPixels = 0;
+-    int stepCount = 0;
+-
+-    deltaRect.origin.x = targetRect.origin.x - startRect.origin.x;
+-    deltaRect.origin.y = targetRect.origin.y - startRect.origin.y;
+-    deltaRect.size.width = targetRect.size.width - startRect.size.width;
+-    deltaRect.size.height = targetRect.size.height - startRect.size.height;
+-
+-    totalPixels = (fabs(deltaRect.origin.x) + fabs(deltaRect.size.width) + 1) *
+-                  (fabs(deltaRect.origin.y) + fabs(deltaRect.size.height + 1));
+-
+-    stepCount = floor(totalPixels / 150.0);
+-    stepCount *= FRAMES_PER_STEP;
+-
+-    if (stepCount > 0) {
+-        stepRect.origin.x = deltaRect.origin.x / stepCount;
+-        stepRect.origin.y = deltaRect.origin.y / stepCount;
+-        stepRect.size.width = deltaRect.size.width / stepCount;
+-        stepRect.size.height = deltaRect.size.height / stepCount;
+-    }
+-
+-    return [[[NSWindowAnimationContext alloc]
+-            initWithWindow: window
+-                targetRect: targetRect
+-                  stepRect: stepRect
+-                 stepCount: stepCount
+-              stepInterval: (resizeTime / FRAMES_PER_STEP)
+-                   display: display] autorelease];
+-}
+-
+-- (id) initWithWindow: (id) window
+-           targetRect: (NSRect) targetRect
+-             stepRect: (NSRect) stepRect
+-            stepCount: (int) stepCount
+-         stepInterval: (NSTimeInterval) stepInterval
+-              display: (BOOL) display
+-{
+-    _window = [window retain];
+-    _targetRect = targetRect;
+-    _stepRect = stepRect;
+-    _stepCount = stepCount;
+-    _stepInterval = stepInterval;
+-    _display = display;
+-
+-    return self;
+-}
+-
+-- (void) dealloc {
+-    [_window release];
+-
+-    [super dealloc];
+-}
+-
+-- (id) window {
+-    return _window;
+-}
+-
+-- (NSRect) targetRect {
+-    return _targetRect;
+-}
+-
+-- (NSRect) stepRect {
+-    return _stepRect;
+-}
+-
+-- (int) stepCount {
+-    return _stepCount;
+-}
+-
+-- (NSTimeInterval) stepInterval {
+-    return _stepInterval;
+-}
+-
+-- (BOOL) display {
+-    return _display;
+-}
+-
+-- (void) decrement {
+-    _stepCount--;
+-}
+-
+-- (NSString *) description {
+-    return [NSString
+-            stringWithFormat: @"<%@[%p] window: %@ targetRect: %@ stepRect: %@ "
+-                              @"stepCount: %d stepInterval: %g display: %d",
+-                              [self class], self, _window,
+-                              NSStringFromRect(_targetRect),
+-                              NSStringFromRect(_stepRect), _stepCount,
+-                              _stepInterval, _display];
+-}
+-
+-@end
+diff --git a/AppKit/include/AppKit/NSWindow.h b/AppKit/include/AppKit/NSWindow.h
+index d76a6ae..c832254 100644
+--- a/AppKit/include/AppKit/NSWindow.h
++++ b/AppKit/include/AppKit/NSWindow.h
+@@ -31,7 +31,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ @class NSView, NSEvent, NSColor, NSColorSpace, NSCursor, NSImage, NSScreen,
+         NSText, NSTextView, CGWindow, NSPasteboard, NSSheetContext,
+         NSUndoManager, NSButton, NSButtonCell, NSDrawer, NSDockTile, NSToolbar,
+-        NSWindowAnimationContext, NSTrackingArea, NSThemeFrame,
++        NSTrackingArea, NSThemeFrame,
+         NSWindowController, NSMenuItem, CARenderer;
+ @protocol NSWindowDelegate;
+ 
+@@ -243,7 +243,6 @@ APPKIT_EXPORT const NSNotificationName NSWindowDidExposeNotification;
+     NSWindowController *_windowController;
+     NSMutableArray *_drawers;
+     NSToolbar *_toolbar;
+-    NSWindowAnimationContext *_animationContext;
+ 
+     NSRect _savedFrame;
+     NSPoint _mouseDownLocationInWindow;

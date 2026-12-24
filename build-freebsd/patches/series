@@ -835,3 +835,5 @@ darlingserver darlingserver-libc-memfd.patch
 cocotron cocotron-appkit-view-tree-events.patch
 # a child window is ordered in without becoming main, the delegate hears of screen and full screen changes
 cocotron cocotron-appkit-window-notes.patch
+# cocotron-appkit-window-resize-animation.patch: an animated window resize outlived the call that asked for it.
+cocotron cocotron-appkit-window-resize-animation.patch
