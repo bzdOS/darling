@@ -11,6 +11,8 @@
  *   first one, so that server signals arrive at any point of those handlers. The wait must still get the message sent
  *   afterwards. The point which matters is a few instructions wide: the probe fails by chance, not every time, on a
  *   libsystem_kernel which names a left frame; PROBE-OK is no proof that there is none.
+ *   In every other pair of rounds the stop of a thread_suspend is the first handler after the siglongjmp: it is then
+ *   what shows the server that the first handler is gone, and its path has to lose the value as the others do.
  * INTERFACE: no env. Prints one verdict line, exit 0 or 3:
  *   PROBE-OK interrupt-left-altstack-probe rounds=<N> suspends=<N>
  *   PROBE-FAIL interrupt-left-altstack-probe <what is wrong> round=<N> suspends=<N>
@@ -84,6 +86,38 @@ static void on_usr1(int number) {
 	}
 	++handled;
 }
+
+/* as on_usr1, but no signal of the probe is handled between the jump and the disabling of the alternate stack: what
+ * runs there is the stop of thread_suspend alone */
+static void on_vtalrm(int number) {
+	stack_t off;
+	unsigned long before;
+	int i;
+
+	(void)number;
+	if (sigsetjmp(inside_handler, 1) == 0) {
+		raise(SIGUSR2);
+		fail("the handler on the alternate stack returned");
+	}
+	/* two, so that one of them began after the jump */
+	before = suspends;
+	while (suspends - before < 2) {
+		usleep(50);
+	}
+	memset(&off, 0, sizeof(off));
+	off.ss_flags = SS_DISABLE;
+	off.ss_size = SIGSTKSZ;
+	if (sigaltstack(&off, NULL) != 0) {
+		fail("the alternate stack cannot be disabled");
+	}
+	for (i = 0; i < LOOKS; ++i) {
+		raise(SIGHUP);
+	}
+	if (sigaltstack(&alternate, NULL) != 0) {
+		fail("the alternate stack cannot be set again");
+	}
+	++handled;
+}
 /* END_LEFT_HANDLERS */
 
 /* START_LEFT_THREADS */
@@ -101,7 +135,7 @@ static void* sender(void* unused) {
 		}
 		done = round;
 		usleep(2000); /* the target is in its wait by now */
-		if (pthread_kill(target, SIGUSR1) != 0) {
+		if (pthread_kill(target, (round & 2) != 0 ? SIGVTALRM : SIGUSR1) != 0) {
 			fail("pthread_kill");
 		}
 		while (handled < round) {
@@ -200,6 +234,10 @@ int main(void) {
 	action.sa_handler = on_usr1;
 	action.sa_flags = SA_RESTART;
 	if (sigaction(SIGUSR1, &action, NULL) != 0) {
+		fail("sigaction");
+	}
+	action.sa_handler = on_vtalrm;
+	if (sigaction(SIGVTALRM, &action, NULL) != 0) {
 		fail("sigaction");
 	}
 	action.sa_handler = on_hup;
