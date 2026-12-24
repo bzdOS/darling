@@ -230,8 +230,11 @@ static void* small_alt_second_thread(void* result) {
 
 /* START_MANY_THREADS */
 static pthread_t batch[BATCH];
-static int batch_live; /* how many of `batch` may be signalled; under batch_lock */
+/* how many of `batch` may be signalled; it grows without the lock, and goes back to 0 under it before the join */
+static int batch_live;
 static pthread_mutex_t batch_lock = PTHREAD_MUTEX_INITIALIZER;
+/* the threads which begin and end while the signals arrive are the last ones made */
+#define NEWEST 8
 static volatile sig_atomic_t stop_sending, received;
 
 static void count_signal(int number) {
@@ -247,13 +250,17 @@ static void* leaf(void* unused) {
 
 static void* sender(void* unused) {
 	unsigned round = 0;
-	int i;
+	int i, live;
 	(void)unused;
 
 	while (!stop_sending) {
 		pthread_mutex_lock(&batch_lock);
-		for (i = 0; i < batch_live; ++i) {
+		live = __atomic_load_n(&batch_live, __ATOMIC_ACQUIRE);
+		for (i = live > NEWEST ? live - NEWEST : 0; i < live; ++i) {
 			pthread_kill(batch[i], SIGUSR1);
+		}
+		if (live > NEWEST) { /* one which ended long ago and is not joined yet */
+			pthread_kill(batch[round % (unsigned)(live - NEWEST)], SIGUSR1);
 		}
 		pthread_mutex_unlock(&batch_lock);
 		if (++round % 8 == 0) {
@@ -288,9 +295,8 @@ static void run_threads(int threads, int others) {
 			if (error != 0) {
 				fail("pthread_create error=%ld after %ld threads", error, done + i);
 			}
-			pthread_mutex_lock(&batch_lock);
-			batch_live = i + 1;
-			pthread_mutex_unlock(&batch_lock);
+			/* without the lock: the sender holds it for a dozen requests to the server */
+			__atomic_store_n(&batch_live, i + 1, __ATOMIC_RELEASE);
 		}
 		for (waits = 0; thread_count() > others; ++waits) {
 			if (waits > 20000) {
@@ -299,7 +305,7 @@ static void run_threads(int threads, int others) {
 			nap(1000);
 		}
 		pthread_mutex_lock(&batch_lock);
-		batch_live = 0;
+		__atomic_store_n(&batch_live, 0, __ATOMIC_RELEASE);
 		pthread_mutex_unlock(&batch_lock);
 		for (i = 0; i < BATCH; ++i) {
 			pthread_join(batch[i], NULL);
