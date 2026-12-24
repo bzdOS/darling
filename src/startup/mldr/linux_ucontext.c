@@ -2,8 +2,8 @@
  * linux_ucontext.c — implementation of the FreeBSD <-> Linux x86-64 ucontext
  * converter declared in linux_ucontext.h. See that file's header comment for
  * the full citation of where the Linux-side and FreeBSD-side field names
- * came from, and for what is deliberately NOT converted (signal mask, FPU
- * state) and why.
+ * came from, and for what is deliberately NOT converted (signal mask) and
+ * why.
  *
  * Both functions are plain, allocation-free field copies: no globals, no
  * dynamic memory, safe to call from inside a signal handler (this is
@@ -125,9 +125,7 @@ mldr_ucontext_freebsd_to_linux(const ucontext_t *native,
     /* uc_stack: intentionally left zeroed — see linux_ucontext.h's
      * mldr_ucontext_freebsd_to_linux() sideEffects comment. */
 
-    /* uc_mcontext.fpregs: intentionally left NULL — see the
-     * struct linux_mcontext_compat.fpregs comment in linux_ucontext.h for
-     * the consequence (a handler reading FPU state sees none). */
+    /* uc_mcontext.fpregs: set by the delivery path, which has the memory. */
     out->uc_mcontext.fpregs = (struct linux_fpstate_compat *)0;
 
     /* uc_sigmask: filled by the delivery path — see the struct
@@ -191,10 +189,111 @@ mldr_ucontext_linux_to_freebsd(const struct linux_ucontext_compat *in,
      * unmodified for sigreturn(2) to work correctly (e.g. mc_fsbase/
      * mc_gsbase — see the arch_prctl-related comments at
      * freebsd_syscall_trap.c:2309-2318 for why sigreturn is picky about
-     * these two specifically). FPU state is a known gap — see the
-     * struct linux_mcontext_compat.fpregs comment in linux_ucontext.h: if
-     * the guest handler edited FPU/XMM state via uc_mcontext.fpregs, that
-     * edit is silently dropped here. */
+     * these two specifically). */
 }
+
+/* START_FPSTATE */
+/* XSAVE state components and where the standard format ends each of them */
+#define MLDR_XFEATURE_LEGACY       0x3ull
+#define MLDR_XFEATURE_AVX          0x4ull
+#define MLDR_XFEATURE_AVX512       0xe0ull
+#define MLDR_XSTATE_AVX_END        832
+#define MLDR_XSTATE_AVX512_END     2688
+
+/* Where the image ends: after FXSAVE where the frame has nothing else, else after
+ * the last component a handler of the guest knows. FreeBSD marks every component
+ * it saves as present, in its initial state or not. */
+static size_t
+mldr_fpstate_image_end(const mcontext_t *mc)
+{
+    if (!(mc->mc_flags & _MC_HASFPXSTATE) ||
+        mc->mc_xfpustate_len < LINUX_XSTATE_HEADER_SIZE)
+        return LINUX_FXSAVE_SIZE;
+
+    uint64_t bv;
+    memcpy(&bv, (const void *)(uintptr_t)mc->mc_xfpustate, sizeof(bv));
+    size_t end = (bv & MLDR_XFEATURE_AVX512) ? MLDR_XSTATE_AVX512_END
+               : (bv & MLDR_XFEATURE_AVX) ? MLDR_XSTATE_AVX_END
+               : LINUX_FXSAVE_SIZE + LINUX_XSTATE_HEADER_SIZE;
+    size_t held = LINUX_FXSAVE_SIZE + (size_t)mc->mc_xfpustate_len;
+    return end < held ? end : held;
+}
+
+static uint64_t
+mldr_fpstate_image_features(size_t end)
+{
+    uint64_t features = MLDR_XFEATURE_LEGACY;
+    if (end >= MLDR_XSTATE_AVX_END)
+        features |= MLDR_XFEATURE_AVX;
+    if (end >= MLDR_XSTATE_AVX512_END)
+        features |= MLDR_XFEATURE_AVX512;
+    return features;
+}
+
+size_t
+mldr_fpstate_image_size(const ucontext_t *native)
+{
+    const mcontext_t *mc = &native->uc_mcontext;
+    if (mc->mc_fpformat != _MC_FPFMT_XMM || mc->mc_ownedfp == _MC_FPOWNED_NONE)
+        return 0;
+    size_t end = mldr_fpstate_image_end(mc);
+    return end == LINUX_FXSAVE_SIZE ? end : end + sizeof(uint32_t);
+}
+
+void
+mldr_fpstate_freebsd_to_linux(const ucontext_t *native, void *image)
+{
+    const mcontext_t *mc = &native->uc_mcontext;
+    unsigned char *out = image;
+    const size_t end = mldr_fpstate_image_end(mc);
+
+    memcpy(out, mc->mc_fpstate, LINUX_FXSAVE_SIZE);
+    memset(out + LINUX_FP_SW_OFFSET, 0, LINUX_FXSAVE_SIZE - LINUX_FP_SW_OFFSET);
+    if (end == LINUX_FXSAVE_SIZE)
+        return;
+
+    memcpy(out + LINUX_FXSAVE_SIZE, (const void *)(uintptr_t)mc->mc_xfpustate,
+           end - LINUX_FXSAVE_SIZE);
+    uint64_t bv;
+    memcpy(&bv, out + LINUX_FXSAVE_SIZE, sizeof(bv));
+    bv &= mldr_fpstate_image_features(end);
+    memcpy(out + LINUX_FXSAVE_SIZE, &bv, sizeof(bv));
+
+    const struct linux_fpx_sw_bytes_compat sw = {
+        .magic1 = LINUX_FP_XSTATE_MAGIC1,
+        .extended_size = (uint32_t)(end + sizeof(uint32_t)),
+        .xfeatures = bv | MLDR_XFEATURE_LEGACY,
+        .xstate_size = (uint32_t)end,
+    };
+    memcpy(out + LINUX_FP_SW_OFFSET, &sw, sizeof(sw));
+    const uint32_t magic2 = LINUX_FP_XSTATE_MAGIC2;
+    memcpy(out + end, &magic2, sizeof(magic2));
+}
+
+void
+mldr_fpstate_linux_to_freebsd(const void *image, ucontext_t *native)
+{
+    mcontext_t *mc = &native->uc_mcontext;
+    const unsigned char *in = image;
+    const size_t end = mldr_fpstate_image_end(mc);
+
+    /* the bytes after the registers are the software's, not the processor's */
+    memcpy(mc->mc_fpstate, in, LINUX_FP_SW_OFFSET);
+    if (end == LINUX_FXSAVE_SIZE)
+        return;
+
+    unsigned char *xstate = (unsigned char *)(uintptr_t)mc->mc_xfpustate;
+    const uint64_t carried = mldr_fpstate_image_features(end);
+    uint64_t had, bv;
+    memcpy(&had, xstate, sizeof(had));
+    memcpy(&bv, in + LINUX_FXSAVE_SIZE, sizeof(bv));
+    /* sigreturn(2) refuses a component the processor does not save */
+    bv = (had & ~carried) | (bv & had & carried);
+    memcpy(xstate + LINUX_XSTATE_HEADER_SIZE,
+           in + LINUX_FXSAVE_SIZE + LINUX_XSTATE_HEADER_SIZE,
+           end - LINUX_FXSAVE_SIZE - LINUX_XSTATE_HEADER_SIZE);
+    memcpy(xstate, &bv, sizeof(bv));
+}
+/* END_FPSTATE */
 
 #endif /* DARLING_FREEBSD */

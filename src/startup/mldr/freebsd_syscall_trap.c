@@ -726,6 +726,7 @@ struct mldr_guest_frame {
     void (*fn)(void *data, void *interrupted, void *trapped);
     void *data;
     ucontext_t *trapped;    /* the trap frame among them, where it waits, or NULL */
+    uintptr_t trapped_xstate;   /* and its extended FPU state, or 0 */
     struct mldr_sigstk_hdr *hdr;
     void *held_from;        /* interrupted mldr frames: where they belong, */
     const void *held;       /* where they wait meanwhile */
@@ -923,7 +924,18 @@ mldr_guest_frame_run(struct mldr_guest_frame *f)
      * ones the handler is about to take */
     uintptr_t redirect = f->hdr->trap_redirect;
     f->hdr->trap_redirect = 0;
+    /* START_TRAPPED_XSTATE
+     * The trap frame waits as a copy, and so does its extended FPU state: the place
+     * it was taken from is in use. The frame goes back with the pointer it had. */
+    __register_t xstate_home = 0;
+    if (f->trapped_xstate != 0) {
+        xstate_home = f->trapped->uc_mcontext.mc_xfpustate;
+        f->trapped->uc_mcontext.mc_xfpustate = (__register_t)f->trapped_xstate;
+    }
+    /* END_TRAPPED_XSTATE */
     f->fn(f->data, &f->uc, f->trapped);
+    if (f->trapped_xstate != 0)
+        f->trapped->uc_mcontext.mc_xfpustate = xstate_home;
     if (pending != 0) {
         /* Until the trap handler has stepped over its ud2 it tells its site by
          * rip, so a new rip is applied when that handler returns. */
@@ -1035,6 +1047,10 @@ mldr_deliver_guest_signal(void *uctx, int sa_onstack,
         f->trapped = guest_uc != uc
                          ? (ucontext_t *)(held + ((uintptr_t)guest_uc - held_from))
                          : NULL;
+        /* above the trap frame on mldr's stack, so held together with it */
+        f->trapped_xstate = guest_uc != uc && (guest->mc_flags & _MC_HASFPXSTATE)
+                                ? held + ((uintptr_t)guest->mc_xfpustate - held_from)
+                                : 0;
         f->hdr = h;
         f->held_from = (void *)held_from;
         f->held = (const void *)held;

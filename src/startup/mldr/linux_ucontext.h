@@ -81,6 +81,7 @@
 
 #ifdef DARLING_FREEBSD
 
+#include <stddef.h>
 #include <stdint.h>
 #include <ucontext.h>
 
@@ -122,12 +123,28 @@ struct linux_gregset_compat {
     long long err, trapno, oldmask, cr2;
 };
 
-/* ── Linux x86-64 FPU/XMM state (_fpstate) ──────────────────────────────────
- * Layout copied from sigaction.h:104-116 (`struct _fpstate` / linux_fpregset_t)
- * purely for documentation of what is NOT converted (see mcontext_compat.fpregs
- * below) — this project does not allocate or populate one; kept here only so
- * a future implementer has the authoritative shape at hand without having to
- * re-derive it. */
+/* ── Linux x86-64 FPU state (_fpstate) ──────────────────────────────────────
+ * struct _fpstate of the guest (conversion/signal/sigaction.h): the 512-byte
+ * FXSAVE area. Where the processor saves with XSAVE, the XSAVE header and the
+ * extended components follow it, the last 48 bytes of the FXSAVE area say so
+ * (struct linux_fpx_sw_bytes_compat) and a second magic ends the image.
+ * FreeBSD keeps the same data in mc_fpstate and, with _MC_HASFPXSTATE, in
+ * mc_xfpustate. */
+#define LINUX_FXSAVE_SIZE          512
+#define LINUX_FP_SW_OFFSET         464
+#define LINUX_FP_XSTATE_MAGIC1     0x46505853u
+#define LINUX_FP_XSTATE_MAGIC2     0x46505845u
+#define LINUX_XSTATE_HEADER_SIZE   64
+#define LINUX_UC_FP_XSTATE         0x1ul
+
+struct linux_fpx_sw_bytes_compat {
+    uint32_t magic1;
+    uint32_t extended_size;     /* xstate_size and the second magic */
+    uint64_t xfeatures;
+    uint32_t xstate_size;
+    uint32_t reserved[7];
+};
+
 struct linux_fpstate_compat {
     unsigned short cwd, swd, ftw, fop;
     unsigned long long rip, rdp;
@@ -144,25 +161,9 @@ struct linux_fpstate_compat {
 /* ── Linux x86-64 mcontext ───────────────────────────────────────────────── */
 struct linux_mcontext_compat {
     struct linux_gregset_compat gregs;
-    /*
-     * fpregs: a Linux mcontext's fpregs pointer normally points at an
-     * _fpstate block (either inline in the signal frame or in
-     * uc_mcontext.fpregs->... depending on kernel version) holding
-     * SSE/x87/AVX register state at signal-delivery time.
-     *
-     * KNOWN LIMITATION: mldr_ucontext_freebsd_to_linux() always sets this to
-     * NULL rather than translating FreeBSD's FPU save area (mc_fpstate /
-     * struct savefpu) into a linux_fpstate_compat. Consequence: a guest
-     * signal handler that reads uc_mcontext.fpregs (e.g. to inspect or
-     * restore XMM/x87 state, as some runtime unwinders, JITs, or crash
-     * handlers do) will dereference NULL if it does not first check for
-     * NULL, or will see "no FPU state available" if it does check — either
-     * way it will NOT see the real FPU register contents at fault time. This
-     * is acceptable for mldr's current use (translating handlers this tree
-     * installs itself, e.g. simple SIGSEGV/SIGBUS handlers that only inspect
-     * integer registers and the fault address) but is a correctness gap for
-     * any guest handler that touches FPU state.
-     */
+    /* The FPU image of the interrupted code, or NULL where the frame has none.
+     * mldr_ucontext_freebsd_to_linux() leaves it NULL: the image needs memory,
+     * which the delivery path gives it (mldr_fpstate_*). */
     struct linux_fpstate_compat *fpregs;
     unsigned long long __reserved[8];
 };
@@ -198,8 +199,8 @@ struct linux_ucontext_compat {
  *             is set to 0; uc_link is set to NULL; uc_sigmask is zeroed
  *             (see the field comment on struct linux_ucontext_compat);
  *             uc_mcontext.fpregs is set to NULL (see the field comment on
- *             struct linux_mcontext_compat); err/trapno/oldmask/cr2 in the
- *             gregset are zeroed.
+ *             struct linux_mcontext_compat); err/trapno/cr2 describe a
+ *             processor fault, oldmask is zeroed.
  * sideEffects: none (pure read of *native, pure write of *out). uc_stack is
  *             left zeroed rather than derived from the FreeBSD ucontext's
  *             own alt-stack fields — mldr does not currently need a guest
@@ -233,14 +234,27 @@ void mldr_ucontext_freebsd_to_linux(const ucontext_t *native,
  *             (which the kernel filled in and which sigreturn(2) needs
  *             intact for anything this function doesn't know about) is not
  *             clobbered.
- * sideEffects: none beyond the *native writes described above. Does not
- *             touch FPU state (see struct linux_mcontext_compat.fpregs
- *             comment) — if the guest handler modified FPU/XMM state via
- *             uc_mcontext.fpregs, that modification is silently dropped;
- *             the FreeBSD FPU save area is left exactly as the kernel set
- *             it up.
+ * sideEffects: none beyond the *native writes described above. FPU state is
+ *             written back by mldr_fpstate_linux_to_freebsd().
  */
 void mldr_ucontext_linux_to_freebsd(const struct linux_ucontext_compat *in,
                                      ucontext_t *native);
+
+/*
+ * purpose:    Carry the FPU state of a native context to a handler of the
+ *             guest and back, as fpregs of its ucontext.
+ * input:      native - a context with its FPU state (mc_xfpustate readable).
+ *             image - mldr_fpstate_image_size(native) bytes, 64-byte aligned.
+ * output:     image_size is 0 where the context has no FPU state. The image
+ *             carries the x87 and SSE registers and, where the processor has
+ *             them, the AVX and AVX-512 ones; other components stay in the
+ *             native frame only. linux_to_freebsd() takes the registers from
+ *             the image and the layout from native: it has to be the context
+ *             the image was made from.
+ * sideEffects: none beyond *image and the FPU state of *native.
+ */
+size_t mldr_fpstate_image_size(const ucontext_t *native);
+void mldr_fpstate_freebsd_to_linux(const ucontext_t *native, void *image);
+void mldr_fpstate_linux_to_freebsd(const void *image, ucontext_t *native);
 
 #endif /* DARLING_FREEBSD */

@@ -640,19 +640,36 @@ sat_deliver_to_guest(int native_signo, siginfo_t *native_info,
 /* START_SAT_HANDLER_REGISTERS */
 /* Run the guest handler and write its registers back where they were read from.
  * trapped is the guest's frame of the system call mldr was executing when the signal
- * arrived: a thread inside a call has the guest's registers, not those of mldr. */
+ * arrived: a thread inside a call has the guest's registers, not those of mldr. The
+ * same holds for the FPU: fpregs points at an image of it for the handler to read
+ * and write. */
 static void
 sat_run_handler(void *handler, int linux_signo, struct linux_siginfo_compat *info,
                 struct linux_ucontext_compat *uctx, ucontext_t *interrupted,
                 ucontext_t *trapped)
 {
+    ucontext_t *guest = trapped != NULL ? trapped : interrupted;
+    void *fpstate = NULL;
+    const size_t size = mldr_fpstate_image_size(guest);
+
     if (trapped != NULL) {
         struct linux_ucontext_compat call;
         mldr_ucontext_freebsd_to_linux(trapped, &call);
         uctx->uc_mcontext.gregs = call.uc_mcontext.gregs;
     }
+    if (size != 0) {
+        /* aligned as the kernel of Linux aligns it for XSAVE */
+        fpstate = (void *)(((uintptr_t)__builtin_alloca(size + 63) + 63) & ~(uintptr_t)63);
+        mldr_fpstate_freebsd_to_linux(guest, fpstate);
+        uctx->uc_mcontext.fpregs = fpstate;
+        if (size > LINUX_FXSAVE_SIZE)
+            uctx->uc_flags |= LINUX_UC_FP_XSTATE;
+    }
     ((sat_guest_handler_t)handler)(linux_signo, info, uctx);
-    mldr_ucontext_linux_to_freebsd(uctx, trapped != NULL ? trapped : interrupted);
+    mldr_ucontext_linux_to_freebsd(uctx, guest);
+    /* by our own pointer: the handler may have repointed fpregs at a copy */
+    if (fpstate != NULL)
+        mldr_fpstate_linux_to_freebsd(fpstate, guest);
 }
 /* END_SAT_HANDLER_REGISTERS */
 
