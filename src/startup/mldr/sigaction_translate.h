@@ -78,6 +78,8 @@
 
 /* the stop a tracer sends its tracee: SIGNAL_TRACEE_STOP of the guest's sigexc.h */
 #define MLDR_TRACEE_STOP_SIGNAL 67
+/* the wake of pthread_cancel: SIGNAL_CANCEL of the guest's sigexc.h, held across exec like the tracee stop */
+#define MLDR_CANCEL_SIGNAL 68
 
 /*
  * purpose:  Translate and execute a Linux `rt_sigaction(signum, act, oldact,

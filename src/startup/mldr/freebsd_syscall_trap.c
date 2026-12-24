@@ -404,7 +404,8 @@ struct mldr_sigstk_hdr {
     size_t    g_size;
     int       g_flags;         /* Linux SS_* flags; LINUX_SS_DISABLE when unset */
     volatile uint32_t sig_guest;   /* signals of the guest delivered to this thread */
-    volatile uint32_t sig_server;  /* the server's stop and call requests delivered to it */
+    volatile uint32_t sig_server;  /* the server's stop, call and cancel requests delivered to it */
+    volatile uint32_t cancel_armed; /* a cancel reached a cancelation point, see mldr_wake_self */
     uint64_t  spill_pos;       /* where in the spill ring the next record goes, */
     uint64_t  spill_top;       /* the newest record not given back, or MLDR_SPILL_NONE, */
     uint64_t  spill_serial;    /* and how many have ever been taken */
@@ -505,6 +506,39 @@ mldr_count_signal(int from_server)
     else
         h->sig_guest++;
 }
+
+/* START_MLDR_CANCEL_WAKE */
+/* The self-wake of pthread_cancel: thr_wake(2) on the calling thread ends its next interruptible sleep with EINTR,
+ * a restarted one included. Whatever sleeps first takes it, so while the guest has it armed it is set again after
+ * what may have slept: a signal handler, and a server call of the guest as it puts the signal mask back. */
+static long
+mldr_wake_self(void)
+{
+    long tid = 0;
+
+    freebsd_raw_syscall(SYS_thr_self, (long)&tid, 0, 0, 0, 0, 0);
+    return freebsd_raw_syscall(SYS_thr_wake, tid, 0, 0, 0, 0, 0);
+}
+
+/* purpose:  the guest's private prctl: arm=1 leaves the self-wake armed, arm=0 takes it back.
+ * output:   0, or -EINVAL for another value. */
+static long
+mldr_darling_cancel(long arm)
+{
+    struct mldr_sigstk_hdr *h = mldr_cur_hdr();
+    struct timespec zero = { 0, 0 };
+
+    if (arm != 0 && arm != 1)
+        return -EINVAL;
+    if (h != NULL)
+        h->cancel_armed = (uint32_t)arm;
+    if (arm)
+        return mldr_wake_self();
+    /* a thr_suspend which does not wait takes a pending wake; without one it times out, which is no failure */
+    (void)freebsd_raw_syscall(SYS_thr_suspend, (long)&zero, 0, 0, 0, 0, 0);
+    return 0;
+}
+/* END_MLDR_CANCEL_WAKE */
 
 static uint64_t
 mldr_counts_of(const struct mldr_sigstk_hdr *h)
@@ -968,6 +1002,9 @@ mldr_guest_frame_run(struct mldr_guest_frame *f)
             f->below->__bits[i] = (f->below->__bits[i] | added) & ~removed;
         }
     }
+    /* the handler may have slept and taken the wake which the call to be entered again has to find */
+    if (f->hdr->cancel_armed)
+        mldr_wake_self();
     freebsd_raw_syscall(SYS_sigreturn, (long)&f->uc, 0, 0, 0, 0, 0);
     mldr_stack_switch_fatal("[darling-mldr] FATAL: cannot return from a guest signal handler\n");
 }
@@ -1090,6 +1127,10 @@ mldr_deliver_guest_signal(void *uctx, int sa_onstack,
     (void)sa_onstack; (void)len; (void)free_top;
 #endif
     fn(data, uctx, NULL);
+#if defined(__x86_64__)
+    if (h != NULL && h->cancel_armed)
+        mldr_wake_self();
+#endif
     return 0;
 }
 /* END_MLDR_GUEST_DELIVERY */
@@ -3599,6 +3640,7 @@ mldr_darling_mounts(long op, long target, struct mldr_darwin_statfs64 *out, long
 #include <net/route.h>
 
 #define DARLING_PR_IFLIST      0x4449464c /* "DIFL", the guest library has the same value */
+#define DARLING_PR_CANCEL      0x4443414e /* "DCAN", the guest library has the same value */
 #define DARLING_AF_LINK        18
 #define DARLING_AF_INET6       30
 #define DARLING_RTM_VERSION    5
@@ -5171,6 +5213,8 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             return mldr_darling_iflist(a2, a3, (char *)a4, (size_t *)a5);
         case DARLING_PR_PROC:
             return mldr_darling_proc(a2, (int)a3, (uint64_t)a4, (void *)a5, a6);
+        case DARLING_PR_CANCEL:
+            return mldr_darling_cancel(a2);
         case 2:  /* PR_GET_PDEATHSIG: int *arg2 */
             if (a2 != 0) {
                 int zero = 0;
@@ -5323,13 +5367,15 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             long rr = mldr_sys_rt_sigaction((int)a1, (const void *)a2,
                                             (void *)a3, (size_t)a4);
             /* START_TRACEE_STOP_ARRIVES */
-            /* a stop held across the exec (mldr_sigaction_execve) is taken as
-             * soon as the image can: the mask is the one of the trap frame */
-            if (rr == 0 && (int)a1 == MLDR_TRACEE_STOP_SIGNAL && newh != NULL) {
-                sigset_t stop;
-                sigemptyset(&stop);
-                sigaddset(&stop, MLDR_TRACEE_STOP_SIGNAL);
-                (void)mldr_guest_sigprocmask(mc, SIG_UNBLOCK, &stop, NULL, NULL);
+            /* a stop or the wake of a cancel, held across the exec (mldr_sigaction_execve),
+             * is taken as soon as the image can: the mask is the one of the trap frame. The mask
+             * of the guest cannot name either number, so nothing else would unblock them */
+            if (rr == 0 && ((int)a1 == MLDR_TRACEE_STOP_SIGNAL || (int)a1 == MLDR_CANCEL_SIGNAL) &&
+                newh != NULL) {
+                sigset_t held;
+                sigemptyset(&held);
+                sigaddset(&held, (int)a1);
+                (void)mldr_guest_sigprocmask(mc, SIG_UNBLOCK, &held, NULL, NULL);
             }
             /* END_TRACEE_STOP_ARRIVES */
             if (mldr_trap_log_enabled && (int)a1 >= 32) {
@@ -5436,6 +5482,14 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
             }
             if (mldr_copyout(lin_oldset, &bits, sizeof(bits)) != 0)
                 return -EFAULT;
+        }
+
+        /* A server call ends by putting the mask back, and its sleep may have taken the wake of a cancel. */
+        if (lin_set != NULL && freebsd_how == SIG_SETMASK) {
+            struct mldr_sigstk_hdr *h = mldr_cur_hdr();
+
+            if (h != NULL && h->cancel_armed)
+                mldr_wake_self();
         }
 
         return 0;
@@ -5863,7 +5917,8 @@ mldr_linux_fcntl(long fd, long cmd, long arg, mcontext_t *mc)
  * its registers), and XNU does not disturb the wait of a thread it stops. Both handlers carry
  * SA_RESTART, but FreeBSD still ends poll, select, kevent, nanosleep, _umtx_op, sigsuspend and
  * connect with EINTR. Such a call is entered again here, with what is left of its time. A call
- * that a signal of the guest interrupted ends as before. */
+ * that a signal of the guest interrupted ends as before, and so does one that a cancel of the
+ * cancelation point the thread is in interrupted. */
 enum mldr_wait_time { MLDR_TIME_NONE, MLDR_TIME_MS, MLDR_TIME_SPEC, MLDR_TIME_VAL, MLDR_TIME_DARWIN };
 
 struct mldr_wait {
@@ -5990,6 +6045,8 @@ mldr_call_through_stops(mldr_call_fn once, unsigned int nr, long *a, mcontext_t 
         last = now;
         if (w->is_close)
             return 0; /* the descriptor is gone already */
+        if (h->cancel_armed)
+            break;    /* the cancel counts with the server's signals, but what it ends stays ended */
         if (w->is_connect || connecting) {
             connecting = 1;
             r = mldr_finish_connect((int)a[0]);

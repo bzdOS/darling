@@ -631,8 +631,10 @@ sat_deliver_to_guest(int native_signo, siginfo_t *native_info,
             (unsigned long long)ent->wire.sa_flags,
             ent->valid ? 1 : 0);
     /* END_SIGDELIVERY_TRACE */
-    /* darlingserver alone sends these two: a sleeping call they end is entered again */
-    mldr_count_signal(native_signo == SAT_RT_FIRST || native_signo == SAT_RT_FIRST + 1);
+    /* darlingserver alone sends these three: a sleeping call they end is entered again. The third, the wake of a
+     * cancel, ends a call for good only where the guest armed the self-wake */
+    mldr_count_signal(native_signo == SAT_RT_FIRST || native_signo == SAT_RT_FIRST + 1 ||
+                      native_signo == MLDR_CANCEL_SIGNAL);
     /* Never run the guest handler on mldr's signal stack, nor on top of its frames. */
     mldr_deliver_guest_signal(native_uctx,
                               (ent->wire.sa_flags & SAT_LINUX_SA_ONSTACK) != 0,
@@ -983,6 +985,8 @@ mldr_sigaction_execve(const char *path, char *const argv[], char *const envp[],
      * stays blocked until the image installs one (LINUX_SYS_rt_sigaction). */
     sigemptyset(&stop);
     sigaddset(&stop, MLDR_TRACEE_STOP_SIGNAL);
+    /* and the wake of a cancel, whose default action would end the new image */
+    sigaddset(&stop, MLDR_CANCEL_SIGNAL);
     (void)freebsd_raw_syscall(SYS_sigprocmask, SIG_BLOCK, (long)&stop,
                               (long)&before, 0, 0, 0);
 

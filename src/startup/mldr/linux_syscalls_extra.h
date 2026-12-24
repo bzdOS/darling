@@ -210,7 +210,22 @@ linux_rt_sigsuspend(const uint64_t *set, size_t size)
     if (mldr_copyin(&bits, set, sizeof(bits)) != 0)
         return -EFAULT;
     mldr_guest_wait_mask(bits, &mask);
-    return freebsd_raw_syscall(SYS_sigsuspend, (long)&mask, 0, 0, 0, 0, 0);
+
+    /* The self-wake of a cancel does not end sigsuspend(2), which sleeps again until a signal is taken. With the
+     * cancel signal held it either shows as armed here or stays pending until the sleep lets it in. */
+    sigset_t cancel, before;
+    struct mldr_sigstk_hdr *h = mldr_cur_hdr();
+    long r = -EINTR;
+
+    sigemptyset(&cancel);
+    sigaddset(&cancel, MLDR_CANCEL_SIGNAL);
+    (void)freebsd_raw_syscall(SYS_sigprocmask, SIG_BLOCK, (long)&cancel, (long)&before, 0, 0, 0);
+    if (h == NULL || !h->cancel_armed) {
+        sigdelset(&mask, MLDR_CANCEL_SIGNAL);
+        r = freebsd_raw_syscall(SYS_sigsuspend, (long)&mask, 0, 0, 0, 0, 0);
+    }
+    (void)freebsd_raw_syscall(SYS_sigprocmask, SIG_SETMASK, (long)&before, 0, 0, 0, 0);
+    return r;
 }
 
 static long
