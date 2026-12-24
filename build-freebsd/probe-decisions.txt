@@ -53,10 +53,3 @@ s2c-late-reply-probe manual declares PROBE-ENV and PROBE-EVIDENCE, which a list 
 s2c-nested-interrupt-probe manual declares PROBE-ENV and PROBE-EVIDENCE, which a list row refuses
 
 spawn-special-port-probe duplicate spawn-port-actions-probe
-
-# rows that are not in the list yet
-dns-probe waits first green run in the guest
-guest-handler-stack-probe waits first green run in the guest
-interrupt-jump-probe waits first green run in the guest
-pset-members-probe waits first green run in the guest
-waitable-event-probe waits first green run in the guest
