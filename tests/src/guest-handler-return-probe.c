@@ -7,12 +7,15 @@
  *   interrupted code is resumed. A second thread sends the signals, so they interrupt running guest code and system
  *   calls in progress. Cases: nested handlers on two stacks, vector registers across a handler, a blocked read resumed
  *   after one, fork inside a handler, many siglongjmp exits (from running code, from a blocked read, from a handler on
- *   the sigaltstack), a signal blocked by editing uc_sigmask.
- * INTERFACE: env PROBE_ITER (500) - exits per siglongjmp case; PROBE_CASE - run only the named case. Two cases run only
- *   when named, because they check something other than the return from a handler: jmp-mask (siglongjmp restoring the
- *   signal mask), plain-stack (a handler without SA_ONSTACK stays off the sigaltstack; in the other cases it is only
- *   counted and said on stderr when one did not). Each case is announced on stderr; one verdict
- *   line, exit 0 or 3:
+ *   the sigaltstack), a signal blocked by editing uc_sigmask. A signal a process sends itself and ignores changes
+ *   nothing, for every number a fault or a trap has; with the default action SIGSEGV ends the process; a process which
+ *   ignores SIGSEGV never gets past a fault (XNU runs the instruction again, another system may end the process).
+ * INTERFACE: env PROBE_ITER (500) - exits per siglongjmp case; PROBE_CASE - run only the named case. Three cases run
+ *   only when named: jmp-mask (siglongjmp restoring the signal mask) and plain-stack (a handler without SA_ONSTACK
+ *   stays off the sigaltstack; in the other cases it is only counted and said on stderr when one did not), which check
+ *   something other than the return from a handler, and sent-at-start (SIGABRT sent to a new image which ignores it,
+ *   while it starts), which depends on timing. The stderr of the processes of the sent cases goes to the guest file
+ *   /tmp/guest-handler-return.err. Each case is announced on stderr; one verdict line, exit 0 or 3:
  *   PROBE-OK guest-handler-return-probe iter=<N> cases=<N>
  *   PROBE-FAIL guest-handler-return-probe case=<name> <what is wrong> (<detail>) i=<iteration>
  * END_AI_HEADER
@@ -25,7 +28,9 @@
 #include <signal.h>
 #include <setjmp.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <spawn.h>
 #include <sys/ucontext.h>
 #include <sys/wait.h>
 
@@ -33,6 +38,9 @@
 #define ALT_SIZE (128 * 1024)
 #define STALL_SECONDS 30
 #define ROUNDS 100 /* of each case that does not count exits */
+#define ERRORS_FILE "/tmp/guest-handler-return.err"
+
+extern char** environ;
 
 static const char* volatile current = "setup";
 static volatile int iteration;
@@ -453,6 +461,141 @@ static void case_jump_mask(void) {
 }
 /* END_CASE_JUMP */
 
+/* START_CASE_SENT */
+/* what a child of this case exits with: it went on where it had to end, or it could not send */
+enum { WENT_ON = 20, NOT_SENT = 21 };
+
+/* the numbers of faults and traps */
+static const int faults[] = { SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGSYS, SIGTRAP, SIGFPE };
+
+static void child_sent_ignored(void) {
+	for (size_t i = 0; i < sizeof(faults) / sizeof(faults[0]); ++i) {
+		if (signal(faults[i], SIG_IGN) == SIG_ERR || kill(getpid(), faults[i]) != 0 ||
+		    pthread_kill(pthread_self(), faults[i]) != 0) {
+			_exit(NOT_SENT);
+		}
+	}
+	usleep(100000);
+	_exit(0);
+}
+
+static void child_sent_default(void) {
+	if (signal(SIGSEGV, SIG_DFL) == SIG_ERR || kill(getpid(), SIGSEGV) != 0) {
+		_exit(NOT_SENT);
+	}
+	sleep(2);
+	_exit(WENT_ON);
+}
+
+static void child_fault_ignored(void) {
+	signal(SIGSEGV, SIG_IGN);
+	signal(SIGBUS, SIG_IGN);
+	__asm__ volatile("movb $1, (%%rax)" : : "a"((char*)NULL) : "memory");
+	_exit(WENT_ON);
+}
+
+/* the wait status of a child, or -1 when it was still there after `seconds` and has been killed */
+static int run_child(void (*body)(void), int seconds) {
+	int status = 0;
+	pid_t child = fork();
+
+	if (child < 0) {
+		fail_now("fork", errno);
+	}
+	if (child == 0) {
+		/* reports of signals which are meant to arrive stay out of the log of the run */
+		int fd = open(ERRORS_FILE, O_WRONLY | O_CREAT | O_APPEND, 0644);
+
+		if (fd >= 0) {
+			dup2(fd, STDERR_FILENO);
+			close(fd);
+		}
+		body();
+		_exit(NOT_SENT);
+	}
+	for (int i = 0; i < seconds * 100; ++i) {
+		pid_t got = waitpid(child, &status, WNOHANG);
+
+		if (got == child) {
+			return status;
+		}
+		if (got < 0 && errno != EINTR) {
+			fail_now("waitpid", errno);
+		}
+		usleep(10000);
+	}
+	kill(child, SIGKILL);
+	while (waitpid(child, &status, 0) != child) {
+		if (errno != EINTR) {
+			fail_now("waitpid", errno);
+		}
+	}
+	return -1;
+}
+
+static void case_sent(void) {
+	int status = run_child(child_sent_ignored, 10);
+
+	if (status == -1 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+		fail_now("a sent and ignored signal did not leave the process alone, status", status);
+	}
+	next_iteration(1);
+	status = run_child(child_sent_default, 10);
+	if (status == -1 || !WIFSIGNALED(status) || WTERMSIG(status) != SIGSEGV) {
+		fail_now("a sent SIGSEGV did not end the process with it, status", status);
+	}
+	next_iteration(2);
+	status = run_child(child_fault_ignored, 3);
+	if (status != -1 && !(WIFSIGNALED(status) && (WTERMSIG(status) == SIGSEGV || WTERMSIG(status) == SIGBUS))) {
+		fail_now("a process got past a fault whose signal it ignores, status", status);
+	}
+}
+/* END_CASE_SENT */
+
+/* START_CASE_SENT_AT_START */
+static const char* self;
+
+/* a new image ignores what the one before it ignored from its first instruction on */
+static void case_sent_at_start(void) {
+	char* const argv[] = { (char*)self, "started", NULL };
+	posix_spawn_file_actions_t actions;
+
+	if (signal(SIGABRT, SIG_IGN) == SIG_ERR || posix_spawn_file_actions_init(&actions) != 0 ||
+	    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, ERRORS_FILE,
+	        O_WRONLY | O_CREAT | O_APPEND, 0644) != 0) {
+		fail_now("setup", errno);
+	}
+	for (int i = 0; i < ROUNDS / 5; ++i) {
+		int status = 0;
+		pid_t child;
+		int error = posix_spawn(&child, self, &actions, NULL, argv, environ);
+
+		if (error != 0) {
+			fail_now("posix_spawn", error);
+		}
+		next_iteration(i);
+		for (;;) {
+			pid_t got = waitpid(child, &status, WNOHANG);
+
+			if (got == child) {
+				break;
+			}
+			if (got < 0 && errno != EINTR) {
+				fail_now("waitpid", errno);
+			}
+			/* not faster: a child must get on between two deliveries */
+			kill(child, SIGABRT);
+			usleep(5000);
+		}
+		if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+			fail_now("a starting process did not discard a sent SIGABRT, status", status);
+		}
+	}
+	posix_spawn_file_actions_destroy(&actions);
+	signal(SIGABRT, SIG_DFL);
+}
+/* END_CASE_SENT_AT_START */
+
 /* START_CASE_MASK */
 static volatile sig_atomic_t blocked_delivered;
 
@@ -526,17 +669,23 @@ static const struct {
 	{ "jmp-wait", case_jump_wait, 0 },
 	{ "jmp-alt", case_jump_alt, 0 },
 	{ "mask", case_mask, 0 },
+	{ "sent", case_sent, 0 },
 	{ "jmp-mask", case_jump_mask, 1 },
 	{ "plain-stack", case_plain_stack, 1 },
+	{ "sent-at-start", case_sent_at_start, 1 },
 };
 
-int main(void) {
+int main(int argc, char** argv) {
 	const char* only = getenv("PROBE_CASE");
 	const char* text = getenv("PROBE_ITER");
 	stack_t stack = { .ss_sp = alt_stack, .ss_size = ALT_SIZE, .ss_flags = 0 };
 	pthread_t send_thread, guard;
 	int ran = 0;
 
+	if (argc > 1 && strcmp(argv[1], "started") == 0) {
+		return 0;
+	}
+	self = argv[0];
 	setvbuf(stdout, NULL, _IONBF, 0);
 	if (text != NULL && atoi(text) > 0) {
 		iterations = atoi(text);
