@@ -134,13 +134,14 @@ if [ "${SEAT_INPUT:-0}" = 1 ]; then
 fi
 : "${CHROME_APP:?host path of the .app bundle}"; export CHROME_APP
 export DARLING_GUEST_DEV=${DARLING_GUEST_DEV-null:zero:urandom} DARLING_GUEST_EXPOSE=$XR DARLING_GUEST_MKDIR=/wlprofile DARLING_GUEST_COPY="$RUN/page.html=/wlpage/page.html${CHROME_SR_COPY:+:$CHROME_SR_COPY}"
-# a startup trace (--trace-startup=... in CHROME_EXTRA_ARGS) goes to the one directory that outlives the guest root
+# a startup trace (--trace-startup=... in CHROME_EXTRA_ARGS) goes to the one directory that outlives the guest root;
+# the guest writes through /Volumes/SystemRoot, the exposed directory itself is a link it can only connect through
 STARTUP_TRACE=
 case " $CHROME_EXTRA_ARGS " in
 *" --trace-startup-file="*) ;;
 *" --trace-startup="*)
 	STARTUP_TRACE=$XR/startup-trace.json
-	CHROME_EXTRA_ARGS="$CHROME_EXTRA_ARGS --trace-startup-format=json --trace-startup-file=$STARTUP_TRACE" ;;
+	CHROME_EXTRA_ARGS="$CHROME_EXTRA_ARGS --trace-startup-format=json --trace-startup-file=/Volumes/SystemRoot$STARTUP_TRACE" ;;
 esac
 export CHROME_ARGS="--no-sandbox --user-data-dir=/wlprofile --disable-gpu --no-first-run --no-default-browser-check --disable-background-networking --disable-component-update --disable-sync --disable-breakpad --disable-crash-reporter ${CHROME_EXTRA_ARGS} file:///wlpage/page.html"
 export CHROME_LOG_PREFIX=chrome-sr
@@ -187,7 +188,8 @@ while [ $valid -lt "$N" ] && [ $i -le $((2*N)) ]; do
 		if mv -f "$STARTUP_TRACE" "$DARLING_BUILD_DIR/chrome-sr-$S-startup-trace.json" 2>/dev/null; then
 			echo "STARTUP-TRACE run=$S file=$DARLING_BUILD_DIR/chrome-sr-$S-startup-trace.json"
 		else
-			echo "STARTUP-TRACE run=$S missing: the browser did not live to the end of --trace-startup-duration"
+			_why=$(LC_ALL=C sed -n 's/.*\(Startup tracing failed.*\)/\1/p' "$L" 2>/dev/null | tail -1)
+			echo "STARTUP-TRACE run=$S missing: ${_why:-the log of the run names no reason, it may have ended before --trace-startup-duration}"
 		fi
 	fi
 	kill $SNAPPID 2>/dev/null; wait $SNAPPID 2>/dev/null; rm -f "$PNG.part"
