@@ -29,6 +29,7 @@ fp-state-probe 60
 caller-buffer-probe 120
 mach-unsupported-calls-probe 120
 statfs-mounts-probe 60
+source-frameworks-load-probe 60
 proc-info-probe 60
 spawn-sigign-probe 120
 spawn-file-actions-probe 60
