@@ -10,9 +10,7 @@
 #      as data is not shadowed. The old image is kept as <image>.pre-dataascode.
 #   3. the gate runs again and must pass (set -e).
 #
-# Images with their own generator keep it: suppl.dylib, cg-supl.dylib and
-# SystemConfigurationExtras.dylib (build-suppl-stubs.sh), the OpenDirectory stand-in (build-opendirectory-stub.sh),
-# ImageIO.framework (build-imageio.sh).
+# An image which another row of framework-stage-list.txt builds is left to that row.
 # The Chrome framework root for the string-constant providers is NULLCONST_CHROME_ROOT, default <overlay>/Frameworks (as null-const-probe.sh).
 # Set CHROME_APP so the Chrome framework is a consumer (rule c of the check).
 #
@@ -36,10 +34,13 @@ python3 "$CHK" --overlay "$OV" --emit-data "$W/data-names.txt" > "$W/check-befor
 tail -1 "$W/check-before.txt"
 [ -f "$W/data-names.txt" ] || { tail -20 "$W/check-before.txt"; echo "FATAL: no data list from check-data-as-code.py"; exit 1; }
 python3 "$CHK" --overlay "$OV" --list-stubs > "$W/stubs.txt"
-# images that have their own generator are left to it, and the real system libraries
-# under usr/lib/system are never rewritten
-grep -v -e '/usr/lib/suppl.dylib$' -e '/usr/lib/cg-supl.dylib$' -e '/usr/lib/SystemConfigurationExtras.dylib$' \
-        -e '/OpenDirectory.framework/' -e '/ImageIO.framework/' -e '/usr/lib/system/' "$W/stubs.txt" > "$W/images.txt"
+# START_ROW_OWNED
+# Contract: an image which another row of the stage list builds is that row's: rewritten here, it would no longer
+# be what the row recorded. The real system libraries under usr/lib/system are never rewritten.
+awk -F'|' '!/^[[:space:]]*#/ && NF >= 3 && $3 !~ /build-stub-data\.sh/ { n = split($1, s, " ")
+	for (i = 1; i <= n; i++) print "/" s[i] "$" }' "$SRC/build-freebsd/framework-stage-list.txt" > "$W/row-owned.txt"
+grep -v -e '/usr/lib/system/' -f "$W/row-owned.txt" "$W/stubs.txt" > "$W/images.txt"
+# END_ROW_OWNED
 # shellcheck disable=SC2046
 python3 "$SRC/build-freebsd/rebuild-stub-data.py" --overlay "$OV" --work "$W" \
     --data-list "$W/data-names.txt" --chrome-providers "${NULLCONST_CHROME_ROOT:-$OV/Frameworks}" --skip-owned "$@" \

@@ -15,8 +15,14 @@ for tool in ld64.lld llvm-nm md5 ninja; do
 done
 [ -f "${DEST}" ] || { echo "FATAL: no current ${DEST} (refusing to create a new library)." >&2; exit 1; }
 
-# Compile only the atomic object through ninja; nothing else of the tree is rebuilt here.
-(cd "${BUILD}" && ninja src/external/compiler-rt/lib/builtins/CMakeFiles/compiler_rt_64bit.dir/atomic.c.o)
+# START_OBJECTS
+# Contract: every object of the library follows its source before the relink; nothing else of the tree is built.
+objects=$(ninja -C "${BUILD}" -t targets all |
+	sed -n 's|^\(src/external/compiler-rt/lib/builtins/CMakeFiles/compiler_rt_64bit\.dir/[^:]*\.o\):.*|\1|p')
+[ -n "${objects}" ] || { echo "FATAL: ${BUILD} knows no object of compiler_rt_64bit." >&2; exit 1; }
+# shellcheck disable=SC2086
+ninja -C "${BUILD}" ${objects}
+# END_OBJECTS
 
 # Per source the x86_64 slice (<src>.c.o.x86_64.o) when the object is universal, else the thin <src>.c.o.
 objs=""

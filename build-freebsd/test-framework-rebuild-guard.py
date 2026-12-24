@@ -114,8 +114,10 @@ class Guard(unittest.TestCase):
             rows = [r for r in f.read().splitlines() if r.strip() and not r.startswith("#")]
         stub = [n for n, r in enumerate(rows) if "build-stub-data.sh --install" in r]
         self.assertEqual(stub, [len(rows) - 1], "one row runs the generator, after the frameworks it reads")
+        listed = [i for r in rows for i in r.split("|")[0].split()]
+        self.assertEqual(sorted({i for i in listed if listed.count(i) > 1}), [], "an image has one row")
         images, sources, command = (c.strip() for c in rows[-1].split("|"))
-        self.assertEqual(images, "usr/lib/darling-extras.dylib")
+        self.assertIn("usr/lib/darling-extras.dylib", images.split())
         fake = []
         for s in sources.split():
             if s.startswith("submodule:"):
@@ -124,8 +126,8 @@ class Guard(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(HERE, os.pardir, s)), "no such source in the tree: " + s)
             self.put(s + "behaviors/x.c" if s.endswith("/") else s, "first\n")
             fake.append(s)
-        self.put("build-freebsd/build-stub-data.sh", 'echo "$@" >>"$BUILD/runs"; mkdir -p "$OVERLAY/usr/lib"\n'
-                                                     'echo built >"$OVERLAY/' + images + '"\n')
+        self.put("build-freebsd/build-stub-data.sh", 'echo "$@" >>"$BUILD/runs"\nfor i in %s; do\n'
+                 '\tmkdir -p "$OVERLAY/${i%%/*}"; echo built >"$OVERLAY/$i"\ndone\n' % images)
         self.put("build-freebsd/framework-stage-list.txt", "%s | %s | %s\n" % (images, " ".join(fake), command))
         self.guard("--rebuild")
         self.guard("--rebuild")

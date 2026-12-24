@@ -40,6 +40,10 @@ for t in clang ld64.lld llvm-nm md5 python3 pax; do
 done
 [ -f "$SRC_OBJ" ] || [ -f "$SRC/$SRCREL" ] || { log "FATAL no source $SRC/$SRCREL"; exit 1; }
 
+# taken before the compile: an edit made during it leaves the image stale
+INPUTS=$(DARLING_SRC_DIR="$SRC" sh "$SRC/build-freebsd/framework-rebuild-guard.sh" --inputs "$FW") ||
+	{ log "FATAL $INPUTS"; exit 1; }
+
 rm -rf "$W"
 mkdir -p "$W/stub" "$SO/$(dirname "$FW")" "$SO/usr/lib/system"
 
@@ -125,13 +129,10 @@ cp "$SO/$FW" "$BUILD/real-macho/staged-overlay/$FW"
 cp "$SO/$FW" "$BUILD/stub-data/MediaAccessibility"
 chmod 755 "$OVERLAY/$FW" "$BUILD/real-macho/staged-overlay/$FW" "$BUILD/stub-data/MediaAccessibility"
 
-# (8) record the rebuilt baseline, keyed by the same source hash the guard computes
+# (8) record the rebuilt baseline, under the sources of its row
 MD5F="$BUILD/framework-build-md5.txt"
-SRCH=$(printf '%s' "$SRCREL:$(md5 -q "$SRC/$SRCREL") " | md5 -q)
-_tmp=$(mktemp "${MD5F}.XXXXXX") || { log "FATAL baseline mktemp"; exit 6; }
-[ -f "$MD5F" ] && grep -v "^$FW " "$MD5F" >"$_tmp" || : >"$_tmp"
-printf '%s %s %s\n' "$FW" "$BMD5" "$SRCH" >>"$_tmp"
-mv -f "$_tmp" "$MD5F"
+DARLING_SRC_DIR="$SRC" OVERLAY="$OVERLAY" BUILD="$BUILD" sh "$SRC/build-freebsd/framework-rebuild-guard.sh" \
+	--record "$FW" "$INPUTS" || { log "FATAL baseline record"; exit 6; }
 
 IMD5=$(md5 -q "$OVERLAY/$FW"); LMD5=$(md5 -q "$BUILD/real-macho/staged-overlay/$FW"); SMD5=$(md5 -q "$BUILD/stub-data/MediaAccessibility")
 log "installed md5=$IMD5 build md5=$LMD5 stub-data md5=$SMD5 baseline md5=$(awk -v k="$FW" '$1==k{print $2}' "$MD5F")"
