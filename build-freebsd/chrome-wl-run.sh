@@ -42,6 +42,8 @@
 # frameworks), DARLING_RPC_LOG=1 (darlingserver call/reply log).
 # The log is never overwritten. WRAPPER_RC and WRAPPER_DURATION are the last
 # lines; a timeout kill is reported as rc 124 and proves nothing by itself.
+# A run whose darlingserver crashed says so in a SERVER-CRASH line above them,
+# and the script exits 1.
 # At TIMEOUT the log gets a RUN-END line per output channel before the first
 # signal, then the guest is stopped and the server last (START_RUN_END).
 S=$1; T=$2; shift 2
@@ -140,6 +142,7 @@ export _FULL_STAGE _STAGE_MEASURE _STAGE_T0_MARKER
 _STAGE_T0_MARKER=$(date +%s)
 
 . "$DARLING_SRC_DIR/build-freebsd/dserver-prefix.sh"
+. "$DARLING_SRC_DIR/build-freebsd/probe-launch.sh" # probe_server_crash
 dsp_new || exit 1
 # Contract: the owned launcher tree is killed and the per-run prefix is
 # reaped when this script is killed (timeout/TERM/INT/HUP).
@@ -350,15 +353,16 @@ rm -f "$RCF" "$ENDF" "$ENDF.out" "$ENDF.err"
 FIFO=$BASE.fifo.$$
 FIFO2=$BASE.fifo2.$$
 rm -f "$FIFO" "$FIFO2"; mkfifo "$FIFO" "$FIFO2" || exit 1
-# The cap does not drop what a run is judged by: deaths after it would read as survival.
+# The cap does not drop what a run is judged by: deaths after it would read as survival. The launcher's words about
+# the server are part of that, and may follow a line the guest has not finished.
 LC_ALL=C awk -v cap="${CHROME_SR_LOG_CAP:-209715200}" -v out="$LOG" -v seen="$ENDF.out" \
   '/^RUN-END / { print >> out; fflush(out); print > seen; close(seen); next }
-   /^\[darling-mldr\] FATAL signal/ || /^\[launch\] GUEST-EXIT / { print >> out; fflush(out); next }
+   /^\[darling-mldr\] FATAL signal/ || /^\[launch\] GUEST-EXIT / || /\[launch\] DSERVER/ { print >> out; fflush(out); next }
    !/prctl/ && $0 != "\"" { if (n < cap) { n += length($0) + 1; print >> out; fflush(out) } else if (!w) { w = 1; print "LOG-CAPPED at " cap " bytes" >> out; fflush(out) } }' < "$FIFO" &
 RDP=$!
 LC_ALL=C awk -v cap="${CHROME_SR_LOG_CAP:-209715200}" -v out="$LOG" -v seen="$ENDF.err" \
   '/^RUN-END / { print >> out; fflush(out); print > seen; close(seen); next }
-   /^\[darling-mldr\] FATAL signal/ || /^\[launch\] GUEST-EXIT / { print >> out; fflush(out); next }
+   /^\[darling-mldr\] FATAL signal/ || /^\[launch\] GUEST-EXIT / || /\[launch\] DSERVER/ { print >> out; fflush(out); next }
    !/prctl/ && $0 != "\"" { if (n < cap) { n += length($0) + 1; print >> out; fflush(out) } else if (!w) { w = 1; print "LOG-CAPPED at " cap " bytes" >> out; fflush(out) } }' < "$FIFO2" &
 RDP2=$!
 # START_RUN_END
@@ -734,6 +738,11 @@ rm -f "$RCF" "$ENDF" "$ENDF.out" "$ENDF.err"
 # let the readers drain what is already in the FIFOs, then stop them by pid
 i=0; while [ $i -lt 3 ] && { kill -0 $RDP 2>/dev/null || kill -0 $RDP2 2>/dev/null; }; do sleep 1; i=$((i+1)); done
 kill $RDP $RDP2 2>/dev/null; wait $RDP $RDP2 2>/dev/null; rm -f "$FIFO" "$FIFO2"
+# START_RUN_SERVER_CRASH
+# Contract: the log is whole now; a crash of the run's server is named in it and in the exit status.
+SERVER_CRASH=$(probe_server_crash "$LOG" 2>> "$LOG") || SERVER_CRASH=""
+[ -z "$SERVER_CRASH" ] || { echo "SERVER-CRASH $SERVER_CRASH" >> "$LOG"; echo "SERVER-CRASH $SERVER_CRASH log=$LOG"; }
+# END_RUN_SERVER_CRASH
 # server log (only with CHROME_SR_SERVER_LOG), copied before the prefix is removed; capped at 100 MB (tail)
 if [ -n "$CHROME_SR_SERVER_LOG" ]; then
 	$SUDO tail -c 100000000 "$DARLING_PREFIX/private/var/log/dserver.log" > "$BASE-dserver.txt" 2>/dev/null
@@ -767,3 +776,4 @@ if [ -n "$_STAGE_DONE" ] && [ "$_STAGE_DONE" -gt 0 ] 2>/dev/null && [ -n "${_OVE
 fi
 echo "WRAPPER_RC=$RC" >> "$LOG"
 echo "WRAPPER_DURATION=${_DUR}s TIMEOUT=${T}s" >> "$LOG"
+[ -z "$SERVER_CRASH" ]

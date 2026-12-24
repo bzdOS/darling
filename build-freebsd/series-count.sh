@@ -35,7 +35,8 @@ series_count() {
 
 # series_summary_write BUILD_DIR PREFIX N LINE...  - durable summary file $SERIES_SUMMARY_DIR/<prefix>.txt
 # (default <parent of the build dir>/series-summaries): the SERIES (or SERIES-ABORT) line(s) plus a per-run table
-# "run <i> <valid|invalid:reason|noexec> rc=<rc> dur=<s>". Overwrites the file; returns 1 if it cannot be written.
+# "run <i> <valid|invalid:reason|noexec> rc=<rc> dur=<s>", with " server-crash" after it when the run's darlingserver
+# crashed. Overwrites the file; returns 1 if it cannot be written.
 series_summary_write() {
 	_bd=$1; _sd=${SERIES_SUMMARY_DIR:-$(dirname "$_bd")/series-summaries}; _p=$2; _n=$3; shift 3
 	mkdir -p "$_sd" 2>/dev/null || return 1
@@ -49,7 +50,8 @@ series_summary_write() {
 				if ! grep -aq GUEST-EXEC "$_L"; then _st=noexec
 				elif grep -aq '^RUN-INVALID' "$_L"; then _st=invalid:$(sed -n 's/^RUN-INVALID reason=//p' "$_L" | tail -1)
 				else _st=valid; fi
-				echo "run $_i $_st rc=$(sed -n 's/^WRAPPER_RC=//p' "$_L" | tail -1) dur=$(sed -n 's/^WRAPPER_DURATION=\([0-9]*\).*/\1/p' "$_L" | tail -1)"
+				_sc=""; grep -aq '^SERVER-CRASH ' "$_L" && _sc=" server-crash"
+				echo "run $_i $_st rc=$(sed -n 's/^WRAPPER_RC=//p' "$_L" | tail -1) dur=$(sed -n 's/^WRAPPER_DURATION=\([0-9]*\).*/\1/p' "$_L" | tail -1)$_sc"
 			fi
 			_i=$((_i+1))
 		done

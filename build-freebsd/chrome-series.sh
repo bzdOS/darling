@@ -67,10 +67,12 @@ if [ "$1" = "--core-selftest" ]; then
 	echo "CORE-SELFTEST fail (cores before=$n after_prune=$m after_stale_prune=$m2) $out | $out_stale"; exit 1
 fi
 # --dump-selftest: fake launcher (a fake server, a multi-threaded fake carrier and a fake orphan that never exit)
-# and fake dump scripts; runs chrome-wl-run.sh twice (8 s timeout) and checks: rc 124, dsdump called with the fake
+# and fake dump scripts; runs chrome-wl-run.sh (8 s timeout) and checks: rc 124, dsdump called with the fake
 # server pid, guest snapshot called with the carrier picked from the LIVE PROCESS TREE (not the wrapper, not the
 # registry), their output saved beside the log, CHROME_SR_SERVER_LOG passed as DSERVER_LOG_LEVEL, dserver.log
-# copied; the second run has an EMPTY registry dump (the real-run failure) and must still pick the carrier.
+# copied; the second run has an EMPTY registry dump (the real-run failure) and must still pick the carrier. In the
+# fourth the fake server is killed after the log is full: the launcher's line about it must still be in the log, the
+# run must say SERVER-CRASH and exit 1.
 if [ "$1" = "--dump-selftest" ]; then
 	W=$(cd "$(dirname "$0")" && pwd)
 	: "${DARLING_SRC_DIR:=$(cd "$W/.." && pwd)}"; export DARLING_SRC_DIR
@@ -87,6 +89,14 @@ mkdir -p "$DARLING_PREFIX/private/var/log"
 echo "level=$DSERVER_LOG_LEVEL" > "$DARLING_PREFIX/private/var/log/dserver.log"
 echo "[launch] DSERVER pid=$SP" >&2
 echo "[launch] STAGING end / GUEST-EXEC pid=$$ t=0s" >&2
+# FAKE_CRASH=1: the server dies after the log is full, and the line about it follows one the guest has not finished
+if [ "${FAKE_CRASH:-0}" = 1 ]; then
+	echo "guest line past the cap" >&2
+	kill -9 $SP; wait $SP 2>/dev/null
+	printf 'half a guest line ' >&2
+	echo "[launch] DSERVER-CRASH pid=$SP signal=9 unasked" >&2
+	exit 1
+fi
 # carrier: a multi-threaded descendant of the wrapper, like the mldr that hosts Chrome's threads
 python3 -c 'import threading, time
 for _ in range(3): threading.Thread(target=time.sleep, args=(600,), daemon=True).start()
@@ -145,6 +155,7 @@ FAKE
 	chk 'grep -q "FAKE-DSDUMP $SP" "$TD/chrome-sr-st1-dsdump.txt"' dsdump-saved
 	chk 'grep -q "DSDUMP-CHECK registry=present .*dsdump=agree" "$L"' dsdump-agrees
 	chk 'grep -q "^level=debug" "$TD/chrome-sr-st1-dserver.txt"' dserver-log-saved
+	chk '! grep -aq "^SERVER-CRASH " "$L"' no-false-crash
 	chk 'grep -aq "^HANGDUMP server=$SP guest=$GP" "$L"' hangdump-line
 	chk '! ls /tmp/darling-run.* >/dev/null 2>&1 || ! kill -0 "$SP" 2>/dev/null' fake-server-gone
 	# second run: the registry dump is empty (what a timed-out lldb attach leaves), the tree must still pick the carrier
@@ -167,9 +178,18 @@ FAKE
 	chk 'grep -Eq "^GUEST-PID source=proc-tree pid=$CP3 threads=[2-9][0-9]*" "$L3"' carrier-from-reaper
 	chk '! grep -q "source=wrapper-fallback" "$L3"' no-dead-fallback
 	chk 'grep -q "^WRAPPER_RC=124" "$L3"' rc124-reaper
+	# fourth run: the server crashes and the log is full by then
+	_run st4 "$TD/dsdump" "FAKE_CRASH=1 CHROME_SR_LOG_CAP=1"
+	RC4=$?
+	L4=$TD/chrome-sr-st4.log
+	chk 'grep -aq "^LOG-CAPPED at 1 bytes" "$L4" && ! grep -aq "^guest line past the cap" "$L4"' capped
+	chk 'grep -aq "\[launch\] DSERVER-CRASH pid=[0-9]* signal=9 unasked" "$L4"' crash-line-past-cap
+	chk 'grep -aq "^SERVER-CRASH DSERVER-CRASH pid=[0-9]* signal=9 unasked" "$L4"' crash-asked
+	chk '[ "$RC4" = 1 ]' crash-exit-status
+	chk 'tail -1 "$L4" | grep -aq "^WRAPPER_DURATION="' duration-still-last
 	kill -9 "$CP" "$CP2" "$CP3" 2>/dev/null
 	sudo -n kill -9 "$SP" "$SP2" "$SP3" 2>/dev/null; sudo -n rm -rf "$TD"
-	if [ $ok -eq 1 ]; then echo "DUMP-SELFTEST pass (rc=124 server=$SP wrapper=$GP carrier=$CP from proc-tree with registry agree; empty registry still carrier=$CP2; orphaned tree picks carrier=$CP3 from the reaper; outputs and dserver.log saved)"; exit 0; fi
+	if [ $ok -eq 1 ]; then echo "DUMP-SELFTEST pass (rc=124 server=$SP wrapper=$GP carrier=$CP from proc-tree with registry agree; empty registry still carrier=$CP2; orphaned tree picks carrier=$CP3 from the reaper; outputs and dserver.log saved; a server crash past the log cap is named)"; exit 0; fi
 	echo "DUMP-SELFTEST fail:$why"; exit 1
 fi
 # exclusive run lock: one probe/Chrome run at a time; nested calls (DARLING_LOCK_HELD) do not re-lock
