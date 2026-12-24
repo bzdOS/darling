@@ -947,3 +947,6 @@ darlingserver darlingserver-dyld-info-death-wake.patch
 # cocotron-onyx2d-copy-bits.patch: NSCopyBits and initWithFocusedViewRect: move and read the pixels of the surface; the
 # context left both methods abstract, and the first raised an exception.
 cocotron cocotron-onyx2d-copy-bits.patch
+# cocotron-coregraphics-middle-of-null.patch: the middle of the null rectangle is infinite like its edges; half of the size
+# added to the origin made it NaN. Checked by cg-rect-geometry-probe.
+cocotron cocotron-coregraphics-middle-of-null.patch

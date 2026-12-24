@@ -52,6 +52,9 @@ int main(void)
 	LOAD(double, CGRectGetMinX, (R))
 	LOAD(double, CGRectGetMaxY, (R))
 	LOAD(double, CGRectGetWidth, (R))
+	LOAD(double, CGRectGetMidX, (R))
+	LOAD(double, CGRectGetMidY, (R))
+	LOAD(double, CGRectGetMaxX, (R))
 	LOAD(bool, CGPointMakeWithDictionaryRepresentation, (void *, P *))
 	const R *infinite = (const R *)dlsym(cg, "CGRectInfinite");
 	const R *null = (const R *)dlsym(cg, "CGRectNull");
@@ -82,6 +85,10 @@ int main(void)
 	res("inset-too-far", CGRectIsNull(CGRectInset(r, 2, 0)));
 	res("integral", same(CGRectIntegral((R){0.5, 0.5, 1, 1}), 0, 0, 2, 2) &&
 	    CGRectIsNull(CGRectIntegral(*null)));
+
+	res("middle", CGRectGetMidX((R){10, 20, -4, 6}) == 8 && CGRectGetMidY((R){10, 20, -4, 6}) == 23);
+	res("middle-of-null", __builtin_isinf(CGRectGetMidX(*null)) && __builtin_isinf(CGRectGetMidY(*null)));
+	res("edges-of-null", __builtin_isinf(CGRectGetMinX(*null)) && __builtin_isinf(CGRectGetMaxX(*null)));
 
 	/* last: a missing key used to crash */
 	void *(*dictionaryCreate)(void *, const void **, const void **, long, const void *, const void *) =

@@ -1,0 +1,23 @@
+--- a/CoreGraphics/CGGeometry.m
++++ b/CoreGraphics/CGGeometry.m
+@@ -223,8 +223,8 @@
+ }
+ 
+ CGFloat CGRectGetMidX(CGRect rect) {
+-    return CGRectGetMinX(rect) +
+-           ((CGRectGetMaxX(rect) - CGRectGetMinX(rect)) / 2.f);
++    // both edges of CGRectNull are infinite: their difference is not a number
++    return (CGRectGetMinX(rect) + CGRectGetMaxX(rect)) * 0.5f;
+ }
+ 
+ CGFloat CGRectGetMinY(CGRect rect) {
+@@ -236,8 +236,7 @@
+ }
+ 
+ CGFloat CGRectGetMidY(CGRect rect) {
+-    return CGRectGetMinY(rect) +
+-           ((CGRectGetMaxY(rect) - CGRectGetMinY(rect)) / 2.f);
++    return (CGRectGetMinY(rect) + CGRectGetMaxY(rect)) * 0.5f;
+ }
+ 
+ CGFloat CGRectGetWidth(CGRect rect) {
