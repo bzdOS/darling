@@ -1,7 +1,8 @@
 /* kqchan-probe: what a knote backed by darlingserver reports when its source or its channel goes away.
  * Cases: a destroyed port gives one EV_EOF event (XNU knote_vanish); re-adding a knote with an event pending keeps the
  * event and the kqueue usable; re-adding a process knote keeps its subscription; a channel closed under a live server
- * neither fails kevent64 nor spins, and the port can be registered again.
+ * neither fails kevent64 nor spins, and the port can be registered again; re-adding a knote while its notification is on
+ * the way, and deleting knotes whose ports have just been sent to, lose no event and leave the server working.
  * With PROBE_SERVER_KILL set (guest-probe.sh passes it on): instead of the cases, a child waits for a reply that will
  * never come and the parent waits on a knote, then the probe asks for its server to be killed; both have to end by
  * themselves.
@@ -34,6 +35,7 @@ extern int shutdown(int, int);
 #define EVFILT_PROC (-5)
 #define EVFILT_MACHPORT (-8)
 #define EV_ADD 0x1
+#define EV_DELETE 0x2
 #define EV_VANISHED 0x200
 #define EV_ERROR 0x4000
 #define EV_EOF 0x8000
@@ -95,6 +97,17 @@ static int change(int kq, uint64_t ident, int filter, unsigned fflags, uint64_t 
 	kev.flags = EV_ADD;
 	kev.fflags = fflags;
 	kev.udata = udata;
+	return kevent64(kq, &kev, 1, NULL, 0, 0, &now);
+}
+
+static int forget(int kq, uint64_t ident, int filter)
+{
+	struct kev64 kev;
+	struct timespec now = { 0, 0 };
+	memset(&kev, 0, sizeof kev);
+	kev.ident = ident;
+	kev.filter = filter;
+	kev.flags = EV_DELETE;
 	return kevent64(kq, &kev, 1, NULL, 0, 0, &now);
 }
 
@@ -246,6 +259,50 @@ static int case_channel_closed(void)
 	return ok;
 }
 
+// races, not forced ones: many rounds of a request against a notification, and of a notification against the
+// teardown of its channel
+static int case_churn(void)
+{
+	struct kev64 out;
+	mp_t port = new_port();
+	int kq = kqueue();
+	int round, n = 0;
+
+	memset(&out, 0, sizeof out);
+	if (change(kq, port, EVFILT_MACHPORT, 0, 1) != 0)
+		return report("churn-add", 0, -1, &out);
+	for (round = 0; round < 500; round++) {
+		if (send_to(port) != 0 || change(kq, port, EVFILT_MACHPORT, 0, 1) != 0)
+			break;
+		n = wait_event(kq, &out, 3000);
+		if (n != 1 || (out.flags & (EV_ERROR | EV_EOF)))
+			break;
+		receive_from(port);
+	}
+	printf("PROBE case churn-rearm rounds=%d\n", round);
+	int ok = report("churn-rearm", round == 500, n, &out);
+	close(kq);
+	mach_port_mod_refs(mach_task_self_, port, 1 /* receive */, -1);
+
+	// deleting the knote closes its channel, while the server may be about to notify over it
+	kq = kqueue();
+	for (round = 0; round < 200; round++) {
+		port = new_port();
+		if (change(kq, port, EVFILT_MACHPORT, 0, 1) != 0 || send_to(port) != 0 || forget(kq, port, EVFILT_MACHPORT) != 0)
+			break;
+		mach_port_mod_refs(mach_task_self_, port, 1 /* receive */, -1);
+	}
+	printf("PROBE case churn-delete rounds=%d\n", round);
+	// the server must still be there and announce
+	port = new_port();
+	int added = change(kq, port, EVFILT_MACHPORT, 0, 2);
+	send_to(port);
+	n = wait_event(kq, &out, 3000);
+	ok &= report("churn-delete", round == 200 && added == 0 && n == 1 && out.udata == 2 && !(out.flags & EV_ERROR), n, &out);
+	close(kq);
+	return ok;
+}
+
 static int departure(void)
 {
 	struct kev64 out;
@@ -299,8 +356,10 @@ int main(void)
 	passed += case_add_process();
 	current = "channel";
 	passed += case_channel_closed();
+	current = "churn";
+	passed += case_churn();
 
-	printf("%s kqchan %d/5 cases\n", passed == 5 ? "PROBE-OK" : "PROBE-FAIL", passed);
+	printf("%s kqchan %d/6 cases\n", passed == 6 ? "PROBE-OK" : "PROBE-FAIL", passed);
 	fflush(stdout);
-	return passed == 5 ? 0 : 1;
+	return passed == 6 ? 0 : 1;
 }
