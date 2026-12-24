@@ -18,7 +18,7 @@ case ${WL_DEBUG:-} in 0*|[Nn][Oo]|[Oo][Ff][Ff]|[Ff][Aa][Ll][Ss][Ee]) WL_DEBUG= ;
 [ -n "$SRC" ] && [ -n "$BD" ] && [ -n "$OD" ] || fail "env not set"
 export PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
 # START_WINDOW_GATE
-# window gate probes: animation-delegate-probe display-mode-probe frame-pacing-probe tracking-area-probe wayland-event-wake-probe window-occlusion-probe appkit-window-notes-probe window-resize-animation-probe composite-only-probe window-query-quiet-probe window-size-limits-probe
+# window gate probes: animation-delegate-probe display-mode-probe frame-pacing-probe tracking-area-probe wayland-event-wake-probe window-occlusion-probe appkit-window-notes-probe window-resize-animation-probe composite-only-probe window-query-quiet-probe window-size-limits-probe field-editor-probe
 if [ "${1:-}" = "--gate" ]; then
 	GV=WINDOW-GATE-VERDICT
 	GUEST_PROBE="${WINDOW_GATE_GUEST_PROBE:-$SRC/build-freebsd/guest-probe.sh}"

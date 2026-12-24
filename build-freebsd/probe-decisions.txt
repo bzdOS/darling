@@ -43,6 +43,7 @@ tracking-area-probe script window-draw-probe.sh
 wayland-event-wake-probe script window-draw-probe.sh
 appkit-window-notes-probe script window-draw-probe.sh
 composite-only-probe script window-draw-probe.sh
+field-editor-probe script window-draw-probe.sh
 window-query-quiet-probe script window-draw-probe.sh
 window-resize-animation-probe script window-draw-probe.sh
 window-size-limits-probe script window-draw-probe.sh

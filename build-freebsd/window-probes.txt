@@ -10,3 +10,4 @@ window-resize-animation-probe 120
 composite-only-probe 120
 window-query-quiet-probe 120
 window-size-limits-probe 120
+field-editor-probe 120
