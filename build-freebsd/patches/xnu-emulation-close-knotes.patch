@@ -1,0 +1,54 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/close.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/close.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/close.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/close.c
+@@ -39,6 +39,13 @@ long sys_close_nocancel(int fd)
+ 	if (ret < 0)
+ 		return ret;
+ 
++	/* START_CLOSE_KNOTES */
++	// XNU drops the watches of a descriptor in the same step that frees its number. Here these are
++	// two steps, so the watches go first: a free number may already be open and watched by another
++	// thread, and removing by number would then take that watch.
++	kqueue_closed_fd(fd);
++	/* END_CLOSE_KNOTES */
++
+ 	if (kqueue_close(fd)) {
+ 		// this FD belongs to libkqueue and it will take care of closing it
+ 		return 0;
+@@ -47,8 +54,6 @@ long sys_close_nocancel(int fd)
+ 	ret = LINUX_SYSCALL1(__NR_close, fd);
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);
+-	else
+-		kqueue_closed_fd(fd);
+ 
+ 	return ret;
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/dup2.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/dup2.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/dup2.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/dup2.c
+@@ -32,6 +32,12 @@ long sys_dup2(int fd_from, int fd_to)
+ 		return guest_guard_violation(fd_to, GUEST_GUARD_EXC_CLOSE);
+ 	/* END_DUP2_GUEST_GUARD */
+ 
++	/* START_DUP2_KNOTES */
++	// dup2 closes what stands at the target: its watches go while the number is still its own
++	if (fd_to != fd_from && LINUX_SYSCALL(__NR_fcntl, fd_from, LINUX_F_GETFD) >= 0)
++		kqueue_closed_fd(fd_to);
++	/* END_DUP2_KNOTES */
++
+ 	#if defined(__NR_dup2)
+ 		ret = LINUX_SYSCALL2(__NR_dup2, fd_from, fd_to);
+ 	#else		
+@@ -47,10 +53,9 @@ long sys_dup2(int fd_from, int fd_to)
+ 	else
+ 	{
+ 		/* START_DUP2_CLOSES_TARGET */
+-		// what stood at the target is closed by this call: a knote of a descriptor ends with it
++		// what stood at the target is closed by this call, its guard with it
+ 		if (fd_to != fd_from) {
+ 			guest_guard_forget(fd_to);
+-			kqueue_closed_fd(fd_to);
+ 		}
+ 		/* END_DUP2_CLOSES_TARGET */
+ 		kqueue_dup(fd_from, fd_to);
