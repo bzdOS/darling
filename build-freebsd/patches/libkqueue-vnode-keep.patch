@@ -1,0 +1,245 @@
+diff --git a/src/linux/vnode.c b/src/linux/vnode.c
+index 9cf9c53..5fa26be 100644
+--- a/src/linux/vnode.c
++++ b/src/linux/vnode.c
+@@ -45,7 +45,7 @@ inotify_mask_dump(uint32_t mask)
+ }
+ 
+ static char *
+-inotify_event_dump(struct inotify_event *evt)
++inotify_event_dump(const struct inotify_event *evt)
+ {
+     static __thread char buf[1024];
+ 
+@@ -59,50 +59,45 @@ inotify_event_dump(struct inotify_event *evt)
+ #endif /* !NDEBUG */
+ 
+ 
+-/* TODO: USE this to get events with name field */
+-int
+-get_one_event(struct inotify_event *dst, int inofd)
++/* START_VNODE_READ */
++// one read takes as many records as fit: all of them have to be looked at
++static ssize_t
++read_events(int inofd, char *buf, size_t len)
+ {
+     ssize_t n;
+ 
+-    dbg_puts("reading one inotify event");
+-    for (;;) {
+-        n = read(inofd, dst, sizeof(*dst) + 255 + 1);
+-        if (n < 0) {
+-            if (errno == EINTR)
+-                continue;
+-            dbg_perror("read");
+-            return (-1);
+-        } else {
+-            break;
+-        }
+-    }
+-    dbg_printf("read(2) from inotify wd: %ld bytes", (long) n);
++    do {
++        n = read(inofd, buf, len);
++    } while (n < 0 && errno == EINTR);
++    if (n < 0)
++        dbg_perror("read");
++    dbg_printf("read(2) from inotify: %ld bytes", (long) n);
+ 
+-    return (0);
++    return (n);
+ }
++/* END_VNODE_READ */
+ 
+ /* START_VNODE_MASK */
+ /* Convert the fflags to the inotify mask */
+ static uint32_t
+ watch_mask(const struct knote *kn)
+ {
+-    uint32_t mask;
++    uint32_t mask = 0;
+ 
+-    mask = IN_CLOSE;
+     if (kn->kev.fflags & NOTE_DELETE)
+         mask |= IN_ATTRIB | IN_DELETE_SELF;
+-    if (kn->kev.fflags & NOTE_WRITE)      
+-        mask |= IN_MODIFY | IN_ATTRIB;
+-    if (kn->kev.fflags & NOTE_EXTEND)
++    if (kn->kev.fflags & (NOTE_WRITE | NOTE_EXTEND))
+         mask |= IN_MODIFY | IN_ATTRIB;
+-    if ((kn->kev.fflags & NOTE_ATTRIB) || 
+-            (kn->kev.fflags & NOTE_LINK))
++    // a directory is written when its entries change
++    if (kn->kev.fflags & (NOTE_WRITE | NOTE_LINK))
++        mask |= IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO;
++    if (kn->kev.fflags & (NOTE_ATTRIB | NOTE_LINK))
+         mask |= IN_ATTRIB;
+     if (kn->kev.fflags & NOTE_RENAME)
+         mask |= IN_MOVE_SELF;
+-    if (kn->kev.flags & EV_ONESHOT)
+-        mask |= IN_ONESHOT;
++    // a watch cannot be empty: a knote of notes without a counterpart (NOTE_REVOKE, NOTE_FUNLOCK) stays silent
++    if (mask == 0)
++        mask = IN_MOVE_SELF;
+ 
+     return (mask);
+ }
+@@ -184,7 +179,7 @@ delete_watch(struct filter *filt, struct knote *kn)
+ 
+     if (ifd < 0)
+         return (0);
+-    if (epoll_ctl(filter_epfd(filt), EPOLL_CTL_DEL, ifd, NULL) < 0) {
++    if (!(kn->kev.flags & EV_DISABLE) && epoll_ctl(filter_epfd(filt), EPOLL_CTL_DEL, ifd, NULL) < 0) {
+         dbg_perror("epoll_ctl(2)");
+         return (-1);
+     }
+@@ -197,67 +192,66 @@ delete_watch(struct filter *filt, struct knote *kn)
+ int
+ evfilt_vnode_copyout(struct kevent64_s *dst, struct knote *src, void *ptr UNUSED)
+ {
+-    struct inotify_event* evt = (struct inotify_event*) __builtin_alloca(sizeof(struct inotify_event) + 255 + 1);
++    char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
++    const struct inotify_event *evt;
++    uint32_t mask = 0;
+     struct stat sb;
++    ssize_t n, off;
+ 
+-    if (get_one_event(evt, src->kdata.kn_inotifyfd) < 0)
++    n = read_events(src->kdata.kn_inotifyfd, buf, sizeof(buf));
++    if (n < 0)
+         return (-1);
+ 
+-    dbg_printf("inotify event: %s", inotify_event_dump(evt));
+-    if (evt->mask & IN_IGNORED) {
+-        /* TODO: possibly return error when fs is unmounted */
+-        dst->filter = EVFILT_DROP;
+-        return (0);
+-    }
+-
+-    /* Check if the watched file has been closed, and 
+-       XXX-this may not exactly match the kevent() behavior if multiple file de
+-scriptors reference the same file.
+-    */
+-    if (evt->mask & IN_CLOSE_WRITE || evt->mask & IN_CLOSE_NOWRITE) {
+-        src->kn_flags |= EV_ONESHOT; /* KLUDGE: causes the knote to be deleted */
+-        dst->filter = EVFILT_DROP_POSTPROCESS; /* KLUDGE: causes the event to be discarded */
+-        return (0);
++    /* START_VNODE_EVENTS */
++    for (off = 0; off < n; off += sizeof(*evt) + evt->len) {
++        evt = (const struct inotify_event *) &buf[off];
++        dbg_printf("inotify event: %s", inotify_event_dump(evt));
++        // a record with a name is about an entry of a watched directory: only a change of the entries writes it
++        if (evt->len > 0 && !(evt->mask & (IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO)))
++            continue;
++        mask |= evt->mask;
+     }
++    /* END_VNODE_EVENTS */
+ 
+     kevent_int_to_64(&src->kev, dst);
+     dst->data = 0;
+ 
++    /* START_VNODE_NOTES */
++    // As XNU does, only what happened is reported, and the knote stays: neither NOTE_DELETE nor a close of
++    // some descriptor of the file ends it (close of the watched descriptor does, in kqueue_closed_fd)
++    dst->fflags = 0;
++
+     /* No error checking because fstat(2) should rarely fail */
+     //FIXME: EINTR
+-    if ((evt->mask & IN_ATTRIB || evt->mask & IN_MODIFY) 
++    if ((mask & (IN_ATTRIB | IN_MODIFY | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO))
+         && fstat(src->kev.ident, &sb) == 0) {
+-        if (sb.st_nlink == 0 && src->kev.fflags & NOTE_DELETE) 
++        if (sb.st_nlink == 0)
+             dst->fflags |= NOTE_DELETE;
+-        if (sb.st_nlink != src->data.vnode.nlink && src->kev.fflags & NOTE_LINK) 
++        if (sb.st_nlink != src->data.vnode.nlink)
+             dst->fflags |= NOTE_LINK;
+ #if HAVE_NOTE_TRUNCATE
+-        if (sb.st_nsize == 0 && src->kev.fflags & NOTE_TRUNCATE) 
++        if (sb.st_nsize == 0)
+             dst->fflags |= NOTE_TRUNCATE;
+ #endif
+-        if (sb.st_size > src->data.vnode.size && src->kev.fflags & NOTE_WRITE) 
++        if (S_ISREG(sb.st_mode) && sb.st_size > src->data.vnode.size)
+             dst->fflags |= NOTE_EXTEND;
+-       src->data.vnode.nlink = sb.st_nlink;
+-       src->data.vnode.size = sb.st_size;
++        src->data.vnode.nlink = sb.st_nlink;
++        src->data.vnode.size = sb.st_size;
+     }
+ 
+-    if (evt->mask & IN_MODIFY && src->kev.fflags & NOTE_WRITE) 
++    if (mask & (IN_MODIFY | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO))
+         dst->fflags |= NOTE_WRITE;
+-    if (evt->mask & IN_ATTRIB && src->kev.fflags & NOTE_ATTRIB) 
++    if (mask & IN_ATTRIB)
+         dst->fflags |= NOTE_ATTRIB;
+-    if (evt->mask & IN_MOVE_SELF && src->kev.fflags & NOTE_RENAME) 
++    if (mask & IN_MOVE_SELF)
+         dst->fflags |= NOTE_RENAME;
+-    if (evt->mask & IN_DELETE_SELF && src->kev.fflags & NOTE_DELETE) 
++    if (mask & IN_DELETE_SELF)
+         dst->fflags |= NOTE_DELETE;
+ 
+-    if (evt->mask & IN_MODIFY && src->kev.fflags & NOTE_WRITE) 
+-        dst->fflags |= NOTE_WRITE;
+-    if (evt->mask & IN_ATTRIB && src->kev.fflags & NOTE_ATTRIB) 
+-        dst->fflags |= NOTE_ATTRIB;
+-    if (evt->mask & IN_MOVE_SELF && src->kev.fflags & NOTE_RENAME) 
+-        dst->fflags |= NOTE_RENAME;
+-    if (evt->mask & IN_DELETE_SELF && src->kev.fflags & NOTE_DELETE) 
+-        dst->fflags |= NOTE_DELETE;
++    dst->fflags &= src->kev.fflags;
++    if (dst->fflags == 0)
++        dst->filter = EVFILT_DROP;
++    /* END_VNODE_NOTES */
+ 
+     return (0);
+ }
+@@ -289,8 +283,6 @@ evfilt_vnode_knote_modify(struct filter *filt, struct knote *kn,
+     if (old == kev->fflags)
+         return (0);
+     kn->kev.fflags = kev->fflags;
+-    if (kn->kev.flags & EV_DISABLE)
+-        return (0);
+     if (change_watch(filt, kn) < 0) {
+         kn->kev.fflags = old;
+         return (-1);
+@@ -309,16 +301,34 @@ int
+ evfilt_vnode_knote_enable(struct filter *filt, struct knote *kn)
+ {
+     /* START_VNODE_ENABLE */
+-    if (kn->kdata.kn_inotifyfd >= 0)
+-        return (0);
+-    return add_watch(filt, kn);
++    struct epoll_event ev;
++
++    if (kn->kdata.kn_inotifyfd < 0)
++        return add_watch(filt, kn);
++    memset(&ev, 0, sizeof(ev));
++    ev.events = EPOLLIN;
++    ev.data.ptr = kn;
++    if (epoll_ctl(filter_epfd(filt), EPOLL_CTL_ADD, kn->kdata.kn_inotifyfd, &ev) < 0 && errno != EEXIST) {
++        dbg_perror("epoll_ctl(2)");
++        return (-1);
++    }
++    return (0);
+     /* END_VNODE_ENABLE */
+ }
+ 
+ int
+ evfilt_vnode_knote_disable(struct filter *filt, struct knote *kn)
+ {
+-    return delete_watch(filt, kn);
++    /* START_VNODE_DISABLE */
++    // the watch stays: what happens while the knote is disabled is reported when it is enabled again
++    if (kn->kdata.kn_inotifyfd < 0)
++        return (0);
++    if (epoll_ctl(filter_epfd(filt), EPOLL_CTL_DEL, kn->kdata.kn_inotifyfd, NULL) < 0) {
++        dbg_perror("epoll_ctl(2)");
++        return (-1);
++    }
++    return (0);
++    /* END_VNODE_DISABLE */
+ }
+ 
+ const struct filter evfilt_vnode = {
