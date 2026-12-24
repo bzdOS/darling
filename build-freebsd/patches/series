@@ -907,3 +907,5 @@ darlingserver darlingserver-mldr-path-length.patch
 xnu xnu-emulation-root-prefix.patch
 # the limits of the size of a window reach the compositor
 cocotron cocotron-appkit-window-size-limits.patch
+# xnu-emulation-stop-blocks-signals.patch: a thread stopped by thread_suspend ran the signal handlers of the application, and could not be stopped again from inside them. Checked by stopped-thread-signal-probe and interrupt-left-altstack-probe.
+xnu xnu-emulation-stop-blocks-signals.patch

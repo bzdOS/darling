@@ -92,6 +92,7 @@ stub-verbose-probe 60
 kqueue-last-close-probe 60
 kqueue-changes-probe 60
 thread-suspend-wait-probe 120
+stopped-thread-signal-probe 90
 thread-state-running-probe 60
 thread-state-in-call-probe 60
 guest-handler-return-probe 90
@@ -105,4 +106,5 @@ tz-probe 60
 libinfo-probe 60
 host-call-cost-probe 60
 thread-stacks-probe 120 full
+interrupt-left-altstack-probe 120 full
 guest-workqueue-nothread-probe 120 full

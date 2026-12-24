@@ -1,0 +1,15 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -600,7 +600,10 @@
+ // START_SIGEXC_RT_SIGNAL_MASK
+ 	// signals 65/66 do not fit the 8-byte mask (a shift by 64/65 is undefined: it set bits 0/1 = SIGHUP/SIGINT);
+ 	// the host blocks the signal being handled by itself and mldr adds 65/66 natively (sigaction_translate.c, step 57)
+-	sa.sa_mask = 0;
++	// A thread which is stopped, or works for the server, runs no handler of the application: XNU delivers the signal once
++	// the thread goes on. A handler on top of this one would run with 65/66 blocked: a thread_suspend from there on
++	// waits for a stop which never comes, and a siglongjmp out of it leaves them blocked for good
++	sa.sa_mask = 0x7fffffff;
+ 	if (SIGNAL_SIGEXC_SUSPEND >= 1 && SIGNAL_SIGEXC_SUSPEND <= 64)
+ 		sa.sa_mask |= (1ull << (SIGNAL_SIGEXC_SUSPEND-1));
+ 	if (signum >= 1 && signum <= 64)
