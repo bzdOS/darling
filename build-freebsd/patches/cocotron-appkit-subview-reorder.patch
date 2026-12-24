@@ -1,0 +1,22 @@
+diff --git a/AppKit/NSView.m b/AppKit/NSView.m
+index d5b4ff8..ef3a225 100644
+--- a/AppKit/NSView.m
++++ b/AppKit/NSView.m
+@@ -1366,9 +1379,14 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+ 
+     // a handler may remove the view again
+     [[view retain] autorelease];
+-    if (!added)
+-        [_subviews removeObjectIdenticalTo: view];
+-    else {
++    if (!added) {
++        // the index counts the slots with the view still in its old one
++        NSUInteger old = [_subviews indexOfObjectIdenticalTo: view];
++
++        [_subviews removeObjectAtIndex: old];
++        if (index != NSNotFound && old < (NSUInteger) index)
++            index--;
++    } else {
+         [view removeFromSuperview];
+ 
+         wasHidden = [view isHiddenOrHasHiddenAncestor];
