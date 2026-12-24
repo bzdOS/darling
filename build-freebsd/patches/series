@@ -625,3 +625,6 @@ xnu xnu-suspend-restart.patch
 # xnu-guest-altstack-nested.patch: the room on the application's alternate stack was checked for the first handler
 # only; for a nested one the library's frames were copied below the interrupted handler unchecked.
 xnu xnu-guest-altstack-nested.patch
+# The signal the emulation owes its own thread goes by tgkill alone; a kill(2)
+# retry could only repeat the same refusal.
+xnu xnu-emulation-signal-own-thread-only.patch

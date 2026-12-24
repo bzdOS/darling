@@ -1,0 +1,14 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/kill.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/kill.c
+index 91f94bd..00869dc 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/kill.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/kill.c
+@@ -51,8 +51,6 @@ void linux_signal_own_thread(int linux_signum)
+ 	int pid = LINUX_SYSCALL0(__NR_getpid);
+ 	int tid = LINUX_SYSCALL0(__NR_gettid);
+ 
+-	// a host that routes no thread-directed send still gets this process alone
+-	if (LINUX_SYSCALL(__NR_tgkill, pid, tid, linux_signum) < 0)
+-		LINUX_SYSCALL(__NR_kill, pid, linux_signum);
++	LINUX_SYSCALL(__NR_tgkill, pid, tid, linux_signum);
+ }
+ // END_SIGNAL_OWN_THREAD
