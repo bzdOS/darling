@@ -886,3 +886,5 @@ xnu xnu-emulation-setexec-commit.patch
 xnu xnu-emulation-cpu-identity.patch
 # darlingserver-send-timeout-trace.patch: diagnostic only, with DSERVER_DIAG_RING names the port a send gave up on (receiver, queue count and limit, port sets watching it) and the destination port of every message.
 darlingserver darlingserver-send-timeout-trace.patch
+# the stop of PT_ATTACHEXC is resumed past only when the target was stopped before the attach
+darlingserver darlingserver-attach-resume-only-stopped.patch

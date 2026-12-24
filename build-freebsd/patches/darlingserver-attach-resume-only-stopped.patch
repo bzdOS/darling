@@ -1,0 +1,76 @@
+diff --git a/duct-tape/include/darlingserver/duct-tape.h b/duct-tape/include/darlingserver/duct-tape.h
+index 7fb6f81..00b08e4 100644
+--- a/duct-tape/include/darlingserver/duct-tape.h
++++ b/duct-tape/include/darlingserver/duct-tape.h
+@@ -103,6 +103,7 @@ void dtape_task_dying(dtape_task_t* task);
+ void dtape_task_set_dyld_info(dtape_task_t* task, uint64_t address, uint64_t length);
+ void dtape_task_set_sigexc_enabled(dtape_task_t* task, bool enabled);
+ bool dtape_task_try_resume(dtape_task_t* task);
++bool dtape_task_is_stopped(dtape_task_t* task);
+ 
+ /**
+  * Invoked when a timer armed by an earlier call to the timer_arm hook expires.
+diff --git a/duct-tape/src/task.c b/duct-tape/src/task.c
+index 71e0474..cf9cba0 100644
+--- a/duct-tape/src/task.c
++++ b/duct-tape/src/task.c
+@@ -210,6 +210,10 @@ void dtape_task_set_sigexc_enabled(dtape_task_t* task, bool enabled) {
+ 	task->has_sigexc = enabled;
+ };
+ 
++bool dtape_task_is_stopped(dtape_task_t* task) {
++	return task->xnu_task.user_stop_count > 0;
++};
++
+ bool dtape_task_try_resume(dtape_task_t* task) {
+ 	if (task->xnu_task.user_stop_count) {
+ 		dtape_log_debug("sigexc target task is stopped (%d), resuming", task->xnu_task.user_stop_count);
+diff --git a/internal-include/darlingserver/process.hpp b/internal-include/darlingserver/process.hpp
+index ea5a8ef..00c56ac 100644
+--- a/internal-include/darlingserver/process.hpp
++++ b/internal-include/darlingserver/process.hpp
+@@ -125,6 +125,7 @@ namespace DarlingServer {
+ 		dtape_task_t* _dtapeTask;
+ 		std::weak_ptr<Process> _parentProcess;
+ 		bool _startSuspended = false;
++		std::atomic<bool> _stoppedAtAttach{false};
+ 		bool _pendingReplacement = false;
+ 		std::unordered_map<uintptr_t, std::shared_ptr<Kqchan>> _kqchannels;
+ 		std::unordered_map<uintptr_t, std::weak_ptr<Kqchan::Process>> _listeningKqchannels;
+@@ -208,6 +209,11 @@ namespace DarlingServer {
+ 		bool startSuspended() const;
+ 		void setStartSuspended(bool startSuspended);
+ 
++		/* START_ATTACH_RESUME */
++		void noteStoppedAtAttach(bool stopped) { _stoppedAtAttach = stopped; };
++		bool takeStoppedAtAttach() { return _stoppedAtAttach.exchange(false); };
++		/* END_ATTACH_RESUME */
++
+ 		bool readMemory(uintptr_t remoteAddress, void* localBuffer, size_t length, int* errorCode = nullptr) const;
+ 		bool writeMemory(uintptr_t remoteAddress, const void* localBuffer, size_t length, int* errorCode = nullptr) const;
+ 
+diff --git a/src/call.cpp b/src/call.cpp
+index ed814c4..6e706c2 100644
+--- a/src/call.cpp
++++ b/src/call.cpp
+@@ -1143,6 +1143,8 @@ void DarlingServer::Call::SetTracer::processCall() {
+ 			// PT_ATTACHEXC names its target and sends it a stop right after this call: as in XNU, the target
+ 			// takes signals as exceptions before that stop can reach it. PT_TRACE_ME names no target.
+ 			else if (_body.target != 0 && tracerProcess) {
++				// a target stopped by now was stopped before the attach; a later stop is the debugger's own
++				targetProcess->noteStoppedAtAttach(dtape_task_is_stopped(targetProcess->_dtapeTask));
+ 				dtape_task_set_sigexc_enabled(targetProcess->_dtapeTask, true);
+ 			}
+ 			/* END_TRACER_ATTACH_SIGEXC */
+@@ -1191,7 +1193,10 @@ void DarlingServer::Call::PtraceSigexc::processCall() {
+ 
+ 		if (code == 0) {
+ 			dtape_task_set_sigexc_enabled(process->_dtapeTask, _body.enabled);
+-			dtape_task_try_resume(process->_dtapeTask);
++			// The stop of the attach is already on its way: the debugger may have suspended the task on that report
++			if (!_body.enabled || process->takeStoppedAtAttach()) {
++				dtape_task_try_resume(process->_dtapeTask);
++			}
+ 		}
+ 		/* END_PTRACE_DETACH */
+ 	} else {
