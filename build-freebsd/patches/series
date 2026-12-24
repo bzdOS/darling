@@ -1012,3 +1012,6 @@ darlingserver darlingserver-thread-cancel.patch
 # xnu-emulation-thread-cancel.patch: a cancellation point lasts until its function returns, and a cancel ends the sleep in
 # it. Goes with darlingserver-thread-cancel.patch. Checked by thread-cancel-probe.
 xnu xnu-emulation-thread-cancel.patch
+# xnu-emulation-psynch-errors.patch: an error of the nine psynch calls reaches errno, the bits of a condition wait
+# included. Goes with darlingserver-psynch-errors.patch. Checked by psynch-timeout-probe.
+xnu xnu-emulation-psynch-errors.patch
