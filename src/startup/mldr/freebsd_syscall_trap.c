@@ -2155,8 +2155,24 @@ dispatch_macos_bsd_syscall_once(unsigned int macos_nr,
         return freebsd_raw_syscall(SYS_select, a1, a2, a3, a4, a5, 0);
 
     /* ── time ───────────────────────────────────────────────────────── */
-    case MACOS_SYS_gettimeofday:
-        return freebsd_raw_syscall(SYS_gettimeofday, a1, a2, 0, 0, 0, 0);
+    case MACOS_SYS_gettimeofday: {
+        /* The third argument takes the monotonic time that goes with the date,
+         * in the nanoseconds mach_absolute_time() counts here. A two-argument
+         * caller leaves anything in it, which XNU's copyout answers with
+         * EFAULT. The host writes a zeroed timezone through its second
+         * argument, so it is asked to write there first and fails the same way. */
+        long r = freebsd_raw_syscall(SYS_gettimeofday, a1, a2 != 0 ? a2 : a3, 0, 0, 0, 0);
+
+        if (r == 0 && a2 != 0 && a3 != 0)
+            r = freebsd_raw_syscall(SYS_gettimeofday, 0, a3, 0, 0, 0, 0);
+        if (r == 0 && a3 != 0) {
+            struct timespec ts;
+
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            *(uint64_t *)a3 = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+        }
+        return r;
+    }
 
     /* ── sysctl ─────────────────────────────────────────────────────── */
     case MACOS_SYS_sysctl:
