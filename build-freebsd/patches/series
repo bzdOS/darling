@@ -767,3 +767,5 @@ libkqueue libkqueue-close-ends-queue.patch
 # libkqueue-listen-registry-remove.patch: SO_ACCEPTCONN comes from the kernel; the list of listening sockets and its
 # heap overflow are gone. Goes with xnu-listen-registry-remove.patch.
 libkqueue libkqueue-listen-registry-remove.patch
+# xnu-listen-registry-remove.patch: the hook of the list of listening sockets, removed from listen().
+xnu xnu-listen-registry-remove.patch
