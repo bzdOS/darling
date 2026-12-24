@@ -5,8 +5,12 @@
  * and the absent ones are printed above it). */
 #include <dlfcn.h>
 #include <stdint.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 struct regs { uint64_t rax, rdx, xmm0, xmm1; };
 
@@ -153,11 +157,49 @@ static void functions(void)
     }
 }
 
+struct triple { long a, b, c; };
+static void *taker;
+
+static struct triple answer(void *self, void *cmd)
+{
+    (void)self, (void)cmd;
+    return (struct triple){1, 2, 3};
+}
+
+static void *pass_on(void *self, void *cmd, void *asked)
+{
+    (void)self, (void)cmd, (void)asked;
+    return taker;
+}
+
+static void refuse(void *self, void *cmd, void *asked)
+{
+    (void)self, (void)cmd, (void)asked;
+    _exit(42);
+}
+
+/* an instance of a new NSObject subclass that has this one method */
+static void *object_with(void *objc, const char *name, const char *selector, void *method, const char *types)
+{
+    void *(*get_class)(const char *) = (void *(*)(const char *))dlsym(objc, "objc_getClass");
+    void *(*sel_of)(const char *) = (void *(*)(const char *))dlsym(objc, "sel_registerName");
+    void *(*send)(void *, void *) = (void *(*)(void *, void *))dlsym(objc, "objc_msgSend");
+    void *(*subclass)(void *, const char *, unsigned long) =
+        (void *(*)(void *, const char *, unsigned long))dlsym(objc, "objc_allocateClassPair");
+    unsigned char (*add)(void *, void *, void *, const char *) =
+        (unsigned char (*)(void *, void *, void *, const char *))dlsym(objc, "class_addMethod");
+    void (*enter)(void *) = (void (*)(void *))dlsym(objc, "objc_registerClassPair");
+    void *cls = subclass(get_class("NSObject"), name, 0);
+    add(cls, sel_of(selector), method, types);
+    enter(cls);
+    return send(send(cls, sel_of("alloc")), sel_of("init"));
+}
+
 /* a struct returning message the receiver does not implement goes to the forward handler of FoundationExtras */
 static void messages(void)
 {
     static const struct { const char *sel; unsigned size; } sent[] = {
-        {"frame", 32}, {"visibleFrame", 32}, {"operatingSystemVersion", 24}, {"stubReturnProbeUnlisted", 16},
+        {"frame", 32}, {"visibleFrame", 32}, {"operatingSystemVersion", 24},
     };
     void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOW);
     void *fx = dlopen("/usr/lib/FoundationExtras.dylib", RTLD_NOW);
@@ -179,6 +221,43 @@ static void messages(void)
         void *rax = send_stret(buf, obj, sel_of(sent[i].sel));
         check_buffer(sent[i].sel, "NSObject message", buf, sent[i].size, rax);
     }
+
+    /* a forwarding target takes a struct returning message too */
+    static const struct triple want = {1, 2, 3};
+    unsigned char buf[192];
+    char seen[96];
+    taker = object_with(objc, "StubReturnProbeTaker", "stubReturnProbeForwarded", (void *)answer, "{?=qqq}@:");
+    void *passer = object_with(objc, "StubReturnProbePasser", "forwardingTargetForSelector:", (void *)pass_on, "@@::");
+    memset(buf, 0xAA, sizeof buf);
+    fflush(stdout);
+    void *rax = send_stret(buf, passer, sel_of("stubReturnProbeForwarded"));
+    int same = !memcmp(buf, &want, sizeof want);
+    snprintf(seen, sizeof seen, "answer %s, next=%02x, rax %s", same ? "of the target" : "not the target's",
+             buf[sizeof want], rax == buf ? "is the buffer" : "is not the buffer");
+    verdict("stubReturnProbeForwarded", "NSObject message", same && buf[sizeof want] == 0xAA && rax == buf, seen);
+
+    /* where nothing says how long the result is, none of it is written and the receiver is asked to refuse */
+    void *refuser = object_with(objc, "StubReturnProbeRefuser", "doesNotRecognizeSelector:", (void *)refuse, "v@::");
+    unsigned char *shared = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+    int status = 0, written = 0;
+    if (shared == MAP_FAILED) {
+        verdict("stubReturnProbeUnlisted", "NSObject message", 0, "no shared page");
+        return;
+    }
+    memset(shared, 0xAA, 4096);
+    fflush(stdout);
+    pid_t child = fork();
+    if (!child) {
+        send_stret(shared, refuser, sel_of("stubReturnProbeUnlisted"));
+        _exit(0);
+    }
+    int ended = child > 0 && waitpid(child, &status, 0) == child;
+    for (i = 0; i < 4096; i++)
+        written += shared[i] != 0xAA;
+    snprintf(seen, sizeof seen, "status=%x, bytes written=%d", status, written);
+    verdict("stubReturnProbeUnlisted", "NSObject message",
+            ended && WIFEXITED(status) && WEXITSTATUS(status) == 42 && !written, seen);
+    munmap(shared, 4096);
 }
 
 int main(void)

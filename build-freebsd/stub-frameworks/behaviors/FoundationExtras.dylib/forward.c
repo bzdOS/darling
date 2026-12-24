@@ -15,9 +15,11 @@
  *      stderr, so the list of missing API is read from a run's log. With OBJC_FWD_FATAL=1 in the
  *      environment it calls doesNotRecognizeSelector: instead (the stock behaviour).
  * forwardInvocation: is not run (no NSInvocation here); a class that relies on it gets the nil answer, as
- * it got garbage before. The struct-return handler (objc_msgSend_stret) zero fills the caller's buffer and hands it
- * back (RAX = RDI): the size comes from the selector table below, and an unlisted selector gets its first 16 bytes
- * zeroed (every C struct returned through memory is longer) and says so in the miss line.
+ * it got garbage before. The struct-return handler (objc_msgSend_stret) re-sends to a forwarding target in the same
+ * way. Without one it zero fills the caller's buffer and hands it back (RAX = RDI), the size coming from the selector
+ * table below. For an unlisted selector nothing in the call says how long the buffer is (a C++ value with a destructor
+ * comes back through memory even at one byte), so nothing is written: the miss line names the selector and the
+ * receiver gets doesNotRecognizeSelector:, which is how the stock runtime ends such a message.
  * It is installed from a constructor, after CoreFoundation's own initialiser (this image depends on it),
  * with objc_setForwardHandler. */
 #include "../objc-proto.h"
@@ -32,48 +34,56 @@ extern int snprintf(char *, unsigned long, const char *, ...);
 extern long write(int, const void *, unsigned long);
 extern unsigned long strlen(const char *);
 extern int strcmp(const char *, const char *);
+extern void abort(void) __attribute__((noreturn));
 
 extern char ext_fwd_handler[] __asm__("_ext_fwd_handler");
 extern char ext_fwd_handler_stret[] __asm__("_ext_fwd_handler_stret");
+
+/* around a call into C the argument registers are kept in 192 bytes under the frame pointer */
+#define FWD_SAVE \
+    "    pushq %rbp\n" \
+    "    movq %rsp, %rbp\n" \
+    "    subq $192, %rsp\n" \
+    "    movq %rdi, 128(%rsp)\n" \
+    "    movq %rsi, 136(%rsp)\n" \
+    "    movq %rdx, 144(%rsp)\n" \
+    "    movq %rcx, 152(%rsp)\n" \
+    "    movq %r8, 160(%rsp)\n" \
+    "    movq %r9, 168(%rsp)\n" \
+    "    movq %rax, 176(%rsp)\n" \
+    "    movdqu %xmm0, 0(%rsp)\n" \
+    "    movdqu %xmm1, 16(%rsp)\n" \
+    "    movdqu %xmm2, 32(%rsp)\n" \
+    "    movdqu %xmm3, 48(%rsp)\n" \
+    "    movdqu %xmm4, 64(%rsp)\n" \
+    "    movdqu %xmm5, 80(%rsp)\n" \
+    "    movdqu %xmm6, 96(%rsp)\n" \
+    "    movdqu %xmm7, 112(%rsp)\n"
+
+#define FWD_RESTORE \
+    "    movq 128(%rsp), %rdi\n" \
+    "    movq 136(%rsp), %rsi\n" \
+    "    movq 144(%rsp), %rdx\n" \
+    "    movq 152(%rsp), %rcx\n" \
+    "    movq 160(%rsp), %r8\n" \
+    "    movq 168(%rsp), %r9\n" \
+    "    movdqu 0(%rsp), %xmm0\n" \
+    "    movdqu 16(%rsp), %xmm1\n" \
+    "    movdqu 32(%rsp), %xmm2\n" \
+    "    movdqu 48(%rsp), %xmm3\n" \
+    "    movdqu 64(%rsp), %xmm4\n" \
+    "    movdqu 80(%rsp), %xmm5\n" \
+    "    movdqu 96(%rsp), %xmm6\n" \
+    "    movdqu 112(%rsp), %xmm7\n"
 
 __asm__(
     ".text\n"
     ".p2align 4\n"
     "_ext_fwd_handler:\n"
-    "    pushq %rbp\n"
-    "    movq %rsp, %rbp\n"
-    "    subq $192, %rsp\n"
-    "    movq %rdi, 128(%rsp)\n"
-    "    movq %rsi, 136(%rsp)\n"
-    "    movq %rdx, 144(%rsp)\n"
-    "    movq %rcx, 152(%rsp)\n"
-    "    movq %r8, 160(%rsp)\n"
-    "    movq %r9, 168(%rsp)\n"
-    "    movq %rax, 176(%rsp)\n"
-    "    movdqu %xmm0, 0(%rsp)\n"
-    "    movdqu %xmm1, 16(%rsp)\n"
-    "    movdqu %xmm2, 32(%rsp)\n"
-    "    movdqu %xmm3, 48(%rsp)\n"
-    "    movdqu %xmm4, 64(%rsp)\n"
-    "    movdqu %xmm5, 80(%rsp)\n"
-    "    movdqu %xmm6, 96(%rsp)\n"
-    "    movdqu %xmm7, 112(%rsp)\n"
+    FWD_SAVE
     "    call _ext_fwd_resolve\n"
     "    movq %rax, %r11\n"
-    "    movq 128(%rsp), %rdi\n"
-    "    movq 136(%rsp), %rsi\n"
-    "    movq 144(%rsp), %rdx\n"
-    "    movq 152(%rsp), %rcx\n"
-    "    movq 160(%rsp), %r8\n"
-    "    movq 168(%rsp), %r9\n"
-    "    movdqu 0(%rsp), %xmm0\n"
-    "    movdqu 16(%rsp), %xmm1\n"
-    "    movdqu 32(%rsp), %xmm2\n"
-    "    movdqu 48(%rsp), %xmm3\n"
-    "    movdqu 64(%rsp), %xmm4\n"
-    "    movdqu 80(%rsp), %xmm5\n"
-    "    movdqu 96(%rsp), %xmm6\n"
-    "    movdqu 112(%rsp), %xmm7\n"
+    FWD_RESTORE
     "    testq %r11, %r11\n"
     "    jz 1f\n"
     "    movq 176(%rsp), %rax\n"
@@ -88,12 +98,17 @@ __asm__(
     "    ret\n"
     ".p2align 4\n"
     "_ext_fwd_handler_stret:\n"
-    "    pushq %rbp\n"
-    "    movq %rsp, %rbp\n"
-    "    subq $16, %rsp\n"
-    "    movq %rdi, 0(%rsp)\n"
+    FWD_SAVE
     "    call _ext_fwd_zero_stret\n"      /* (buffer, self, sel) are already in rdi, rsi, rdx */
-    "    movq 0(%rsp), %rax\n"
+    "    movq %rax, %r11\n"
+    FWD_RESTORE
+    "    testq %r11, %r11\n"
+    "    jz 1f\n"
+    "    movq 176(%rsp), %rax\n"
+    "    movq %r11, %rsi\n"
+    "    leave\n"
+    "    jmp _objc_msgSend_stret\n"
+    "1:  movq %rdi, %rax\n"
     "    leave\n"
     "    ret\n");
 
@@ -154,30 +169,49 @@ static void report_miss(id self, Class cls, SEL sel, const char *note)
     }
 }
 
-__attribute__((visibility("hidden"), used)) void ext_fwd_zero_stret(void *out, id self, SEL sel)
+/* START_FORWARD_ANSWER */
+static id forwarding_target(id self, SEL sel)
+{
+    SEL fts = sel_registerName("forwardingTargetForSelector:");
+    if (class_respondsToSelector(object_getClass(self), fts)) {
+        id t = objc_msgSend(self, fts, sel);
+        if (t != self)
+            return t;
+    }
+    return 0;
+}
+
+/* returns who takes the message instead, or zero fills the result when nobody does */
+__attribute__((visibility("hidden"), used)) id ext_fwd_zero_stret(void *out, id self, SEL sel)
 {
     const char *name = sel_getName(sel);
     unsigned i, size = 0;
+    id t = forwarding_target(self, sel);
+    if (t)
+        return t;
     for (i = 0; i < sizeof stret_sizes / sizeof stret_sizes[0] && !size; i++)
         if (!strcmp(name, stret_sizes[i].sel))
             size = stret_sizes[i].size;
-    for (i = 0; i < (size ? size : 16); i++)
+    if (!size) {
+        /* any guess writes past some caller's result or leaves the rest of it as garbage */
+        report_miss(self, object_getClass(self), sel, " (struct of unknown size)");
+        objc_msgSend(self, sel_registerName("doesNotRecognizeSelector:"), sel);
+        abort();
+    }
+    for (i = 0; i < size; i++)
         ((volatile unsigned char *)out)[i] = 0;
-    report_miss(self, object_getClass(self), sel, size ? " (struct)" : " (struct of unknown size)");
+    report_miss(self, object_getClass(self), sel, " (struct)");
+    return 0;
 }
 
 __attribute__((visibility("hidden"), used)) id ext_fwd_resolve(id self, SEL sel)
 {
-    Class cls = object_getClass(self);
-    SEL fts = sel_registerName("forwardingTargetForSelector:");
-    if (class_respondsToSelector(cls, fts)) {
-        id t = objc_msgSend(self, fts, sel);
-        if (t && t != self)
-            return t;
-    }
-    report_miss(self, cls, sel, "");
-    return 0;
+    id t = forwarding_target(self, sel);
+    if (!t)
+        report_miss(self, object_getClass(self), sel, "");
+    return t;
 }
+/* END_FORWARD_ANSWER */
 
 __attribute__((constructor)) static void foundation_extras_forward(void)
 {
