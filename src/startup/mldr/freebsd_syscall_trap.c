@@ -3206,6 +3206,17 @@ mldr_report_trap(struct mldr_trap *trap, const mcontext_t *mc)
         TRAPLOG("  %s\n", watch);
 }
 
+/* 1 when MLDR_LOG_MAPPINGS asks for one line per mapping. */
+static int
+mldr_log_mappings(void)
+{
+    static int enabled = -1;
+
+    if (enabled < 0)
+        enabled = darling_env_switch("MLDR_LOG_MAPPINGS");
+    return enabled;
+}
+
 /*
  * purpose:  Record a file-backed mapping in the image registry, log it when
  *           asked, and — for executable ones — arm any MLDR_TRAP_AT site that
@@ -3227,7 +3238,6 @@ mldr_report_trap(struct mldr_trap *trap, const mcontext_t *mc)
 static void
 mldr_note_mapping(void *base, size_t size, int fd, bool executable)
 {
-    static int log_enabled = -1;
     struct kinfo_file kf;
     const char *path;
 
@@ -3249,9 +3259,7 @@ mldr_note_mapping(void *base, size_t size, int fd, bool executable)
     else
         path = "<path unavailable>";
 
-    if (log_enabled < 0)
-        log_enabled = darling_env_switch("MLDR_LOG_MAPPINGS");
-    if (log_enabled)
+    if (mldr_log_mappings())
         TRAPLOG("[darling-mldr] %s-mapping %p+0x%zx fd=%d %s\n",
                 executable ? "exec" : "data", base, size, fd, path);
 
@@ -6170,13 +6178,24 @@ mldr_patch_linux_raw_syscalls(void *base, size_t size)
          * anonymous helper stub) that mldr expected to find at least one
          * trampoline in and found none.
          */
-        fprintf(stderr,
-            "[darling-mldr] patch_linux_raw_syscalls: no known raw-syscall"
-            " trampoline signature matched in a %zu-byte executable mapping"
-            " at %p — if this dylib makes raw Linux-ABI syscalls, they will"
-            " silently run as FreeBSD syscalls under Linux numbers instead"
-            " of failing (see freebsd_syscall_trap.c's file header)\n",
-            size, base);
+        /* START_UNMATCHED_ONCE */
+        /* Almost every dylib has no trampoline of its own, so nearly every
+         * mapping ends up here: said for the first one in a process, and for
+         * each of them with MLDR_LOG_MAPPINGS. */
+        static int said = 0;
+        int first = __atomic_exchange_n(&said, 1, __ATOMIC_RELAXED) == 0;
+
+        if (first || mldr_log_mappings())
+            fprintf(stderr,
+                "[darling-mldr] patch_linux_raw_syscalls: no known raw-syscall"
+                " trampoline signature matched in a %zu-byte executable mapping"
+                " at %p — if this dylib makes raw Linux-ABI syscalls, they will"
+                " silently run as FreeBSD syscalls under Linux numbers instead"
+                " of failing (see freebsd_syscall_trap.c's file header)%s\n",
+                size, base, mldr_log_mappings() ? "" :
+                "; further such mappings of this process are not reported,"
+                " MLDR_LOG_MAPPINGS=1 reports each");
+        /* END_UNMATCHED_ONCE */
     }
 
     if (mprotect((void *)page_start, map_len, PROT_READ | PROT_EXEC) < 0) {
