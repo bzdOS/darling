@@ -863,3 +863,4 @@ xnu xnu-emulation-unix-address-echo.patch
 libkqueue libkqueue-vnode-keep.patch
 libkqueue libkqueue-proc-notrack.patch
 libkqueue libkqueue-epoll-unregistered.patch
+copyfile copyfile-drop-membership-shim.patch

@@ -1,0 +1,101 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 23b88cf..f52a64c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -6,7 +6,6 @@ set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fblocks")
+ set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -nostdlib")
+ 
+ include_directories(${CMAKE_CURRENT_SOURCE_DIR})
+-include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
+ 
+ add_definitions(-DHAVE_STDINT_H=1 -DPRIVATE=1)
+ 
+@@ -19,7 +18,6 @@ add_definitions(
+ set(copyfile_sources
+ 	copyfile.c
+ 	xattr_flags.c
+-	membership_shim.c
+ )
+ 
+ set(DYLIB_INSTALL_NAME "/usr/lib/system/libcopyfile.dylib")
+diff --git a/include/membership.h b/include/membership.h
+deleted file mode 100644
+index 20a1bb6..0000000
+--- a/include/membership.h
++++ /dev/null
+@@ -1,25 +0,0 @@
+-/*
+- * Darling/FreeBSD port shim.
+- *
+- * The upstream membership.h lives in Libinfo's membership.subproj, which is
+- * not deployed in this workspace (the Libinfo submodule carries a stub and
+- * the SDK symlink to it dangles).  These are the declarations the copyfile
+- * sources compile against; the definitions live in membership_shim.c.
+- */
+-
+-#ifndef DARLING_COPYFILE_MEMBERSHIP_H
+-#define DARLING_COPYFILE_MEMBERSHIP_H
+-
+-#include <sys/types.h>
+-#include <uuid/uuid.h>
+-
+-__BEGIN_DECLS
+-
+-/* START_MEMBERSHIP_API */
+-int mbr_uid_to_uuid(uid_t id, uuid_t uu);
+-int mbr_gid_to_uuid(gid_t id, uuid_t uu);
+-/* END_MEMBERSHIP_API */
+-
+-__END_DECLS
+-
+-#endif /* DARLING_COPYFILE_MEMBERSHIP_H */
+diff --git a/membership_shim.c b/membership_shim.c
+deleted file mode 100644
+index f932c0f..0000000
+--- a/membership_shim.c
++++ /dev/null
+@@ -1,44 +0,0 @@
+-/*
+- * Darling/FreeBSD port shim for pieces of Libinfo whose submodule is not
+- * deployed in this workspace (membership.subproj).
+- *
+- * The copyfile sources use these entry points only to stamp an ACL uuid
+- * qualifier for the current user.  A local, self-consistent encoding is
+- * sufficient: byte 0 carries the marker, byte 1 the id kind, bytes 8-15
+- * the id in big-endian order; the copyfile caller treats a nonzero return
+- * as an error on its existing error path.
+- */
+-
+-#include <membership.h>
+-
+-#include <string.h>
+-
+-/* START_MEMBERSHIP_LOCAL_UUID */
+-#define MB_SHIM_MARKER 0xF7
+-#define MB_SHIM_KIND_UID 1
+-#define MB_SHIM_KIND_GID 2
+-
+-static void
+-mb_shim_id_to_uuid(unsigned long long id, unsigned char kind, uuid_t out)
+-{
+-	memset(out, 0, sizeof(uuid_t));
+-	out[0] = MB_SHIM_MARKER;
+-	out[1] = kind;
+-	for (int i = 0; i < 8; i++)
+-		out[15 - i] = (unsigned char)((id >> (8 * i)) & 0xFF);
+-}
+-/* END_MEMBERSHIP_LOCAL_UUID */
+-
+-int
+-mbr_uid_to_uuid(uid_t id, uuid_t uu)
+-{
+-	mb_shim_id_to_uuid((unsigned long long)id, MB_SHIM_KIND_UID, uu);
+-	return 0;
+-}
+-
+-int
+-mbr_gid_to_uuid(gid_t id, uuid_t uu)
+-{
+-	mb_shim_id_to_uuid((unsigned long long)id, MB_SHIM_KIND_GID, uu);
+-	return 0;
+-}
