@@ -58,11 +58,23 @@ static int pending_w, pending_h;
  * so the occlusion notification fires once per window at the compositor transition. */
 static id real_occl_win;
 
+/* START_WAYLAND_HELD_WINDOW
+ * The pointers above are used after libwayland returns, and a dispatch or roundtrip inside AppKit can close the window
+ * before that: each one holds a reference. A closed window is invalidated first, so its delegate reads nil. */
+static void hold_window(id *slot, id win)
+{
+    id old = *slot;
+    *slot = win ? ((id (*)(id, SEL))objc_msgSend)(win, S("retain")) : 0;
+    if (old)
+        ((void (*)(id, SEL))objc_msgSend)(old, S("release"));
+}
+/* END_WAYLAND_HELD_WINDOW */
+
 static void my_toplevel_configure(void *data, void *toplevel, int w, int h, void *states)
 {
     ((void (*)(void *, void *, int, int, void *))orig_listener[0])(data, toplevel, w, h, states);
     if (w > 0 && h > 0) {
-        pending_win = (id)data;
+        hold_window(&pending_win, (id)data);
         pending_w = w;
         pending_h = h;
     }
@@ -75,6 +87,7 @@ static void apply_pending(void)
     if (!win || wdelegate_off < 0)
         return;
     pending_win = 0;
+    ((id (*)(id, SEL))objc_msgSend)(win, S("autorelease"));
     del = *(id *)((char *)win + wdelegate_off);
     if (!del)
         return;
@@ -93,7 +106,8 @@ static void apply_pending(void)
      * a probe create-time force. Main thread only (event wait and AppKit are main thread). */
     if (real_occl_win != win) {
         id notif_name;
-        real_occl_win = win;
+        /* held: a new window at the address of a freed one would count as already posted */
+        hold_window(&real_occl_win, win);
         ((void (*)(id, SEL, signed char))objc_msgSend)(del, S("setIsVisible:"), 1);
         notif_name = ((id (*)(id, SEL, const char *))objc_msgSend)(
             (id)objc_getClass("NSString"), S("stringWithUTF8String:"),
