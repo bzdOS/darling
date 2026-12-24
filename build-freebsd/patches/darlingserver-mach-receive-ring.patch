@@ -1,0 +1,170 @@
+diff --git a/duct-tape/include/darlingserver/duct-tape/hooks.h b/duct-tape/include/darlingserver/duct-tape/hooks.h
+--- a/duct-tape/include/darlingserver/duct-tape/hooks.h
++++ b/duct-tape/include/darlingserver/duct-tape/hooks.h
+@@ -43,6 +43,8 @@ typedef dtape_thread_t* (*dtape_hook_thr
+ typedef bool (*dtape_hook_thread_get_usage_f)(void* thread_context, dtape_thread_usage_t* usage);
+ typedef int (*dtape_hook_thread_send_signal_f)(void* thread_context, int signal);
+ typedef void (*dtape_hook_thread_diag_event_f)(void* thread_context, int kind, uint64_t n);
++// a record of the diagnostic ring alone: the table of each thread's last event stays as it was
++typedef void (*dtape_hook_thread_diag_record_f)(void* thread_context, int kind, uint64_t ret, uint64_t n);
+ typedef void (*dtape_hook_thread_context_dispose_f)(void* thread_context);
+ typedef dtape_eternal_id_t (*dtape_hook_thread_eternal_id_f)(void* thread_context);
+ 
+@@ -99,6 +101,7 @@ typedef struct dtape_hooks {
+ 	dtape_hook_thread_get_usage_f thread_get_usage;
+ 	dtape_hook_thread_send_signal_f thread_send_signal;
+ 	dtape_hook_thread_diag_event_f thread_diag_event;
++	dtape_hook_thread_diag_record_f thread_diag_record;
+ 	dtape_hook_thread_context_dispose_f thread_context_dispose;
+ 	dtape_hook_thread_eternal_id_f thread_eternal_id;
+ 
+diff --git a/duct-tape/src/init.c b/duct-tape/src/init.c
+--- a/duct-tape/src/init.c
++++ b/duct-tape/src/init.c
+@@ -38,9 +38,26 @@ void ipc_voucher_init(void);
+ void dtape_timer_init(void);
+ void dtape_mk_timer_init(void);
+ 
++/* START_IPC_DIAG_SWITCH
++ * contract:
++ *   out: dtape_ipc_diag is TRUE when DSERVER_DIAG_RING, the switch of the diagnostic ring, names a number of
++ *        entries above zero
++ *   why: a line for every received message costs a format and a write(2) on the receive path of the single server
++ *        thread; the records serve diagnosis only */
++extern char* getenv(const char* name);
++extern unsigned long long strtoull(const char* text, char** end, int base);
++
++boolean_t dtape_ipc_diag = FALSE;
++/* END_IPC_DIAG_SWITCH */
++
+ void dtape_init(const dtape_hooks_t* hooks) {
+ 	dtape_hooks = hooks;
+ 
++	/* START_IPC_DIAG_SWITCH */
++	const char* diag = getenv("DSERVER_DIAG_RING");
++	dtape_ipc_diag = diag && strtoull(diag, NULL, 10) > 0;
++	/* END_IPC_DIAG_SWITCH */
++
+ 	dtape_log_debug("dtape_processor_init");
+ 	dtape_processor_init();
+ 
+diff --git a/duct-tape/src/thread.c b/duct-tape/src/thread.c
+--- a/duct-tape/src/thread.c
++++ b/duct-tape/src/thread.c
+@@ -1850,6 +1850,14 @@ static wait_result_t thread_handoff_inte
+ 	return thread_block_parameter(continuation, parameter);
+ };
+ 
++/* START_IPC_DIAG_SWITCH */
++// a receive record of the diagnostic ring (kind 2), under the tid of the receiving thread
++void dtape_thread_diag_mach_receive(thread_t xthread, uint64_t ret, uint64_t n) {
++	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
++	dtape_hooks->thread_diag_record(thread->context, 2, ret, n);
++};
++/* END_IPC_DIAG_SWITCH */
++
+ void thread_hold(thread_t xthread) {
+ 	dtape_thread_t* thread = dtape_thread_for_xnu_thread(xthread);
+ 	dtape_log_debug("sigexc: thread_hold(%p)\n", xthread);
+diff --git a/duct-tape/xnu/osfmk/ipc/mach_msg.c b/duct-tape/xnu/osfmk/ipc/mach_msg.c
+--- a/duct-tape/xnu/osfmk/ipc/mach_msg.c
++++ b/duct-tape/xnu/osfmk/ipc/mach_msg.c
+@@ -112,10 +112,16 @@
+ 
+ #include <sys/kdebug.h>
+ 
+-/* migprobe: unbuffered output to fd 2 without stdio.h in kernel-style TU
+- * (stderr is a stdio.h macro over __sF, not a linkable symbol) */
+-extern int snprintf(char *, unsigned long, const char *, ...);
+-extern long write(int, const void *, unsigned long);
++/* START_IPC_DIAG_SWITCH
++ * Receive records of the diagnostic ring, kind 2 (build-freebsd/diag-ring-decode.py reads them):
++ *   failed receive:    ret = buffer address, n = MACH_DIAG_RECV_FAILED | result
++ *   delivered message: ret = packed header bits << 48 | buffer address, n = message id << 32 | size
++ * The packed bits are the three dispositions of msgh_bits, five bits each, and the complex bit. */
++extern boolean_t dtape_ipc_diag; // duct-tape/src/init.c
++extern void dtape_thread_diag_mach_receive(thread_t thread, uint64_t ret, uint64_t n);
++#define MACH_DIAG_RECV_FAILED 0x80000000u
++#define MACH_DIAG_ADDRESS(addr) ((uint64_t)(addr) & 0x0000ffffffffffffull)
++/* END_IPC_DIAG_SWITCH */
+ 
+ #ifndef offsetof
+ #define offsetof(type, member)  ((size_t)(&((type *)0)->member))
+@@ -338,15 +344,11 @@ mach_msg_receive_results(
+ 	io_release(object);
+ 
+ 	if (mr != MACH_MSG_SUCCESS) {
+-		char migbuf[256];
+-		int miglen = snprintf(migbuf, sizeof(migbuf),
+-		    "[migprobe] recv-fail mr=0x%x addr=0x%llx\n",
+-		    mr, (unsigned long long)rcv_addr);
+-		if (miglen > 0) {
+-			if (miglen > (int)sizeof(migbuf))
+-				miglen = (int)sizeof(migbuf);
+-			write(2, migbuf, (unsigned long)miglen);
++		/* START_IPC_DIAG_SWITCH */
++		if (dtape_ipc_diag) {
++			dtape_thread_diag_mach_receive(self, MACH_DIAG_ADDRESS(rcv_addr), MACH_DIAG_RECV_FAILED | (uint32_t)mr);
+ 		}
++		/* END_IPC_DIAG_SWITCH */
+ 		if (mr == MACH_RCV_TOO_LARGE) {
+ 			/*
+ 			 * If the receive operation occurs with MACH_RCV_LARGE set
+@@ -433,16 +435,14 @@ mach_msg_receive_results(
+ 		/* capture ksmg QoS values to the thread continuation state */
+ 		self->ith_ppriority = kmsg->ikm_ppriority;
+ 		self->ith_qos_override = kmsg->ikm_qos_override;
+-		char migbuf[256];
+-		int miglen = snprintf(migbuf, sizeof(migbuf),
+-		    "[migprobe] deliver id=%d addr=0x%llx size=%u bits=0x%x\n",
+-		    kmsg->ikm_header->msgh_id, (unsigned long long)rcv_addr,
+-		    kmsg->ikm_header->msgh_size, kmsg->ikm_header->msgh_bits);
+-		if (miglen > 0) {
+-			if (miglen > (int)sizeof(migbuf))
+-				miglen = (int)sizeof(migbuf);
+-			write(2, migbuf, (unsigned long)miglen);
++		/* START_IPC_DIAG_SWITCH */
++		if (dtape_ipc_diag) {
++			mach_msg_bits_t bits = kmsg->ikm_header->msgh_bits;
++			uint64_t packed = (bits & 0x1f) | (((bits >> 8) & 0x1f) << 5) | (((bits >> 16) & 0x1f) << 10) | ((bits >> 31) << 15);
++			dtape_thread_diag_mach_receive(self, (packed << 48) | MACH_DIAG_ADDRESS(rcv_addr),
++			    ((uint64_t)(uint32_t)kmsg->ikm_header->msgh_id << 32) | (kmsg->ikm_header->msgh_size & ~MACH_DIAG_RECV_FAILED));
+ 		}
++		/* END_IPC_DIAG_SWITCH */
+ 		ipc_kmsg_add_trailer(kmsg, space, option, self, seqno, FALSE, context);
+ 		mr = ipc_kmsg_put(kmsg, option, rcv_addr, rcv_size, trailer_size, &size);
+ 	}
+diff --git a/src/server.cpp b/src/server.cpp
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -363,6 +363,11 @@ struct DTapeHooks {
+ 		dsdiagRingEvent(kind, t->_tid, t->_nstid, n);
+ 	};
+ 
++	static void dtape_hook_thread_diag_record(void* thread_context, int kind, uint64_t ret, uint64_t n) {
++		auto t = static_cast<DarlingServer::Thread*>(thread_context);
++		dsdiagRingEventRet(kind, t->_tid, t->_nstid, ret, n);
++	};
++
+ 	static void dtape_hook_thread_context_dispose(void* thread_context) {
+ 		static_cast<DarlingServer::Thread*>(thread_context)->_dispose();
+ 	};
+@@ -685,6 +690,7 @@ struct DTapeHooks {
+ 		.thread_get_usage = dtape_hook_thread_get_usage,
+ 		.thread_send_signal = dtape_hook_thread_send_signal,
+ 		.thread_diag_event = dtape_hook_thread_diag_event,
++		.thread_diag_record = dtape_hook_thread_diag_record,
+ 		.thread_context_dispose = dtape_hook_thread_context_dispose,
+ 		.thread_eternal_id = dtape_hook_thread_eternal_id,
+ 
+diff --git a/src/thread.cpp b/src/thread.cpp
+--- a/src/thread.cpp
++++ b/src/thread.cpp
+@@ -2555,6 +2555,7 @@ void DarlingServer::Thread::_handleInter
+ // END_INTERRUPT_HANDLER
+ 
+ // Sigexc/RPC events for the diag ring (DSERVER_DIAG_RING); ret is 0 for these kinds.
++// 2 = Mach receive, failed or delivered (ring only; ret and n are described in duct-tape mach_msg.c).
+ // 3 = saved reply re-sent at interrupt_exit, 4 = client-pushed reply saved (n 1 = pending, 0 = normal),
+ // 5 = signal sent via duct-tape (n = signal), 8 = call received (n = call number),
+ // 9 = reply put in the outbox (tid -1, n = reply number).

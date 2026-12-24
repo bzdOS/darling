@@ -872,3 +872,5 @@ cocotron cocotron-appkit-moved-layer-views.patch
 cocotron cocotron-appkit-miniaturize-order.patch
 # an 8 KB alternate stack holds a handler
 xnu xnu-sigexc-classify-frame.patch
+# darlingserver-mach-receive-ring.patch: every receive, an empty poll included, formatted a [migprobe] line and wrote it to standard error on the server's single thread; the record goes to the diagnostic ring, and only with DSERVER_DIAG_RING set
+darlingserver darlingserver-mach-receive-ring.patch
