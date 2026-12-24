@@ -1,0 +1,107 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/getrusage.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/getrusage.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/getrusage.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/getrusage.c
+@@ -5,6 +5,25 @@
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/unistd/getpid.h>
++
++#include <darlingserver/rpc.h>
++
++/* START_RUSAGE_CPU_TIMES: the host divides the time spent into user and system time by its clock ticks and keeps each
++ * part from going back, so the two add up to more than was spent, and not as task_info has them. darlingserver has the
++ * one division they all answer with. A server which does not divide leaves the host's numbers */
++static void own_cpu_times(struct rusage* usage)
++{
++	uint64_t user, system, liveUser, liveSystem;
++
++	if (dserver_rpc_cpu_times(sys_getpid(), 0, &user, &system, &liveUser, &liveSystem) != 0)
++		return;
++	usage->ru_utime.tv_sec = user / 1000000;
++	usage->ru_utime.tv_usec = user % 1000000;
++	usage->ru_stime.tv_sec = system / 1000000;
++	usage->ru_stime.tv_usec = system % 1000000;
++}
++/* END_RUSAGE_CPU_TIMES */
+ 
+ long sys_getrusage(int who, void* rusage)
+ {
+@@ -14,8 +33,11 @@
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);
+ 	/* START_RUSAGE_MAXRSS: the host counts the resident set in kilobytes, Darwin in bytes */
+-	else
++	else {
+ 		((struct rusage*)rusage)->ru_maxrss *= 1024;
++		if (who == RUSAGE_SELF)
++			own_cpu_times(rusage);
++	}
+ 	/* END_RUSAGE_MAXRSS */
+ 
+ 	return ret;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
+@@ -142,6 +142,50 @@
+ }
+ 
+ // PROC_PIDPATHINFO is not here: darlingserver answers it
++/* START_PROC_CPU_TIMES: the loader reads the host's own division of the time into user and system time, which is not
++ * the one task_info and getrusage answer with (getrusage.c): ask darlingserver for that one. Nanoseconds here */
++static int loader_cpu_times(int32_t pid, uint32_t flavor, uint64_t arg, void* buffer)
++{
++	uint64_t user, system, liveUser, liveSystem;
++	struct proc_taskinfo* task = NULL;
++	struct proc_threadinfo* thread = NULL;
++	int ret;
++
++	switch (flavor)
++	{
++		case PROC_PIDTASKINFO:
++			task = (struct proc_taskinfo*) buffer;
++			break;
++		case PROC_PIDTASKALLINFO:
++			task = &((struct proc_taskallinfo*) buffer)->ptinfo;
++			break;
++		case PROC_PIDTHREADINFO:
++			thread = (struct proc_threadinfo*) buffer;
++			break;
++		default:
++			return 0;
++	}
++
++	ret = dserver_rpc_cpu_times(pid, thread ? arg : 0, &user, &system, &liveUser, &liveSystem);
++	if (ret != 0)
++		return -ESRCH; // gone since the loader read it
++
++	if (thread)
++	{
++		thread->pth_user_time = user * 1000;
++		thread->pth_system_time = system * 1000;
++	}
++	else
++	{
++		task->pti_total_user = user * 1000;
++		task->pti_total_system = system * 1000;
++		task->pti_threads_user = liveUser * 1000;
++		task->pti_threads_system = liveSystem * 1000;
++	}
++	return 0;
++}
++/* END_PROC_CPU_TIMES */
++
+ static long _proc_pidinfo_loader(int32_t pid, uint32_t flavor, uint64_t arg, void* buffer, int32_t bufsize)
+ {
+ 	bool is_64_bit;
+@@ -155,6 +199,10 @@
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
++	int times = loader_cpu_times(pid, flavor, arg, buffer);
++	if (times < 0)
++		return times;
++
+ 	uint32_t uid = sys_getuid();
+ 	uint32_t gid = sys_getgid();
+ 

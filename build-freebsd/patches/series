@@ -899,3 +899,5 @@ darlingserver darlingserver-log-below-cutoff.patch
 darlingserver darlingserver-send-trace-below-cutoff.patch
 # darlingserver-cpu-time-split.patch: the user or the system time of a task or thread could be less than in an earlier answer. Checked by cpu-times-check.sh and host-facts-probe. Applies after darlingserver-cpu-time-runtime.patch.
 darlingserver darlingserver-cpu-time-split.patch
+# xnu-emulation-cpu-time-split.patch: getrusage and proc_pidinfo divided the CPU time in another way than task_info. Needs darlingserver-cpu-time-split.patch.
+xnu xnu-emulation-cpu-time-split.patch
