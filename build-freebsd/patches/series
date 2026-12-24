@@ -779,3 +779,4 @@ libkqueue libkqueue-user-trigger.patch
 libkqueue libkqueue-change-updates.patch
 libkqueue libkqueue-timer-due.patch
 libkqueue libkqueue-create-errors.patch
+libkqueue libkqueue-change-results.patch

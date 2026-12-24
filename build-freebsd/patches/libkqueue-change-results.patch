@@ -1,0 +1,33 @@
+diff --git a/src/common/kevent.c b/src/common/kevent.c
+--- a/src/common/kevent.c
++++ b/src/common/kevent.c
+@@ -239,7 +239,9 @@ err_path:
+         if (nevents > 0) {
+             memcpy(eventlist, src, sizeof(*src));
+             eventlist->data = status;
+-            eventlist->flags = EV_ERROR;
++            /* START_KEVENT_ERROR_FLAGS */
++            eventlist->flags |= EV_ERROR; // XNU keeps the flags of the change next to it
++            /* END_KEVENT_ERROR_FLAGS */
+             nevents--;
+             eventlist++;
+             nret++;
+@@ -394,13 +396,14 @@ kevent64_impl(int kqfd, const struct kevent64_s *changelist, int nchanges,
+         dbg_printf("(%u) changelist: rv=%d", myid, rv);
+         if (rv < 0)
+             goto out;
++        /* START_KEVENT_RESULTS */
++        // as XNU does: a call whose changes produced errors or receipts returns them and does not wait
+         if (rv > 0) {
+-            eventlist += rv;
+-            nevents -= rv;
+             ret += rv;
+-
+-            // keep going to process more events (if we have room)
++            rv = 0;
++            goto out;
+         }
++        /* END_KEVENT_RESULTS */
+     }
+ 
+     rv = 0;
