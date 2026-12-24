@@ -257,6 +257,23 @@ mldr_proc_kinfo(int pid, struct kinfo_proc *kp)
     return len < sizeof(*kp) ? -ESRCH : 0;
 }
 
+/* START_PROC_ARGV_AFTER_EXEC
+ * An exec of the host closes the close-on-exec descriptors before it puts the new arguments in place. The parent of a
+ * posix_spawn() waits for that close, so it could still read the arguments, and with them the path and the name, of
+ * the program the child was forked from. P_INEXEC goes in the same locked step that brings the new arguments.
+ */
+static long
+mldr_proc_argv(int pid, void *old, size_t *len)
+{
+    const struct timespec moment = { 0, 20000 };
+    struct kinfo_proc kp;
+
+    while (mldr_proc_kinfo(pid, &kp) == 0 && (kp.ki_flag & P_INEXEC) != 0)
+        freebsd_raw_syscall(SYS_nanosleep, (long)&moment, 0, 0, 0, 0, 0);
+    return mldr_proc_sysctl(KERN_PROC_ARGS, pid, old, len);
+}
+/* END_PROC_ARGV_AFTER_EXEC */
+
 /*
  * An exec of the guest starts mldr as "<path of mldr>!<host path of the executable>", followed by the guest's argv. The
  * launcher and a script's first line start it as "<path of mldr>", followed by the host path, which is argv[0] too.
@@ -301,7 +318,7 @@ mldr_proc_name(const struct kinfo_proc *kp, char *out, size_t outsize)
 
     if (p >= 0) {
         size_t len = size - 1; /* the mapping is zeroed, so the string always ends */
-        long r = mldr_proc_sysctl(KERN_PROC_ARGS, kp->ki_pid, (void *)p, &len);
+        long r = mldr_proc_argv(kp->ki_pid, (void *)p, &len);
         if ((r >= 0 || r == -ENOMEM) && len > 0 && *(const char *)p != '\0') {
             const char *argv;
             const char *path = mldr_proc_host_path((const char *)p, len, &argv);
@@ -787,7 +804,7 @@ mldr_proc_args(int pid, void *buffer, long size)
 
     char *raw = (char *)p;
     size_t len = room - 1;
-    long r = mldr_proc_sysctl(KERN_PROC_ARGS, pid, raw, &len);
+    long r = mldr_proc_argv(pid, raw, &len);
     if (r >= 0 || r == -ENOMEM) {
         if (len == 0) {
             r = -EINVAL; /* a zombie has none */

@@ -3,6 +3,7 @@
  *
  *   self    every proc_pidinfo flavor returns the number of bytes it wrote and describes this process
  *   child   the same for an exec'd child, its arguments included
+ *   spawn   once posix_spawn() has returned, the child is the new program and never its parent's again
  *   list    KERN_PROC ALL/UID/PGRP name both, never pid 1 of the host nor the host process above the guest
  *   zombie  an exited child stays listed until it is waited for, then nothing answers for it
  *
@@ -15,6 +16,7 @@
 #include <mach/vm_prot.h>
 #include <pthread.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -375,6 +377,28 @@ static void check_pids_list(pid_t self_pid, pid_t child_pid)
 }
 /* END_PIDS_LIST */
 
+/* START_SPAWNED_PATH */
+static void check_spawned_path(void)
+{
+	char *arguments[] = { "true", NULL }, *environment[] = { NULL };
+	int started = 0, stale = 0;
+
+	for (int i = 0; i < 50; i++) {
+		char path[PROC_PIDPATHINFO_MAXSIZE] = "";
+		pid_t pid;
+
+		if (posix_spawn(&pid, "/usr/bin/true", NULL, NULL, arguments, environment) != 0)
+			continue;
+		/* no answer is right as well, the child may have come to its end */
+		stale += proc_pidpath(pid, path, sizeof(path)) > 0 && strcmp(base_name(path), "true") != 0;
+		started += waitpid(pid, NULL, 0) == pid;
+	}
+	printf("PIPROBE-T spawned=%d stale=%d\n", started, stale);
+	CHECK("spawned", started == 50);
+	CHECK("spawned-path", stale == 0);
+}
+/* END_SPAWNED_PATH */
+
 int main(int argc, char **argv)
 {
 	char exe[MAXPATHLEN];
@@ -455,6 +479,7 @@ int main(int argc, char **argv)
 	check_pids_list(self.pid, child);
 	check_invisible(1);
 	check_invisible(outsider);
+	check_spawned_path();
 	/* END_RUN */
 
 	/* START_ZOMBIE */
