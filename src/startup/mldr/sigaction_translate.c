@@ -385,11 +385,12 @@ struct sat_delivery {
     int native_signo;
     int slot;
     int exit_status;    /* fatal chain: a handler that returns ends the process with it */
+    int own_fault;      /* the interrupted instruction itself raised the signal */
     struct linux_siginfo_compat info;
     struct linux_ucontext_compat uctx;
 };
 
-static void sat_delivery_run(void *data, void *interrupted);
+static void sat_delivery_run(void *data, void *interrupted, void *trapped);
 
 static volatile int sat_sigtrap_delivery_depth;
 static volatile int sat_sigtrap_death_pending;
@@ -628,6 +629,10 @@ sat_deliver_to_guest(int native_signo, siginfo_t *native_info,
     struct sat_delivery d = { .handler = handler, .linux_signo = linux_signo,
                               .native_signo = native_signo, .slot = slot,
                               .exit_status = exit_status };
+    d.own_fault = native_info->si_code > 0 && native_info->si_code < SI_USER &&
+                  (native_signo == SIGSEGV || native_signo == SIGBUS ||
+                   native_signo == SIGILL || native_signo == SIGFPE ||
+                   native_signo == SIGTRAP);
 
     mldr_siginfo_freebsd_to_linux(native_info, linux_signo, &d.info);
     mldr_ucontext_freebsd_to_linux((const ucontext_t *)native_uctx, &d.uctx);
@@ -658,21 +663,41 @@ sat_deliver_to_guest(int native_signo, siginfo_t *native_info,
                               sat_delivery_run, &d, sizeof(d));
 }
 
+/* START_SAT_HANDLER_REGISTERS */
+/* Run the guest handler and write its registers back where they were read from.
+ * trapped is the guest's frame of the system call mldr was executing when the signal
+ * arrived: a thread inside a call has the guest's registers, not those of mldr. */
+static void
+sat_run_handler(void *handler, int linux_signo, struct linux_siginfo_compat *info,
+                struct linux_ucontext_compat *uctx, ucontext_t *interrupted,
+                ucontext_t *trapped)
+{
+    if (trapped != NULL) {
+        struct linux_ucontext_compat call;
+        mldr_ucontext_freebsd_to_linux(trapped, &call);
+        uctx->uc_mcontext.gregs = call.uc_mcontext.gregs;
+    }
+    ((sat_guest_handler_t)handler)(linux_signo, info, uctx);
+    mldr_ucontext_linux_to_freebsd(uctx, trapped != NULL ? trapped : interrupted);
+}
+/* END_SAT_HANDLER_REGISTERS */
+
 /* The part of a delivery that runs on the handler's stack. native_uctx is the
  * interrupted context: the signal's own frame, or the copy sigreturn(2) will take. */
 static void
-sat_delivery_run(void *data, void *native_uctx)
+sat_delivery_run(void *data, void *native_uctx, void *trapped)
 {
     struct sat_delivery *d = data;
     const int native_signo = d->native_signo;
     const int slot = d->slot;
     void *const handler = d->handler;
 
-    ((sat_guest_handler_t)handler)(d->linux_signo, &d->info, &d->uctx);
+    /* a fault of mldr's own keeps its registers, or the crash report loses the place */
+    sat_run_handler(handler, d->linux_signo, &d->info, &d->uctx,
+                    (ucontext_t *)native_uctx, d->own_fault ? NULL : (ucontext_t *)trapped);
     if (native_signo == SIGTRAP)
         __atomic_sub_fetch(&sat_sigtrap_delivery_depth, 1, __ATOMIC_RELAXED);
 
-    mldr_ucontext_linux_to_freebsd(&d->uctx, (ucontext_t *)native_uctx);
     sat_interrupted_mask_from_linux(&d->uctx, (ucontext_t *)native_uctx);
 
     if (native_signo == SIGTRAP) {

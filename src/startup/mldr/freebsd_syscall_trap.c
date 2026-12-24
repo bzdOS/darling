@@ -393,6 +393,7 @@ struct mldr_sigstk_hdr {
     uintptr_t base;            /* native altstack base (== this page + page size) */
     size_t    size;            /* native altstack full size */
     uintptr_t trap_guest_rsp;  /* guest rsp of the SIGSYS/SIGILL trap being serviced, 0 if none */
+    uintptr_t trap_redirect;   /* rip for that trap to return to instead, 0 if none */
     uintptr_t g_sp;            /* guest altstack (Linux sigaltstack semantics) */
     size_t    g_size;
     int       g_flags;         /* Linux SS_* flags; LINUX_SS_DISABLE when unset */
@@ -606,14 +607,17 @@ mldr_linux_sigaltstack(const void *ssp, void *ossp)
 #if defined(__x86_64__)
 static long freebsd_raw_syscall(long nr, long a1, long a2, long a3,
                                 long a4, long a5, long a6);
+static int mldr_trap_rip_pending(const ucontext_t *frame);
 
 /* What a thread keeps while a guest handler runs, on the stack the handler runs on.
  * Nothing of it stays on mldr's signal stack, so a handler that leaves by siglongjmp
  * just abandons it, as it would a kernel's signal frame. */
 struct mldr_guest_frame {
     ucontext_t uc;          /* the interrupted context, for sigreturn(2) */
-    void (*fn)(void *data, void *interrupted);
+    void (*fn)(void *data, void *interrupted, void *trapped);
     void *data;
+    ucontext_t *trapped;    /* the trap frame among them, where it waits, or NULL */
+    struct mldr_sigstk_hdr *hdr;
     void *held_from;        /* interrupted mldr frames: where they belong, */
     const void *held;       /* where they wait meanwhile */
     size_t held_len;        /* and how much; 0 when guest code was interrupted */
@@ -679,7 +683,28 @@ mldr_guest_frame_run(struct mldr_guest_frame *f)
      * TLS base behind. */
     int *err = &errno, saved_errno = *err;
 
-    f->fn(f->data, &f->uc);
+    /* The handler sees a thread inside a system call as past the instruction that
+     * entered it, and what it leaves there is where the guest resumes. */
+    int pending = 0;
+    uintptr_t site = 0;
+    if (f->trapped != NULL) {
+        pending = mldr_trap_rip_pending(f->trapped);
+        site = (uintptr_t)f->trapped->uc_mcontext.mc_rip;
+        f->trapped->uc_mcontext.mc_rip += pending;
+    }
+    /* a redirect still waiting belongs to the trap this signal cut, not to the
+     * ones the handler is about to take */
+    uintptr_t redirect = f->hdr->trap_redirect;
+    f->hdr->trap_redirect = 0;
+    f->fn(f->data, &f->uc, f->trapped);
+    if (pending != 0) {
+        /* Until the trap handler has stepped over its ud2 it tells its site by
+         * rip, so a new rip is applied when that handler returns. */
+        if ((uintptr_t)f->trapped->uc_mcontext.mc_rip != site + pending)
+            redirect = (uintptr_t)f->trapped->uc_mcontext.mc_rip;
+        f->trapped->uc_mcontext.mc_rip = site;
+    }
+    f->hdr->trap_redirect = redirect;
     *err = saved_errno;
 
     /* A signal taken after the copy would build its frame over what was just put back. */
@@ -703,7 +728,8 @@ mldr_guest_frame_run(struct mldr_guest_frame *f)
 
 int
 mldr_deliver_guest_signal(void *uctx, int sa_onstack,
-                          void (*fn)(void *data, void *interrupted), void *data, size_t len)
+                          void (*fn)(void *data, void *interrupted, void *trapped),
+                          void *data, size_t len)
 {
 #if defined(__x86_64__)
     ucontext_t *uc = uctx;
@@ -758,6 +784,10 @@ mldr_deliver_guest_signal(void *uctx, int sa_onstack,
         memcpy((void *)copy, data, len);
         f->fn = fn;
         f->data = (void *)copy;
+        f->trapped = guest_uc != uc
+                         ? (ucontext_t *)(held + ((uintptr_t)guest_uc - held_from))
+                         : NULL;
+        f->hdr = h;
         f->held_from = (void *)held_from;
         f->held = (const void *)held;
         f->held_len = held_len;
@@ -784,7 +814,7 @@ mldr_deliver_guest_signal(void *uctx, int sa_onstack,
 #else
     (void)sa_onstack; (void)len;
 #endif
-    fn(data, uctx);
+    fn(data, uctx, NULL);
     return 0;
 }
 /* END_MLDR_GUEST_DELIVERY */
@@ -5180,6 +5210,24 @@ static const uint8_t SIG_SIGRETURN_TRAMP[] = {
 static uintptr_t _mldr_ud2_sites[MLDR_MAX_UD2_SITES];
 static int _mldr_ud2_site_count = 0;
 
+#if defined(__x86_64__)
+/* How far sigill_handler has yet to move the rip of the trap frame at the top of
+ * the signal stack. A signal that found the guest about to execute a ud2 has the
+ * same rip and nothing pending, hence the look at what raised the frame. */
+static int
+mldr_trap_rip_pending(const ucontext_t *frame)
+{
+    const struct sigframe *sf =
+        (const struct sigframe *)((const char *)frame - offsetof(struct sigframe, sf_uc));
+    if (sf->sf_si.si_signo != SIGILL)
+        return 0;
+    for (int i = 0; i < _mldr_ud2_site_count; i++)
+        if (_mldr_ud2_sites[i] == (uintptr_t)frame->uc_mcontext.mc_rip)
+            return 2;
+    return 0;
+}
+#endif
+
 
 /*
  * purpose:  Find and rewrite one fixed byte signature's `syscall` opcode to
@@ -7011,6 +7059,12 @@ sigill_handler(int signo, siginfo_t *info, void *uctx_void)
         __atomic_add_fetch(&mldr_sigill_depth[slot], 1, __ATOMIC_RELAXED);
     }
     sigill_handler_inner(signo, info, uctx_void);
+#if defined(__x86_64__)
+    if (h && h->trap_redirect) {
+        ((ucontext_t *)uctx_void)->uc_mcontext.mc_rip = (register_t)h->trap_redirect;
+        h->trap_redirect = 0;
+    }
+#endif
     if (slot >= 0)
         __atomic_sub_fetch(&mldr_sigill_depth[slot], 1, __ATOMIC_RELAXED);
     if (h) h->trap_guest_rsp = prev;

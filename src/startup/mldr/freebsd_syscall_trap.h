@@ -62,12 +62,17 @@ int mldr_setup_thread_signal_stack(void);
  *            by siglongjmp leaves nothing behind.
  * input:     uctx — native ucontext_t of the signal; sa_onstack — guest asked SA_ONSTACK;
  *            fn — runs the guest handler with a copy of data[len] and folds its edits
- *            into the interrupted context it is given; data must not point into itself.
+ *            into the contexts it is given; data must not point into itself. trapped,
+ *            when the signal cut mldr's own frames, is the guest's trap frame under
+ *            them (rip already past the trapping instruction), else NULL. Registers
+ *            written there are the ones the guest resumes with, except those the
+ *            system call itself returns.
  * output:    1 — uctx now leads to fn: return from the signal handler without touching
  *            it; 0 — the signal was not on mldr's stack and fn has already run.
  */
 int mldr_deliver_guest_signal(void *uctx, int sa_onstack,
-                              void (*fn)(void *data, void *interrupted), void *data, size_t len);
+                              void (*fn)(void *data, void *interrupted, void *trapped),
+                              void *data, size_t len);
 
 #if defined(__x86_64__)
 /*
