@@ -641,3 +641,5 @@ xnu xnu-emulation-left-frame-zero.patch
 # xnu-emulation-sysctl-machdep-cpu.patch: the x86 machdep.cpu sysctls read cpuid leaf 0 whatever they asked for,
 # answered integers with decimal text, had brand_string registered as "vendor" and took core_count from /proc/cpuinfo.
 xnu xnu-emulation-sysctl-machdep-cpu.patch
+# mach_vm_region(TOP_INFO) was refused and the full region information counted no resident pages
+darlingserver darlingserver-region-residency.patch

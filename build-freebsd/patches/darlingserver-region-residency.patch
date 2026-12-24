@@ -1,0 +1,394 @@
+diff --git a/src/server.cpp b/src/server.cpp
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -437,6 +437,15 @@ struct DTapeHooks {
+ 			memory_region_info->map_offset = info.mapOffset;
+ 			protection = info.protection;
+ 			memory_region_info->shared = info.shared;
++			/* START_REGION_OBJECT */
++			memory_region_info->object_known = info.objectKnown;
++			memory_region_info->has_object = info.hasObject;
++			memory_region_info->needs_copy = info.needsCopy;
++			memory_region_info->held_elsewhere = info.heldElsewhere;
++			memory_region_info->object_references = info.objectReferences;
++			memory_region_info->object_id = info.objectIdentifier;
++			memory_region_info->resident_pages = info.residentPages;
++			/* END_REGION_OBJECT */
+ 		} catch (...) {
+ 			return false;
+ 		}
+diff --git a/src/process.cpp b/src/process.cpp
+--- a/src/process.cpp
++++ b/src/process.cpp
+@@ -994,55 +994,76 @@ std::optional<DarlingServer::Process::Th
+ #endif
+ /* END_PROCESS_CPU_USAGE */
+ 
+-/* START_SHARED_MEMORY_BYTES */
+-// What of [address, address + length) still maps a shm object at the object offsets that start at `offset`: memory
+-// that was unmapped, reused for something else, mapped from a named shm or remapped copy-on-write does not count.
+-size_t DarlingServer::Process::sharedMemoryBytes(uintptr_t address, size_t length, uint64_t offset) const {
++/* START_HOST_VM_MAP */
+ #if defined(DARLING_FREEBSD)
+-	if (isDead()) {
+-		return 0;
+-	}
+-
+-	// The kernel walks the whole map on every read and this is the server's only worker thread, so read it once into a
+-	// buffer that is kept. kinfo_getvmmap() reads it twice and gives up if the map outgrows the size it has just asked for.
++// The process' vm map as packed kinfo_vmentry records, or nullptr. Read into a kept buffer that grows until the map
++// fits: kinfo_getvmmap() sizes its buffer with one read and fills it with another, and gives up when the map of a
++// running process has grown in between.
++static const char* readHostMap(pid_t pid, size_t& size) {
+ 	static thread_local std::vector<char> buffer(64 * 1024);
+-	int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, _pid };
+-	size_t size = buffer.size();
++	int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid };
++	size = buffer.size();
+ 	while (sysctl(mib, 4, buffer.data(), &size, nullptr, 0) != 0) {
+ 		if (errno != ENOMEM || buffer.size() >= 64 * 1024 * 1024) {
+-			processLog.warning() << *this << ": cannot read the vm map" << processLog.endLog;
+-			return 0;
++			return nullptr;
+ 		}
+ 		buffer.resize(buffer.size() * 2);
+ 		size = buffer.size();
+ 	}
++	return buffer.data();
++}
+ 
+-	size_t matched = 0;
+-	// the records are packed: each is as long as its path needs
++// until `visit` returns false; each record is as long as its path needs
++template <typename Visit>
++static void forEachMapping(const char* map, size_t size, Visit visit) {
+ 	for (size_t at = 0; at < size;) {
+-		const auto* entry = reinterpret_cast<const struct kinfo_vmentry*>(buffer.data() + at);
+-		if (entry->kve_structsize <= 0) {
++		const auto* entry = reinterpret_cast<const struct kinfo_vmentry*>(map + at);
++		if (entry->kve_structsize <= 0 || !visit(*entry)) {
+ 			break;
+ 		}
+ 		at += entry->kve_structsize;
++	}
++}
++#endif
++/* END_HOST_VM_MAP */
+ 
+-		uint64_t from = std::max<uint64_t>(entry->kve_start, address);
+-		uint64_t to = std::min<uint64_t>(entry->kve_end, address + length);
+-		if (from >= to || entry->kve_type != KVME_TYPE_SWAP) {
+-			continue;
++/* START_SHARED_MEMORY_BYTES */
++// What of [address, address + length) still maps a shm object at the object offsets that start at `offset`: memory
++// that was unmapped, reused for something else, mapped from a named shm or remapped copy-on-write does not count.
++size_t DarlingServer::Process::sharedMemoryBytes(uintptr_t address, size_t length, uint64_t offset) const {
++#if defined(DARLING_FREEBSD)
++	if (isDead()) {
++		return 0;
++	}
++
++	// the kernel walks the whole map on every read and this is the server's only worker thread, so read it once
++	size_t size = 0;
++	const char* map = readHostMap(_pid, size);
++	if (!map) {
++		processLog.warning() << *this << ": cannot read the vm map" << processLog.endLog;
++		return 0;
++	}
++
++	size_t matched = 0;
++	forEachMapping(map, size, [&](const struct kinfo_vmentry& entry) {
++		uint64_t from = std::max<uint64_t>(entry.kve_start, address);
++		uint64_t to = std::min<uint64_t>(entry.kve_end, address + length);
++		if (from >= to || entry.kve_type != KVME_TYPE_SWAP) {
++			return true;
+ 		}
+-		if ((entry->kve_flags & (KVME_FLAG_POSIXSHM | KVME_FLAG_COW)) != KVME_FLAG_POSIXSHM) {
+-			continue;
++		if ((entry.kve_flags & (KVME_FLAG_POSIXSHM | KVME_FLAG_COW)) != KVME_FLAG_POSIXSHM) {
++			return true;
+ 		}
+ 		// anonymous objects cannot be told apart, but a named shm (the guest's own shm_open) has a path
+-		if (entry->kve_path[0] == '/') {
+-			continue;
++		if (entry.kve_path[0] == '/') {
++			return true;
+ 		}
+-		if (entry->kve_offset + (from - entry->kve_start) != offset + (from - address)) {
+-			continue;
++		if (entry.kve_offset + (from - entry.kve_start) != offset + (from - address)) {
++			return true;
+ 		}
+ 		matched += to - from;
+-	}
++		return true;
++	});
+ 	return matched;
+ #else
+ 	return length; // nothing to check with on this host: the record stands
+@@ -1059,34 +1080,67 @@ DarlingServer::Process::MemoryRegionInfo
+ 
+ 	MemoryRegionInfo info;
+ #if defined(DARLING_FREEBSD)
+-	// the host has no /proc/<pid>/maps: the region comes from the kernel's vm map of the process (libutil)
++	// the host has no /proc/<pid>/maps: the region comes from the kernel's vm map of the process
+ 	{
+-		int count = 0;
+-		struct kinfo_vmentry* entries = kinfo_getvmmap(_pid, &count);
+-		if (entries) {
+-			for (int i = 0; i < count; ++i) {
+-				uintptr_t start = entries[i].kve_start, end = entries[i].kve_end;
+-				if (end <= address || start > address) {
+-					continue;
+-				}
+-				info.startAddress = start;
+-				info.pageCount = (end - start) / sysconf(_SC_PAGESIZE);
+-				info.mapOffset = entries[i].kve_offset;
+-				info.protection = 0;
+-				if (entries[i].kve_protection & KVME_PROT_READ) {
+-					info.protection |= PROT_READ;
++		size_t size = 0;
++		const char* map = readHostMap(_pid, size);
++		const struct kinfo_vmentry* entry = nullptr;
++		if (map) {
++			forEachMapping(map, size, [&](const struct kinfo_vmentry& candidate) {
++				if (candidate.kve_end <= address || candidate.kve_start > address) {
++					return true;
+ 				}
+-				if (entries[i].kve_protection & KVME_PROT_WRITE) {
+-					info.protection |= PROT_WRITE;
+-				}
+-				if (entries[i].kve_protection & KVME_PROT_EXEC) {
+-					info.protection |= PROT_EXEC;
++				entry = &candidate;
++				return false;
++			});
++		}
++		if (entry) {
++			info.startAddress = entry->kve_start;
++			info.pageCount = (entry->kve_end - entry->kve_start) / sysconf(_SC_PAGESIZE);
++			info.mapOffset = entry->kve_offset;
++			info.protection = 0;
++			if (entry->kve_protection & KVME_PROT_READ) {
++				info.protection |= PROT_READ;
++			}
++			if (entry->kve_protection & KVME_PROT_WRITE) {
++				info.protection |= PROT_WRITE;
++			}
++			if (entry->kve_protection & KVME_PROT_EXEC) {
++				info.protection |= PROT_EXEC;
++			}
++			info.shared = false;
++
++			/* START_REGION_OBJECT: what backs the mapping and how much of it is in memory, as the kernel counts */
++			info.objectKnown = true;
++			info.hasObject = entry->kve_type != KVME_TYPE_NONE && entry->kve_type != KVME_TYPE_GUARD;
++			info.needsCopy = (entry->kve_flags & KVME_FLAG_NEEDS_COPY) != 0;
++			info.residentPages = entry->kve_resident;
++			info.objectReferences = entry->kve_ref_count;
++
++			// kve_obj names an anonymous object and shares its bytes with a file's device number, so a file is named
++			// by device and inode
++			const bool file = entry->kve_type == KVME_TYPE_VNODE;
++			auto sameObject = [&](const struct kinfo_vmentry& other) {
++				if (file) {
++					return other.kve_type == KVME_TYPE_VNODE && other.kve_vn_fsid == entry->kve_vn_fsid && other.kve_vn_fileid == entry->kve_vn_fileid;
+ 				}
+-				info.shared = false;
+-				free(entries);
+-				return info;
++				return entry->kve_obj != 0 && other.kve_type != KVME_TYPE_VNODE && other.kve_obj == entry->kve_obj;
++			};
++			info.objectIdentifier = file ? (static_cast<uint64_t>(entry->kve_vn_fsid) << 40) ^ entry->kve_vn_fileid : entry->kve_obj;
++
++			// a mapping split in parts refers to its object once per part, and a shm object is held by its
++			// descriptor too: neither makes it shared
++			int own = sameObject(*entry) ? 0 : 1;
++			forEachMapping(map, size, [&](const struct kinfo_vmentry& other) {
++				own += sameObject(other);
++				return true;
++			});
++			if (entry->kve_flags & KVME_FLAG_POSIXSHM) {
++				++own;
+ 			}
+-			free(entries);
++			info.heldElsewhere = entry->kve_ref_count > own;
++			/* END_REGION_OBJECT */
++			return info;
+ 		}
+ 		processLog.warning() << *this << ": Address 0x" << std::hex << address << " not found in the vm map" << std::dec << processLog.endLog;
+ 		throw std::system_error(EFAULT, std::generic_category());
+@@ -1285,16 +1339,16 @@ uintptr_t DarlingServer::Process::getNex
+ 
+ #if defined(DARLING_FREEBSD)
+ 	{
+-		int count = 0;
+-		struct kinfo_vmentry* entries = kinfo_getvmmap(_pid, &count);
++		size_t size = 0;
++		const char* map = readHostMap(_pid, size);
+ 		uintptr_t next = 0;
+-		if (entries) {
+-			for (int i = 0; i < count; ++i) {
+-				if (entries[i].kve_start > address && (next == 0 || entries[i].kve_start < next)) {
+-					next = entries[i].kve_start;
++		if (map) {
++			forEachMapping(map, size, [&](const struct kinfo_vmentry& entry) {
++				if (entry.kve_start > address && (next == 0 || entry.kve_start < next)) {
++					next = entry.kve_start;
+ 				}
+-			}
+-			free(entries);
++				return true;
++			});
+ 		}
+ 		return next;
+ 	}
+diff --git a/internal-include/darlingserver/process.hpp b/internal-include/darlingserver/process.hpp
+--- a/internal-include/darlingserver/process.hpp
++++ b/internal-include/darlingserver/process.hpp
+@@ -100,6 +100,15 @@ namespace DarlingServer {
+ 			int protection;
+ 			uint64_t mapOffset;
+ 			bool shared;
++			/* START_REGION_OBJECT: false where the host does not say what backs a mapping */
++			bool objectKnown = false;
++			bool hasObject = false;
++			bool needsCopy = false;
++			bool heldElsewhere = false;
++			uint32_t objectReferences = 0;
++			uint64_t objectIdentifier = 0;
++			uint64_t residentPages = 0;
++			/* END_REGION_OBJECT */
+ 		};
+ 
+ 	private:
+diff --git a/duct-tape/include/darlingserver/duct-tape/types.h b/duct-tape/include/darlingserver/duct-tape/types.h
+--- a/duct-tape/include/darlingserver/duct-tape/types.h
++++ b/duct-tape/include/darlingserver/duct-tape/types.h
+@@ -50,6 +50,15 @@ typedef struct dtape_memory_region_info
+ 	uint64_t map_offset;
+ 	dtape_memory_protection_t protection;
+ 	bool shared;
++	/* START_REGION_OBJECT: what backs the mapping; object_known is false where the host does not say */
++	bool object_known;
++	bool has_object;
++	bool needs_copy; // copy-on-write that has copied nothing yet
++	bool held_elsewhere; // by others than this process' mappings and the object's descriptor
++	uint32_t object_references;
++	uint64_t object_id; // the host's name for it, zero if there is none
++	uint64_t resident_pages;
++	/* END_REGION_OBJECT */
+ } dtape_memory_region_info_t;
+ 
+ typedef enum dtape_memory_flags {
+diff --git a/duct-tape/src/memory.c b/duct-tape/src/memory.c
+--- a/duct-tape/src/memory.c
++++ b/duct-tape/src/memory.c
+@@ -1167,6 +1167,32 @@ kern_return_t mach_vm_read_list(vm_map_t
+ };
+ /* END_UNSUPPORTED_READ_LIST */
+ 
++/* START_REGION_OBJECT */
++// as xnu vm_map_region_walk tells the mappings apart; all the server has on a host that says nothing is `shared`
++static unsigned char dtape_region_share_mode(const dtape_memory_region_info_t* region) {
++	if (!region->object_known) {
++		return region->shared ? SM_SHARED : SM_PRIVATE;
++	}
++	if (!region->has_object) {
++		return SM_EMPTY;
++	}
++	if (region->needs_copy) {
++		return SM_COW;
++	}
++	return region->held_elsewhere ? SM_SHARED : SM_PRIVATE;
++};
++
++// never more than the region holds
++static uint32_t dtape_region_resident_pages(const dtape_memory_region_info_t* region) {
++	return region->resident_pages < region->page_count ? region->resident_pages : region->page_count;
++};
++
++// an identifier that says which regions have one object, without handing out what the host calls it
++static uint32_t dtape_region_object_id(const dtape_memory_region_info_t* region) {
++	return (uint32_t)((region->object_id * 0x9e3779b97f4a7c15ull) >> 32);
++};
++/* END_REGION_OBJECT */
++
+ kern_return_t mach_vm_region(vm_map_t map, mach_vm_offset_t* address, mach_vm_size_t* size, vm_region_flavor_t flavor, vm_region_info_t info, mach_msg_type_number_t* count, mach_port_t* object_name) {
+ 	/* START_NULL_MAP: the port named no task */
+ 	if (map == VM_MAP_NULL) {
+@@ -1176,7 +1202,8 @@ kern_return_t mach_vm_region(vm_map_t ma
+ 
+ 	switch (flavor) {
+ 		case VM_REGION_BASIC_INFO:
+-		case VM_REGION_BASIC_INFO_64: {
++		case VM_REGION_BASIC_INFO_64:
++		case VM_REGION_TOP_INFO: {
+ 			kern_return_t kr = KERN_FAILURE;
+ 			dtape_memory_region_info_t region_info;
+ 
+@@ -1197,6 +1224,32 @@ kern_return_t mach_vm_region(vm_map_t ma
+ 			*address = region_info.start_address;
+ 			*size = region_info.page_count * sysconf(_SC_PAGESIZE);
+ 
++			/* START_REGION_TOP_INFO: the pages of the region that are in memory, private or shared */
++			if (flavor == VM_REGION_TOP_INFO) {
++				vm_region_top_info_t out = (vm_region_top_info_t)info;
++
++				if (*count < VM_REGION_TOP_INFO_COUNT) {
++					kr = KERN_INVALID_ARGUMENT;
++					goto region_info_out;
++				}
++				// the counts are the host's; without them there is nothing true to answer
++				if (!region_info.object_known) {
++					kr = KERN_FAILURE;
++					goto region_info_out;
++				}
++				*count = VM_REGION_TOP_INFO_COUNT;
++
++				memset(out, 0, VM_REGION_TOP_INFO_COUNT * sizeof(natural_t));
++				out->share_mode = dtape_region_share_mode(&region_info);
++				out->ref_count = region_info.object_references;
++				out->obj_id = dtape_region_object_id(&region_info);
++				if (out->share_mode == SM_PRIVATE) {
++					out->private_pages_resident = dtape_region_resident_pages(&region_info);
++				} else {
++					out->shared_pages_resident = dtape_region_resident_pages(&region_info);
++				}
++			} else
++			/* END_REGION_TOP_INFO */
+ 			if (flavor == VM_REGION_BASIC_INFO_64) {
+ 				vm_region_basic_info_64_t out = (vm_region_basic_info_64_t)info;
+ 
+@@ -1317,7 +1370,9 @@ kern_return_t mach_vm_region_recurse(vm_
+ 		}
+ 
+ 		out->offset = region_info.map_offset;
+-		out->share_mode = region_info.shared ? SM_SHARED : SM_PRIVATE;
++		out->share_mode = dtape_region_share_mode(&region_info);
++		out->ref_count = region_info.object_references;
++		out->object_id = dtape_region_object_id(&region_info);
+ 		out->max_protection = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE;
+ 		kr = KERN_SUCCESS;
+ 	/* START_REGION_FULL_INFO: any other count used to get success with the reply buffer left as it was */
+@@ -1331,7 +1386,7 @@ kern_return_t mach_vm_region_recurse(vm_
+ 			filled = VM_REGION_SUBMAP_INFO_V1_COUNT_64;
+ 		}
+ 
+-		// page counts, tags and object ids are not tracked and stay zero
++		// swapped and dirtied page counts and tags are not known and stay zero
+ 		memset(out, 0, filled * sizeof(natural_t));
+ 
+ 		if (region_info.protection & dtape_memory_protection_read) {
+@@ -1345,7 +1400,10 @@ kern_return_t mach_vm_region_recurse(vm_
+ 		}
+ 
+ 		out->offset = region_info.map_offset;
+-		out->share_mode = region_info.shared ? SM_SHARED : SM_PRIVATE;
++		out->share_mode = dtape_region_share_mode(&region_info);
++		out->ref_count = region_info.object_references;
++		out->object_id = dtape_region_object_id(&region_info);
++		out->pages_resident = dtape_region_resident_pages(&region_info);
+ 		out->max_protection = VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE;
+ 		*infoCnt = filled;
+ 		kr = KERN_SUCCESS;
