@@ -773,3 +773,5 @@ xnu xnu-listen-registry-remove.patch
 xnu xnu-emulation-close-knotes.patch
 # libkqueue-close-knotes.patch: the close hook runs on an open descriptor; vnode watches are dropped with the others.
 libkqueue libkqueue-close-knotes.patch
+# xnu-emulation-spawn-close-knotes.patch: the close file action of posix_spawn drops kqueue watches.
+xnu xnu-emulation-spawn-close-knotes.patch

@@ -1,0 +1,22 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
+index e82f852..124ef57 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
+@@ -42,6 +42,8 @@
+ 
+ #include <darlingserver/rpc.h>
+ 
++extern void kqueue_closed_fd(int fd);
++
+ #ifndef _POSIX_SPAWN_DISABLE_ASLR
+ #define _POSIX_SPAWN_DISABLE_ASLR 0x0100
+ #endif
+@@ -309,6 +311,8 @@ no_fork:
+ 							ret = -EPERM;
+ 							goto fail;
+ 						}
++						// a SETEXEC spawn may still fail and leave the caller alive: the watch goes with the descriptor
++						kqueue_closed_fd(act->psfaa_filedes);
+ 						ret = close_internal(act->psfaa_filedes);
+ 						if (ret != 0)
+ 							goto fail;
