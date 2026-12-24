@@ -1517,23 +1517,15 @@ static void vchroot_unexpand_interpreter(struct load_results* lr) {
 	if (lr->root_path) {
 		length = strlen(lr->argv[0]);
 
-		if (strncmp(lr->argv[0], lr->root_path, lr->root_path_length) == 0) {
-			memmove(unexpanded, lr->argv[0] + lr->root_path_length, length - lr->root_path_length + 1);
-		} else {
-			/* Guard against overflow: SYSTEM_ROOT prefix + interpreter path
-			 * must fit in unexpanded[4096].  Truncate and warn if too long. */
-			size_t prefix_len = sizeof(SYSTEM_ROOT) - 1;
-			size_t avail = sizeof(unexpanded) - prefix_len - 1;
-			if (length > avail) {
-				fprintf(stderr,
-				    "[darling-mldr] WARNING: interpreter path too long"
-				    " (%zu > %zu), truncating\n", length, avail);
-				length = avail;
-			}
-			memmove(unexpanded + prefix_len, lr->argv[0], length + 1);
-			memcpy(unexpanded, SYSTEM_ROOT, prefix_len);
-			unexpanded[prefix_len + length] = '\0';
+		/* a cut path names another file: the image is replaced already, so there is nobody to tell but stderr */
+		const size_t inside = mldr_root_prefix(lr, lr->argv[0]);
+		const size_t prefix_len = inside > 0 ? 0 : sizeof(SYSTEM_ROOT) - 1;
+		if (prefix_len + length - inside >= sizeof(unexpanded)) {
+			fprintf(stderr, "Interpreter path was too big\n");
+			exit(1);
 		}
+		memcpy(unexpanded, SYSTEM_ROOT, prefix_len);
+		memcpy(unexpanded + prefix_len, lr->argv[0] + inside, length - inside + 1);
 
 		lr->argv[0] = unexpanded;
 	}

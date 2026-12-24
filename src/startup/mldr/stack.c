@@ -94,26 +94,16 @@ void FUNCTION_NAME(const char* filepath, struct load_results* lr)
 	{
 		exepath_len = strlen(executable_path);
 
-		if (strncmp(executable_path, lr->root_path, lr->root_path_length) == 0)
+		/* a cut path names another file, so one that does not fit ends the program as above */
+		const size_t inside = mldr_root_prefix(lr, executable_path);
+		const size_t prefix_len = inside > 0 ? 0 : sizeof(SYSTEM_ROOT) - 1;
+		if (prefix_len + exepath_len - inside >= sizeof(executable_buf))
 		{
-			memmove(executable_buf, executable_path + lr->root_path_length, exepath_len - lr->root_path_length + 1);
+			fprintf(stderr, "File path was too big\n");
+			exit(1);
 		}
-		else
-		{
-			/* Guard against overflow: SYSTEM_ROOT prefix + path must fit in
-			 * executable_buf[4096].  Truncate and warn rather than corrupt. */
-			size_t prefix_len = sizeof(SYSTEM_ROOT) - 1;
-			size_t avail = sizeof(executable_buf) - prefix_len - 1;
-			if (exepath_len > avail) {
-				fprintf(stderr,
-				    "[darling-mldr] WARNING: executable path too long"
-				    " (%zu > %zu), truncating\n", exepath_len, avail);
-				exepath_len = avail;
-			}
-			memmove(executable_buf + prefix_len, executable_path, exepath_len + 1);
-			memcpy(executable_buf, SYSTEM_ROOT, prefix_len);
-			executable_buf[prefix_len + exepath_len] = '\0';
-		}
+		memmove(executable_buf + prefix_len, executable_path + inside, exepath_len - inside + 1);
+		memcpy(executable_buf, SYSTEM_ROOT, prefix_len);
 		executable_path = executable_buf;
 	}
 

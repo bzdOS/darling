@@ -285,8 +285,7 @@ extern struct load_results mldr_load_results;
 static size_t
 mldr_proc_root_prefix(const char *path)
 {
-    const size_t root_len = mldr_load_results.root_path != NULL ? mldr_load_results.root_path_length : 0;
-    return root_len > 0 && strncmp(path, mldr_load_results.root_path, root_len) == 0 && path[root_len] == '/' ? root_len : 0;
+    return mldr_root_prefix(&mldr_load_results, path);
 }
 
 /*

@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <string.h>
 
 struct load_results {
 	unsigned long mh;
@@ -51,5 +52,14 @@ struct load_results {
 	char** argv;
 	char** envp;
 };
+
+/* How much of a host path the guest does not see: the length of the guest root when the path lies under it, else 0. The
+ * name has to end where the root's does: a directory next to the root may be called "<root>-old". */
+static inline size_t mldr_root_prefix(const struct load_results* lr, const char* path)
+{
+	const size_t root_len = lr->root_path != NULL ? lr->root_path_length : 0;
+
+	return root_len > 0 && strncmp(path, lr->root_path, root_len) == 0 && path[root_len] == '/' ? root_len : 0;
+}
 
 #endif // _MLDR_LOADER_H_
