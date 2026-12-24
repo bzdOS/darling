@@ -20,6 +20,7 @@ signal-host-only-probe 120
 sigsuspend-mask-probe 60
 ptrace-stop-probe 150
 thread-selfusage-probe 60
+fp-state-probe 60
 caller-buffer-probe 120
 mach-unsupported-calls-probe 120
 statfs-mounts-probe 60
