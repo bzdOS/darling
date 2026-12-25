@@ -1,0 +1,18 @@
+diff --git a/QuartzCore/CALayer.m b/QuartzCore/CALayer.m
+index 88c17d9..5befa5b 100644
+--- a/QuartzCore/CALayer.m
++++ b/QuartzCore/CALayer.m
+@@ -1107,8 +1107,11 @@ static void autoresizeSpan(CGFloat *origin, CGFloat *size, CGFloat delta,
+     if (_backgroundColor != NULL) {
+         CGContextSaveGState(context);
+         CGContextSetFillColorWithColor(context, _backgroundColor);
+-        CGContextSetAlpha(context,
+-                          CGColorGetAlpha(_backgroundColor) * alpha);
++        /* START_CALAYER_BACKGROUND_ALPHA_ONCE */
++        // The graphics state alpha multiplies the fill colour at draw time, so
++        // only the accumulated layer opacity belongs in CGContextSetAlpha.
++        CGContextSetAlpha(context, alpha);
++        /* END_CALAYER_BACKGROUND_ALPHA_ONCE */
+         CGContextFillRect(context, _bounds);
+         CGContextRestoreGState(context);
+     }

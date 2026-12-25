@@ -20,9 +20,10 @@
  * of the last sublayer recolours a sublayer composited before it, from #804000 to #6000a0.
  * Runs the event loop until the host has taken its snapshot (DRAW_PROBE_TAKEN), without a host for
  * LAYER_DRAW_SECS (default 15) seconds.
- * Prints LAYER-DRAW-PROBE CHECKS, SURFACE, READY, CHANGED, REFILLED, MOVED, REMARK, INNER and DONE. */
+ * Prints LAYER-DRAW-PROBE CHECKS, ALPHA, SURFACE, READY, CHANGED, REFILLED, MOVED, REMARK, INNER and DONE. */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 typedef struct { double x, y, w, h; } R;
 typedef struct { double m[16]; } T3; /* CATransform3D */
 extern void *objc_getClass(const char *);
@@ -40,6 +41,7 @@ extern void *CGBitmapContextCreate(void *, unsigned long, unsigned long, unsigne
                                    unsigned int);
 extern void CGContextSetRGBFillColor(void *, double, double, double, double);
 extern void CGContextFillRect(void *, R);
+extern void CGContextRelease(void *);
 extern void *CGBitmapContextCreateImage(void *);
 extern void *dlopen(const char *, int);
 extern void *dlsym(void *, const char *);
@@ -508,6 +510,60 @@ static void *new_probe_view(R frame)
                                                         frame);
 }
 
+/* START_LAYER_BACKGROUND_ALPHA_PROBE */
+/* Contract: a layer background with alpha 0.5 over an empty bitmap must leave
+ * pixel alpha 128 at opacity 1, 64 at opacity 0.5, and 64 under a parent layer
+ * of opacity 0.5; the state alpha multiplies the colour alpha only once. */
+static int background_alpha_case(const char *name, void *space, void *layer,
+                                 void *superlayer, double opacity,
+                                 double parent_opacity, const double *color,
+                                 int want)
+{
+    unsigned char bytes[16 * 16 * 4];
+    memset(bytes, 0, sizeof(bytes));
+    void *ctx = CGBitmapContextCreate(bytes, 16, 16, 8, 16 * 4, space,
+                                      2 | (2 << 12)); /* BGRA, alpha last */
+    if (!ctx)
+        return 0;
+
+    begin_without_actions();
+    set_rect(layer, "setFrame:", (R){0, 0, 16, 16});
+    M(layer, S("setBackgroundColor:"), CGColorCreate(space, color));
+    set_double(layer, "setOpacity:", opacity);
+    if (superlayer) {
+        set_rect(superlayer, "setFrame:", (R){0, 0, 16, 16});
+        set_double(superlayer, "setOpacity:", parent_opacity);
+        M(superlayer, S("addSublayer:"), layer);
+    }
+    M(superlayer ? superlayer : layer, S("_renderInContext:flipped:alpha:"), ctx,
+      0, 1.0);
+    M(C("CATransaction"), S("commit"));
+
+    int got = bytes[(8 * 16 + 8) * 4 + 3];
+    printf("LAYER-DRAW-PROBE ALPHA %s %d want %d\n", name, got, want);
+    fflush(stdout);
+    CGContextRelease(ctx);
+    return abs(got - want) <= 2;
+}
+
+static int check_layer_background_alpha(void *space)
+{
+    const double half_red[4] = {1.0, 0.0, 0.0, 0.5};
+    const double red[4] = {1.0, 0.0, 0.0, 1.0};
+    int ok = 1;
+
+    ok &= background_alpha_case("half-background-opacity-1", space, new_layer(), 0,
+                                1.0, 1.0, half_red, 128);
+    ok &= background_alpha_case("half-background-opacity-half", space, new_layer(), 0,
+                                0.5, 1.0, half_red, 64);
+    ok &= background_alpha_case("opaque-background-opacity-half", space, new_layer(), 0,
+                                0.5, 1.0, red, 128);
+    ok &= background_alpha_case("half-background-under-half-parent", space,
+                                new_layer(), new_layer(), 1.0, 0.5, half_red, 64);
+    return ok;
+}
+/* END_LAYER_BACKGROUND_ALPHA_PROBE */
+
 int main(void)
 {
     void *(*msg_window)(void *, void *, R, unsigned long, unsigned long, char) = (void *)objc_msgSend;
@@ -526,11 +582,13 @@ int main(void)
     load_surface_functions();
     int names = check_names(), detach = check_detach(), groups = check_groups(), usecount = check_usecount();
     int walk = check_walk(space);
-    if (names && detach && groups && usecount && walk)
+    int alpha = check_layer_background_alpha(space);
+    if (names && detach && groups && usecount && walk && alpha)
         printf("LAYER-DRAW-PROBE CHECKS ok\n");
     else
-        printf("LAYER-DRAW-PROBE CHECKS failed=%s%s%s%s%s\n", names ? "" : "names,", detach ? "" : "detach,",
-               groups ? "" : "groups,", usecount ? "" : "usecount,", walk ? "" : "walk,");
+        printf("LAYER-DRAW-PROBE CHECKS failed=%s%s%s%s%s%s\n", names ? "" : "names,", detach ? "" : "detach,",
+               groups ? "" : "groups,", usecount ? "" : "usecount,", walk ? "" : "walk,",
+               alpha ? "" : "alpha,");
     fflush(stdout);
 
     void *first = solid_image(space, 0x20, 0x40, 0xc0);
