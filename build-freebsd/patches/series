@@ -1115,10 +1115,14 @@ corefoundation corefoundation-number-compare.patch
 foundation foundation-number-compare.patch
 # corefoundation-array-equality.patch: arrays made by NSArray and by CFArrayCreate with the same objects are equal. Checked by constant-literals-probe.
 corefoundation corefoundation-array-equality.patch
+# cocotron-onyx2d-png-opaque.patch: images without alpha, gray and 24-bit ones encode to PNG with their colours, and NSBitmapImageRep reads each 8-bit layout. Checked by pasteboard-probe.
+cocotron cocotron-onyx2d-png-opaque.patch
 # corefoundation-boolean-number.patch: the CFNumber functions take a CFBoolean for the number it converts to. Checked by constant-literals-probe.
 corefoundation corefoundation-boolean-number.patch
 # corefoundation-array-object-equality.patch: arrays made by NSArray compare their elements by isEqual:, also with arrays made by CF. Checked by constant-literals-probe.
 corefoundation corefoundation-array-object-equality.patch
+# cocotron-appkit-bitmap-red-first.patch: 32-bit bitmaps a program fills hold red first, also without alpha. Checked by pasteboard-probe.
+cocotron cocotron-appkit-bitmap-red-first.patch
 # darlingserver-user-dirs.patch: the server reads user-dirs.dirs instead of running xdg-user-dir
 darlingserver darlingserver-user-dirs.patch
 # udp-options.patch: UDP options and cmsg types for QUIC
@@ -1145,3 +1149,7 @@ darlingserver darlingserver-async-runners.patch
 # xnu-dserver-rpc-call-without-traps.patch: the ids and the signal hold of a server call come from the loader, no trap.
 # Checked by server-call-signals-probe.
 xnu xnu-dserver-rpc-call-without-traps.patch
+# cocotron-onyx2d-bitmap-byte-order.patch: a bitmap without a byte order is big-endian, as in CoreGraphics, for every
+# reader and writer of it; the missing readers are there and the PNG encoder reads through them.
+# Checked by bitmap-order-probe and pasteboard-probe.
+cocotron cocotron-onyx2d-bitmap-byte-order.patch

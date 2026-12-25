@@ -9,6 +9,7 @@
 # while the host did not get its processor, runs a second time, and that run is its result.
 kqchan-probe 120 PROBE_SERVER_KILL=20
 cg-bitmap-format-probe 60
+bitmap-order-probe 60
 msg-x-probe 60
 udp-options-probe 60
 unix-address-echo-probe 60

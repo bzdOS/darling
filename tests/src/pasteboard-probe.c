@@ -699,6 +699,11 @@ static void translucent_image_checks(void)
 	Rect all = { 0, 0, 2, 2 };
 	fill(all);
 	SEND(void, id)(C("NSGraphicsContext"), S("setCurrentContext:"), before);
+	/* the alpha last, the colours multiplied by it */
+	const unsigned char *bytes = SEND(const unsigned char *)(drawn, S("bitmapData"));
+	check("a-bitmap-with-alpha-is-drawn-red-first",
+	    bytes && bytes[0] >= 126 && bytes[0] <= 129 && bytes[1] >= 62 && bytes[1] <= 66 && bytes[2] <= 2 &&
+	    bytes[3] >= 126 && bytes[3] <= 129);
 	check("a-drawn-translucent-pixel-survives-a-copy", same_color(first_pixel_of_the_copy(image_of(drawn)), orange));
 
 	/* blue, green, red, alpha, the colours multiplied by the alpha: the layout a browser hands over */
@@ -710,6 +715,9 @@ static void translucent_image_checks(void)
 	    provider_of(0, bgra, sizeof bgra, 0), 0, 0, 0);
 	id blue_first = SEND(id, id)(SEND(id)(C("NSBitmapImageRep"), S("alloc")), S("initWithCGImage:"), image);
 	check("the-colour-of-a-blue-first-image-is-straight", same_color(first_pixel(blue_first), orange));
+	/* the planes of the decoded bitmap are red first, and its format says so (1: NSAlphaFirstBitmapFormat) */
+	check("the-bitmap-of-a-blue-first-image-is-not-alpha-first",
+	    (SEND(unsigned long)(blue_first, S("bitmapFormat")) & 1) == 0);
 	check("a-blue-first-image-survives-a-copy",
 	    same_color(first_pixel_of_the_copy(image_of(blue_first)), orange));
 
@@ -717,6 +725,155 @@ static void translucent_image_checks(void)
 	check("an-image-without-a-representation-offers-no-type", SEND(unsigned long)(types, S("count")) == 0);
 }
 /* END_PROBE_TRANSLUCENT_IMAGES */
+
+/* START_PROBE_OPAQUE_IMAGES */
+/* writes the rep as a PNG and gives the first pixel of what is read back */
+static id first_pixel_of_its_png(id rep)
+{
+	id properties = SEND(id)(C("NSDictionary"), S("dictionary"));
+	/* 4: NSPNGFileType */
+	id png = SEND(id, unsigned long, id)(rep, S("representationUsingType:properties:"), 4, properties);
+	if (!png || !SEND(unsigned long)(png, S("length")))
+		return 0;
+	return first_pixel(SEND(id, id)(C("NSBitmapImageRep"), S("imageRepWithData:"), png));
+}
+
+/* images without alpha, as a browser hands over an opaque picture, and a gray one */
+static void opaque_image_checks(void)
+{
+	void *cg = dlopen(FW "CoreGraphics.framework/Versions/A/CoreGraphics", RTLD_NOW);
+	if (!cg)
+		die("cannot load the frameworks");
+	id (*provider_of)(void *, const void *, size_t, void *) = need(cg, "CGDataProviderCreateWithData");
+	id (*image_of_bytes)(size_t, size_t, size_t, size_t, size_t, id, uint32_t, id, const void *, int, int) =
+	    need(cg, "CGImageCreate");
+	id (*device_rgb)(void) = need(cg, "CGColorSpaceCreateDeviceRGB");
+	id (*device_gray)(void) = need(cg, "CGColorSpaceCreateDeviceGray");
+
+	/* one orange pixel in each layout, the unused byte unlike any channel; 6: the unused byte named first,
+	 * 5: named last; 0x2000 and 0x4000: the 32-bit byte orders, without either: the default one, which is big */
+	static const struct {
+		const char *name;
+		uint32_t info;
+		unsigned size;
+		unsigned char pixel[4];
+	} layouts[] = {
+		{ "bgrx", 6 | 0x2000, 4, { 0, 128, 255, 64 } },
+		{ "xbgr", 5 | 0x2000, 4, { 64, 0, 128, 255 } },
+		{ "xrgb", 6 | 0x4000, 4, { 64, 255, 128, 0 } },
+		{ "rgbx", 5 | 0x4000, 4, { 255, 128, 0, 64 } },
+		{ "default-order-xrgb", 6, 4, { 64, 255, 128, 0 } },
+		{ "default-order-rgbx", 5, 4, { 255, 128, 0, 64 } },
+		{ "24-bit-rgb", 0, 3, { 255, 128, 0 } },
+	};
+	static unsigned char pixels[sizeof layouts / sizeof layouts[0]][16];
+	id orange = color_rgb(1.0, 0.5, 0.0);
+	char name[80];
+	for (size_t i = 0; i < sizeof layouts / sizeof layouts[0]; i++) {
+		unsigned size = layouts[i].size;
+		for (unsigned p = 0; p < 4; p++)
+			memcpy(pixels[i] + p * size, layouts[i].pixel, size);
+		id image = image_of_bytes(2, 2, 8, 8 * size, 2 * size, device_rgb(), layouts[i].info,
+		    provider_of(0, pixels[i], 4 * size, 0), 0, 0, 0);
+		id rep = SEND(id, id)(SEND(id)(C("NSBitmapImageRep"), S("alloc")), S("initWithCGImage:"), image);
+		snprintf(name, sizeof name, "an-opaque-%s-image-encodes-to-png", layouts[i].name);
+		check(name, same_color(first_pixel_of_its_png(rep), orange));
+		snprintf(name, sizeof name, "an-opaque-%s-image-gives-its-colour", layouts[i].name);
+		check(name, same_color(SEND(id, long, long)(rep, S("colorAtX:y:"), 1, 1), orange));
+	}
+
+	/* 3x3: nine bytes, not a multiple of four. The guard bytes behind them must not turn up behind the bitmap */
+	static unsigned char gray[16] = {
+		128, 40, 70, 100, 130, 160, 190, 220, 250, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab,
+	};
+	id image = image_of_bytes(3, 3, 8, 8, 3, device_gray(), 0, provider_of(0, gray, 9, 0), 0, 0, 0);
+	id rep = SEND(id, id)(SEND(id)(C("NSBitmapImageRep"), S("alloc")), S("initWithCGImage:"), image);
+	check("a-gray-image-encodes-to-png",
+	    same_color(first_pixel_of_its_png(rep), color_rgb(128 / 255.0, 128 / 255.0, 128 / 255.0)));
+	const unsigned char *data = SEND(const unsigned char *)(rep, S("bitmapData"));
+	check("a-gray-bitmap-keeps-its-bytes", data && !memcmp(data, gray, 9));
+	/* the block the allocator hands out for nine bytes has sixteen */
+	int inside = data != 0;
+	for (int i = 9; inside && i < 16; i++)
+		inside = data[i] != 0xab;
+	check("a-gray-bitmap-is-not-written-past-its-end", inside);
+}
+/* END_PROBE_OPAQUE_IMAGES */
+
+/* START_PROBE_MADE_BITMAPS */
+static id made_bitmap(int samples, signed char alpha, unsigned long format)
+{
+	void *appkit = dlopen(FW "AppKit.framework/Versions/C/AppKit", RTLD_NOW);
+	if (!appkit)
+		die("cannot load the frameworks");
+	id space_name = *(id *)need(appkit, "NSDeviceRGBColorSpace");
+	return SEND(id, void *, int, int, int, int, signed char, signed char, id, unsigned long, int, int)(
+	    SEND(id)(C("NSBitmapImageRep"), S("alloc")),
+	    S("initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:"
+	      "colorSpaceName:bitmapFormat:bytesPerRow:bitsPerPixel:"), 0, 2, 2, 8, samples, alpha, 0, space_name, format,
+	    0, 32);
+}
+
+/* 32-bit bitmaps a program makes: the components lie in their order, red first, and without alpha the last byte is
+ * unused. 0x200: NSBitmapFormatThirtyTwoBitLittleEndian, the same pixel backwards */
+static void made_bitmap_checks(void)
+{
+	static const struct {
+		const char *name;
+		int samples;
+		signed char alpha;
+		unsigned long format;
+		unsigned char pixel[4];
+	} made[] = {
+		{ "rgb-bitmap", 3, 0, 0, { 255, 128, 0, 64 } },
+		{ "rgba-bitmap", 4, 1, 0, { 255, 128, 0, 255 } },
+		{ "little-endian-rgb-bitmap", 3, 0, 0x200, { 64, 0, 128, 255 } },
+	};
+	id orange = color_rgb(1.0, 0.5, 0.0);
+	char name[80];
+	for (size_t i = 0; i < sizeof made / sizeof made[0]; i++) {
+		id rep = made_bitmap(made[i].samples, made[i].alpha, made[i].format);
+		unsigned char *data = SEND(unsigned char *)(rep, S("bitmapData"));
+		for (unsigned p = 0; data && p < 4; p++)
+			memcpy(data + p * 4, made[i].pixel, 4);
+		snprintf(name, sizeof name, "a-made-%s-encodes-to-png", made[i].name);
+		check(name, data && same_color(first_pixel_of_its_png(rep), orange));
+	}
+
+	/* a colour set in a pixel, and one drawn into a bitmap with alpha, are stored in the order of the components */
+	id painted = made_bitmap(4, 1, 0);
+	SEND(void, id, long, long)(painted, S("setColor:atX:y:"), orange, 1, 1);
+	const unsigned char *stored = SEND(const unsigned char *)(painted, S("bitmapData"));
+	long at = stored ? SEND(long)(painted, S("bytesPerRow")) + 4 : 0;
+	check("a-colour-set-in-a-bitmap-is-stored-red-first",
+	    stored && stored[at] >= 253 && stored[at + 1] >= 126 && stored[at + 1] <= 128 && stored[at + 2] <= 2 &&
+	    stored[at + 3] >= 253);
+
+	/* and backwards in a little-endian one */
+	painted = made_bitmap(3, 0, 0x200);
+	SEND(void, id, long, long)(painted, S("setColor:atX:y:"), orange, 1, 1);
+	stored = SEND(const unsigned char *)(painted, S("bitmapData"));
+	at = stored ? SEND(long)(painted, S("bytesPerRow")) + 4 : 0;
+	check("a-colour-set-in-a-little-endian-bitmap-is-stored-backwards",
+	    stored && stored[at + 1] <= 2 && stored[at + 2] >= 126 && stored[at + 2] <= 128 && stored[at + 3] >= 253);
+
+	id rep = made_bitmap(3, 0, 0);
+	id context = SEND(id, id)(C("NSGraphicsContext"), S("graphicsContextWithBitmapImageRep:"), rep);
+	if (context) {
+		id before = SEND(id)(C("NSGraphicsContext"), S("currentContext"));
+		void *appkit = dlopen(FW "AppKit.framework/Versions/C/AppKit", RTLD_NOW);
+		void (*fill)(Rect) = need(appkit, "NSRectFill");
+		SEND(void, id)(C("NSGraphicsContext"), S("setCurrentContext:"), context);
+		SEND(void)(orange, S("set"));
+		Rect all = { 0, 0, 2, 2 };
+		fill(all);
+		SEND(void, id)(C("NSGraphicsContext"), S("setCurrentContext:"), before);
+	}
+	const unsigned char *data = SEND(const unsigned char *)(rep, S("bitmapData"));
+	check("a-bitmap-without-alpha-is-drawn-red-first",
+	    context && data && data[0] >= 253 && data[1] >= 126 && data[1] <= 130 && data[2] <= 2);
+}
+/* END_PROBE_MADE_BITMAPS */
 
 static void image_checks(void)
 {
@@ -852,6 +1009,8 @@ int main(int argc, char **argv)
 
 	image_checks();
 	translucent_image_checks();
+	opaque_image_checks();
+	made_bitmap_checks();
 	two_programs();
 	another_client();
 

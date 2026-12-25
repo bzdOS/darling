@@ -1,0 +1,179 @@
+--- a/AppKit/NSBitmapImageRep.m
++++ b/AppKit/NSBitmapImageRep.m
+@@ -385,25 +385,54 @@
+             // of an image or image source
+             CFDataRef bitmapData = CGDataProviderCopyData(provider);
+             const unsigned char *bytes = CFDataGetBytePtr(bitmapData);
+-            int i, length = _bytesPerRow * _pixelsHigh;
++            size_t length = MIN((size_t) (_bytesPerRow * _pixelsHigh),
++                                (size_t) CFDataGetLength(bitmapData));
+ 
+-            if (bitmapInfo ==
+-                (kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big)) {
+-                for (i = 0; i < length; i++)
+-                    _bitmapPlanes[0][i] = bytes[i];
+-            } else {
+-                for (i = 0; i < length; i += 4) {
+-                    unsigned char b = bytes[i + 0];
+-                    unsigned char g = bytes[i + 1];
+-                    unsigned char r = bytes[i + 2];
+-                    unsigned char a = bytes[i + 3];
+-
+-                    _bitmapPlanes[0][i + 0] = r;
+-                    _bitmapPlanes[0][i + 1] = g;
+-                    _bitmapPlanes[0][i + 2] = b;
+-                    _bitmapPlanes[0][i + 3] = a;
++            memcpy(_bitmapPlanes[0], bytes, length);
++
++            // START_BITMAP_RED_FIRST
++            // Contract: the planes of an 8-bit RGB image with four-byte pixels are red, green, blue, alpha, the alpha
++            // 255 where the image has none. Other images keep their bytes as they are.
++            if (_bitsPerSample == 8 && _bitsPerPixel == 32 &&
++                _samplesPerPixel - (_hasAlpha ? 1 : 0) == 3) {
++                CGImageAlphaInfo alpha = bitmapInfo & kCGBitmapAlphaInfoMask;
++                CGBitmapInfo order = bitmapInfo & kCGBitmapByteOrderMask;
++                BOOL alphaFirst = alpha == kCGImageAlphaPremultipliedFirst ||
++                                  alpha == kCGImageAlphaFirst ||
++                                  alpha == kCGImageAlphaNoneSkipFirst;
++                // where the channels are in a pixel: A,R,G,B or R,G,B,A, backwards in a little-endian word, which
++                // is what Onyx2D takes order Default for
++                int r = alphaFirst ? 1 : 0, a = alphaFirst ? 0 : 3;
++                int g = r + 1, b = r + 2;
++                if (order != kCGBitmapByteOrder32Big) {
++                    r = 3 - r;
++                    g = 3 - g;
++                    b = 3 - b;
++                    a = 3 - a;
++                }
++                // Default with alpha named last does not say where alpha is (a drawn image and a buffer a program
++                // filled differ): the last byte stays alpha
++                if (order == kCGBitmapByteOrderDefault &&
++                    (alpha == kCGImageAlphaPremultipliedLast || alpha == kCGImageAlphaLast)) {
++                    r = 2;
++                    g = 1;
++                    b = 0;
++                    a = 3;
++                }
++                for (NSInteger y = 0; y < _pixelsHigh; y++) {
++                    for (NSInteger x = 0; x < _pixelsWide; x++) {
++                        size_t at = y * _bytesPerRow + x * 4;
++                        if (at + 4 > length)
++                            break;
++                        unsigned char *to = _bitmapPlanes[0] + at;
++                        to[0] = bytes[at + r];
++                        to[1] = bytes[at + g];
++                        to[2] = bytes[at + b];
++                        to[3] = _hasAlpha ? bytes[at + a] : 255;
++                    }
+                 }
+             }
++            // END_BITMAP_RED_FIRST
+             CFRelease(bitmapData);
+         }
+     }
+@@ -554,7 +583,7 @@
+     if (_isPlanar) {
+         NSUnimplementedMethod();
+     } else {
+-        if (_bitsPerPixel / _samplesPerPixel != 8) {
++        if (_bitsPerSample != 8) {
+             NSUnimplementedMethod();
+         }
+         unsigned char *bits =
+@@ -573,9 +602,11 @@
+ - (NSColor *) colorAtX: (NSInteger) x y: (NSInteger) y {
+     if (x < 0 || x >= [self pixelsWide] || y < 0 || y >= [self pixelsHigh])
+         return nil;
+-    [self createBitmapIfNeeded];
+-    if (_isPlanar || _bitsPerPixel / _samplesPerPixel != 8 || _samplesPerPixel < 3)
++    // the format is checked before the data is read; pixels may hold more bytes than samples
++    if (_isPlanar || _bitsPerSample != 8 || _samplesPerPixel < 3 || _bitsPerPixel % 8 != 0 ||
++        _bitsPerPixel < 8 * _samplesPerPixel)
+         return nil;
++    [self createBitmapIfNeeded];
+ 
+     unsigned char *bits = _bitmapPlanes[0] + _bytesPerRow * y + (x * _bitsPerPixel) / 8;
+     CGFloat r, g, b, a = 1.0;
+@@ -791,7 +822,7 @@
+             NULL, _bitmapPlanes[0], _bytesPerRow * _pixelsHigh, NULL);
+ 
+     CGImageRef image = CGImageCreate(
+-            _pixelsWide, _pixelsHigh, _bitsPerPixel / _samplesPerPixel,
++            _pixelsWide, _pixelsHigh, _bitsPerSample,
+             _bitsPerPixel, _bytesPerRow, [self CGColorSpace],
+             [self CGBitmapInfo], provider, NULL, NO, kCGRenderingIntentDefault);
+ 
+--- a/Onyx2D/O2Encoder_PNG.m
++++ b/Onyx2D/O2Encoder_PNG.m
+@@ -91,26 +91,27 @@
+             png_ptr,
+             3); // range is 0 (NONE) to 9 (BEST) - 3 is a reasonable compromise
+ 
++    size_t bpp = O2ImageGetBitsPerPixel(image);
++    png_byte color_type = PNG_COLOR_TYPE_RGB_ALPHA;
++
+     @try {
+         png_set_write_fn(png_ptr, self, o2png_write_data, NULL);
+ 
+-        png_byte color_type;
+-        switch (O2ImageGetBitmapInfo(image) & kO2BitmapAlphaInfoMask) {
+-        case kO2ImageAlphaNone:
+-            color_type = PNG_COLOR_TYPE_RGB;
+-            break;
+-        case kO2ImageAlphaNoneSkipLast:
+-            png_set_filler(png_ptr, 0, PNG_FILLER_AFTER);
+-            color_type = PNG_COLOR_TYPE_RGB;
+-            break;
+-        case kO2ImageAlphaNoneSkipFirst:
+-            png_set_filler(png_ptr, 0, PNG_FILLER_BEFORE);
+-            color_type = PNG_COLOR_TYPE_RGB;
+-            break;
+-        default:
++        // START_PNG_COLOR_TYPE
++        // libpng reads a row as long as the header describes it: an image whose pixels are shorter than that is
++        // refused instead of being read past its end.
++        BOOL opaque = alpha == kO2ImageAlphaNone || alpha == kO2ImageAlphaNoneSkipLast ||
++                      alpha == kO2ImageAlphaNoneSkipFirst;
++        if (!opaque && bpp >= 32)
+             color_type = PNG_COLOR_TYPE_RGB_ALPHA;
+-            break;
+-        }
++        else if (opaque && (bpp == 24 || bpp == 32))
++            color_type = PNG_COLOR_TYPE_RGB;
++        else if (opaque && bpp == 8 &&
++                 O2ColorSpaceGetModel(O2ImageGetColorSpace(image)) == kO2ColorSpaceModelMonochrome)
++            color_type = PNG_COLOR_TYPE_GRAY;
++        else
++            [NSException raise: @"PNG exception" format: @"no PNG colour type for %zu-bit pixels", bpp];
++        // END_PNG_COLOR_TYPE
+ 
+         png_set_IHDR(png_ptr, info_ptr, width, height, bit_depth, color_type,
+                      PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_BASE,
+@@ -129,6 +130,16 @@
+         goto out;
+     }
+ 
++    // START_PNG_UNUSED_BYTE
++    // The unused byte of a four-byte opaque pixel is not written: XRGB and XBGR have it first, RGBX and BGRX last
++    // (order Default is little-endian, as O2Image reads it). libpng takes this only once the header has set the
++    // number of channels.
++    if (bpp == 32 && (alpha == kO2ImageAlphaNoneSkipFirst || alpha == kO2ImageAlphaNoneSkipLast)) {
++        BOOL first = (alpha == kO2ImageAlphaNoneSkipFirst) == (order == kO2BitmapByteOrder32Big);
++        png_set_filler(png_ptr, 0, first ? PNG_FILLER_BEFORE : PNG_FILLER_AFTER);
++    }
++    // END_PNG_UNUSED_BYTE
++
+     switch (O2ImageGetBitmapInfo(image) & kO2BitmapByteOrderMask) {
+     case kO2BitmapByteOrder16Little:
+         bit_depth = 4;
+@@ -145,7 +156,9 @@
+     case kO2BitmapByteOrderDefault:
+     default:
+ #ifdef __LITTLE_ENDIAN__
+-        png_set_bgr(png_ptr);
++        // three-byte pixels are R, G, B in memory: there is no 32-bit word to be little-endian
++        if (bpp != 24)
++            png_set_bgr(png_ptr);
+ #endif
+         break;
+     }

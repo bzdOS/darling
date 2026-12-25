@@ -1,0 +1,55 @@
+--- a/AppKit/NSBitmapImageRep.m
++++ b/AppKit/NSBitmapImageRep.m
+@@ -979,9 +979,19 @@
+ 
+ - (CGBitmapInfo) CGBitmapInfo {
+     CGBitmapInfo result = kCGBitmapByteOrderDefault;
++    /* START_BITMAP_COMPONENT_ORDER */
++    // The components of a four-byte RGB pixel lie in memory in their order, red first: a big-endian word, whose last byte
++    // is unused without alpha. A bitmap made as a 32-bit little-endian one holds them backwards, which the default order
++    // means here.
++    BOOL redFirst = _bitsPerPixel == 32 && _bitsPerSample == 8 && _samplesPerPixel - (_hasAlpha ? 1 : 0) == 3 &&
++                    !(_bitmapFormat & NSAlphaFirstBitmapFormat);
++    // NSBitmapFormatThirtyTwoBitLittleEndian
++    BOOL littleEndian = (_bitmapFormat & (1 << 9)) != 0;
+ 
++    if (redFirst && !littleEndian)
++        result |= kCGBitmapByteOrder32Big;
+     if (![self hasAlpha])
+-        result |= kCGImageAlphaNone;
++        result |= redFirst ? kCGImageAlphaNoneSkipLast : kCGImageAlphaNone;
+     else {
+         if (_bitmapFormat & NSAlphaFirstBitmapFormat) {
+             if (_bitmapFormat & NSAlphaNonpremultipliedBitmapFormat)
+@@ -995,6 +1005,7 @@
+                 result |= kCGImageAlphaPremultipliedLast;
+         }
+     }
++    /* END_BITMAP_COMPONENT_ORDER */
+     if (_bitmapFormat & NSFloatingPointSamplesBitmapFormat)
+         result |= kCGBitmapFloatComponents;
+ 
+--- a/AppKit/NSImagePasteboard.m
++++ b/AppKit/NSImagePasteboard.m
+@@ -14,8 +14,8 @@
+ @implementation NSImage (NSPasteboardSupport)
+ 
+ /* START_NSIMAGE_PASTEBOARD_DATA */
+-/* The PNG encoder takes a bitmap with alpha last and no byte order for blue first, but drawing into a rep leaves such
+- * a bitmap alpha first in memory. The TIFF encoder reads it as it was drawn, and the PNG encoder is right for what the
++/* The PNG encoder takes a bitmap with alpha last and no byte order for blue first, but drawing into a bitmap context
++ * of that order leaves it alpha first in memory. The TIFF encoder reads it as it was drawn, and the PNG encoder is right for what the
+  * TIFF decoder gives. */
+ static BOOL isDrawnLayout(NSBitmapImageRep *rep)
+ {
+--- a/Onyx2D/O2Encoder_PNG.m
++++ b/Onyx2D/O2Encoder_PNG.m
+@@ -102,7 +102,7 @@
+         // refused instead of being read past its end.
+         BOOL opaque = alpha == kO2ImageAlphaNone || alpha == kO2ImageAlphaNoneSkipLast ||
+                       alpha == kO2ImageAlphaNoneSkipFirst;
+-        if (!opaque && bpp >= 32)
++        if (!opaque && bpp == 32 && O2ImageGetBitsPerComponent(image) == 8)
+             color_type = PNG_COLOR_TYPE_RGB_ALPHA;
+         else if (opaque && (bpp == 24 || bpp == 32))
+             color_type = PNG_COLOR_TYPE_RGB;

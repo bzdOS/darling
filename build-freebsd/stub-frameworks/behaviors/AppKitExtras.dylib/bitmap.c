@@ -11,12 +11,7 @@
  *   -colorAtX:y:       a calibrated RGB (3+ samples) or white (1 sample) NSColor, alpha unpremultiplied
  * Both read through the public accessors (-getBitmapDataPlanes:, -bytesPerRow, ...), so the lazily created
  * bitmap of the image is made by AppKit itself. Float samples return nil/0.
- *
- * -CGBitmapInfo: drawing into a rep (lockFocus, +[NSGraphicsContext graphicsContextWithBitmapImageRep:]) makes
- * a CGBitmapContext over the rep's memory with this info. The 32 bit RGBA layout of a rep is the bytes R,G,B,A
- * but the default byte order of the context writes the word in host order, so the bytes landed as A,B,G,R
- * (colour 51,102,153,255 read back 255,153,102,51). 8 bit, 32 bit pixel, integer reps get kCGBitmapByteOrder32Big
- * added to the info (alpha last or first alike), which is the memory order getPixel and bitmapData promise. */
+ * The samples of a pixel lie in memory in their order, backwards in a 32-bit little-endian one. */
 #include "../objc-proto.h"
 extern IMP class_replaceMethod(Class cls, SEL name, IMP imp, const char *types);
 struct mach_header;
@@ -27,6 +22,7 @@ extern void _dyld_register_func_for_add_image(void (*func)(const struct mach_hea
 #define NS_ALPHA_FIRST 1UL
 #define NS_ALPHA_NONPREMULT 2UL
 #define NS_FLOAT 4UL
+#define NS_LITTLE_32 (1UL << 9)
 
 static int get_pixel(id self, long x, long y, unsigned long *pixel, int max)
 {
@@ -34,16 +30,22 @@ static int get_pixel(id self, long x, long y, unsigned long *pixel, int max)
     long bps = SEND_L(self, "bitsPerSample"), spp = SEND_L(self, "samplesPerPixel");
     long bpp = SEND_L(self, "bitsPerPixel"), bpr = SEND_L(self, "bytesPerRow");
     int planar = (int)(signed char)SEND_L(self, "isPlanar");
-    int i;
+    long fmt;
+    int i, first, backwards;
 
     if (!pixel || x < 0 || y < 0 || x >= SEND_L(self, "pixelsWide") || y >= SEND_L(self, "pixelsHigh"))
         return 0;
-    if (SEND_L(self, "bitmapFormat") & NS_FLOAT)
+    fmt = SEND_L(self, "bitmapFormat");
+    if (fmt & NS_FLOAT)
         return 0;
     if (bps <= 0)
         bps = 8;
     if (spp > max)
         spp = max;
+    /* an alpha-first pixel without alpha has its unused byte first */
+    first = !planar && bps == 8 && bpp == 32 && (fmt & NS_ALPHA_FIRST) &&
+            !(signed char)SEND_L(self, "hasAlpha");
+    backwards = !planar && bps == 8 && bpp == 32 && (fmt & NS_LITTLE_32);
     ((void (*)(id, SEL, unsigned char **))objc_msgSend)(self, S("getBitmapDataPlanes:"), planes);
     for (i = 0; i < spp; i++) {
         const unsigned char *row;
@@ -53,7 +55,7 @@ static int get_pixel(id self, long x, long y, unsigned long *pixel, int max)
             bit = x * bps;
         } else {
             row = planes[0] ? planes[0] + bpr * y : 0;
-            bit = x * bpp + i * bps;
+            bit = x * bpp + (backwards ? 3 - (first + i) : first + i) * bps;
         }
         if (!row) {
             pixel[i] = 0;
@@ -121,19 +123,6 @@ static id color_at_imp(id self, SEL cmd, long x, long y)
     return 0;
 }
 
-#define CG_BYTE_ORDER_MASK 0x7000UL
-#define CG_BYTE_ORDER_32BIG 0x4000UL
-static unsigned long (*orig_cg_bitmap_info)(id, SEL);
-
-static unsigned long cg_bitmap_info_imp(id self, SEL cmd)
-{
-    unsigned long info = orig_cg_bitmap_info ? orig_cg_bitmap_info(self, cmd) : 0;
-    if (SEND_L(self, "bitsPerSample") == 8 && SEND_L(self, "bitsPerPixel") == 32 && !SEND_L(self, "isPlanar") &&
-        !(SEND_L(self, "bitmapFormat") & NS_FLOAT) && !(info & CG_BYTE_ORDER_MASK))
-        info |= CG_BYTE_ORDER_32BIG;
-    return info;
-}
-
 static int done;
 
 static void try_add(void)
@@ -146,7 +135,6 @@ static void try_add(void)
         return;
     class_replaceMethod(c, S("getPixel:atX:y:"), (IMP)get_pixel_imp, "v40@0:8^Q16q24q32");
     class_replaceMethod(c, S("colorAtX:y:"), (IMP)color_at_imp, "@32@0:8q16q24");
-    orig_cg_bitmap_info = (unsigned long (*)(id, SEL))class_replaceMethod(c, S("CGBitmapInfo"), (IMP)cg_bitmap_info_imp, "I16@0:8");
     done = 1;
 }
 
