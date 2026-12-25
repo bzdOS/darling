@@ -1063,6 +1063,8 @@ xnu xnu-file-calls-true.patch
 cocotron cocotron-wayland-connection-lost.patch
 # xnu-emulation-cancel-points.patch: waitid, fsync and fdatasync end at pthread_cancel, waitid$NOCANCEL does not
 xnu xnu-emulation-cancel-points.patch
+# darlingserver-psynch-refusal-log.patch: a psynch call that was refused leaves a line with its thread, code and lock
+darlingserver darlingserver-psynch-refusal-log.patch
 # no-sigpipe.patch: SO_NOSIGPIPE, F_SETNOSIGPIPE and F_GETNOSIGPIPE reach the host socket
 xnu no-sigpipe.patch
 # udp-options.patch: UDP options and cmsg types for QUIC

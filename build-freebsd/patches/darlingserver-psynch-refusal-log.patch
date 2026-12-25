@@ -1,0 +1,54 @@
+--- a/src/thread.cpp
++++ b/src/thread.cpp
+@@ -1282,6 +1282,14 @@
+ 		}
+ 		if (call->isBSDTrap()) {
+ 			// a positive code is an XNU errno, bits of the psynch code included; the guest makes an errno of it as it is
++			// one other than a timeout or an interrupt ends the guest process in libpthread: say which call it was
++			int refusal = resultCode & 0xff;
++			if (refusal != 0 && refusal != ETIMEDOUT && refusal != EINTR) {
++				auto process = currentThreadVar->process();
++				threadLog.error() << Call::callNumberToString(call->number()) << " refused: pid=" << (process ? process->nsid() : -1)
++					<< " tid=" << currentThreadVar->nsid() << " code=" << resultCode
++					<< " lock=0x" << std::hex << call->lockWord() << std::dec << threadLog.endLog;
++			}
+ 			call->sendBSDReply(resultCode, currentThreadVar->_bsdReturnValue);
+ 		} else {
+ 			call->sendBasicReply(resultCode);
+--- a/src/call.cpp
++++ b/src/call.cpp
+@@ -347,6 +347,10 @@
+ 
+ bool DarlingServer::Call::isBSDTrap() const {
+ 	return false;
++};
++
++uint64_t DarlingServer::Call::lockWord() const {
++	return 0;
+ };
+ 
+ void DarlingServer::Call::sendReply(Message&& reply) {
+--- a/internal-include/darlingserver/call.hpp
++++ b/internal-include/darlingserver/call.hpp
+@@ -80,6 +80,8 @@
+ 
+ 		virtual bool isXNUTrap() const;
+ 		virtual bool isBSDTrap() const;
++		// first 64-bit argument of a psynch call: the lock word, 0 for every other call
++		virtual uint64_t lockWord() const;
+ 
+ 		DSERVER_CLASS_DECLS;
+ 	};
+--- a/scripts/generate-rpc-wrappers.py
++++ b/scripts/generate-rpc-wrappers.py
+@@ -1196,6 +1196,10 @@
+ 		internal_header.write("\t\tvoid sendBSDReply(int resultCode, uint32_t returnValue) override { \\\n")
+ 		internal_header.write("\t\t\t_sendReply(resultCode, returnValue); \\\n")
+ 		internal_header.write("\t\t}; \\\n")
++		if call_name.startswith("psynch_"):
++			internal_header.write("\t\tuint64_t lockWord() const override { \\\n")
++			internal_header.write("\t\t\treturn _body.{0}; \\\n".format(call_parameters[0][0]))
++			internal_header.write("\t\t}; \\\n")
+ 
+ 	internal_header.write("\t}; \\\n")
+ internal_header.write("\n")
