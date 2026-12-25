@@ -1212,3 +1212,6 @@ cocotron cocotron-appkit-workspace-answers.patch
 # cocotron-appkit-spell-async.patch: the asynchronous spell check and the correction indicator call their handler.
 # Checked by spell-async-probe. Applies after cocotron-appkit-spell-language.patch.
 cocotron cocotron-appkit-spell-async.patch
+# cocotron-wayland-drag-drop.patch: drag and drop over wl_data_device, and the NSDraggingSession API.
+# Checked by wayland-drag-probe.
+cocotron cocotron-wayland-drag-drop.patch

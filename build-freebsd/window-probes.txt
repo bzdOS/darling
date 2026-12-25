@@ -26,3 +26,4 @@ sheet-end-probe 120
 character-step-probe 120
 toolbar-view-probe 120
 window-closed-early-probe 120
+wayland-drag-probe 120

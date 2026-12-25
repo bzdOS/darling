@@ -1,0 +1,2086 @@
+--- a/AppKit/CMakeLists.txt
++++ b/AppKit/CMakeLists.txt
+@@ -425,6 +425,7 @@
+ 	NSTreeNode.m
+ 	NSLevelIndicator.m
+ 	NSDraggingManager.m
++	NSDraggingSession.m
+ 	NSImage.m
+ 	NSImagePasteboard.m
+ 
+--- a/AppKit/NSDraggingItem.m
++++ b/AppKit/NSDraggingItem.m
+@@ -38,6 +38,26 @@
+ 
+ @implementation NSDraggingItem
+ 
++@synthesize item = _item;
++@synthesize draggingFrame = _draggingFrame;
++
++- (instancetype) initWithPasteboardWriter: (id<NSPasteboardWriting>) pasteboardWriter
++{
++    self = [super init];
++    if (self != nil)
++        _item = [(id) pasteboardWriter retain];
++    return self;
++}
++
++- (void) dealloc {
++    [_item release];
++    [super dealloc];
++}
++
++- (void) setDraggingFrame: (NSRect) frame contents: (id) contents {
++    _draggingFrame = frame;
++}
++
+ - (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
+ {
+     return [NSMethodSignature signatureWithObjCTypes: "v@:"];
+--- a/AppKit/NSDraggingManager.h
++++ b/AppKit/NSDraggingManager.h
+@@ -20,7 +20,8 @@
+ #import <Foundation/NSGeometry.h>
+ #import <Foundation/NSObject.h>
+ 
+-@class NSWindow, NSImage, NSEvent, NSPasteboard, NSArray;
++@class NSWindow, NSImage, NSEvent, NSPasteboard, NSArray, NSView;
++@class NSDraggingSession;
+ 
+ @interface NSDraggingManager : NSObject
+ 
+@@ -39,4 +40,11 @@
+             source: (id) source
+          slideBack: (BOOL) slideBack;
+ 
++/* START_APPKIT_DRAG_SESSION_BEGIN */
++- (NSDraggingSession *) beginDraggingSessionWithItems: (NSArray *) items
++                                                event: (NSEvent *) event
++                                               source: (id) source
++                                                 view: (NSView *) view;
++/* END_APPKIT_DRAG_SESSION_BEGIN */
++
+ @end
+--- a/AppKit/NSDraggingManager.m
++++ b/AppKit/NSDraggingManager.m
+@@ -20,6 +20,8 @@
+ #import <AppKit/NSDisplay.h>
+ #import <AppKit/NSDragging.h>
+ #import <AppKit/NSDraggingManager.h>
++#import <AppKit/NSDraggingSession.h>
++#import <AppKit/NSEvent.h>
+ #import <AppKit/NSWindow.h>
+ 
+ @implementation NSDraggingManager
+@@ -40,6 +42,28 @@
+     return nil;
+ }
+ 
++/* START_APPKIT_DRAG_SESSION_NONE */
++/* A display without drag and drop: the drag is over, with no operation, after this has returned. */
++- (NSDraggingSession *) beginDraggingSessionWithItems: (NSArray *) items
++                                                event: (NSEvent *) event
++                                               source: (id) source
++                                                 view: (NSView *) view
++{
++    NSDraggingSession *session =
++            [[[NSDraggingSession alloc] _initWithItems: items
++                                                source: source] autorelease];
++
++    [self performSelectorOnMainThread: @selector(_endWithoutDrag:)
++                           withObject: session
++                        waitUntilDone: NO];
++    return session;
++}
++
++- (void) _endWithoutDrag: (NSDraggingSession *) session {
++    [session _endAtPoint: [NSEvent mouseLocation] operation: NSDragOperationNone];
++}
++/* END_APPKIT_DRAG_SESSION_NONE */
++
+ // Location is expected to be in the same window coordinate system as the event
+ - (void) dragImage: (NSImage *) image
+                 at: (NSPoint) location
+--- a/AppKit/NSView.m
++++ b/AppKit/NSView.m
+@@ -3626,9 +3626,12 @@
+     // do nothing
+ }
+ 
++/* START_APPKIT_DRAG_PREPARE_VIEW */
++/* a destination that does not implement it goes on to -performDragOperation: */
+ - (BOOL) prepareForDragOperation: (id<NSDraggingInfo>) sender {
+-    return NO;
++    return YES;
+ }
++/* END_APPKIT_DRAG_PREPARE_VIEW */
+ 
+ - (BOOL) performDragOperation: (id<NSDraggingInfo>) sender {
+     return NO;
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -3325,9 +3325,11 @@
+     // do nothing
+ }
+ 
++/* START_APPKIT_DRAG_PREPARE_WINDOW */
+ - (BOOL) prepareForDragOperation: (id<NSDraggingInfo>) sender {
+-    return NO;
++    return YES;
+ }
++/* END_APPKIT_DRAG_PREPARE_WINDOW */
+ 
+ - (BOOL) performDragOperation: (id<NSDraggingInfo>) sender {
+     return NO;
+--- a/AppKit/NSWindow-Drag.m
++++ b/AppKit/NSWindow-Drag.m
+@@ -28,6 +28,11 @@
+ 
+ @implementation NSView (NSView_Drag)
+ - (NSArray *) _dragHitTest: (NSPoint) point {
++    /* START_APPKIT_DRAG_HIDDEN */
++    /* a hidden view receives no drag, nor do its subviews */
++    if ([self isHidden])
++        return nil;
++    /* END_APPKIT_DRAG_HIDDEN */
+ 
+     point = [self convertPoint: point fromView: [self superview]];
+ 
+--- a/AppKit/include/AppKit/AppKit.h
++++ b/AppKit/include/AppKit/AppKit.h
+@@ -67,6 +67,7 @@
+ #import <AppKit/NSDocumentController.h>
+ #import <AppKit/NSDragging.h>
+ #import <AppKit/NSDraggingItem.h>
++#import <AppKit/NSDraggingSession.h>
+ #import <AppKit/NSDrawer.h>
+ #import <AppKit/NSEPSImageRep.h>
+ #import <AppKit/NSEvent.h>
+--- a/AppKit/include/AppKit/NSDraggingItem.h
++++ b/AppKit/include/AppKit/NSDraggingItem.h
+@@ -18,8 +18,11 @@
+ */
+ 
+ #import <AppKit/AppKitExport.h>
++#import <Foundation/NSGeometry.h>
+ #import <Foundation/NSObject.h>
+ 
++@protocol NSPasteboardWriting;
++
+ typedef NSString *NSDraggingImageComponentKey;
+ 
+ APPKIT_EXPORT NSDraggingImageComponentKey const NSDraggingImageComponentIconKey;
+@@ -28,5 +31,13 @@
+ @interface NSDraggingImageComponent : NSObject
+ @end
+ 
+-@interface NSDraggingItem : NSObject
++@interface NSDraggingItem : NSObject {
++    id _item;
++    NSRect _draggingFrame;
++}
++- (instancetype) initWithPasteboardWriter: (id<NSPasteboardWriting>) pasteboardWriter;
++@property (readonly) id item;
++@property NSRect draggingFrame;
++/* the image is not drawn */
++- (void) setDraggingFrame: (NSRect) frame contents: (id) contents;
+ @end
+--- a/AppKit/Wayland.backend/WaylandDisplay.m
++++ b/AppKit/Wayland.backend/WaylandDisplay.m
+@@ -25,6 +25,9 @@
+ /* START_WAYLAND_PASTEBOARD_IMPORT */
+ #import "WaylandPasteboard.h"
+ /* END_WAYLAND_PASTEBOARD_IMPORT */
++/* START_WAYLAND_DRAGGING_IMPORT */
++#import "WaylandDragging.h"
++/* END_WAYLAND_DRAGGING_IMPORT */
+ 
+ #include <cursor-shape-v1-client-protocol.h>
+ #include <xdg-activation-v1-client-protocol.h>
+@@ -401,6 +404,9 @@
+     self->_pointerSurface = surface;
+     [self _updateResizeCursor: NSMakePoint(wl_fixed_to_double(surfaceX), wl_fixed_to_double(surfaceY))];
+     /* END_WAYLAND_GRAB_ENTER */
++    /* START_WAYLAND_DRAGGING_ENTER */
++    [self _draggingSeesPointerPress: NO];
++    /* END_WAYLAND_DRAGGING_ENTER */
+     [self->_input waylandPointerEnter: surface
+                               surfaceX: wl_fixed_to_double(surfaceX)
+                               surfaceY: wl_fixed_to_double(surfaceY)];
+@@ -415,6 +421,10 @@
+     /* START_WAYLAND_GRAB_LEAVE */
+     self->_pointerSurface = NULL;
+     self->_resizeShape = 0;
++    /* START_WAYLAND_DRAGGING_LEAVE */
++    /* the compositor takes the pointer for a drag of ours, with the buttons it holds */
++    [self _draggingTakesPointer];
++    /* END_WAYLAND_DRAGGING_LEAVE */
+     /* A window that stays on screen loses the pointer with a button down only when the compositor takes it, for a
+      * move or resize it was asked for or for a grab of its own: no release is coming, and the window that had the
+      * press is owed one. */
+@@ -475,6 +485,9 @@
+                 self->_grabSerial = serial;
+             self->_buttonsGivenUp &= ~bit;
+             /* END_WAYLAND_GRAB_PRESS */
++            /* START_WAYLAND_DRAGGING_PRESS */
++            [self _draggingSeesPointerPress: YES];
++            /* END_WAYLAND_DRAGGING_PRESS */
+             self->_pointerButtonMask |= bit;
+         } else {
+             self->_pointerButtonMask &= ~bit;
+@@ -894,6 +907,9 @@
+             _resizeShape = 0;
+         }
+         /* END_WAYLAND_GRAB_FORGET */
++        /* START_WAYLAND_DRAGGING_FORGET */
++        [self _draggingForgetsSurface: surface];
++        /* END_WAYLAND_DRAGGING_FORGET */
+         [self keyboardLeftSurface: surface];
+         if (_keyboardFocusSurface == surface)
+             _keyboardFocusSurface = NULL;
+--- a/AppKit/Wayland.backend/WaylandPasteboard.h
++++ b/AppKit/Wayland.backend/WaylandPasteboard.h
+@@ -4,7 +4,17 @@
+ #import <AppKit/NSPasteboard.h>
+ 
+ @class WaylandClipboard;
++@class WaylandDragging;
+ 
++/* What a wl_data_offer has announced. */
++struct WaylandPasteboardOffer {
++    struct wl_data_offer *proxy;
++    NSMutableArray<NSString *> *mimes;
++    uint32_t sourceActions; // of a drag: what its source allows
++    uint32_t action;        // of a drag: what the compositor chose
++};
++void WaylandPasteboardDestroyOffer(struct WaylandPasteboardOffer **offer);
++
+ /* One board a name, its contents held in the process. The general board is also
+  * the one the compositor's clipboard shows to other clients. */
+ @interface WaylandPasteboard : NSPasteboard {
+@@ -19,12 +29,21 @@
+     NSMutableArray *_owners;     // every owner of these contents
+     NSMutableArray *_lostOwners; // owners still to be told
+     BOOL _foreign; // the contents are another client's, read from the compositor
++    id _reader;    // of the foreign contents of a drag; nil for the clipboard's
+     int _providing; // inside a call to an owner that fulfils its promise
+ }
+ 
+ /// the board of the name; the same object for every call
+ + (WaylandPasteboard *) boardWithName: (NSString *) name;
+ 
++/* the contents are another client's from now on; the reader, retained, answers
++ * -foreignTypes and -foreignDataOfType: */
++- (void) _becomeForeignWithReader: (id) reader;
++
++/* what another client gets for the MIME type it asked for */
++- (NSData *) _wireDataForMime: (NSString *) mime askingOwner: (BOOL) ask;
++- (NSArray<NSString *> *) _heldTypes;
++
+ @end
+ 
+ /* The wl_data_device of the seat: offers the general board to other clients and
+@@ -44,7 +63,7 @@
+ 
+     struct WaylandPasteboardOffer *_incoming; // announced, not yet placed
+     struct WaylandPasteboardOffer *_selection; // another client's
+-    struct WaylandPasteboardOffer *_drag;
++    WaylandDragging *_dragging;
+ 
+     NSMutableArray *_requests; // descriptors other clients wait on
+     NSInteger _refusedCount;   // the contents a refusal was last logged for
+@@ -64,4 +83,29 @@
+ - (void) disconnect;
+ 
+ @end
++
++/* What the drags need of the clipboard: its connection, device and pipes. */
++@interface WaylandClipboard (WaylandDragging)
++- (WaylandDragging *) dragging;
++- (struct wl_display *) connection;
++- (struct wl_data_device_manager *) manager;
++- (struct wl_data_device *) device; // NULL until the seat is there
++- (void) _schedule;
++- (void) _flush;
++- (NSString *) _ownMark;
++- (NSArray<NSString *> *) _mimesOfType: (NSString *) type;
++- (NSString *) _typeOfMime: (NSString *) mime;
++- (NSArray<NSString *> *) _typesOfOffer: (struct WaylandPasteboardOffer *) offer;
++- (NSString *) _mimeOfType: (NSString *) type
++                   inOffer: (struct WaylandPasteboardOffer *) offer;
++/* Waits for the other client, within the limits of a clipboard read. */
++- (NSData *) _receiveMime: (NSString *) mime
++                  ofOffer: (struct WaylandPasteboardOffer *) offer;
++- (NSArray<NSString *> *) _linesOfList: (NSData *) data;
++/* A descriptor to be served from -deliver, with data or from the board. */
++- (void) _requestMime: (const char *) mime
++                   fd: (int) fd
++                board: (WaylandPasteboard *) board
++                 data: (NSData *) data;
++@end
+ /* END_WAYLAND_PASTEBOARD */
+--- a/AppKit/Wayland.backend/WaylandPasteboard.m
++++ b/AppKit/Wayland.backend/WaylandPasteboard.m
+@@ -1,3 +1,4 @@
++#import "WaylandDragging.h"
+ #import "WaylandPasteboard.h"
+ 
+ #include <mach/mach_time.h>
+@@ -264,8 +265,6 @@
+ - (void) _becomeForeign;
+ - (void) _loseContents;
+ - (BOOL) _tellLostOwners;
+-- (NSArray<NSString *> *) _heldTypes;
+-- (NSData *) _wireDataForMime: (NSString *) mime askingOwner: (BOOL) ask;
+ @end
+ 
+ /* ==========================================================================
+@@ -324,6 +323,7 @@
+     [_promisedAs release];
+     [_owners release];
+     [_lostOwners release];
++    [_reader release];
+     [super dealloc];
+ }
+ 
+@@ -360,6 +360,8 @@
+             [_lostOwners indexOfObjectIdenticalTo: old] == NSNotFound)
+             [_lostOwners addObject: old];
+     }
++    [_reader release];
++    _reader = nil;
+     [_owners removeAllObjects];
+     [_promises removeAllObjects];
+     [_promisedAs removeAllObjects];
+@@ -373,6 +375,12 @@
+     _changeCount++;
+ }
+ 
++- (void) _becomeForeignWithReader: (id) reader {
++    [reader retain];
++    [self _becomeForeign];
++    _reader = reader;
++}
++
+ - (void) _loseContents {
+     [self _forgetContentsKeeping: nil];
+     _foreign = NO;
+@@ -469,7 +477,9 @@
+ }
+ 
+ - (NSArray<NSPasteboardType> *) types {
+-    NSArray *held = _foreign ? [_clipboard foreignTypes] : _types;
++    NSArray *held = !_foreign ? _types
++                    : _reader != nil ? [_reader foreignTypes]
++                                     : [_clipboard foreignTypes];
+     NSMutableArray *types = [NSMutableArray array];
+     for (NSString *type in held) {
+         for (NSString *name in [NSPasteboard _namesOfType: type]) {
+@@ -483,7 +493,8 @@
+ /* every byte held under the canonical name, asking its owner if need be */
+ - (NSData *) _allDataOfType: (NSString *) name {
+     if (_foreign)
+-        return [_clipboard foreignDataOfType: name];
++        return _reader != nil ? [_reader foreignDataOfType: name]
++                              : [_clipboard foreignDataOfType: name];
+ 
+     id owner = [[[_promises objectForKey: name] retain] autorelease];
+     if (owner != nil &&
+@@ -549,12 +560,7 @@
+  * The clipboard of the compositor
+  * ========================================================================== */
+ 
+-struct WaylandPasteboardOffer {
+-    struct wl_data_offer *proxy;
+-    NSMutableArray<NSString *> *mimes;
+-};
+-
+-static void destroyOffer(struct WaylandPasteboardOffer **offer) {
++void WaylandPasteboardDestroyOffer(struct WaylandPasteboardOffer **offer) {
+     if (*offer == NULL)
+         return;
+     wl_data_offer_destroy((*offer)->proxy);
+@@ -569,6 +575,7 @@
+     int fd;
+     NSString *mime;
+     NSData *data; // what was at hand when the request came
++    WaylandPasteboard *board; // of a drag; nil for the general board
+ }
+ @end
+ 
+@@ -578,15 +585,15 @@
+         close(fd);
+     [mime release];
+     [data release];
++    [board release];
+     [super dealloc];
+ }
+ @end
+ 
+ @interface WaylandClipboard ()
+ - (void) _bindDevice;
+-- (void) _schedule;
+ - (void) _newOffer: (struct wl_data_offer *) proxy;
+-- (void) _dragOffer: (struct wl_data_offer *) proxy;
++- (struct WaylandPasteboardOffer *) _placedOffer: (struct wl_data_offer *) proxy;
+ - (void) _selectionOffer: (struct wl_data_offer *) proxy;
+ - (void) _requestMime: (const char *) mime fd: (int) fd;
+ - (void) _cancelled: (struct wl_data_source *) source;
+@@ -606,10 +613,12 @@
+ 
+ static void offerSourceActions(void *data, struct wl_data_offer *proxy,
+                                uint32_t actions) {
++    ((struct WaylandPasteboardOffer *) data)->sourceActions = actions;
+ }
+ 
+ static void offerAction(void *data, struct wl_data_offer *proxy,
+                         uint32_t action) {
++    ((struct WaylandPasteboardOffer *) data)->action = action;
+ }
+ 
+ static const struct wl_data_offer_listener offerListener = {
+@@ -627,19 +636,27 @@
+                         uint32_t serial, struct wl_surface *surface,
+                         wl_fixed_t x, wl_fixed_t y,
+                         struct wl_data_offer *offer) {
+-    [(WaylandClipboard *) data _dragOffer: offer];
++    WaylandClipboard *clipboard = data;
++    [[clipboard dragging]
++            enterWithSerial: serial
++                    surface: surface
++                      point: NSMakePoint(wl_fixed_to_double(x),
++                                         wl_fixed_to_double(y))
++                      offer: [clipboard _placedOffer: offer]];
+ }
+ 
+ static void deviceLeave(void *data, struct wl_data_device *device) {
+-    [(WaylandClipboard *) data _dragOffer: NULL];
++    [[(WaylandClipboard *) data dragging] leave];
+ }
+ 
+ static void deviceMotion(void *data, struct wl_data_device *device,
+                          uint32_t time, wl_fixed_t x, wl_fixed_t y) {
++    [[(WaylandClipboard *) data dragging]
++            motion: NSMakePoint(wl_fixed_to_double(x), wl_fixed_to_double(y))];
+ }
+ 
+ static void deviceDrop(void *data, struct wl_data_device *device) {
+-    [(WaylandClipboard *) data _dragOffer: NULL];
++    [[(WaylandClipboard *) data dragging] drop];
+ }
+ 
+ static void deviceSelection(void *data, struct wl_data_device *device,
+@@ -735,6 +752,8 @@
+         _requests = [[NSMutableArray alloc] init];
+         _board = [[WaylandPasteboard boardWithName: NSGeneralPboard] retain];
+         [_board _setClipboard: self];
++        _dragging = [[WaylandDragging alloc] initWithDisplay: display
++                                                   clipboard: self];
+         /* the seat may be announced after this global: the device is made
+          * once all of them are bound, before any window of ours has focus */
+         _globalsBound = wl_display_sync(connection);
+@@ -746,10 +765,10 @@
+ - (void) disconnect {
+     if (_connection == NULL)
+         return;
++    [_dragging disconnect];
+     [_board _setClipboard: nil];
+-    destroyOffer(&_incoming);
+-    destroyOffer(&_selection);
+-    destroyOffer(&_drag);
++    WaylandPasteboardDestroyOffer(&_incoming);
++    WaylandPasteboardDestroyOffer(&_selection);
+     [self _dropSource];
+     [_requests removeAllObjects];
+     if (_globalsBound != NULL)
+@@ -770,6 +789,7 @@
+ 
+ - (void) dealloc {
+     [self disconnect];
++    [_dragging release];
+     [_requests release];
+     [_board release];
+     [super dealloc];
+@@ -789,6 +809,46 @@
+     wl_data_device_add_listener(_device, &deviceListener, self);
+ }
+ 
++/* START_WAYLAND_PASTEBOARD_FOR_DRAGS */
++- (WaylandDragging *) dragging {
++    return _dragging;
++}
++
++- (struct wl_display *) connection {
++    return _connection;
++}
++
++- (struct wl_data_device_manager *) manager {
++    return _manager;
++}
++
++- (struct wl_data_device *) device {
++    [self _bindDevice];
++    return _device;
++}
++
++- (void) _flush {
++    if (_connection != NULL)
++        flushConnection(_connection);
++}
++
++- (NSString *) _ownMark {
++    return ownMark();
++}
++
++- (NSArray<NSString *> *) _mimesOfType: (NSString *) type {
++    return mimesOfType(type);
++}
++
++- (NSString *) _typeOfMime: (NSString *) mime {
++    return typeOfMime(mime);
++}
++
++- (NSArray<NSString *> *) _linesOfList: (NSData *) data {
++    return linesOfList(data);
++}
++/* END_WAYLAND_PASTEBOARD_FOR_DRAGS */
++
+ /* work for -deliver, also in a program that runs a bare run loop */
+ - (void) _schedule {
+     [self performSelectorOnMainThread: @selector(deliver)
+@@ -811,7 +871,7 @@
+             /* an offer the board has taken is older than this write; one that
+              * comes from here on may be what stands, if ours is refused */
+             if (_settling == NULL)
+-                destroyOffer(&_selection);
++                WaylandPasteboardDestroyOffer(&_selection);
+             _publishWanted = YES;
+             [self _schedule];
+         }
+@@ -908,14 +968,16 @@
+     if ([_display keyboardFocusSurface] != NULL)
+         [self _takeSelection];
+     else
+-        destroyOffer(&_selection);
++        WaylandPasteboardDestroyOffer(&_selection);
+ }
+ 
+ - (void) _serve: (WaylandPasteboardRequest *) request appCodeRan: (BOOL *) ran {
+     NSData *data = [[request->data retain] autorelease];
+     if (data == nil) {
+         /* promised: the owner of the board is asked now */
+-        data = [_board _wireDataForMime: request->mime askingOwner: YES];
++        data = [request->board != nil ? request->board : _board
++                _wireDataForMime: request->mime
++                     askingOwner: YES];
+         *ran = YES;
+     }
+     /* either way the descriptor is given up now: with nothing to send the
+@@ -946,13 +1008,17 @@
+     } @finally {
+         _delivering = NO;
+     }
++    /* guarded on its own: what a destination does with a drop may need the
++     * requests above to be served meanwhile */
++    if ([_dragging deliver])
++        ran = YES;
+     return ran;
+ }
+ 
+ /* the listeners' side: record, and leave the rest to -deliver */
+ 
+ - (void) _newOffer: (struct wl_data_offer *) proxy {
+-    destroyOffer(&_incoming);
++    WaylandPasteboardDestroyOffer(&_incoming);
+     _incoming = calloc(1, sizeof(*_incoming));
+     if (_incoming == NULL) {
+         wl_data_offer_destroy(proxy);
+@@ -971,12 +1037,6 @@
+     return offer;
+ }
+ 
+-/* nothing is taken from a drag; its offer only has to be destroyed */
+-- (void) _dragOffer: (struct wl_data_offer *) proxy {
+-    destroyOffer(&_drag);
+-    _drag = [self _placedOffer: proxy];
+-}
+-
+ - (void) _selectionOffer: (struct wl_data_offer *) proxy {
+     struct WaylandPasteboardOffer *offer = [self _placedOffer: proxy];
+     /* Our own source come back: the board has it, and reading it through a pipe
+@@ -985,12 +1045,12 @@
+      * repeat of our types, as of a clipboard manager. */
+     for (NSString *mime in _source != NULL && offer != NULL ? offer->mimes : nil) {
+         if ([mime isEqualToString: ownMark()]) {
+-            destroyOffer(&offer);
+-            destroyOffer(&_selection);
++            WaylandPasteboardDestroyOffer(&offer);
++            WaylandPasteboardDestroyOffer(&_selection);
+             return;
+         }
+     }
+-    destroyOffer(&_selection);
++    WaylandPasteboardDestroyOffer(&_selection);
+     _selection = offer;
+     /* Newer contents of this program are to replace it, or have been sent and may
+      * not have: announced before the compositor saw them, it is the older one
+@@ -1000,15 +1060,26 @@
+     [self _takeSelection];
+ }
+ 
+-- (void) _requestMime: (const char *) mime fd: (int) fd {
++- (void) _requestMime: (const char *) mime
++                   fd: (int) fd
++                board: (WaylandPasteboard *) board
++                 data: (NSData *) data
++{
+     WaylandPasteboardRequest *request =
+             [[[WaylandPasteboardRequest alloc] init] autorelease];
+     request->fd = fd;
+     request->mime = [[NSString alloc] initWithUTF8String: mime];
+-    request->data = [[_board _wireDataForMime: request->mime
+-                                  askingOwner: NO] retain];
++    request->board = [board retain];
++    if (data == nil)
++        data = [board != nil ? board : _board _wireDataForMime: request->mime
++                                                   askingOwner: NO];
++    request->data = [data retain];
+     [_requests addObject: request];
+     [self _schedule];
++}
++
++- (void) _requestMime: (const char *) mime fd: (int) fd {
++    [self _requestMime: mime fd: fd board: nil data: nil];
+ }
+ 
+ /* another client has the selection now */
+@@ -1025,10 +1096,10 @@
+ 
+ /* reading */
+ 
+-- (NSArray<NSString *> *) foreignTypes {
++- (NSArray<NSString *> *) _typesOfOffer: (struct WaylandPasteboardOffer *) offer {
+     NSMutableArray *types = [NSMutableArray array];
+-    if (_selection != NULL) {
+-        for (NSString *mime in _selection->mimes) {
++    if (offer != NULL) {
++        for (NSString *mime in offer->mimes) {
+             NSString *type = typeOfMime(mime);
+             if (type != nil && ![types containsObject: type])
+                 [types addObject: type];
+@@ -1037,18 +1108,24 @@
+     return types;
+ }
+ 
++- (NSArray<NSString *> *) foreignTypes {
++    return [self _typesOfOffer: _selection];
++}
++
+ /* the offered MIME type to ask for, in the order of the table */
+-- (NSString *) _offeredMimeOfType: (NSString *) type {
+-    if (_selection == NULL)
++- (NSString *) _mimeOfType: (NSString *) type
++                   inOffer: (struct WaylandPasteboardOffer *) offer
++{
++    if (offer == NULL)
+         return nil;
+     for (NSString *wanted in mimesOfType(type)) {
+-        for (NSString *mime in _selection->mimes) {
++        for (NSString *mime in offer->mimes) {
+             if ([mime caseInsensitiveCompare: wanted] == NSOrderedSame)
+                 return mime;
+         }
+     }
+     /* offered under another name of the type, as the other names go */
+-    for (NSString *mime in _selection->mimes) {
++    for (NSString *mime in offer->mimes) {
+         if ([typeOfMime(mime) isEqualToString: type])
+             return mime;
+     }
+@@ -1056,15 +1133,16 @@
+ }
+ 
+ /* Waits for another client, up to the limits of pasteRead. */
+-- (NSData *) foreignDataOfType: (NSString *) type {
+-    NSString *mime = [self _offeredMimeOfType: type];
++- (NSData *) _receiveMime: (NSString *) mime
++                  ofOffer: (struct WaylandPasteboardOffer *) offer
++{
+     int ends[2];
+ 
+-    if (mime == nil || pipe(ends) != 0)
++    if (mime == nil || offer == NULL || _connection == NULL || pipe(ends) != 0)
+         return nil;
+     fcntl(ends[0], F_SETFD, FD_CLOEXEC);
+     fcntl(ends[1], F_SETFD, FD_CLOEXEC);
+-    wl_data_offer_receive(_selection->proxy, [mime UTF8String], ends[1]);
++    wl_data_offer_receive(offer->proxy, [mime UTF8String], ends[1]);
+     /* the request holds a duplicate: ours would keep the end from coming */
+     close(ends[1]);
+ 
+@@ -1078,10 +1156,13 @@
+         NSLog(@"NSPasteboard: %@ was not read: %s", mime, why);
+         return nil;
+     }
+-    NSData *data = [NSData dataWithBytesNoCopy: bytes
+-                                        length: length
+-                                  freeWhenDone: YES];
+-    if ([type isEqualToString: fileURLType]) {
++    return [NSData dataWithBytesNoCopy: bytes length: length freeWhenDone: YES];
++}
++
++- (NSData *) foreignDataOfType: (NSString *) type {
++    NSData *data = [self _receiveMime: [self _mimeOfType: type inOffer: _selection]
++                              ofOffer: _selection];
++    if (data != nil && [type isEqualToString: fileURLType]) {
+         /* a uri-list may hold any URL, the type is for files only */
+         NSMutableArray *files = [NSMutableArray array];
+         for (NSString *line in linesOfList(data)) {
+diff --git a/AppKit/NSDraggingSession.m b/AppKit/NSDraggingSession.m
+new file mode 100644
+--- /dev/null
++++ b/AppKit/NSDraggingSession.m
+@@ -0,0 +1,140 @@
++/*
++ This file is part of Darling.
++
++ Darling is free software: you can redistribute it and/or modify
++ it under the terms of the GNU General Public License as published by
++ the Free Software Foundation, either version 3 of the License, or
++ (at your option) any later version.
++
++ Darling is distributed in the hope that it will be useful,
++ but WITHOUT ANY WARRANTY; without even the implied warranty of
++ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ GNU General Public License for more details.
++
++ You should have received a copy of the GNU General Public License
++ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++#import <AppKit/NSDraggingManager.h>
++#import <AppKit/NSDraggingSession.h>
++#import <AppKit/NSImage.h>
++#import <AppKit/NSPasteboard.h>
++#import <Foundation/NSArray.h>
++
++@implementation NSDraggingSession
++
++@synthesize draggingPasteboard = _pasteboard;
++@synthesize draggingSequenceNumber = _sequenceNumber;
++@synthesize draggingLocation = _location;
++@synthesize draggingFormation = _draggingFormation;
++@synthesize animatesToStartingPositionsOnCancelOrFail = _animatesBack;
++@synthesize draggingLeaderIndex = _leaderIndex;
++
++- (id) _initWithItems: (NSArray *) items source: (id) source {
++    static NSInteger lastSequence;
++
++    self = [super init];
++    if (self != nil) {
++        _items = [items copy];
++        _source = [source retain];
++        _pasteboard = [[NSPasteboard pasteboardWithName: NSDragPboard] retain];
++        _sequenceNumber = __sync_add_and_fetch(&lastSequence, 1);
++        _animatesBack = YES;
++    }
++    return self;
++}
++
++- (id) _initWithImage: (NSImage *) image
++           pasteboard: (NSPasteboard *) pasteboard
++               source: (id) source
++{
++    self = [self _initWithItems: nil source: source];
++    if (self != nil) {
++        _legacy = YES;
++        _legacyImage = [image retain];
++        if (pasteboard != nil) {
++            [_pasteboard release];
++            _pasteboard = [pasteboard retain];
++        }
++    }
++    return self;
++}
++
++- (void) dealloc {
++    [_items release];
++    [_source release];
++    [_legacyImage release];
++    [_pasteboard release];
++    [super dealloc];
++}
++
++- (id) _source {
++    return _source;
++}
++
++- (NSArray *) _items {
++    return _items;
++}
++
++- (BOOL) _isLegacy {
++    return _legacy;
++}
++
++- (NSDragOperation) _operationMaskForContext: (NSDraggingContext) context {
++    if ([_source respondsToSelector: @selector
++                 (draggingSession:sourceOperationMaskForDraggingContext:)])
++        return [_source draggingSession: self
++                sourceOperationMaskForDraggingContext: context];
++    if ([_source respondsToSelector: @selector
++                 (draggingSourceOperationMaskForLocal:)])
++        return [_source draggingSourceOperationMaskForLocal:
++                                context == NSDraggingContextWithinApplication];
++    return NSDragOperationCopy;
++}
++
++- (void) _willBeginAtPoint: (NSPoint) screenPoint {
++    _location = screenPoint;
++    if (_legacy) {
++        if ([_source respondsToSelector: @selector(draggedImage:beganAt:)])
++            [_source draggedImage: _legacyImage beganAt: screenPoint];
++    } else if ([_source respondsToSelector: @selector
++                        (draggingSession:willBeginAtPoint:)]) {
++        [_source draggingSession: self willBeginAtPoint: screenPoint];
++    }
++}
++
++- (void) _endAtPoint: (NSPoint) screenPoint
++           operation: (NSDragOperation) operation
++{
++    if (_ended)
++        return;
++    _ended = YES;
++    _location = screenPoint;
++    if (!_legacy && [_source respondsToSelector: @selector
++                             (draggingSession:endedAtPoint:operation:)])
++        [_source draggingSession: self
++                    endedAtPoint: screenPoint
++                       operation: operation];
++    else if ([_source respondsToSelector: @selector
++                      (draggedImage:endedAt:operation:)])
++        [_source draggedImage: _legacyImage
++                      endedAt: screenPoint
++                    operation: operation];
++}
++
++@end
++
++@implementation NSView (NSDraggingSession)
++
++- (NSDraggingSession *) beginDraggingSessionWithItems: (NSArray *) items
++                                                event: (NSEvent *) event
++                                               source: (id) source
++{
++    return [[NSDraggingManager draggingManager]
++            beginDraggingSessionWithItems: items
++                                    event: event
++                                   source: source
++                                     view: self];
++}
++
++@end
+diff --git a/AppKit/include/AppKit/NSDraggingSession.h b/AppKit/include/AppKit/NSDraggingSession.h
+new file mode 100644
+--- /dev/null
++++ b/AppKit/include/AppKit/NSDraggingSession.h
+@@ -0,0 +1,91 @@
++/*
++ This file is part of Darling.
++
++ Darling is free software: you can redistribute it and/or modify
++ it under the terms of the GNU General Public License as published by
++ the Free Software Foundation, either version 3 of the License, or
++ (at your option) any later version.
++
++ Darling is distributed in the hope that it will be useful,
++ but WITHOUT ANY WARRANTY; without even the implied warranty of
++ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ GNU General Public License for more details.
++
++ You should have received a copy of the GNU General Public License
++ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
++*/
++
++#import <AppKit/NSDragging.h>
++#import <AppKit/NSView.h>
++#import <Foundation/NSGeometry.h>
++
++@class NSArray, NSEvent, NSImage, NSPasteboard;
++
++typedef NS_ENUM(NSInteger, NSDraggingContext) {
++    NSDraggingContextOutsideApplication = 0,
++    NSDraggingContextWithinApplication
++};
++
++typedef NS_ENUM(NSInteger, NSDraggingFormation) {
++    NSDraggingFormationDefault = 0,
++    NSDraggingFormationNone,
++    NSDraggingFormationPile,
++    NSDraggingFormationList,
++    NSDraggingFormationStack
++};
++
++/* One drag of this program, from the start to the word of its end. */
++@interface NSDraggingSession : NSObject {
++    NSArray *_items;
++    id _source;
++    NSImage *_legacyImage;
++    NSPasteboard *_pasteboard;
++    NSInteger _sequenceNumber;
++    NSDraggingFormation _draggingFormation;
++    BOOL _animatesBack;
++    NSInteger _leaderIndex;
++    NSPoint _location;
++    BOOL _legacy; // of -dragImage:..., whose source hears the older messages
++    BOOL _ended;
++}
++
++@property (readonly) NSPasteboard *draggingPasteboard;
++@property (readonly) NSInteger draggingSequenceNumber;
++@property (readonly) NSPoint draggingLocation;
++@property NSDraggingFormation draggingFormation;
++@property BOOL animatesToStartingPositionsOnCancelOrFail;
++@property NSInteger draggingLeaderIndex;
++
++@end
++
++/* What the dragging managers of the backends use. */
++@interface NSDraggingSession (NSDraggingManager)
++- (id) _initWithItems: (NSArray *) items source: (id) source;
++- (id) _initWithImage: (NSImage *) image
++           pasteboard: (NSPasteboard *) pasteboard
++               source: (id) source;
++- (id) _source;
++- (NSArray *) _items;
++- (BOOL) _isLegacy;
++- (NSDragOperation) _operationMaskForContext: (NSDraggingContext) context;
++- (void) _willBeginAtPoint: (NSPoint) screenPoint;
++/* the source hears of the end once, whatever calls this again */
++- (void) _endAtPoint: (NSPoint) screenPoint operation: (NSDragOperation) operation;
++@end
++
++@interface NSObject (NSDraggingSessionSource)
++- (NSDragOperation) draggingSession: (NSDraggingSession *) session
++        sourceOperationMaskForDraggingContext: (NSDraggingContext) context;
++- (void) draggingSession: (NSDraggingSession *) session
++        willBeginAtPoint: (NSPoint) screenPoint;
++- (void) draggingSession: (NSDraggingSession *) session
++            endedAtPoint: (NSPoint) screenPoint
++               operation: (NSDragOperation) operation;
++@end
++
++@interface NSView (NSDraggingSession)
++/* returns at once; the drag runs with the event loop */
++- (NSDraggingSession *) beginDraggingSessionWithItems: (NSArray *) items
++                                                event: (NSEvent *) event
++                                               source: (id) source;
++@end
+diff --git a/AppKit/Wayland.backend/WaylandDragging.h b/AppKit/Wayland.backend/WaylandDragging.h
+new file mode 100644
+--- /dev/null
++++ b/AppKit/Wayland.backend/WaylandDragging.h
+@@ -0,0 +1,53 @@
++/* START_WAYLAND_DRAGGING */
++#import "WaylandDisplay.h"
++#import "WaylandPasteboard.h"
++
++#import <AppKit/NSDraggingManager.h>
++
++@class WaylandIncomingDrag, WaylandOutgoingDrag;
++
++/* Drag and drop over the wl_data_device of the clipboard, both ways. The
++ * listeners record; application code runs from -deliver, on the main thread. */
++@interface WaylandDragging : NSDraggingManager {
++    WaylandDisplay *_display;     // not retained, the owner of the clipboard
++    WaylandClipboard *_clipboard; // not retained, the owner
++    WaylandIncomingDrag *_current; // over a surface of ours
++    NSMutableArray *_ended;        // left or dropped, the oldest first
++    WaylandOutgoingDrag *_outgoing; // of ours, under way
++    NSMutableArray *_reports;       // of ours, whose source is to hear the end
++    WaylandOutgoingDrag *_unfinished; // reported, its source object still needed
++    NSTimer *_periodic;
++    BOOL _delivering;
++}
++
++- (id) initWithDisplay: (WaylandDisplay *) display
++             clipboard: (WaylandClipboard *) clipboard;
++
++/* of the wl_data_device; the offer is taken over */
++- (void) enterWithSerial: (uint32_t) serial
++                 surface: (struct wl_surface *) surface
++                   point: (NSPoint) point
++                   offer: (struct WaylandPasteboardOffer *) offer;
++- (void) motion: (NSPoint) point;
++- (void) leave;
++- (void) drop;
++
++/// tells destinations and sources; main thread. YES if application code ran.
++- (BOOL) deliver;
++
++/// destroys the protocol objects; before the connection goes
++- (void) disconnect;
++
++/* of the display */
++- (void) pointerTaken;
++- (void) pointerReturnedWithPress: (BOOL) pressed;
++- (void) forgetSurface: (struct wl_surface *) surface;
++
++@end
++
++@interface WaylandDisplay (WaylandDragging)
++- (void) _draggingTakesPointer;
++- (void) _draggingSeesPointerPress: (BOOL) pressed;
++- (void) _draggingForgetsSurface: (struct wl_surface *) surface;
++@end
++/* END_WAYLAND_DRAGGING */
+diff --git a/AppKit/Wayland.backend/WaylandDragging.m b/AppKit/Wayland.backend/WaylandDragging.m
+new file mode 100644
+--- /dev/null
++++ b/AppKit/Wayland.backend/WaylandDragging.m
+@@ -0,0 +1,1044 @@
++#import "WaylandDragging.h"
++
++#import "WaylandInput.h"
++#import "WaylandWindow.h"
++
++#import <AppKit/NSDraggingItem.h>
++#import <AppKit/NSDraggingSession.h>
++#import <AppKit/NSEvent.h>
++#import <AppKit/NSPasteboard.h>
++#import <AppKit/NSView.h>
++#import <AppKit/NSWindow.h>
++#import <Foundation/NSPropertyList.h>
++#import <Foundation/NSRunLoop.h>
++#import <Foundation/NSTimer.h>
++#import <Foundation/NSURL.h>
++
++/* of NSWindow-Drag.m, whose header brings all of AppKit */
++@interface NSWindow (WaylandDraggingReceiver)
++- (id) _receiverForDragSession: (id<NSDraggingInfo>) session;
++@end
++
++/* AppKit's period of -draggingUpdated: while the pointer rests */
++#define DRAG_PERIOD 0.05
++
++static NSString *const fileURLType = @"public.file-url";
++static NSString *const urlType = @"public.url";
++static NSString *const uriListMime = @"text/uri-list";
++
++static uint32_t actionsOfOperation(NSDragOperation operation) {
++    uint32_t actions = 0;
++    if (operation & (NSDragOperationCopy | NSDragOperationLink |
++                     NSDragOperationGeneric | NSDragOperationPrivate))
++        actions |= WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
++    if (operation & NSDragOperationMove)
++        actions |= WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE;
++    return actions;
++}
++
++/* what a source of another client allows; one that does not say copies */
++static NSDragOperation maskOfSourceActions(uint32_t actions) {
++    NSDragOperation mask = NSDragOperationNone;
++    if (actions == 0)
++        actions = WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
++    if (actions & WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY)
++        mask |= NSDragOperationCopy | NSDragOperationLink |
++                NSDragOperationGeneric;
++    if (actions & WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE)
++        mask |= NSDragOperationMove;
++    return mask;
++}
++
++/* the operation of a source of ours, as another client took it */
++static NSDragOperation operationOfAction(uint32_t action, NSDragOperation mask) {
++    static const NSDragOperation copies[] = {
++        NSDragOperationCopy, NSDragOperationLink, NSDragOperationGeneric,
++        NSDragOperationPrivate
++    };
++    if (action & WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE)
++        return mask & NSDragOperationMove ? NSDragOperationMove
++                                          : mask & NSDragOperationGeneric;
++    if (action & WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY) {
++        for (size_t i = 0; i < sizeof(copies) / sizeof(copies[0]); i++) {
++            if (mask & copies[i])
++                return copies[i];
++        }
++    }
++    return NSDragOperationNone;
++}
++
++/* ==========================================================================
++ * The offer of a drag: what the drag pasteboard reads from
++ * ========================================================================== */
++
++@interface WaylandDragOffer : NSObject {
++@public
++    WaylandClipboard *_clipboard;
++    struct WaylandPasteboardOffer *_offer; // NULL once the drag is over
++    NSMutableDictionary *_read; // MIME type -> its data, or NSNull
++    NSArray *_types;
++}
++@end
++
++@implementation WaylandDragOffer
++
++- (id) initWithOffer: (struct WaylandPasteboardOffer *) offer
++           clipboard: (WaylandClipboard *) clipboard
++{
++    self = [super init];
++    if (self != nil) {
++        _clipboard = clipboard;
++        _offer = offer;
++        _read = [[NSMutableDictionary alloc] init];
++    }
++    return self;
++}
++
++- (void) end {
++    WaylandPasteboardDestroyOffer(&_offer);
++}
++
++- (void) dealloc {
++    [self end];
++    [_read release];
++    [_types release];
++    [super dealloc];
++}
++
++- (NSData *) _read: (NSString *) mime {
++    if (mime == nil)
++        return nil;
++    id data = [_read objectForKey: mime];
++    if (data == nil && _offer != NULL) {
++        data = [_clipboard _receiveMime: mime ofOffer: _offer];
++        [_read setObject: data != nil ? data : [NSNull null] forKey: mime];
++    }
++    return data == [NSNull null] ? nil : data;
++}
++
++- (NSString *) _mimeNamed: (NSString *) name {
++    for (NSString *mime in _offer != NULL ? _offer->mimes : [_read allKeys]) {
++        if ([mime caseInsensitiveCompare: name] == NSOrderedSame)
++            return mime;
++    }
++    return nil;
++}
++
++/* the URLs of a text/uri-list, those of files or the others */
++- (NSArray *) _listedURLs: (BOOL) files {
++    NSData *list = [self _read: [self _mimeNamed: uriListMime]];
++    NSMutableArray *lines = [NSMutableArray array];
++    for (NSString *line in list != nil ? [_clipboard _linesOfList: list] : nil) {
++        if ([line hasPrefix: @"file:"] == files)
++            [lines addObject: line];
++    }
++    return lines;
++}
++
++/* A uri-list is file URLs and file names if it names files, a URL if it names
++ * something else. */
++- (NSArray *) foreignTypes {
++    if (_types != nil)
++        return _types;
++    NSMutableArray *types = [NSMutableArray
++            arrayWithArray: [_clipboard _typesOfOffer: _offer]];
++    if ([types containsObject: fileURLType]) {
++        if ([[self _listedURLs: YES] count] > 0)
++            [types addObject: NSFilenamesPboardType];
++        else
++            [types removeObject: fileURLType];
++        if ([[self _listedURLs: NO] count] > 0 &&
++            ![types containsObject: urlType])
++            [types addObject: urlType];
++    }
++    _types = [types copy];
++    return _types;
++}
++
++- (NSData *) foreignDataOfType: (NSString *) type {
++    if ([type isEqualToString: fileURLType]) {
++        NSArray *files = [self _listedURLs: YES];
++        if ([files count] == 0)
++            return nil;
++        return [[files componentsJoinedByString: @"\n"]
++                dataUsingEncoding: NSUTF8StringEncoding];
++    }
++    if ([type isEqualToString: NSFilenamesPboardType]) {
++        NSMutableArray *paths = [NSMutableArray array];
++        for (NSString *line in [self _listedURLs: YES]) {
++            NSString *path = [[NSURL URLWithString: line] path];
++            if (path != nil)
++                [paths addObject: path];
++        }
++        if ([paths count] == 0)
++            return nil;
++        return [NSPropertyListSerialization
++                dataFromPropertyList: paths
++                              format: NSPropertyListXMLFormat_v1_0
++                    errorDescription: NULL];
++    }
++    if ([type isEqualToString: urlType] && [self _mimeNamed: urlType] == nil) {
++        NSArray *others = [self _listedURLs: NO];
++        return [others count] > 0 ? [[others objectAtIndex: 0]
++                                             dataUsingEncoding: NSUTF8StringEncoding]
++                                  : nil;
++    }
++    NSString *mime = _offer != NULL
++            ? [_clipboard _mimeOfType: type inOffer: _offer]
++            : nil;
++    if (mime == nil) {
++        /* after the drag: what was read of it stays */
++        for (NSString *read in [_read allKeys]) {
++            if ([[_clipboard _typeOfMime: read] isEqualToString: type])
++                mime = read;
++        }
++    }
++    return [self _read: mime];
++}
++
++/* a drop's data is still there once its offer is gone */
++- (void) readAll {
++    for (NSString *type in [self foreignTypes])
++        [self foreignDataOfType: type];
++}
++
++@end
++
++/* ==========================================================================
++ * A drag of this program
++ * ========================================================================== */
++
++@interface WaylandOutgoingDrag : NSObject {
++@public
++    WaylandDragging *_owner;
++    WaylandClipboard *_clipboard;
++    NSDraggingSession *_session;
++    NSDictionary *_extra; // MIME type -> data the board does not give
++    NSDragOperation _within;
++    NSDragOperation _outside;
++    NSDragOperation _local; // as a destination of ours performed it
++    NSDragOperation _result; // as another client did
++    NSPoint _screenPoint;
++    struct wl_data_source *_source;
++    struct wl_callback *_sync; // from start_drag until the compositor saw it
++    uint32_t _action;
++    BOOL _hasScreenPoint;
++    BOOL _droppedLocally;
++    BOOL _begun;     // the source heard of the start
++    BOOL _confirmed; // the compositor runs the drag
++    BOOL _dropped;
++    BOOL _over;      // the compositor has no more use for the source object
++}
++@end
++
++@interface WaylandDragging (WaylandOutgoingDrag)
++- (void) _confirm: (WaylandOutgoingDrag *) drag;
++- (void) _end: (WaylandOutgoingDrag *) drag;
++- (void) _synced: (WaylandOutgoingDrag *) drag;
++- (void) _send: (const char *) mime fd: (int) fd of: (WaylandOutgoingDrag *) drag;
++@end
++
++@implementation WaylandOutgoingDrag
++
++- (void) destroySource {
++    if (_sync != NULL)
++        wl_callback_destroy(_sync);
++    _sync = NULL;
++    if (_source != NULL)
++        wl_data_source_destroy(_source);
++    _source = NULL;
++}
++
++- (void) dealloc {
++    [self destroySource];
++    [_session release];
++    [_extra release];
++    [super dealloc];
++}
++
++@end
++
++static void dragTarget(void *data, struct wl_data_source *source,
++                       const char *mime) {
++}
++
++static void dragSend(void *data, struct wl_data_source *source,
++                     const char *mime, int32_t fd) {
++    WaylandOutgoingDrag *drag = data;
++    [drag->_owner _send: mime fd: fd of: drag];
++}
++
++static void dragCancelled(void *data, struct wl_data_source *source) {
++    WaylandOutgoingDrag *drag = data;
++    /* wlroots frees the source right after dnd_finished and says cancelled too:
++     * the drag has ended with the answer it got */
++    if (drag->_over)
++        return;
++    drag->_over = YES;
++    drag->_result = NSDragOperationNone;
++    [drag->_owner _end: drag];
++}
++
++static void dragDropPerformed(void *data, struct wl_data_source *source) {
++    ((WaylandOutgoingDrag *) data)->_dropped = YES;
++}
++
++static void dragFinished(void *data, struct wl_data_source *source) {
++    WaylandOutgoingDrag *drag = data;
++    drag->_over = YES;
++    drag->_result = operationOfAction(drag->_action, drag->_outside);
++    [drag->_owner _end: drag];
++}
++
++static void dragAction(void *data, struct wl_data_source *source,
++                       uint32_t action) {
++    ((WaylandOutgoingDrag *) data)->_action = action;
++}
++
++static const struct wl_data_source_listener dragSourceListener = {
++    .target = dragTarget,
++    .send = dragSend,
++    .cancelled = dragCancelled,
++    .dnd_drop_performed = dragDropPerformed,
++    .dnd_finished = dragFinished,
++    .action = dragAction,
++};
++
++static void dragStarted(void *data, struct wl_callback *callback,
++                        uint32_t time) {
++    WaylandOutgoingDrag *drag = data;
++    wl_callback_destroy(callback);
++    drag->_sync = NULL;
++    [drag->_owner _synced: drag];
++}
++
++static const struct wl_callback_listener dragStartedListener = {
++    .done = dragStarted,
++};
++
++/* ==========================================================================
++ * A drag over a surface of ours
++ * ========================================================================== */
++
++@interface WaylandIncomingDrag : NSObject <NSDraggingInfo> {
++@public
++    WaylandDragOffer *_offer;
++    WaylandOutgoingDrag *_own; // the drag is ours: nil for another client's
++    struct wl_surface *_surface;
++    uint32_t _serial;
++    NSPoint _point; // on the surface
++    NSPoint _location; // in the window
++    NSWindow *_window;
++    id _target;
++    NSDragOperation _operation; // as the target answered
++    NSDragOperation _mask;
++    NSString *_accepted; // the MIME type last accepted
++    uint32_t _actions;   // the actions last set
++    NSInteger _sequence;
++    NSInteger _validItems;
++    BOOL _answered;
++    BOOL _moved;   // the target is to be asked
++    BOOL _placed;  // the drag pasteboard reads from this drag
++    BOOL _left;
++    BOOL _dropped;
++    BOOL _animatesToDestination;
++    NSInteger _formation;
++}
++@end
++
++@implementation WaylandIncomingDrag
++
++- (void) dealloc {
++    [_offer end];
++    [_offer release];
++    [_own release];
++    [_window release];
++    [_target release];
++    [_accepted release];
++    [super dealloc];
++}
++
++- (NSPasteboard *) draggingPasteboard {
++    if (_own != nil)
++        return [_own->_session draggingPasteboard];
++    return [NSPasteboard pasteboardWithName: NSDragPboard];
++}
++
++- (NSDragOperation) draggingSourceOperationMask {
++    if (_own != nil)
++        return _own->_within;
++    if (_offer->_offer != NULL)
++        _mask = maskOfSourceActions(_offer->_offer->sourceActions);
++    return _mask;
++}
++
++- (NSPoint) draggingLocation {
++    return _location;
++}
++
++- (NSImage *) draggedImage {
++    return nil;
++}
++
++- (NSPoint) draggedImageLocation {
++    return _location;
++}
++
++- (NSWindow *) draggingDestinationWindow {
++    return _window;
++}
++
++- (id) draggingSource {
++    return _own != nil ? [_own->_session _source] : nil;
++}
++
++- (void) slideDraggedImageTo: (NSPoint) point {
++}
++
++- (int) draggingSequenceNumber {
++    return (int) _sequence;
++}
++
++- (NSArray *) namesOfPromisedFilesDroppedAtDestination: (NSURL *) destination {
++    return nil;
++}
++
++- (NSInteger) numberOfValidItemsForDrop {
++    return _validItems;
++}
++
++- (void) setNumberOfValidItemsForDrop: (NSInteger) count {
++    _validItems = count;
++}
++
++- (BOOL) animatesToDestination {
++    return _animatesToDestination;
++}
++
++- (void) setAnimatesToDestination: (BOOL) animates {
++    _animatesToDestination = animates;
++}
++
++- (NSInteger) draggingFormation {
++    return _formation;
++}
++
++- (void) setDraggingFormation: (NSInteger) formation {
++    _formation = formation;
++}
++
++@end
++
++/* ==========================================================================
++ * The display
++ * ========================================================================== */
++
++@interface WaylandDisplay (WaylandDraggingPrivate)
++- (void) _releaseHeldButtons; // of WaylandDisplay.m
++- (struct wl_surface *) _draggingOrigin;
++- (void) _draggingSwallowsButtons;
++@end
++
++@implementation WaylandDisplay (WaylandDragging)
++
++- (NSDraggingManager *) draggingManager {
++    WaylandDragging *dragging = [_clipboard dragging];
++    return dragging != nil ? dragging : [super draggingManager];
++}
++
++/* the surface that has the press: the pointer does not leave it while held */
++- (struct wl_surface *) _draggingOrigin {
++    return _pointerSurface;
++}
++
++/* a drag session takes the release with it: AppKit hears of none */
++- (void) _draggingSwallowsButtons {
++    _buttonsGivenUp |= _pointerButtonMask;
++    _pointerButtonMask = 0;
++    [_input pointerStateChanged];
++}
++
++- (void) _draggingTakesPointer {
++    [[_clipboard dragging] pointerTaken];
++}
++
++- (void) _draggingSeesPointerPress: (BOOL) pressed {
++    [[_clipboard dragging] pointerReturnedWithPress: pressed];
++}
++
++- (void) _draggingForgetsSurface: (struct wl_surface *) surface {
++    [[_clipboard dragging] forgetSurface: surface];
++}
++
++@end
++
++/* ==========================================================================
++ * The manager
++ * ========================================================================== */
++
++@implementation WaylandDragging
++
++- (id) initWithDisplay: (WaylandDisplay *) display
++             clipboard: (WaylandClipboard *) clipboard
++{
++    self = [super init];
++    if (self != nil) {
++        _display = display;
++        _clipboard = clipboard;
++        _ended = [[NSMutableArray alloc] init];
++        _reports = [[NSMutableArray alloc] init];
++    }
++    return self;
++}
++
++- (void) _stopPeriod {
++    [_periodic invalidate];
++    [_periodic release];
++    _periodic = nil;
++}
++
++- (void) disconnect {
++    [self _stopPeriod];
++    if (_current != nil)
++        [_current->_offer end];
++    [_current release];
++    _current = nil;
++    for (WaylandIncomingDrag *drag in _ended)
++        [drag->_offer end];
++    [_ended removeAllObjects];
++    for (WaylandOutgoingDrag *drag in _reports)
++        [drag destroySource];
++    [_reports removeAllObjects];
++    [_outgoing destroySource];
++    [_outgoing release];
++    _outgoing = nil;
++    [_unfinished destroySource];
++    [_unfinished release];
++    _unfinished = nil;
++}
++
++- (void) dealloc {
++    [self disconnect];
++    [_ended release];
++    [_reports release];
++    [super dealloc];
++}
++
++- (id) localDraggingSource {
++    return _outgoing != nil ? [_outgoing->_session _source] : nil;
++}
++
++/* ---- a drag of ours ---- */
++
++/* a text/uri-list of the file names or the URL of a board that has no other */
++- (NSData *) _uriListOfBoard: (WaylandPasteboard *) board {
++    NSArray *types = [board types];
++    NSMutableArray *lines = [NSMutableArray array];
++
++    if ([types containsObject: fileURLType])
++        return nil;
++    if ([types containsObject: NSFilenamesPboardType]) {
++        for (NSString *path in [board propertyListForType: NSFilenamesPboardType])
++            [lines addObject: [[NSURL fileURLWithPath: path] absoluteString]];
++    } else if ([types containsObject: urlType]) {
++        NSString *url = [board stringForType: urlType];
++        if (url != nil)
++            [lines addObject: url];
++    }
++    if ([lines count] == 0)
++        return nil;
++    [lines addObject: @""];
++    return [[lines componentsJoinedByString: @"\r\n"]
++            dataUsingEncoding: NSUTF8StringEncoding];
++}
++
++/* wl_data_device.start_drag with the serial of the press that is held */
++- (BOOL) _startSource: (WaylandOutgoingDrag *) drag {
++    struct wl_data_device *device = [_clipboard device];
++    uint32_t serial = 0;
++    struct wl_seat *seat = [_display seatOfHeldPressWithSerial: &serial];
++    struct wl_surface *origin = [_display _draggingOrigin];
++    WaylandPasteboard *board =
++            (WaylandPasteboard *) [drag->_session draggingPasteboard];
++
++    if (device == NULL || seat == NULL || origin == NULL)
++        return NO;
++
++    NSMutableArray *mimes = [NSMutableArray array];
++    NSMutableDictionary *extra = [NSMutableDictionary dictionary];
++    /* for this program alone, the data never leaves the board */
++    if (drag->_outside != NSDragOperationNone) {
++        for (NSString *type in [board _heldTypes]) {
++            for (NSString *mime in [_clipboard _mimesOfType: type]) {
++                if (![mimes containsObject: mime])
++                    [mimes addObject: mime];
++            }
++        }
++        NSData *list = [self _uriListOfBoard: board];
++        if (list != nil && ![mimes containsObject: uriListMime]) {
++            [extra setObject: list forKey: uriListMime];
++            [mimes addObject: uriListMime];
++        }
++    }
++    /* names the offer as this program's when it comes back to it */
++    [mimes addObject: [_clipboard _ownMark]];
++    drag->_extra = [extra copy];
++
++    drag->_source =
++            wl_data_device_manager_create_data_source([_clipboard manager]);
++    wl_data_source_add_listener(drag->_source, &dragSourceListener, drag);
++    for (NSString *mime in mimes)
++        wl_data_source_offer(drag->_source, [mime UTF8String]);
++    if (wl_data_source_get_version(drag->_source) >=
++        WL_DATA_SOURCE_SET_ACTIONS_SINCE_VERSION)
++        wl_data_source_set_actions(
++                drag->_source,
++                actionsOfOperation(drag->_outside | drag->_within));
++    wl_data_device_start_drag(device, drag->_source, origin, NULL, serial);
++    /* a serial the compositor does not take is refused without a word */
++    drag->_sync = wl_display_sync([_clipboard connection]);
++    wl_callback_add_listener(drag->_sync, &dragStartedListener, drag);
++    [_clipboard _flush];
++    return YES;
++}
++
++- (void) _start: (NSDraggingSession *) session {
++    WaylandOutgoingDrag *drag = [[WaylandOutgoingDrag alloc] init];
++
++    if (_outgoing != nil)
++        [self _end: _outgoing];
++    drag->_owner = self;
++    drag->_clipboard = _clipboard;
++    drag->_session = [session retain];
++    drag->_within = [session
++            _operationMaskForContext: NSDraggingContextWithinApplication];
++    drag->_outside = [session
++            _operationMaskForContext: NSDraggingContextOutsideApplication];
++    if ([self _startSource: drag])
++        _outgoing = drag;
++    else {
++        /* no press is held: the drag is over, and says so from -deliver */
++        drag->_over = YES;
++        [_reports addObject: drag];
++        [drag release];
++    }
++    [_clipboard _schedule];
++}
++
++- (NSDraggingSession *) beginDraggingSessionWithItems: (NSArray *) items
++                                                event: (NSEvent *) event
++                                               source: (id) source
++                                                 view: (NSView *) view
++{
++    NSDraggingSession *session =
++            [[[NSDraggingSession alloc] _initWithItems: items
++                                                source: source] autorelease];
++    NSMutableArray *writers = [NSMutableArray array];
++
++    for (NSDraggingItem *item in items) {
++        if ([item item] != nil)
++            [writers addObject: [item item]];
++    }
++    [[session draggingPasteboard] clearContents];
++    if ([writers count] > 0)
++        [[session draggingPasteboard] writeObjects: writers];
++    [self _start: session];
++    return session;
++}
++
++/* Returns at once; the source hears of the end as of any other drag. */
++- (void) dragImage: (NSImage *) image
++                at: (NSPoint) location
++            offset: (NSSize) offset
++             event: (NSEvent *) event
++        pasteboard: (NSPasteboard *) pasteboard
++            source: (id) source
++         slideBack: (BOOL) slideBack
++{
++    [self _start: [[[NSDraggingSession alloc] _initWithImage: image
++                                                 pasteboard: pasteboard
++                                                     source: source]
++                          autorelease]];
++}
++
++/* the compositor has the drag: the release of the press will not come */
++- (void) _confirm: (WaylandOutgoingDrag *) drag {
++    if (drag->_confirmed)
++        return;
++    drag->_confirmed = YES;
++    /* -dragImage: is for tracking loops that wait for a mouseUp */
++    if ([drag->_session _isLegacy])
++        [_display _releaseHeldButtons];
++    else
++        [_display _draggingSwallowsButtons];
++}
++
++- (void) pointerTaken {
++    if (_outgoing != nil)
++        [self _confirm: _outgoing];
++}
++
++- (void) _synced: (WaylandOutgoingDrag *) drag {
++    if (drag == _outgoing && !drag->_confirmed) {
++        drag->_over = YES;
++        [self _end: drag];
++    }
++}
++
++/* Moves the drag under way to those whose source is to hear of the end. */
++- (void) _end: (WaylandOutgoingDrag *) drag {
++    if (drag == _outgoing) {
++        [_reports addObject: drag];
++        [_outgoing release];
++        _outgoing = nil;
++    }
++    [_clipboard _schedule];
++}
++
++/* A button press comes only after the drag. Before version 3 nothing else does,
++ * and the pointer coming back is the end. */
++- (void) pointerReturnedWithPress: (BOOL) pressed {
++    WaylandOutgoingDrag *drag = _outgoing;
++    if (drag == nil || !drag->_confirmed)
++        return;
++    BOOL old = wl_data_source_get_version(drag->_source) <
++               WL_DATA_SOURCE_DND_FINISHED_SINCE_VERSION;
++    if (!pressed && !old)
++        return;
++    /* a destination that is still reading after the drop keeps the source */
++    drag->_over = old || !drag->_dropped;
++    [self _end: drag];
++}
++
++- (void) _send: (const char *) mime fd: (int) fd of: (WaylandOutgoingDrag *) drag
++{
++    NSString *name = [NSString stringWithUTF8String: mime];
++    [_clipboard _requestMime: mime
++                          fd: fd
++                       board: (WaylandPasteboard *)
++                                     [drag->_session draggingPasteboard]
++                        data: [drag->_extra objectForKey: name]];
++}
++
++/* ---- a drag over our surfaces ---- */
++
++- (void) _retire {
++    [_ended addObject: _current];
++    [_current release];
++    _current = nil;
++    [_clipboard _schedule];
++}
++
++- (void) enterWithSerial: (uint32_t) serial
++                 surface: (struct wl_surface *) surface
++                   point: (NSPoint) point
++                   offer: (struct WaylandPasteboardOffer *) offer
++{
++    static NSInteger sequence;
++
++    if (_outgoing != nil)
++        [self _confirm: _outgoing];
++    if (_current != nil) {
++        _current->_left = YES;
++        [self _retire];
++    }
++    /* none is a drag without a source, which only its own client sees */
++    if (offer == NULL)
++        return;
++    BOOL own = [offer->mimes containsObject: [_clipboard _ownMark]];
++    /* reading our own source through a pipe would be waiting for ourselves */
++    if (own && _outgoing == nil) {
++        WaylandPasteboardDestroyOffer(&offer);
++        return;
++    }
++    _current = [[WaylandIncomingDrag alloc] init];
++    _current->_offer = [[WaylandDragOffer alloc] initWithOffer: offer
++                                                     clipboard: _clipboard];
++    _current->_own = own ? [_outgoing retain] : nil;
++    _current->_serial = serial;
++    _current->_surface = surface;
++    _current->_point = point;
++    _current->_sequence = ++sequence;
++    _current->_moved = YES;
++    [_clipboard _schedule];
++}
++
++- (void) motion: (NSPoint) point {
++    if (_current == nil)
++        return;
++    _current->_point = point;
++    _current->_moved = YES;
++    [_clipboard _schedule];
++}
++
++/* a leave that follows the drop finds no current drag */
++- (void) leave {
++    if (_current == nil)
++        return;
++    _current->_left = YES;
++    [self _retire];
++}
++
++- (void) drop {
++    if (_current == nil)
++        return;
++    _current->_dropped = YES;
++    [self _retire];
++}
++
++- (void) forgetSurface: (struct wl_surface *) surface {
++    for (WaylandIncomingDrag *drag in _ended) {
++        if (drag->_surface == surface)
++            drag->_surface = NULL;
++    }
++    if (_current != nil && _current->_surface == surface) {
++        _current->_surface = NULL;
++        _current->_moved = YES;
++        [_clipboard _schedule];
++    }
++}
++
++/* whether -draggingUpdated: of the target is its own, not the default */
++- (BOOL) _asksForUpdates: (id) target {
++    SEL updated = @selector(draggingUpdated:);
++    if (![target respondsToSelector: updated])
++        return NO;
++    IMP own = [target methodForSelector: updated];
++    return own != [NSView instanceMethodForSelector: updated] &&
++           own != [NSWindow instanceMethodForSelector: updated];
++}
++
++- (void) _exit: (WaylandIncomingDrag *) drag {
++    id target = [[drag->_target retain] autorelease];
++    [drag->_target release];
++    drag->_target = nil;
++    drag->_operation = NSDragOperationNone;
++    if ([target respondsToSelector: @selector(draggingExited:)])
++        [target draggingExited: drag];
++}
++
++/* finds the destination under the pointer and tells it */
++- (void) _update: (WaylandIncomingDrag *) drag {
++    WaylandWindow *platform = drag->_surface != NULL
++            ? [_display windowForSurface: drag->_surface]
++            : nil;
++    NSWindow *window = [platform delegate];
++    id target = nil;
++
++    if (window != nil) {
++        drag->_location = [platform transformPoint: drag->_point];
++        if (window != drag->_window) {
++            [drag->_window release];
++            drag->_window = [window retain];
++        }
++        if (drag->_own == nil && !drag->_placed) {
++            drag->_placed = YES;
++            [(WaylandPasteboard *) [drag draggingPasteboard]
++                    _becomeForeignWithReader: drag->_offer];
++        }
++        target = [window _receiverForDragSession: drag];
++        /* a window passes the messages of a destination to its delegate */
++        id delegate = [window delegate];
++        if (target == window &&
++            ([delegate respondsToSelector: @selector(draggingEntered:)] ||
++             [delegate respondsToSelector: @selector(performDragOperation:)]))
++            target = delegate;
++    }
++    if (target != drag->_target) {
++        if (drag->_target != nil)
++            [self _exit: drag];
++        drag->_target = [target retain];
++        drag->_operation =
++                [target respondsToSelector: @selector(draggingEntered:)]
++                        ? [target draggingEntered: drag]
++                        : NSDragOperationNone;
++    } else if (target != nil && [self _asksForUpdates: target]) {
++        drag->_operation = [target draggingUpdated: drag];
++    }
++}
++
++- (NSString *) _mimeToAccept: (WaylandIncomingDrag *) drag {
++    NSArray *mimes = drag->_offer->_offer->mimes;
++    for (NSString *mime in mimes) {
++        if ([_clipboard _typeOfMime: mime] != nil)
++            return mime;
++    }
++    return [mimes count] > 0 ? [mimes objectAtIndex: 0] : nil;
++}
++
++/* wl_data_offer.accept and set_actions, when the answer has changed */
++- (void) _answer: (WaylandIncomingDrag *) drag {
++    struct WaylandPasteboardOffer *offer = drag->_offer->_offer;
++    if (offer == NULL)
++        return;
++    NSDragOperation operation =
++            drag->_operation & [drag draggingSourceOperationMask];
++    uint32_t actions = actionsOfOperation(operation);
++    NSString *mime = actions != 0 ? [self _mimeToAccept: drag] : nil;
++
++    if (drag->_answered && actions == drag->_actions &&
++        (mime == drag->_accepted || [mime isEqualToString: drag->_accepted]))
++        return;
++    drag->_answered = YES;
++    drag->_actions = actions;
++    [drag->_accepted release];
++    drag->_accepted = [mime copy];
++    wl_data_offer_accept(offer->proxy, drag->_serial, [mime UTF8String]);
++    if (wl_data_offer_get_version(offer->proxy) >=
++        WL_DATA_OFFER_SET_ACTIONS_SINCE_VERSION) {
++        uint32_t preferred =
++                actions & WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY
++                        ? WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY
++                        : actions;
++        wl_data_offer_set_actions(offer->proxy, actions, preferred);
++    }
++    [_clipboard _flush];
++}
++
++- (void) _drop: (WaylandIncomingDrag *) drag {
++    /* the newest answer of the destination, as periodic updates would give */
++    [self _update: drag];
++    NSDragOperation operation =
++            drag->_operation & [drag draggingSourceOperationMask];
++    id target = [[drag->_target retain] autorelease];
++
++    if (target == nil || actionsOfOperation(operation) == 0) {
++        [self _exit: drag];
++        return;
++    }
++    BOOL done = ![target respondsToSelector: @selector(prepareForDragOperation:)] ||
++                [target prepareForDragOperation: drag];
++    if (done)
++        done = [target respondsToSelector: @selector(performDragOperation:)] &&
++               [target performDragOperation: drag];
++    if (!done)
++        return;
++    if ([target respondsToSelector: @selector(concludeDragOperation:)])
++        [target concludeDragOperation: drag];
++    if (drag->_own != nil) {
++        drag->_own->_droppedLocally = YES;
++        drag->_own->_local = operation;
++        drag->_own->_screenPoint =
++                [drag->_window convertBaseToScreen: drag->_location];
++        drag->_own->_hasScreenPoint = YES;
++    } else {
++        [drag->_offer readAll];
++    }
++    struct WaylandPasteboardOffer *offer = drag->_offer->_offer;
++    /* finish is an error without an accepted type and an action */
++    if (offer != NULL && drag->_accepted != nil && offer->action != 0 &&
++        wl_data_offer_get_version(offer->proxy) >=
++                WL_DATA_OFFER_FINISH_SINCE_VERSION) {
++        wl_data_offer_finish(offer->proxy);
++        [_clipboard _flush];
++    }
++}
++
++/* AppKit calls -draggingUpdated: while the pointer rests, and a destination
++ * that answers late depends on it. */
++- (void) _keepPeriod {
++    id target = _current != nil ? _current->_target : nil;
++    BOOL wanted = target != nil && [self _asksForUpdates: target] &&
++                  (![target respondsToSelector:
++                                    @selector(wantsPeriodicDraggingUpdates)] ||
++                   [target wantsPeriodicDraggingUpdates]);
++    if (wanted && _periodic == nil) {
++        _periodic = [[NSTimer timerWithTimeInterval: DRAG_PERIOD
++                                             target: self
++                                           selector: @selector(_tick:)
++                                           userInfo: nil
++                                            repeats: YES] retain];
++        [[NSRunLoop currentRunLoop] addTimer: _periodic
++                                     forMode: NSRunLoopCommonModes];
++    } else if (!wanted) {
++        [self _stopPeriod];
++    }
++}
++
++- (void) _tick: (NSTimer *) timer {
++    if (_current != nil)
++        _current->_moved = YES;
++    [self deliver];
++}
++
++/* ---- delivery ---- */
++
++- (BOOL) _deliverEnds {
++    BOOL ran = NO;
++
++    if (_outgoing != nil && !_outgoing->_begun) {
++        _outgoing->_begun = YES;
++        [_outgoing->_session _willBeginAtPoint: [NSEvent mouseLocation]];
++        ran = YES;
++    }
++    while ([_reports count] > 0) {
++        WaylandOutgoingDrag *drag =
++                [[[_reports objectAtIndex: 0] retain] autorelease];
++        [_reports removeObjectAtIndex: 0];
++        if (!drag->_begun) {
++            drag->_begun = YES;
++            [drag->_session _willBeginAtPoint: [NSEvent mouseLocation]];
++        }
++        if (drag->_over) {
++            [drag destroySource];
++        } else {
++            [_unfinished destroySource];
++            [_unfinished release];
++            _unfinished = [drag retain];
++        }
++        [drag->_session
++                _endAtPoint: drag->_hasScreenPoint ? drag->_screenPoint
++                                                   : [NSEvent mouseLocation]
++                  operation: drag->_droppedLocally ? drag->_local
++                                                   : drag->_result];
++        ran = YES;
++    }
++    if (_unfinished != nil && _unfinished->_over) {
++        [_unfinished destroySource];
++        [_unfinished release];
++        _unfinished = nil;
++    }
++    return ran;
++}
++
++- (BOOL) deliver {
++    BOOL ran = NO;
++
++    if (_delivering)
++        return NO;
++    _delivering = YES;
++    @try {
++        /* destinations first: a source hears of the end of a drop it got */
++        while ([_ended count] > 0) {
++            WaylandIncomingDrag *drag =
++                    [[[_ended objectAtIndex: 0] retain] autorelease];
++            [_ended removeObjectAtIndex: 0];
++            if (drag->_dropped)
++                [self _drop: drag];
++            else if (drag->_target != nil)
++                [self _exit: drag];
++            [drag->_offer end];
++            ran = YES;
++        }
++        if (_current != nil && _current->_moved) {
++            WaylandIncomingDrag *drag = [[_current retain] autorelease];
++            drag->_moved = NO;
++            [self _update: drag];
++            if (drag == _current)
++                [self _answer: drag];
++            ran = YES;
++        }
++        [self _keepPeriod];
++        if ([self _deliverEnds])
++            ran = YES;
++    } @finally {
++        _delivering = NO;
++    }
++    /* recorded while application code ran a loop of its own */
++    if ([_ended count] > 0 || [_reports count] > 0 ||
++        (_current != nil && _current->_moved && _periodic == nil))
++        [_clipboard _schedule];
++    return ran;
++}
++
++@end
