@@ -1240,3 +1240,5 @@ cocotron cocotron-appkit-image-representations.patch
 cocotron cocotron-layer-stack-pairing.patch
 # cocotron-wayland-window-memory.patch: window buffers live in shared memory, not in a file on the root disk; checked by window-memory-probe
 cocotron cocotron-wayland-window-memory.patch
+# foundation-notification-center.patch: NSNotificationCenter holds a weak reference to its observer, cleans dead records, treats nil name/object as "any" on removal, removes block tokens by identity, and filters nil-object notifications; checked by notification-center-probe.
+foundation foundation-notification-center.patch
