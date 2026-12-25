@@ -1,0 +1,117 @@
+--- a/darling/src/libsystem_kernel/emulation/include/conversion/network/getsockopt.h
++++ b/darling/src/libsystem_kernel/emulation/include/conversion/network/getsockopt.h
+@@ -40,6 +40,9 @@
+ 	LINUX_SO_ACCEPTCONN = 30,
+ 	LINUX_SO_SNDBUFFORCE = 32,
+ 	LINUX_SO_RCVBUFFORCE,
++	/* START_NOSIGPIPE_OPTION_ID */
++	LINUX_SO_NOSIGPIPE = 1022, // private guest ABI option; the loader maps it to host SO_NOSIGPIPE
++	/* END_NOSIGPIPE_OPTION_ID */
+ };
+ 
+ enum
+--- a/darling/src/libsystem_kernel/emulation/src/conversion/network/getsockopt.c
++++ b/darling/src/libsystem_kernel/emulation/src/conversion/network/getsockopt.c
+@@ -77,8 +77,10 @@
+ 				*optname = LINUX_SO_TYPE; break;
+ 			case BSD_SO_LINGER_SEC:
+ 				*optname = LINUX_SO_LINGER; break;
++			/* START_NOSIGPIPE_XLATE */
+ 			case BSD_SO_NOSIGNAL:
+-				*optname = 0; break; // FIXME: send() with MSG_NOSIGNAL...
++				*optname = LINUX_SO_NOSIGPIPE; break;
++			/* END_NOSIGPIPE_XLATE */
+ 			default:
+ 				return -EINVAL;
+ 		}
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/setsockopt.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/setsockopt.c
+@@ -27,6 +27,15 @@
+ 	if (ret != 0 || !linux_optname)
+ 		return ret;
+ 
++	/* START_NOSIGPIPE_ARG_CHECK */
++	// XNU's sooptcopyin() requires a full int for SO_NOSIGPIPE
++	if (level == BSD_SOL_SOCKET && optname == BSD_SO_NOSIGNAL)
++	{
++		if (optval == NULL || optlen < (int) sizeof(int))
++			return -EINVAL;
++	}
++	/* END_NOSIGPIPE_ARG_CHECK */
++
+ 	if (level == BSD_SOL_SOCKET)
+ 	{
+ 		if (optname == BSD_SO_RCVTIMEO || optname == BSD_SO_SNDTIMEO)
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/getsockopt.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/getsockopt.c
+@@ -98,13 +98,18 @@
+ 	{
+ 		struct xnu_linger linger;
+ 		int error;
++		int nosigpipe;
+ 		struct linux_timeval ltv;
+ 		struct bsd_timeval btv;
+ 	} own;
+ 	int own_len = sizeof(own);
+ 	int whole = level == BSD_SOL_SOCKET &&
+ 		(optname == BSD_SO_LINGER_TICKS || optname == BSD_SO_LINGER_SEC || optname == BSD_SO_ERROR
+-		 || optname == BSD_SO_RCVTIMEO || optname == BSD_SO_SNDTIMEO);
++		 || optname == BSD_SO_RCVTIMEO || optname == BSD_SO_SNDTIMEO
++		 /* START_NOSIGPIPE_WHOLE */
++		 || optname == BSD_SO_NOSIGNAL
++		 /* END_NOSIGPIPE_WHOLE */
++		 );
+ 	void* value = whole ? (void*) &own : optval;
+ 	int* value_len = whole ? &own_len : optlen;
+ 
+@@ -140,6 +145,13 @@
+ 			own.btv.tv_sec = ltv.tv_sec;
+ 			own.btv.tv_usec = ltv.tv_usec;
+ 		}
++		/* START_NOSIGPIPE_NORMALIZE */
++		// XNU reports SOF_NOSIGPIPE (1); the host reports its own option bit
++		else if (optname == BSD_SO_NOSIGNAL)
++		{
++			own.nosigpipe = own.nosigpipe != 0;
++		}
++		/* END_NOSIGPIPE_NORMALIZE */
+ 
+ 		return sockopt_give(&own, own_len, optval, optlen);
+ 	}
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/fcntl/fcntl.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/fcntl/fcntl.c
+@@ -9,9 +9,12 @@
+ #include <darling/emulation/common/guarded/guest.h>
+ #include <darling/emulation/conversion/fcntl/fcntl.h>
+ #include <darling/emulation/conversion/errno.h>
++#include <darling/emulation/conversion/network/getsockopt.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+ #include <darling/emulation/xnu_syscall/bsd/helper/misc/fdpath.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/network/getsockopt.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/network/setsockopt.h>
+ 
+ #ifndef O_NOFOLLOW
+ #   define O_NOFOLLOW 0x0100
+@@ -126,6 +129,21 @@
+ 				return errno_linux_to_bsd(ret);
+ 			return ret;
+ 		};
++		/* START_FCNTL_NOSIGPIPE */
++		// XNU sets FG_NOSIGPIPE on the fileglob for pipes and FIFOs; the host
++		// sends SIGPIPE on every non-socket EPIPE, so refuse instead of lying.
++		case F_SETNOSIGPIPE:
++		case F_GETNOSIGPIPE: {
++			int val = arg != 0;
++			int len = sizeof(val);
++			ret = cmd == F_SETNOSIGPIPE
++				? sys_setsockopt(fd, BSD_SOL_SOCKET, BSD_SO_NOSIGNAL, &val, len)
++				: sys_getsockopt(fd, BSD_SOL_SOCKET, BSD_SO_NOSIGNAL, &val, &len);
++			if (ret == -ENOTSOCK)
++				return -ENOTSUP;
++			return ret < 0 ? ret : (cmd == F_GETNOSIGPIPE ? val : 0);
++		}
++		/* END_FCNTL_NOSIGPIPE */
+ 		// TODO: implement remaining commands
+ 		default:
+ 			if (linux_cmd == -1)

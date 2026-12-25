@@ -146,3 +146,4 @@ psynch-timeout-probe 60
 audit-token-probe 30
 file-calls-true-probe 60
 cancel-points-probe 60
+no-sigpipe-probe 60

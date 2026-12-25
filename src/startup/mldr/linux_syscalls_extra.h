@@ -506,6 +506,11 @@ mldr_sockopt_to_host(long *level, long *opt)
         { 1, 9, SO_KEEPALIVE }, { 1, 10, SO_OOBINLINE }, { 1, 13, SO_LINGER }, { 1, 15, SO_REUSEPORT },
         { 1, 18, SO_RCVLOWAT }, { 1, 19, SO_SNDLOWAT }, { 1, 20, SO_RCVTIMEO }, { 1, 21, SO_SNDTIMEO },
         { 1, 29, SO_TIMESTAMP }, { 1, 30, SO_ACCEPTCONN },
+        /* START_NOSIGPIPE_OPTION */
+        /* 1022 is a private guest ABI option; the host owns SO_NOSIGPIPE on the socket,
+         * including accept inheritance, dup/fork sharing and getsockopt. */
+        { 1, 1022, SO_NOSIGPIPE },
+        /* END_NOSIGPIPE_OPTION */
         { IPPROTO_IP, 1, IP_TOS }, { IPPROTO_IP, 2, IP_TTL }, { IPPROTO_IP, 3, IP_HDRINCL },
         { IPPROTO_IP, 4, IP_OPTIONS }, { IPPROTO_IP, 6, IP_RECVOPTS }, { IPPROTO_IP, 7, IP_RETOPTS },
         { IPPROTO_IP, 12, IP_RECVTTL }, { IPPROTO_IP, 32, IP_MULTICAST_IF }, { IPPROTO_IP, 33, IP_MULTICAST_TTL },
