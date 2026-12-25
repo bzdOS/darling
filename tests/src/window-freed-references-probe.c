@@ -6,6 +6,8 @@
  * libSystem, everything else is loaded at run time. Prints "WINDOW-FREED-REFERENCES <case> ok|FAIL
  * (...)" and then "PROBE-OK window-freed-references-probe: N cases" or
  * "PROBE-FAIL window-freed-references-probe: F of N cases failed"; exit code 0 / 1.
+ * It also checks that a window leaves the application list on its last release without an event loop
+ * turn, and that closing/releasing a window from a delegate callback during enumeration is safe.
  * Set PROBE_RETAINS=1 (PROBE_ENV) to trace retain/release/autorelease of the three windows with the
  * caller address resolved by dladdr; off by default. */
 #include <stdio.h>
@@ -68,6 +70,9 @@ static int first_responder_calls, owner_events;
 static int bad_first_responder_calls, bad_owner_calls;
 static int did_end_calls;
 static int trace_retains;
+static id extra_addr, enum_a_addr, enum_b_addr, enum_c_addr;
+static id enum_b_obj, enum_c_obj;
+static int enum_will_close_calls, enum_did_hide_calls;
 static id freed[FREED_MAX];
 static int freed_n;
 
@@ -93,6 +98,17 @@ static int was_freed(id addr)
 {
 	for (int i = 0; i < freed_n; i++)
 		if (freed[i] == addr)
+			return 1;
+	return 0;
+}
+
+static int window_list_contains(id addr)
+{
+	id windows = SEND(id)(app, S("windows"));
+	unsigned long count = (unsigned long)SEND(unsigned long)(windows, S("count"));
+
+	for (unsigned long i = 0; i < count; i++)
+		if (SEND(id, unsigned long)(windows, S("objectAtIndex:"), i) == addr)
 			return 1;
 	return 0;
 }
@@ -217,6 +233,32 @@ static void on_sheet_did_end(id self, SEL cmd, id sheet, long code, void *ctx)
 	did_end_calls++;
 }
 
+static void on_enum_will_close(id self, SEL cmd, id note)
+{
+	(void)self; (void)cmd;
+	enum_will_close_calls++;
+	if (SEND(id)(note, S("object")) == enum_a_addr && enum_b_obj) {
+		id other = enum_b_obj;
+		enum_b_obj = 0;
+		SEND(void, id)(other, S("orderOut:"), 0);
+		SEND(void)(other, S("close"));
+		SEND(void)(other, S("release"));
+	}
+}
+
+static void on_app_did_hide(id self, SEL cmd, id note)
+{
+	(void)self; (void)cmd; (void)note;
+	enum_did_hide_calls++;
+	if (enum_c_obj) {
+		id other = enum_c_obj;
+		enum_c_obj = 0;
+		SEND(void, id)(other, S("orderOut:"), 0);
+		SEND(void)(other, S("close"));
+		SEND(void)(other, S("release"));
+	}
+}
+
 static void on_fire(id self, SEL cmd, id timer)
 {
 	(void)self; (void)cmd;
@@ -277,10 +319,11 @@ static id new_window(id cls, double x, unsigned long mask, id *remember)
 
 static void report_live(void)
 {
-	const char *names[] = { "window", "child", "sheet" };
-	id addrs[] = { window_addr, child_addr, sheet_addr };
-	int counts[] = { window_deallocs, child_deallocs, sheet_deallocs };
-	for (int i = 0; i < 3; i++) {
+	const char *names[] = { "window", "child", "sheet", "extra", "enum-a", "enum-b", "enum-c" };
+	id addrs[] = { window_addr, child_addr, sheet_addr,
+	    extra_addr, enum_a_addr, enum_b_addr, enum_c_addr };
+	int counts[] = { window_deallocs, child_deallocs, sheet_deallocs, 0, 0, 0, 0 };
+	for (int i = 0; i < 7; i++) {
 		if (!counts[i] && addrs[i] && !was_freed(addrs[i])) {
 			unsigned long rc = (unsigned long)SEND(unsigned long)(addrs[i], S("retainCount"));
 			printf("WINDOW-FREED-REFERENCES live=%s retain-count=%lu addr=%p\n",
@@ -324,6 +367,8 @@ int main(void)
 	id owner_class = allocate_class(C("NSObject"), "FreedReferencesOwner", 0);
 	id sheet_delegate_class = allocate_class(C("NSObject"), "FreedReferencesSheetDelegate", 0);
 	id trigger_class = allocate_class(C("NSObject"), "FreedReferencesTrigger", 0);
+	id enum_delegate_class = allocate_class(C("NSObject"), "FreedReferencesEnumDelegate", 0);
+	id hide_delegate_class = allocate_class(C("NSObject"), "FreedReferencesHideDelegate", 0);
 	orig_window_dealloc = (void (*)(id, SEL))method_impl(C("NSWindow"), S("dealloc"));
 	orig_responder_dealloc = (void (*)(id, SEL))method_impl(C("NSView"), S("dealloc"));
 	orig_owner_dealloc = (void (*)(id, SEL))method_impl(C("NSObject"), S("dealloc"));
@@ -332,6 +377,7 @@ int main(void)
 	orig_autorelease = (id (*)(id, SEL))method_impl(C("NSWindow"), S("autorelease"));
 	if (!window_class || !responder_class || !owner_class ||
 	    !sheet_delegate_class || !trigger_class ||
+	    !enum_delegate_class || !hide_delegate_class ||
 	    !orig_window_dealloc || !orig_responder_dealloc || !orig_owner_dealloc ||
 	    (trace_retains && (!orig_retain || !orig_release || !orig_autorelease)))
 		die("no runtime classes");
@@ -352,11 +398,17 @@ int main(void)
 	add_method(sheet_delegate_class, S("sheetDidEnd:returnCode:contextInfo:"),
 	    (void *)on_sheet_did_end, "v@:@l^v");
 	add_method(trigger_class, S("fire:"), (void *)on_fire, "v24@0:8@16");
+	add_method(enum_delegate_class, S("windowWillClose:"),
+	    (void *)on_enum_will_close, "v24@0:8@16");
+	add_method(hide_delegate_class, S("applicationDidHide:"),
+	    (void *)on_app_did_hide, "v24@0:8@16");
 	register_class(window_class);
 	register_class(responder_class);
 	register_class(owner_class);
 	register_class(sheet_delegate_class);
 	register_class(trigger_class);
+	register_class(enum_delegate_class);
+	register_class(hide_delegate_class);
 
 	window_obj = new_window((id)window_class, 100, 15UL, &window_addr);
 	child_obj = new_window((id)window_class, 400, 15UL, &child_addr);
@@ -439,6 +491,60 @@ int main(void)
 	    owner_events, first_responder_calls, bad_owner_calls, bad_first_responder_calls);
 	res("no-freed-calls", bad_owner_calls == 0 && bad_first_responder_calls == 0, detail);
 
+	id extra = new_window((id)window_class, 700, 15UL, &extra_addr);
+	SEND(void)(extra, S("release"));
+	int extra_freed = was_freed(extra_addr);
+	int extra_listed = window_list_contains(extra_addr);
+	snprintf(detail, sizeof detail, "dealloc=%d listed=%d", extra_freed, extra_listed);
+	res("unlisted-after-release", extra_freed && !extra_listed, detail);
+
+	void *epool = pool_push();
+	id enum_delegate = SEND(id)(SEND(id)(C("FreedReferencesEnumDelegate"), S("alloc")), S("init"));
+	id hide_delegate = SEND(id)(SEND(id)(C("FreedReferencesHideDelegate"), S("alloc")), S("init"));
+	id enum_a = new_window((id)window_class, 800, 15UL, &enum_a_addr);
+	enum_b_obj = new_window((id)window_class, 900, 15UL, &enum_b_addr);
+	enum_c_obj = new_window((id)window_class, 1000, 15UL, &enum_c_addr);
+	if (!enum_delegate || !hide_delegate || !enum_a || !enum_b_obj || !enum_c_obj)
+		die("no enumeration helpers");
+	SEND(void, id)(enum_a, S("setDelegate:"), enum_delegate);
+
+	id windows = SEND(id)(app, S("windows"));
+	unsigned long window_count = (unsigned long)SEND(unsigned long)(windows, S("count"));
+	for (unsigned long i = 0; i < window_count; i++) {
+		id check = SEND(id, unsigned long)(windows, S("objectAtIndex:"), i);
+		if (check == enum_a)
+			SEND(void)(check, S("close"));
+	}
+	SEND(void)(enum_a, S("release"));
+
+	id nc = SEND(id)(C("NSNotificationCenter"), S("defaultCenter"));
+	id did_hide_name = SEND(id, const char *)(C("NSString"), S("stringWithUTF8String:"),
+	    "NSApplicationDidHideNotification");
+	SEND(void, id, SEL, id, id)(nc, S("addObserver:selector:name:object:"),
+	    hide_delegate, S("applicationDidHide:"), did_hide_name, app);
+	SEND(void, id)(app, S("hide:"), 0);
+	SEND(void, id)(app, S("unhide:"), 0);
+	pool_pop(epool);
+
+	id key_enum = SEND(id)(app, S("keyWindow"));
+	id main_enum = SEND(id)(app, S("mainWindow"));
+	int enum_clean = was_freed(enum_a_addr) && was_freed(enum_b_addr) &&
+	    was_freed(enum_c_addr) && !window_list_contains(enum_a_addr) &&
+	    !window_list_contains(enum_b_addr) && !window_list_contains(enum_c_addr) &&
+	    !was_freed(key_enum) && !was_freed(main_enum);
+	snprintf(detail, sizeof detail,
+	    "will-close=%d did-hide=%d freed=%d/%d/%d listed=%d/%d/%d key=%p main=%p",
+	    enum_will_close_calls, enum_did_hide_calls,
+	    was_freed(enum_a_addr), was_freed(enum_b_addr), was_freed(enum_c_addr),
+	    window_list_contains(enum_a_addr), window_list_contains(enum_b_addr),
+	    window_list_contains(enum_c_addr), (void *)key_enum, (void *)main_enum);
+	res("close-from-enumeration", enum_clean, detail);
+
+	report_live();
+
+	SEND(void, id)(nc, S("removeObserver:"), hide_delegate);
+	SEND(void)(hide_delegate, S("release"));
+	SEND(void)(enum_delegate, S("release"));
 	SEND(void)(trigger_obj, S("release"));
 	SEND(void)(sheet_delegate, S("release"));
 	pool_pop(pool);

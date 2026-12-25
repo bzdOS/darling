@@ -1258,3 +1258,5 @@ cocotron cocotron-appkit-menu-strip-items.patch
 cocotron cocotron-appkit-menu-strip-abandoned.patch
 # cocotron-appkit-panel-listing.patch: one sorted snapshot per directory instead of a directory read per row; checked by key-bindings-probe.
 cocotron cocotron-appkit-panel-listing.patch
+# cocotron-appkit-unowned-window-list.patch: the application window list does not own windows
+cocotron cocotron-appkit-unowned-window-list.patch

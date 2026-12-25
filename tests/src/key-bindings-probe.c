@@ -647,7 +647,7 @@ static int listed(id app, id wanted)
 	return 0;
 }
 
-/* once a dismissed panel loses its caller, the application's list of windows is all that has it */
+/* once a dismissed panel loses its caller, only our own reference keeps it alive */
 static int freed(id app, const char *kind)
 {
 	void *pool = push_pool();
@@ -666,13 +666,12 @@ static int freed(id app, const char *kind)
 	pop_pool(pool);
 
 	unsigned long held = SEND(unsigned long)(gone, S("retainCount"));
-	if (held != 2)
-		printf("KEY-BINDINGS the dismissed %s panel has %lu references, not ours and the list's:"
+	if (held != 1)
+		printf("KEY-BINDINGS the dismissed %s panel has %lu references, not ours alone:"
 		       " created %lu, shown %lu, cancelled %lu, after loop %lu, after pool %lu\n",
 		       kind, held, at_created, at_shown, at_cancelled, at_loop, held);
 	SEND(void)(gone, S("release"));
-	SEND(void)(app, S("_checkForReleasedWindows"));
-	return ok && held == 2 && !listed(app, gone);
+	return ok && held == 1 && !listed(app, gone);
 }
 
 static void panel_types_and_ends(void)

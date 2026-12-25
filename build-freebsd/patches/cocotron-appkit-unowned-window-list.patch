@@ -1,0 +1,305 @@
+--- a/AppKit/include/AppKit/NSApplication.h
++++ b/AppKit/include/AppKit/NSApplication.h
+@@ -24,6 +24,7 @@
+ #import <AppKit/NSAlert.h>
+ #import <Foundation/NSNotification.h>
+ #import <Foundation/NSRunLoop.h>
++#import <CoreFoundation/CFArray.h>
+ 
+ @class NSWindow, NSImage, NSMenu, NSPasteboard, NSDisplay, NSDockTile;
+ 
+@@ -118,7 +119,7 @@
+ @interface NSApplication : NSResponder {
+     NSDisplay *_display;
+     id _delegate;
+-    NSMutableArray *_windows;
++    CFMutableArrayRef _windows;
+     NSWindow *_keyWindow;
+     NSWindow *_mainWindow;
+     NSMenu *_mainMenu;
+@@ -276,7 +277,10 @@
+ - (NSDockTile *) dockTile;
+ 
+ // private
++// START_NSAPPLICATION_WINDOW_LIST
+ - (void) _addWindow: (NSWindow *) window;
++- (void) _removeWindow: (NSWindow *) window;
++// END_NSAPPLICATION_WINDOW_LIST
+ 
+ - (void) _windowWillBecomeActive: (NSWindow *) window;
+ - (void) _windowDidBecomeActive: (NSWindow *) window;
+--- a/AppKit/NSApplication.m
++++ b/AppKit/NSApplication.m
+@@ -101,6 +101,25 @@
+ - initWithOwner: owner;
+ @end
+ 
++/* START_NSAPPLICATION_WINDOW_OWNERSHIP */
++/* The window list holds pointers only. A window unregisters itself as the first
++ * action of its dealloc, and every walk uses an owning snapshot so callbacks can
++ * close and free any window without leaving a dangling pointer in the walk. */
++static const CFArrayCallBacks NSApplicationWindowCallbacks = {
++    0, NULL, NULL, NULL, NULL
++};
++
++static NSArray *NSApplicationWindowSnapshot(CFArrayRef windows)
++{
++    CFIndex count = CFArrayGetCount(windows);
++    NSMutableArray *snapshot = [NSMutableArray arrayWithCapacity: count];
++
++    for (CFIndex i = 0; i < count; i++)
++        [snapshot addObject: (id)CFArrayGetValueAtIndex(windows, i)];
++    return snapshot;
++}
++/* END_NSAPPLICATION_WINDOW_OWNERSHIP */
++
+ @implementation NSApplication
+ 
+ // START_CRASHPAD_PROTOCOL_GATE
+@@ -159,7 +178,7 @@
+ }
+ 
+ - (void) _closeSplashImage {
+-    for (NSWindow *window in _windows) {
++    for (NSWindow *window in [self windows]) {
+         NSView *contentView = [window contentView];
+ 
+         if ([contentView isKindOfClass: [NSImageView class]])
+@@ -177,7 +196,7 @@
+     NSApp = self;
+     _display = [[NSDisplay currentDisplay] retain];
+ 
+-    _windows = [NSMutableArray new];
++    _windows = CFArrayCreateMutable(NULL, 0, &NSApplicationWindowCallbacks);
+     _mainMenu = nil;
+     _servicesMenu = nil;
+     _helpMenu = nil;
+@@ -209,11 +228,11 @@
+ }
+ 
+ - (NSArray *) windows {
+-    return _windows;
++    return NSApplicationWindowSnapshot(_windows);
+ }
+ 
+ - (NSWindow *) windowWithWindowNumber: (NSInteger) number {
+-    for (NSWindow *window in _windows) {
++    for (NSWindow *window in [self windows]) {
+         if ([window windowNumber] == number) {
+             return window;
+         }
+@@ -261,10 +280,11 @@
+ }
+ 
+ - (BOOL) isActiveExcludingWindow: (NSWindow *) exclude {
+-    int count = [_windows count];
++    NSArray *snapshot = [self windows];
++    int count = [snapshot count];
+ 
+     while (--count >= 0) {
+-        NSWindow *check = [_windows objectAtIndex: count];
++        NSWindow *check = [snapshot objectAtIndex: count];
+ 
+         if (check == exclude)
+             continue;
+@@ -294,10 +314,11 @@
+ }
+ 
+ - (void) miniaturizeAll: sender {
+-    int count = [_windows count];
++    NSArray *snapshot = [self windows];
++    int count = [snapshot count];
+ 
+     while (--count >= 0)
+-        [[_windows objectAtIndex: count] miniaturize: sender];
++        [[snapshot objectAtIndex: count] miniaturize: sender];
+ }
+ 
+ - (NSArray *) orderedDocuments {
+@@ -405,13 +426,14 @@
+ }
+ 
+ - (void) setMainMenu: (NSMenu *) menu {
+-    int i, count = [_windows count];
++    NSArray *snapshot = [self windows];
++    int i, count = [snapshot count];
+ 
+     [_mainMenu autorelease];
+     _mainMenu = [menu retain];
+ 
+     for (i = 0; i < count; i++) {
+-        NSWindow *window = [_windows objectAtIndex: i];
++        NSWindow *window = [snapshot objectAtIndex: i];
+ 
+         if (![window isKindOfClass: [NSPanel class]])
+             [window setMenu: _mainMenu];
+@@ -634,35 +656,13 @@
+ 
+             [pool release];
+ }
+-
+-- (void) _checkForReleasedWindows {
+-    int count = [_windows count];
+ 
+-    while (--count >= 0) {
+-        NSWindow *check = [_windows objectAtIndex: count];
+-
+-        if ([check retainCount] == 1) {
+-
+-            // Use the setters here - give a chance to the observer to notice
+-            // something happened
+-            if (check == _keyWindow) {
+-                [self _setKeyWindow: nil];
+-            }
+-
+-            if (check == _mainWindow) {
+-                [self _setMainWindow: nil];
+-            }
+-
+-            [_windows removeObjectAtIndex: count];
+-        }
+-    }
+-}
+-
+ - (void) _checkForTerminate {
+-    int count = [_windows count];
++    NSArray *snapshot = [self windows];
++    int count = [snapshot count];
+ 
+     while (--count >= 0) {
+-        NSWindow *check = [_windows objectAtIndex: count];
++        NSWindow *check = [snapshot objectAtIndex: count];
+ 
+         if (![check isKindOfClass: [NSPanel class]] && [check isVisible]) {
+             return;
+@@ -674,10 +674,11 @@
+ 
+ - (void) _checkForAppActivation {
+ #if 1
++    NSArray *snapshot = [self windows];
+     if ([self isActive])
+-        [_windows makeObjectsPerformSelector: @selector(_showForActivation)];
++        [snapshot makeObjectsPerformSelector: @selector(_showForActivation)];
+     else {
+-        [_windows makeObjectsPerformSelector: @selector(_hideForDeactivation)];
++        [snapshot makeObjectsPerformSelector: @selector(_hideForDeactivation)];
+     }
+ #endif
+ }
+@@ -709,7 +710,6 @@
+         NS_HANDLER [self reportException: localException];
+         NS_ENDHANDLER
+ 
+-                [self _checkForReleasedWindows];
+         [self _checkForTerminate];
+ 
+         [pool release];
+@@ -770,10 +770,6 @@
+ 
+         NS_DURING [NSClassFromString(@"Win32RunningCopyPipe")
+                 performSelector: @selector(createRunningCopyPipe)];
+-
+-        // This should happen before _makeSureIsOnAScreen so we don't reposition
+-        // done windows
+-        [self _checkForReleasedWindows];
+ 
+         [[NSApp windows]
+                 makeObjectsPerformSelector: @selector(_makeSureIsOnAScreen)];
+@@ -953,7 +949,7 @@
+ }
+ 
+ - (void) updateWindows {
+-    [_windows makeObjectsPerformSelector: @selector(update)];
++    [[self windows] makeObjectsPerformSelector: @selector(update)];
+ }
+ 
+ - (void) activateIgnoringOtherApps: (BOOL) flag {
+@@ -1165,7 +1161,7 @@
+         }
+         [sheet _setSheetContext: nil];
+     } else {
+-        for (NSWindow *check in _windows) {
++        for (NSWindow *check in [self windows]) {
+             NSSheetContext *context =
+                     [[check _detachSheetContextForSheet: sheet] autorelease];
+             IMP function;
+@@ -1192,7 +1188,7 @@
+ }
+ 
+ - (void) _attentionTimer: (NSTimer *) timer {
+-    [_windows makeObjectsPerformSelector: @selector(_flashWindow)];
++    [[self windows] makeObjectsPerformSelector: @selector(_flashWindow)];
+ }
+ 
+ - (int) requestUserAttention: (NSRequestUserAttentionType) attentionType {
+@@ -1233,7 +1229,7 @@
+                           object: self];
+     // Do no use orderOut here ist causes the application to quit if no window
+     // is visible.
+-    [_windows
++    [[self windows]
+             makeObjectsPerformSelector: @selector(_forcedHideForDeactivation)];
+     [[NSNotificationCenter defaultCenter]
+             postNotificationName: NSApplicationDidHideNotification
+@@ -1251,7 +1247,7 @@
+         [[NSNotificationCenter defaultCenter]
+                 postNotificationName: NSApplicationWillUnhideNotification
+                               object: self];
+-        [_windows makeObjectsPerformSelector: @selector
++        [[self windows] makeObjectsPerformSelector: @selector
+                   (_showForActivation)]; // only shows previously hidden windows
+         [[NSNotificationCenter defaultCenter]
+                 postNotificationName: NSApplicationDidUnhideNotification
+@@ -1271,7 +1267,7 @@
+         [[NSNotificationCenter defaultCenter]
+                 postNotificationName: NSApplicationWillUnhideNotification
+                               object: self];
+-        [_windows makeObjectsPerformSelector: @selector
++        [[self windows] makeObjectsPerformSelector: @selector
+                   (_showForActivation)]; // only shows previously hidden windows
+         [[NSNotificationCenter defaultCenter]
+                 postNotificationName: NSApplicationDidUnhideNotification
+@@ -1514,10 +1510,29 @@
+         [super doCommandBySelector: selector];
+ }
+ 
++/* START_NSAPPLICATION_WINDOW_LIST */
+ - (void) _addWindow: (NSWindow *) window {
+-    [_windows addObject: window];
++    CFIndex count = CFArrayGetCount(_windows);
++
++    if (CFArrayGetFirstIndexOfValue(_windows, CFRangeMake(0, count), window) < 0)
++        CFArrayAppendValue(_windows, window);
+ }
+ 
++- (void) _removeWindow: (NSWindow *) window {
++    CFIndex count = CFArrayGetCount(_windows);
++    CFIndex index = CFArrayGetFirstIndexOfValue(_windows,
++                                                CFRangeMake(0, count), window);
++
++    if (index >= 0)
++        CFArrayRemoveValueAtIndex(_windows, index);
++
++    if (window == _keyWindow)
++        [self _setKeyWindow: nil];
++    if (window == _mainWindow)
++        [self _setMainWindow: nil];
++}
++/* END_NSAPPLICATION_WINDOW_LIST */
++
+ - (void) _windowWillBecomeActive: (NSWindow *) window {
+     [_attentionTimer invalidate];
+     _attentionTimer = nil;
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -443,6 +443,10 @@
+ }
+ 
+ - (void) dealloc {
++    /* START_NSWINDOW_UNREGISTER */
++    // The application's window list does not own windows; drop the pointer before tearing down fields
++    [NSApp _removeWindow: self];
++    /* END_NSWINDOW_UNREGISTER */
+     [[NSNotificationCenter defaultCenter] removeObserver: self];
+     /* START_NSWINDOW_CHILD_ORDER */
+     // a child that outlives its parent must not keep a pointer to it
