@@ -1,0 +1,13 @@
+--- a/AppKit/NSLayoutConstraint.m
++++ b/AppKit/NSLayoutConstraint.m
+@@ -23,8 +23,8 @@
+ #import <Foundation/Foundation.h>
+ #import <objc/runtime.h>
+ 
+-const CGFloat NSViewNoInstrinsicMetric = 0xbff0000000000000;
+-const CGFloat NSViewNoIntrinsicMetric = 0xbff0000000000000;
++const CGFloat NSViewNoInstrinsicMetric = -1.0;
++const CGFloat NSViewNoIntrinsicMetric = -1.0;
+ 
+ /* START_NSLAYOUTCONSTRAINT
+  * Contract: there is no constraint solver. A constraint takes effect in one form: the width, the height or a center of

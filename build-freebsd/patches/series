@@ -1128,6 +1128,8 @@ corefoundation corefoundation-number-compare.patch
 foundation foundation-number-compare.patch
 # corefoundation-array-equality.patch: arrays made by NSArray and by CFArrayCreate with the same objects are equal. Checked by constant-literals-probe.
 corefoundation corefoundation-array-equality.patch
+# cocotron-appkit-no-intrinsic-metric.patch: NSViewNoIntrinsicMetric is -1, not the bits of -1 read as a number
+cocotron cocotron-appkit-no-intrinsic-metric.patch
 # cocotron-onyx2d-png-opaque.patch: images without alpha, gray and 24-bit ones encode to PNG with their colours, and NSBitmapImageRep reads each 8-bit layout. Checked by pasteboard-probe.
 cocotron cocotron-onyx2d-png-opaque.patch
 # cocotron-appkit-panel-answers.patch: panels allow "*" and identifier types, add the extension, answer -endSheet:, are freed
