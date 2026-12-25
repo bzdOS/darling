@@ -27,7 +27,6 @@ extern int dprintf(int, const char *, ...);
 extern int _dyld_image_count(void);
 extern void *_dyld_get_image_header(int image_index);
 extern const char *_dyld_get_image_name(int image_index);
-extern void *malloc(unsigned long size);
 extern void *memset(void *dst, int c, unsigned long n);
 extern int mprotect(void *addr, unsigned long len, int prot);
 #define PROT_RW  0x3
@@ -109,98 +108,14 @@ static id my_pwin(id self, SEL cmd)
 /* Order-front probe: forcing makeKeyAndOrderFront/orderFrontRegardless from this
  * hook crashes a Chrome Framework notification observer (SIGSEGV addr=0xe0, rdi=0x0,
  * null deref at +0xe0 in ChromeFW during NSWindowDidUpdateNotification posted by
- * -[NSWindow update]). Report window state without forcing the crashing path.
- * Series: probe at window create, +5s, +30s (t= seconds from probe t0). */
+ * -[NSWindow update]). Report window state without forcing the crashing path. */
 static int wl_diag;
-static unsigned long probe_t0_sec;
-static id probe_window;
 
-struct timespec { long tv_sec; long tv_nsec; };
-extern int clock_gettime(int, struct timespec *);
-typedef unsigned long pthread_t;
-typedef void *(*pthread_fn)(void *);
-extern int pthread_create(pthread_t *, const void *, pthread_fn, void *);
-extern int pthread_detach(pthread_t);
-extern int usleep(unsigned int);
-
-static unsigned long probe_now_sec(void)
-{
-    struct timespec ts;
-    if (clock_gettime(6 /* CLOCK_MONOTONIC: Darwin's id, 1 is not a clock here */, &ts) != 0)
-        return 0;
-    return (unsigned long)ts.tv_sec;
-}
-
-static void probe_emit(const char *label, id self)
-{
-    signed char visible;
-    unsigned long occ, t;
-    visible = orig_isvis ? ((signed char (*)(id, SEL))orig_isvis)(self, S("isVisible"))
-                         : MSG(signed char, id, SEL)(self, S("isVisible"));
-    occ = orig_occ ? ((unsigned long (*)(id, SEL))orig_occ)(self, S("occlusionState"))
-                   : MSG(unsigned long, id, SEL)(self, S("occlusionState"));
-    t = probe_t0_sec ? (probe_now_sec() - probe_t0_sec) : 0;
-    dprintf(2, "ORDERFRONT-PROBE: %s t=%lus visible=%d occlusion=%lu windows=%lu\n",
-            label, t, (int)visible, occ, window_count());
-}
-
-/* One detached thread per delayed probe: sleep, then wake the main run loop.
- * The guest aborts the dispatch path (unresolved _dispatch_get_main_queue), so
- * the delay is a thread; but AppKit must only be called from the main thread.
- * The thread's argument is a plain struct carrying the window and the delay
- * (never an object: it is not interpreted as self anywhere), and the
- * isVisible/occlusionState work is done by the main-thread selector below. */
-struct probe_job { id win; unsigned long delay_s; };
-
-extern void free(void *);
-
-static void my_probe_emit5(id self, SEL cmd)
-{
-    probe_emit("t+5s", self);
-}
-
-static void my_probe_emit30(id self, SEL cmd)
-{
-    probe_emit("t+30s", self);
-}
-
-static void *probe_delayed(void *arg)
-{
-    struct probe_job *job = (struct probe_job *)arg;
-    usleep(job->delay_s * 1000000u);
-    MSG(void, id, SEL, SEL, id, signed char)(job->win,
-        S("performSelectorOnMainThread:withObject:waitUntilDone:"),
-        S(job->delay_s == 5 ? "darlingProbeEmit5" : "darlingProbeEmit30"), 0, 0);
-    free(job);
-    return 0;
-}
-
-static void probe_spawn(id self, unsigned long delay_s)
-{
-    pthread_t th;
-    struct probe_job *job = (struct probe_job *)malloc(sizeof(*job));
-    if (!job)
-        return;
-    job->win = self;
-    job->delay_s = delay_s;
-    if (pthread_create(&th, 0, probe_delayed, job) == 0)
-        pthread_detach(th);
-    else {
-        dprintf(2, "ORDERFRONT-PROBE: series thread create failed delay=%lu\n", delay_s);
-        free(job);
-    }
-}
-
-/* Window-visibility fix (vis1): Chromium's window CHECK (esi=0x107 at CFT+0x1e39ef3)
- * waits for occlusion-visible in the state it caches from
- * NSWindowDidChangeOcclusionStateNotification, and this AppKit never fills it:
- * Chrome dies before any order-front API, so _isVisible stays NO and occlusionState
- * (screen.c) reports 0. Mark the window visible at creation (setIsVisible: ->
- * platformWindow showWindowWithoutActivation) and post the occlusion notification
- * so Chrome's observer refreshes its cache; post again after
- * setContentView:/makeFirstResponder: in case the observer attaches later than
- * create. Main thread only: notification delivery is thread-bound and the window
- * is created on the main thread. */
+/* Window-creation trace: _createPlatformWindowOnMainThread is the seam that creates the
+ * platform window on the main thread. Report its entry and exit, install the visibility and
+ * window-show trace hooks and the Wayland backend hooks around the original call, and print
+ * the one-time Wayland diagnostic. Nothing is sent to the window after this call: it may be
+ * released while the application is running. */
 static void my_create(id self, SEL cmd)
 {
     say("NSSTART-PROBE: _createPlatformWindowOnMainThread enter\n");
@@ -216,12 +131,6 @@ static void my_create(id self, SEL cmd)
     ((void (*)(id, SEL))orig_create)(self, cmd);
     say("NSSTART-PROBE: _createPlatformWindowOnMainThread exit\n");
     wl_install(0);
-    if (!probe_t0_sec)
-        probe_t0_sec = probe_now_sec();
-    probe_window = self;
-    probe_emit("create", self);
-    probe_spawn(self, 5);
-    probe_spawn(self, 30);
 }
 
 static signed char my_isvis(id self, SEL cmd)
@@ -615,8 +524,6 @@ static void probe_add(void)
     orig_mkaf = class_replaceMethod(cw, S("makeKeyAndOrderFront:"), (IMP)my_mkaf, "v24@0:8@16");
     orig_owr = class_replaceMethod(cw, S("orderWindow:relativeTo:"), (IMP)my_owr, "v32@0:8q16q24");
     orig_setvis = class_replaceMethod(cw, S("setIsVisible:"), (IMP)my_setvis, "v20@0:8c16");
-    class_replaceMethod(cw, S("darlingProbeEmit5"), (IMP)my_probe_emit5, "v16@0:8");
-    class_replaceMethod(cw, S("darlingProbeEmit30"), (IMP)my_probe_emit30, "v16@0:8");
     {
         Class na = objc_getClass("NSAlert");
         if (na)

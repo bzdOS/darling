@@ -312,10 +312,13 @@ static void tr_after_setframe(id self)
     ((unsigned long (*)(id, SEL))MI(self, "occlusionState"))(self, S("occlusionState"));
     R1(self, "convertRectToScreen:", z);
     R1(self, "convertRectToBacking:", z);
-    if (tr_cv) {
-        R0(tr_cv, "frame");
-        R0(tr_cv, "bounds");
-        ((id(*)(id, SEL))MI(tr_cv, "window"))(tr_cv, S("window"));
+    {
+        id cv = ((id(*)(id, SEL))MI(self, "contentView"))(self, S("contentView"));
+        if (cv) {
+            R0(cv, "frame");
+            R0(cv, "bounds");
+            ((id(*)(id, SEL))MI(cv, "window"))(cv, S("window"));
+        }
     }
     {
         id ns = (id)objc_getClass("NSScreen");
