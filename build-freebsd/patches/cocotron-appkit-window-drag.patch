@@ -1,0 +1,485 @@
+--- a/AppKit/NSThemeFrame.m
++++ b/AppKit/NSThemeFrame.m
+@@ -31,6 +31,12 @@
+ + (BOOL) hasMainMenuForStyleMask: (NSUInteger) styleMask;
+ @end
+ 
++// START_NSTHEMEFRAME_DRAG_METHODS
++@interface NSWindow (NSThemeFrameDrag)
++- (BOOL) _beginWindowDrag;
++@end
++// END_NSTHEMEFRAME_DRAG_METHODS
++
+ @implementation NSThemeFrame
+ 
+ - (BOOL) isOpaque {
+@@ -133,8 +139,17 @@
+ }
+ 
+ - (void) mouseDown: (NSEvent *) event {
+-    if (![[self window] isMovableByWindowBackground])
++    // START_NSTHEMEFRAME_PRESS
++    if (![[self window] isMovableByWindowBackground] || ![[self window] isMovable])
++        return;
++    // a press passed on by a view that does not let the window move is not a drag
++    NSView *hit = [self hitTest: [event locationInWindow]];
++    if (hit != self && ![hit mouseDownCanMoveWindow])
++        return;
++    // a window system that moves windows itself takes the drag and keeps the button: there is nothing to track
++    if ([[self window] _beginWindowDrag])
+         return;
++    // END_NSTHEMEFRAME_PRESS
+ 
+     NSPoint origin = [[self window] frame].origin;
+     NSPoint firstLocation =
+--- a/AppKit/NSView.m
++++ b/AppKit/NSView.m
+@@ -3366,10 +3366,12 @@
+     }
+ }
+ 
++// START_NSVIEW_MOUSE_DOWN_CAN_MOVE_WINDOW
++// a view that shows what is behind it lets a press move the window
+ - (BOOL) mouseDownCanMoveWindow {
+-    NSUnimplementedMethod();
+-    return NO;
++    return ![self isOpaque];
+ }
++// END_NSVIEW_MOUSE_DOWN_CAN_MOVE_WINDOW
+ 
+ - (void) print: sender {
+     [[NSPrintOperation printOperationWithView: self] runOperation];
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -144,6 +144,15 @@
+ @end
+ // END_NSWINDOW_ZOOM_PLATFORM
+ 
++// START_NSWINDOW_DRAG_PLATFORM
++// answered by a backend whose window system moves and resizes windows itself
++@interface CGWindow (NSWindowDrag)
++- (BOOL) beginMove;
++- (BOOL) beginResizeWithEdges: (uint32_t) edges;
++- (uint32_t) resizeEdgeAtPoint: (NSPoint) point;
++@end
++// END_NSWINDOW_DRAG_PLATFORM
++
+ @interface NSToolbar (NSToolbar_privateForWindow)
+ - (void) _setWindow: (NSWindow *) window;
+ - (NSView *) _view;
+@@ -165,9 +174,17 @@
+     BOOL _keyBeforeMiniaturize;
+     BOOL _mainBeforeMiniaturize;
+     // END_NSWINDOW_MINIATURIZE_NOTES
++    // START_NSWINDOW_MOVABLE_STATE
++    BOOL _immovable; // -setMovable: NO
++    // END_NSWINDOW_MOVABLE_STATE
+ }
+ 
+ - (NSRect) zoomedFrame;
++// START_NSWINDOW_DRAG_DECLARATIONS
++- (BOOL) _beginResizeForEvent: (NSEvent *) event;
++- (BOOL) _beginWindowDrag;
++- (BOOL) _viewLetsPressMoveWindow: (NSView *) view;
++// END_NSWINDOW_DRAG_DECLARATIONS
+ - (void) _beginFullScreenChange: (BOOL) entering;
+ - (void) _endFullScreenChange;
+ - (void) _fullScreenChangeUnanswered;
+@@ -1059,9 +1076,11 @@
+     //   NSUnimplementedMethod();
+ }
+ 
++// START_NSWINDOW_SET_MOVABLE
+ - (void) setMovable: (BOOL) movable {
+-    NSUnimplementedMethod();
++    _immovable = !movable;
+ }
++// END_NSWINDOW_SET_MOVABLE
+ 
+ - (void) setBackingType: (NSBackingStoreType) value {
+     _backingType = value;
+@@ -1584,10 +1603,11 @@
+     return [_platformWindow isMiniaturized];
+ }
+ 
++// START_NSWINDOW_IS_MOVABLE
+ - (BOOL) isMovable {
+-    NSUnimplementedMethod();
+-    return NO;
++    return !_immovable;
+ }
++// END_NSWINDOW_IS_MOVABLE
+ 
+ - (BOOL) inLiveResize {
+     return _isInLiveResize;
+@@ -2549,6 +2569,16 @@
+     case NSLeftMouseDown: {
+         NSView *view = [_backgroundView hitTest: [event locationInWindow]];
+ 
++        // START_NSWINDOW_PRESS_DRAG
++        /* A press on an edge that resizes is the window system's, above every view; so is one a view lets move the
++         * window (the frame view sees to the presses on itself). No view had it: none gets the release. */
++        if ([self _beginResizeForEvent: event] ||
++            (view != _backgroundView && [self _viewLetsPressMoveWindow: view] && [self _beginWindowDrag])) {
++            _mouseDownLocationInWindow = NSMakePoint(NAN, NAN);
++            break;
++        }
++        // END_NSWINDOW_PRESS_DRAG
++
+         if ([view acceptsFirstResponder]) {
+             if ([view needsPanelToBecomeKey]) {
+                 [self makeFirstResponder: view];
+@@ -2915,6 +2945,48 @@
+     [self zoom: nil];
+ }
+ 
++// START_NSWINDOW_DRAG
++/* The window system follows the pointer from here on and keeps the button. NO where it does not move windows itself,
++ * or with no button held. */
++- (BOOL) _beginWindowDrag {
++    CGWindow *platform = _platformWindow;
++    return [platform respondsToSelector: @selector(beginMove)] && [platform beginMove];
++}
++
++- (void) performWindowDragWithEvent: (NSEvent *) event {
++    [self _beginWindowDrag];
++}
++
++/* A private question of AppKit, which frame views ask before they turn a press into a drag: -1 away from every edge
++ * that resizes the window. */
++- (NSInteger) _resizeDirectionForMouseLocation: (NSPoint) point {
++    CGWindow *platform = _platformWindow;
++    if ([platform respondsToSelector: @selector(resizeEdgeAtPoint:)]) {
++        uint32_t edges = [platform resizeEdgeAtPoint: point];
++        if (edges != 0)
++            return edges;
++    }
++    return -1;
++}
++
++- (BOOL) _beginResizeForEvent: (NSEvent *) event {
++    NSInteger direction = [self _resizeDirectionForMouseLocation: [event locationInWindow]];
++    CGWindow *platform = _platformWindow;
++    return direction != -1 && [platform beginResizeWithEdges: direction];
++}
++
++/* Whether a press on this view moves the window before the view sees it: the window is movable by its background and
++ * the view lets it. A view with a -mouseDown: of its own keeps the press unless it overrides
++ * -mouseDownCanMoveWindow too. */
++- (BOOL) _viewLetsPressMoveWindow: (NSView *) view {
++    if (![self isMovableByWindowBackground] || ![self isMovable] || ![view mouseDownCanMoveWindow])
++        return NO;
++    SEL press = @selector(mouseDown:), asks = @selector(mouseDownCanMoveWindow);
++    return [view methodForSelector: press] == [NSView instanceMethodForSelector: press] ||
++           [view methodForSelector: asks] != [NSView instanceMethodForSelector: asks];
++}
++// END_NSWINDOW_DRAG
++
+ - (void) miniaturize: (id) sender {
+     // START_NSWINDOW_MINIATURIZE_NOTES
+     CGWindow *platform = [self platformWindow];
+--- a/AppKit/Wayland.backend/WaylandDisplay.h
++++ b/AppKit/Wayland.backend/WaylandDisplay.h
+@@ -166,6 +166,13 @@
+     BOOL _cursorHiddenUntilMove;
+     /* END_WAYLAND_CURSOR */
+ 
++    /* START_WAYLAND_GRAB_STATE */
++    struct wl_surface *_pointerSurface; // of ours under the pointer, NULL if none
++    uint32_t _grabSerial;               // of the press that began the buttons held now
++    uint32_t _buttonsGivenUp;           // released to AppKit already: a release of the compositor's is dropped
++    uint32_t _resizeShape;              // cursor shape of the resize edge under the pointer, 0 if none
++    /* END_WAYLAND_GRAB_STATE */
++
+     /* START_WAYLAND_PASTEBOARD_IVAR */
+     WaylandClipboard *_clipboard; // nil if the compositor has no clipboard
+     /* END_WAYLAND_PASTEBOARD_IVAR */
+@@ -229,6 +236,13 @@
+ /// sideEffects: none
+ - (WaylandWindow *) windowForSurface: (struct wl_surface *) surface;
+ 
++/* START_WAYLAND_GRAB_SEAT */
++/// purpose: what xdg_toplevel.move and .resize are asked with: a compositor takes them only under a press that
++///          still holds the pointer.
++/// output: the seat and, in *serial, the serial of that press; NULL when no button is held
++- (struct wl_seat *) seatOfHeldPressWithSerial: (uint32_t *) serial;
++/* END_WAYLAND_GRAB_SEAT */
++
+ /// purpose: read what the compositor has sent, run the listeners and flush pending
+ ///          requests, without blocking. The run loop calls it when the display's
+ ///          socket (wl_display_get_fd) becomes readable.
+--- a/AppKit/Wayland.backend/WaylandDisplay.m
++++ b/AppKit/Wayland.backend/WaylandDisplay.m
+@@ -65,6 +65,10 @@
+ 
+ @interface WaylandDisplay ()
+ - (void) _applyCursor;
++/* START_WAYLAND_GRAB_DECLARATIONS */
++- (void) _releaseHeldButtons;
++- (void) _updateResizeCursor: (NSPoint) surfaceLocal;
++/* END_WAYLAND_GRAB_DECLARATIONS */
+ - (void) _connectionLost __attribute__((noreturn));
+ /* START_WAYLAND_RUNLOOP */
+ - (BOOL) _attachToRunLoop;
+@@ -393,6 +397,10 @@
+     self->_pointerOnSurface = YES;
+     [self _applyCursor];
+     /* END_WAYLAND_CURSOR */
++    /* START_WAYLAND_GRAB_ENTER */
++    self->_pointerSurface = surface;
++    [self _updateResizeCursor: NSMakePoint(wl_fixed_to_double(surfaceX), wl_fixed_to_double(surfaceY))];
++    /* END_WAYLAND_GRAB_ENTER */
+     [self->_input waylandPointerEnter: surface
+                               surfaceX: wl_fixed_to_double(surfaceX)
+                               surfaceY: wl_fixed_to_double(surfaceY)];
+@@ -404,7 +412,16 @@
+     (void) serial;
+     WaylandDisplay *self = (WaylandDisplay *) data;
+     self->_pointerOnSurface = NO;
+-    /* no release is coming for a button that was down when the pointer was taken away */
++    /* START_WAYLAND_GRAB_LEAVE */
++    self->_pointerSurface = NULL;
++    self->_resizeShape = 0;
++    /* A window that stays on screen loses the pointer with a button down only when the compositor takes it, for a
++     * move or resize it was asked for or for a grab of its own: no release is coming, and the window that had the
++     * press is owed one. */
++    WaylandWindow *left = surface != NULL ? [self windowForSurface: surface] : nil;
++    if (left != nil && ![left isOrderedOut])
++        [self _releaseHeldButtons];
++    /* END_WAYLAND_GRAB_LEAVE */
+     self->_pointerButtonMask = 0;
+     [self->_input waylandPointerLeave: surface];
+ }
+@@ -421,6 +438,9 @@
+         [self _applyCursor];
+     }
+     /* END_WAYLAND_CURSOR */
++    /* START_WAYLAND_GRAB_MOTION */
++    [self _updateResizeCursor: NSMakePoint(wl_fixed_to_double(surfaceX), wl_fixed_to_double(surfaceY))];
++    /* END_WAYLAND_GRAB_MOTION */
+     [self->_input waylandPointerMotion: wl_fixed_to_double(surfaceX)
+                                surfaceY: wl_fixed_to_double(surfaceY)
+                             buttonsDown: self->_pointerButtonMask];
+@@ -430,7 +450,6 @@
+                                      uint32_t serial, uint32_t time,
+                                      uint32_t button, uint32_t state) {
+     (void) pointer;
+-    (void) serial;
+     (void) time;
+     WaylandDisplay *self = (WaylandDisplay *) data;
+     self->_lastInputSerial = serial;
+@@ -451,9 +470,20 @@
+          * which is undefined behavior in C — not just "wrong bit". */
+         uint32_t bit = 1u << (button - BSD_WL_BTN_LEFT);
+         if (pressed) {
++            /* START_WAYLAND_GRAB_PRESS */
++            if (self->_pointerButtonMask == 0)
++                self->_grabSerial = serial;
++            self->_buttonsGivenUp &= ~bit;
++            /* END_WAYLAND_GRAB_PRESS */
+             self->_pointerButtonMask |= bit;
+         } else {
+             self->_pointerButtonMask &= ~bit;
++            /* START_WAYLAND_GRAB_RELEASE */
++            if (self->_buttonsGivenUp & bit) {
++                self->_buttonsGivenUp &= ~bit;
++                return; // AppKit has had this one
++            }
++            /* END_WAYLAND_GRAB_RELEASE */
+         }
+     }
+ 
+@@ -539,6 +569,12 @@
+             wl_pointer_destroy(self->_pointer);
+         /* END_WAYLAND_SEAT_VERSION */
+         self->_pointer = NULL;
++        /* START_WAYLAND_GRAB_SEAT_LOST */
++        [self _releaseHeldButtons];
++        self->_buttonsGivenUp = 0; // no release can follow
++        self->_pointerSurface = NULL;
++        self->_resizeShape = 0;
++        /* END_WAYLAND_GRAB_SEAT_LOST */
+         self->_pointerButtonMask = 0;
+         self->_pointerOnSurface = NO;
+         [self->_input waylandPointerLeave: NULL];
+@@ -852,6 +888,12 @@
+         /* START_WAYLAND_FORGET_WINDOW */
+         /* leaving the map is the end of the window; no pointer leave has to arrive for a surface destroyed here */
+         [_input waylandForgetWindow: [_windowsBySurface objectForKey: key]];
++        /* START_WAYLAND_GRAB_FORGET */
++        if (_pointerSurface == surface) {
++            _pointerSurface = NULL;
++            _resizeShape = 0;
++        }
++        /* END_WAYLAND_GRAB_FORGET */
+         if (_keyboardFocusSurface == surface)
+             _keyboardFocusSurface = NULL;
+         /* START_WAYLAND_XDG_ACTIVATION */
+@@ -954,6 +996,69 @@
+     return 0.5;
+ }
+ 
++/* START_WAYLAND_GRAB_METHODS */
++- (struct wl_seat *) seatOfHeldPressWithSerial: (uint32_t *) serial {
++    if (_pointerButtonMask == 0)
++        return NULL;
++    *serial = _grabSerial;
++    return _seat;
++}
++
++/* A release for every button held, to the window under the pointer, as if the compositor had sent it. */
++- (void) _releaseHeldButtons {
++    uint32_t held = _pointerButtonMask;
++    if (held == 0)
++        return;
++    _pointerButtonMask = 0;
++    _buttonsGivenUp |= held;
++    NSEventModifierFlags modifierFlags = [_input currentModifierFlags];
++    for (uint32_t i = 0; i < 32; i++) {
++        if (held & (1u << i))
++            [_input waylandPointerButton: BSD_WL_BTN_LEFT + i pressed: NO modifierFlags: modifierFlags];
++    }
++    [_input pointerStateChanged];
++}
++
++/* An edge that resizes a window shows so under the pointer, whatever cursor AppKit has set; not while a button is
++ * held, which is a drag of the program's own. */
++- (void) _updateResizeCursor: (NSPoint) surfaceLocal {
++    uint32_t shape = 0;
++    if (_pointerSurface != NULL && _pointerButtonMask == 0) {
++        WaylandWindow *window = [self windowForSurface: _pointerSurface];
++        switch ([window resizeEdgeAtPoint: [window transformPoint: surfaceLocal]]) {
++        case XDG_TOPLEVEL_RESIZE_EDGE_TOP:
++            shape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_N_RESIZE;
++            break;
++        case XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM:
++            shape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_S_RESIZE;
++            break;
++        case XDG_TOPLEVEL_RESIZE_EDGE_LEFT:
++            shape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_W_RESIZE;
++            break;
++        case XDG_TOPLEVEL_RESIZE_EDGE_RIGHT:
++            shape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_E_RESIZE;
++            break;
++        case XDG_TOPLEVEL_RESIZE_EDGE_TOP_LEFT:
++            shape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NW_RESIZE;
++            break;
++        case XDG_TOPLEVEL_RESIZE_EDGE_TOP_RIGHT:
++            shape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NE_RESIZE;
++            break;
++        case XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_LEFT:
++            shape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_SW_RESIZE;
++            break;
++        case XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM_RIGHT:
++            shape = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_SE_RESIZE;
++            break;
++        }
++    }
++    if (shape != _resizeShape) {
++        _resizeShape = shape;
++        [self _applyCursor];
++    }
++}
++/* END_WAYLAND_GRAB_METHODS */
++
+ /* START_WAYLAND_CURSOR */
+ /* Puts the current cursor, or none, on the pointer if it is over one of our surfaces. */
+ - (void) _applyCursor {
+@@ -968,6 +1073,10 @@
+         /* hide only what can be shown again */
+         if (_cursorShapeDevice != NULL || buffer != NULL)
+             wl_pointer_set_cursor(_pointer, _pointerEnterSerial, NULL, 0, 0);
++    /* START_WAYLAND_RESIZE_CURSOR */
++    } else if (_resizeShape != 0 && _cursorShapeDevice != NULL) {
++        wp_cursor_shape_device_v1_set_shape(_cursorShapeDevice, _pointerEnterSerial, _resizeShape);
++    /* END_WAYLAND_RESIZE_CURSOR */
+     } else if (buffer != NULL) {
+         if (_cursorSurface == NULL)
+             _cursorSurface = wl_compositor_create_surface(_compositor);
+--- a/AppKit/Wayland.backend/WaylandWindow.h
++++ b/AppKit/Wayland.backend/WaylandWindow.h
+@@ -194,4 +194,14 @@
+ - (BOOL) isZoomed;
+ /* END_WAYLAND_DECORATION_METHODS */
+ 
++/* START_WAYLAND_INTERACTIVE_METHODS */
++/* A move or a resize by the compositor, which follows the pointer until the buttons are let go. Asked under the
++ * press that holds the pointer: NO when none does. A compositor may ignore the request. */
++- (BOOL) beginMove;
++- (BOOL) beginResizeWithEdges: (uint32_t) edges;
++/* The xdg_toplevel resize_edge at a point in window coordinates; 0 away from the edges, and for a window whose edges
++ * are not its own: not resizable, framed by the compositor, maximized or full screen. */
++- (uint32_t) resizeEdgeAtPoint: (NSPoint) point;
++/* END_WAYLAND_INTERACTIVE_METHODS */
++
+ @end
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -686,6 +686,67 @@
+ }
+ /* END_WAYLAND_DECORATION_STATE */
+ 
++/* START_WAYLAND_INTERACTIVE */
++/* the band along an edge that resizes, and how far from a corner a press in a band still pulls both edges */
++#define WAYLAND_RESIZE_BAND 5.0
++#define WAYLAND_RESIZE_CORNER 16.0
++
++- (uint32_t) resizeEdgeAtPoint: (NSPoint) point {
++    if (!(_styleMask & NSWindowStyleMaskResizable) || (_styleMask & NSWindowStyleMaskFullScreen) ||
++        _frameImposed || [_decoration compositorDrawsDecoration])
++        return XDG_TOPLEVEL_RESIZE_EDGE_NONE;
++
++    CGFloat x = point.x, y = point.y, width = _frame.size.width, height = _frame.size.height;
++    /* an event at the top row of the surface has y == height, one at the left column x == 0;
++     * written so that no coordinate at all (NaN) counts as outside */
++    if (!(x >= 0 && y > 0 && x < width && y <= height))
++        return XDG_TOPLEVEL_RESIZE_EDGE_NONE;
++
++    BOOL left = x < WAYLAND_RESIZE_BAND, right = x >= width - WAYLAND_RESIZE_BAND;
++    BOOL bottom = y <= WAYLAND_RESIZE_BAND, top = y > height - WAYLAND_RESIZE_BAND;
++    BOOL atSide = left || right, atEnd = top || bottom;
++    if (atSide) {
++        bottom = y <= WAYLAND_RESIZE_CORNER;
++        top = y > height - WAYLAND_RESIZE_CORNER;
++    }
++    if (atEnd) {
++        left = x < WAYLAND_RESIZE_CORNER;
++        right = x >= width - WAYLAND_RESIZE_CORNER;
++    }
++
++    uint32_t edges = XDG_TOPLEVEL_RESIZE_EDGE_NONE;
++    if (top)
++        edges |= XDG_TOPLEVEL_RESIZE_EDGE_TOP;
++    else if (bottom)
++        edges |= XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM;
++    if (left)
++        edges |= XDG_TOPLEVEL_RESIZE_EDGE_LEFT;
++    else if (right)
++        edges |= XDG_TOPLEVEL_RESIZE_EDGE_RIGHT;
++    return edges;
++}
++
++- (BOOL) beginMove {
++    uint32_t serial = 0;
++    struct wl_seat *seat = [_waylandDisplay seatOfHeldPressWithSerial: &serial];
++    if (seat == NULL || _xdgToplevel == NULL)
++        return NO;
++    xdg_toplevel_move(_xdgToplevel, seat, serial);
++    wl_display_flush([_waylandDisplay waylandDisplay]);
++    return YES;
++}
++
++- (BOOL) beginResizeWithEdges: (uint32_t) edges {
++    uint32_t serial = 0;
++    struct wl_seat *seat = [_waylandDisplay seatOfHeldPressWithSerial: &serial];
++    if (seat == NULL || _xdgToplevel == NULL || edges == XDG_TOPLEVEL_RESIZE_EDGE_NONE)
++        return NO;
++    xdg_toplevel_resize(_xdgToplevel, seat, serial, edges);
++    wl_display_flush([_waylandDisplay waylandDisplay]);
++    return YES;
++}
++/* END_WAYLAND_INTERACTIVE */
++
+ /* START_WAYLAND_SIZE_LIMITS */
+ - (void) setMinSize: (CGSize) minSize maxSize: (CGSize) maxSize {
+     _minSize = minSize;

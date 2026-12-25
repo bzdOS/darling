@@ -19,3 +19,4 @@ wayland-connection-lost-probe 120
 pasteboard-probe 120
 function-keys-probe 120
 window-decoration-probe 120
+window-drag-probe 120

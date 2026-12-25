@@ -18,7 +18,7 @@ case ${WL_DEBUG:-} in 0*|[Nn][Oo]|[Oo][Ff][Ff]|[Ff][Aa][Ll][Ss][Ee]) WL_DEBUG= ;
 [ -n "$SRC" ] && [ -n "$BD" ] && [ -n "$OD" ] || fail "env not set"
 export PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
 # START_WINDOW_GATE
-# window gate probes: animation-delegate-probe display-mode-probe frame-pacing-probe tracking-area-probe wayland-event-wake-probe key-repeat-probe window-occlusion-probe appkit-window-notes-probe window-resize-animation-probe composite-only-probe window-query-quiet-probe window-size-limits-probe field-editor-probe own-window-activation-probe window-coordinates-probe window-compositor-size-probe wayland-connection-lost-probe pasteboard-probe function-keys-probe window-decoration-probe
+# window gate probes: animation-delegate-probe display-mode-probe frame-pacing-probe tracking-area-probe wayland-event-wake-probe key-repeat-probe window-occlusion-probe appkit-window-notes-probe window-resize-animation-probe composite-only-probe window-query-quiet-probe window-size-limits-probe field-editor-probe own-window-activation-probe window-coordinates-probe window-compositor-size-probe wayland-connection-lost-probe pasteboard-probe function-keys-probe window-decoration-probe window-drag-probe
 if [ "${1:-}" = "--gate" ]; then
 	GV=WINDOW-GATE-VERDICT
 	GUEST_PROBE="${WINDOW_GATE_GUEST_PROBE:-$SRC/build-freebsd/guest-probe.sh}"
@@ -115,6 +115,8 @@ F
 	# END_WAYLAND_ACTIVATION_GATE
 	# window-compositor-size-probe presses Super+f; an included configuration need not bind it
 	echo "bindsym --no-warn Mod4+f fullscreen toggle" >> "$GATE_SWAY_CONF"
+	# window-drag-probe moves and resizes a window, which sway grants to a floating one only
+	echo 'for_window [title="^window-drag-floating$"] floating enable' >> "$GATE_SWAY_CONF"
 
 	XDG_RUNTIME_DIR=$XR WAYLAND_DISPLAY=wayland-wg WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman \
 		sway -c "$GATE_SWAY_CONF" --unsupported-gpu > "$RUN/sway.log" 2>&1 &
