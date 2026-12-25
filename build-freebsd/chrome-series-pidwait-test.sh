@@ -60,15 +60,33 @@ gate_ends() { series_abort_record gate-ended "$(date +%s)"; }
 . "$CASES/$P.case"
 BATCH
 # leftover servers of the machine are not this test's: ps says nothing to the wide listing which looks for them
-printf '#!/bin/sh\ncase " $* " in *" -axww "*) exit 0 ;; esac\nexec /bin/ps "$@"\n' >"$T/bin/ps"
+cat >"$T/bin/ps" <<'PS'
+#!/bin/sh
+case " $* " in *" -axww "*) exit 0 ;; esac
+if [ -n "${DELAY_EXEC_NOW:-}" ] && [ "${2:-}" = "comm=" ] && [ "${3:-}" = "-p" ] && [ ! -f "$DELAY_EXEC_NOW" ]; then
+	: >"$DELAY_EXEC_NOW"
+	_i=0
+	while [ $_i -lt 200 ]; do
+		[ "$(/bin/ps -o comm= -p "${4:-0}")" = darlingserver ] && break
+		_i=$((_i+1))
+	done
+fi
+exec /bin/ps "$@"
+PS
 chmod 755 "$T/bin/ps"
+cat >"$T/bin/darlingserver-delayed" <<'DELAY'
+#!/bin/sh
+while [ ! -f "$DELAY_EXEC_NOW" ]; do :; done
+exec "$DELAY_REAL" 60
+DELAY
+chmod 755 "$T/bin/darlingserver-delayed"
 series() { # name pidwait-max stall gate-max, the body of the batch from stdin
 	cat >"$T/$1.case"
 	BD=$T/bd-$1; mkdir -p "$BD/dserver/mldr-real"; : >"$BD/dserver/mldr-real/mldr"; : >"$BD/dserver/darlingserver"
 	env -i PATH="$T/bin:$PATH" HOME="$T" TMPDIR="$T" CASES="$T" DARLING_LOCK_HELD=1 DARLING_SRC_DIR="$T/src" \
 		DARLING_BUILD_DIR="$BD" DARLING_OVERLAY="$T/app" CHROME_APP="$T/app" SERIES_SUMMARY_DIR="$T/sum" \
 		SERIES_DISK_MAX=101 SERIES_PIDWAIT_MAX="$2" SERIES_GATE_STALL="$3" SERIES_GATE_MAX="$4" SERIES_GATE_CPU=2 \
-		SERIES_GATE_SAMPLE=1 SERIES_STOP_WAIT=10 sh "$S" "$1" 1 5 </dev/null >"$T/$1.out" 2>&1
+		SERIES_GATE_SAMPLE=1 SERIES_STOP_WAIT=10 ${SERIES_EXTRA_ENV:-} sh "$S" "$1" 1 5 </dev/null >"$T/$1.out" 2>&1
 	echo $? >"$T/$1.rc"
 }
 said() { grep -q -- "$2" "$T/$1.out"; }
@@ -113,6 +131,8 @@ exec sleep 60
 CASE
 # 7. a server which the batch leaves behind is ended by its holder and makes the series red; 8. the same run without it does not
 cp /bin/sleep "$T/bin/darlingserver"
+mkdir -p "$T/delayreal"
+cp "$T/bin/darlingserver" "$T/delayreal/darlingserver"
 held_run() {
 	cat <<'CASE'
 [ -n "$RUN_HELD_BY" ] || exec python3 "$DARLING_SRC_DIR/build-freebsd/run-held.py" sh "$0" "$@"
@@ -122,6 +142,10 @@ CASE
 }
 { held_run; echo 'darlingserver 60 & echo BATCH-END'; } | series leaves 30 30 100 &
 { held_run; echo 'echo BATCH-END'; } | series clean 30 30 100 &
+# 9. a server still before exec when the holder lists it: its live name at record time must be counted
+{ held_run; echo 'darlingserver-delayed 60 & echo BATCH-END'; } | \
+	SERIES_EXTRA_ENV="DELAY_EXEC_NOW=$T/delay.now DELAY_REAL=$T/delayreal/darlingserver" \
+	series delayed 30 30 100 &
 _n=0; while [ ! -s "$T/told.series" ] && [ $_n -lt 50 ]; do sleep 0.2; _n=$((_n+1)); done
 kill -TERM "$(cat "$T/told.series")" 2>/dev/null
 wait
@@ -138,6 +162,7 @@ chk 'never_cut busy' silent-gate-at-work
 chk 'cut_as endless gate-timeout stage-gate' gate-endless
 chk 'said leaves "^LEFTOVER dservers=1\$" && [ "$(cat "$T/leaves.rc")" = 1 ]' server-left-behind-is-red
 chk 'said clean "^LEFTOVER dservers=0\$" && [ "$(cat "$T/clean.rc")" = 0 ]' nothing-left-is-green
+chk 'said delayed "^LEFTOVER dservers=1\$" && [ "$(cat "$T/delayed.rc")" = 1 ]' server-before-exec-counted
 # END_LIMIT_CASES
 if [ "$CHROME_SERIES_PIDWAIT_NEGCTL" = 1 ]; then
 	if [ $ok -eq 0 ]; then echo "CHROME-SERIES-PIDWAIT-TEST negctl pass (checks failed with the pid wait disabled:$why)"; exit 0; fi

@@ -79,6 +79,13 @@ def running(pids):
     states = subprocess.run(['ps', '-o', 'state=', '-p', ','.join(map(str, pids))], capture_output=True, text=True,
                             check=False).stdout.split()
     return any(not state.startswith('Z') for state in states)
+
+
+def comm_of(pid):
+    """Current name of a live pid, read when the record is written, not when it was listed."""
+    out = subprocess.run(['ps', '-o', 'comm=', '-p', str(pid)], capture_output=True,
+                         text=True, check=False).stdout.strip()
+    return out.splitlines()[0].strip() if out else None
 # END_TREE
 
 
@@ -96,7 +103,8 @@ def record(left):
         return
     try:
         with open(path, 'a', encoding='utf-8') as notes:
-            notes.writelines('left=%d:%s\n' % item for item in sorted(left.items()))
+            for pid in sorted(left):
+                notes.write('left=%d:%s\n' % (pid, comm_of(pid) or left[pid]))
     except OSError as error:
         say('FAIL the record of what was left: %s' % error)
 
