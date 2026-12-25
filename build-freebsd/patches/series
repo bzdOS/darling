@@ -1226,3 +1226,13 @@ Libinfo libinfo-file-module-lines.patch
 libresolv libresolv-nameserver-zone.patch
 # xnu-socket-domain-errors.patch: sys_socket and sys_socketpair answer EAFNOSUPPORT for an unknown domain, as XNU does
 xnu xnu-socket-domain-errors.patch
+# cocotron-onyx2d-tiff-pages.patch: a TIFF of several images is readable and keeps each image's resolution.
+# Checked by image-representation-probe.
+cocotron cocotron-onyx2d-tiff-pages.patch
+# cocotron-appkit-graphics-state-stack.patch: +saveGraphicsState / +restoreGraphicsState restore "no current context"
+# too. Checked by image-representation-probe.
+cocotron cocotron-appkit-graphics-state-stack.patch
+# cocotron-appkit-image-representations.patch: the representation is chosen by destination pixels, NSImage and
+# NSImageRep answer CGImageForProposedRect:context:hints:, images with a drawing handler exist. Checked by
+# image-representation-probe.
+cocotron cocotron-appkit-image-representations.patch

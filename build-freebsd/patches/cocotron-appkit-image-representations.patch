@@ -1,0 +1,1407 @@
+--- /dev/null
++++ b/AppKit/NSImageRep-Private.h
+@@ -0,0 +1,27 @@
++#import <AppKit/NSImageRep.h>
++
++@class NSColor, NSGraphicsContext;
++
++// pixels per point of the destination: NSImageHintCTM of the hints, else the context, else one
++NSSize NSImageDestinationScale(NSGraphicsContext *context, NSDictionary *hints);
++
++// draws the part source of a picture of pictureSize points, held by image at any resolution, into rect
++void NSImageDrawPicture(CGImageRef image, NSSize pictureSize, NSRect rect,
++                        NSRect source, NSCompositingOperation operation,
++                        CGFloat fraction, BOOL respectFlipped,
++                        NSDictionary *hints);
++
++// both return a new image of the representation shown as a picture of pictureSize points over background
++@interface NSImageRep (NSImageRendering)
++// for drawing: about that many pixels for the whole picture
++- (CGImageRef) _newPictureOfPixels: (NSSize) pixels
++                       pictureSize: (NSSize) pictureSize
++                        background: (NSColor *) background
++                             hints: (NSDictionary *) hints;
++// for a snapshot drawn into rect at scale pixels per point; rect grows to whole pixels
++- (CGImageRef) _newImageInRect: (NSRect *) rect
++                         scale: (NSSize) scale
++                   pictureSize: (NSSize) pictureSize
++                    background: (NSColor *) background
++                         hints: (NSDictionary *) hints;
++@end
+--- a/AppKit/NSImage.m
++++ b/AppKit/NSImage.m
+@@ -29,7 +29,9 @@
+ #import <AppKit/NSPasteboard.h>
+ #import <AppKit/NSRaise.h>
+ #import <Foundation/NSKeyedArchiver.h>
+-#include <stdio.h>
++#import <math.h>
++
++#import "NSImageRep-Private.h"
+ 
+ NSImageName const NSImageNameActionTemplate = @"NSActionTemplate";
+ NSImageName const NSImageNameAddTemplate = @"NSAddTemplate";
+@@ -107,6 +109,9 @@
+ 
+ NSImageHintKey const NSImageHintInterpolation = @"NSImageHintInterpolation";
+ NSImageHintKey const NSImageHintCTM = @"NSImageHintCTM";
++// no representation here has a layout direction of its own, so the hint leaves the choice as it is
++NSImageHintKey const NSImageHintUserInterfaceLayoutDirection =
++        @"NSImageHintUserInterfaceLayoutDirection";
+ 
+ NSImageName const NSImageNameTouchBarDeleteTemplate =
+         @"NSTouchBarDeleteTemplate";
+@@ -399,6 +404,7 @@
+         _name = nil;
+         _size = NSMakeSize(0, 0);
+         _representations = [NSMutableArray new];
++        _matchesOnMultipleResolution = YES;
+ 
+         [_representations addObject: rep];
+     } else {
+@@ -429,6 +435,7 @@
+ 
+             NSBitmapImageRep *rep = [coder decodeObject];
+             _representations = [NSMutableArray new];
++            _matchesOnMultipleResolution = YES;
+             [_representations addObject: rep];
+ 
+             _backgroundColor = [[coder decodeObject] retain];
+@@ -446,9 +453,25 @@
+     _name = nil;
+     _size = size;
+     _representations = [NSMutableArray new];
++    _matchesOnMultipleResolution = YES;
+     return self;
+ }
+ 
+++ (instancetype) imageWithSize: (NSSize) size
++                       flipped: (BOOL) flipped
++                drawingHandler: (BOOL (^)(NSRect dstRect)) drawingHandler
++{
++    NSImage *image = [[[self alloc] initWithSize: size] autorelease];
++    NSCustomImageRep *rep =
++            [[NSCustomImageRep alloc] initWithSize: size
++                                           flipped: flipped
++                                    drawingHandler: drawingHandler];
++
++    [image addRepresentation: rep];
++    [rep release];
++    return image;
++}
++
+ - init {
+     return [self initWithSize: NSMakeSize(0, 0)];
+ }
+@@ -477,6 +500,7 @@
+     _name = nil;
+     _size = NSMakeSize(0, 0);
+     _representations = [NSMutableArray new];
++    _matchesOnMultipleResolution = YES;
+ 
+     [_representations addObjectsFromArray: reps];
+ 
+@@ -494,6 +518,7 @@
+     _name = nil;
+     _size = NSMakeSize(0, 0);
+     _representations = [NSMutableArray new];
++    _matchesOnMultipleResolution = YES;
+ 
+     [_representations addObjectsFromArray: reps];
+ 
+@@ -512,9 +537,17 @@
+ }
+ 
+ - initWithCGImage: (CGImageRef) cgImage size: (NSSize) size; {
++    if (cgImage == NULL) {
++        [self release];
++        return nil;
++    }
++    // a zero size stands for the size of the image in pixels
++    if (size.width == 0 && size.height == 0)
++        size = NSMakeSize(CGImageGetWidth(cgImage), CGImageGetHeight(cgImage));
+     if (self = [self initWithSize: size]) {
+         NSBitmapImageRep *rep = [[[NSBitmapImageRep alloc]
+                 initWithCGImage: cgImage] autorelease];
++        [rep setSize: size];
+         [_representations addObject: rep];
+     }
+     return self;
+@@ -757,69 +790,65 @@
+     return cached;
+ }
+ 
+-- (NSImageRep *) _bestUncachedRepresentationForDevice: (NSDictionary *) device {
+-    int i, count = [_representations count];
+-
+-    for (i = 0; i < count; i++) {
+-        NSImageRep *check = [_representations objectAtIndex: i];
++/* START_REPRESENTATION_CHOICE */
++// Contract: the representation that renders best into that many pixels, in this order: a bitmap of exactly that size;
++// if the image matches on multiple resolutions, the smallest whole multiple of it; one without pixels of its own; the
++// smallest bitmap at least that large both ways; the largest. A cached drawing counts only when there is nothing else.
++- (NSImageRep *) _representationForPixelSize: (NSSize) pixels {
++    NSInteger wantedWide = MAX(1, ceil(fabs(pixels.width) - 0.01));
++    NSInteger wantedHigh = MAX(1, ceil(fabs(pixels.height) - 0.01));
++    NSImageRep *exact = nil, *multiple = nil, *unsized = nil, *cover = nil;
++    NSImageRep *largest = nil, *cached = nil;
++    NSInteger factor = 0, coverPixels = 0, largestPixels = 0;
+ 
+-        if (![check isKindOfClass: [NSCachedImageRep class]]) {
+-            return check;
+-        }
+-    }
+-
+-    return nil;
+-}
+-
+-- (NSImageRep *)
+-        _bestUncachedFallbackCachedRepresentationForDevice:
+-                (NSDictionary *) device
+-                                                      size: (NSSize) size
+-{
+-    int i, count = [_representations count];
+-    NSImageRep *best = nil;
+-
+-    size.width = ABS(size.width);
+-    size.height = ABS(size.height);
+-
+-    for (i = 0; i < count; i++) {
+-        NSImageRep *check = [_representations objectAtIndex: i];
++    for (NSImageRep *rep in _representations) {
++        NSInteger wide = [rep pixelsWide], high = [rep pixelsHigh];
+ 
+-        if (![check isKindOfClass: [NSCachedImageRep class]]) {
+-            if (best == nil)
+-                best = check;
+-            else {
+-                NSSize checkSize = [check size];
+-                NSSize bestSize = [best size];
+-                CGFloat checkArea = checkSize.width * checkSize.height;
+-                CGFloat bestArea = bestSize.width * bestSize.height;
+-                CGFloat desiredArea = size.width * size.height;
+-
+-                // downsampling is better than upsampling
+-                if (bestArea < desiredArea && checkArea >= desiredArea)
+-                    best = check;
+-                // downsampling a closer image is better
+-                if (checkArea < bestArea && checkArea >= desiredArea)
+-                    best = check;
+-                // if we have to upsample, biggest is better
+-                if (checkArea > bestArea && bestArea < desiredArea)
+-                    best = check;
++        if ([rep isKindOfClass: [NSCachedImageRep class]]) {
++            cached = rep;
++            continue;
++        }
++        if (wide <= 0 || high <= 0) {
++            if (unsized == nil)
++                unsized = rep;
++            continue;
++        }
++        if (wide == wantedWide && high == wantedHigh) {
++            if (exact == nil)
++                exact = rep;
++        } else if (_matchesOnMultipleResolution && wide % wantedWide == 0 &&
++                   high % wantedHigh == 0 &&
++                   wide / wantedWide == high / wantedHigh) {
++            if (multiple == nil || wide / wantedWide < factor) {
++                multiple = rep;
++                factor = wide / wantedWide;
+             }
+         }
++        if (wide >= wantedWide && high >= wantedHigh &&
++            (cover == nil || wide * high < coverPixels)) {
++            cover = rep;
++            coverPixels = wide * high;
++        }
++        if (largest == nil || wide * high > largestPixels) {
++            largest = rep;
++            largestPixels = wide * high;
++        }
+     }
+ 
+-    if (best != nil)
+-        return best;
++    NSImageRep *order[] = {exact, multiple, unsized, cover, largest};
+ 
+-    for (i = 0; i < count; i++) {
+-        NSImageRep *check = [_representations objectAtIndex: i];
++    for (int i = 0; i < 5; i++)
++        if (order[i] != nil)
++            return order[i];
++    return cached;
++}
++/* END_REPRESENTATION_CHOICE */
+ 
+-        if ([check isKindOfClass: [NSCachedImageRep class]]) {
+-            return check;
+-        }
+-    }
++// the representation to fill a cache of the size of the image from
++- (NSImageRep *) _bestUncachedRepresentationForDevice: (NSDictionary *) device {
++    NSImageRep *best = [self _representationForPixelSize: [self size]];
+ 
+-    return nil;
++    return [best isKindOfClass: [NSCachedImageRep class]] ? nil : best;
+ }
+ 
+ - (NSImageRep *) bestRepresentationForDevice: (NSDictionary *) device {
+@@ -908,29 +937,53 @@
+                                    context: (NSGraphicsContext *) referenceContext
+                                      hints: (NSDictionary *) hints
+ {
+-    NSSize size = NSIsEmptyRect(rect) ? [self size] : rect.size;
+-    NSImageRep *enough = nil, *largest = nil;
+-    CGFloat enoughPixels = 0, largestPixels = 0;
++    NSSize size = (rect.size.width != 0 && rect.size.height != 0)
++                          ? rect.size
++                          : [self size];
++    NSSize scale = NSImageDestinationScale(referenceContext, hints);
++
++    return [self _representationForPixelSize: NSMakeSize(size.width * scale.width,
++                                                         size.height *
++                                                                 scale.height)];
++}
+ 
+-    for (NSImageRep *rep in _representations) {
+-        CGFloat wide = [rep pixelsWide], high = [rep pixelsHigh];
+-        CGFloat pixels = wide * high;
++// Contract: the picture the image would draw into proposedRect of the context. A bitmap that matches is returned as it
++// is; anything else is drawn at the resolution of the destination, and the rect comes back grown to whole pixels.
++- (CGImageRef) CGImageForProposedRect: (NSRect *) proposedRect
++                              context: (NSGraphicsContext *) referenceContext
++                                hints: (NSDictionary *) hints
++{
++    NSSize size = [self size];
++    NSRect rect = (proposedRect != NULL)
++                          ? *proposedRect
++                          : NSMakeRect(0, 0, size.width, size.height);
++
++    if (size.width <= 0 || size.height <= 0 || NSIsEmptyRect(rect))
++        return NULL;
++
++    NSSize scale = NSImageDestinationScale(referenceContext, hints);
++    NSImageRep *rep = [self
++            _representationForPixelSize: NSMakeSize(rect.size.width * scale.width,
++                                                    rect.size.height *
++                                                            scale.height)];
++
++    if (rep == nil)
++        return NULL;
++    if (_backgroundColor == nil && [rep isKindOfClass: [NSBitmapImageRep class]])
++        return [rep CGImageForProposedRect: NULL
++                                   context: referenceContext
++                                     hints: hints];
++
++    CGImageRef image = [rep _newImageInRect: &rect
++                                      scale: scale
++                                pictureSize: size
++                                 background: _backgroundColor
++                                      hints: hints];
+ 
+-        if (wide >= size.width && high >= size.height) {
+-            if (enough == nil || pixels < enoughPixels) {
+-                enough = rep;
+-                enoughPixels = pixels;
+-            }
+-        }
+-        if (largest == nil || pixels > largestPixels) {
+-            largest = rep;
+-            largestPixels = pixels;
+-        }
+-    }
++    if (image != NULL && proposedRect != NULL)
++        *proposedRect = rect;
+ 
+-    if (enough != nil)
+-        return enough;
+-    return largest;
++    return (CGImageRef)[(id) image autorelease];
+ }
+ 
+ - (void) recache {
+@@ -957,40 +1010,26 @@
+     for (NSImageRep *check in _representations) {
+         if ([check isKindOfClass: [NSBitmapImageRep class]]) {
+             [bitmaps addObject: check];
+-        } else if ([check isKindOfClass: [NSCachedImageRep class]]) {
+-            // We don't use the general case else we get flipped results for
+-            // flipped images since lockFocusOnRepresentation is flipping and
+-            // the Cache content is already flipped
+-            NSRect r = {.origin = NSZeroPoint, .size = check.size};
+-            [self lockFocus];
+-            NSBitmapImageRep *image =
+-                    [[NSBitmapImageRep alloc] initWithFocusedViewRect: r];
+-            [self unlockFocus];
++            continue;
++        }
+ 
+-            [bitmaps addObject: image];
+-            [image release];
+-        } else {
+-            NSSize size = [check size];
+-            NSBitmapImageRep *image = [[NSBitmapImageRep alloc]
+-                    initWithBitmapDataPlanes: NULL
+-                                  pixelsWide: size.width
+-                                  pixelsHigh: size.height
+-                               bitsPerSample: 8
+-                             samplesPerPixel: 4
+-                                    hasAlpha: YES
+-                                    isPlanar: NO
+-                              colorSpaceName: NSDeviceRGBColorSpace
+-                                 bytesPerRow: 0
+-                                bitsPerPixel: 32];
+-
+-            [self lockFocusOnRepresentation: image];
+-            // we should probably use -draw here but not all reps implement it,
+-            // or not?
+-            [check draw];
+-            [self unlockFocus];
++        NSSize size = [check size];
+ 
+-            [bitmaps addObject: image];
+-            [image release];
++        if (size.width <= 0 || size.height <= 0)
++            size = [self size];
++
++        NSRect rect = {.origin = NSZeroPoint, .size = size};
++        CGImageRef image = [check CGImageForProposedRect: &rect
++                                                 context: nil
++                                                   hints: nil];
++
++        if (image != NULL) {
++            NSBitmapImageRep *bitmap =
++                    [[NSBitmapImageRep alloc] initWithCGImage: image];
++
++            [bitmap setSize: size];
++            [bitmaps addObject: bitmap];
++            [bitmap release];
+         }
+     }
+ 
+@@ -1165,7 +1204,8 @@
+            operation: (NSCompositingOperation) operation
+             fraction: (CGFloat) fraction
+ {
+-    NSSize size = [self size];
++    // a part of the image is drawn at its own size
++    NSSize size = NSIsEmptyRect(source) ? [self size] : source.size;
+ 
+     [self drawInRect: NSMakeRect(point.x, point.y, size.width, size.height)
+              fromRect: source
+@@ -1173,126 +1213,66 @@
+              fraction: fraction];
+ }
+ 
++- (void) drawInRect: (NSRect) rect {
++    [self drawInRect: rect
++              fromRect: NSZeroRect
++             operation: NSCompositeSourceOver
++              fraction: 1.0
++        respectFlipped: YES
++                 hints: nil];
++}
++
+ - (void) drawInRect: (NSRect) rect
+            fromRect: (NSRect) source
+           operation: (NSCompositingOperation) operation
+            fraction: (CGFloat) fraction
+ {
+-
+-    // Keep a lid on any intermediate allocations while producing caches
+-    NSAutoreleasePool *pool = [NSAutoreleasePool new];
+-    NSImageRep *any = [[[self
+-            _bestUncachedFallbackCachedRepresentationForDevice: nil
+-                                                          size: rect.size]
+-            retain] autorelease];
+-    NSImageRep *cachedRep = nil;
+-    CGContextRef context;
+-    NSRect fullRect = {.origin = NSZeroPoint, .size = self.size};
+-    BOOL drawFullImage =
+-            (NSIsEmptyRect(source) || NSEqualRects(source, fullRect));
+-    BOOL canCache = drawFullImage && !_isFlipped;
+-
+-    if (canCache) {
+-        // If we're drawing the full image unflipped then we can just draw from
+-        // a cached rep or a bitmap rep (assuming we have one)
+-        if ([any isKindOfClass: [NSCachedImageRep class]] ||
+-            [any isKindOfClass: [NSBitmapImageRep class]]) {
+-            cachedRep = any;
+-        }
+-    }
+-
+-    if (cachedRep == nil) {
+-        // Looks like we need to create a cached rep for this image
+-        NSImageRep *uncached = any;
+-        NSSize uncachedSize = [uncached size];
+-        BOOL useSourceRect = NSIsEmptyRect(source) ? NO : YES;
+-        NSSize cachedSize = useSourceRect ? source.size : uncachedSize;
+-
+-        // Create a cached image rep to hold our image
+-        NSCachedImageRep *cached =
+-                [[[NSCachedImageRep alloc] initWithSize: cachedSize
+-                                                  depth: 0
+-                                               separate: YES
+-                                                  alpha: YES]
+-                        autorelease]; // remember that pool we created earlier
+-
+-        // a non-nil object passed here means we need to manually add the rep
+-        [self lockFocusOnRepresentation: cached];
+-
+-        context = NSCurrentGraphicsPort();
+-        if (useSourceRect) {
+-            // move to the origin of the source rect - remember we've locked
+-            // focus so we've got a fresh CTM to work with
+-            CGContextTranslateCTM(context, -source.origin.x, -source.origin.y);
+-        }
+-        if (_isFlipped) {
+-            // Flip the CTM so the image is drawn the right way up in the cache
+-            CGContextTranslateCTM(context, 0, uncachedSize.height);
+-            CGContextScaleCTM(context, 1, -1);
+-        }
+-        // Draw into the new cache rep
+-        [self drawRepresentation: uncached
+-                          inRect: NSMakeRect(0, 0, uncachedSize.width,
+-                                             uncachedSize.height)];
+-
+-        [self unlockFocus];
+-
+-        // And keep it if it makes sense
+-        if (canCache) {
+-            [self addRepresentation: cached];
+-        }
+-
+-        cachedRep = cached;
+-    }
+-
+-    // OK now we've got a rep we can draw
+-
+-    context = NSCurrentGraphicsPort();
+-
+-    CGContextSaveGState(context);
+-
+-    if (CGContextSupportsGlobalAlpha(context) == NO) {
+-        // That should really be done by setting the context alpha - and the
+-        // compositing done in the context implementation
+-        if (fraction != 1.0) {
+-            // fraction is accomplished with a 1x1 alpha mask
+-            // FIXME: could use a float format image to completely preserve
+-            // fraction
+-            uint8_t bytes[1] = {MIN(MAX(0, fraction * 255), 255)};
+-            CGDataProviderRef provider =
+-                    CGDataProviderCreateWithData(NULL, bytes, 1, NULL);
+-            CGImageRef mask =
+-                    CGImageMaskCreate(1, 1, 8, 8, 1, provider, NULL, NO);
+-
+-            CGContextClipToMask(context, rect, mask);
+-            CGImageRelease(mask);
+-            CGDataProviderRelease(provider);
+-        }
+-    } else {
+-        CGContextSetAlpha(context, fraction);
+-    }
+-    [[NSGraphicsContext currentContext] setCompositingOperation: operation];
+-
+-    [self drawRepresentation: cachedRep inRect: rect];
+-
+-    CGContextRestoreGState(context);
+-
+-    [pool release];
++    [self drawInRect: rect
++              fromRect: source
++             operation: operation
++              fraction: fraction
++        respectFlipped: NO
++                 hints: nil];
+ }
+ 
++// Contract: the part source of the image (in its points, empty for all of it) fills rect. The representation is chosen
++// and, unless it is a bitmap, drawn for the pixels the destination has there.
+ - (void) drawInRect: (NSRect) rect
+-           fromRect: (NSRect) source
+-          operation: (NSCompositingOperation) operation
+-           fraction: (CGFloat) fraction
+-     respectFlipped: (BOOL) respectFlipped
++              fromRect: (NSRect) source
++             operation: (NSCompositingOperation) operation
++              fraction: (CGFloat) fraction
++        respectFlipped: (BOOL) respectFlipped
+                  hints: (NSDictionary<NSString *, id> *) hints
+ {
+-    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
++    NSGraphicsContext *context = [NSGraphicsContext currentContext];
++    NSSize size = [self size];
+ 
+-    [self drawInRect: rect
+-            fromRect: source
+-           operation: operation
+-            fraction: fraction];
++    if ([context graphicsPort] == NULL || size.width <= 0 || size.height <= 0 ||
++        rect.size.width == 0 || rect.size.height == 0)
++        return;
++    if (NSIsEmptyRect(source))
++        source = NSMakeRect(0, 0, size.width, size.height);
++    else if (_isFlipped)
++        // the source rect of a flipped image counts from its top
++        source.origin.y = size.height - NSMaxY(source);
++
++    NSSize scale = NSImageDestinationScale(context, hints);
++    NSSize pixels = NSMakeSize(
++            fabs(rect.size.width) * scale.width * size.width / source.size.width,
++            fabs(rect.size.height) * scale.height * size.height /
++                    source.size.height);
++    CGImageRef image = [[self _representationForPixelSize: pixels]
++            _newPictureOfPixels: pixels
++                    pictureSize: size
++                     background: _backgroundColor
++                          hints: hints];
++
++    if (image == NULL)
++        return;
++
++    NSImageDrawPicture(image, size, rect, source, operation, fraction,
++                       respectFlipped, hints);
++    CGImageRelease(image);
+ }
+ 
+ - (NSString *) description {
+--- a/AppKit/NSImageRep.m
++++ b/AppKit/NSImageRep.m
+@@ -18,11 +18,136 @@
+ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ 
+ #import <AppKit/NSBitmapImageRep.h>
++#import <AppKit/NSColor.h>
++#import <AppKit/NSGraphicsContext.h>
+ #import <AppKit/NSGraphicsContextFunctions.h>
++#import <AppKit/NSImage.h>
+ #import <AppKit/NSImageRep.h>
+ #import <AppKit/NSPDFImageRep.h>
+ #import <AppKit/NSPasteboard.h>
+ #import <AppKit/NSRaise.h>
++#import <math.h>
++
++#import "NSImageRep-Private.h"
++
++/* START_IMAGE_DESTINATION */
++NSSize NSImageDestinationScale(NSGraphicsContext *context, NSDictionary *hints) {
++    NSAffineTransform *ctm = [hints objectForKey: NSImageHintCTM];
++    CGAffineTransform transform = CGAffineTransformIdentity;
++
++    if (ctm != nil) {
++        NSAffineTransformStruct parts = [ctm transformStruct];
++
++        transform = CGAffineTransformMake(parts.m11, parts.m12, parts.m21,
++                                          parts.m22, 0, 0);
++    } else if ([context graphicsPort] != NULL) {
++        transform = CGContextGetUserSpaceToDeviceSpaceTransform(
++                [context graphicsPort]);
++    }
++
++    CGFloat x = hypot(transform.a, transform.b);
++    CGFloat y = hypot(transform.c, transform.d);
++
++    return NSMakeSize(x > 0 ? x : 1, y > 0 ? y : 1);
++}
++
++// the two enumerations share names in another order; CoreGraphics has no Highlight, which is SourceOver
++static CGBlendMode blendModeForOperation(NSCompositingOperation operation) {
++    switch (operation) {
++    case NSCompositeClear:
++        return kCGBlendModeClear;
++    case NSCompositeCopy:
++        return kCGBlendModeCopy;
++    case NSCompositeSourceOver:
++        return kCGBlendModeNormal;
++    case NSCompositeSourceIn:
++        return kCGBlendModeSourceIn;
++    case NSCompositeSourceOut:
++        return kCGBlendModeSourceOut;
++    case NSCompositeSourceAtop:
++        return kCGBlendModeSourceAtop;
++    case NSCompositeDestinationOver:
++        return kCGBlendModeDestinationOver;
++    case NSCompositeDestinationIn:
++        return kCGBlendModeDestinationIn;
++    case NSCompositeDestinationOut:
++        return kCGBlendModeDestinationOut;
++    case NSCompositeDestinationAtop:
++        return kCGBlendModeDestinationAtop;
++    case NSCompositeXOR:
++        return kCGBlendModeXOR;
++    case NSCompositePlusDarker:
++        return kCGBlendModePlusDarker;
++    case NSCompositePlusLighter:
++        return kCGBlendModePlusLighter;
++    case NSCompositeHighlight:
++        return kCGBlendModeNormal;
++    }
++    return kCGBlendModeNormal;
++}
++
++static void setHintedInterpolation(CGContextRef context, NSDictionary *hints) {
++    NSNumber *quality = [hints objectForKey: NSImageHintInterpolation];
++
++    if (quality != nil)
++        CGContextSetInterpolationQuality(context, [quality intValue]);
++}
++
++// Contract: the part source of the picture fills rect, with operation and fraction; respectFlipped keeps it upright in a
++// flipped context. A rect of negative width or height mirrors it, which -compositeToPoint: relies on.
++void NSImageDrawPicture(CGImageRef image, NSSize pictureSize, NSRect rect,
++                        NSRect source, NSCompositingOperation operation,
++                        CGFloat fraction, BOOL respectFlipped,
++                        NSDictionary *hints)
++{
++    NSGraphicsContext *graphics = [NSGraphicsContext currentContext];
++    CGContextRef context = [graphics graphicsPort];
++
++    if (context == NULL || source.size.width == 0 || source.size.height == 0)
++        return;
++
++    CGContextSaveGState(context);
++    setHintedInterpolation(context, hints);
++    CGContextSetBlendMode(context, blendModeForOperation(operation));
++
++    // a context without global alpha takes the fraction from a mask of one pixel
++    uint8_t coverage[1] = {MIN(MAX(0, fraction * 255), 255)};
++
++    if (CGContextSupportsGlobalAlpha(context)) {
++        CGContextSetAlpha(context, fraction);
++    } else if (fraction != 1.0) {
++        CGDataProviderRef provider =
++                CGDataProviderCreateWithData(NULL, coverage, 1, NULL);
++        CGImageRef mask =
++                CGImageMaskCreate(1, 1, 8, 8, 1, provider, NULL, NO);
++
++        CGContextClipToMask(context, rect, mask);
++        CGImageRelease(mask);
++        CGDataProviderRelease(provider);
++    }
++
++    if (!NSEqualRects(source, NSMakeRect(0, 0, pictureSize.width,
++                                         pictureSize.height)))
++        CGContextClipToRect(
++                context,
++                NSMakeRect(MIN(rect.origin.x, rect.origin.x + rect.size.width),
++                           MIN(rect.origin.y, rect.origin.y + rect.size.height),
++                           fabs(rect.size.width), fabs(rect.size.height)));
++    if (respectFlipped && [graphics isFlipped]) {
++        CGContextTranslateCTM(context, 0,
++                              2 * rect.origin.y + rect.size.height);
++        CGContextScaleCTM(context, 1, -1);
++    }
++    CGContextTranslateCTM(context, rect.origin.x, rect.origin.y);
++    CGContextScaleCTM(context, rect.size.width / source.size.width,
++                      rect.size.height / source.size.height);
++    CGContextDrawImage(context,
++                       NSMakeRect(-source.origin.x, -source.origin.y,
++                                  pictureSize.width, pictureSize.height),
++                       image);
++    CGContextRestoreGState(context);
++}
++/* END_IMAGE_DESTINATION */
+ 
+ @implementation NSImageRep
+ 
+@@ -349,6 +474,181 @@
+     return result;
+ }
+ 
++/* START_IMAGE_REP_RENDERING */
++// Contract: a new image of wide x high pixels in which the representation, drawn over background by its own drawing
++// methods, covers target (in pixels). Any representation can be shown this way, at any resolution.
++- (CGImageRef) _newImagePixelsWide: (size_t) wide
++                        pixelsHigh: (size_t) high
++                            target: (NSRect) target
++                       pictureSize: (NSSize) pictureSize
++                        background: (NSColor *) background
++                             hints: (NSDictionary *) hints
++{
++    // a request no screen or page needs is refused rather than allocated
++    if (wide == 0 || high == 0 || wide > 16384 || high > 16384)
++        return NULL;
++
++    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
++    CGContextRef context = CGBitmapContextCreate(
++            NULL, wide, high, 8, wide * 4, colorSpace,
++            kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Host);
++
++    CGColorSpaceRelease(colorSpace);
++    if (context == NULL)
++        return NULL;
++
++    NSAutoreleasePool *pool = [NSAutoreleasePool new];
++    NSGraphicsContext *previous = [[NSGraphicsContext currentContext] retain];
++    NSSize size = [self size];
++
++    setHintedInterpolation(context, hints);
++    CGContextTranslateCTM(context, target.origin.x, target.origin.y);
++    CGContextScaleCTM(context, target.size.width / pictureSize.width,
++                      target.size.height / pictureSize.height);
++    [NSGraphicsContext
++            setCurrentContext: [NSGraphicsContext
++                                       graphicsContextWithGraphicsPort: context
++                                                               flipped: NO]];
++    if (background != nil) {
++        [background setFill];
++        NSRectFill(NSMakeRect(0, 0, pictureSize.width, pictureSize.height));
++    }
++    if (size.width > 0 && size.height > 0)
++        [self drawInRect: NSMakeRect(0, 0, pictureSize.width,
++                                     pictureSize.height)];
++    else
++        [self draw];
++    [NSGraphicsContext setCurrentContext: previous];
++
++    CGImageRef image = CGBitmapContextCreateImage(context);
++
++    [previous release];
++    [pool release];
++    CGContextRelease(context);
++
++    return image;
++}
++
++- (CGImageRef) _newPictureOfPixels: (NSSize) pixels
++                       pictureSize: (NSSize) pictureSize
++                        background: (NSColor *) background
++                             hints: (NSDictionary *) hints
++{
++    // the resolution only affects quality here, so a huge request (a sliver stretched far) is bounded, not refused
++    size_t wide = MIN(MAX(1, ceil(pixels.width - 0.001)), 8192);
++    size_t high = MIN(MAX(1, ceil(pixels.height - 0.001)), 8192);
++
++    return [self _newImagePixelsWide: wide
++                          pixelsHigh: high
++                              target: NSMakeRect(0, 0, wide, high)
++                         pictureSize: pictureSize
++                          background: background
++                               hints: hints];
++}
++
++- (CGImageRef) _newImageInRect: (NSRect *) rect
++                         scale: (NSSize) scale
++                   pictureSize: (NSSize) pictureSize
++                    background: (NSColor *) background
++                         hints: (NSDictionary *) hints
++{
++    NSRect target = NSMakeRect(rect->origin.x * scale.width,
++                               rect->origin.y * scale.height,
++                               rect->size.width * scale.width,
++                               rect->size.height * scale.height);
++    CGFloat left = floor(target.origin.x + 0.001);
++    CGFloat bottom = floor(target.origin.y + 0.001);
++    CGFloat wide = ceil(NSMaxX(target) - 0.001) - left;
++    CGFloat high = ceil(NSMaxY(target) - 0.001) - bottom;
++
++    if (!(wide > 0 && high > 0))
++        return NULL;
++
++    CGImageRef image = [self
++            _newImagePixelsWide: wide
++                     pixelsHigh: high
++                         target: NSOffsetRect(target, -left, -bottom)
++                    pictureSize: pictureSize
++                     background: background
++                          hints: hints];
++
++    if (image != NULL)
++        *rect = NSMakeRect(left / scale.width, bottom / scale.height,
++                           wide / scale.width, high / scale.height);
++    return image;
++}
++
++// Contract: a snapshot of the representation as it would be drawn into proposedRect of the context; the rect comes back
++// grown to whole pixels. A representation that has an image of its own returns that one instead.
++- (CGImageRef) CGImageForProposedRect: (NSRect *) proposedRect
++                              context: (NSGraphicsContext *) context
++                                hints: (NSDictionary *) hints
++{
++    NSSize size = [self size];
++    NSRect rect = (proposedRect != NULL)
++                          ? *proposedRect
++                          : NSMakeRect(0, 0, size.width, size.height);
++
++    if (NSIsEmptyRect(rect))
++        return NULL;
++    if (size.width <= 0 || size.height <= 0)
++        size = rect.size;
++
++    CGImageRef image =
++            [self _newImageInRect: &rect
++                            scale: NSImageDestinationScale(context, hints)
++                      pictureSize: size
++                       background: nil
++                            hints: hints];
++
++    if (image != NULL && proposedRect != NULL)
++        *proposedRect = rect;
++
++    return (CGImageRef)[(id) image autorelease];
++}
++
++// Contract: fromRect is in the points of the representation, empty for all of it, and fills rect. The pixels are those
++// the destination has, so a representation that draws itself is drawn at that resolution.
++- (BOOL) drawInRect: (NSRect) rect
++           fromRect: (NSRect) fromRect
++          operation: (NSCompositingOperation) operation
++           fraction: (CGFloat) fraction
++     respectFlipped: (BOOL) respectFlipped
++              hints: (NSDictionary *) hints
++{
++    NSGraphicsContext *context = [NSGraphicsContext currentContext];
++    NSSize size = [self size];
++
++    if ([context graphicsPort] == NULL)
++        return NO;
++    if (size.width <= 0 || size.height <= 0)
++        size = NSMakeSize(fabs(rect.size.width), fabs(rect.size.height));
++    if (size.width <= 0 || size.height <= 0)
++        return NO;
++    if (NSIsEmptyRect(fromRect))
++        fromRect = NSMakeRect(0, 0, size.width, size.height);
++
++    NSSize scale = NSImageDestinationScale(context, hints);
++    NSSize pixels = NSMakeSize(fabs(rect.size.width) * scale.width *
++                                       size.width / fromRect.size.width,
++                               fabs(rect.size.height) * scale.height *
++                                       size.height / fromRect.size.height);
++    CGImageRef image = [self _newPictureOfPixels: pixels
++                                     pictureSize: size
++                                      background: nil
++                                           hints: hints];
++
++    if (image == NULL)
++        return NO;
++
++    NSImageDrawPicture(image, size, rect, fromRect, operation, fraction,
++                       respectFlipped, hints);
++    CGImageRelease(image);
++
++    return YES;
++}
++/* END_IMAGE_REP_RENDERING */
++
+ - (NSString *) description {
+     return [NSString
+             stringWithFormat:
+--- a/AppKit/NSBitmapImageRep.m
++++ b/AppKit/NSBitmapImageRep.m
+@@ -27,6 +27,8 @@
+ #import <Onyx2D/O2Image.h>
+ #include <stdio.h>
+ 
++#import "NSImageRep-Private.h"
++
+ NSBitmapImageRepPropertyKey NSImageCompressionFactor =
+         @"NSImageCompressionFactor";
+ NSBitmapImageRepPropertyKey NSImageCompressionMethod =
+@@ -94,13 +96,46 @@
+                                          (NSTIFFCompression) compression
+                                            factor: (float) factor
+ {
++    NSMutableArray *images = [NSMutableArray array];
++    NSMutableArray *resolutions = [NSMutableArray array];
++
++    for (NSBitmapImageRep *bitmap in array) {
++        CGImageRef image = [bitmap isKindOfClass: [NSBitmapImageRep class]]
++                                   ? [bitmap CGImage]
++                                   : NULL;
++        NSSize size = [bitmap size];
++        NSMutableDictionary *resolution = [NSMutableDictionary dictionary];
++
++        if (image == NULL)
++            continue;
++        // the size in points of each image goes into the file as its resolution
++        if (size.width > 0 && size.height > 0) {
++            [resolution
++                    setObject: [NSNumber numberWithDouble:
++                                                 72.0 * [bitmap pixelsWide] /
++                                                 size.width]
++                       forKey: (id) kCGImagePropertyDPIWidth];
++            [resolution
++                    setObject: [NSNumber numberWithDouble:
++                                                 72.0 * [bitmap pixelsHigh] /
++                                                 size.height]
++                       forKey: (id) kCGImagePropertyDPIHeight];
++        }
++        [images addObject: (id) image];
++        [resolutions addObject: resolution];
++    }
++    if ([images count] == 0)
++        return nil;
++
+     NSMutableData *result = [NSMutableData data];
+     CGImageDestinationRef dest = CGImageDestinationCreateWithData(
+             (CFMutableDataRef) result, (CFStringRef) @"public.tiff",
+-            [array count], NULL);
++            [images count], NULL);
+ 
+-    for (NSBitmapImageRep *bitmap in array) {
+-        CGImageDestinationAddImage(dest, [bitmap CGImage], NULL);
++    for (NSUInteger i = 0; i < [images count]; i++) {
++        CGImageDestinationAddImage(
++                dest, (CGImageRef) [images objectAtIndex: i],
++                (CFDictionaryRef) [resolutions objectAtIndex: i]);
+     }
+ 
+     CGImageDestinationFinalize(dest);
+@@ -442,6 +477,10 @@
+ }
+ 
+ - initWithCGImage: (CGImageRef) cgImage {
++    if (cgImage == NULL) {
++        [self release];
++        return nil;
++    }
+     _cgImage = CGImageRetain(cgImage);
+     _size.width = CGImageGetWidth(_cgImage);
+     _size.height = CGImageGetHeight(_cgImage);
+@@ -522,9 +561,36 @@
+         NSZoneFree(NULL, _bitmapPlanes);
+     }
+     CGImageRelease(_cgImage);
++    CGColorSpaceRelease(_taggedColorSpace);
+     [super dealloc];
+ }
+ 
++/* START_BITMAP_COPY */
++// Contract: a copy owns its pixels, so writing to it or releasing it leaves the original alone.
++- copyWithZone: (NSZone *) zone {
++    NSBitmapImageRep *result = [super copyWithZone: zone];
++
++    CGImageRetain(result->_cgImage);
++    CGColorSpaceRetain(result->_taggedColorSpace);
++    result->_properties = [_properties mutableCopy];
++    if (_bitmapPlanes != NULL) {
++        int i, count = [self numberOfPlanes];
++        size_t length = (size_t) _bytesPerRow * _pixelsHigh;
++
++        result->_freeWhenDone = YES;
++        result->_bitmapPlanes =
++                NSZoneCalloc(NULL, count, sizeof(unsigned char *));
++        for (i = 0; i < count; i++) {
++            if (_bitmapPlanes[i] == NULL)
++                continue;
++            result->_bitmapPlanes[i] = NSZoneMalloc(NULL, length);
++            memcpy(result->_bitmapPlanes[i], _bitmapPlanes[i], length);
++        }
++    }
++    return result;
++}
++/* END_BITMAP_COPY */
++
+ - (int) incrementalLoadFromData: (NSData *) data complete: (BOOL) complete {
+     NSUnimplementedMethod();
+     return 0;
+@@ -815,8 +881,12 @@
+     if (_isPlanar)
+         NSUnimplementedMethod();
+ 
+-    CGDataProviderRef provider = CGDataProviderCreateWithData(
+-            NULL, _bitmapPlanes[0], _bytesPerRow * _pixelsHigh, NULL);
++    // an image is a snapshot: it outlives the representation and does not change with its pixels
++    CFDataRef pixels = CFDataCreate(NULL, _bitmapPlanes[0],
++                                    (CFIndex) _bytesPerRow * _pixelsHigh);
++    CGDataProviderRef provider = CGDataProviderCreateWithCFData(pixels);
++
++    CFRelease(pixels);
+ 
+     CGImageRef image = CGImageCreate(
+             _pixelsWide, _pixelsHigh, _bitsPerSample,
+@@ -835,6 +905,29 @@
+     return (CGImageRef)[(id)[self createCGImageIfNeeded] autorelease];
+ }
+ 
++/* START_BITMAP_OWN_IMAGE */
++// Contract: a bitmap is its own picture at any requested size, so its pixels are handed out as they are.
++- (CGImageRef) _newPictureOfPixels: (NSSize) pixels
++                       pictureSize: (NSSize) pictureSize
++                        background: (NSColor *) background
++                             hints: (NSDictionary *) hints
++{
++    if (background != nil)
++        return [super _newPictureOfPixels: pixels
++                              pictureSize: pictureSize
++                               background: background
++                                    hints: hints];
++    return CGImageRetain([self CGImage]);
++}
++
++- (CGImageRef) CGImageForProposedRect: (NSRect *) proposedRect
++                              context: (NSGraphicsContext *) context
++                                hints: (NSDictionary *) hints
++{
++    return (CGImageRef)[[(id) [self CGImage] retain] autorelease];
++}
++/* END_BITMAP_OWN_IMAGE */
++
+ - (BOOL) draw {
+     CGContextRef context = NSCurrentGraphicsPort();
+     NSSize size = [self size];
+@@ -853,9 +946,9 @@
+ // when it was made from one, else the one its colour space name maps to. nil
+ // when neither names a space. NSColorSpace retains the CGColorSpace.
+ - (NSColorSpace *) colorSpace {
+-    CGColorSpaceRef cgColorSpace = NULL;
++    CGColorSpaceRef cgColorSpace = _taggedColorSpace;
+ 
+-    if (_cgImage != NULL)
++    if (cgColorSpace == NULL && _cgImage != NULL)
+         cgColorSpace = CGImageGetColorSpace(_cgImage);
+     if (cgColorSpace == NULL)
+         cgColorSpace = [self CGColorSpace];
+@@ -867,103 +960,9 @@
+ }
+ // END_BITMAP_COLORSPACE
+ 
+-// START_BITMAP_DRAW_IN_RECT
+-// Contract: NSCompositingOperation and CGBlendMode are two different enums that
+-// share names in another order, so each operation is mapped by name; the one
+-// CoreGraphics has no mode for (Highlight is a Finder mode) falls back to
+-// Normal, the SourceOver behaviour.
+-static CGBlendMode CGBlendModeForCompositingOperation(
+-        NSCompositingOperation operation) {
+-    switch (operation) {
+-    case NSCompositeClear:
+-        return kCGBlendModeClear;
+-    case NSCompositeCopy:
+-        return kCGBlendModeCopy;
+-    case NSCompositeSourceOver:
+-        return kCGBlendModeNormal;
+-    case NSCompositeSourceIn:
+-        return kCGBlendModeSourceIn;
+-    case NSCompositeSourceOut:
+-        return kCGBlendModeSourceOut;
+-    case NSCompositeSourceAtop:
+-        return kCGBlendModeSourceAtop;
+-    case NSCompositeDestinationOver:
+-        return kCGBlendModeDestinationOver;
+-    case NSCompositeDestinationIn:
+-        return kCGBlendModeDestinationIn;
+-    case NSCompositeDestinationOut:
+-        return kCGBlendModeDestinationOut;
+-    case NSCompositeDestinationAtop:
+-        return kCGBlendModeDestinationAtop;
+-    case NSCompositeXOR:
+-        return kCGBlendModeXOR;
+-    case NSCompositePlusDarker:
+-        return kCGBlendModePlusDarker;
+-    case NSCompositePlusLighter:
+-        return kCGBlendModePlusLighter;
+-    case NSCompositeHighlight:
+-        return kCGBlendModeNormal;
+-    }
+-    return kCGBlendModeNormal;
+-}
+-
+-// Contract: draws fromRect of the image into rect, scaled, with operation and
+-// fraction (alpha), clipped to rect. respectFlipped:YES mirrors it vertically
+-// when the current AppKit context is flipped, so the image stays upright there;
+-// NO keeps CoreGraphics' own orientation. An empty fromRect means the whole
+-// image.
+-- (BOOL) drawInRect: (NSRect) rect
+-           fromRect: (NSRect) fromRect
+-          operation: (NSCompositingOperation) operation
+-           fraction: (CGFloat) fraction
+-     respectFlipped: (BOOL) respectFlipped
+-              hints: (NSDictionary *) hints
+-{
+-    CGContextRef context = NSCurrentGraphicsPort();
+-    CGImageRef image = [self createCGImageIfNeeded];
+-    CGFloat imageWidth, imageHeight, scaleX, scaleY;
+-
+-    if (image == NULL)
+-        return NO;
+-
+-    if (context == NULL) {
+-        CGImageRelease(image);
+-        return NO;
+-    }
+-
+-    imageWidth = CGImageGetWidth(image);
+-    imageHeight = CGImageGetHeight(image);
+-    if (NSIsEmptyRect(fromRect))
+-        fromRect = NSMakeRect(0, 0, imageWidth, imageHeight);
+-
+-    scaleX = fromRect.size.width != 0 ? rect.size.width / fromRect.size.width
+-                                     : 1;
+-    scaleY = fromRect.size.height != 0 ? rect.size.height / fromRect.size.height
+-                                      : 1;
+-
+-    CGContextSaveGState(context);
+-    CGContextSetAlpha(context, fraction);
+-    CGContextSetBlendMode(context,
+-                         CGBlendModeForCompositingOperation(operation));
+-    CGContextClipToRect(context, rect);
+-    if (respectFlipped && [[NSGraphicsContext currentContext] isFlipped]) {
+-        CGContextTranslateCTM(context, 0, rect.origin.y + rect.size.height);
+-        CGContextScaleCTM(context, 1, -1);
+-    }
+-    CGContextTranslateCTM(context, rect.origin.x - fromRect.origin.x * scaleX,
+-                         rect.origin.y - fromRect.origin.y * scaleY);
+-    CGContextScaleCTM(context, scaleX, scaleY);
+-    CGContextDrawImage(context, NSMakeRect(0, 0, imageWidth, imageHeight),
+-                       image);
+-    CGContextRestoreGState(context);
+-
+-    CGImageRelease(image);
+-
+-    return YES;
+-}
+-// END_BITMAP_DRAW_IN_RECT
+-
+ - (CGColorSpaceRef) CGColorSpace {
++    if (_taggedColorSpace != NULL)
++        return _taggedColorSpace;
+     if ([_colorSpaceName isEqualToString: NSDeviceRGBColorSpace])
+         return (CGColorSpaceRef)[(id) CGColorSpaceCreateDeviceRGB()
+                                          autorelease];
+@@ -1015,9 +1014,39 @@
+     return result;
+ }
+ 
++/* START_BITMAP_RETAG */
++// Contract: the same samples read in another colour space of the same model; itself if that is its space already, nil if
++// the model differs.
+ - (NSBitmapImageRep *) bitmapImageRepByRetaggingWithColorSpace: (NSColorSpace *) newSpace {
+-    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+-    return nil;
++    CGColorSpaceRef space = [newSpace CGColorSpace];
++    CGColorSpaceRef current = [[self colorSpace] CGColorSpace];
++
++    if (space == NULL || current == NULL ||
++        CGColorSpaceGetModel(space) != CGColorSpaceGetModel(current))
++        return nil;
++    if (space == current)
++        return self;
++
++    NSBitmapImageRep *result = [[self copy] autorelease];
++
++    CGColorSpaceRetain(space);
++    CGColorSpaceRelease(result->_taggedColorSpace);
++    result->_taggedColorSpace = space;
++    if (result->_cgImage != NULL) {
++        CGImageRef image = result->_cgImage;
++
++        result->_cgImage = CGImageCreate(
++                CGImageGetWidth(image), CGImageGetHeight(image),
++                CGImageGetBitsPerComponent(image),
++                CGImageGetBitsPerPixel(image), CGImageGetBytesPerRow(image),
++                space, CGImageGetBitmapInfo(image),
++                CGImageGetDataProvider(image), CGImageGetDecode(image),
++                CGImageGetShouldInterpolate(image),
++                CGImageGetRenderingIntent(image));
++        CGImageRelease(image);
++    }
++    return result;
+ }
++/* END_BITMAP_RETAG */
+ 
+ @end
+--- a/AppKit/NSCustomImageRep.m
++++ b/AppKit/NSCustomImageRep.m
+@@ -19,6 +19,7 @@
+ 
+ // Original - Christopher Lloyd <cjwl@objc.net>
+ #import <AppKit/NSCustomImageRep.h>
++#import <AppKit/NSGraphicsContext.h>
+ 
+ @implementation NSCustomImageRep
+ 
+@@ -28,6 +29,32 @@
+     return self;
+ }
+ 
++- (instancetype) initWithSize: (NSSize) size
++                      flipped: (BOOL) flipped
++               drawingHandler: (BOOL (^)(NSRect dstRect)) drawingHandler
++{
++    _size = size;
++    _isFlipped = flipped;
++    _drawingHandler = [drawingHandler copy];
++    return self;
++}
++
++- (void) dealloc {
++    [_drawingHandler release];
++    [super dealloc];
++}
++
++- copyWithZone: (NSZone *) zone {
++    NSCustomImageRep *result = [super copyWithZone: zone];
++
++    result->_drawingHandler = [_drawingHandler copy];
++    return result;
++}
++
++- (BOOL (^)(NSRect)) drawingHandler {
++    return _drawingHandler;
++}
++
+ - (SEL) drawSelector {
+     return _drawSelector;
+ }
+@@ -36,9 +63,35 @@
+     return _delegate;
+ }
+ 
++/* START_DRAWING_HANDLER */
++// Contract: the handler draws its whole size into a context that is flipped exactly if the representation was made so.
+ - (BOOL) draw {
+-    [_delegate performSelector: _drawSelector withObject: self];
+-    return YES;
++    if (_drawingHandler == nil) {
++        [_delegate performSelector: _drawSelector withObject: self];
++        return YES;
++    }
++
++    NSGraphicsContext *previous = [[NSGraphicsContext currentContext] retain];
++    CGContextRef context = [previous graphicsPort];
++    BOOL result = NO;
++
++    if (context != NULL) {
++        CGContextSaveGState(context);
++        if (_isFlipped != [previous isFlipped]) {
++            CGContextTranslateCTM(context, 0, _size.height);
++            CGContextScaleCTM(context, 1, -1);
++        }
++        [NSGraphicsContext
++                setCurrentContext: [NSGraphicsContext
++                                           graphicsContextWithGraphicsPort: context
++                                                                   flipped: _isFlipped]];
++        result = _drawingHandler(NSMakeRect(0, 0, _size.width, _size.height));
++        [NSGraphicsContext setCurrentContext: previous];
++        CGContextRestoreGState(context);
++    }
++    [previous release];
++    return result;
+ }
++/* END_DRAWING_HANDLER */
+ 
+ @end
+--- a/AppKit/include/AppKit/NSImage.h
++++ b/AppKit/include/AppKit/NSImage.h
+@@ -20,7 +20,7 @@
+ #import <AppKit/NSBitmapImageRep.h>
+ #import <AppKit/NSGraphics.h>
+ 
+-@class NSImageRep;
++@class NSImageRep, NSGraphicsContext;
+ 
+ typedef enum {
+     NSImageCacheDefault,
+@@ -56,6 +56,9 @@
+ + (BOOL) canInitWithPasteboard: (NSPasteboard *) pasteboard;
+ 
+ + imageNamed: (NSString *) name;
+++ (instancetype) imageWithSize: (NSSize) size
++                       flipped: (BOOL) flipped
++                drawingHandler: (BOOL (^)(NSRect dstRect)) drawingHandler;
+ 
+ - initWithSize: (NSSize) size;
+ - initWithData: (NSData *) data;
+@@ -104,6 +107,12 @@
+ - (void) addRepresentations: (NSArray *) array;
+ - (void) removeRepresentation: (NSImageRep *) representation;
+ - (NSImageRep *) bestRepresentationForDevice: (NSDictionary *) device;
++- (NSImageRep *) bestRepresentationForRect: (NSRect) rect
++                                   context: (NSGraphicsContext *) referenceContext
++                                     hints: (NSDictionary *) hints;
++- (CGImageRef) CGImageForProposedRect: (NSRect *) proposedDestRect
++                              context: (NSGraphicsContext *) referenceContext
++                                hints: (NSDictionary *) hints;
+ 
+ - (void) recache;
+ - (void) cancelIncrementalLoad;
+@@ -142,6 +151,7 @@
+             fromRect: (NSRect) source
+            operation: (NSCompositingOperation) operation
+             fraction: (CGFloat) fraction;
++- (void) drawInRect: (NSRect) rect;
+ - (void) drawInRect: (NSRect) rect
+            fromRect: (NSRect) source
+           operation: (NSCompositingOperation) operation
+@@ -238,3 +248,4 @@
+ 
+ APPKIT_EXPORT NSImageHintKey const NSImageHintInterpolation;
+ APPKIT_EXPORT NSImageHintKey const NSImageHintCTM;
++APPKIT_EXPORT NSImageHintKey const NSImageHintUserInterfaceLayoutDirection;
+--- a/AppKit/include/AppKit/NSImageRep.h
++++ b/AppKit/include/AppKit/NSImageRep.h
+@@ -17,10 +17,12 @@
+ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ 
++#import <AppKit/NSGraphics.h>
++#import <ApplicationServices/ApplicationServices.h>
+ #import <Foundation/NSGeometry.h>
+ #import <Foundation/NSObject.h>
+ 
+-@class NSArray, NSData, NSPasteboard, NSURL;
++@class NSArray, NSData, NSDictionary, NSGraphicsContext, NSPasteboard, NSURL;
+ 
+ @interface NSImageRep : NSObject <NSCopying> {
+     NSSize _size;
+@@ -77,5 +79,15 @@
+ - (BOOL) draw;
+ - (BOOL) drawAtPoint: (NSPoint) point;
+ - (BOOL) drawInRect: (NSRect) rect;
++- (BOOL) drawInRect: (NSRect) rect
++           fromRect: (NSRect) fromRect
++          operation: (NSCompositingOperation) operation
++           fraction: (CGFloat) fraction
++     respectFlipped: (BOOL) respectFlipped
++              hints: (NSDictionary *) hints;
++
++- (CGImageRef) CGImageForProposedRect: (NSRect *) proposedDestRect
++                              context: (NSGraphicsContext *) context
++                                hints: (NSDictionary *) hints;
+ 
+ @end
+--- a/AppKit/include/AppKit/NSBitmapImageRep.h
++++ b/AppKit/include/AppKit/NSBitmapImageRep.h
+@@ -81,6 +81,7 @@
+     NSMutableDictionary *_properties;
+ 
+     CGImageRef _cgImage;
++    CGColorSpaceRef _taggedColorSpace;
+ }
+ 
+ + (void) getTIFFCompressionTypes: (const NSTIFFCompression **) types
+@@ -173,15 +174,7 @@
+ 
+ - (CGImageRef) CGImage;
+ 
+-// START_BITMAP_COLORSPACE_DRAW_DECL
+ - (NSColorSpace *) colorSpace;
+-- (BOOL) drawInRect: (NSRect) rect
+-           fromRect: (NSRect) fromRect
+-          operation: (NSCompositingOperation) operation
+-           fraction: (CGFloat) fraction
+-     respectFlipped: (BOOL) respectFlipped
+-              hints: (NSDictionary *) hints;
+-// END_BITMAP_COLORSPACE_DRAW_DECL
+ 
+ - (NSBitmapImageRep *) bitmapImageRepByRetaggingWithColorSpace: (NSColorSpace *) newSpace;
+ 
+--- a/AppKit/include/AppKit/NSCustomImageRep.h
++++ b/AppKit/include/AppKit/NSCustomImageRep.h
+@@ -22,9 +22,15 @@
+ @interface NSCustomImageRep : NSImageRep {
+     SEL _drawSelector;
+     id _delegate;
++    BOOL (^_drawingHandler)(NSRect);
++    BOOL _isFlipped;
+ }
+ 
+ - initWithDrawSelector: (SEL) selector delegate: delegate;
++- (instancetype) initWithSize: (NSSize) size
++                      flipped: (BOOL) flipped
++               drawingHandler: (BOOL (^)(NSRect dstRect)) drawingHandler;
++- (BOOL (^)(NSRect)) drawingHandler;
+ 
+ - (SEL) drawSelector;
+ - delegate;

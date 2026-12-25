@@ -1,0 +1,60 @@
+--- a/Onyx2D/O2Encoder_TIFF.m
++++ b/Onyx2D/O2Encoder_TIFF.m
+@@ -1,5 +1,6 @@
+ #import <Onyx2D/O2Decoder_TIFF.h>
+ #import <Onyx2D/O2Encoder_TIFF.h>
++#import <Onyx2D/O2ImageSource.h>
+ 
+ O2TIFFEncoderRef O2TIFFEncoderCreate(O2DataConsumerRef consumer) {
+     O2TIFFEncoderRef self = NSZoneCalloc(NULL, 1, sizeof(struct O2TIFFEncoder));
+@@ -294,6 +295,14 @@
+     }
+ }
+ 
++// the resolution an image asks for, else 72; a rational here holds no more than 4294
++static double resolutionForKey(CFDictionaryRef properties, NSString *key) {
++    double value =
++            [[(NSDictionary *) properties objectForKey: key] doubleValue];
++
++    return (value > 0 && value < 4294) ? value : 72.0;
++}
++
+ void O2TIFFEncoderWriteImage(O2TIFFEncoderRef self, O2ImageRef image,
+                              CFDictionaryRef properties, bool lastImage)
+ {
+@@ -333,7 +342,9 @@
+ 
+     beginBuffering(self);
+ 
+-    putUnsigned32(self, currentPosition(self) + 4);
++    // the header ends with the offset of the first directory; a later one is named by the directory before it
++    if (currentPosition(self) == 4)
++        putUnsigned32(self, 8);
+ 
+     putUnsigned16(self, imageHasAlpha ? 13 : 12);
+     putUnsigned16(self, NSTIFFTagImageWidth);
+@@ -401,12 +412,20 @@
+     uint16_t bps[4] = {8, 8, 8, 8};
+     encodeArrayOfUnsigned16AtPosition(self, bps, tiffSamplesPerPixel,
+                                       bpsPosition);
+-    encodeRationalAtPosition(self, 72.0, xResolutionPosition);
+-    encodeRationalAtPosition(self, 72.0, yResolutionPosition);
+-
+-    if (!lastImage)
++    encodeRationalAtPosition(
++            self, resolutionForKey(properties, kO2ImagePropertyDPIWidth),
++            xResolutionPosition);
++    encodeRationalAtPosition(
++            self, resolutionForKey(properties, kO2ImagePropertyDPIHeight),
++            yResolutionPosition);
++
++    if (!lastImage) {
++        // a directory starts on an even offset
++        if (currentPosition(self) & 1)
++            putUnsigned8(self, 0);
+         putUnsigned32AtPosition(self, currentPosition(self),
+                                 nextEntryOffsetPosition);
++    }
+ 
+     endBuffering(self);
+ }

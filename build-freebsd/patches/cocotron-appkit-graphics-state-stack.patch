@@ -1,0 +1,34 @@
+--- a/AppKit/NSGraphicsContext.m
++++ b/AppKit/NSGraphicsContext.m
+@@ -180,22 +180,23 @@
+         [shared setObject: context forKey: @"NSGraphicsContext"];
+ }
+ 
++// having no current context is a state too: restoring it must not leave a later, temporary context current
+ + (void) saveGraphicsState {
+     NSGraphicsContext *current = _currentContext();
+ 
+-    if (current != nil) {
+-        [_contextStack() addObject: current];
+-        [current saveGraphicsState];
+-    }
++    [_contextStack() addObject: current != nil ? (id) current : [NSNull null]];
++    [current saveGraphicsState];
+ }
+ 
+ + (void) restoreGraphicsState {
+-    NSGraphicsContext *current = [_contextStack() lastObject];
++    id saved = [_contextStack() lastObject];
++
++    if (saved != nil) {
++        NSGraphicsContext *context = saved == [NSNull null] ? nil : saved;
+ 
+-    if (current != nil) {
+-        [self setCurrentContext: current];
++        [self setCurrentContext: context];
+         [_contextStack() removeLastObject];
+-        [current restoreGraphicsState];
++        [context restoreGraphicsState];
+     }
+ }
+ 
