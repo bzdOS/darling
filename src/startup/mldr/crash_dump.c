@@ -100,7 +100,9 @@ static volatile sig_atomic_t dump_probe_active;
  * Fix: a spin lock serialises the windows (so exactly one saved disposition
  * exists and is restored), the probe records which thread owns it, and a
  * fault on any other thread is passed to the disposition that was installed
- * before the window opened. */
+ * before the window opened. That disposition is written down before the probe
+ * handler is installed: sigaction(2) hands the old one back only after the new
+ * one is in place, and a fault in between found none and died silently. */
 static volatile long         dump_probe_owner;   /* the lock: 0 = free, else the owning thread id */
 static struct sigaction      dump_probe_prev_segv, dump_probe_prev_bus;
 
@@ -156,6 +158,27 @@ dump_probe_handler(int signo, siginfo_t *si, void *uctx)
         raise(signo);
     }
 }
+
+/* START_DUMP_PROBE_INSTALL */
+/*
+ * purpose:  Install the probe handler for one signal, its previous disposition
+ *           being in *prev from before the first fault the handler can see.
+ * input:    signo; probe — the disposition to install; prev — what the handler
+ *           passes a fault of another thread to.
+ * output:   1 if installed, 0 if not (the disposition is as it was).
+ */
+static int
+dump_probe_install(int signo, const struct sigaction *probe,
+                   struct sigaction *prev)
+{
+    struct sigaction now;
+
+    if (sigaction(signo, NULL, &now) != 0)
+        return 0;
+    *prev = now;
+    return sigaction(signo, probe, NULL) == 0;
+}
+/* END_DUMP_PROBE_INSTALL */
 
 /*
  * purpose:  Read one 8-byte word, refusing the read if it would fault.
@@ -217,8 +240,8 @@ mldr_dump_read_guarded(uintptr_t addr, volatile uint64_t *out)
     sa_probe.sa_sigaction = dump_probe_handler;
     sigemptyset(&sa_probe.sa_mask);
     sa_probe.sa_flags = SA_SIGINFO | SA_ONSTACK;
-    saved_segv_ok = (sigaction(SIGSEGV, &sa_probe, &dump_probe_prev_segv) == 0);
-    saved_bus_ok = (sigaction(SIGBUS, &sa_probe, &dump_probe_prev_bus) == 0);
+    saved_segv_ok = dump_probe_install(SIGSEGV, &sa_probe, &dump_probe_prev_segv);
+    saved_bus_ok = dump_probe_install(SIGBUS, &sa_probe, &dump_probe_prev_bus);
     if (!saved_segv_ok && !saved_bus_ok) {
         __sync_lock_release(&dump_probe_owner);
         return 0;

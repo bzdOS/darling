@@ -1,5 +1,7 @@
 /* crash-probe-race-selftest.c - a genuine fault on one thread while another thread runs guarded reads.
  * Includes crash_dump.c (the file linked into mldr). The "previous handler" H counts the faults it sees and jumps back.
+ * Every sigaction() of crash_dump.c goes through watched_sigaction(): the previous disposition must be known by the time
+ * the probe handler is in place, or a fault in that instant dies silently (a few runs in a thousand meet it by chance).
  * argv[1] = iterations. Prints RACE-SELFTEST pass|FAIL and exits 0/1; death by signal means FAIL (the sh wrapper reports it). */
 #include <pthread.h>
 #include <setjmp.h>
@@ -10,13 +12,34 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+
+static int watched_sigaction(int sig, const struct sigaction *act, struct sigaction *old);
+#define sigaction(sig, act, old) watched_sigaction(sig, act, old)
 #include "../src/startup/mldr/crash_dump.c"
+#undef sigaction
 
 static sigjmp_buf main_jmp;
 static volatile long hits;
 static volatile int stop;
 static uint64_t *good;
 static char *none;
+
+static volatile long late;
+
+static void H(int sig, siginfo_t *si, void *uc);
+
+static int watched_sigaction(int sig, const struct sigaction *act, struct sigaction *old)
+{
+	int r = sigaction(sig, act, old);
+
+	/* what a fault of another thread meets now; `old` is not looked at, it is written after the handler is in place */
+	if (act && act->sa_sigaction == dump_probe_handler && !old &&
+	    (sig == SIGBUS ? &dump_probe_prev_bus : &dump_probe_prev_segv)->sa_sigaction != H)
+		late++;
+	if (act && act->sa_sigaction == dump_probe_handler && old)
+		late++;
+	return r;
+}
 
 static void H(int sig, siginfo_t *si, void *uc) { (void)sig; (void)si; (void)uc; hits++; siglongjmp(main_jmp, 1); }
 
@@ -43,6 +66,7 @@ int main(int argc, char **argv)
 	memset(&sa, 0, sizeof(sa));
 	sa.sa_sigaction = H; sa.sa_flags = SA_SIGINFO; sigemptyset(&sa.sa_mask);
 	sigaction(SIGSEGV, &sa, NULL);
+	sigaction(SIGBUS, &sa, NULL);
 	pthread_create(&t, NULL, prober, NULL);
 	for (i = 0; i < n; i++) {
 		if (sigsetjmp(main_jmp, 1) == 0)
@@ -50,6 +74,7 @@ int main(int argc, char **argv)
 	}
 	stop = 1; pthread_join(t, NULL);
 	sigaction(SIGSEGV, NULL, &cur);
+	if (late) { printf("RACE-SELFTEST FAIL: %ld times the probe handler was in place before the previous one was known\n", late); return 1; }
 	if (hits != n) { printf("RACE-SELFTEST FAIL: previous handler saw %ld of %ld genuine faults\n", hits, n); return 1; }
 	if (!(cur.sa_flags & SA_SIGINFO) || cur.sa_sigaction != H) { printf("RACE-SELFTEST FAIL: SIGSEGV disposition not restored (probe handler left installed)\n"); return 1; }
 	printf("RACE-SELFTEST pass: %ld/%ld genuine faults reached the previous handler during concurrent probes, disposition restored\n", hits, n);
