@@ -1,9 +1,10 @@
 /* frame-pacing-probe: a window whose layer marks itself while drawn is composited no faster than the display shows
  * frames, a change made while a frame is pending is drawn later, a display the program asks for is not held, a
- * compositor that never answers does not stop the window, one that keeps both buffers neither blocks the program
- * nor loses the frame, and a buffer that cannot be allocated costs one frame and not the ones after it. A request of
- * the compositor to close a window reaches the delegate from the event loop, and not at all once the window is off
- * screen. A window asked to miniaturize that the compositor goes on showing is not reported hidden.
+ * compositor that never answers does not stop the window, one that keeps the buffers neither blocks the program
+ * nor loses the frame, one that keeps those of the old size does not delay the frame of the new one, and a buffer
+ * that cannot be allocated costs one frame and not the ones after it. A request of the compositor to close a window
+ * reaches the delegate from the event loop, and not at all once the window is off screen. A window asked to
+ * miniaturize that the compositor goes on showing is not reported hidden.
  * Needs a Wayland compositor: WAYLAND_DISPLAY and XDG_RUNTIME_DIR. The only link dependency is libSystem;
  * everything else is loaded at run time.
  * Prints "FRAME-PACING <case> ok|FAIL (...)" and then "PROBE-OK frame-pacing: N cases" or
@@ -26,6 +27,7 @@ typedef struct { double x, y, w, h; } Rect;
 /* WaylandShmBuffer of the backend */
 typedef struct { void *wl_buffer; void *data; size_t size; int fd; int32_t width, height, stride; signed char busy; }
 		Buffer;
+#define MOST_BUFFERS 8
 
 static void *msg;
 static id (*getClass)(const char *);
@@ -43,6 +45,8 @@ static int redraws_itself[2]; /* the draw of this layer marks it again */
 static int version, drawn_version; /* what the program wants shown, and what the first layer last drew */
 static int failed, total;
 static int asked_to_close;
+static Buffer *buffers; /* of the first window */
+static int buffer_count;
 
 static void die(const char *what)
 {
@@ -183,6 +187,51 @@ static void still_waiting(int signal_number)
 	_exit(1);
 }
 
+/* the buffers the window has of one width */
+static int of_width(int32_t width)
+{
+	int n = 0;
+
+	for (int i = 0; i < buffer_count; i++)
+		n += buffers[i].wl_buffer && buffers[i].width == width;
+	return n;
+}
+
+struct kept { void *wl_buffer[MOST_BUFFERS]; signed char busy[MOST_BUFFERS]; };
+
+/* marks the buffers of one width, or all for 0, as a compositor that keeps them does */
+static struct kept keep(int32_t width)
+{
+	struct kept kept;
+
+	for (int i = 0; i < buffer_count; i++) {
+		int taken = buffers[i].wl_buffer && (!width || buffers[i].width == width);
+		kept.wl_buffer[i] = taken ? buffers[i].wl_buffer : 0;
+		kept.busy[i] = buffers[i].busy;
+		if (taken)
+			buffers[i].busy = 1;
+	}
+	return kept;
+}
+
+static void give_back(struct kept kept)
+{
+	for (int i = 0; i < buffer_count; i++)
+		if (kept.wl_buffer[i] && buffers[i].wl_buffer == kept.wl_buffer[i])
+			buffers[i].busy = kept.busy[i];
+}
+
+/* a frame drawn while the one before is kept takes a second buffer of the size */
+static void two_of_width(id backing, int32_t width)
+{
+	if (of_width(width) >= 2)
+		return;
+	struct kept kept = keep(width);
+	SEND(void)(backing, S("flushBuffer"));
+	give_back(kept);
+	pump(0.5);
+}
+
 /* in place of the backend's handler: the compositor's answer is lost */
 static void no_answer(id self, SEL cmd) { (void)self; (void)cmd; }
 
@@ -211,6 +260,7 @@ int main(void)
 	void *(*instance_method)(id, SEL) = need(objc, "class_getInstanceMethod");
 	void *(*instance_variable)(id, const char *) = need(objc, "class_getInstanceVariable");
 	ptrdiff_t (*variable_offset)(void *) = need(objc, "ivar_getOffset");
+	const char *(*variable_type)(void *) = need(objc, "ivar_getTypeEncoding");
 	uint32_t (*main_display)(void) = need(graphics, "CGMainDisplayID");
 	void *(*display_mode)(uint32_t) = need(graphics, "CGDisplayCopyDisplayMode");
 	double (*refresh_rate)(void *) = need(graphics, "CGDisplayModeGetRefreshRate");
@@ -263,13 +313,25 @@ int main(void)
 	void *variable = instance_variable(backend, "_buffers");
 	if (!backing || !variable)
 		die("the window backend has no buffers");
-	Buffer *buffers = (Buffer *)((char *)backing + variable_offset(variable));
-	snprintf(detail, sizeof detail, "busy %d %d when idle", buffers[0].busy, buffers[1].busy);
-	res("releases-are-delivered", !(buffers[0].busy && buffers[1].busy), detail);
+	buffers = (Buffer *)((char *)backing + variable_offset(variable));
+	/* "[<count>{...}]" */
+	const char *type = variable_type(variable);
+	buffer_count = type && type[0] == '[' ? atoi(type + 1) : 0;
+	if (buffer_count < 2 || buffer_count > MOST_BUFFERS)
+		die("the buffers of the window backend are not an array this probe knows");
+	int busy = 0;
+	for (int i = 0; i < buffer_count; i++)
+		busy += buffers[i].busy != 0;
+	/* at most the one on screen */
+	snprintf(detail, sizeof detail, "%d of %d buffers busy when idle", busy, buffer_count);
+	res("releases-are-delivered", busy <= 1, detail);
 
-	/* both buffers kept by the compositor, as one that sends no release leaves them */
-	signed char second_busy = buffers[1].busy;
-	buffers[0].busy = buffers[1].busy = 1;
+	/* every buffer kept by the compositor, as one that sends no release leaves them */
+	signed char was_busy[MOST_BUFFERS];
+	for (int i = 0; i < buffer_count; i++) {
+		was_busy[i] = buffers[i].busy;
+		buffers[i].busy = 1;
+	}
 	signal(SIGALRM, still_waiting);
 	alarm(5);
 	start = now();
@@ -285,11 +347,16 @@ int main(void)
 	snprintf(detail, sizeof detail, "%d draws in 0.3 s", draws[0] - before);
 	res("held-while-no-buffer-is-free", draws[0] == before, detail);
 
-	/* the release of the first buffer, as the compositor would send it */
-	buffers[1].busy = second_busy;
-	SEND(void, void *)(backing, S("_bufferReleased:"), buffers[0].wl_buffer);
-	snprintf(detail, sizeof detail, "busy %d after the release", buffers[0].busy);
-	res("release-presents-the-held-frame", buffers[0].busy == 1, detail);
+	/* the release of the first buffer the window has, as the compositor would send it */
+	int one = 0;
+	while (one < buffer_count - 1 && !buffers[one].wl_buffer)
+		one++;
+	for (int i = 0; i < buffer_count; i++)
+		if (i != one)
+			buffers[i].busy = was_busy[i];
+	SEND(void, void *)(backing, S("_bufferReleased:"), buffers[one].wl_buffer);
+	snprintf(detail, sizeof detail, "busy %d after the release", buffers[one].busy);
+	res("release-presents-the-held-frame", buffers[one].busy == 1, detail);
 	pump(0.5);
 	snprintf(detail, sizeof detail, "%d draws after the release", draws[0] - before);
 	res("held-pass-runs-after-the-release", draws[0] > before, detail);
@@ -299,7 +366,6 @@ int main(void)
 	Rect own = { 100, 100, 160, 120 }, grown = { 100, 100, 400, 300 };
 	struct rlimit unlimited, small;
 	pump(0.5);
-	int32_t width_first = buffers[0].width, width_second = buffers[1].width;
 	SEND(void, Rect, signed char)(window[0], S("setFrame:display:"), grown, 0);
 	SEND(void *)(backing, S("cgContext"));
 	if (getrlimit(RLIMIT_FSIZE, &unlimited))
@@ -313,20 +379,57 @@ int main(void)
 	SEND(void)(backing, S("flushBuffer"));
 	setrlimit(RLIMIT_FSIZE, &unlimited);
 	signal(SIGXFSZ, SIG_DFL);
-	if (buffers[0].width == width_first && buffers[1].width == width_second) {
+	if (!of_width((int32_t)grown.w)) {
 		signed char awaiting = SEND(signed char)(backing, S("isAwaitingFrame"));
 		snprintf(detail, sizeof detail, "awaiting a frame %d after the flush that allocated nothing", awaiting);
 		res("failed-allocation-is-not-waited-for", !awaiting, detail);
 		before = draws[0];
 		mark(0);
 		pump(0.5);
-		snprintf(detail, sizeof detail, "%d draws, buffer widths %d %d, %d %d before", draws[0] - before,
-				buffers[0].width, buffers[1].width, width_first, width_second);
-		res("next-frame-after-failed-allocation", draws[0] > before
-				&& (buffers[0].width != width_first || buffers[1].width != width_second), detail);
+		snprintf(detail, sizeof detail, "%d draws, %d buffers of the new width", draws[0] - before,
+				of_width((int32_t)grown.w));
+		res("next-frame-after-failed-allocation", draws[0] > before && of_width((int32_t)grown.w), detail);
 	} else {
 		printf("FRAME-PACING failed-allocation-is-not-waited-for skipped (the file size limit did not stop it)\n");
 	}
+	SEND(void, Rect, signed char)(window[0], S("setFrame:display:"), own, 1);
+	pump(0.5);
+
+	/* a compositor may keep the buffers of the old size until it has a frame of the new one */
+	Rect other = { 100, 100, 208, 156 }, third = { 100, 100, 176, 136 };
+	two_of_width(backing, (int32_t)own.w);
+	struct kept kept = keep(0);
+	SEND(void, Rect, signed char)(window[0], S("setFrame:display:"), other, 0);
+	SEND(void *)(backing, S("cgContext"));
+	SEND(void)(backing, S("flushBuffer"));
+	int sent = 0;
+	for (int i = 0; i < buffer_count; i++)
+		sent += buffers[i].busy && buffers[i].width == (int32_t)other.w;
+	snprintf(detail, sizeof detail, "%d frames of the new width on their way", sent);
+	res("a-new-size-does-not-wait-for-the-buffers-of-the-old", sent > 0, detail);
+	give_back(kept);
+	SEND(void)(backing, S("flushBuffer"));
+	pump(0.5);
+	SEND(void, Rect, signed char)(window[0], S("setFrame:display:"), own, 1);
+	pump(0.5);
+
+	/* guard: two frames of one size on their way are the limit */
+	two_of_width(backing, (int32_t)own.w);
+	kept = keep(0);
+	SEND(void)(backing, S("flushBuffer"));
+	snprintf(detail, sizeof detail, "%d buffers of the present width", of_width((int32_t)own.w));
+	res("two-frames-of-one-size-are-the-limit", of_width((int32_t)own.w) == 2, detail);
+	/* the frame held just now is of the old size, and no release comes for it */
+	before = draws[0];
+	SEND(void, Rect, signed char)(window[0], S("setFrame:display:"), third, 0);
+	mark(0);
+	pump(0.5);
+	snprintf(detail, sizeof detail, "%d draws, %d buffers of the new width", draws[0] - before,
+			of_width((int32_t)third.w));
+	res("a-frame-held-for-the-old-size-does-not-hold-the-new", draws[0] > before && of_width((int32_t)third.w), detail);
+	give_back(kept);
+	SEND(void)(backing, S("flushBuffer"));
+	pump(0.5);
 	SEND(void, Rect, signed char)(window[0], S("setFrame:display:"), own, 1);
 	pump(0.5);
 

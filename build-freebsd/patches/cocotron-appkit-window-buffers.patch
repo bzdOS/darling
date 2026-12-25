@@ -1,0 +1,276 @@
+--- a/AppKit/Wayland.backend/WaylandWindow.h
++++ b/AppKit/Wayland.backend/WaylandWindow.h
+@@ -27,10 +27,10 @@
+  * for why GLX is not needed here: the O2Surface CPU buffer is already in
+  * the right pixel format to hand straight to a wl_buffer.
+  *
+- * Double buffering: two wl_shm-backed buffers are kept per window so a
+- * buffer the compositor is still reading (has not sent wl_buffer.release
+- * for) is never reused for the next frame — see _WaylandShmBuffer /
+- * -_acquireBackBuffer below.
++ * Buffering: at a size that stays, a window alternates between two
++ * wl_shm-backed buffers, and a buffer the compositor may still read (no
++ * wl_buffer.release yet) is never drawn into. A new size takes further ones
++ * while the old are held — see WaylandShmBuffer / _wayland_window_pick_buffer.
+  */
+ 
+ #import <CoreGraphics/CGWindow.h>
+@@ -44,8 +44,8 @@
+ @class WaylandDecoration;
+ /* END_WAYLAND_DECORATION_FORWARD */
+ 
+-/* One shm-backed presentation buffer. We keep NUM_WAYLAND_BUFFERS of these
+- * per window (see WaylandWindow.m) and rotate through them, tracking
++/* One shm-backed presentation buffer. A window has up to WAYLAND_WINDOW_BUFFER_COUNT
++ * of these (see WaylandWindow.m) and rotates through them, tracking
+  * `busy` via the wl_buffer release listener so we never write into a
+  * buffer the compositor might still be reading from.
+  */
+@@ -60,7 +60,8 @@
+     BOOL busy;          // YES from attach/commit until wl_buffer.release
+ } WaylandShmBuffer;
+ 
+-#define WAYLAND_WINDOW_BUFFER_COUNT 2
++/* Two for the frames of the present size, two for what the compositor still holds of the size before. */
++#define WAYLAND_WINDOW_BUFFER_COUNT 4
+ 
+ /* START_WAYLAND_SURFACE_STATE */
+ /* xdg-shell takes no buffer before the first configure, and an unmapped surface is back before it. */
+@@ -137,7 +138,7 @@
+     BOOL _mapped; // a buffer is attached
+ 
+     /* START_WAYLAND_BUFFER_RELEASE */
+-    BOOL _presentPending; // the last frame found both buffers held: the next release presents it
++    BOOL _presentPending; // the last frame found no buffer to take: the next release presents it
+     /* END_WAYLAND_BUFFER_RELEASE */
+ 
+     /* START_WAYLAND_CLOSE */
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -148,6 +148,41 @@
+ };
+ /* END_WAYLAND_BUFFER_RELEASE */
+ 
++/* START_WAYLAND_BUFFER_POOL */
++/* Frames of one size that are on their way at most: the one on screen and the next. */
++#define WAYLAND_FRAMES_IN_FLIGHT 2
++
++/* The buffer the next frame of width x height goes to, or -1 while it has to wait for a release. Buffers of another
++ * size that the compositor still holds do not count against the limit: it may keep them until it has a frame of the
++ * new size. */
++static int _wayland_window_pick_buffer(const WaylandShmBuffer *buffers, int32_t width, int32_t height) {
++    int spare = -1, inFlight = 0;
++
++    for (int i = 0; i < WAYLAND_WINDOW_BUFFER_COUNT; i++) {
++        const WaylandShmBuffer *buf = &buffers[i];
++        BOOL sized = buf->wlBuffer != NULL && buf->width == width && buf->height == height;
++
++        if (buf->busy)
++            inFlight += sized;
++        else if (sized)
++            return i; // nothing is allocated while the size stays
++        else if (spare < 0)
++            spare = i;
++    }
++    return inFlight < WAYLAND_FRAMES_IN_FLIGHT ? spare : -1;
++}
++
++static void _wayland_window_destroy_buffer(WaylandShmBuffer *buf) {
++    if (buf->wlBuffer != NULL)
++        wl_buffer_destroy(buf->wlBuffer);
++    if (buf->shmData != NULL && buf->shmData != MAP_FAILED)
++        munmap(buf->shmData, buf->poolSize);
++    if (buf->shmFd >= 0)
++        close(buf->shmFd);
++    *buf = (WaylandShmBuffer){.shmFd = -1};
++}
++/* END_WAYLAND_BUFFER_POOL */
++
+ // START_WAYLAND_FRAME_PACING
+ /* How long a frame is waited for. A compositor sends no done for a surface it does not repaint (hidden,
+  * minimized), and a window that waited for it would never draw again: there it draws once per this time. */
+@@ -582,24 +617,8 @@
+         _delegate = nil;
+     }
+ 
+-    for (int i = 0; i < WAYLAND_WINDOW_BUFFER_COUNT; i++) {
+-        WaylandShmBuffer *buf = &_buffers[i];
+-        if (buf->wlBuffer != NULL) {
+-            wl_buffer_destroy(buf->wlBuffer);
+-            buf->wlBuffer = NULL;
+-        }
+-        if (buf->shmData != NULL && buf->shmData != MAP_FAILED) {
+-            munmap(buf->shmData, buf->poolSize);
+-            buf->shmData = NULL;
+-        }
+-        if (buf->shmFd >= 0) {
+-            close(buf->shmFd);
+-            buf->shmFd = -1;
+-        }
+-        buf->poolSize = 0;
+-        buf->width = buf->height = buf->stride = 0;
+-        buf->busy = NO;
+-    }
++    for (int i = 0; i < WAYLAND_WINDOW_BUFFER_COUNT; i++)
++        _wayland_window_destroy_buffer(&_buffers[i]);
+ 
+     /* START_WAYLAND_DECORATION_DESTROY */
+     /* xdg_toplevel_decoration_v1 must be destroyed before its xdg_toplevel. */
+@@ -927,6 +946,14 @@
+             _context = nil;
+             [_delegate platformWindowDidInvalidateCGContext: self];
+         }
++        /* START_WAYLAND_HELD_FRAME_DROP */
++        // A frame held for a release was of the old size and is gone. The pass held for it draws the new one now: the
++        // compositor may keep the old buffers until it has that.
++        if (_presentPending) {
++            _presentPending = NO;
++            [self _scheduleFrameStep];
++        }
++        /* END_WAYLAND_HELD_FRAME_DROP */
+     }
+ }
+ 
+@@ -935,7 +962,7 @@
+ }
+ 
+ /* ==========================================================================
+- * Buffer (double-buffering) management
++ * Buffer management
+  * ========================================================================== */
+ 
+ - (BOOL) _resizeBuffer: (WaylandShmBuffer *) buf
+@@ -961,18 +988,7 @@
+     if (buf->wlBuffer != NULL && buf->width == width && buf->height == height)
+         return YES;
+ 
+-    if (buf->wlBuffer != NULL) {
+-        wl_buffer_destroy(buf->wlBuffer);
+-        buf->wlBuffer = NULL;
+-    }
+-    if (buf->shmData != NULL && buf->shmData != MAP_FAILED) {
+-        munmap(buf->shmData, buf->poolSize);
+-        buf->shmData = NULL;
+-    }
+-    if (buf->shmFd >= 0) {
+-        close(buf->shmFd);
+-        buf->shmFd = -1;
+-    }
++    _wayland_window_destroy_buffer(buf);
+ 
+     int32_t stride = width * 4; /* ARGB8888, tightly packed */
+     size_t poolSize = (size_t) stride * (size_t) height;
+@@ -1032,49 +1048,41 @@
+      * purpose: hand back a non-busy WaylandShmBuffer sized width x height,
+      *          resizing/allocating it if need be.
+      * input: width/height in pixels (the current O2Surface size)
+-     * output: pointer into _buffers[], or NULL when the compositor holds
+-     *         every buffer or the allocation failed
+-     * sideEffects: reads the socket without waiting; may reallocate a
+-     *              buffer's shm pool
++     * output: pointer into _buffers[], or NULL when there is none to take
++     *         (see _wayland_window_pick_buffer) or the allocation failed
++     * sideEffects: may read the socket without waiting, (re)allocate a
++     *              buffer's shm pool and drop free buffers of other sizes
+      */
+-    /* Prefer an already-correctly-sized, non-busy buffer so we don't
+-     * reallocate every single frame at a stable size. */
+-    for (int i = 0; i < WAYLAND_WINDOW_BUFFER_COUNT; i++) {
+-        WaylandShmBuffer *buf = &_buffers[i];
+-        if (!buf->busy && buf->wlBuffer != NULL && buf->width == width &&
+-            buf->height == height)
+-            return buf;
+-    }
+-
+-    /* Otherwise take any non-busy buffer and (re)size it. */
+-    for (int i = 0; i < WAYLAND_WINDOW_BUFFER_COUNT; i++) {
+-        WaylandShmBuffer *buf = &_buffers[i];
+-        if (!buf->busy)
+-            return [self _resizeBuffer: buf width: width height: height]
+-                           ? buf
+-                           : NULL;
+-    }
+-
++    int pick = _wayland_window_pick_buffer(_buffers, width, height);
+     /* START_WAYLAND_BUFFER_RELEASE */
+-    /* The compositor holds every buffer. The releases it has sent are taken in and none is waited for: it may
+-     * send none for a long time, and this is a thread the application runs on. */
+-    [_waylandDisplay takeBufferReleases];
+-    for (int i = 0; i < WAYLAND_WINDOW_BUFFER_COUNT; i++) {
+-        WaylandShmBuffer *buf = &_buffers[i];
+-        if (!buf->busy)
+-            return [self _resizeBuffer: buf width: width height: height]
+-                           ? buf
+-                           : NULL;
++    if (pick < 0) {
++        /* The releases the compositor has sent are taken in and none is waited for: it may send none for a long
++         * time, and this is a thread the application runs on. */
++        [_waylandDisplay takeBufferReleases];
++        pick = _wayland_window_pick_buffer(_buffers, width, height);
+     }
+-    return NULL;
+     /* END_WAYLAND_BUFFER_RELEASE */
++    if (pick < 0 || ![self _resizeBuffer: &_buffers[pick] width: width height: height])
++        return NULL;
++
++    /* a free buffer of another size has no release coming that would drop it */
++    for (int i = 0; i < WAYLAND_WINDOW_BUFFER_COUNT; i++)
++        if (!_buffers[i].busy && (_buffers[i].width != width || _buffers[i].height != height))
++            _wayland_window_destroy_buffer(&_buffers[i]);
++    return &_buffers[pick];
+ }
+ 
+ /* START_WAYLAND_BUFFER_RELEASE */
+ - (void) _bufferReleased: (struct wl_buffer *) wlBuffer {
+-    for (int i = 0; i < WAYLAND_WINDOW_BUFFER_COUNT; i++)
+-        if (_buffers[i].wlBuffer == wlBuffer)
+-            _buffers[i].busy = NO;
++    for (int i = 0; i < WAYLAND_WINDOW_BUFFER_COUNT; i++) {
++        WaylandShmBuffer *buf = &_buffers[i];
++        if (buf->wlBuffer != wlBuffer)
++            continue;
++        buf->busy = NO;
++        // one of another size goes at once: a window that draws nothing more would keep it
++        if (buf->width != (int32_t) _frame.size.width || buf->height != (int32_t) _frame.size.height)
++            _wayland_window_destroy_buffer(buf);
++    }
+     if (!_presentPending)
+         return;
+     [self _presentFrame];
+@@ -1095,8 +1103,8 @@
+      * output: none
+      * sideEffects: flushes pending Onyx2D draw ops; issues
+      *              wl_surface_attach/damage_buffer/commit + a flush, at
+-     *              once or, while the compositor holds every buffer, from
+-     *              the release of one
++     *              once or, while there is no buffer to take, from a
++     *              release
+      */
+     if (_context == nil) {
+         if (frameTraced())
+@@ -1130,11 +1138,10 @@
+                                                         height: height];
+     /* START_WAYLAND_BUFFER_RELEASE */
+     if (buf == NULL) {
+-        // only a release leads back here, and none is due while a buffer is free: after a failed
++        // only a release leads back here, and none is due while a buffer can be taken: after a failed
+         // allocation the frame is dropped and the next display pass tries again
+-        for (int i = 0; i < WAYLAND_WINDOW_BUFFER_COUNT; i++)
+-            if (!_buffers[i].busy)
+-                return;
++        if (_wayland_window_pick_buffer(_buffers, width, height) >= 0)
++            return;
+         _presentPending = YES; // -_bufferReleased: comes back here
+         if (frameTraced())
+             NSLog(@"FRAME-TRACE buffers-held window %p", self);
+@@ -1215,8 +1222,8 @@
+     [self _scheduleFrameStep];
+ }
+ 
+-// Whether the compositor still has to take the last frame. Past the limit it is not waited for, unless it also holds
+-// every buffer: then there is nowhere to put a new frame, and the release of one runs the pass.
++// Whether the compositor still has to take the last frame. Past the limit it is not waited for, unless a frame also
++// waits for a buffer: then there is nowhere to put a new one, and the release runs the pass.
+ - (BOOL) isAwaitingFrame {
+     return _presentPending ||
+            (_frameCallback != NULL &&

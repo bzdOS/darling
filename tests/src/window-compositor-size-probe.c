@@ -126,6 +126,15 @@ static int content_fits(void)
 	return same_size(rect_of(SEND(id)(window, S("contentView")), "frame"), room);
 }
 
+/* A change of full screen taken back before the compositor has answered it may bring the size of the change before
+ * that of the tile: the tile is waited for, at most for the given time, and then has to stay. */
+static void pump_to_size(int milliseconds, Rect size)
+{
+	for (int i = 0; i < milliseconds / 50 && !same_size(rect_of(window, "frame"), size); i++)
+		pump(50, 0);
+	pump(500, 0);
+}
+
 static id open_window(unsigned long style, double w, double h)
 {
 	Rect content = { 100, 100, w, h };
@@ -246,18 +255,20 @@ int main(void)
 	SEND(void, id)(window, S("toggleFullScreen:"), 0);
 	SEND(void, id)(window, S("toggleFullScreen:"), 0);
 	pump(3000, &did_exit);
-	pump(500, 0);
+	pump_to_size(3000, alone);
 	style = SEND(unsigned long)(window, S("styleMask"));
 	res("a-full-screen-taken-back-before-the-answer-ends-outside", will_enter == 1 && did_enter == 1 && will_exit == 1 &&
-	    did_exit == 1 && !(style & FULL_SCREEN) && same_size(at_exit, alone) &&
-	    same_size(rect_of(window, "frame"), alone), at_exit);
+	    did_exit == 1 && !(style & FULL_SCREEN) && same_size(rect_of(window, "frame"), alone) && content_fits(),
+	    rect_of(window, "frame"));
 
 	forget();
 	leave_when_filled = 1;
 	SEND(void, id)(window, S("toggleFullScreen:"), 0);
 	pump(3000, &did_exit);
+	pump_to_size(3000, alone);
+	style = SEND(unsigned long)(window, S("styleMask"));
 	res("a-change-asked-for-from-a-resize-ends-with-its-own-frame", did_enter == 1 && will_exit == 1 && did_exit == 1 &&
-	    same_size(at_exit, alone) && content_fits(), at_exit);
+	    !(style & FULL_SCREEN) && same_size(rect_of(window, "frame"), alone) && content_fits(), rect_of(window, "frame"));
 	leave_when_filled = 0;
 	pump(500, 0);
 

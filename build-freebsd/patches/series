@@ -1120,6 +1120,9 @@ cocotron cocotron-appkit-window-fullscreen.patch
 # table is that of macOS, moves and deletions of NSTextView stay inside the text, and the open and save panels answer
 # their completion handler. Checked by key-bindings-probe.
 cocotron cocotron-appkit-text-editing.patch
+# cocotron-appkit-window-buffers.patch: a window draws a new size while the compositor still holds the buffers of the old
+# one, instead of waiting for their release. Checked by frame-pacing-probe and window-compositor-size-probe.
+cocotron cocotron-appkit-window-buffers.patch
 # no-sigpipe.patch: SO_NOSIGPIPE, F_SETNOSIGPIPE and F_GETNOSIGPIPE reach the host socket
 xnu no-sigpipe.patch
 # corefoundation-number-compare.patch: a CF number equals the same number of another class from either side. Checked by constant-literals-probe.
