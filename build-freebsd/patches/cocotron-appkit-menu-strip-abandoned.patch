@@ -1,0 +1,78 @@
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -532,7 +532,7 @@
+     [_platformWindow setStyleMask: (mask & ~fullScreen) | platformFullScreen];
+     // The strip first: the limits are those of the frame, and the frame
+     // around the same content depends on the strip.
+-    [self _syncMenuViewForStyleMask];
++    [self _syncMenuViewForStyleMaskForFullScreenBit: ((oldMask ^ mask) & NSWindowStyleMaskFullScreen) != 0];
+     [self _updatePlatformWindowSizeLimits];
+ 
+     [_backgroundView resizeSubviewsWithOldSize: [_backgroundView frame].size];
+@@ -3227,11 +3227,16 @@
+ }
+ #endif
+ 
+-- (void) _resizeWithOldMenuViewSize: (NSSize) oldSize {
+-    /* The compositor owns the frame of a full screen window (also while the
+-     * full screen configure is still in force on the way out), so the strip
+-     * gives its place to the content instead of moving the frame. */
+-    if ((_styleMask & NSWindowStyleMaskFullScreen) || [_platformWindow isFrameImposed]) {
++- (void) _resizeWithOldMenuViewSize: (NSSize) oldSize
++                                    forFullScreenBit: (BOOL) fullScreenBitChanged {
++    /* A strip hidden or shown by the full screen bit itself never moves the
++     * frame: the bit may have changed before the compositor answered, and an
++     * unanswered change is taken back with no imposed frame at all. The
++     * content takes the strip's place instead. Only setMenu: and the modal
++     * show/hide outside full screen resize the frame. */
++    if (fullScreenBitChanged || (_styleMask & NSWindowStyleMaskFullScreen) || [_platformWindow isFrameImposed]) {
++        if (fullScreenBitChanged)
++            [_contentView setFrame: [self contentRectForFrameRect: [_backgroundView frame]]];
+         [_backgroundView resizeSubviewsWithOldSize: [_backgroundView bounds].size];
+         [_backgroundView setNeedsDisplay: YES];
+         return;
+@@ -3269,7 +3274,7 @@
+     [_backgroundView addSubview: _menuView];
+ }
+ 
+-- (void) _syncMenuViewForStyleMask {
++- (void) _syncMenuViewForStyleMaskForFullScreenBit: (BOOL) fullScreenBitChanged {
+     BOOL shouldShow = [self hasMainMenu] && !_menuViewHiddenForModal;
+     if (shouldShow) {
+         BOOL created = (_menuView == nil);
+@@ -3278,22 +3283,22 @@
+             [_menuView setHidden: YES];
+         if ([_menuView isHidden]) {
+             [_menuView setHidden: NO];
+-            [self _resizeWithOldMenuViewSize: NSZeroSize];
++            [self _resizeWithOldMenuViewSize: NSZeroSize forFullScreenBit: fullScreenBitChanged];
+         }
+     } else if (_menuView != nil && ![_menuView isHidden]) {
+         [_menuView setHidden: YES];
+-        [self _resizeWithOldMenuViewSize: [_menuView frame].size];
++        [self _resizeWithOldMenuViewSize: [_menuView frame].size forFullScreenBit: fullScreenBitChanged];
+     }
+ }
+ 
+ - (void) _hideMenuViewIfNeeded {
+     _menuViewHiddenForModal = YES;
+-    [self _syncMenuViewForStyleMask];
++    [self _syncMenuViewForStyleMaskForFullScreenBit: NO];
+ }
+ 
+ - (void) _showMenuViewIfNeeded {
+     _menuViewHiddenForModal = NO;
+-    [self _syncMenuViewForStyleMask];
++    [self _syncMenuViewForStyleMaskForFullScreenBit: NO];
+ }
+ 
+ - (void) setMenu: (NSMenu *) menu {
+@@ -3302,7 +3307,7 @@
+         if ([_menuView isHidden])
+             oldSize.height = 0;
+         [_menuView setMenu: menu];
+-        [self _resizeWithOldMenuViewSize: oldSize];
++        [self _resizeWithOldMenuViewSize: oldSize forFullScreenBit: NO];
+     }
+ 
+     [menu retain];

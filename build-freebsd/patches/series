@@ -1254,3 +1254,5 @@ cocotron cocotron-global-alpha.patch
 cocotron cocotron-picture-fraction.patch
 # cocotron-appkit-menu-strip-items.patch: the window menu strip redraws when its menu or items change, and gives its place to the content in full screen
 cocotron cocotron-appkit-menu-strip-items.patch
+# cocotron-appkit-menu-strip-abandoned.patch: a menu strip toggled by the full screen bit never moves the frame, including an unanswered change taken back
+cocotron cocotron-appkit-menu-strip-abandoned.patch

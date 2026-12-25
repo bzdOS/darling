@@ -69,6 +69,7 @@ static Rect rect_of(id object, const char *name)
 }
 
 static int same_size(Rect a, Rect b) { return a.w == b.w && a.h == b.h; }
+static int same_rect(Rect a, Rect b) { return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h; }
 
 static double seconds(void)
 {
@@ -231,8 +232,8 @@ int main(void)
 	forget();
 	SEND(void, id)(window, S("toggleFullScreen:"), 0);
 	pump(3000, &did_exit);
-	res("the-end-of-it-brings-the-size-back", will_exit == 1 && did_exit == 1 && same_size(at_exit, alone) &&
-	    same_size(rect_of(window, "frame"), alone) && content_fits(), rect_of(window, "frame"));
+	res("the-end-of-it-brings-the-size-back", will_exit == 1 && did_exit == 1 && same_rect(at_exit, alone) &&
+	    same_rect(rect_of(window, "frame"), alone) && content_fits(), rect_of(window, "frame"));
 
 	/* the compositor begins */
 	pump(300, 0);
@@ -258,7 +259,7 @@ int main(void)
 	pump_to_size(3000, alone);
 	style = SEND(unsigned long)(window, S("styleMask"));
 	res("a-full-screen-taken-back-before-the-answer-ends-outside", will_enter == 1 && did_enter == 1 && will_exit == 1 &&
-	    did_exit == 1 && !(style & FULL_SCREEN) && same_size(rect_of(window, "frame"), alone) && content_fits(),
+	    did_exit == 1 && !(style & FULL_SCREEN) && same_rect(rect_of(window, "frame"), alone) && content_fits(),
 	    rect_of(window, "frame"));
 
 	forget();
@@ -294,7 +295,7 @@ int main(void)
 	}
 	style = SEND(unsigned long)(window, S("styleMask"));
 	res("a-full-screen-never-answered-is-taken-back", will_enter == 1 && did_enter == 1 && will_exit == 1 &&
-	    did_exit == 1 && !(style & FULL_SCREEN) && same_size(rect_of(window, "frame"), alone), rect_of(window, "frame"));
+	    did_exit == 1 && !(style & FULL_SCREEN) && same_rect(rect_of(window, "frame"), alone), rect_of(window, "frame"));
 	if (style & FULL_SCREEN) {
 		SEND(void, id)(window, S("toggleFullScreen:"), 0);
 		pump(1500, 0);
