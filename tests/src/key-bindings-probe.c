@@ -615,18 +615,24 @@ static int freed(id app, const char *kind)
 {
 	void *pool = push_pool();
 	id gone = panel(kind);
+	unsigned long at_created = SEND(unsigned long)(gone, S("retainCount"));
 
 	SEND(id)(gone, S("retain"));
 	answers = 0;
 	SEND(void, void (^)(long))(gone, S("beginWithCompletionHandler:"), handler);
+	unsigned long at_shown = SEND(unsigned long)(gone, S("retainCount"));
 	SEND(void, id)(gone, S("cancel:"), 0);
+	unsigned long at_cancelled = SEND(unsigned long)(gone, S("retainCount"));
 	spin();
+	unsigned long at_loop = SEND(unsigned long)(gone, S("retainCount"));
 	int ok = answered("dismissed panel", 1, 0);
 	pop_pool(pool);
 
 	unsigned long held = SEND(unsigned long)(gone, S("retainCount"));
 	if (held != 2)
-		printf("KEY-BINDINGS the dismissed %s panel has %lu references, not ours and the list's\n", kind, held);
+		printf("KEY-BINDINGS the dismissed %s panel has %lu references, not ours and the list's:"
+		       " created %lu, shown %lu, cancelled %lu, after loop %lu, after pool %lu\n",
+		       kind, held, at_created, at_shown, at_cancelled, at_loop, held);
 	SEND(void)(gone, S("release"));
 	SEND(void)(app, S("_checkForReleasedWindows"));
 	return ok && held == 2 && !listed(app, gone);
@@ -648,8 +654,18 @@ static void panel_types_and_ends(void)
 
 	all = saves("key-bindings-probe-name", NULL, "txt", 0, "/tmp/key-bindings-probe-name.txt");
 	all &= saves("key-bindings-probe-name", "md", NULL, 1, "/tmp/key-bindings-probe-name.md");
-	all &= saves("key-bindings-probe.new", NULL, "txt", 0, fresh);
 	res("a-name-without-an-extension-gets-the-type", all);
+
+	/* only the required type is named: a name with another extension gets it too, unless other types are allowed */
+	all = saves("key-bindings-probe.new", NULL, "txt", 0, "/tmp/key-bindings-probe.new.txt");
+	all &= saves("key-bindings-probe.new", NULL, "txt", 1, fresh);
+	res("a-name-with-another-extension-gets-the-required-type", all);
+
+	/* an identifier of any root is told by its two dots; an extension has one at most */
+	all = saves("key-bindings-probe-name", "jp.co.example.kind", NULL, 0, bare);
+	all &= allows(any, "jp.co.example.kind");
+	all &= saves("key-bindings-probe-name", "tar.gz", NULL, 0, "/tmp/key-bindings-probe-name.tar.gz");
+	res("an-identifier-of-any-root-is-no-extension", all);
 
 	id host = new_window();
 	id sheet = panel("save");
@@ -670,6 +686,50 @@ static void panel_types_and_ends(void)
 	all = freed(app, "open");
 	all &= freed(app, "save");
 	res("a-dismissed-panel-is-freed", all);
+}
+
+static int shortcuts;
+static signed char take_shortcut(id self, SEL command, id chord) { shortcuts++; return 1; }
+static signed char take_focus(id self, SEL command) { return 1; }
+static void act(id self, SEL command, id sender) {}
+
+/* a window which is ordered out stays the key one: no shortcut and no action of a menu is for it */
+static void hidden_window(void)
+{
+	id app = SEND(id)(C("NSApplication"), S("sharedApplication"));
+	id taking = subclass("NSView", "ProbeShortcutView", "performKeyEquivalent:", (void *)take_shortcut, "c@:@");
+
+	((signed char (*)(id, SEL, void *, const char *))add_method)(taking, S("acceptsFirstResponder"),
+	    (void *)take_focus, "c@:");
+	((signed char (*)(id, SEL, void *, const char *))add_method)(taking, S("probeAct:"), (void *)act, "v@:@");
+
+	id host = new_window();
+	id taker = new_with_frame(taking);
+	SEND(void, id)(SEND(id)(host, S("contentView")), S("addSubview:"), taker);
+	SEND(signed char, id)(host, S("makeFirstResponder:"), taker);
+	spin();
+
+	/* Command-K as the window backend sends it with no window on screen: windowNumber 0 */
+	id chord = SEND(id, unsigned long, Point, unsigned long, double, long, id, id, id, signed char, unsigned short)(
+	    C("NSEvent"), S("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:"
+	    "charactersIgnoringModifiers:isARepeat:keyCode:"), 10 /* NSKeyDown */, (Point){ 0, 0 }, COMMAND, 0.0, 0,
+	    NULL, string("k"), string("k"), 0, 40);
+	/* the key window is set by hand: the case does not depend on where the compositor moves the keyboard */
+	SEND(void, id)(app, S("_setKeyWindow:"), host);
+	SEND(void, id)(app, S("sendEvent:"), chord);
+	int shown = shortcuts == 1 && SEND(id, SEL)(app, S("targetForAction:"), S("probeAct:")) == taker;
+	SEND(void, id)(host, S("orderOut:"), 0);
+	spin();
+	SEND(void, id)(app, S("_setKeyWindow:"), host);
+	SEND(void, id)(app, S("sendEvent:"), chord);
+	int silent = shortcuts == 1 && SEND(id, SEL)(app, S("targetForAction:"), S("probeAct:")) != taker;
+	if (!shown || !silent)
+		printf("KEY-BINDINGS hidden window: %d shortcuts, on screen %s, hidden %s\n", shortcuts,
+		    shown ? "ok" : "wrong", silent ? "ok" : "wrong");
+	res("a-hidden-window-answers-no-shortcut", shown && silent);
+	SEND(void)(host, S("close"));
+	SEND(void, id)(window, S("makeKeyAndOrderFront:"), 0);
+	spin();
 }
 
 static Range move_caret(id self, SEL command, id text, Range from, Range to)
@@ -768,6 +828,7 @@ int main(void)
 	escape();
 	panels();
 	panel_types_and_ends();
+	hidden_window();
 	moved_selections();
 
 	if (failed)

@@ -1123,6 +1123,8 @@ cocotron cocotron-appkit-text-editing.patch
 # cocotron-appkit-window-buffers.patch: a window draws a new size while the compositor still holds the buffers of the old
 # one, instead of waiting for their release. Checked by frame-pacing-probe and window-compositor-size-probe.
 cocotron cocotron-appkit-window-buffers.patch
+# cocotron-appkit-hidden-window-keyboard.patch: a window that leaves the screen lets go of the keys held on it, and what is typed then is for the application. Checked by key-repeat-probe and function-keys-probe.
+cocotron cocotron-appkit-hidden-window-keyboard.patch
 # no-sigpipe.patch: SO_NOSIGPIPE, F_SETNOSIGPIPE and F_GETNOSIGPIPE reach the host socket
 xnu no-sigpipe.patch
 # corefoundation-number-compare.patch: a CF number equals the same number of another class from either side. Checked by constant-literals-probe.
@@ -1143,6 +1145,8 @@ cocotron cocotron-appkit-selection-anchor.patch
 corefoundation corefoundation-boolean-number.patch
 # corefoundation-array-object-equality.patch: arrays made by NSArray compare their elements by isEqual:, also with arrays made by CF. Checked by constant-literals-probe.
 corefoundation corefoundation-array-object-equality.patch
+# cocotron-appkit-hidden-window-shortcuts.patch: a window off the screen answers no shortcut or menu action, and hiding it keeps held modifiers. Checked by key-bindings-probe and key-repeat-probe.
+cocotron cocotron-appkit-hidden-window-shortcuts.patch
 # cocotron-appkit-bitmap-red-first.patch: 32-bit bitmaps a program fills hold red first, also without alpha. Checked by pasteboard-probe.
 cocotron cocotron-appkit-bitmap-red-first.patch
 # cocotron-appkit-panel-type-names.patch: panels know identifiers by their two dots and append a lone required type. Checked by key-bindings-probe.

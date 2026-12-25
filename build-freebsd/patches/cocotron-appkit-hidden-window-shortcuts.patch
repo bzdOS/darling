@@ -1,0 +1,134 @@
+--- a/AppKit/NSApplication.m
++++ b/AppKit/NSApplication.m
+@@ -721,9 +721,12 @@
+         /* order is important here, views may want to handle the event before
+          * menu*/
+ 
+-        if ([[self keyWindow] performKeyEquivalent: event])
++        // a window off the screen answers no shortcut, though it may still be the key one
++        NSWindow *key = [self keyWindow], *main = [self mainWindow];
++
++        if ([key isVisible] && [key performKeyEquivalent: event])
+             return YES;
+-        if ([[self mainWindow] performKeyEquivalent: event])
++        if ([main isVisible] && [main performKeyEquivalent: event])
+             return YES;
+         if ([[self mainMenu] performKeyEquivalent: event])
+             return YES;
+@@ -878,12 +881,17 @@
+ 
+ - targetForAction: (SEL) action to: target from: sender {
+     if (target == nil) {
+-        target = [self _searchForAction: action window: [self keyWindow]];
+-        if (target)
+-            return target;
++        // no action is for a window off the screen, though it may still be the key or the main one
++        NSWindow *key = [self keyWindow], *main = [self mainWindow];
++
++        if ([key isVisible]) {
++            target = [self _searchForAction: action window: key];
++            if (target)
++                return target;
++        }
+ 
+-        if ([self mainWindow] != [self keyWindow]) {
+-            target = [self _searchForAction: action window: [self mainWindow]];
++        if (main != key && [main isVisible]) {
++            target = [self _searchForAction: action window: main];
+             if (target)
+                 return target;
+         }
+--- a/AppKit/Wayland.backend/WaylandDisplay.h
++++ b/AppKit/Wayland.backend/WaylandDisplay.h
+@@ -237,10 +237,13 @@
+ - (WaylandWindow *) windowForSurface: (struct wl_surface *) surface;
+ 
+ /* START_WAYLAND_KEYBOARD_LEFT_DECL */
+-/// purpose: end what the keyboard holds on a surface that is no longer on screen: its key repeat, its modifiers and
++/// purpose: end what the keyboard holds on a surface that is destroyed: its key repeat, its modifiers and
+ ///          a started compose sequence. A compositor may send its leave as late as the next map.
+ /// sideEffects: the focus itself stays the compositor's to move; does nothing for a surface without it
+ - (void) keyboardLeftSurface: (struct wl_surface *) surface;
++/* The window of the surface is off the screen: its key repeat and compose sequence end, held modifiers stay. What is
++ * typed goes on to the application, for its menus. */
++- (void) keyboardLostWindowOfSurface: (struct wl_surface *) surface;
+ /* END_WAYLAND_KEYBOARD_LEFT_DECL */
+ 
+ /* START_WAYLAND_GRAB_SEAT */
+--- a/AppKit/Wayland.backend/WaylandDisplay.m
++++ b/AppKit/Wayland.backend/WaylandDisplay.m
+@@ -917,6 +917,11 @@
+     if (surface != NULL && _keyboardFocusSurface == surface)
+         [_input waylandKeyboardFocusLost];
+ }
++
++- (void) keyboardLostWindowOfSurface: (struct wl_surface *) surface {
++    if (surface != NULL && _keyboardFocusSurface == surface)
++        [_input waylandKeyboardWindowLost];
++}
+ /* END_WAYLAND_KEYBOARD_LEFT */
+ 
+ - (WaylandWindow *) windowForSurface: (struct wl_surface *) surface {
+--- a/AppKit/Wayland.backend/WaylandInput.h
++++ b/AppKit/Wayland.backend/WaylandInput.h
+@@ -197,6 +197,8 @@
+ - (NSTimeInterval) keyRepeatInterval;
+ /* the keyboard left our surface, or is gone: nothing counts as held any more */
+ - (void) waylandKeyboardFocusLost;
++/* the window typed into left the screen, the keyboard did not: held modifiers stay held */
++- (void) waylandKeyboardWindowLost;
+ /* END_WAYLAND_KEY_REPEAT */
+ 
+ /* --- wl_pointer_listener bridge --- */
+--- a/AppKit/Wayland.backend/WaylandInput.m
++++ b/AppKit/Wayland.backend/WaylandInput.m
+@@ -406,11 +406,13 @@
+ }
+ 
+ - (void) _postFlagsChanged: (unsigned short) keyCode toWindow: (WaylandWindow *) target {
++    // like a key: the application hears of it, a hidden window does not
++    NSWindow *window = [target isOrderedOut] ? nil : [target delegate];
+     NSEvent *event = [NSEvent keyEventWithType: NSFlagsChanged
+                                        location: ([target isEqual: _lastMotionTarget]) ? _lastMotionPos : NSZeroPoint
+                                   modifierFlags: [self currentModifierFlags]
+                                       timestamp: _wayland_event_time()
+-                                   windowNumber: [[target delegate] windowNumber]
++                                   windowNumber: [window windowNumber]
+                                         context: nil
+                                      characters: @""
+                     charactersIgnoringModifiers: @""
+@@ -600,12 +602,18 @@
+     return _repeatRate > 0 ? 1.0 / _repeatRate : 100000.0;
+ }
+ 
+-/* A surface the keyboard has left gets no releases: nothing stays held and no sequence stays half typed. The protocol
+- * resets the modifiers and the layout too; wl_keyboard.modifiers follows the next enter. */
+-- (void) waylandKeyboardFocusLost {
++/* The window that was typed into is gone: nothing repeats and no sequence stays half typed. A held modifier stays held,
++ * its release still comes while the compositor has sent no leave. */
++- (void) waylandKeyboardWindowLost {
+     [self _stopKeyRepeat];
+     if (_composeState != NULL)
+         xkb_compose_state_reset(_composeState);
++}
++
++/* A surface the keyboard has left gets no releases: nothing stays held either. The protocol resets the modifiers and
++ * the layout too; wl_keyboard.modifiers follows the next enter. */
++- (void) waylandKeyboardFocusLost {
++    [self waylandKeyboardWindowLost];
+     if (_xkbState != NULL)
+         xkb_state_update_mask(_xkbState, 0, 0, 0, 0, 0, 0);
+     /* START_WAYLAND_MODIFIER_KEYS */
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -1334,8 +1334,8 @@
+     WaylandDisplay *display = _waylandDisplay;
+     struct wl_surface *surface = _surface;
+     wl_display_roundtrip([display waylandDisplay]);
+-    /* the keys typed before the unmap have come by now; no leave has to */
+-    [display keyboardLeftSurface: surface];
++    /* the keys typed before the unmap have come by now; no leave has to, and until one the keyboard is here */
++    [display keyboardLostWindowOfSurface: surface];
+     [display wakeEventLoop];
+     /* END_WAYLAND_RUNLOOP */
+ }

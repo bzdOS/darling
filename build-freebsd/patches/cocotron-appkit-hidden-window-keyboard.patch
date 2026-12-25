@@ -1,0 +1,80 @@
+--- a/AppKit/Wayland.backend/WaylandDisplay.h
++++ b/AppKit/Wayland.backend/WaylandDisplay.h
+@@ -236,6 +236,13 @@
+ /// sideEffects: none
+ - (WaylandWindow *) windowForSurface: (struct wl_surface *) surface;
+ 
++/* START_WAYLAND_KEYBOARD_LEFT_DECL */
++/// purpose: end what the keyboard holds on a surface that is no longer on screen: its key repeat, its modifiers and
++///          a started compose sequence. A compositor may send its leave as late as the next map.
++/// sideEffects: the focus itself stays the compositor's to move; does nothing for a surface without it
++- (void) keyboardLeftSurface: (struct wl_surface *) surface;
++/* END_WAYLAND_KEYBOARD_LEFT_DECL */
++
+ /* START_WAYLAND_GRAB_SEAT */
+ /// purpose: what xdg_toplevel.move and .resize are asked with: a compositor takes them only under a press that
+ ///          still holds the pointer.
+--- a/AppKit/Wayland.backend/WaylandDisplay.m
++++ b/AppKit/Wayland.backend/WaylandDisplay.m
+@@ -894,6 +894,7 @@
+             _resizeShape = 0;
+         }
+         /* END_WAYLAND_GRAB_FORGET */
++        [self keyboardLeftSurface: surface];
+         if (_keyboardFocusSurface == surface)
+             _keyboardFocusSurface = NULL;
+         /* START_WAYLAND_XDG_ACTIVATION */
+@@ -911,6 +912,13 @@
+     }
+ }
+ 
++/* START_WAYLAND_KEYBOARD_LEFT */
++- (void) keyboardLeftSurface: (struct wl_surface *) surface {
++    if (surface != NULL && _keyboardFocusSurface == surface)
++        [_input waylandKeyboardFocusLost];
++}
++/* END_WAYLAND_KEYBOARD_LEFT */
++
+ - (WaylandWindow *) windowForSurface: (struct wl_surface *) surface {
+     return [_windowsBySurface objectForKey: [NSValue valueWithPointer: surface]];
+ }
+--- a/AppKit/Wayland.backend/WaylandInput.m
++++ b/AppKit/Wayland.backend/WaylandInput.m
+@@ -453,7 +453,9 @@
+              type: (NSEventType) type
+          composed: (NSString *) composed
+         isARepeat: (BOOL) isARepeat {
+-    NSWindow *window = [target delegate]; // CGWindow.h:71
++    // a compositor may go on sending keys to a surface that was unmapped: they are for the application, as on macOS
++    // when no window is on screen, so its menus answer them and no hidden window is typed into
++    NSWindow *window = [target isOrderedOut] ? nil : [target delegate]; // CGWindow.h:71
+ 
+     // xkbcommon keycodes are evdev + 8 (see WaylandKeyCodes.h header
+     // comment and xkbcommon.h:150-161 for the citation). Every
+@@ -671,7 +673,7 @@
+     // one which never repeats leaves the repeat running
+     if (composed != nil && [composed length] == 0)
+         [self _stopKeyRepeat];
+-    else if (xkb_keymap_key_repeats(_xkbKeymap, xkbKeycode))
++    else if (![target isOrderedOut] && xkb_keymap_key_repeats(_xkbKeymap, xkbKeycode))
+         [self _startKeyRepeat: evdevKeyCode onSurface: surface window: target];
+     /* END_WAYLAND_KEY_REPEAT */
+ }
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -1328,11 +1328,14 @@
+ 
+     /* Configures sent before the compositor saw the unmap are void, and acking one is a protocol
+      * error: take them in now, while they are ignored. Events can tear the window down, so nothing
+-     * follows this. */
++     * of it is used after this. */
+     /* START_WAYLAND_RUNLOOP */
+     /* the display outlives the window, so it is taken before the events run */
+     WaylandDisplay *display = _waylandDisplay;
++    struct wl_surface *surface = _surface;
+     wl_display_roundtrip([display waylandDisplay]);
++    /* the keys typed before the unmap have come by now; no leave has to */
++    [display keyboardLeftSurface: surface];
+     [display wakeEventLoop];
+     /* END_WAYLAND_RUNLOOP */
+ }

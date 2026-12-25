@@ -335,8 +335,17 @@ int main(void)
 	from = count;
 	pump(0.7);
 	check("leaving-ends-the-repeat", downs_after(from) == 0, from);
-	check("leaving-drops-the-modifiers",
-		!(SEND(unsigned long)(C("NSEvent"), S("modifierFlags")) & (1UL << 17)), from);
+	/* no leave has come, so the keyboard is still on the surface: what is held down stays held */
+	check("hiding-keeps-a-held-modifier",
+		(SEND(unsigned long)(C("NSEvent"), S("modifierFlags")) & (1UL << 17)) != 0, from);
+	/* on macOS an application stays active without a window, and what is typed then is for its menus */
+	res("the-application-stays-active", SEND(signed char)(app, S("isActive")) != 0);
+	from = count;
+	key(KEY_E, 1);
+	pump(0.9);
+	key(KEY_E, 0);
+	pump(0.1);
+	check("a-key-does-not-repeat-with-no-window", downs_after(from) <= 1, from);
 	key(KEY_A, 0);
 	modifiers(0);
 	pump(0.2);

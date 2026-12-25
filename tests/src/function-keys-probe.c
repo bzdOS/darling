@@ -525,7 +525,8 @@ int main(void)
 	modifiers(SHIFT, 0);
 	await(from + 1);
 	SEND(void, id)(window, S("orderOut:"), 0);
-	res("leaving-drops-the-modifier", flags_become(0));
+	pump(0.5);
+	res("hiding-the-window-keeps-the-modifier", flags_now() == (SHIFT_FLAG | 0x0002));
 	if (!take_key_focus())
 		die("the window did not get the keyboard back");
 	int held = flags_become(SHIFT_FLAG | 0x0002);
