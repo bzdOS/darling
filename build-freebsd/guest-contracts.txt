@@ -168,3 +168,4 @@ silent-success-probe 60
 transparency-layer-probe 60
 pointer-functions-probe 60
 workspace-probe 60
+null-audio-probe 90
