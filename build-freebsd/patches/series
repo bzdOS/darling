@@ -1248,3 +1248,5 @@ foundation foundation-notification-center.patch
 # holds the caller for the whole time limit; NO_DATA and TRY_AGAIN keep the whole wait so a late IPv6 address
 # is not lost. Checked by resolver-threads-probe (half.test, nx6.test and slow6.test).
 Libinfo libinfo-resolver-aaaa-limit.patch
+# cocotron-global-alpha.patch: the alpha of the graphics state multiplies every paint, gray surfaces included
+cocotron cocotron-global-alpha.patch

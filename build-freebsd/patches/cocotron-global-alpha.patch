@@ -1,0 +1,188 @@
+diff --git a/AppKit/NSImageRep.m b/AppKit/NSImageRep.m
+index dd80124..8d366be 100644
+--- a/AppKit/NSImageRep.m
++++ b/AppKit/NSImageRep.m
+@@ -110,12 +110,11 @@ void NSImageDrawPicture(CGImageRef image, NSSize pictureSize, NSRect rect,
+     setHintedInterpolation(context, hints);
+     CGContextSetBlendMode(context, blendModeForOperation(operation));
+ 
+-    // a context without global alpha takes the fraction from a mask of one pixel
++    // The fraction is a clip coverage, not global state alpha: setting global
++    // alpha here would overwrite the context's own alpha instead of multiplying it
+     uint8_t coverage[1] = {MIN(MAX(0, fraction * 255), 255)};
+ 
+-    if (CGContextSupportsGlobalAlpha(context)) {
+-        CGContextSetAlpha(context, fraction);
+-    } else if (fraction != 1.0) {
++    if (fraction != 1.0) {
+         CGDataProviderRef provider =
+                 CGDataProviderCreateWithData(NULL, coverage, 1, NULL);
+         CGImageRef mask =
+diff --git a/Onyx2D/O2Context_builtin.m b/Onyx2D/O2Context_builtin.m
+index 1080697..f84da37 100644
+--- a/Onyx2D/O2Context_builtin.m
++++ b/Onyx2D/O2Context_builtin.m
+@@ -45,6 +45,12 @@ void O2DContextClipAndFillEdges(O2Context_builtin *self, int fillRuleMask);
+ 
+ @implementation O2Context_builtin
+ 
++/* START_GLOBAL_ALPHA_SUPPORT */
++- (BOOL) supportsGlobalAlpha {
++    return YES;
++}
++/* END_GLOBAL_ALPHA_SUPPORT */
++
+ // START_DEVICE_PIXELS
+ // where drawing goes now: the transparency layer on top, or the surface of the context
+ static O2Surface *targetSurface(O2Context_builtin *self) {
+@@ -1497,7 +1503,18 @@ void O2ContextSetupPaintAndBlendMode(O2Context_builtin *self, O2PaintRef paint,
+     self->_blend_argb8u_PRE = NULL;
+     self->_writeCoverage_argb8u_PRE = NULL;
+ 
+-    O2ContextSetPaint(self, paint);
++    /* START_PAINT_GLOBAL_ALPHA_SETUP */
++    // Global alpha belongs to the graphics state, not to the current color:
++    // apply it to the paint at draw time so later color changes keep it.
++    O2Float globalAlpha = O2GStateAlpha(O2ContextCurrentGState(self));
++    if (globalAlpha < 1.0f) {
++        O2PaintRef scaled = O2PaintWithGlobalAlpha(paint, globalAlpha);
++        O2ContextSetPaint(self, scaled);
++        O2PaintRelease(scaled);
++    } else {
++        O2ContextSetPaint(self, paint);
++    }
++    /* END_PAINT_GLOBAL_ALPHA_SETUP */
+ 
+     if (O2PaintIsOpaque(self->_paint) && (blendMode == kO2BlendModeNormal))
+         blendMode = kO2BlendModeCopy;
+diff --git a/Onyx2D/O2Image.m b/Onyx2D/O2Image.m
+index a14203b..e2fa26f 100644
+--- a/Onyx2D/O2Image.m
++++ b/Onyx2D/O2Image.m
+@@ -85,6 +85,9 @@ ONYX2D_STATIC BOOL initFunctionsForMonochrome(O2Image *self,
+             self->_read_a8u = O2ImageRead_G8_to_A8;
+             self->_read_argb8u = O2ImageRead_G8_to_argb8u;
+             return YES;
++        case 16:
++            self->_read_argb8u = O2ImageRead_GA88_to_argb8u;
++            return YES;
+         }
+         break;
+     }
+diff --git a/Onyx2D/O2Paint.m b/Onyx2D/O2Paint.m
+index a3c619c..6825e1c 100644
+--- a/Onyx2D/O2Paint.m
++++ b/Onyx2D/O2Paint.m
+@@ -47,3 +47,70 @@ void O2PaintRelease(O2PaintRef self) {
+ }
+ 
+ @end
++
++/* START_PAINT_GLOBAL_ALPHA */
++/* Global graphics-state alpha multiplies every premultiplied paint span, so a
++   later fill-color change cannot discard it and every surface format blends. */
++@interface O2Paint_globalAlpha : O2Paint {
++  @public
++    O2PaintRef _base;
++    O2Float _alpha;
++}
++@end
++
++static int globalAlpha_largb8u_PRE(O2Paint *selfX, int x, int y,
++                                  O2argb8u *span, int length)
++{
++    O2Paint_globalAlpha *self = (O2Paint_globalAlpha *) selfX;
++    int read = O2PaintReadSpan_argb8u_PRE(self->_base, x, y, span, length);
++    int count = (read < 0) ? -read : read;
++    int i;
++
++    for (i = 0; i < count; i++) {
++        span[i].r = O2ByteFromFloat(O2Float32FromByte(span[i].r) * self->_alpha);
++        span[i].g = O2ByteFromFloat(O2Float32FromByte(span[i].g) * self->_alpha);
++        span[i].b = O2ByteFromFloat(O2Float32FromByte(span[i].b) * self->_alpha);
++        span[i].a = O2ByteFromFloat(O2Float32FromByte(span[i].a) * self->_alpha);
++    }
++    return read;
++}
++
++static int globalAlpha_largb32f_PRE(O2Paint *selfX, int x, int y,
++                                    O2argb32f *span, int length)
++{
++    O2Paint_globalAlpha *self = (O2Paint_globalAlpha *) selfX;
++    int read = O2PaintReadSpan_largb32f_PRE(self->_base, x, y, span, length);
++    int count = (read < 0) ? -read : read;
++    int i;
++
++    for (i = 0; i < count; i++) {
++        span[i].r *= self->_alpha;
++        span[i].g *= self->_alpha;
++        span[i].b *= self->_alpha;
++        span[i].a *= self->_alpha;
++    }
++    return read;
++}
++
++O2PaintRef O2PaintWithGlobalAlpha(O2PaintRef paint, O2Float alpha)
++{
++    O2Paint_globalAlpha *self = [[O2Paint_globalAlpha alloc] init];
++
++    if (self != nil) {
++        O2PaintInitWithTransform(self, O2AffineTransformIdentity);
++        self->_base = O2PaintRetain(paint);
++        self->_alpha = alpha;
++        self->isOpaque = (alpha >= 1.0f) && O2PaintIsOpaque(paint);
++        self->_paint_largb8u_PRE = globalAlpha_largb8u_PRE;
++        self->_paint_largb32f_PRE = globalAlpha_largb32f_PRE;
++    }
++    return self;
++}
++
++@implementation O2Paint_globalAlpha
++- (void) dealloc {
++    O2PaintRelease(_base);
++    [super dealloc];
++}
++@end
++/* END_PAINT_GLOBAL_ALPHA */
+diff --git a/Onyx2D/O2Surface.m b/Onyx2D/O2Surface.m
+index 93d15e1..3cc0acf 100644
+--- a/Onyx2D/O2Surface.m
++++ b/Onyx2D/O2Surface.m
+@@ -190,7 +190,7 @@ static void O2SurfaceWrite_argb32f_to_GA88(O2Surface *self, int x, int y,
+     for (i = 0; i < length; i++) {
+         O2argb32f rgba = *span++;
+ 
+-        *scanline++ = O2ByteFromFloat(rgba.r);
++        *scanline++ = O2ByteFromFloat(lRGBtoL(rgba.r, rgba.g, rgba.b));
+         *scanline++ = O2ByteFromFloat(rgba.a);
+     }
+ }
+@@ -500,9 +500,14 @@ static size_t bitsPerPixelForParameters(size_t bitsPerComponent,
+         return 32;
+ 
+     case kO2ColorSpaceModelMonochrome:
+-        if ((bitmapInfo & kO2BitmapAlphaInfoMask) != kO2ImageAlphaNone)
++        switch (bitmapInfo & kO2BitmapAlphaInfoMask) {
++        case kO2ImageAlphaNone:
++            return 8;
++        case kO2ImageAlphaPremultipliedLast:
++            return 16;
++        default:
+             return 0;
+-        return 8;
++        }
+ 
+     default:
+         return 0;
+diff --git a/Onyx2D/include/Onyx2D/O2Paint.h b/Onyx2D/include/Onyx2D/O2Paint.h
+index 16dfbcb..2d4274e 100644
+--- a/Onyx2D/include/Onyx2D/O2Paint.h
++++ b/Onyx2D/include/Onyx2D/O2Paint.h
+@@ -53,6 +53,7 @@ O2PaintRef O2PaintInitWithTransform(O2PaintRef self,
+ 
+ O2PaintRef O2PaintRetain(O2PaintRef self);
+ void O2PaintRelease(O2PaintRef self);
++O2PaintRef O2PaintWithGlobalAlpha(O2PaintRef paint, O2Float alpha);
+ 
+ @end
+ 

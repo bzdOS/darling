@@ -20,6 +20,7 @@ typedef void *Ref;
 
 enum { PFIRST = 2, LITTLE32 = 0x2000 }; /* premultiplied first, 32-bit little-endian -> BGRA */
 enum { SKIPFIRST = 6 }; /* kCGImageAlphaNoneSkipFirst: no alpha, first component skipped */
+enum { PLAST = 1 };     /* kCGImageAlphaPremultipliedLast: alpha in the last byte */
 enum { W = 16, H = 16 };
 
 static Ref (*pCreate)(void *, size_t, size_t, size_t, size_t, Ref, unsigned);
@@ -471,13 +472,70 @@ static void caseGrayLayer(void)
                     fillPx++;
             }
 
-        if (!same)
-            printf("LAYER   gray-layer-matches-direct badpx=%d\n", badPx);
-        if (fillPx != 64)
-            printf("LAYER   gray-fill-not-blend fill=%d/64\n", fillPx);
+        printf("LAYER   gray-layer-values fill=%d/64 direct=%d layered=%d outside=%d badpx=%d\n",
+               fillPx, direct[my0 * W + 5], layered[my0 * W + 5], layered[0], badPx);
     }
 
     res("gray-layer-matches-direct", same && fillPx == 64 && dc && lc && gray);
+}
+
+/* (l) gray+alpha (two bytes per pixel, premultiplied) honors global alpha both
+   directly and through a transparency layer, with the same mid-gray blend. */
+static void caseGrayAlphaLayer(void)
+{
+    unsigned char direct[W * H * 2], layered[W * H * 2];
+    Ref dc = NULL, lc = NULL, gray = NULL;
+    int badPx = 0, fillPx = 0, same = 1, my0, my1, y, x, gi;
+
+    gray = pDeviceGray ? pDeviceGray() : NULL;
+    if (gray) {
+        memset(direct, 0, sizeof(direct));
+        memset(layered, 0, sizeof(layered));
+        dc = pCreate(direct, W, H, 8, W * 2, gray, PLAST);
+        lc = pCreate(layered, W, H, 8, W * 2, gray, PLAST);
+    }
+
+    if (dc && lc) {
+        whiteBg(dc);
+        pSetAlpha(dc, 0.5);
+        pSetRGB(dc, 1, 0, 0, 1);
+        pFill(dc, (R){3, 3, 8, 8});
+
+        whiteBg(lc);
+        pSetAlpha(lc, 0.5);
+        pBeginLayer(lc, NULL);
+        pSetRGB(lc, 1, 0, 0, 1);
+        pFill(lc, (R){3, 3, 8, 8});
+        pEndLayer(lc);
+    }
+
+    if (dc)
+        pRelease(dc);
+    if (lc)
+        pRelease(lc);
+
+    if (dc && lc) {
+        for (y = 0; y < W * H * 2; y++)
+            if (abs((int)direct[y] - (int)layered[y]) > 10) {
+                same = 0;
+                badPx++;
+            }
+
+        fillMemRows((R){3, 3, 8, 8}, &my0, &my1);
+        for (y = my0; y < my1; y++)
+            for (x = 3; x < 11; x++) {
+                gi = (y * W + x) * 2;
+                if (layered[gi] < 245 && layered[gi] >= 80 && layered[gi + 1] >= 245)
+                    fillPx++;
+            }
+
+        printf("LAYER   gray-alpha-values fill=%d/64 direct=%d/%d layered=%d/%d outside=%d/%d badpx=%d\n",
+               fillPx, direct[(my0 * W + 5) * 2], direct[(my0 * W + 5) * 2 + 1],
+               layered[(my0 * W + 5) * 2], layered[(my0 * W + 5) * 2 + 1],
+               layered[0], layered[1], badPx);
+    }
+
+    res("gray-alpha-layer-matches-direct", same && fillPx == 64 && dc && lc && gray);
 }
 
 int main(void)
@@ -525,6 +583,7 @@ int main(void)
     caseNullLayer();
     caseSkipFirst();
     caseGrayLayer();
+    caseGrayAlphaLayer();
 
     printf("%s transparency-layer fail=%d\n", bad ? "PROBE-FAIL" : "PROBE-OK", bad);
     fflush(stdout);

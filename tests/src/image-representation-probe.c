@@ -40,6 +40,7 @@ static void (*translate_ctm)(Ref, double, double);
 static void (*scale_ctm)(Ref, double, double);
 static void (*draw_image)(Ref, Rect, Ref);
 static void (*set_rgb)(Ref, double, double, double, double);
+static void (*set_alpha)(Ref, double);
 static void (*fill_rect)(Ref, Rect);
 static Affine (*device_transform)(Ref);
 static size_t (*image_width)(Ref);
@@ -99,6 +100,7 @@ static void load(void)
 	scale_ctm = need(cg, "CGContextScaleCTM");
 	draw_image = need(cg, "CGContextDrawImage");
 	set_rgb = need(cg, "CGContextSetRGBFillColor");
+	set_alpha = need(cg, "CGContextSetAlpha");
 	fill_rect = need(cg, "CGContextFillRect");
 	device_transform = need(cg, "CGContextGetUserSpaceToDeviceSpaceTransform");
 	image_width = need(cg, "CGImageGetWidth");
@@ -413,6 +415,31 @@ static void state_cases(void)
 }
 /* END_PROBE_STATE_STACK */
 
+/* START_PROBE_FRACTION_ALPHA */
+/* A picture's fraction multiplies the canvas global alpha instead of replacing
+   it: opaque red on a half-alpha canvas blends to 0.5 at fraction 1 and 0.25 at
+   fraction 0.5. */
+static void fraction_alpha_cases(id red)
+{
+	const unsigned char HALF_RED[4] = {255, 127, 127, 255};
+	const unsigned char QUARTER_RED[4] = {255, 191, 191, 255};
+	const unsigned char WHITE[4] = {255, 255, 255, 255};
+	Canvas c = canvas(16, 16);
+
+	set_rgb(c.context, 1, 1, 1, 1);
+	fill_rect(c.context, (Rect){0, 0, 16, 16});
+	set_alpha(c.context, 0.5);
+	draw_into(&c, 0, 1);
+	SEND(void, Rect, Rect, unsigned long, double)(red, S("drawInRect:fromRect:operation:fraction:"),
+	    (Rect){0, 0, 8, 16}, ZERO, SOURCE_OVER, 1.0);
+	SEND(void, Rect, Rect, unsigned long, double)(red, S("drawInRect:fromRect:operation:fraction:"),
+	    (Rect){8, 0, 8, 16}, ZERO, SOURCE_OVER, 0.5);
+	check("image-fraction-multiplies-global-alpha",
+	    at(&c, 4, 8, HALF_RED) && at(&c, 12, 8, QUARTER_RED) && at(&c, 4, 2, WHITE));
+	use(0);
+}
+/* END_PROBE_FRACTION_ALPHA */
+
 int main(void)
 {
 	load();
@@ -426,6 +453,7 @@ int main(void)
 	tiff_cases(two, image);
 	bitmap_cases(two);
 	state_cases();
+	fraction_alpha_cases(image_of(16, one, 0));
 
 	if (failed)
 		printf("PROBE-FAIL image-representation-probe: %d of %d cases failed\n", failed, total);
