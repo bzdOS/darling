@@ -1,0 +1,264 @@
+--- a/Onyx2D/include/Onyx2D/O2BitmapContext.h
++++ b/Onyx2D/include/Onyx2D/O2BitmapContext.h
+@@ -34,6 +34,8 @@
+ 
+ - initWithSurface: (O2Surface *) surface flipped: (BOOL) flipped;
+ 
++- initWithSize: (O2Size) size context: (O2Context *) otherX;
++
+ - (O2Surface *) surface;
+ 
+ O2ContextRef O2BitmapContextCreateWithData(
+--- a/Onyx2D/O2BitmapContext.m
++++ b/Onyx2D/O2BitmapContext.m
+@@ -25,6 +25,8 @@
+ #import <Onyx2D/O2Image.h>
+ #import <Onyx2D/O2Surface.h>
+ 
++#include <math.h>
++
+ @implementation O2BitmapContext
+ 
+ - initWithSurface: (O2Surface *) surface flipped: (BOOL) flipped {
+@@ -40,6 +42,58 @@
+     return self;
+ }
+ 
++/* START_LAYER_CONTEXT_COMPATIBLE_SIZE */
++// A transparency/CGLayer asks for a same-format backing store of its own. The
++// base context only implements the Win32 way; give the bitmap/builtin contexts
++// one: a fresh alpha-capable surface compatible with the calling context.
++- initWithSize: (O2Size) size context: (O2Context *) otherX {
++    O2Surface *parent = [otherX surface];
++
++    if (parent == nil || size.width <= 0.0 || size.height <= 0.0) {
++        [self release];
++        return nil;
++    }
++
++    size_t width = (size_t) ceil(size.width);
++    size_t height = (size_t) ceil(size.height);
++    O2ImageAlphaInfo parentAlpha = O2ImageGetAlphaInfo(parent);
++    O2ImageAlphaInfo layerAlpha = parentAlpha;
++
++    // A layer is composited back with alpha; an opaque/no-alpha source layout
++    // would clear to black and cover everything below. Move the no-alpha layouts
++    // to their premultiplied, same-byte-order counterparts so the layer keeps the
++    // parent format but always carries alpha.
++    if (parentAlpha == kO2ImageAlphaNoneSkipFirst)
++        layerAlpha = kO2ImageAlphaPremultipliedFirst;
++    else if (parentAlpha == kO2ImageAlphaNoneSkipLast)
++        layerAlpha = kO2ImageAlphaPremultipliedLast;
++    else if (parentAlpha == kO2ImageAlphaNone)
++        layerAlpha = kO2ImageAlphaPremultipliedLast;
++
++    O2BitmapInfo layerInfo =
++            (O2ImageGetBitmapInfo(parent) & ~kO2BitmapAlphaInfoMask) | layerAlpha;
++
++    O2Surface *surface = [[[self surfaceClass] alloc]
++               initWithBytes: NULL
++                       width: width
++                      height: height
++            bitsPerComponent: O2ImageGetBitsPerComponent(parent)
++                 bytesPerRow: 0
++                  colorSpace: O2ImageGetColorSpace(parent)
++                  bitmapInfo: layerInfo];
++
++    // A refused format or failed allocation leaves self uninitialized; release it.
++    if (surface == nil) {
++        [self release];
++        return nil;
++    }
++
++    [self initWithSurface: surface flipped: NO];
++    [surface release];
++    return self;
++}
++/* END_LAYER_CONTEXT_COMPATIBLE_SIZE */
++
+ - (Class) surfaceClass {
+     return [O2Surface class];
+ }
+--- a/Onyx2D/O2Layer.m
++++ b/Onyx2D/O2Layer.m
+@@ -25,6 +25,11 @@
+ @implementation O2Layer
+ 
+ O2Surface *O2LayerGetSurface(O2LayerRef self) {
++    /* START_LAYER_NULL_SURFACE_GETTER */
++    // Layer creation can fail and return NULL; a query on a NULL layer yields no surface.
++    if (self == NULL)
++        return nil;
++    /* END_LAYER_NULL_SURFACE_GETTER */
+     return [self->_context surface];
+ }
+ 
+@@ -36,6 +41,16 @@
+     if (self) {
+         self->_context = [context createCompatibleContextWithSize: size
+                                                            unused: unused];
++
++        /* START_LAYER_REQUIRES_CONTEXT */
++        // A layer without a context has no surface to draw into or composite;
++        // return no layer instead of an object whose messaging only yields nil.
++        if (self->_context == nil) {
++            [self release];
++            return nil;
++        }
++        /* END_LAYER_REQUIRES_CONTEXT */
++
+         self->_size = size;
+         self->_unused = [unused copy];
+         self->_surface = [context surface];
+@@ -53,10 +68,22 @@
+ }
+ 
+ O2Size O2LayerGetSize(O2LayerRef self) {
++    /* START_LAYER_NULL_SIZE_GETTER */
++    // A NULL layer has zero size; do not dereference the missing object.
++    if (self == NULL) {
++        O2Size zero = {0, 0};
++        return zero;
++    }
++    /* END_LAYER_NULL_SIZE_GETTER */
+     return self->_size;
+ }
+ 
+ O2ContextRef O2LayerGetContext(O2LayerRef self) {
++    /* START_LAYER_NULL_CONTEXT_GETTER */
++    // A NULL layer has no backing context.
++    if (self == NULL)
++        return NULL;
++    /* END_LAYER_NULL_CONTEXT_GETTER */
+     return self->_context;
+ }
+ 
+--- a/Onyx2D/O2Context_builtin.m
++++ b/Onyx2D/O2Context_builtin.m
+@@ -270,8 +270,15 @@
+ - (void) beginTransparencyLayerWithInfo: (NSDictionary *) unused {
+     O2LayerRef layer = O2LayerCreateWithContext(self, [self size], unused);
+ 
+-    [self->_layerStack addObject: layer];
+-    O2LayerRelease(layer);
++    /* START_LAYER_BEGIN_NIL_GUARD */
++    // A failed layer creation returns nil; never insert nil into the stack. The
++    // gstate is still saved so this begin stays paired with its end; with no layer
++    // the drawing targets the current surface directly.
++    if (layer != nil) {
++        [self->_layerStack addObject: layer];
++        O2LayerRelease(layer);
++    }
++    /* END_LAYER_BEGIN_NIL_GUARD */
+     O2ContextSaveGState(self);
+ 
+     /**
+@@ -288,32 +295,59 @@
+ }
+ 
+ - (void) endTransparencyLayer {
+-    O2LayerRef layer = O2LayerRetain([self->_layerStack lastObject]);
++    /* START_LAYER_END_PAIRED */
++    // A begin whose layer creation failed pushed nothing; its end still balances
++    // the saved gstate, but there is no layer to retain, pop or composite.
++    BOOL hasLayer = [self->_layerStack count] > 0;
++    O2LayerRef layer = hasLayer
++            ? O2LayerRetain([self->_layerStack lastObject])
++            : nil;
+ 
+     O2ContextRestoreGState(self);
+-    [self->_layerStack removeLastObject];
+ 
++    if (hasLayer)
++        [self->_layerStack removeLastObject];
++    /* END_LAYER_END_PAIRED */
++
+     O2Size size = [self size];
+ 
+-    if (O2ContextCurrentGState(self)->_shadowKernel) {
+-        O2Surface *shadow =
+-                [self createSurfaceWithWidth: O2ImageGetWidth(_surface)
+-                                      height: O2ImageGetHeight(_surface)];
++    if (layer != nil) {
++        /* START_LAYER_COMPOSITE_DEVICE_SPACE */
++        // The layer is a device-sized backing store already rendered through the
++        // view CTM. Composite it and its shadow in device space: the restored
++        // gstate supplies clip, alpha, blend and shadow, while its user/view CTM
++        // must not place the same device pixels a second time (shift/flip).
++        O2GState *gState = O2ContextCurrentGState(self);
++        O2AffineTransform savedDeviceTransform = gState->_deviceSpaceTransform;
++        gState->_deviceSpaceTransform = self->_userToDeviceTransform;
++        /* END_LAYER_COMPOSITE_DEVICE_SPACE */
++
++        if (gState->_shadowKernel) {
++            O2Surface *shadow =
++                    [self createSurfaceWithWidth: O2ImageGetWidth(_surface)
++                                          height: O2ImageGetHeight(_surface)];
+ 
+-        O2SurfaceGaussianBlur(shadow, O2LayerGetSurface(layer),
+-                              O2ContextCurrentGState(self)->_shadowKernel,
+-                              O2ContextCurrentGState(self)->_shadowColor);
+-        O2ContextDrawImage(
+-                self,
+-                O2RectMake(O2ContextCurrentGState(self)->_shadowOffset.width,
+-                           O2ContextCurrentGState(self)->_shadowOffset.height,
+-                           size.width, size.height),
+-                shadow);
+-    }
++            O2SurfaceGaussianBlur(shadow, O2LayerGetSurface(layer),
++                                  gState->_shadowKernel, gState->_shadowColor);
++            O2ContextDrawImage(
++                    self,
++                    O2RectMake(gState->_shadowOffset.width,
++                               gState->_shadowOffset.height,
++                               size.width, size.height),
++                    shadow);
+ 
+-    O2ContextDrawLayerInRect(self, O2RectMake(0, 0, size.width, size.height),
+-                             layer);
+-    O2LayerRelease(layer);
++            /* START_LAYER_SHADOW_RELEASE */
++            // createSurfaceWithWidth:height: returns an owning +1 surface; balance it.
++            [shadow release];
++            /* END_LAYER_SHADOW_RELEASE */
++        }
++
++        O2ContextDrawLayerInRect(self, O2RectMake(0, 0, size.width, size.height),
++                                 layer);
++
++        gState->_deviceSpaceTransform = savedDeviceTransform;
++        O2LayerRelease(layer);
++    }
+ }
+ 
+ void O2ContextDeviceClipReset_builtin(O2Context_builtin *self) {
+--- a/Onyx2D/O2Context.m
++++ b/Onyx2D/O2Context.m
+@@ -1303,8 +1303,12 @@
+ void O2ContextDrawLayerAtPoint(O2ContextRef self, O2Point point,
+                                O2LayerRef layer)
+ {
+-    if (self == nil)
++    /* START_LAYER_DRAW_AT_POINT_NULL */
++    // A NULL layer from a failed creation draws nothing: do not query its size
++    // or forward a nil surface to the rasterizer.
++    if (self == nil || layer == NULL)
+         return;
++    /* END_LAYER_DRAW_AT_POINT_NULL */
+ 
+     O2Size size = O2LayerGetSize(layer);
+     O2Rect rect = {point, size};
+@@ -1314,8 +1318,12 @@
+ 
+ void O2ContextDrawLayerInRect(O2ContextRef self, O2Rect rect, O2LayerRef layer)
+ {
+-    if (self == nil)
++    /* START_LAYER_DRAW_IN_RECT_NULL */
++    // The rect entry point is also reachable directly; a NULL layer is a no-op
++    // so drawLayer:/drawImage: never receive a nil image.
++    if (self == nil || layer == NULL)
+         return;
++    /* END_LAYER_DRAW_IN_RECT_NULL */
+ 
+     [self drawLayer: layer inRect: rect];
+ }

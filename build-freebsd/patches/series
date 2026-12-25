@@ -1196,6 +1196,8 @@ xnu xnu-dserver-rpc-call-without-traps.patch
 cocotron cocotron-onyx2d-bitmap-byte-order.patch
 # cocotron-appkit-sheet-key-window: a sheet can become the key window, so its fields take input
 cocotron cocotron-appkit-sheet-key-window.patch
+# cocotron-onyx2d-layer-context.patch: compatible layer context, nil-safe begin/end, device-space layer composite
+cocotron cocotron-onyx2d-layer-context.patch
 # panel-freed-foundation-acquire: a strong map or hash table takes one reference to an item, as many as it drops
 foundation panel-freed-foundation-acquire.patch
 # panel-freed-foundation-write: writing a hash table slot does not retain, the acquire that follows does
