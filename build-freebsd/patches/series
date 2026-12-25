@@ -1087,8 +1087,12 @@ xnu no-sigpipe.patch
 corefoundation corefoundation-number-compare.patch
 # foundation-number-compare.patch: an NSNumber equals the same number of another class from either side. Checked by constant-literals-probe.
 foundation foundation-number-compare.patch
+# corefoundation-array-equality.patch: arrays made by NSArray and by CFArrayCreate with the same objects are equal. Checked by constant-literals-probe.
+corefoundation corefoundation-array-equality.patch
 # corefoundation-boolean-number.patch: the CFNumber functions take a CFBoolean for the number it converts to. Checked by constant-literals-probe.
 corefoundation corefoundation-boolean-number.patch
+# corefoundation-array-object-equality.patch: arrays made by NSArray compare their elements by isEqual:, also with arrays made by CF. Checked by constant-literals-probe.
+corefoundation corefoundation-array-object-equality.patch
 # darlingserver-user-dirs.patch: the server reads user-dirs.dirs instead of running xdg-user-dir
 darlingserver darlingserver-user-dirs.patch
 # udp-options.patch: UDP options and cmsg types for QUIC

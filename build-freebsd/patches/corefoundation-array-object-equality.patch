@@ -1,0 +1,72 @@
+--- a/CFArray.c
++++ b/CFArray.c
+@@ -31,6 +31,8 @@
+ #include "CFInternal.h"
+ #include <string.h>
+ 
++CF_PRIVATE Boolean __NSArrayElementsAreEqual(const void *value1, const void *value2); // NSArray.m
++
+ const CFArrayCallBacks kCFTypeArrayCallBacks = {0, __CFTypeCollectionRetain, __CFTypeCollectionRelease, CFCopyDescription, CFEqual};
+ static const CFArrayCallBacks __kCFNullArrayCallBacks = {0, NULL, NULL, NULL, NULL};
+ 
+@@ -252,6 +254,14 @@
+ #define __CFArrayValidateRange(a,r,f)
+ #endif
+ 
++/* START_ARRAY_ELEMENT_EQUAL */
++/* CFEqual never holds two types equal, isEqual: holds a boolean equal to a number. Arrays made by NSArray compare their
++ * elements by the second; an array of either kind may be compared with one of the other, by the second again. */
++static Boolean __CFArrayComparesObjects(const CFArrayCallBacks *cb) {
++    return cb->equal == CFEqual || cb->equal == __NSArrayElementsAreEqual;
++}
++/* END_ARRAY_ELEMENT_EQUAL */
++
+ static Boolean __CFArrayEqual(CFTypeRef cf1, CFTypeRef cf2) {
+     CFArrayRef array1 = (CFArrayRef)cf1;
+     CFArrayRef array2 = (CFArrayRef)cf2;
+@@ -262,14 +272,18 @@
+     if (cnt != __CFArrayGetCount(array2)) return false;
+     cb1 = __CFArrayGetCallBacks(array1);
+     cb2 = __CFArrayGetCallBacks(array2);
+-    if (cb1->equal != cb2->equal) return false;
++    CFArrayEqualCallBack equal = cb1->equal;
++    if (equal != cb2->equal) {
++	if (!__CFArrayComparesObjects(cb1) || !__CFArrayComparesObjects(cb2)) return false;
++	equal = __NSArrayElementsAreEqual;
++    }
+     if (0 == cnt) return true;	/* after function comparison! */
+     for (idx = 0; idx < cnt; idx++) {
+ 	const void *val1 = __CFArrayGetBucketAtIndex(array1, idx)->_item;
+ 	const void *val2 = __CFArrayGetBucketAtIndex(array2, idx)->_item;
+ 	if (val1 != val2) {
+-	    if (NULL == cb1->equal) return false;
+-	    if (!INVOKE_CALLBACK2(cb1->equal, val1, val2)) return false;
++	    if (NULL == equal) return false;
++	    if (!INVOKE_CALLBACK2(equal, val1, val2)) return false;
+ 	}
+     }
+     return true;
+--- a/NSArray.m
++++ b/NSArray.m
+@@ -714,14 +714,18 @@
+ 
+ @end
+ 
++CF_PRIVATE Boolean __NSArrayElementsAreEqual(const void *value1, const void *value2)
++{
++    return value1 == value2 || [(id)value1 isEqual:(id)value2];
++}
++
+ static CFArrayCallBacks sNSCFArrayCallBacks = {
+     0,
+     &_NSCFRetain2,
+     &_NSCFRelease2,
+     &_NSCFCopyDescription,
+-    /* arrays are compared only if this is the same function in both: kCFTypeArrayCallBacks has CFEqual, which asks an
+-     * object isEqual: */
+-    &CFEqual
++    /* one function for every array: __CFArrayEqual knows it by its address */
++    &__NSArrayElementsAreEqual
+ };
+ 
+ static __NSPlaceholderArray *immutablePlaceholder = nil;

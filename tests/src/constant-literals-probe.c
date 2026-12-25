@@ -47,6 +47,7 @@ extern Ref CFCopyDescription(Ref);
 extern Ref CFGetAllocator(Ref);
 extern Ref kCFAllocatorSystemDefault;
 extern Ref kCFBooleanTrue;
+extern Ref kCFBooleanFalse;
 extern char kCFTypeDictionaryKeyCallBacks[], kCFTypeDictionaryValueCallBacks[], kCFTypeArrayCallBacks[];
 
 extern unsigned long CFNumberGetTypeID(void);
@@ -97,7 +98,9 @@ extern Ref CFPropertyListCreateWithData(Ref, Ref, unsigned long, Index *, Ref *)
 #define BINARY_PLIST 200
 #define SINT32 3
 #define SINT64 4
+#define FLOAT32 5
 #define FLOAT64 6
+#define CHAR_TYPE 7
 #define PAGE 4096
 #define MANY 40
 #define WGHT 0x77676874u /* 'wght' */
@@ -281,6 +284,56 @@ static void cross_numbers(void)
 	CFRelease(dict);
 }
 
+
+/* CFBoolean and CFNumber are two types of CF and one kind of NSNumber: isEqual:, compare: and the CFNumber functions
+ * take a boolean for the number it converts to, CFEqual does not */
+static void boolean_numbers(void)
+{
+	int zero = 0, one = 1, two = 2;
+	Ref plain_zero = CFNumberCreate(0, SINT32, &zero);
+	Ref plain_one = CFNumberCreate(0, SINT32, &one);
+	Ref plain_two = CFNumberCreate(0, SINT32, &two);
+	double nothing = __builtin_nan("");
+	Ref not_a_number = CFNumberCreate(0, FLOAT64, &nothing);
+
+	check("boolean-equal", YES_OF(kCFBooleanTrue, "isEqual:", plain_one) && YES_OF(plain_one, "isEqual:", kCFBooleanTrue) &&
+		YES_OF(kCFBooleanTrue, "isEqual:", &rom.one) && YES_OF(&rom.one, "isEqual:", kCFBooleanTrue) &&
+		!CFEqual(kCFBooleanTrue, plain_one) && !CFEqual(plain_one, kCFBooleanTrue) &&
+		CFHash(kCFBooleanTrue) == CFHash(plain_one));
+	check("boolean-compare", SEND1(long, kCFBooleanTrue, "compare:", plain_one) == 0 &&
+		SEND1(long, plain_one, "compare:", kCFBooleanTrue) == 0 &&
+		SEND1(long, kCFBooleanFalse, "compare:", plain_zero) == 0 &&
+		SEND1(long, plain_zero, "compare:", kCFBooleanFalse) == 0 &&
+		SEND1(long, kCFBooleanTrue, "compare:", plain_two) == -1 &&
+		SEND1(long, plain_two, "compare:", kCFBooleanTrue) == 1 &&
+		!YES_OF(kCFBooleanTrue, "isEqual:", plain_two) && !YES_OF(plain_two, "isEqual:", kCFBooleanTrue));
+	check("boolean-cf-compare", CFNumberCompare(kCFBooleanTrue, plain_one, 0) == 0 &&
+		CFNumberCompare(plain_one, kCFBooleanTrue, 0) == 0 && CFNumberCompare(kCFBooleanTrue, plain_two, 0) == -1 &&
+		CFNumberCompare(plain_two, kCFBooleanTrue, 0) == 1 &&
+		CFNumberCompare(kCFBooleanFalse, kCFBooleanTrue, 0) == -1 &&
+		CFNumberCompare(kCFBooleanTrue, &rom.one, 0) == 0 && CFNumberCompare(&rom.one, kCFBooleanTrue, 0) == 0);
+
+	int as_int = -1;
+	long long as_long = -1;
+	float as_float = -1;
+	double as_double = -1;
+	check("boolean-value", CFNumberGetType(kCFBooleanTrue) == CHAR_TYPE &&
+		CFNumberGetValue(kCFBooleanTrue, SINT32, &as_int) && as_int == 1 &&
+		CFNumberGetValue(kCFBooleanTrue, SINT64, &as_long) && as_long == 1 &&
+		CFNumberGetValue(kCFBooleanTrue, FLOAT32, &as_float) && as_float == 1 &&
+		CFNumberGetValue(kCFBooleanTrue, FLOAT64, &as_double) && as_double == 1 &&
+		CFNumberGetValue(kCFBooleanFalse, SINT32, &as_int) && as_int == 0);
+	check("boolean-is-no-nan", !YES_OF(kCFBooleanTrue, "isEqual:", not_a_number) &&
+		!YES_OF(not_a_number, "isEqual:", kCFBooleanTrue) &&
+		CFNumberCompare(kCFBooleanTrue, not_a_number, 0) == 1 &&
+		CFNumberCompare(not_a_number, kCFBooleanTrue, 0) == -1);
+
+	CFRelease(plain_zero);
+	CFRelease(plain_one);
+	CFRelease(plain_two);
+	CFRelease(not_a_number);
+}
+
 /* END_NUMBER_CASES */
 
 /* START_KEY_CASES */
@@ -393,6 +446,18 @@ static void arrays(void)
 	check("array-mutable-copy-cf", CFArrayGetCount(mutable) == 4 && CFArrayGetCount(a) == 3);
 	check("array-mutable-copy-objc", SEND(unsigned long, objc_mutable, "count") == 4);
 	check("array-mutable-copies-equal", CFEqual(objc_mutable, mutable) && CFEqual(mutable, objc_mutable));
+	/* arrays of NSArray compare their elements by isEqual:, also with an array CF has made; two arrays of CF keep
+	 * CFEqual, which holds no boolean equal to a number */
+	Ref counted_one = number_with("numberWithInt:", 1);
+	id yes = SEND1(id, objc_getClass("NSMutableArray"), "arrayWithObject:", kCFBooleanTrue);
+	id counted = SEND1(id, objc_getClass("NSMutableArray"), "arrayWithObject:", counted_one);
+	Ref cf_yes = CFArrayCreate(0, &kCFBooleanTrue, 1, kCFTypeArrayCallBacks);
+	Ref cf_counted = CFArrayCreate(0, &counted_one, 1, kCFTypeArrayCallBacks);
+	check("array-boolean-equals-one", YES_OF(yes, "isEqual:", counted) && YES_OF(counted, "isEqual:", yes) &&
+		CFEqual(yes, counted) && CFEqual(yes, cf_counted) && CFEqual(cf_counted, yes) &&
+		CFEqual(counted, cf_yes) && CFEqual(cf_yes, counted) && !CFEqual(cf_yes, cf_counted));
+	CFRelease(cf_yes);
+	CFRelease(cf_counted);
 	Ref text = CFCopyDescription(a);
 	check("array-description", text && CFGetTypeID(text) == CFStringGetTypeID() && SEND(id, a, "description") != (id)a &&
 		CFEqual(SEND(Ref, a, "description"), SEND(Ref, plain, "description")));
@@ -596,6 +661,7 @@ int main(void)
 	stand_ins();
 	numbers();
 	cross_numbers();
+	boolean_numbers();
 	number_keys();
 	number_key_set();
 	arrays();

@@ -1,0 +1,13 @@
+--- a/NSArray.m
++++ b/NSArray.m
+@@ -719,7 +719,9 @@
+     &_NSCFRetain2,
+     &_NSCFRelease2,
+     &_NSCFCopyDescription,
+-    &_NSCFEqual
++    /* arrays are compared only if this is the same function in both: kCFTypeArrayCallBacks has CFEqual, which asks an
++     * object isEqual: */
++    &CFEqual
+ };
+ 
+ static __NSPlaceholderArray *immutablePlaceholder = nil;
