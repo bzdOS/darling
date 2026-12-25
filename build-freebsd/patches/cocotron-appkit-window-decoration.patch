@@ -1,0 +1,449 @@
+--- /dev/null
++++ b/AppKit/Wayland.backend/WaylandDecoration.h
+@@ -0,0 +1,39 @@
++/*
++ * WaylandDecoration.h
++ *
++ * xdg-decoration protocol handling and maximize requests for a Wayland toplevel.
++ * A WaylandDecoration object owns the zxdg_toplevel_decoration_v1 of one
++ * xdg_toplevel: it requests server-side decoration for titled windows and
++ * client-side decoration otherwise, and records the mode the compositor
++ * configured. All protocol calls live here so WaylandDisplay and WaylandWindow
++ * only bind/destroy the manager and forward window state changes.
++ */
++
++#import <Foundation/NSObject.h>
++
++#include <wayland-client.h>
++#include <xdg-shell-client-protocol.h>
++#include <xdg-decoration-unstable-v1-client-protocol.h>
++
++@interface WaylandDecoration : NSObject {
++    struct zxdg_toplevel_decoration_v1 *_decoration;
++    uint32_t _configuredMode;   /* last mode from the compositor's configure event */
++    uint32_t _requestedMode;    /* last mode sent by set_mode, 0 before the first */
++    BOOL _hasConfiguredMode;
++}
++
+++ (struct zxdg_decoration_manager_v1 *) bindManagerFromRegistry: (struct wl_registry *) registry
++                                                          name: (uint32_t) name
++                                                       version: (uint32_t) version;
+++ (void) destroyManager: (struct zxdg_decoration_manager_v1 *) manager;
+++ (BOOL) setZoomed: (BOOL) value onToplevel: (struct xdg_toplevel *) toplevel;
++
++- (instancetype) initWithManager: (struct zxdg_decoration_manager_v1 *) manager
++                        toplevel: (struct xdg_toplevel *) toplevel
++                       styleMask: (NSUInteger) styleMask;
++- (void) setModeForStyleMask: (NSUInteger) styleMask;
++- (void) setConfiguredMode: (uint32_t) mode;
++- (BOOL) compositorDrawsDecoration;
++- (void) destroy;
++
++@end
+--- /dev/null
++++ b/AppKit/Wayland.backend/WaylandDecoration.m
+@@ -0,0 +1,117 @@
++/*
++ * WaylandDecoration.m
++ *
++ * xdg-decoration-unstable-v1 version 1 and xdg_toplevel maximize requests.
++ *
++ * Contract: get_toplevel_decoration is called right after xdg_surface_get_toplevel
++ * and before the first wl_surface_commit, and the decoration object is destroyed
++ * before xdg_toplevel_destroy. set_mode is sent once per distinct requested mode:
++ * the protocol forbids two successive identical requests and a configure loop.
++ * The configure listener only records the effective mode; AppKit is never called
++ * from a Wayland callback. Without a decoration manager the window has no
++ * server-side decoration. A removed manager global leaves existing objects
++ * usable (the protocol's manager destroy does not destroy created objects),
++ * and new windows simply see no manager.
++ */
++
++#import "WaylandDecoration.h"
++#import <AppKit/NSWindow.h>
++
++/* START_WAYLAND_DECORATION_CONFIGURE */
++static void _wayland_decoration_configure(void *data,
++                                          struct zxdg_toplevel_decoration_v1 *decoration,
++                                          uint32_t mode) {
++    (void) decoration;
++    /* Record only: the run loop delivers the change to AppKit (and acknowledges
++     * xdg_surface.configure) from outside this callback. */
++    [(WaylandDecoration *) data setConfiguredMode: mode];
++}
++
++static const struct zxdg_toplevel_decoration_v1_listener _wayland_decoration_listener = {
++    .configure = _wayland_decoration_configure,
++};
++/* END_WAYLAND_DECORATION_CONFIGURE */
++
++/* START_WAYLAND_DECORATION_MANAGER */
++@implementation WaylandDecoration
++
+++ (struct zxdg_decoration_manager_v1 *) bindManagerFromRegistry: (struct wl_registry *) registry
++                                                          name: (uint32_t) name
++                                                       version: (uint32_t) version {
++    if (registry == NULL || version < 1)
++        return NULL;
++    return (struct zxdg_decoration_manager_v1 *) wl_registry_bind(
++        registry, name, &zxdg_decoration_manager_v1_interface, 1);
++}
++
+++ (void) destroyManager: (struct zxdg_decoration_manager_v1 *) manager {
++    if (manager != NULL)
++        zxdg_decoration_manager_v1_destroy(manager);
++}
++/* END_WAYLAND_DECORATION_MANAGER */
++
++/* START_WAYLAND_DECORATION_ZOOM */
+++ (BOOL) setZoomed: (BOOL) value onToplevel: (struct xdg_toplevel *) toplevel {
++    if (toplevel == NULL)
++        return NO;
++    if (value)
++        xdg_toplevel_set_maximized(toplevel);
++    else
++        xdg_toplevel_unset_maximized(toplevel);
++    return YES;
++}
++/* END_WAYLAND_DECORATION_ZOOM */
++
++/* START_WAYLAND_DECORATION_MODE */
++- (instancetype) initWithManager: (struct zxdg_decoration_manager_v1 *) manager
++                        toplevel: (struct xdg_toplevel *) toplevel
++                       styleMask: (NSUInteger) styleMask {
++    self = [super init];
++    if (self == nil)
++        return nil;
++    if (manager != NULL && toplevel != NULL) {
++        _decoration = zxdg_decoration_manager_v1_get_toplevel_decoration(manager, toplevel);
++        if (_decoration != NULL) {
++            zxdg_toplevel_decoration_v1_add_listener(_decoration, &_wayland_decoration_listener, self);
++            [self setModeForStyleMask: styleMask];
++        }
++    }
++    return self;
++}
++
++- (void) setModeForStyleMask: (NSUInteger) styleMask {
++    if (_decoration == NULL)
++        return;
++    uint32_t mode = (styleMask & NSWindowStyleMaskTitled) ?
++        ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE :
++        ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE;
++    if (mode == _requestedMode)
++        return;
++    _requestedMode = mode;
++    zxdg_toplevel_decoration_v1_set_mode(_decoration, mode);
++}
++
++- (void) setConfiguredMode: (uint32_t) mode {
++    _configuredMode = mode;
++    _hasConfiguredMode = YES;
++}
++
++- (BOOL) compositorDrawsDecoration {
++    return _hasConfiguredMode &&
++        _configuredMode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE;
++}
++
++- (void) destroy {
++    if (_decoration != NULL) {
++        zxdg_toplevel_decoration_v1_destroy(_decoration);
++        _decoration = NULL;
++    }
++}
++
++- (void) dealloc {
++    [self destroy];
++    [super dealloc];
++}
++/* END_WAYLAND_DECORATION_MODE */
++
++@end
+--- a/AppKit/Wayland.backend/WaylandDisplay.h
++++ b/AppKit/Wayland.backend/WaylandDisplay.h
+@@ -63,6 +63,9 @@
+ struct wp_cursor_shape_device_v1;
+ struct xdg_activation_v1;
+ struct xdg_activation_token_v1;
++/* START_WAYLAND_DECORATION_MANAGER_DECL */
++struct zxdg_decoration_manager_v1;
++/* END_WAYLAND_DECORATION_MANAGER_DECL */
+ 
+ @interface WaylandDisplay : NSDisplay {
+     struct wl_display *_display;
+@@ -72,6 +75,9 @@
+     struct xdg_wm_base *_wmBase;
+     struct xdg_activation_v1 *_activation;
+     struct xdg_activation_token_v1 *_activationToken;
++    /* START_WAYLAND_DECORATION_MANAGER_IVAR */
++    struct zxdg_decoration_manager_v1 *_decorationManager; // NULL if the compositor has none
++    /* END_WAYLAND_DECORATION_MANAGER_IVAR */
+     struct wl_surface *_activationTarget;
+     uint32_t _lastInputSerial;
+ 
+@@ -201,6 +207,9 @@
+ /// output: struct xdg_wm_base* (never NULL once -init has succeeded)
+ /// sideEffects: none
+ - (struct xdg_wm_base *) wmBase;
++/* START_WAYLAND_DECORATION_MANAGER_ACCESSOR */
++- (struct zxdg_decoration_manager_v1 *) decorationManager;
++/* END_WAYLAND_DECORATION_MANAGER_ACCESSOR */
+ - (void) requestActivationForWindowSurface: (struct wl_surface *) targetSurface;
+ - (struct wl_surface *) keyboardFocusSurface;
+ 
+--- a/AppKit/Wayland.backend/WaylandDisplay.m
++++ b/AppKit/Wayland.backend/WaylandDisplay.m
+@@ -49,6 +49,7 @@
+ #import <stdlib.h>
+ #import <string.h>
+ #import <unistd.h>
++#import "WaylandDecoration.h"
+ 
+ /* evdev mouse button codes. Deliberately hand-copied rather than
+  * `#include <linux/input-event-codes.h>` — this tree targets FreeBSD,
+@@ -130,6 +131,14 @@
+         self->_activation = (struct xdg_activation_v1 *) wl_registry_bind(
+                 registry, name, &xdg_activation_v1_interface, 1);
+     }
++    /* START_WAYLAND_DECORATION_MANAGER_BIND */
++    else if (strcmp(interface, zxdg_decoration_manager_v1_interface.name) == 0 &&
++             self->_decorationManager == NULL) {
++        self->_decorationManager = [WaylandDecoration bindManagerFromRegistry: registry
++                                                                        name: name
++                                                                     version: version];
++    }
++    /* END_WAYLAND_DECORATION_MANAGER_BIND */
+     /* START_WAYLAND_PASTEBOARD_GLOBAL */
+     else if (strcmp(interface, wl_data_device_manager_interface.name) == 0 &&
+              self->_clipboard == nil) {
+@@ -739,6 +748,10 @@
+         xdg_activation_token_v1_destroy(_activationToken);
+     if (_activation != NULL)
+         xdg_activation_v1_destroy(_activation);
++    /* START_WAYLAND_DECORATION_MANAGER_DEALLOC */
++    [WaylandDecoration destroyManager: _decorationManager];
++    _decorationManager = NULL;
++    /* END_WAYLAND_DECORATION_MANAGER_DEALLOC */
+     _activationToken = NULL;
+     _activationTarget = NULL;
+     _activation = NULL;
+@@ -825,6 +838,12 @@
+     return _wmBase;
+ }
+ 
++/* START_WAYLAND_DECORATION_MANAGER_ACCESSOR */
++- (struct zxdg_decoration_manager_v1 *) decorationManager {
++    return _decorationManager;
++}
++/* END_WAYLAND_DECORATION_MANAGER_ACCESSOR */
++
+ - (void) setWindow: (WaylandWindow *) window forSurface: (struct wl_surface *) surface {
+     NSValue *key = [NSValue valueWithPointer: surface];
+     if (window != nil) {
+--- a/AppKit/Wayland.backend/WaylandWindow.h
++++ b/AppKit/Wayland.backend/WaylandWindow.h
+@@ -40,6 +40,9 @@
+ #include <xdg-shell-client-protocol.h>
+ 
+ @class WaylandDisplay, NSWindow, O2Context, O2Surface;
++/* START_WAYLAND_DECORATION_FORWARD */
++@class WaylandDecoration;
++/* END_WAYLAND_DECORATION_FORWARD */
+ 
+ /* One shm-backed presentation buffer. We keep NUM_WAYLAND_BUFFERS of these
+  * per window (see WaylandWindow.m) and rotate through them, tracking
+@@ -91,6 +94,9 @@
+     struct wl_surface *_surface;
+     struct xdg_surface *_xdgSurface;
+     struct xdg_toplevel *_xdgToplevel;
++/* START_WAYLAND_DECORATION_IVAR */
++    WaylandDecoration *_decoration; // owns the toplevel's xdg-decoration object
++/* END_WAYLAND_DECORATION_IVAR */
+ /* START_WAYLAND_SURFACE_STATE */
+     WaylandSurfaceState _surfaceState;
+     BOOL _orderedOut; // AppKit took the window off screen
+@@ -103,6 +109,7 @@
+     BOOL _minimized;           // what AppKit asked for, see -isMiniaturized
+     /* START_WAYLAND_WM_CAPABILITIES */
+     BOOL _cannotMinimize; // the compositor said it does not minimize
++    BOOL _cannotMaximize; // the compositor said it does not maximize
+     /* END_WAYLAND_WM_CAPABILITIES */
+ 
+     WaylandShmBuffer _buffers[WAYLAND_WINDOW_BUFFER_COUNT];
+@@ -177,4 +184,14 @@
+ - (BOOL) deliverConfigure;
+ /* END_WAYLAND_ASSIGNED_FRAME */
+ 
++/* START_WAYLAND_DECORATION_METHODS */
++- (BOOL) compositorDrawsDecoration;
++/* NO only when the compositor has listed its capabilities without maximize: the frame is then AppKit's. */
++- (BOOL) maximizes;
++/* Asks for the maximized state; its configure brings the frame. NO when there is nobody to ask. */
++- (BOOL) setZoomed: (BOOL) value;
++/* The state of the configure in force. */
++- (BOOL) isZoomed;
++/* END_WAYLAND_DECORATION_METHODS */
++
+ @end
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -41,6 +41,7 @@
+ #import <string.h>
+ #import <sys/mman.h>
+ #import <unistd.h>
++#import "WaylandDecoration.h"
+ 
+ // The frame trace switch is asked while drawing: the environment is read once.
+ DARLING_ENV_SWITCH_CACHED(frameTraced, "DARLING_FRAME_TRACE")
+@@ -118,6 +119,7 @@
+ /* END_WAYLAND_DEMINIATURIZE */
+ /* START_WAYLAND_WM_CAPABILITIES */
+ - (void) _setCompositorMinimizes: (BOOL) minimizes;
++- (void) _setCompositorMaximizes: (BOOL) maximizes;
+ /* END_WAYLAND_WM_CAPABILITIES */
+ - (BOOL) _resizeBuffer: (WaylandShmBuffer *) buf
+                   width: (int32_t) width
+@@ -235,13 +237,16 @@
+ static void _wayland_xdg_toplevel_wm_capabilities(void *data, struct xdg_toplevel *toplevel,
+                                                   struct wl_array *capabilities) {
+     (void) toplevel;
+-    BOOL minimizes = NO;
++    BOOL minimizes = NO, maximizes = NO;
+     const uint32_t *capability;
+     wl_array_for_each(capability, capabilities) {
+         if (*capability == XDG_TOPLEVEL_WM_CAPABILITIES_MINIMIZE)
+             minimizes = YES;
++        else if (*capability == XDG_TOPLEVEL_WM_CAPABILITIES_MAXIMIZE)
++            maximizes = YES;
+     }
+     [(WaylandWindow *) data _setCompositorMinimizes: minimizes];
++    [(WaylandWindow *) data _setCompositorMaximizes: maximizes];
+ }
+ /* END_WAYLAND_WM_CAPABILITIES */
+ 
+@@ -299,6 +304,12 @@
+ 
+     _xdgToplevel = xdg_surface_get_toplevel(_xdgSurface);
+     xdg_toplevel_add_listener(_xdgToplevel, &_wayland_xdg_toplevel_listener, self);
++    /* START_WAYLAND_DECORATION_CREATE */
++    /* Before the first commit: xdg-decoration rejects a buffer attached earlier. */
++    _decoration = [[WaylandDecoration alloc] initWithManager: [_waylandDisplay decorationManager]
++                                                    toplevel: _xdgToplevel
++                                                   styleMask: _styleMask];
++    /* END_WAYLAND_DECORATION_CREATE */
+ 
+     [_waylandDisplay setWindow: self forSurface: _surface];
+ 
+@@ -590,6 +601,12 @@
+         buf->busy = NO;
+     }
+ 
++    /* START_WAYLAND_DECORATION_DESTROY */
++    /* xdg_toplevel_decoration_v1 must be destroyed before its xdg_toplevel. */
++    [_decoration destroy];
++    [_decoration release];
++    _decoration = nil;
++    /* END_WAYLAND_DECORATION_DESTROY */
+     if (_xdgToplevel != NULL) {
+         xdg_toplevel_destroy(_xdgToplevel);
+         _xdgToplevel = NULL;
+@@ -633,6 +650,9 @@
+     /* START_WAYLAND_ASSIGNED_FRAME */
+     BOOL changesFullScreen = ((mask ^ _styleMask) & NSWindowStyleMaskFullScreen) != 0;
+     _styleMask = mask;
++    /* START_WAYLAND_DECORATION_MODE */
++    [_decoration setModeForStyleMask: mask];
++    /* END_WAYLAND_DECORATION_MODE */
+     [self _applySizeLimits];
+     /* a surface without a configure is told when it asks for one */
+     if (changesFullScreen && _xdgToplevel != NULL && _surfaceState != WaylandSurfaceUnconfigured) {
+@@ -642,6 +662,30 @@
+     /* END_WAYLAND_ASSIGNED_FRAME */
+ }
+ 
++/* START_WAYLAND_DECORATION_STATE */
++- (BOOL) compositorDrawsDecoration {
++    return [_decoration compositorDrawsDecoration];
++}
++
++- (BOOL) maximizes {
++    return !_cannotMaximize;
++}
++
++- (BOOL) setZoomed: (BOOL) value {
++    // the compositor ignores a request it has not listed: saying YES would leave the frame to nobody
++    if (_xdgToplevel == NULL || _cannotMaximize)
++        return NO;
++    if (![WaylandDecoration setZoomed: value onToplevel: _xdgToplevel])
++        return NO;
++    wl_display_flush([_waylandDisplay waylandDisplay]);
++    return YES;
++}
++
++- (BOOL) isZoomed {
++    return _configure.maximized;
++}
++/* END_WAYLAND_DECORATION_STATE */
++
+ /* START_WAYLAND_SIZE_LIMITS */
+ - (void) setMinSize: (CGSize) minSize maxSize: (CGSize) maxSize {
+     _minSize = minSize;
+@@ -1302,6 +1346,10 @@
+     if (_cannotMinimize)
+         [self compositorShowsWindow]; // one asked to miniaturize before this was known never left the screen
+ }
++
++- (void) _setCompositorMaximizes: (BOOL) maximizes {
++    _cannotMaximize = !maximizes;
++}
+ /* END_WAYLAND_WM_CAPABILITIES */
+ 
+ /* START_WAYLAND_CLOSE */
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -135,6 +135,15 @@
+ @end
+ // END_NSWINDOW_MINIATURIZE_NOTES
+ 
++// START_NSWINDOW_ZOOM_PLATFORM
++// answered by a backend whose window system maximizes
++@interface CGWindow (NSWindowZoom)
++- (BOOL) maximizes;
++- (BOOL) setZoomed: (BOOL) value;
++- (BOOL) isZoomed;
++@end
++// END_NSWINDOW_ZOOM_PLATFORM
++
+ @interface NSToolbar (NSToolbar_privateForWindow)
+ - (void) _setWindow: (NSWindow *) window;
+ - (NSView *) _view;
+@@ -1517,6 +1526,13 @@
+ }
+ 
+ - (BOOL) isZoomed {
++    // START_NSWINDOW_ZOOM_STATE
++    // a question creates no platform window; only a compositor that maximizes knows the answer
++    CGWindow *platform = _platformWindow;
++    if ([platform respondsToSelector: @selector(maximizes)] &&
++        [platform maximizes])
++        return [platform isZoomed];
++    // END_NSWINDOW_ZOOM_STATE
+     NSRect zoomedFrame = [self zoomedFrame];
+     return NSEqualRects(_frame, zoomedFrame);
+ }
+@@ -2883,6 +2899,14 @@
+ 
+     if (shouldZoom) {
+         _savedFrame = [self frame];
++        // START_NSWINDOW_ZOOM_COMPOSITOR
++        /* A compositor that maximizes sets the frame in its configure; setting one here would fight the size it
++         * assigns. Without a platform window, or on a compositor without maximize, the frame is set here. */
++        CGWindow *platform = _platformWindow;
++        if ([platform respondsToSelector: @selector(setZoomed:)] &&
++            [platform setZoomed: ![platform isZoomed]])
++            return;
++        // END_NSWINDOW_ZOOM_COMPOSITOR
+         [self setFrame: zoomedFrame display: YES];
+     }
+ }

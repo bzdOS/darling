@@ -60,3 +60,4 @@ s2c-nested-interrupt-probe manual declares PROBE-ENV and PROBE-EVIDENCE, which a
 
 spawn-special-port-probe duplicate spawn-port-actions-probe
 function-keys-probe script window-draw-probe.sh
+window-decoration-probe script window-draw-probe.sh

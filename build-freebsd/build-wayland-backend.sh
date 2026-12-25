@@ -50,7 +50,7 @@ for p in wayland-client wayland-protocols xkbcommon; do
 	pkg-config --exists "${p}" 2>/dev/null || missing="${missing} pkg:${p}"
 done
 # cursor-shape names the tablet tool interface, so the tablet protocol comes with it
-PROTOCOLS="stable/xdg-shell/xdg-shell stable/tablet/tablet-v2 staging/cursor-shape/cursor-shape-v1 staging/xdg-activation/xdg-activation-v1"
+PROTOCOLS="stable/xdg-shell/xdg-shell stable/tablet/tablet-v2 staging/cursor-shape/cursor-shape-v1 staging/xdg-activation/xdg-activation-v1 unstable/xdg-decoration/xdg-decoration-unstable-v1"
 WP="$(pkg-config --variable=pkgdatadir wayland-protocols 2>/dev/null || true)"
 PROTOCOL_XMLS=""
 for p in ${PROTOCOLS}; do

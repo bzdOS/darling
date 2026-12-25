@@ -1107,6 +1107,9 @@ libresolv libresolv-tcp-reply-time-limit.patch
 # cocotron-appkit-pasteboard-images.patch: NSImage writes TIFF and PNG and reads both; NSBitmapImageRep
 # advertises PNG alongside TIFF and answers colorAtX:y:. Checked by pasteboard-probe.
 cocotron cocotron-appkit-pasteboard-images.patch
+# cocotron-appkit-window-decoration.patch: the Wayland backend asks for server-side or client-side xdg-decoration
+# and asks a compositor that maximizes to do it for -zoom:. Checked by window-decoration-probe.
+cocotron cocotron-appkit-window-decoration.patch
 # no-sigpipe.patch: SO_NOSIGPIPE, F_SETNOSIGPIPE and F_GETNOSIGPIPE reach the host socket
 xnu no-sigpipe.patch
 # corefoundation-number-compare.patch: a CF number equals the same number of another class from either side. Checked by constant-literals-probe.
