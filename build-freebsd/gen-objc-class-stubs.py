@@ -3,11 +3,13 @@
 inventory (objc-class-inventory.py --write).
 
 One schema drives every stub: each inventory pair (class, expected image) becomes
-stub-frameworks/behaviors/<image>/<class>.m, a generated root class exporting
-_OBJC_CLASS_$_<class> and _OBJC_METACLASS_$_<class> (the MTLRenderPassDescriptor
-precedent). Images that are not tree stubs (real Foundation, AppKit, CoreFoundation,
-libobjc) are reported as residue, never faked: closing those pairs means real
-framework sources, and the inventory keeps them on record.
+stub-frameworks/behaviors/<image>/<class>.m, a generated NSObject subclass exporting
+_OBJC_CLASS_$_<class> and _OBJC_METACLASS_$_<class>; +alloc/+new answer nil. A
+subclass answers respondsToSelector:, +class and isSubclassOfClass: through libobjc
+instead of reaching the runtime's unrecognised-selector forward handler. Images
+that are not tree stubs (real Foundation, AppKit, CoreFoundation, libobjc) are
+reported as residue, never faked: closing those pairs means real framework sources,
+and the inventory keeps them on record.
 
   gen-objc-class-stubs.py --inventory FILE [--write]
   gen-objc-class-stubs.py --inventory FILE --check
@@ -40,21 +42,17 @@ TEMPLATE = """\
  * belongs in the generator's schema, not in this file.
  *
  * Contract: the image exports _OBJC_CLASS_$_%(cls)s and
- * _OBJC_METACLASS_$_%(cls)s as the class object and its metaclass; every method
- * below answers a minimal value, never touches ivars (the class has none). */
+ * _OBJC_METACLASS_$_%(cls)s as the class object and its metaclass; the class
+ * inherits NSObject so respondsToSelector: and the rest of the NSObject protocol
+ * answer normally, +alloc/+new answer nil so no instance of an absent class
+ * exists, and no method touches ivars (the class has none). */
+#include "../../root-class-methods.h"
 /* START_%(anchor)s */
-__attribute__((objc_root_class))
-@interface %(cls)s
+@interface %(cls)s : NSObject
 @end
 
 @implementation %(cls)s
-+ (id)alloc { return 0; }
-+ (id)allocWithZone:(void *)z { (void)z; return 0; }
-+ (id)new { return 0; }
-- (id)description { return self; }
-- (id)copyWithZone:(void *)zone { (void)zone; return self; }
-- (id)copy { return self; }
-- (id)class { return self; }
+STUB_NSOBJECT_ALLOC_NIL
 @end
 /* END_%(anchor)s */
 """

@@ -31,8 +31,6 @@ import sys
 KNOWN = {
     ("GlassFrameBackgroundView", "NSGlassEffectView"):
         "a macOS 26 class with no implementation in the tree; the guest reports an older system",
-    ("HDRCopierLayer", "CAMetalLayer"):
-        "the implementation in the tree needs the real CALayer and Metal, both are stand-ins here",
 }
 # END_KNOWN_SUPERCLASSES
 

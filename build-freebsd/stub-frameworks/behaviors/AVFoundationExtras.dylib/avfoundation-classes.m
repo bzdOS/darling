@@ -18,19 +18,13 @@
  * answers it. Both images that define AVCaptureDevice answer alike: a lookup by name may return either class. */
 extern void dispatch_async(void *queue, void (^block)(void));
 extern void *dispatch_get_global_queue(long identifier, unsigned long flags);
+#include "../../root-class-methods.h"
 /* START_AVFOUNDATIONEXTRAS_DYLIB_AVCAPTUREDEVICE */
-__attribute__((objc_root_class))
-@interface AVCaptureDevice
+@interface AVCaptureDevice : NSObject
 @end
 
 @implementation AVCaptureDevice
-+ (id)alloc { return 0; }
-+ (id)allocWithZone:(void *)z { (void)z; return 0; }
-+ (id)new { return 0; }
-- (id)description { return self; }
-- (id)copyWithZone:(void *)zone { (void)zone; return self; }
-- (id)copy { return self; }
-- (id)class { return self; }
+STUB_NSOBJECT_ALLOC_NIL
 + (long)authorizationStatusForMediaType:(id)mediaType { (void)mediaType; return 2; } /* AVAuthorizationStatusDenied */
 + (void)requestAccessForMediaType:(id)mediaType completionHandler:(void (^)(signed char))handler
 {
@@ -41,137 +35,74 @@ __attribute__((objc_root_class))
 @end
 /* END_AVFOUNDATIONEXTRAS_DYLIB_AVCAPTUREDEVICE */
 /* START_AVFOUNDATIONEXTRAS_DYLIB_AVCAPTUREDEVICEDISCOVERYSESSION */
-__attribute__((objc_root_class))
-@interface AVCaptureDeviceDiscoverySession
+@interface AVCaptureDeviceDiscoverySession : NSObject
 @end
 
 @implementation AVCaptureDeviceDiscoverySession
-+ (id)alloc { return 0; }
-+ (id)allocWithZone:(void *)z { (void)z; return 0; }
-+ (id)new { return 0; }
-- (id)description { return self; }
-- (id)copyWithZone:(void *)zone { (void)zone; return self; }
-- (id)copy { return self; }
-- (id)class { return self; }
+STUB_NSOBJECT_ALLOC_NIL
 @end
 /* END_AVFOUNDATIONEXTRAS_DYLIB_AVCAPTUREDEVICEDISCOVERYSESSION */
 /* START_AVFOUNDATIONEXTRAS_DYLIB_AVCAPTUREDEVICEINPUT */
-__attribute__((objc_root_class))
-@interface AVCaptureDeviceInput
+@interface AVCaptureDeviceInput : NSObject
 @end
 
 @implementation AVCaptureDeviceInput
-+ (id)alloc { return 0; }
-+ (id)allocWithZone:(void *)z { (void)z; return 0; }
-+ (id)new { return 0; }
-- (id)description { return self; }
-- (id)copyWithZone:(void *)zone { (void)zone; return self; }
-- (id)copy { return self; }
-- (id)class { return self; }
+STUB_NSOBJECT_ALLOC_NIL
 @end
 /* END_AVFOUNDATIONEXTRAS_DYLIB_AVCAPTUREDEVICEINPUT */
 /* START_AVFOUNDATIONEXTRAS_DYLIB_AVCAPTUREPHOTOOUTPUT */
-__attribute__((objc_root_class))
-@interface AVCapturePhotoOutput
+@interface AVCapturePhotoOutput : NSObject
 @end
 
 @implementation AVCapturePhotoOutput
-+ (id)alloc { return 0; }
-+ (id)allocWithZone:(void *)z { (void)z; return 0; }
-+ (id)new { return 0; }
-- (id)description { return self; }
-- (id)copyWithZone:(void *)zone { (void)zone; return self; }
-- (id)copy { return self; }
-- (id)class { return self; }
+STUB_NSOBJECT_ALLOC_NIL
 @end
 /* END_AVFOUNDATIONEXTRAS_DYLIB_AVCAPTUREPHOTOOUTPUT */
 /* START_AVFOUNDATIONEXTRAS_DYLIB_AVCAPTUREPHOTOSETTINGS */
-__attribute__((objc_root_class))
-@interface AVCapturePhotoSettings
+@interface AVCapturePhotoSettings : NSObject
 @end
 
 @implementation AVCapturePhotoSettings
-+ (id)alloc { return 0; }
-+ (id)allocWithZone:(void *)z { (void)z; return 0; }
-+ (id)new { return 0; }
-- (id)description { return self; }
-- (id)copyWithZone:(void *)zone { (void)zone; return self; }
-- (id)copy { return self; }
-- (id)class { return self; }
+STUB_NSOBJECT_ALLOC_NIL
 @end
 /* END_AVFOUNDATIONEXTRAS_DYLIB_AVCAPTUREPHOTOSETTINGS */
 /* START_AVFOUNDATIONEXTRAS_DYLIB_AVCAPTURESESSION */
-__attribute__((objc_root_class))
-@interface AVCaptureSession
+@interface AVCaptureSession : NSObject
 @end
 
 @implementation AVCaptureSession
-+ (id)alloc { return 0; }
-+ (id)allocWithZone:(void *)z { (void)z; return 0; }
-+ (id)new { return 0; }
-- (id)description { return self; }
-- (id)copyWithZone:(void *)zone { (void)zone; return self; }
-- (id)copy { return self; }
-- (id)class { return self; }
+STUB_NSOBJECT_ALLOC_NIL
 @end
 /* END_AVFOUNDATIONEXTRAS_DYLIB_AVCAPTURESESSION */
 /* START_AVFOUNDATIONEXTRAS_DYLIB_AVCAPTUREVIDEODATAOUTPUT */
-__attribute__((objc_root_class))
-@interface AVCaptureVideoDataOutput
+@interface AVCaptureVideoDataOutput : NSObject
 @end
 
 @implementation AVCaptureVideoDataOutput
-+ (id)alloc { return 0; }
-+ (id)allocWithZone:(void *)z { (void)z; return 0; }
-+ (id)new { return 0; }
-- (id)description { return self; }
-- (id)copyWithZone:(void *)zone { (void)zone; return self; }
-- (id)copy { return self; }
-- (id)class { return self; }
+STUB_NSOBJECT_ALLOC_NIL
 @end
 /* END_AVFOUNDATIONEXTRAS_DYLIB_AVCAPTUREVIDEODATAOUTPUT */
 /* START_AVFOUNDATIONEXTRAS_DYLIB_AVSAMPLEBUFFERAUDIORENDERER */
-__attribute__((objc_root_class))
-@interface AVSampleBufferAudioRenderer
+@interface AVSampleBufferAudioRenderer : NSObject
 @end
 
 @implementation AVSampleBufferAudioRenderer
-+ (id)alloc { return 0; }
-+ (id)allocWithZone:(void *)z { (void)z; return 0; }
-+ (id)new { return 0; }
-- (id)description { return self; }
-- (id)copyWithZone:(void *)zone { (void)zone; return self; }
-- (id)copy { return self; }
-- (id)class { return self; }
+STUB_NSOBJECT_ALLOC_NIL
 @end
 /* END_AVFOUNDATIONEXTRAS_DYLIB_AVSAMPLEBUFFERAUDIORENDERER */
 /* START_AVFOUNDATIONEXTRAS_DYLIB_AVSAMPLEBUFFERDISPLAYLAYER */
-__attribute__((objc_root_class))
-@interface AVSampleBufferDisplayLayer
+@interface AVSampleBufferDisplayLayer : NSObject
 @end
 
 @implementation AVSampleBufferDisplayLayer
-+ (id)alloc { return 0; }
-+ (id)allocWithZone:(void *)z { (void)z; return 0; }
-+ (id)new { return 0; }
-- (id)description { return self; }
-- (id)copyWithZone:(void *)zone { (void)zone; return self; }
-- (id)copy { return self; }
-- (id)class { return self; }
+STUB_NSOBJECT_ALLOC_NIL
 @end
 /* END_AVFOUNDATIONEXTRAS_DYLIB_AVSAMPLEBUFFERDISPLAYLAYER */
 /* START_AVFOUNDATIONEXTRAS_DYLIB_AVSAMPLEBUFFERRENDERSYNCHRONIZER */
-__attribute__((objc_root_class))
-@interface AVSampleBufferRenderSynchronizer
+@interface AVSampleBufferRenderSynchronizer : NSObject
 @end
 
 @implementation AVSampleBufferRenderSynchronizer
-+ (id)alloc { return 0; }
-+ (id)allocWithZone:(void *)z { (void)z; return 0; }
-+ (id)new { return 0; }
-- (id)description { return self; }
-- (id)copyWithZone:(void *)zone { (void)zone; return self; }
-- (id)copy { return self; }
-- (id)class { return self; }
+STUB_NSOBJECT_ALLOC_NIL
 @end
 /* END_AVFOUNDATIONEXTRAS_DYLIB_AVSAMPLEBUFFERRENDERSYNCHRONIZER */

@@ -6,20 +6,16 @@
  * belongs in the generator's schema, not in this file.
  *
  * Contract: the image exports _OBJC_CLASS_$_CAEDRMetadata and
- * _OBJC_METACLASS_$_CAEDRMetadata as the class object and its metaclass; every method
- * below answers a minimal value, never touches ivars (the class has none). */
+ * _OBJC_METACLASS_$_CAEDRMetadata as the class object and its metaclass; the class
+ * inherits NSObject so respondsToSelector: and the rest of the NSObject protocol
+ * answer normally, +alloc/+new answer nil so no instance of an absent class
+ * exists, and no method touches ivars (the class has none). */
+#include "../../root-class-methods.h"
 /* START_QUARTZCORE_CAEDRMETADATA */
-__attribute__((objc_root_class))
-@interface CAEDRMetadata
+@interface CAEDRMetadata : NSObject
 @end
 
 @implementation CAEDRMetadata
-+ (id)alloc { return 0; }
-+ (id)allocWithZone:(void *)z { (void)z; return 0; }
-+ (id)new { return 0; }
-- (id)description { return self; }
-- (id)copyWithZone:(void *)zone { (void)zone; return self; }
-- (id)copy { return self; }
-- (id)class { return self; }
+STUB_NSOBJECT_ALLOC_NIL
 @end
 /* END_QUARTZCORE_CAEDRMETADATA */

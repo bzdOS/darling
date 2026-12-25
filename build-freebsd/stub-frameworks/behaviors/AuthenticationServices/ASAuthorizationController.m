@@ -4,9 +4,9 @@
  * superclass. The generator's root stand-in answers nil to +alloc, so no subclass of it can be
  * instantiated. Nothing is authorized here: -performRequests does nothing and the delegate is not
  * called, which is what the same messages to nil did. */
+#include "../../root-class-methods.h"
 /* START_AUTHENTICATIONSERVICES_ASAUTHORIZATIONCONTROLLER */
-__attribute__((objc_root_class))
-@interface NSObject
+@interface NSObject (StubInit)
 - (id)init;
 @end
 

@@ -4,6 +4,7 @@ Shared by check-data-as-code.py (the build-time gate) and every generator that
 emits stub dylibs (gen-cg-supl.py, rebuild-stub-data.py, build-extras-objc-classes.py),
 so the gate and the generators cannot disagree about a name.
 """
+import os
 import re
 import sys
 
@@ -443,33 +444,27 @@ def is_stub_body(body):
 # END_STUB_RETURN_TYPES
 
 
-# Contract: classes_m emits the seven root-class methods every stub class gets; a class
-# named in EXTRAS additionally gets its ivars in the @interface and its own methods after
-# the seven, and its prelude (typedefs the header-free generated file cannot include).
-# Without an entry the output is byte-identical to the seven-method template.
+# Contract: classes_m emits root classes for the images the stub generators link without libobjc, where a class
+# cannot be bound to NSObject at load time. Every class gets the NSObject methods of stub-frameworks/root-class-methods.h;
+# a class named in EXTRAS also gets its prelude, its ivars in the @interface and its own methods after the shared ones.
 # START_CLASSES_M_EXTRAS
 def classes_m(classes):
     """Objective-C source: one real root class per name (valid isa, metaclass).
 
-    Root classes with their own methods: inheriting NSObject would add a load-time
-    bind to _OBJC_METACLASS_$_NSObject, which the guest refuses at image load.
-    +alloc/+new return nil, so the usual `[[X alloc] init...]` is a message to nil.
+    +alloc, +allocWithZone: and +new return nil, so the usual `[[X alloc] init...]` is a message to nil.
     """
-    out = []
+    header = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stub-frameworks", "root-class-methods.h")
+    with open(header) as f:
+        out = [f.read()]
     for c in classes:
         prelude, ivars, extra = EXTRAS.get(c, ("", "", ""))
-        if prelude:
-            out.append(prelude)
+        out.append(prelude)
         body = ("{\n" + ivars + "}") if ivars else ""
         out.append("__attribute__((objc_root_class))\n@interface %s%s\n@end\n"
                    "@implementation %s\n"
-                   "+ (id)alloc { return 0; }\n+ (id)allocWithZone:(void *)z { (void)z; return 0; }\n"
-                   "+ (id)new { return 0; }\n"
-                   "- (id)description { return self; }\n"
-                   "- (id)copyWithZone:(void *)zone { (void)zone; return self; }\n"
-                   "- (id)copy { return self; }\n"
-                   "- (id)class { return self; }\n"
+                   "STUB_ROOT_NSOBJECT_METHODS(%s) STUB_ROOT_NSOBJECT_RELEASE\n"
+                   "STUB_NSOBJECT_ALLOC_NIL\n"
                    "%s"
-                   "@end\n" % (c, body, c, extra))
+                   "@end\n" % (c, body, c, c, extra))
     return "".join(out)
 # END_CLASSES_M_EXTRAS

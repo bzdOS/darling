@@ -6,19 +6,13 @@
  * answers it. Both images that define AVCaptureDevice answer alike: a lookup by name may return either class. */
 extern void dispatch_async(void *queue, void (^block)(void));
 extern void *dispatch_get_global_queue(long identifier, unsigned long flags);
+#include "../../root-class-methods.h"
 /* START_AVFOUNDATION_AVCAPTUREDEVICE */
-__attribute__((objc_root_class))
-@interface AVCaptureDevice
+@interface AVCaptureDevice : NSObject
 @end
 
 @implementation AVCaptureDevice
-+ (id)alloc { return 0; }
-+ (id)allocWithZone:(void *)z { (void)z; return 0; }
-+ (id)new { return 0; }
-- (id)description { return self; }
-- (id)copyWithZone:(void *)zone { (void)zone; return self; }
-- (id)copy { return self; }
-- (id)class { return self; }
+STUB_NSOBJECT_ALLOC_NIL
 + (long)authorizationStatusForMediaType:(id)mediaType { (void)mediaType; return 2; } /* AVAuthorizationStatusDenied */
 + (void)requestAccessForMediaType:(id)mediaType completionHandler:(void (^)(signed char))handler
 {

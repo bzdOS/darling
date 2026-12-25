@@ -11,19 +11,13 @@
  * _OBJC_METACLASS_$_MTLRenderPassDescriptor as the class object and its
  * metaclass; every method below answers a minimal value, never touches
  * ivars (the class has none). */
+#include "../../root-class-methods.h"
 /* START_METAL_MTLRENDERPASSDESCRIPTOR */
-__attribute__((objc_root_class))
-@interface MTLRenderPassDescriptor
+@interface MTLRenderPassDescriptor : NSObject
 @end
 
 @implementation MTLRenderPassDescriptor
-+ (id)alloc { return 0; }
-+ (id)allocWithZone:(void *)z { (void)z; return 0; }
-+ (id)new { return 0; }
+STUB_NSOBJECT_ALLOC_NIL
 + (id)renderPassDescriptor { return 0; }
-- (id)description { return self; }
-- (id)copyWithZone:(void *)zone { (void)zone; return self; }
-- (id)copy { return self; }
-- (id)class { return self; }
 @end
 /* END_METAL_MTLRENDERPASSDESCRIPTOR */

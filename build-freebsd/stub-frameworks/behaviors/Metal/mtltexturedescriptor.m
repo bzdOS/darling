@@ -11,18 +11,12 @@
  * _OBJC_METACLASS_$_MTLTextureDescriptor as the class object and its
  * metaclass; every method below answers a minimal value, never touches
  * ivars (the class has none). */
+#include "../../root-class-methods.h"
 /* START_METAL_MTLTEXTUREDESCRIPTOR */
-__attribute__((objc_root_class))
-@interface MTLTextureDescriptor
+@interface MTLTextureDescriptor : NSObject
 @end
 
 @implementation MTLTextureDescriptor
-+ (id)alloc { return 0; }
-+ (id)allocWithZone:(void *)z { (void)z; return 0; }
-+ (id)new { return 0; }
-- (id)description { return self; }
-- (id)copyWithZone:(void *)zone { (void)zone; return self; }
-- (id)copy { return self; }
-- (id)class { return self; }
+STUB_NSOBJECT_ALLOC_NIL
 @end
 /* END_METAL_MTLTEXTUREDESCRIPTOR */
