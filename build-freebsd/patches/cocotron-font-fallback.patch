@@ -1,0 +1,439 @@
+--- a/Onyx2D/include/Onyx2D/O2Font.h
++++ b/Onyx2D/include/Onyx2D/O2Font.h
+@@ -40,7 +40,7 @@
+ #define O2FontLog(format, args...)
+ #endif
+ 
+-@class NSData;
++@class NSData, NSArray;
+ 
+ typedef enum {
+     O2FontPlatformTypeGDI,
+@@ -165,6 +165,17 @@
+ size_t O2FontGetVariationCoordinates(O2FontRef self, double *values, size_t capacity);
+ /* END_FONT_VARIATION */
+ 
++/* START_FONT_FALLBACK */
++/* The face to draw these UTF-16 characters with, owned: the font itself when it has glyphs for all of them, else an
++ * installed face near it in spacing, slant, weight and width that has them all, or at least one the font lacks; NULL
++ * when no installed face has any of those. Controls and default ignorables need no glyph. language, a BCP 47 tag or
++ * nil, tells apart faces that share their characters. */
++O2FontRef O2FontCreateForCharacters(O2FontRef font, const uint16_t *characters, size_t count, NSString *language);
++/* The faces the call above picks from, owned: in the order of preference for this font and language, each adding
++ * characters that the ones before it lack. A face is a dictionary of font descriptor attributes, its names. */
++NSArray *O2FontCopyCascadeList(O2FontRef font, NSString *language);
++/* END_FONT_FALLBACK */
++
+ uint16_t O2FontUnicodeForGlyphName(CFStringRef name);
+ 
+ @end
+--- a/Onyx2D/O2Font_freetype.m
++++ b/Onyx2D/O2Font_freetype.m
+@@ -7,6 +7,128 @@
+ #import FT_MULTIPLE_MASTERS_H
+ #include <pthread.h>
+ 
++/* START_FONT_FALLBACK_MATCH */
++/* Plain C over fontconfig: which installed face has the glyphs another one lacks. */
++
++/* not a control, not a default ignorable, not half of a surrogate pair */
++static int needsGlyph(uint32_t code) {
++    return !(code < 0x20 || (code >= 0x7F && code <= 0x9F) || code == 0xAD || code == 0x34F || code == 0x61C ||
++             (code >= 0x180B && code <= 0x180F) || (code >= 0x200B && code <= 0x200F) ||
++             (code >= 0x2028 && code <= 0x202E) || (code >= 0x2060 && code <= 0x206F) ||
++             (code >= 0xD800 && code <= 0xDFFF) || (code >= 0xFE00 && code <= 0xFE0F) || code == 0xFEFF ||
++             (code >= 0xE0000 && code <= 0xE0FFF));
++}
++
++/* the code point at *at of UTF-16 text; leaves *at on the last unit of it */
++static uint32_t codePointAt(const uint16_t *characters, size_t count, size_t *at) {
++    size_t i = *at;
++    uint32_t code = characters[i];
++
++    if (code >= 0xD800 && code <= 0xDBFF && i + 1 < count && characters[i + 1] >= 0xDC00 &&
++        characters[i + 1] <= 0xDFFF) {
++        code = 0x10000 + ((code - 0xD800) << 10) + (characters[i + 1] - 0xDC00);
++        *at = i + 1;
++    }
++    return code;
++}
++
++/* the tag fontconfig knows for a BCP 47 one: it tells Chinese apart by region, not by script */
++static void fontconfigLanguage(const char *tag, char *out, size_t size) {
++    size_t n = 0;
++
++    for (; tag != NULL && tag[n] != 0 && n + 1 < size; n++) {
++        out[n] = (tag[n] >= 'A' && tag[n] <= 'Z') ? tag[n] + 32 : (tag[n] == '_' ? '-' : tag[n]);
++    }
++    out[n] = 0;
++    if (strstr(out, "hans") != NULL) {
++        snprintf(out, size, "zh-cn");
++    } else if (strstr(out, "hant") != NULL) {
++        snprintf(out, size, (strstr(out, "-hk") != NULL || strstr(out, "-mo") != NULL) ? "zh-hk" : "zh-tw");
++    }
++}
++
++/* what a face should look like to stand in for one with these traits */
++static FcPattern *fallbackPattern(FcConfig *config, const O2FontTraits *traits, const char *language) {
++    static const int widths[9] = {FC_WIDTH_ULTRACONDENSED, FC_WIDTH_EXTRACONDENSED, FC_WIDTH_CONDENSED,
++                                  FC_WIDTH_SEMICONDENSED, FC_WIDTH_NORMAL,         FC_WIDTH_SEMIEXPANDED,
++                                  FC_WIDTH_EXPANDED,      FC_WIDTH_EXTRAEXPANDED,  FC_WIDTH_ULTRAEXPANDED};
++    FcPattern *pattern = FcPatternCreate();
++
++    FcPatternAddString(pattern, FC_FAMILY, (const FcChar8 *) (traits->monospaced ? "monospace" : "sans-serif"));
++    FcPatternAddInteger(pattern, FC_SPACING, traits->monospaced ? FC_MONO : FC_PROPORTIONAL);
++    FcPatternAddInteger(pattern, FC_SLANT, traits->italic ? FC_SLANT_ITALIC : FC_SLANT_ROMAN);
++    FcPatternAddInteger(pattern, FC_WEIGHT, FcWeightFromOpenType(traits->weight));
++    FcPatternAddInteger(pattern, FC_WIDTH, widths[traits->width >= 1 && traits->width <= 9 ? traits->width - 1 : 4]);
++    if (language != NULL && language[0] != 0) {
++        FcPatternAddString(pattern, FC_LANG, (const FcChar8 *) language);
++    }
++    FcConfigSubstitute(config, pattern, FcMatchPattern);
++    FcDefaultSubstitute(pattern);
++    return pattern;
++}
++
++/* the installed outline faces whose character map has all of these code points; all outline faces when there are none
++ * to ask for */
++static FcFontSet *facesWith(FcConfig *config, const uint32_t *codes, size_t count) {
++    static const char *const properties[] = {FC_FAMILY,  FC_STYLE, FC_FULLNAME, FC_POSTSCRIPT_NAME,
++                                             FC_SLANT,   FC_WEIGHT, FC_WIDTH,   FC_SPACING,
++                                             FC_LANG,    FC_CHARSET, FC_FILE,   FC_INDEX};
++    FcPattern *wanted = FcPatternCreate();
++    FcObjectSet *objects = FcObjectSetCreate();
++
++    if (count > 0) {
++        FcCharSet *set = FcCharSetCreate();
++        for (size_t i = 0; i < count; i++) {
++            FcCharSetAddChar(set, codes[i]);
++        }
++        FcPatternAddCharSet(wanted, FC_CHARSET, set);
++        FcCharSetDestroy(set);
++    }
++    FcPatternAddBool(wanted, FC_SCALABLE, FcTrue);
++    for (size_t i = 0; i < sizeof(properties) / sizeof(properties[0]); i++) {
++        FcObjectSetAdd(objects, properties[i]);
++    }
++    FcFontSet *faces = FcFontList(config, wanted, objects);
++    FcObjectSetDestroy(objects);
++    FcPatternDestroy(wanted);
++    return faces;
++}
++
++/* Of the faces that have all the code points, the one fontconfig ranks first for these traits and this language:
++ * answers 0 with its file and face index, -1 when there is none. */
++static int fallbackFind(FcConfig *config, const O2FontTraits *traits, const char *language, const uint32_t *codes,
++                        size_t count, char *file, size_t size, int *index) {
++    FcFontSet *faces = facesWith(config, codes, count);
++    int found = -1;
++
++    if (faces != NULL && faces->nfont > 0) {
++        FcPattern *pattern = fallbackPattern(config, traits, language);
++        FcResult result;
++        FcPattern *best = FcFontSetMatch(config, &faces, 1, pattern, &result);
++        FcChar8 *path = NULL;
++
++        if (best != NULL && FcPatternGetString(best, FC_FILE, 0, &path) == FcResultMatch &&
++            strlen((const char *) path) < size) {
++            strcpy(file, (const char *) path);
++            if (FcPatternGetInteger(best, FC_INDEX, 0, index) != FcResultMatch) {
++                *index = 0;
++            } else if (*index < 0) {
++                *index &= 0xFFFF;
++            }
++            found = 0;
++        }
++        if (best != NULL) {
++            FcPatternDestroy(best);
++        }
++        FcPatternDestroy(pattern);
++    }
++    if (faces != NULL) {
++        FcFontSetDestroy(faces);
++    }
++    return found;
++}
++/* END_FONT_FALLBACK_MATCH */
++
+ @implementation O2Font_freetype
+ 
+ /* START_FONT_LOCK */
+@@ -384,21 +506,59 @@
+         return nil;
+     }
+ 
++    FT_Face face = [self openFile: filename index: faceIndex];
++    return (face != NULL) ? [self initWithFace: face] : nil;
++}
++
++/* the face of a file, kept for another face of the same font; releases self when the file has none */
++- (FT_Face) openFile: (NSString *) filename index: (long) faceIndex {
+     FT_Face face;
+     FT_Error error = FT_New_Face(O2FontSharedFreeTypeLibrary(),
+                                  [filename fileSystemRepresentation], faceIndex, &face);
+ 
+     if (error != 0) {
+-        NSLog(@"FT_New_Face() = %d", error);
++        NSLog(@"FT_New_Face(%@) = %d", filename, error);
+         [self release];
+-        return nil;
++        return NULL;
+     }
+ 
+     _faceFile = [filename copy];
+     _faceIndex = faceIndex;
+-    return [self initWithFace: face];
++    return face;
+ }
+ 
++/* START_FONT_FILE_FACE */
++/* the face at this place of a file, named as it names itself */
++- (instancetype) initWithFontFile: (NSString *) filename faceIndex: (long) faceIndex {
++    self = [super initWithFontName: nil];
++    if (self == nil) {
++        return nil;
++    }
++    _face = NULL;
++    _macRomanEncoding = nil;
++    _macExpertEncoding = nil;
++    _winAnsiEncoding = nil;
++    _coveredCharSet = nil;
++    _advances = NULL;
++    _MacRomanEncoding = NULL;
++    _provider = nil;
++    _faceFile = nil;
++    _faceIndex = 0;
++
++    FT_Face face = [self openFile: filename index: faceIndex];
++    if (face == NULL) {
++        return nil;
++    }
++    self = [self initWithFace: face];
++    const char *postscript = FT_Get_Postscript_Name(face);
++    if (postscript == NULL) {
++        postscript = (face->family_name != NULL) ? face->family_name : "Unknown";
++    }
++    _name = [[NSString alloc] initWithUTF8String: postscript];
++    return self;
++}
++/* END_FONT_FILE_FACE */
++
+ /* START_FONT_VARIATION */
+ /* the same font at other coordinates: another face over the same file or data, as a face holds one instance */
+ - (instancetype) initVariationOf: (O2Font_freetype *) source
+@@ -710,19 +870,15 @@
+ 
+     O2FontFreeTypeLock();
+     for (size_t i = 0; i < count; i++) {
+-        uint32_t code = characters[i];
+-        BOOL pair = code >= 0xD800 && code <= 0xDBFF && i + 1 < count &&
+-                    characters[i + 1] >= 0xDC00 && characters[i + 1] <= 0xDFFF;
+-        if (pair) {
+-            code = 0x10000 + ((code - 0xD800) << 10) + (characters[i + 1] - 0xDC00);
+-        }
+-        glyphs[i] = (face != NULL) ? FT_Get_Char_Index(face, code) : 0;
+-        if (glyphs[i] == 0) {
++        size_t first = i;
++        uint32_t code = codePointAt(characters, count, &i);
++        glyphs[first] = (face != NULL) ? FT_Get_Char_Index(face, code) : 0;
++        if (glyphs[first] == 0) {
+             all = NO;
+         }
+         /* a surrogate pair is one glyph, in the slot of its first half */
+-        if (pair) {
+-            glyphs[++i] = 0;
++        if (i != first) {
++            glyphs[i] = 0;
+         }
+     }
+     O2FontFreeTypeUnlock();
+@@ -1057,5 +1213,189 @@
+ }
+ /* END_FONT_QUERIES */
+ 
++/* START_FONT_FALLBACK */
++/* The traits and language a fallback is chosen by, and the same as the start of a cache key. */
++static NSString *fallbackStyle(O2FontRef font, NSString *language, O2FontTraits *traits, char *tag, size_t size) {
++    if (!O2FontGetTraits(font, traits)) {
++        *traits = (O2FontTraits) {400, 5, 0, 0};
++    }
++    fontconfigLanguage([language UTF8String], tag, size);
++    return [NSString stringWithFormat: @"%d %d %d %d %s", traits->weight, traits->width, traits->italic,
++                                       traits->monospaced, tag];
++}
++
++/* The face the traits and the code points pick, nil when no face has them all. A face, once opened, stays: a page
++ * asks for the same few over and over, and a caller that compares fonts has to get one object for one face. Under the
++ * font lock. */
++static O2Font_freetype *fallbackFace(const O2FontTraits *traits, const char *language, const uint32_t *codes,
++                                     size_t count) {
++    static NSMutableDictionary *faces = nil;
++    char file[1024];
++    int index = 0;
++
++    if (fallbackFind(O2FontSharedFontConfig(), traits, language, codes, count, file, sizeof(file), &index) != 0) {
++        return nil;
++    }
++    if (faces == nil) {
++        faces = [[NSMutableDictionary alloc] init];
++    }
++    NSString *key = [NSString stringWithFormat: @"%d %s", index, file];
++    O2Font_freetype *face = [faces objectForKey: key];
++    if (face == nil) {
++        face = [[O2Font_freetype alloc] initWithFontFile: [NSString stringWithUTF8String: file] faceIndex: index];
++        if (face != nil) {
++            [faces setObject: face forKey: key];
++            [face release];
++        }
++    }
++    return face;
++}
++
++/* The answer for one code point, remembered, also when it is that no face has it: text asks for every run anew. The
++ * answers start over when there are many; the faces stay. Under the font lock. */
++static O2Font_freetype *fallbackForCode(NSString *style, const O2FontTraits *traits, const char *language,
++                                        uint32_t code) {
++    static NSMutableDictionary *answers = nil;
++
++    if (answers == nil) {
++        answers = [[NSMutableDictionary alloc] init];
++    }
++    NSString *key = [NSString stringWithFormat: @"%@ %u", style, code];
++    id answer = [answers objectForKey: key];
++    if (answer == nil) {
++        answer = fallbackFace(traits, language, &code, 1);
++        if ([answers count] >= 8192) {
++            [answers removeAllObjects];
++        }
++        [answers setObject: (answer != nil) ? answer : (id) [NSNull null] forKey: key];
++    }
++    return (answer != (id) [NSNull null]) ? answer : nil;
++}
++
++static BOOL hasCodePoints(FT_Face face, const uint32_t *codes, size_t count) {
++    for (size_t i = 0; i < count; i++) {
++        if (FT_Get_Char_Index(face, codes[i]) == 0) {
++            return NO;
++        }
++    }
++    return YES;
++}
++
++O2FontRef O2FontCreateForCharacters(O2FontRef font, const uint16_t *characters, size_t count, NSString *language) {
++    FT_Face face = freeTypeFace(font);
++    if (face == NULL || characters == NULL || count == 0) {
++        return O2FontRetain(font);
++    }
++    /* the code points that need a glyph, and behind them those of these that the font lacks */
++    uint32_t *codes = malloc(2 * count * sizeof(uint32_t));
++    if (codes == NULL) {
++        return O2FontRetain(font);
++    }
++    uint32_t *lacking = codes + count;
++    size_t needed = 0, missing = 0;
++    O2FontRef result = font;
++
++    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
++    O2FontFreeTypeLock();
++    for (size_t i = 0; i < count; i++) {
++        uint32_t code = codePointAt(characters, count, &i);
++        if (needsGlyph(code)) {
++            codes[needed++] = code;
++            if (FT_Get_Char_Index(face, code) == 0) {
++                lacking[missing++] = code;
++            }
++        }
++    }
++    if (missing != 0) {
++        O2FontTraits traits;
++        char tag[32];
++        NSString *style = fallbackStyle(font, language, &traits, tag, sizeof(tag));
++        O2Font_freetype *first = nil;
++
++        for (size_t i = 0; i < missing && first == nil; i++) {
++            first = fallbackForCode(style, &traits, tag, lacking[i]);
++        }
++        result = first;
++        if (first != nil && needed > 1 && !hasCodePoints(first->_face, codes, needed)) {
++            O2Font_freetype *whole = fallbackFace(&traits, tag, codes, needed);
++            if (whole == nil && missing < needed) {
++                whole = fallbackFace(&traits, tag, lacking, missing);
++            }
++            if (whole != nil) {
++                result = whole;
++            }
++        }
++    }
++    result = O2FontRetain(result);
++    O2FontFreeTypeUnlock();
++    [pool drain];
++    free(codes);
++    return result;
++}
++
++/* the attribute of a descriptor from a name of a listed face; NO when the face has none */
++static BOOL addName(NSMutableDictionary *attributes, NSString *key, FcPattern *face, const char *object) {
++    FcChar8 *text = NULL;
++
++    if (FcPatternGetString(face, object, 0, &text) != FcResultMatch) {
++        return NO;
++    }
++    [attributes setObject: [NSString stringWithUTF8String: (const char *) text] forKey: key];
++    return YES;
++}
++
++NSArray *O2FontCopyCascadeList(O2FontRef font, NSString *language) {
++    static NSMutableDictionary *cache = nil;
++
++    if (freeTypeFace(font) == NULL) {
++        return nil;
++    }
++    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
++    O2FontFreeTypeLock();
++    O2FontTraits traits;
++    char tag[32];
++    NSString *style = fallbackStyle(font, language, &traits, tag, sizeof(tag));
++    if (cache == nil) {
++        cache = [[NSMutableDictionary alloc] init];
++    }
++    NSArray *list = [cache objectForKey: style];
++    if (list == nil) {
++        FcConfig *config = O2FontSharedFontConfig();
++        FcFontSet *faces = facesWith(config, NULL, 0);
++        NSMutableArray *built = [NSMutableArray array];
++
++        if (faces != NULL && faces->nfont > 0) {
++            FcPattern *pattern = fallbackPattern(config, &traits, tag);
++            FcResult result;
++            /* trimmed: a face that adds no character to the ones before it is left out */
++            FcFontSet *sorted = FcFontSetSort(config, &faces, 1, pattern, FcTrue, NULL, &result);
++
++            for (int i = 0; sorted != NULL && i < sorted->nfont; i++) {
++                NSMutableDictionary *attributes = [NSMutableDictionary dictionary];
++                if (addName(attributes, @"NSFontNameAttribute", sorted->fonts[i], FC_POSTSCRIPT_NAME)) {
++                    addName(attributes, @"NSFontVisibleNameAttribute", sorted->fonts[i], FC_FULLNAME);
++                    addName(attributes, @"NSFontFamilyAttribute", sorted->fonts[i], FC_FAMILY);
++                    addName(attributes, @"NSFontFaceAttribute", sorted->fonts[i], FC_STYLE);
++                    [built addObject: attributes];
++                }
++            }
++            if (sorted != NULL) {
++                FcFontSetDestroy(sorted);
++            }
++            FcPatternDestroy(pattern);
++        }
++        if (faces != NULL) {
++            FcFontSetDestroy(faces);
++        }
++        [cache setObject: built forKey: style];
++        list = built;
++    }
++    [list retain];
++    O2FontFreeTypeUnlock();
++    [pool drain];
++    return list;
++}
++/* END_FONT_FALLBACK */
++
+ @end
+ #endif

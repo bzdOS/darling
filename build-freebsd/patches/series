@@ -1073,6 +1073,9 @@ corefoundation corefoundation-constant-literals.patch
 # foundation-constant-literals.patch: NSConstantIntegerNumber, NSConstantFloatNumber, NSConstantDoubleNumber are
 # NSNumbers. Checked by constant-literals-probe.
 foundation foundation-constant-literals.patch
+# cocotron-font-fallback.patch: a face for characters a font has no glyphs for, chosen through fontconfig among the
+# installed faces, and the cascade list of those faces. Checked by font-fallback-probe.
+cocotron cocotron-font-fallback.patch
 # libinfo-resolver-per-call-state.patch: each name lookup has its own resolver state and asks a configured server over
 # UDP with a time limit; errors, the reverse lookup, the search domains and AI_ADDRCONFIG work; the hosts file answers
 # before the server, its names without case; a silent AAAA query does not hold IPv4 back. Checked by
