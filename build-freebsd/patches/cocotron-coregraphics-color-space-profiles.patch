@@ -1,0 +1,458 @@
+--- a/CoreGraphics/CGColorSpace.m
++++ b/CoreGraphics/CGColorSpace.m
+@@ -19,6 +19,7 @@
+ 
+ #import <CoreGraphics/CGColorSpace.h>
+ #import <Onyx2D/O2ColorSpace.h>
++#include <string.h>
+ 
+ const CFStringRef kCGColorSpaceDisplayP3 = CFSTR("kCGColorSpaceDisplayP3");
+ const CFStringRef kCGColorSpaceGenericGray = CFSTR("kCGColorSpaceGenericGray");
+@@ -93,19 +94,248 @@
+     return (CGColorSpaceRef) O2ColorSpaceCreateWithName(name);
+ }
+ 
+-/* START_CG_COLORSPACE_ICC_STUBS */
++/* START_CG_COLORSPACE_ICC */
++/*
++ * A named space is described by an ICC v4 matrix and curve profile: the colorants adapted to D50 and a
++ * parametricCurveType. Names whose definition does not fit that form, or is not listed, have no profile.
++ */
++
++/* s15Fixed16Number */
++#define ICC_FIXED(x) ((int32_t)((x) * 65536.0 + ((x) < 0 ? -0.5 : 0.5)))
++
++typedef struct {
++    uint16_t function; /* parametricCurveType: 0 is Y = X^g, 3 adds a linear toe */
++    int32_t parameters[5]; /* g, a, b, c, d */
++} ICCCurve;
++
++static const ICCCurve iccLinear = {0, {ICC_FIXED(1.0)}};
++static const ICCCurve iccGamma22 = {0, {ICC_FIXED(2.2)}};
++static const ICCCurve iccAdobe = {0, {ICC_FIXED(563.0 / 256.0)}};
++static const ICCCurve iccSRGB = {3, {ICC_FIXED(2.4), ICC_FIXED(1 / 1.055), ICC_FIXED(0.055 / 1.055), ICC_FIXED(1 / 12.92), ICC_FIXED(0.04045)}};
++static const ICCCurve iccBT709 = {3, {ICC_FIXED(1 / 0.45), ICC_FIXED(1 / 1.099), ICC_FIXED(0.099 / 1.099), ICC_FIXED(1 / 4.5), ICC_FIXED(0.081)}};
++
++/* red, green, blue colorants as XYZ, adapted to D50 */
++static const int32_t iccPrimariesBT709[9] = {0x6FA2, 0x38F5, 0x0390, 0x6299, 0xB785, 0x18DA, 0x24A0, 0x0F84, 0xB6CF};
++static const int32_t iccPrimariesAdobe[9] = {0x9C18, 0x4FA5, 0x04FC, 0x348D, 0xA02C, 0x0F95, 0x2631, 0x102F, 0xBE9C};
++static const int32_t iccPrimariesP3[9] = {
++        ICC_FIXED(0.515102), ICC_FIXED(0.241182), ICC_FIXED(-0.00104941),
++        ICC_FIXED(0.291965), ICC_FIXED(0.692236), ICC_FIXED(0.0418818),
++        ICC_FIXED(0.157153), ICC_FIXED(0.0665819), ICC_FIXED(0.784378)};
++static const int32_t iccPrimariesBT2020[9] = {
++        ICC_FIXED(0.673459), ICC_FIXED(0.279033), ICC_FIXED(-0.00193139),
++        ICC_FIXED(0.165661), ICC_FIXED(0.675338), ICC_FIXED(0.0299794),
++        ICC_FIXED(0.125100), ICC_FIXED(0.0456288), ICC_FIXED(0.797162)};
++/* Bradford adaptation from D65 to D50, by rows */
++static const int32_t iccAdaptationD65[9] = {
++        ICC_FIXED(1.047882), ICC_FIXED(0.022919), ICC_FIXED(-0.050201),
++        ICC_FIXED(0.029587), ICC_FIXED(0.990479), ICC_FIXED(-0.017059),
++        ICC_FIXED(-0.009232), ICC_FIXED(0.015076), ICC_FIXED(0.751678)};
++static const int32_t iccD50[3] = {0xF6D6, 0x10000, 0xD32D};
++
++typedef struct {
++    const char *name; /* follows "kCGColorSpace" */
++    const int32_t *primaries; /* NULL for a gray space */
++    const ICCCurve *curve;
++    const char *description;
++} ICCSpace;
++
++static const ICCSpace iccSpaces[] = {
++        {"SRGB", iccPrimariesBT709, &iccSRGB, "sRGB IEC61966-2.1"},
++        {"ExtendedSRGB", iccPrimariesBT709, &iccSRGB, "sRGB IEC61966-2.1"},
++        {"LinearSRGB", iccPrimariesBT709, &iccLinear, "Linear sRGB"},
++        {"ExtendedLinearSRGB", iccPrimariesBT709, &iccLinear, "Linear sRGB"},
++        {"DisplayP3", iccPrimariesP3, &iccSRGB, "Display P3"},
++        {"ExtendedDisplayP3", iccPrimariesP3, &iccSRGB, "Display P3"},
++        {"LinearDisplayP3", iccPrimariesP3, &iccLinear, "Linear Display P3"},
++        {"ExtendedLinearDisplayP3", iccPrimariesP3, &iccLinear, "Linear Display P3"},
++        {"ITUR_709", iccPrimariesBT709, &iccBT709, "Rec. ITU-R BT.709"},
++        {"ITUR_2020", iccPrimariesBT2020, &iccBT709, "Rec. ITU-R BT.2020"},
++        {"ExtendedITUR_2020", iccPrimariesBT2020, &iccBT709, "Rec. ITU-R BT.2020"},
++        {"LinearITUR_2020", iccPrimariesBT2020, &iccLinear, "Linear Rec. ITU-R BT.2020"},
++        {"ExtendedLinearITUR_2020", iccPrimariesBT2020, &iccLinear, "Linear Rec. ITU-R BT.2020"},
++        {"AdobeRGB1998", iccPrimariesAdobe, &iccAdobe, "Adobe RGB (1998)"},
++        {"GenericGrayGamma2_2", NULL, &iccGamma22, "Generic Gray Gamma 2.2"},
++        {"LinearGray", NULL, &iccLinear, "Linear Gray"},
++        {"ExtendedLinearGray", NULL, &iccLinear, "Linear Gray"},
++        {"ExtendedGray", NULL, &iccSRGB, "Extended Gray"},
++};
++
++enum { ICC_HEADER = 128, ICC_TAG_ENTRY = 12, ICC_CAPACITY = 1024 };
++
++typedef struct {
++    uint8_t bytes[ICC_CAPACITY];
++    uint32_t size, tags;
++} ICCWriter;
++
++static void iccPut16(uint8_t *at, uint16_t value) {
++    at[0] = value >> 8;
++    at[1] = value;
++}
++
++static void iccPut32(uint8_t *at, uint32_t value) {
++    iccPut16(at, value >> 16);
++    iccPut16(at + 2, value);
++}
++
++/* room for one tag element of the given type; its four byte aligned offset is returned */
++static uint32_t iccElement(ICCWriter *writer, const char *type, uint32_t length) {
++    uint32_t offset = writer->size;
++
++    memcpy(writer->bytes + offset, type, 4);
++    writer->size += (length + 3) & ~3u;
++    return offset;
++}
++
++static void iccTag(ICCWriter *writer, const char *signature, uint32_t offset, uint32_t length) {
++    uint8_t *entry = writer->bytes + ICC_HEADER + 4 + ICC_TAG_ENTRY * writer->tags++;
++
++    memcpy(entry, signature, 4);
++    iccPut32(entry + 4, offset);
++    iccPut32(entry + 8, length);
++}
++
++/* multiLocalizedUnicodeType with the single record en-US; the text is ASCII */
++static void iccText(ICCWriter *writer, const char *signature, const char *text) {
++    uint32_t characters = strlen(text), i;
++    uint32_t length = 28 + 2 * characters;
++    uint32_t offset = iccElement(writer, "mluc", length);
++    uint8_t *at = writer->bytes + offset;
++
++    iccPut32(at + 8, 1);
++    iccPut32(at + 12, 12);
++    memcpy(at + 16, "enUS", 4);
++    iccPut32(at + 20, 2 * characters);
++    iccPut32(at + 24, 28);
++    for (i = 0; i < characters; i++)
++        iccPut16(at + 28 + 2 * i, (uint8_t) text[i]);
++    iccTag(writer, signature, offset, length);
++}
++
++static void iccNumbers(ICCWriter *writer, const char *signature, const char *type, const int32_t *values, uint32_t count) {
++    uint32_t length = 8 + 4 * count, i;
++    uint32_t offset = iccElement(writer, type, length);
++
++    for (i = 0; i < count; i++)
++        iccPut32(writer->bytes + offset + 8 + 4 * i, values[i]);
++    iccTag(writer, signature, offset, length);
++}
++
++static CFDataRef iccProfileCreate(const ICCSpace *space) {
++    static const uint16_t date[6] = {2000, 1, 1, 0, 0, 0};
++    BOOL gray = space->primaries == NULL;
++    uint32_t tagCount = gray ? 4 : 10;
++    uint32_t parameters = space->curve->function == 0 ? 1 : 5;
++    uint32_t curveLength = 12 + 4 * parameters, curve, i;
++    ICCWriter writer;
++    uint8_t *header = writer.bytes;
++
++    memset(&writer, 0, sizeof writer);
++    writer.size = ICC_HEADER + 4 + ICC_TAG_ENTRY * tagCount;
++    iccPut32(header + 8, 0x04300000);
++    memcpy(header + 12, "mntr", 4);
++    memcpy(header + 16, gray ? "GRAY" : "RGB ", 4);
++    memcpy(header + 20, "XYZ ", 4);
++    for (i = 0; i < 6; i++)
++        iccPut16(header + 24 + 2 * i, date[i]);
++    memcpy(header + 36, "acsp", 4);
++    memcpy(header + 40, "APPL", 4);
++    for (i = 0; i < 3; i++)
++        iccPut32(header + 68 + 4 * i, iccD50[i]);
++    iccPut32(writer.bytes + ICC_HEADER, tagCount);
++
++    iccText(&writer, "desc", space->description);
++    iccText(&writer, "cprt", "Public Domain");
++    iccNumbers(&writer, "wtpt", "XYZ ", iccD50, 3);
++    if (!gray) {
++        iccNumbers(&writer, "chad", "sf32", iccAdaptationD65, 9);
++        iccNumbers(&writer, "rXYZ", "XYZ ", space->primaries, 3);
++        iccNumbers(&writer, "gXYZ", "XYZ ", space->primaries + 3, 3);
++        iccNumbers(&writer, "bXYZ", "XYZ ", space->primaries + 6, 3);
++    }
++
++    curve = iccElement(&writer, "para", curveLength);
++    iccPut16(writer.bytes + curve + 8, space->curve->function);
++    for (i = 0; i < parameters; i++)
++        iccPut32(writer.bytes + curve + 12 + 4 * i, space->curve->parameters[i]);
++    if (gray) {
++        iccTag(&writer, "kTRC", curve, curveLength);
++    } else {
++        iccTag(&writer, "rTRC", curve, curveLength);
++        iccTag(&writer, "gTRC", curve, curveLength);
++        iccTag(&writer, "bTRC", curve, curveLength);
++    }
++    iccPut32(header, writer.size);
++    return CFDataCreate(kCFAllocatorDefault, writer.bytes, writer.size);
++}
++
+ CFDataRef CGColorSpaceCopyICCData(CGColorSpaceRef space) {
+-    (void)space;
++    CFStringRef name;
++    CFDataRef data;
++    char text[64];
++    size_t i;
++
++    if (space == NULL)
++        return NULL;
++    data = O2ColorSpaceGetICCData((O2ColorSpaceRef) space);
++    if (data != NULL)
++        return CFRetain(data);
++    name = O2ColorSpaceGetName((O2ColorSpaceRef) space);
++    if (name == NULL || !CFStringGetCString(name, text, sizeof text, kCFStringEncodingUTF8) ||
++        strncmp(text, "kCGColorSpace", 13) != 0)
++        return NULL;
++    for (i = 0; i < sizeof iccSpaces / sizeof iccSpaces[0]; i++) {
++        if (strcmp(text + 13, iccSpaces[i].name) == 0)
++            return iccProfileCreate(&iccSpaces[i]);
++    }
+     return NULL;
+ }
+ 
+ CFStringRef CGColorSpaceCopyName(CGColorSpaceRef space) {
+-    (void)space;
+-    return NULL;
++    CFStringRef name = space != NULL ? O2ColorSpaceGetName((O2ColorSpaceRef) space) : NULL;
++
++    return name != NULL ? CFRetain(name) : NULL;
+ }
+ 
+-CGColorSpaceRef CGColorSpaceCreateICCBased(size_t nComponents, CGColorSpaceRef baseSpace, CFDataRef profile, const CGFloat *range) {
+-    (void)nComponents; (void)baseSpace; (void)profile; (void)range;
++/* Colour values are not converted through the profile: the space keeps it and has the model of its data. */
++CGColorSpaceRef CGColorSpaceCreateICCBased(size_t nComponents, const CGFloat *range, CGDataProviderRef profile, CGColorSpaceRef alternate) {
++    static const struct {
++        size_t components;
++        O2ColorSpaceModel model;
++        const char *signature;
++    } kinds[] = {
++            {1, kO2ColorSpaceModelMonochrome, "GRAY"},
++            {3, kO2ColorSpaceModelRGB, "RGB "},
++            {4, kO2ColorSpaceModelCMYK, "CMYK"},
++    };
++    CFDataRef data = profile != NULL ? CGDataProviderCopyData(profile) : NULL;
++    CGColorSpaceRef space = NULL;
++    size_t i;
++
++    (void) range;
++    if (data != NULL && CFDataGetLength(data) >= ICC_HEADER) {
++        const UInt8 *header = CFDataGetBytePtr(data);
++
++        for (i = 0; i < sizeof kinds / sizeof kinds[0]; i++) {
++            if (nComponents == kinds[i].components && memcmp(header + 36, "acsp", 4) == 0 &&
++                memcmp(header + 16, kinds[i].signature, 4) == 0)
++                space = (CGColorSpaceRef) O2ColorSpaceCreateWithICCData(kinds[i].model, data);
++        }
++    }
++    if (data != NULL)
++        CFRelease(data);
++    if (space != NULL)
++        return space;
++    /* an unsupported profile: the alternate, and without one the device space of that many components */
++    if (alternate != NULL)
++        return CGColorSpaceGetNumberOfComponents(alternate) == nComponents ? CGColorSpaceRetain(alternate) : NULL;
++    switch (nComponents) {
++    case 1:
++        return CGColorSpaceCreateDeviceGray();
++    case 3:
++        return CGColorSpaceCreateDeviceRGB();
++    case 4:
++        return CGColorSpaceCreateDeviceCMYK();
++    }
+     return NULL;
+ }
+-/* END_CG_COLORSPACE_ICC_STUBS */
++/* END_CG_COLORSPACE_ICC */
+--- a/CoreGraphics/CGDirectDisplay.m
++++ b/CoreGraphics/CGDirectDisplay.m
+@@ -51,13 +51,23 @@
+             cls = NSClassFromString(@"NSDisplay");
+     }
+ 
+-    return [cls currentDisplay];
++    /* START_CG_NO_WINDOW_SERVER */
++    /* A display function answers an error when there is no window server, it does not raise. */
++    @try {
++        return [cls currentDisplay];
++    } @catch (NSException *exception) {
++        if (![[exception name] isEqualToString: @"NSWindowServerCommunicationException"])
++            @throw;
++        fprintf(stderr, "CoreGraphics: %s\n", [[exception reason] UTF8String]);
++        return nil;
++    }
++    /* END_CG_NO_WINDOW_SERVER */
+ }
+ 
+ CGDirectDisplayID CGMainDisplayID(void) {
+     NSDisplay *display = currentDisplay();
+     if (!display)
+-        return kCGErrorInvalidConnection;
++        return kCGNullDirectDisplay;
+ 
+     NSArray<NSScreen *> *screens = [display screens];
+ 
+@@ -70,6 +80,15 @@
+     return kCGNullDirectDisplay;
+ }
+ 
++/* START_CG_DISPLAY_COLOR_SPACE */
++/* Windows reach the compositor as sRGB buffers, so every display is sRGB. */
++CGColorSpaceRef CGDisplayCopyColorSpace(CGDirectDisplayID display) {
++    if (display == kCGNullDirectDisplay)
++        return NULL;
++    return CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
++}
++/* END_CG_DISPLAY_COLOR_SPACE */
++
+ CGError CGGetOnlineDisplayList(uint32_t maxDisplays,
+                                CGDirectDisplayID *onlineDisplays,
+                                uint32_t *displayCount)
+@@ -104,7 +123,7 @@
+ size_t CGDisplayPixelsHigh(CGDirectDisplayID displayIndex) {
+     NSDisplay *display = currentDisplay();
+     if (!display)
+-        return kCGErrorInvalidConnection;
++        return 0;
+ 
+     NSArray<NSScreen *> *screens = [display screens];
+     if (displayIndex > [screens count] || displayIndex <= 0)
+@@ -116,7 +135,7 @@
+ size_t CGDisplayPixelsWide(CGDirectDisplayID displayIndex) {
+     NSDisplay *display = currentDisplay();
+     if (!display)
+-        return kCGErrorInvalidConnection;
++        return 0;
+ 
+     NSArray<NSScreen *> *screens = [display screens];
+     if (displayIndex > [screens count] || displayIndex <= 0)
+--- a/CoreGraphics/include/CoreGraphics/CGColorSpace.h
++++ b/CoreGraphics/include/CoreGraphics/CGColorSpace.h
+@@ -8,6 +8,7 @@
+ 
+ #include <CoreFoundation/CoreFoundation.h>
+ 
++#import <CoreGraphics/CGDataProvider.h>
+ #import <CoreGraphics/CGGeometry.h>
+ 
+ typedef struct CF_BRIDGED_TYPE(id) O2ColorSpace *CGColorSpaceRef;
+@@ -75,10 +76,10 @@
+ 
+ COREGRAPHICS_EXPORT CGColorSpaceRef CGColorSpaceCreateWithName(CFStringRef name);
+ 
+-/* START_CG_COLORSPACE_ICC_STUBS */
++/* START_CG_COLORSPACE_ICC */
+ COREGRAPHICS_EXPORT CFDataRef CGColorSpaceCopyICCData(CGColorSpaceRef space);
+ COREGRAPHICS_EXPORT CFStringRef CGColorSpaceCopyName(CGColorSpaceRef space);
+-COREGRAPHICS_EXPORT CGColorSpaceRef CGColorSpaceCreateICCBased(size_t nComponents, CGColorSpaceRef baseSpace, CFDataRef profile, const CGFloat *range);
+-/* END_CG_COLORSPACE_ICC_STUBS */
++COREGRAPHICS_EXPORT CGColorSpaceRef CGColorSpaceCreateICCBased(size_t nComponents, const CGFloat *range, CGDataProviderRef profile, CGColorSpaceRef alternate);
++/* END_CG_COLORSPACE_ICC */
+ 
+ CF_IMPLICIT_BRIDGING_DISABLED
+--- a/CoreGraphics/include/CoreGraphics/CGDirectDisplay.h
++++ b/CoreGraphics/include/CoreGraphics/CGDirectDisplay.h
+@@ -1,4 +1,5 @@
+ 
++#import <CoreGraphics/CGColorSpace.h>
+ #import <CoreGraphics/CGError.h>
+ #import <CoreGraphics/CGGeometry.h>
+ #import <CoreGraphics/CoreGraphicsExport.h>
+@@ -48,6 +49,9 @@
+         CGRect rect, uint32_t maxDisplays, CGDirectDisplayID *displays,
+         uint32_t *matchingDisplayCount);
+ 
++COREGRAPHICS_EXPORT CGColorSpaceRef
++CGDisplayCopyColorSpace(CGDirectDisplayID display);
++
+ COREGRAPHICS_EXPORT size_t CGDisplayPixelsHigh(CGDirectDisplayID display);
+ COREGRAPHICS_EXPORT size_t CGDisplayPixelsWide(CGDirectDisplayID display);
+ 
+--- a/Onyx2D/O2ColorSpace.m
++++ b/Onyx2D/O2ColorSpace.m
+@@ -89,6 +89,31 @@
+     return [self retain];
+ }
+ 
++- (void) dealloc {
++    if (_name != NULL)
++        CFRelease(_name);
++    if (_iccData != NULL)
++        CFRelease(_iccData);
++    [super dealloc];
++}
++
++O2ColorSpaceRef O2ColorSpaceCreateWithICCData(O2ColorSpaceModel model,
++                                              CFDataRef data)
++{
++    O2ColorSpaceRef self = [[O2ColorSpace alloc] init];
++    self->_type = model;
++    self->_iccData = CFDataCreateCopy(kCFAllocatorDefault, data);
++    return self;
++}
++
++CFStringRef O2ColorSpaceGetName(O2ColorSpaceRef self) {
++    return self->_name;
++}
++
++CFDataRef O2ColorSpaceGetICCData(O2ColorSpaceRef self) {
++    return self->_iccData;
++}
++
+ - (O2ColorSpaceModel) type {
+     return _type;
+ }
+@@ -196,13 +221,14 @@
+     }
+     if (CFStringCompare(name, kO2ColorSpaceSRGB, 0) == kCFCompareEqualTo) {
+         O2ColorSpaceRef cs = [[O2ColorSpace alloc] initWithDeviceRGB];
+-        cs->_name = kO2ColorSpaceSRGB;
++        cs->_name = CFStringCreateCopy(kCFAllocatorDefault, name);
+         fprintf(stderr, "RETURN: O2ColorSpaceCreateWithName sRGB %p\n", (void *)cs);
+         return cs;
+     }
+     if (CFStringCompare(name, kO2ColorSpaceDisplayP3, 0) == kCFCompareEqualTo) {
+         O2ColorSpaceRef cs = [[O2ColorSpace alloc] init];
+         cs->_type = kO2ColorSpaceModelRGB;
++        cs->_name = CFStringCreateCopy(kCFAllocatorDefault, name);
+         fprintf(stderr, "RETURN: O2ColorSpaceCreateWithName P3 %p\n", (void *)cs);
+         return cs;
+     }
+@@ -210,6 +236,7 @@
+     if (model >= 0) {
+         O2ColorSpaceRef cs = [[O2ColorSpace alloc] init];
+         cs->_type = model;
++        cs->_name = CFStringCreateCopy(kCFAllocatorDefault, name);
+         fprintf(stderr, "RETURN: O2ColorSpaceCreateWithName named %p\n", (void *)cs);
+         return cs;
+     }
+--- a/Onyx2D/include/Onyx2D/O2ColorSpace.h
++++ b/Onyx2D/include/Onyx2D/O2ColorSpace.h
+@@ -17,6 +17,7 @@
+ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ 
++#import <CoreFoundation/CFData.h>
+ #import <Foundation/NSObject.h>
+ 
+ @class O2ColorSpace;
+@@ -47,6 +48,7 @@
+     O2ColorSpaceModel _type;
+     BOOL _isPlatformRGB;
+     CFStringRef _name;
++    CFDataRef _iccData;
+ }
+ 
+ - (O2ColorSpaceModel) type;
+@@ -74,6 +76,11 @@
+ - (BOOL) isEqualToColorSpace: (O2ColorSpaceRef) other;
+ 
+ O2ColorSpaceRef O2ColorSpaceCreateWithName(CFStringRef name);
++O2ColorSpaceRef O2ColorSpaceCreateWithICCData(O2ColorSpaceModel model,
++                                              CFDataRef data);
++/* NULL for a space that has no name, or was not made from a profile */
++CFStringRef O2ColorSpaceGetName(O2ColorSpaceRef self);
++CFDataRef O2ColorSpaceGetICCData(O2ColorSpaceRef self);
+ 
+ @end
+ 

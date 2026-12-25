@@ -63,6 +63,7 @@ sig-swallow-probe 60
 cg-rect-geometry-probe 60
 corevideo-probe 60
 iosurface-probe 60
+iosurface-color-probe 60
 gettimeofday-cost-probe 60
 mach-memory-entry-probe 60
 macos-version-parse-probe 60

@@ -1111,6 +1111,10 @@ darlingserver darlingserver-timer-never.patch
 # without losing an IPv6 address; the AAAA limit is counted on a monotonic clock. All but the clock is checked by
 # resolver-threads-probe.
 Libinfo libinfo-resolver-rest.patch
+# cocotron-coregraphics-color-space-profiles.patch: named color spaces answer with their ICC profile and name, a display
+# has a color space, CGColorSpaceCreateICCBased keeps the profile, and no window server is an error. Checked by
+# iosurface-color-probe.
+cocotron cocotron-coregraphics-color-space-profiles.patch
 # darlingserver-async-runners.patch: a function queued behind one that blocks gets a runner of its own, and runners stay
 # instead of leaving. Back-to-back functions shared the idle runners, so a timer expiry behind a blocked one left every
 # timeout unserved. Checked by resume-selftest.sh.
