@@ -9,6 +9,7 @@ build-bundle-principal-class-test.sh guest builds a window probe, not a test by 
 build-gui-md5-guard-test.sh gate 120
 build-wayland-surface-test.sh guest needs built wayland shim objects and DARLING_BUILD_DIR/DARLING_OVERLAY; links build artifacts, not a fast host mktemp test
 build-wayland-window-test.sh guest builds a window probe, not a test by itself; run-wayland-window-probe.sh runs it through TEST_BUILD_SH and needs the guest
+census-tools-rc-test.sh gate 30
 check-cancel-points.py gate 120
 chrome-series-pidwait-test.sh gate 120
 crash-dump-selftest.sh gate 120

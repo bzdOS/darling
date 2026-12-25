@@ -18,29 +18,37 @@ not zero must point at such a CFString whose text is the symbol name. Images tha
 generators and still bind the isa flat are only counted (legacy=N).
 Usage: check-import-data.py --overlay DIR [--app CHROME_APP] [--selftest] [IMAGE...]
 """
-import argparse, os, re, struct, subprocess, sys
+import argparse, os, re, struct, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import stub_data_rules as R
 
 
 def run(*a):
-    return subprocess.run(a, capture_output=True, text=True).stdout
+    return R.run_gate(a)
 
 
 class Img:
     def __init__(self, path):
         self.path = path
         self.exp = {}
+        self.reexp = []
+        self.segs = []
+        # a broken link, archive or non Mach-O file is not an image: skip before spawning an llvm tool
+        try:
+            with open(path, "rb") as f:
+                magic = f.read(4)
+        except OSError:
+            return
+        if magic not in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
+            return
         for l in run("llvm-nm", "-m", "--defined-only", "-U", path).splitlines():
             m = re.match(r"^([0-9a-f]+) \((\S+),(\S+)\) external (\S+)", l)
             if m:
                 self.exp[m.group(4)] = (int(m.group(1), 16), m.group(2))
-        self.reexp = []
         for l in run("llvm-objdump", "--macho", "--dylibs-used", path).splitlines():
             l = l.strip()
             if l.startswith("/") and l.endswith("reexport)"):
                 self.reexp.append(l.split(" (")[0])
-        self.segs = []
         try:
             d = open(path, "rb").read(1 << 16)
             if struct.unpack_from("<I", d, 0)[0] == 0xfeedfacf:

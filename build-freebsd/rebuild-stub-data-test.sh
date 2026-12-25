@@ -244,6 +244,56 @@ run_jobs "$T/once" 6 $LIST "$BIMG" || fail "a run that installs nothing failed: 
 twice=$(sort "$T/once/calls" | uniq -d)
 [ -z "$twice" ] || fail "read twice in one run: $twice"
 # END_JOBS_CASES
+
+# START_READONLY_GATE_RC
+# The read-only gates must not read a crashed tool's empty output as a green verdict: a PATH-shim llvm-nm
+# exits 1 on one of several images and both gates go red naming it, at JOBS=1 and JOBS=6; rc=0 with no
+# symbols (llvm-nm "no symbols") stays green.
+RC="$T/rc"
+mimg() { mkdir -p "$(dirname "$1")"; python3 -c "import sys;open(sys.argv[1],'wb').write(b'\xcf\xfa\xed\xfe'+b'\0'*28)" "$1"; }
+rc_fresh() {
+	rm -rf "$RC"
+	mkdir -p "$RC/ov/usr/lib"
+	for X in Alpha Beta Gamma; do
+		W="$RC/ov/usr/lib/${X}Extras.dylib"
+		mimg "$W"
+		: > "$RC/ov/usr/lib/${X}Core.dylib"
+		cat > "$W.lc" <<EOF
+Load command 0
+          cmd LC_REEXPORT_DYLIB
+         name /usr/lib/${X}Core.dylib (offset 24)
+      current version 1.0.0
+compatibility version 1.0.0
+EOF
+	done
+}
+# rc_gates <jobs> <FAIL_nm> <outdir>: run nm-audit and check-data-as-code; echoes "nm=<rc> cdc=<rc>"
+rc_gates() {
+	_j="$1"; _fn="$2"; _o="$3"
+	mkdir -p "$_o"
+	_nm=0; _cdc=0
+	JOBS="$_j" FAIL_nm="$_fn" PATH="$T/bin:$PATH" python3 "$D/nm-audit.py" "$RC/ov" >"$_o/nm.out" 2>&1 || _nm=$?
+	JOBS="$_j" FAIL_nm="$_fn" PATH="$T/bin:$PATH" python3 "$D/check-data-as-code.py" --overlay "$RC/ov" --no-discover \
+		--stub "$RC/ov/usr/lib/AlphaExtras.dylib" --stub "$RC/ov/usr/lib/BetaExtras.dylib" \
+		--stub "$RC/ov/usr/lib/GammaExtras.dylib" >"$_o/cdc.out" 2>&1 || _cdc=$?
+	echo "nm=$_nm cdc=$_cdc"
+}
+BETA="$RC/ov/usr/lib/BetaExtras.dylib"
+for j in 1 6; do
+	rc_fresh
+	green=$(rc_gates "$j" "__none__" "$RC/h$j")
+	[ "$green" = "nm=0 cdc=0" ] || fail "readonly gates JOBS=$j healthy not green ($green): $(cat "$RC/h$j/nm.out") $(cat "$RC/h$j/cdc.out")"
+	red=$(rc_gates "$j" "$BETA" "$RC/f$j")
+	[ "$red" = "nm=1 cdc=1" ] || fail "readonly gates JOBS=$j failed llvm-nm not red ($red): $(cat "$RC/f$j/nm.out") $(cat "$RC/f$j/cdc.out")"
+	for o in nm cdc; do
+		f="$RC/f$j/$o.out"
+		grep -qF "llvm-nm failed on $BETA" "$f" || fail "JOBS=$j $o does not name the failed image: $(cat "$f")"
+		grep -qF "(exit 1)" "$f" || fail "JOBS=$j $o message lacks the code: $(cat "$f")"
+		grep -qF "cannot read this file" "$f" || fail "JOBS=$j $o message lacks the first stderr line: $(cat "$f")"
+	done
+done
+# END_READONLY_GATE_RC
+
 PYTHONPATH="$D" python3 - <<'EOF' || fail "run_tool does not answer as subprocess.run"
 import subprocess
 import stub_data_rules as R

@@ -27,6 +27,20 @@ def run_tool(argv):
         return subprocess.CompletedProcess(argv, code, out.read().decode(), err.read().decode())
 
 
+# START_GATE_RC
+# contract: a read-only gate builds its verdict from an llvm tool's output. A tool that could not read an
+# image (non-zero exit, or a death by signal) is a red gate, not an empty name list: the message names the
+# image, the code and the first stderr line. Exit 0 with "no symbols" is an empty result and stays green.
+def run_gate(argv):
+    r = run_tool(argv)
+    if r.returncode:
+        code = "signal %d" % (-r.returncode) if r.returncode < 0 else "exit %d" % r.returncode
+        first = (r.stderr.strip().splitlines() or [""])[0]
+        raise SystemExit("%s failed on %s (%s): %s" % (os.path.basename(argv[0]), argv[-1], code, first))
+    return r.stdout
+# END_GATE_RC
+
+
 OBJC = re.compile(r"^_OBJC_(CLASS|METACLASS|IVAR|EHTYPE)_\$_")
 BLOCKS = re.compile(r"^_?_NSConcrete")
 # DATA_NAMES (k-prefixes, whole names, patterns) is generated from [stubs] of darling.toml by gen-from-schema.py

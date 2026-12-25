@@ -25,11 +25,11 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from stub_data_rules import run_tool  # noqa: E402
+from stub_data_rules import run_gate  # noqa: E402
 
 
 def run(cmd):
-    return run_tool(cmd).stdout
+    return run_gate(cmd)
 
 
 def syms(path):

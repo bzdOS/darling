@@ -57,7 +57,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import image_owners  # noqa: E402
-from stub_data_rules import OBJC, BLOCKS, DATA_NAMES, LISTED, run_tool  # noqa: E402
+from stub_data_rules import OBJC, BLOCKS, DATA_NAMES, LISTED, run_gate  # noqa: E402
 
 MH_MAGIC_64 = 0xFEEDFACF
 LC_SEGMENT_64 = 0x19
@@ -84,8 +84,7 @@ STUB_LIST_HEAD = """\
 
 
 def run(*a):
-    r = run_tool(a)
-    return r.stdout
+    return run_gate(a)
 
 
 def job_count():

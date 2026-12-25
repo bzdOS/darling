@@ -37,11 +37,11 @@ MAX_SIZE = 200 * 1024 * 1024
 
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from stub_data_rules import run_tool  # noqa: E402
+from stub_data_rules import run_gate, run_tool  # noqa: E402
 
 
 def run(*a):
-    return run_tool(a).stdout
+    return run_gate(a)
 
 
 def is_macho64(path):
@@ -274,7 +274,11 @@ def resolve_install(ov, name, importer):
         cands.append(os.path.join(os.path.dirname(importer), name.split("/", 1)[1]))
     for c in cands:
         if os.path.exists(c):
-            return thin_cached(os.path.realpath(c))
+            rp = os.path.realpath(c)
+            # a load target that is not a readable Mach-O image (archive, broken link, text) is no provider
+            if _magic(rp) not in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
+                continue
+            return thin_cached(rp)
     return None
 
 
@@ -379,7 +383,14 @@ def sdk_type(sym, sdk=None):
     structs CMTime / CATransform3D / callbacks; other is a non-string object (UTType *, blocks, os_log_t)."""
     nm = sym[1:]
     if sdk:
-        out = run("grep", "-rhwE", "--include=*.h", r"%s *(;|[A-Z_]+ *;|__OSX|API_|NS_|CF_|CA_|CV_)" % re.escape(nm), sdk)
+        g = run_tool(("grep", "-rhwE", "--include=*.h",
+                      r"%s *(;|[A-Z_]+ *;|__OSX|API_|NS_|CF_|CA_|CV_)" % re.escape(nm), sdk))
+        # grep exits 1 on no match: an empty result, not a failed read; 2+ or a signal is an error
+        if g.returncode not in (0, 1):
+            code = "signal %d" % (-g.returncode) if g.returncode < 0 else "exit %d" % g.returncode
+            first = (g.stderr.strip().splitlines() or [""])[0]
+            raise SystemExit("grep failed on %s (%s): %s" % (sdk, code, first))
+        out = g.stdout
         for l in out.splitlines():
             pre = l.split(nm)[0]
             if "(" in pre:
