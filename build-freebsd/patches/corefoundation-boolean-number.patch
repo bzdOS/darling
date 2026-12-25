@@ -1,0 +1,81 @@
+--- a/CFNumber.c
++++ b/CFNumber.c
+@@ -33,6 +33,16 @@
+ #include <float.h>
+ #include <stdio.h>
+ 
++/* START_BOOLEAN_AS_NUMBER */
++/* A CFBoolean is an NSNumber without the layout of a CFNumber: the functions below ask it by its methods, as they ask a
++ * number of a class of its own. */
++CF_INLINE Boolean __CFNumberIsBoolean(const void *number) {
++    return number == (const void *)kCFBooleanTrue || number == (const void *)kCFBooleanFalse;
++}
++#undef CF_IS_OBJC
++#define CF_IS_OBJC(typeID, obj) (!_CFIsCFObject(obj) || (__CFNumberIsBoolean(obj) && (typeID) == CFNumberGetTypeID()))
++/* END_BOOLEAN_AS_NUMBER */
++
+ 
+ #if DEPLOYMENT_TARGET_WINDOWS
+ #define isnan(A) _isnan(A)
+--- a/NSNumber.m
++++ b/NSNumber.m
+@@ -315,7 +315,8 @@
+         return NO;
+     }
+ 
+-    if (![other isNSNumber__])
++    // a boolean equals the number it converts to; without Foundation it does not call itself one
++    if (![other isNSNumber__] && other != (id)kCFBooleanTrue && other != (id)kCFBooleanFalse)
+     {
+         return NO;
+     }
+@@ -361,11 +362,12 @@
+         double d = [other doubleValue];
+         double s = self == (id)kCFBooleanTrue ? 1.0 : 0.0;
+ 
++        // as CFNumberCompare has it, a boolean is above NaN and not equal to it
+         if (s < d)
+         {
+             return NSOrderedAscending;
+         }
+-        else if (s > d)
++        else if (s > d || d != d)
+         {
+             return NSOrderedDescending;
+         }
+@@ -420,8 +422,8 @@
+             return YES;
+         case kCFNumberSInt32Type:
+         case kCFNumberIntType:
+-        case kCFNumberLongType:
+ #if !(__LP64__ || (TARGET_OS_EMBEDDED && !TARGET_OS_IPHONE) || TARGET_OS_WIN32 || NS_BUILD_32_LIKE_64)
++        case kCFNumberLongType:
+         case kCFNumberCFIndexType:
+         case kCFNumberNSIntegerType:
+ #endif
+@@ -430,16 +432,24 @@
+         case kCFNumberSInt64Type:
+         case kCFNumberLongLongType:
+ #if __LP64__ || (TARGET_OS_EMBEDDED && !TARGET_OS_IPHONE) || TARGET_OS_WIN32 || NS_BUILD_32_LIKE_64
++        case kCFNumberLongType:
+         case kCFNumberCFIndexType:
+         case kCFNumberNSIntegerType:
+ #endif
+             *(long long *)val = [self longLongValue];
+             return YES;
+         case kCFNumberFloat32Type:
+-        case kCFNumberFloat64Type:
+         case kCFNumberFloatType:
++#if !__LP64__
+         case kCFNumberCGFloatType:
++#endif
++            *(float *)val = [self floatValue];
++            return YES;
++        case kCFNumberFloat64Type:
+         case kCFNumberDoubleType:
++#if __LP64__
++        case kCFNumberCGFloatType:
++#endif
+             *(double *)val = [self doubleValue];
+             return YES;
+         default:

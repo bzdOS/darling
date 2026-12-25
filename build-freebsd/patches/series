@@ -1087,6 +1087,8 @@ xnu no-sigpipe.patch
 corefoundation corefoundation-number-compare.patch
 # foundation-number-compare.patch: an NSNumber equals the same number of another class from either side. Checked by constant-literals-probe.
 foundation foundation-number-compare.patch
+# corefoundation-boolean-number.patch: the CFNumber functions take a CFBoolean for the number it converts to. Checked by constant-literals-probe.
+corefoundation corefoundation-boolean-number.patch
 # darlingserver-user-dirs.patch: the server reads user-dirs.dirs instead of running xdg-user-dir
 darlingserver darlingserver-user-dirs.patch
 # udp-options.patch: UDP options and cmsg types for QUIC
