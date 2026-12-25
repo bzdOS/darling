@@ -511,6 +511,12 @@ mldr_sockopt_to_host(long *level, long *opt)
          * including accept inheritance, dup/fork sharing and getsockopt. */
         { 1, 1022, SO_NOSIGPIPE },
         /* END_NOSIGPIPE_OPTION */
+        /* START_UDP_OPTIONS */
+        /* 1023 is private like 1022: Linux has no option of IP_DONTFRAG's meaning */
+        { IPPROTO_IP, 1023, IP_DONTFRAG }, { IPPROTO_IP, 13, IP_RECVTOS },
+        { IPPROTO_IPV6, 62, IPV6_DONTFRAG }, { IPPROTO_IPV6, 66, IPV6_RECVTCLASS },
+        { IPPROTO_IPV6, 67, IPV6_TCLASS },
+        /* END_UDP_OPTIONS */
         { IPPROTO_IP, 1, IP_TOS }, { IPPROTO_IP, 2, IP_TTL }, { IPPROTO_IP, 3, IP_HDRINCL },
         { IPPROTO_IP, 4, IP_OPTIONS }, { IPPROTO_IP, 6, IP_RECVOPTS }, { IPPROTO_IP, 7, IP_RETOPTS },
         { IPPROTO_IP, 12, IP_RECVTTL }, { IPPROTO_IP, 32, IP_MULTICAST_IF }, { IPPROTO_IP, 33, IP_MULTICAST_TTL },

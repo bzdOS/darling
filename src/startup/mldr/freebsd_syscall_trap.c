@@ -1297,6 +1297,45 @@ static void mldr_msghdr_to_host(const struct mldr_linux_msghdr *gh, struct msghd
 }
 /* END_LINUX_MSGHDR */
 
+/* START_CMSG_TYPE_XLATE */
+/* What the two sides call the control messages of a socket (Linux numbers first; SOL_SOCKET is 1 there). The
+ * host names a received TOS or TTL by the option which asked for it */
+static const struct mldr_cmsg_row { int linux_level, linux_type, host_level, host_sent, host_received; }
+mldr_cmsg_types[] = {
+    { IPPROTO_IP, 1 /* IP_TOS */, IPPROTO_IP, IP_TOS, IP_RECVTOS },
+    { IPPROTO_IP, 2 /* IP_TTL */, IPPROTO_IP, IP_TTL, IP_RECVTTL },
+    { IPPROTO_IPV6, 67 /* IPV6_TCLASS */, IPPROTO_IPV6, IPV6_TCLASS, IPV6_TCLASS },
+    { IPPROTO_IPV6, 50 /* IPV6_PKTINFO */, IPPROTO_IPV6, IPV6_PKTINFO, IPV6_PKTINFO },
+    { IPPROTO_IPV6, 52 /* IPV6_HOPLIMIT */, IPPROTO_IPV6, IPV6_HOPLIMIT, IPV6_HOPLIMIT },
+    /* RFC 2292, which the host headers name for the kernel only */
+    { IPPROTO_IPV6, 2 /* IPV6_2292PKTINFO */, IPPROTO_IPV6, 19, 19 },
+    { IPPROTO_IPV6, 8 /* IPV6_2292HOPLIMIT */, IPPROTO_IPV6, 20, 20 },
+    { 1, 29 /* SCM_TIMESTAMP */, SOL_SOCKET, SCM_TIMESTAMP, SCM_TIMESTAMP },
+};
+
+/* the other side's type of a control message, or -1 for one the table does not name; the level is the source's */
+static int mldr_cmsg_type(int level, int type, int to_bsd)
+{
+    size_t i;
+
+    for (i = 0; i < sizeof(mldr_cmsg_types) / sizeof(mldr_cmsg_types[0]); i++) {
+        const struct mldr_cmsg_row *row = &mldr_cmsg_types[i];
+
+        if (to_bsd && row->linux_level == level && row->linux_type == type)
+            return row->host_sent;
+        if (!to_bsd && row->host_level == level && row->host_received == type)
+            return row->linux_type;
+    }
+    return -1;
+}
+/* END_CMSG_TYPE_XLATE */
+
+/* a block already in the Linux layout which carries descriptors: only its data may be closed */
+static int mldr_cmsg_carries_rights(const unsigned char *block)
+{
+    return *(const int *)(block + 8) == 1 /* SOL_SOCKET */ && *(const int *)(block + 12) == SCM_RIGHTS;
+}
+
 /* Ancillary data bridge (SCM_RIGHTS). Linux: struct cmsghdr { size_t len; int
  * level; int type; } and SOL_SOCKET == 1. FreeBSD: { socklen_t len; int level;
  * int type; } and SOL_SOCKET == 0xffff. CMSG_LEN is 16 + data in both (the
@@ -1335,9 +1374,13 @@ static void mldr_cmsg_convert(void *ctl, size_t total, int to_bsd)
                 if (strcmp(e->src_const, "SOL_SOCKET") != 0) continue;
                 if (level == (int)mldr_xlate_src_value(e)) { out_level = (int)mldr_xlate_dst_value(e); break; }
             }
-            *(uint32_t *)h = (uint32_t)len;
+            int out_type = mldr_cmsg_type(level, type, 1);
+            /* XNU and Linux take a sent IP_TOS as an int, the host as one byte */
+            int tos_word = level == IPPROTO_IP && out_type == IP_TOS && len == 16 + sizeof(int);
+
+            *(uint32_t *)h = tos_word ? 16 + 1 : (uint32_t)len;
             *(int *)(h + 4) = out_level;
-            *(int *)(h + 8) = type;
+            *(int *)(h + 8) = out_type < 0 ? type : out_type;
             *(int *)(h + 12) = 0;
         } else {
             const mldr_const_xlate_entry *e;
@@ -1349,9 +1392,11 @@ static void mldr_cmsg_convert(void *ctl, size_t total, int to_bsd)
                 if (strcmp(e->src_const, "SOL_SOCKET") != 0) continue;
                 if (level == (int)mldr_xlate_src_value(e)) { out_level = (int)mldr_xlate_dst_value(e); break; }
             }
+            int out_type = mldr_cmsg_type(level, type, 0);
+
             *(uint64_t *)h = len;
             *(int *)(h + 8) = out_level;
-            *(int *)(h + 12) = type;
+            *(int *)(h + 12) = out_type < 0 ? type : out_type;
             /* END_CMSG_LEVEL_XLATE */
         }
         off += (len + 7) & ~(size_t)7;
@@ -4212,7 +4257,8 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         /* The kernel truncates ancillary data to the buffer it is given, and the
          * server's message carries a credentials cmsg ahead of the SCM_RIGHTS one;
          * a buffer sized for one descriptor (what the guest passes) then loses the
-         * descriptor. Receive into a larger buffer, keep only SCM_RIGHTS, copy back. */
+         * descriptor. Receive into a larger buffer, keep what the guest has a name
+         * for, copy back. */
         void *orig_ctl = mh->msg_control;
         socklen_t orig_ctllen = mh->msg_controllen;
         unsigned char big_ctl[512];
@@ -4256,9 +4302,10 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         if (orig_ctl != NULL && orig_ctllen > 0) {
             size_t outlen = 0;
             if (r >= 0) {
-                /* keep only SCM_RIGHTS (Linux would not deliver credentials without
-                 * SO_PASSCRED, and the guest client reads the FIRST cmsg and insists
-                 * it is SCM_RIGHTS), compacting in place */
+                /* keep SCM_RIGHTS and the messages of mldr_cmsg_types, which a socket option
+                 * asked for (Linux would not deliver credentials without SO_PASSCRED, and
+                 * the guest client reads the FIRST cmsg and insists it is SCM_RIGHTS),
+                 * compacting in place */
                 unsigned char *c = big_ctl;
                 size_t total = mh->msg_controllen, off = 0;
                 while (off + 12 <= total) {
@@ -4268,7 +4315,7 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
                     if (len < 12 || off + len > total)
                         break;
                     size_t step = (len + 7) & ~(size_t)7;
-                    if (level == 0xffff && type == 1 /* SCM_RIGHTS */) {
+                    if ((level == SOL_SOCKET && type == SCM_RIGHTS) || mldr_cmsg_type(level, type, 0) >= 0) {
                         if (outlen != off)
                             memmove(c + outlen, h, len);
                         outlen += step;
@@ -4279,24 +4326,28 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
                     outlen = total;
                 mldr_cmsg_convert(big_ctl, outlen, 0);
                 if (outlen > orig_ctllen) {
-                    /* like Linux (scm_detach_fds): deliver the descriptors that fit, close the
-                     * others so they do not leak, and say MSG_CTRUNC */
+                    /* like Linux (scm_detach_fds, put_cmsg): deliver what fits, close the
+                     * descriptors that do not so they do not leak, and say MSG_CTRUNC */
                     size_t o = 0, kept = 0;
                     while (o + 16 <= outlen) {
                         uint64_t l = *(uint64_t *)(big_ctl + o);
                         if (l < 16 || o + l > outlen)
                             break;
                         size_t room = orig_ctllen > o ? orig_ctllen - o : 0;
-                        size_t fds = (l - 16) / sizeof(int), fit = fds;
+                        size_t len = l;
                         if (l > room) {
-                            fit = room >= 16 ? (room - 16) / sizeof(int) : 0;
+                            len = room >= 16 ? room : 0;
                             ctrunc = 1;
+                            if (mldr_cmsg_carries_rights(big_ctl + o)) {
+                                size_t fds = (l - 16) / sizeof(int);
+                                size_t fit = len ? (len - 16) / sizeof(int) : 0;
+                                for (size_t k = fit; k < fds; k++)
+                                    freebsd_raw_syscall(SYS_close,
+                                        *(int *)(big_ctl + o + 16 + k * sizeof(int)), 0, 0, 0, 0, 0);
+                                len = fit ? 16 + fit * sizeof(int) : 0;
+                            }
                         }
-                        for (size_t k = fit; k < fds; k++)
-                            freebsd_raw_syscall(SYS_close, *(int *)(big_ctl + o + 16 + k * sizeof(int)),
-                                0, 0, 0, 0, 0);
-                        if (l <= room || fit > 0) {
-                            size_t len = l <= room ? l : 16 + fit * sizeof(int);
+                        if (len) {
                             *(uint64_t *)(big_ctl + o) = len;
                             kept = o + ((len + 7) & ~(size_t)7);
                             if (kept > orig_ctllen)
@@ -4314,7 +4365,7 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
                         uint64_t clen = *(uint64_t *)(big_ctl + co);
                         if (clen < 16 || co + clen > outlen)
                             break;
-                        size_t nfds = (clen - 16) / sizeof(int);
+                        size_t nfds = mldr_cmsg_carries_rights(big_ctl + co) ? (clen - 16) / sizeof(int) : 0;
                         for (size_t k = 0; k < nfds; k++)
                             freebsd_raw_syscall(SYS_close,
                                 *(int *)(big_ctl + co + 16 + k * sizeof(int)),

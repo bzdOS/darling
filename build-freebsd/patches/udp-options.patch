@@ -1,0 +1,302 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/conversion/network/getsockopt.h b/darling/src/libsystem_kernel/emulation/include/conversion/network/getsockopt.h
+index 8386d90..f56ccbb 100644
+--- a/darling/src/libsystem_kernel/emulation/include/conversion/network/getsockopt.h
++++ b/darling/src/libsystem_kernel/emulation/include/conversion/network/getsockopt.h
+@@ -13,6 +13,8 @@
+ #define XNU_IPPROTO_TCP		6
+ #define XNU_IPPROTO_IPV6	41
+ 
++#define BSD_SCM_TIMESTAMP	2
++
+ enum
+ {
+ 	LINUX_SO_DEBUG = 1,
+@@ -98,6 +100,11 @@ enum
+ 	LINUX_IP_RECVOPTS = 6,
+ 	LINUX_IP_RETOPTS,
+ 	LINUX_IP_RECVTTL = 12,
++	LINUX_IP_RECVTOS = 13,
++	/* START_DONTFRAG_OPTION_ID */
++	/* private like LINUX_SO_NOSIGPIPE: Linux has no option of IP_DONTFRAG's meaning */
++	LINUX_IP_DONTFRAG = 1023,
++	/* END_DONTFRAG_OPTION_ID */
+ 	LINUX_IP_MULTICAST_IF = 32,
+ 	LINUX_IP_MULTICAST_TTL,
+ 	LINUX_IP_MULTICAST_LOOP,
+@@ -120,6 +127,8 @@ enum
+ 	BSD_IP_ADD_MEMBERSHIP,
+ 	BSD_IP_DROP_MEMBERSHIP,
+ 	BSD_IP_RECVTTL = 24,
++	BSD_IP_RECVTOS = 27,
++	BSD_IP_DONTFRAG = 28,
+ };
+ 
+ enum
+@@ -139,6 +148,11 @@ enum
+ 	LINUX_IPV6_JOIN_GROUP,
+ 	LINUX_IPV6_LEAVE_GROUP,
+ 	LINUX_IPV6_V6ONLY = 26,
++	LINUX_IPV6_PKTINFO = 50,
++	LINUX_IPV6_HOPLIMIT = 52,
++	LINUX_IPV6_DONTFRAG = 62,
++	LINUX_IPV6_RECVTCLASS = 66,
++	LINUX_IPV6_TCLASS,
+ };
+ 
+ enum
+@@ -156,6 +170,12 @@ enum
+ 	BSD_IPV6_2292DSTOPTS,
+ 	BSD_IPV6_2292RTHDR,
+ 	BSD_IPV6_V6ONLY = 27,
++	BSD_IPV6_RECVTCLASS = 35,
++	BSD_IPV6_TCLASS = 36,
++	/* the RFC 3542 control messages */
++	BSD_IPV6_PKTINFO = 46,
++	BSD_IPV6_HOPLIMIT = 47,
++	BSD_IPV6_DONTFRAG = 62,
+ };
+ 
+ struct xnu_linger
+@@ -166,4 +186,9 @@ struct xnu_linger
+ 
+ int sockopt_bsd_to_linux(int* level, int* optname, void** optval, void* optbuf);
+ 
++/* START_CMSG_TYPE_XLATE */
++int cmsg_type_bsd_to_linux(int bsd_level, int type);
++int cmsg_type_linux_to_bsd(int linux_level, int type);
++/* END_CMSG_TYPE_XLATE */
++
+ #endif // DARLING_CONVERSION_NETWORK_GETSOCKOPT
+diff --git a/darling/src/libsystem_kernel/emulation/src/conversion/network/getsockopt.c b/darling/src/libsystem_kernel/emulation/src/conversion/network/getsockopt.c
+index 68fb4a0..2c134c8 100644
+--- a/darling/src/libsystem_kernel/emulation/src/conversion/network/getsockopt.c
++++ b/darling/src/libsystem_kernel/emulation/src/conversion/network/getsockopt.c
+@@ -9,15 +9,8 @@ extern void* memset(void*, int, __SIZE_TYPE__);
+ 
+ int sockopt_bsd_to_linux(int* level, int* optname, void** optval, void* optbuf)
+ {
+-	/* TCP_NODELAY and LOCAL_PEERCRED both have values of 1 */
+-	if (*optname == LOCAL_PEERCRED && *level == XNU_IPPROTO_IP)
+-	{
+-		struct xucred* c = (struct xucred*) optbuf;
+-		// Simulate euid 0
+-		memset(c, 0, sizeof(*c));
+-		*optname = 0;
+-		return 0;
+-	}
++	/* LOCAL_PEERCRED shares its number with IP_OPTIONS; it is resolved by the
++	 * caller, which knows the socket family, so do not intercept it here. */
+ 	if (*level == BSD_SOL_SOCKET)
+ 	{
+ 		*level = LINUX_SOL_SOCKET;
+@@ -39,7 +32,7 @@ int sockopt_bsd_to_linux(int* level, int* optname, void** optval, void* optbuf)
+ 			case BSD_SO_TIMESTAMP:
+ 				*optname = LINUX_SO_TIMESTAMP; break;
+ 			case BSD_SO_USELOOPBACK:
+-				return -ENOTSUP;
++				return -ENOPROTOOPT;
+ 			case BSD_SO_LINGER_TICKS:
+ 			{
+ 				if (optval != NULL)
+@@ -82,7 +75,7 @@ int sockopt_bsd_to_linux(int* level, int* optname, void** optval, void* optbuf)
+ 				*optname = LINUX_SO_NOSIGPIPE; break;
+ 			/* END_NOSIGPIPE_XLATE */
+ 			default:
+-				return -EINVAL;
++				return -ENOPROTOOPT;
+ 		}
+ 	}
+ 	else if (*level == XNU_IPPROTO_TCP)
+@@ -99,7 +92,7 @@ int sockopt_bsd_to_linux(int* level, int* optname, void** optval, void* optbuf)
+ 			case BSD_TCP_KEEPCNT:
+ 				*optname = LINUX_TCP_KEEPCNT; break;
+ 			default:
+-				return -ENOTSUP;
++				return -ENOPROTOOPT;
+ 		}
+ 	}
+ 	else if (*level == XNU_IPPROTO_IP)
+@@ -131,8 +124,12 @@ int sockopt_bsd_to_linux(int* level, int* optname, void** optval, void* optbuf)
+ 				*optname = LINUX_IP_DROP_MEMBERSHIP; break;
+ 			case BSD_IP_RECVTTL:
+ 				*optname = LINUX_IP_RECVTTL; break;
++			case BSD_IP_RECVTOS:
++				*optname = LINUX_IP_RECVTOS; break;
++			case BSD_IP_DONTFRAG:
++				*optname = LINUX_IP_DONTFRAG; break;
+ 			default:
+-				return -ENOTSUP;
++				return -ENOPROTOOPT;
+ 		}
+ 	}
+ 	else if (*level == XNU_IPPROTO_IPV6)
+@@ -165,10 +162,51 @@ int sockopt_bsd_to_linux(int* level, int* optname, void** optval, void* optbuf)
+ 				*optname = LINUX_IPV6_2292RTHDR; break;
+ 			case BSD_IPV6_V6ONLY:
+ 				*optname = LINUX_IPV6_V6ONLY; break;
++			case BSD_IPV6_RECVTCLASS:
++				*optname = LINUX_IPV6_RECVTCLASS; break;
++			case BSD_IPV6_TCLASS:
++				*optname = LINUX_IPV6_TCLASS; break;
++			case BSD_IPV6_DONTFRAG:
++				*optname = LINUX_IPV6_DONTFRAG; break;
+ 			default:
+-				return -ENOTSUP;
++				return -ENOPROTOOPT;
+ 		}
+ 	}
+ 	
+ 	return 0;
+ }
++
++/* START_CMSG_TYPE_XLATE */
++/* The types of control messages; the levels are those of the two sides. The first row wins: a TOS or TTL from
++ * the Linux side is a received one here (IP_RECVTOS, IP_RECVTTL), a sent one is IP_TOS or IP_TTL */
++static const struct { int bsd_level, bsd_type, linux_level, linux_type; } cmsg_types[] = {
++	{ XNU_IPPROTO_IP,   BSD_IP_RECVTOS,        XNU_IPPROTO_IP,   LINUX_IP_TOS },
++	{ XNU_IPPROTO_IP,   BSD_IP_TOS,            XNU_IPPROTO_IP,   LINUX_IP_TOS },
++	{ XNU_IPPROTO_IP,   BSD_IP_RECVTTL,        XNU_IPPROTO_IP,   LINUX_IP_TTL },
++	{ XNU_IPPROTO_IP,   BSD_IP_TTL,            XNU_IPPROTO_IP,   LINUX_IP_TTL },
++	{ XNU_IPPROTO_IPV6, BSD_IPV6_TCLASS,       XNU_IPPROTO_IPV6, LINUX_IPV6_TCLASS },
++	{ XNU_IPPROTO_IPV6, BSD_IPV6_PKTINFO,      XNU_IPPROTO_IPV6, LINUX_IPV6_PKTINFO },
++	{ XNU_IPPROTO_IPV6, BSD_IPV6_HOPLIMIT,     XNU_IPPROTO_IPV6, LINUX_IPV6_HOPLIMIT },
++	{ XNU_IPPROTO_IPV6, BSD_IPV6_2292PKTINFO,  XNU_IPPROTO_IPV6, LINUX_IPV6_2292PKTINFO },
++	{ XNU_IPPROTO_IPV6, BSD_IPV6_2292HOPLIMIT, XNU_IPPROTO_IPV6, LINUX_IPV6_2292HOPLIMIT },
++	{ BSD_SOL_SOCKET,   BSD_SCM_TIMESTAMP,     LINUX_SOL_SOCKET, LINUX_SO_TIMESTAMP },
++};
++
++int cmsg_type_bsd_to_linux(int bsd_level, int type)
++{
++	size_t i;
++	for (i = 0; i < sizeof(cmsg_types) / sizeof(cmsg_types[0]); i++)
++		if (cmsg_types[i].bsd_level == bsd_level && cmsg_types[i].bsd_type == type)
++			return cmsg_types[i].linux_type;
++	return type;
++}
++
++int cmsg_type_linux_to_bsd(int linux_level, int type)
++{
++	size_t i;
++	for (i = 0; i < sizeof(cmsg_types) / sizeof(cmsg_types[0]); i++)
++		if (cmsg_types[i].linux_level == linux_level && cmsg_types[i].linux_type == type)
++			return cmsg_types[i].bsd_type;
++	return type;
++}
++/* END_CMSG_TYPE_XLATE */
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/getsockopt.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/getsockopt.c
+index 378fe38..d0c3ec2 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/getsockopt.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/getsockopt.c
+@@ -7,6 +7,7 @@
+ 
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
++#include <darling/emulation/conversion/network/duct.h>
+ #include <darling/emulation/conversion/network/getsockopt.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/xnu_syscall/bsd/helper/misc/sysctl_proc.h>
+@@ -35,6 +36,22 @@ static long sockopt_give(const void* value, int len, void* optval, int* optlen)
+ }
+ /* END_SOCKOPT_GIVE */
+ 
++/* START_SOCKOPT_LOCAL_SOCKET */
++// a failed call says no, and the caller's own call then reports what is wrong with the descriptor
++static int sockopt_on_local_socket(int fd)
++{
++	struct sockaddr_kernel addr = { 0 };
++	int len = sizeof(addr), ret;
++
++#ifdef __NR_socketcall
++	ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_GETSOCKNAME, ((long[6]) { fd, &addr, &len }));
++#else
++	ret = LINUX_SYSCALL(__NR_getsockname, fd, &addr, &len);
++#endif
++	return ret >= 0 && addr.linux_family == LINUX_PF_LOCAL;
++}
++/* END_SOCKOPT_LOCAL_SOCKET */
++
+ long sys_getsockopt(int fd, int level, int optname, void* optval, int* optlen)
+ {
+ 	int ret, linux_level, linux_optname;
+@@ -42,15 +59,30 @@ long sys_getsockopt(int fd, int level, int optname, void* optval, int* optlen)
+ 	linux_level = level;
+ 	linux_optname = optname;
+ 	
+-	// answered here, without a host call (IP_OPTIONS has the same level and number)
+-	if (level == XNU_IPPROTO_IP && optname == LOCAL_PEERCRED)
++	/* START_LOCAL_PEERCRED */
++	// LOCAL_PEERCRED has the level and the number of IP_OPTIONS: only a local socket has a peer to describe
++	if (level == XNU_IPPROTO_IP && optname == LOCAL_PEERCRED && sockopt_on_local_socket(fd))
+ 	{
++		struct { int pid; unsigned int uid, gid; } peer;
++		int peer_len = sizeof(peer);
+ 		struct xucred cred;
+ 
+-		// Simulate euid 0
++#ifdef __NR_socketcall
++		ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_GETSOCKOPT,
++				((long[6]) { fd, LINUX_SOL_SOCKET, LINUX_SO_PEERCRED, &peer, &peer_len, 0 }));
++#else
++		ret = LINUX_SYSCALL(__NR_getsockopt, fd, LINUX_SOL_SOCKET, LINUX_SO_PEERCRED, &peer, &peer_len);
++#endif
++		// the host refuses as XNU does: no peer yet, a datagram socket
++		if (ret < 0)
++			return errno_linux_to_bsd(ret);
++
++		// the host's ids are not the guest's: the peer is described as the guest's root, in one group
+ 		memset(&cred, 0, sizeof(cred));
++		cred.cr_ngroups = 1;
+ 		return sockopt_give(&cred, sizeof(cred), optval, optlen);
+ 	}
++	/* END_LOCAL_PEERCRED */
+ 
+ 	// SOL_LOCAL and IPPROTO_IP are both level 0, so LOCAL_PEERPID and
+ 	// LOCAL_PEEREPID have the numbers of IP options: the host says whether there
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/recvmsg.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/recvmsg.c
+index 89baeb6..a7d2a74 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/recvmsg.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/recvmsg.c
+@@ -44,8 +44,12 @@ long sys_recvmsg_nocancel(int socket, struct bsd_msghdr* msg, int flags)
+ 	else if (msg->msg_control != NULL && msg->msg_controllen > 0)
+ 	{
+ 		// __simple_printf("controllen=%d\n", msg->msg_controllen);
+-		lmsg.msg_controllen = LINUX_CMSG_ALIGN(msg->msg_controllen + LINUX_BSD_CMSGHDR_SIZE_DIFFERENCE);
++		// a Linux block takes at most half as much again as a BSD one: with twice the caller's room the host
++		// keeps every message which fits the caller, and what does not is cut below
++		lmsg.msg_controllen = LINUX_CMSG_ALIGN(2 * (size_t) msg->msg_controllen);
+ 		lchdr = (struct linux_cmsghdr*) malloc(lmsg.msg_controllen);
++		if (lchdr == NULL)
++			return -ENOMEM;
+ 		lmsg.msg_control = lchdr;
+ 	}
+ 	else
+@@ -114,7 +118,7 @@ long sys_recvmsg_nocancel(int socket, struct bsd_msghdr* msg, int flags)
+ 					{
+ 						bnext->cmsg_len = sizeof(struct bsd_cmsghdr) + data;
+ 						bnext->cmsg_level = socket_level_linux_to_bsd(lnext->cmsg_level);
+-						bnext->cmsg_type = lnext->cmsg_type;
++						bnext->cmsg_type = cmsg_type_linux_to_bsd(lnext->cmsg_level, lnext->cmsg_type);
+ 						memcpy(bnext->cmsg_data, lnext->cmsg_data, data);
+ 						bpos += BSD_CMSG_ALIGN(bnext->cmsg_len);
+ 					}
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/sendmsg.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/sendmsg.c
+index 7e92b6a..1200926 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/sendmsg.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/sendmsg.c
+@@ -7,6 +7,7 @@
+ #include <darling/emulation/common/guarded/guest.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/conversion/network/duct.h>
++#include <darling/emulation/conversion/network/getsockopt.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/xnu_syscall/bsd/helper/network/duct.h>
+ #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+@@ -76,7 +77,7 @@ long sys_sendmsg_nocancel(int socket, const struct bsd_msghdr* msg, int flags)
+ 
+ 			lnext->cmsg_len = bchdr->cmsg_len + LINUX_BSD_CMSGHDR_SIZE_DIFFERENCE;
+ 			lnext->cmsg_level = socket_level_bsd_to_linux(bchdr->cmsg_level);
+-			lnext->cmsg_type = bchdr->cmsg_type;
++			lnext->cmsg_type = cmsg_type_bsd_to_linux(bchdr->cmsg_level, bchdr->cmsg_type);
+ 			memcpy(lnext->cmsg_data, bchdr->cmsg_data, bchdr->cmsg_len - sizeof(struct bsd_cmsghdr));
+ 
+ 			lpos += LINUX_CMSG_ALIGN(lnext->cmsg_len);

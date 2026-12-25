@@ -1065,3 +1065,5 @@ cocotron cocotron-wayland-connection-lost.patch
 xnu xnu-emulation-cancel-points.patch
 # no-sigpipe.patch: SO_NOSIGPIPE, F_SETNOSIGPIPE and F_GETNOSIGPIPE reach the host socket
 xnu no-sigpipe.patch
+# udp-options.patch: UDP options and cmsg types for QUIC
+xnu udp-options.patch
