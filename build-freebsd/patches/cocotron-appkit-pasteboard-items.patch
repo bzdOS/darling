@@ -1,0 +1,990 @@
+--- a/AppKit/NSPasteboard.m
++++ b/AppKit/NSPasteboard.m
+@@ -19,16 +19,24 @@
+ 
+ #import <AppKit/NSDisplay.h>
+ #import <AppKit/NSPasteboard.h>
++#import <AppKit/NSPasteboardItem.h>
+ #import <AppKit/NSRaise.h>
+-#include <stdio.h>
++#include <unistd.h>
++
++@interface NSPasteboardItem (NSPasteboardPrivate)
++- (id) _initWithPasteboard: (NSPasteboard *) pasteboard;
++- (BOOL) _isOnPasteboard: (NSPasteboard *) pasteboard;
++- (NSData *) _dataForType: (NSPasteboardType) type
++              pasteboard: (NSPasteboard *) pasteboard;
++@end
+ 
+ const NSPasteboardType NSPasteboardTypeString = @"NSStringPboardType";
+ const NSPasteboardType NSPasteboardTypePDF = @"NSPDFPboardType";
+-const NSPasteboardType NSPasteboardTypePNG = @"NSPDFPboardType";
++const NSPasteboardType NSPasteboardTypePNG = @"public.png";
+ const NSPasteboardType NSPasteboardTypeTIFF = @"NSTIFFPboardType";
+ const NSPasteboardType NSPasteboardTypeRTF = @"NSRTFPboardType";
+ const NSPasteboardType NSPasteboardTypeRTFD = @"NSRTFDPboardType";
+-const NSPasteboardType NSPasteboardTypeHTML = @"NSPasteboardTypeHTML";
++const NSPasteboardType NSPasteboardTypeHTML = @"public.html";
+ const NSPasteboardType NSPasteboardTypeTabularText = @"NSTabularTextPboardType";
+ const NSPasteboardType NSPasteboardTypeFont = @"NSFontPboardType";
+ const NSPasteboardType NSPasteboardTypeRuler = @"NSRulerPboardType";
+@@ -77,8 +85,90 @@
+         NSPasteboardURLReadingContentsConformToTypesKey =
+                 @"NSPasteboardURLReadingContentsConformToTypesKey";
+ 
++/* START_PASTEBOARD_TYPE_NAMES */
++// Two names of one datum: a UTI and the name from before UTIs. A board stores it
++// once and answers to both.
++static NSString *const typeNames[][2] = {
++    { @"NSStringPboardType", @"public.utf8-plain-text" },
++    { @"public.html", @"Apple HTML pasteboard type" },
++    { @"public.rtf", @"NSRTFPboardType" },
++    { @"public.tiff", @"NSTIFFPboardType" },
++    { @"com.adobe.pdf", @"NSPDFPboardType" },
++};
++
++static BOOL typeConforms(NSString *have, NSString *want) {
++    have = [NSPasteboard _canonicalType: have];
++    want = [NSPasteboard _canonicalType: want];
++    if ([have isEqualToString: want] || [want isEqualToString: @"public.data"]) {
++        return YES;
++    }
++    if ([want isEqualToString: @"public.plain-text"]) {
++        return [have isEqualToString: NSStringPboardType];
++    }
++    if ([want isEqualToString: @"public.text"]) {
++        return [have isEqualToString: NSStringPboardType] ||
++               [have isEqualToString: @"public.html"] ||
++               [have isEqualToString: @"public.rtf"];
++    }
++    if ([want isEqualToString: @"public.image"]) {
++        return [have isEqualToString: @"public.png"] ||
++               [have isEqualToString: @"public.tiff"];
++    }
++    return [want isEqualToString: @"public.url"] &&
++           [have isEqualToString: @"public.file-url"];
++}
++
++static id propertyListFromData(NSData *data) {
++    return [NSPropertyListSerialization
++            propertyListFromData: data
++                mutabilityOption: NSPropertyListImmutable
++                          format: NULL
++                errorDescription: NULL];
++}
++/* END_PASTEBOARD_TYPE_NAMES */
++
+ @implementation NSPasteboard
+ 
+++ (NSArray<NSPasteboardType> *) _namesOfType: (NSPasteboardType) type {
++    for (size_t i = 0; i < sizeof(typeNames) / sizeof(typeNames[0]); i++) {
++        if ([type isEqualToString: typeNames[i][0]] ||
++            [type isEqualToString: typeNames[i][1]]) {
++            return [NSArray
++                    arrayWithObjects: typeNames[i][0], typeNames[i][1], nil];
++        }
++    }
++    return type != nil ? [NSArray arrayWithObject: type] : [NSArray array];
++}
++
+++ (NSPasteboardType) _canonicalType: (NSPasteboardType) type {
++    NSArray *names = [self _namesOfType: type];
++    return [names count] > 0 ? [names objectAtIndex: 0] : nil;
++}
++
++// types whose property list is a text itself, not an archive of one
+++ (BOOL) _isTextType: (NSPasteboardType) type {
++    NSString *name = [self _canonicalType: type];
++    return [name isEqualToString: NSStringPboardType] ||
++           [name isEqualToString: @"public.file-url"] ||
++           [name isEqualToString: @"public.url"] ||
++           [name isEqualToString: @"public.url-name"];
++}
++
++// UTF-8 unless a byte order mark says otherwise
+++ (NSString *) _stringWithPasteboardData: (NSData *) data {
++    if (data == nil) {
++        return nil;
++    }
++    const unsigned char *bytes = [data bytes];
++    NSStringEncoding encoding = NSUTF8StringEncoding;
++    if ([data length] >= 2 && ((bytes[0] == 0xff && bytes[1] == 0xfe) ||
++                               (bytes[0] == 0xfe && bytes[1] == 0xff))) {
++        encoding = NSUnicodeStringEncoding;
++    }
++    return [[[NSString alloc] initWithData: data encoding: encoding]
++            autorelease];
++}
++
+ + (NSPasteboard *) generalPasteboard {
+     return [self pasteboardWithName: NSGeneralPboard];
+ }
+@@ -87,6 +177,15 @@
+     return [[NSDisplay currentDisplay] pasteboardWithName: name];
+ }
+ 
+++ (NSPasteboard *) pasteboardWithUniqueName {
++    static int made;
++    return [self pasteboardWithName:
++                         [NSString stringWithFormat:
++                                           @"NSPasteboardUnique-%d-%d",
++                                           getpid(),
++                                           __sync_add_and_fetch(&made, 1)]];
++}
++
+ - (NSPasteboardName) name {
+     NSUnimplementedMethod();
+     return nil;
+@@ -102,6 +201,13 @@
+     return 0;
+ }
+ 
++// the one option keeps the contents on this host, where they stay anyway
++- (NSInteger) prepareForNewContentsWithOptions:
++        (NSPasteboardContentsOptions) options
++{
++    return [self clearContents];
++}
++
+ - (oneway void) releaseGlobally {
+     NSUnimplementedMethod();
+ }
+@@ -115,8 +221,10 @@
+ {
+     NSArray<NSPasteboardType> *available = [self types];
+     for (NSPasteboardType type in types) {
+-        if ([available containsObject: type]) {
+-            return type;
++        for (NSPasteboardType name in [NSPasteboard _namesOfType: type]) {
++            if ([available containsObject: name]) {
++                return type;
++            }
+         }
+     }
+     return nil;
+@@ -127,34 +235,37 @@
+     return nil;
+ }
+ 
+-- (NSString *) stringForType: (NSPasteboardType) type {
++// several items of one type: a backend that can tell them apart overrides this
++- (NSArray<NSData *> *) _dataItemsForType: (NSPasteboardType) type {
+     NSData *data = [self dataForType: type];
++    return data != nil ? [NSArray arrayWithObject: data] : [NSArray array];
++}
+ 
+-    return [[[NSString alloc] initWithData: data
+-                                  encoding: NSUnicodeStringEncoding]
+-            autorelease];
++- (NSString *) stringForType: (NSPasteboardType) type {
++    NSData *data = [self dataForType: type];
++    return data != nil ? [NSPasteboard _stringWithPasteboardData: data] : nil;
+ }
+ 
+ - (id) propertyListForType: (NSPasteboardType) type {
+     NSData *data = [self dataForType: type];
+-    NSString *errorDesc = nil;
+-    id plist = [NSPropertyListSerialization
+-            propertyListFromData: data
+-                mutabilityOption: NSPropertyListImmutable
+-                          format: NULL
+-                errorDescription: &errorDesc];
+-    if (plist && errorDesc == nil) {
+-        return plist;
++    if (data == nil) {
++        return nil;
+     }
+-    NSLog(@"propertyListForType: produced error: %@", errorDesc);
+-    return nil;
++    if ([NSPasteboard _isTextType: type]) {
++        return [NSPasteboard _stringWithPasteboardData: data];
++    }
++    id plist = propertyListFromData(data);
++    if (plist == nil) {
++        NSLog(@"propertyListForType: %@ is not a property list", type);
++    }
++    return plist;
+ }
+ 
+ - (NSInteger) declareTypes: (NSArray<NSPasteboardType> *) types
+                      owner: (id<NSPasteboardTypeOwner>) owner
+ {
+-    NSUnimplementedMethod();
+-    return 0;
++    [self clearContents];
++    return [self addTypes: types owner: owner];
+ }
+ 
+ - (NSInteger) addTypes: (NSArray<NSPasteboardType> *) types
+@@ -170,11 +281,15 @@
+ }
+ 
+ - (BOOL) setString: (NSString *) string forType: (NSPasteboardType) type {
+-    NSData *data = [string dataUsingEncoding: NSUnicodeStringEncoding];
+-    return [self setData: data forType: type];
++    return [self setData: [string dataUsingEncoding: NSUTF8StringEncoding]
++                 forType: type];
+ }
+ 
+ - (BOOL) setPropertyList: (id) plist forType: (NSPasteboardType) type {
++    if ([plist isKindOfClass: [NSString class]] &&
++        [NSPasteboard _isTextType: type]) {
++        return [self setString: plist forType: type];
++    }
+     NSString *errorDesc = nil;
+     NSData *data = [NSPropertyListSerialization
+             dataFromPropertyList: plist
+@@ -187,14 +302,280 @@
+     return NO;
+ }
+ 
+-- (BOOL) canReadItemWithDataConformingToTypes:(NSArray<NSString *> *) types {
+-    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
++/* START_PASTEBOARD_OBJECTS */
++- (NSData *) _dataOfObject: (id) object type: (NSPasteboardType) type {
++    if ([object isKindOfClass: [NSPasteboardItem class]]) {
++        return [object _dataForType: type pasteboard: self];
++    }
++    id plist = [object pasteboardPropertyListForType: type];
++    if (plist == nil || [plist isKindOfClass: [NSData class]]) {
++        return plist;
++    }
++    if ([plist isKindOfClass: [NSString class]]) {
++        return [plist dataUsingEncoding: NSUTF8StringEncoding];
++    }
++    return [NSPropertyListSerialization
++            dataFromPropertyList: plist
++                          format: NSPropertyListXMLFormat_v1_0
++                errorDescription: NULL];
++}
++
++// The board has one item: texts and file URLs of several objects become lines of
++// it, of any other type the first object that has it wins.
++- (BOOL) writeObjects: (NSArray *) objects {
++    NSMutableArray *types = [NSMutableArray array];
++    NSMutableDictionary *contents = [NSMutableDictionary dictionary];
++    // everything is read before the board changes: an object may read from it
++    for (id object in objects) {
++        if (![object respondsToSelector:
++                             @selector(writableTypesForPasteboard:)]) {
++            NSLog(@"writeObjects: %@ is not an NSPasteboardWriting",
++                  [object class]);
++            continue;
++        }
++        NSMutableSet *own = [NSMutableSet set];
++        for (NSPasteboardType type in
++             [object writableTypesForPasteboard: self]) {
++            NSPasteboardType name = [NSPasteboard _canonicalType: type];
++            if (name == nil || [own containsObject: name]) {
++                continue;
++            }
++            NSData *data = [self _dataOfObject: object type: type];
++            if (data == nil) {
++                continue;
++            }
++            [own addObject: name];
++            NSData *earlier = [contents objectForKey: name];
++            if (earlier == nil) {
++                [types addObject: name];
++                [contents setObject: data forKey: name];
++            } else if ([name isEqualToString: NSStringPboardType] ||
++                       [name isEqualToString: @"public.file-url"]) {
++                NSMutableData *lines = [NSMutableData dataWithData: earlier];
++                [lines appendBytes: "\n" length: 1];
++                [lines appendData: data];
++                [contents setObject: lines forKey: name];
++            }
++        }
++    }
++    if ([types count] == 0) {
++        return NO;
++    }
++    [self addTypes: types owner: nil];
++    BOOL written = YES;
++    for (NSPasteboardType type in types) {
++        written = [self setData: [contents objectForKey: type] forType: type] &&
++                  written;
++    }
++    return written;
++}
++
++- (NSArray<NSPasteboardItem *> *) pasteboardItems {
++    if ([[self types] count] == 0) {
++        return [NSArray array];
++    }
++    NSPasteboardItem *item =
++            [[[NSPasteboardItem alloc] _initWithPasteboard: self] autorelease];
++    return [NSArray arrayWithObject: item];
++}
++
++- (NSUInteger) indexOfPasteboardItem: (NSPasteboardItem *) item {
++    return [item _isOnPasteboard: self] ? 0 : NSNotFound;
++}
++
++- (BOOL) canReadItemWithDataConformingToTypes: (NSArray<NSString *> *) types {
++    for (NSPasteboardType have in [self types]) {
++        for (NSString *want in types) {
++            if (typeConforms(have, want)) {
++                return YES;
++            }
++        }
++    }
+     return NO;
+ }
+ 
+-- (nullable NSArray *)readObjectsForClasses:(NSArray<Class> *)classArray options:(nullable NSDictionary<NSPasteboardReadingOptionKey, id> *) options {
+-    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+-    return nil;
++// the first of the classes that can read something of the board, and what
++/* each pair of a class and a type on the board it reads, in the order of the
++ * classes and of the types each of them asks for */
++- (NSArray<NSArray *> *) _readersOfClasses: (NSArray<Class> *) classes
++                                   options: (NSDictionary *) options
++{
++    NSArray<NSPasteboardType> *available = [self types];
++    NSMutableArray *readers = [NSMutableArray array];
++    BOOL filesOnly = [[options
++            objectForKey: NSPasteboardURLReadingFileURLsOnlyKey] boolValue];
++    for (Class candidate in classes) {
++        if (![candidate respondsToSelector:
++                                @selector(readableTypesForPasteboard:)]) {
++            continue;
++        }
++        for (NSPasteboardType want in
++             [candidate readableTypesForPasteboard: self]) {
++            if (filesOnly && [candidate isSubclassOfClass: [NSURL class]] &&
++                !typeConforms(want, @"public.file-url")) {
++                continue;
++            }
++            for (NSPasteboardType have in available) {
++                if (typeConforms(have, want)) {
++                    NSArray *reader =
++                            [NSArray arrayWithObjects: candidate, have, nil];
++                    if (![readers containsObject: reader]) {
++                        [readers addObject: reader];
++                    }
++                }
++            }
++        }
++    }
++    return readers;
++}
++
++- (NSArray *) _objectsOfClass: (Class) reader type: (NSPasteboardType) type {
++    if (reader == [NSPasteboardItem class]) {
++        return [self pasteboardItems];
++    }
++    NSPasteboardReadingOptions how = NSPasteboardReadingAsData;
++    if ([reader respondsToSelector:
++                        @selector(readingOptionsForType:pasteboard:)]) {
++        how = [reader readingOptionsForType: type pasteboard: self];
++    }
++    NSMutableArray *objects = [NSMutableArray array];
++    for (NSData *data in [self _dataItemsForType: type]) {
++        id contents = data;
++        if (how & NSPasteboardReadingAsString) {
++            contents = [NSPasteboard _stringWithPasteboardData: data];
++        } else if (how & NSPasteboardReadingAsPropertyList) {
++            contents = propertyListFromData(data);
++        }
++        if (contents == nil) {
++            continue;
++        }
++        id object = [[[reader alloc] initWithPasteboardPropertyList: contents
++                                                             ofType: type]
++                autorelease];
++        if (object != nil) {
++            [objects addObject: object];
++        }
++    }
++    return objects;
++}
++
++- (BOOL) canReadObjectForClasses: (NSArray<Class> *) classArray
++                         options: (NSDictionary *) options
++{
++    return [[self _readersOfClasses: classArray options: options] count] > 0;
++}
++
++- (NSArray *) readObjectsForClasses: (NSArray<Class> *) classArray
++                            options: (NSDictionary *) options
++{
++    /* the first reader that gets something: a type may be announced and hold
++     * nothing for it, as a list without files under public.file-url */
++    for (NSArray *reader in [self _readersOfClasses: classArray
++                                            options: options]) {
++        NSArray *objects = [self _objectsOfClass: [reader objectAtIndex: 0]
++                                            type: [reader objectAtIndex: 1]];
++        if ([objects count] > 0) {
++            return objects;
++        }
++    }
++    return [NSArray array];
++}
++/* END_PASTEBOARD_OBJECTS */
++
++@end
++
++/* START_PASTEBOARD_FOUNDATION_OBJECTS */
++@implementation NSString (NSPasteboardSupport)
++
+++ (NSArray<NSPasteboardType> *) readableTypesForPasteboard:
++        (NSPasteboard *) pasteboard
++{
++    return [NSArray arrayWithObject: NSStringPboardType];
++}
++
+++ (NSPasteboardReadingOptions) readingOptionsForType: (NSPasteboardType) type
++                                          pasteboard:
++                                                  (NSPasteboard *) pasteboard
++{
++    return NSPasteboardReadingAsString;
++}
++
++- (id) initWithPasteboardPropertyList: (id) plist
++                               ofType: (NSPasteboardType) type
++{
++    [self release];
++    if ([plist isKindOfClass: [NSData class]]) {
++        plist = [NSPasteboard _stringWithPasteboardData: plist];
++    }
++    return [plist isKindOfClass: [NSString class]] ? [plist copy] : nil;
++}
++
++- (NSArray<NSPasteboardType> *) writableTypesForPasteboard:
++        (NSPasteboard *) pasteboard
++{
++    return [NSArray arrayWithObject: NSStringPboardType];
++}
++
++- (NSPasteboardWritingOptions) writingOptionsForType: (NSPasteboardType) type
++                                          pasteboard:
++                                                  (NSPasteboard *) pasteboard
++{
++    return 0;
++}
++
++- (id) pasteboardPropertyListForType: (NSPasteboardType) type {
++    return self;
++}
++
++@end
++
++@implementation NSURL (NSPasteboardSupport)
++
+++ (NSArray<NSPasteboardType> *) readableTypesForPasteboard:
++        (NSPasteboard *) pasteboard
++{
++    return [NSArray arrayWithObjects: @"public.file-url", @"public.url", nil];
++}
++
+++ (NSPasteboardReadingOptions) readingOptionsForType: (NSPasteboardType) type
++                                          pasteboard:
++                                                  (NSPasteboard *) pasteboard
++{
++    return NSPasteboardReadingAsString;
++}
++
++- (id) initWithPasteboardPropertyList: (id) plist
++                               ofType: (NSPasteboardType) type
++{
++    [self release];
++    if ([plist isKindOfClass: [NSData class]]) {
++        plist = [NSPasteboard _stringWithPasteboardData: plist];
++    }
++    if (![plist isKindOfClass: [NSString class]] || [plist length] == 0) {
++        return nil;
++    }
++    return [[NSURL alloc] initWithString: plist];
++}
++
++// a text field elsewhere takes the URL as text
++- (NSArray<NSPasteboardType> *) writableTypesForPasteboard:
++        (NSPasteboard *) pasteboard
++{
++    return [NSArray arrayWithObjects: [self isFileURL] ? @"public.file-url"
++                                                       : @"public.url",
++                                      NSStringPboardType, nil];
++}
++
++- (NSPasteboardWritingOptions) writingOptionsForType: (NSPasteboardType) type
++                                          pasteboard:
++                                                  (NSPasteboard *) pasteboard
++{
++    return 0;
++}
++
++- (id) pasteboardPropertyListForType: (NSPasteboardType) type {
++    return [self absoluteString];
+ }
+ 
+ @end
++/* END_PASTEBOARD_FOUNDATION_OBJECTS */
+--- a/AppKit/NSPasteboardItem.m
++++ b/AppKit/NSPasteboardItem.m
+@@ -21,14 +21,205 @@
+ 
+ @implementation NSPasteboardItem
+ 
+-- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
++- (id) init {
++    self = [super init];
++    if (self != nil) {
++        _types = [[NSMutableArray alloc] init];
++        _data = [[NSMutableDictionary alloc] init];
++        _providers = [[NSMutableDictionary alloc] init];
++    }
++    return self;
++}
++
++- (id) _initWithPasteboard: (NSPasteboard *) pasteboard {
++    self = [self init];
++    if (self != nil) {
++        _pasteboard = [pasteboard retain];
++        _changeCount = [pasteboard changeCount];
++    }
++    return self;
++}
++
++- (void) dealloc {
++    [_types release];
++    [_data release];
++    [_providers release];
++    [_pasteboard release];
++    [super dealloc];
++}
++
++- (BOOL) _isOnPasteboard: (NSPasteboard *) pasteboard {
++    return _pasteboard != nil && _pasteboard == pasteboard &&
++           [_pasteboard changeCount] == _changeCount;
++}
++
++- (NSArray<NSPasteboardType> *) types {
++    NSMutableArray *types = [NSMutableArray arrayWithArray: _types];
++    if ([self _isOnPasteboard: _pasteboard]) {
++        for (NSPasteboardType type in [_pasteboard types]) {
++            if (![types containsObject: type]) {
++                [types addObject: type];
++            }
++        }
++    }
++    return types;
++}
++
++- (NSPasteboardType) availableTypeFromArray: (NSArray<NSPasteboardType> *) types
++{
++    NSArray<NSPasteboardType> *available = [self types];
++    for (NSPasteboardType type in types) {
++        for (NSPasteboardType name in [NSPasteboard _namesOfType: type]) {
++            if ([available containsObject: name]) {
++                return type;
++            }
++        }
++    }
++    return nil;
++}
++
++// the name under which this item itself declared the datum, nil if it did not
++- (NSPasteboardType) _declaredNameOfType: (NSPasteboardType) type {
++    for (NSPasteboardType name in [NSPasteboard _namesOfType: type]) {
++        if ([_types containsObject: name]) {
++            return name;
++        }
++    }
++    return nil;
++}
++
++- (BOOL) setDataProvider: (id<NSPasteboardItemDataProvider>) dataProvider
++                forTypes: (NSArray<NSPasteboardType> *) types
++{
++    if (dataProvider == nil) {
++        return NO;
++    }
++    for (NSPasteboardType type in types) {
++        NSPasteboardType name = [NSPasteboard _canonicalType: type];
++        if ([self _declaredNameOfType: type] == nil) {
++            [_types addObject: type];
++        }
++        [_data removeObjectForKey: name];
++        [_providers setObject: dataProvider forKey: name];
++    }
++    return YES;
++}
++
++- (BOOL) setData: (NSData *) data forType: (NSPasteboardType) type {
++    if (data == nil || type == nil) {
++        return NO;
++    }
++    NSPasteboardType name = [NSPasteboard _canonicalType: type];
++    if ([self _declaredNameOfType: type] == nil) {
++        [_types addObject: type];
++    }
++    [_data setObject: [[data copy] autorelease] forKey: name];
++    [_providers removeObjectForKey: name];
++    return YES;
++}
++
++- (BOOL) setString: (NSString *) string forType: (NSPasteboardType) type {
++    return [self setData: [string dataUsingEncoding: NSUTF8StringEncoding]
++                 forType: type];
++}
++
++- (BOOL) setPropertyList: (id) propertyList forType: (NSPasteboardType) type {
++    if ([propertyList isKindOfClass: [NSData class]]) {
++        return [self setData: propertyList forType: type];
++    }
++    if ([propertyList isKindOfClass: [NSString class]] &&
++        [NSPasteboard _isTextType: type]) {
++        return [self setString: propertyList forType: type];
++    }
++    return [self setData: [NSPropertyListSerialization
++                                  dataFromPropertyList: propertyList
++                                                format: NSPropertyListXMLFormat_v1_0
++                                      errorDescription: NULL]
++                 forType: type];
++}
++
++- (NSData *) _dataForType: (NSPasteboardType) type
++              pasteboard: (NSPasteboard *) pasteboard
++{
++    NSPasteboardType name = [NSPasteboard _canonicalType: type];
++    id provider = [[[_providers objectForKey: name] retain] autorelease];
++    if (provider != nil) {
++        // asked once, whether or not it delivers
++        NSPasteboardType declared = [self _declaredNameOfType: type];
++        [_providers removeObjectForKey: name];
++        [provider pasteboard: pasteboard
++                          item: self
++            provideDataForType: declared];
++    }
++    NSData *data = [_data objectForKey: name];
++    if (data == nil && [self _isOnPasteboard: _pasteboard]) {
++        data = [_pasteboard dataForType: type];
++    }
++    return data;
++}
++
++- (NSData *) dataForType: (NSPasteboardType) type {
++    return [self _dataForType: type pasteboard: _pasteboard];
++}
++
++- (NSString *) stringForType: (NSPasteboardType) type {
++    NSData *data = [self dataForType: type];
++    return data != nil ? [NSPasteboard _stringWithPasteboardData: data] : nil;
++}
++
++- (id) propertyListForType: (NSPasteboardType) type {
++    NSData *data = [self dataForType: type];
++    if (data == nil) {
++        return nil;
++    }
++    if ([NSPasteboard _isTextType: type]) {
++        return [NSPasteboard _stringWithPasteboardData: data];
++    }
++    return [NSPropertyListSerialization
++            propertyListFromData: data
++                mutabilityOption: NSPropertyListImmutable
++                          format: NULL
++                errorDescription: NULL];
++}
++
+++ (NSArray<NSPasteboardType> *) readableTypesForPasteboard:
++        (NSPasteboard *) pasteboard
+ {
+-    return [NSMethodSignature signatureWithObjCTypes: "v@:"];
++    return [pasteboard types];
+ }
+ 
+-- (void)forwardInvocation:(NSInvocation *)anInvocation
+++ (NSPasteboardReadingOptions) readingOptionsForType: (NSPasteboardType) type
++                                          pasteboard:
++                                                  (NSPasteboard *) pasteboard
+ {
+-    NSLog(@"Stub called: %@ in %@", NSStringFromSelector([anInvocation selector]), [self class]);
++    return NSPasteboardReadingAsData;
++}
++
++- (id) initWithPasteboardPropertyList: (id) propertyList
++                               ofType: (NSPasteboardType) type
++{
++    self = [self init];
++    if (self != nil) {
++        [self setPropertyList: propertyList forType: type];
++    }
++    return self;
++}
++
++- (NSArray<NSPasteboardType> *) writableTypesForPasteboard:
++        (NSPasteboard *) pasteboard
++{
++    return [self types];
++}
++
++- (NSPasteboardWritingOptions) writingOptionsForType: (NSPasteboardType) type
++                                          pasteboard:
++                                                  (NSPasteboard *) pasteboard
++{
++    return 0;
++}
++
++- (id) pasteboardPropertyListForType: (NSPasteboardType) type {
++    return [self dataForType: type];
+ }
+ 
+ @end
+--- a/AppKit/include/AppKit/NSPasteboard.h
++++ b/AppKit/include/AppKit/NSPasteboard.h
+@@ -79,7 +79,22 @@
+ APPKIT_EXPORT const NSPasteboardReadingOptionKey
+         NSPasteboardURLReadingContentsConformToTypesKey;
+ 
++typedef NSUInteger NSPasteboardReadingOptions;
++enum {
++    NSPasteboardReadingAsData = 0,
++    NSPasteboardReadingAsString = 1 << 0,
++    NSPasteboardReadingAsPropertyList = 1 << 1,
++    NSPasteboardReadingAsKeyedArchive = 1 << 2,
++};
++
++typedef NSUInteger NSPasteboardWritingOptions;
++enum { NSPasteboardWritingPromised = 1 << 9 };
++
++typedef NSUInteger NSPasteboardContentsOptions;
++enum { NSPasteboardContentsCurrentHostOnly = 1 << 0 };
++
+ @class NSPasteboard;
++@class NSPasteboardItem;
+ 
+ // @interface NSObject (NSPasteboard)
+ @protocol NSPasteboardTypeOwner
+@@ -92,11 +107,14 @@
+ 
+ + (NSPasteboard *) generalPasteboard;
+ + (NSPasteboard *) pasteboardWithName: (NSPasteboardName) name;
+++ (NSPasteboard *) pasteboardWithUniqueName;
+ 
+ - (NSPasteboardName) name;
+ - (NSInteger) changeCount;
+ 
+ - (NSInteger) clearContents;
++- (NSInteger) prepareForNewContentsWithOptions:
++        (NSPasteboardContentsOptions) options;
+ - (oneway void) releaseGlobally;
+ 
+ - (NSArray<NSPasteboardType> *) types;
+@@ -115,19 +133,56 @@
+ - (BOOL) setData: (NSData *) data forType: (NSPasteboardType) type;
+ - (BOOL) setString: (NSString *) string forType: (NSPasteboardType) type;
+ - (BOOL) setPropertyList: plist forType: (NSPasteboardType) type;
++- (BOOL) writeObjects: (NSArray *) objects;
++- (NSArray<NSPasteboardItem *> *) pasteboardItems;
++- (NSUInteger) indexOfPasteboardItem: (NSPasteboardItem *) item;
++
+ - (BOOL) canReadItemWithDataConformingToTypes:(NSArray<NSString *> *) types;
++- (BOOL) canReadObjectForClasses: (NSArray<Class> *) classArray
++                         options: (NSDictionary<NSPasteboardReadingOptionKey,
++                                                id> *) options;
+ - (NSArray *)readObjectsForClasses:(NSArray<Class> *)classArray options:(NSDictionary<NSPasteboardReadingOptionKey, id> *) options;
+ 
+ @end
+ 
++// Shared by the boards and the items of the backends, not for applications.
++@interface NSPasteboard (NSPasteboardPrivate)
+++ (NSArray<NSPasteboardType> *) _namesOfType: (NSPasteboardType) type;
+++ (NSPasteboardType) _canonicalType: (NSPasteboardType) type;
+++ (BOOL) _isTextType: (NSPasteboardType) type;
+++ (NSString *) _stringWithPasteboardData: (NSData *) data;
++- (NSArray<NSData *> *) _dataItemsForType: (NSPasteboardType) type;
++@end
++
+ @protocol NSPasteboardReading <NSObject>
+ 
+-// TODO
++@optional
+++ (NSArray<NSPasteboardType> *) readableTypesForPasteboard:
++        (NSPasteboard *) pasteboard;
+++ (NSPasteboardReadingOptions) readingOptionsForType: (NSPasteboardType) type
++                                          pasteboard:
++                                                  (NSPasteboard *) pasteboard;
++- (id) initWithPasteboardPropertyList: (id) propertyList
++                               ofType: (NSPasteboardType) type;
+ 
+ @end
+ 
+ @protocol NSPasteboardWriting <NSObject>
+ 
+-// TODO
++@optional
++- (NSArray<NSPasteboardType> *) writableTypesForPasteboard:
++        (NSPasteboard *) pasteboard;
++- (NSPasteboardWritingOptions) writingOptionsForType: (NSPasteboardType) type
++                                          pasteboard:
++                                                  (NSPasteboard *) pasteboard;
++- (id) pasteboardPropertyListForType: (NSPasteboardType) type;
++
++@end
++
++@interface NSString (NSPasteboardSupport) <NSPasteboardReading,
++                                           NSPasteboardWriting>
++@end
+ 
++@interface NSURL (NSPasteboardSupport) <NSPasteboardReading,
++                                        NSPasteboardWriting>
+ @end
+--- a/AppKit/include/AppKit/NSPasteboardItem.h
++++ b/AppKit/include/AppKit/NSPasteboardItem.h
+@@ -17,13 +17,42 @@
+  along with Darling.  If not, see <http://www.gnu.org/licenses/>.
+ */
+ 
++#import <AppKit/NSPasteboard.h>
+ #import <Foundation/NSObject.h>
+ 
+-@interface NSPasteboardItem : NSObject
++@protocol NSPasteboardItemDataProvider <NSObject>
++
++- (void) pasteboard: (NSPasteboard *) pasteboard
++                      item: (NSPasteboardItem *) item
++        provideDataForType: (NSPasteboardType) type;
++
++@optional
++- (void) pasteboardFinishedWithDataProvider: (NSPasteboard *) pasteboard;
++
+ @end
+ 
+-@protocol NSPasteboardItemDataProvider <NSObject>
++@interface NSPasteboardItem
++        : NSObject <NSPasteboardReading, NSPasteboardWriting> {
++    NSMutableArray<NSPasteboardType> *_types;
++    NSMutableDictionary<NSPasteboardType, NSData *> *_data;
++    NSMutableDictionary<NSPasteboardType, id> *_providers;
++    // an item of a board reads from it while the board holds the same contents
++    NSPasteboard *_pasteboard;
++    NSInteger _changeCount;
++}
++
++- (NSArray<NSPasteboardType> *) types;
++- (NSPasteboardType) availableTypeFromArray:
++        (NSArray<NSPasteboardType> *) types;
++
++- (BOOL) setDataProvider: (id<NSPasteboardItemDataProvider>) dataProvider
++                forTypes: (NSArray<NSPasteboardType> *) types;
++- (BOOL) setData: (NSData *) data forType: (NSPasteboardType) type;
++- (BOOL) setString: (NSString *) string forType: (NSPasteboardType) type;
++- (BOOL) setPropertyList: (id) propertyList forType: (NSPasteboardType) type;
+ 
+-// TODO
++- (NSData *) dataForType: (NSPasteboardType) type;
++- (NSString *) stringForType: (NSPasteboardType) type;
++- (id) propertyListForType: (NSPasteboardType) type;
+ 
+ @end
+--- a/AppKit/X11.backend/X11Pasteboard.m
++++ b/AppKit/X11.backend/X11Pasteboard.m
+@@ -124,7 +124,7 @@
+ }
+ 
+ + (NSArray<NSString *> *) targetsForType: (NSPasteboardType) type {
+-    if ([type isEqual: NSStringPboardType]) {
++    if ([[NSPasteboard _canonicalType: type] isEqual: NSStringPboardType]) {
+         return @[
+             @"UTF8_STRING", @"STRING", @"TEXT", @"text/plain",
+             @"text/plain;charset=utf-8"
+@@ -176,10 +176,21 @@
+     return data;
+ }
+ 
++// the name the datum is held under here, which may be its other one
++- (NSPasteboardType) heldNameOfType: (NSPasteboardType) type {
++    for (NSPasteboardType name in [NSPasteboard _namesOfType: type]) {
++        if (_typeToData[name] != nil || _typeToOwner[name] != nil) {
++            return name;
++        }
++    }
++    return type;
++}
++
+ - (NSData *) dataForType: (NSPasteboardType) type {
+ 
+     if (_typeToOwner != nil) {
+         // We're the owner; just fetch the data directly.
++        type = [self heldNameOfType: type];
+         id<NSPasteboardTypeOwner> owner = _typeToOwner[type];
+         [owner pasteboard: self provideDataForType: type];
+         return _typeToData[type];
+@@ -202,17 +213,6 @@
+     return [self readDataFromReceivingProperty];
+ }
+ 
+-- (NSString *) stringForType: (NSPasteboardType) type {
+-    NSData *data = [self dataForType: type];
+-
+-    NSStringEncoding encoding = NSUnicodeStringEncoding;
+-    if ([type isEqual: NSStringPboardType]) {
+-        encoding = NSUTF8StringEncoding;
+-    }
+-    return [[[NSString alloc] initWithData: data
+-                                  encoding: encoding] autorelease];
+-}
+-
+ - (NSInteger) addTypes: (NSArray<NSPasteboardType> *) types
+                  owner: (id<NSPasteboardTypeOwner>) owner
+ {
+@@ -239,21 +239,26 @@
+     _typeToData[type] = data;
+     // NOT SENT: [_typeToOwner[type] pasteboardChangedOwner: self];
+     [_typeToOwner removeObjectForKey: type];
+-    return YES;
+-}
+-
+-- (BOOL) setString: (NSString *) string forType: (NSPasteboardType) type {
+-    NSStringEncoding encoding = NSUnicodeStringEncoding;
+-    if ([type isEqual: NSStringPboardType]) {
+-        encoding = NSUTF8StringEncoding;
++    for (NSPasteboardType name in [NSPasteboard _namesOfType: type]) {
++        if (![name isEqual: type]) {
++            [_typeToData removeObjectForKey: name];
++            [_typeToOwner removeObjectForKey: name];
++        }
+     }
+-    NSData *data = [string dataUsingEncoding: encoding];
+-    return [self setData: data forType: type];
++    return YES;
+ }
+ 
+ - (NSArray<NSPasteboardType> *) types {
+-    return [[_typeToData allKeys]
+-            arrayByAddingObjectsFromArray: [_typeToOwner allKeys]];
++    NSMutableArray *types = [NSMutableArray array];
++    for (NSPasteboardType held in [[_typeToData allKeys]
++                 arrayByAddingObjectsFromArray: [_typeToOwner allKeys]]) {
++        for (NSPasteboardType name in [NSPasteboard _namesOfType: held]) {
++            if (![types containsObject: name]) {
++                [types addObject: name];
++            }
++        }
++    }
++    return types;
+ }
+ 
+ - (void) selectionNotify: (XSelectionEvent *) event {
+@@ -288,7 +293,8 @@
+     XFree(rawTarget);
+ 
+     if ([target isEqual: @"TARGETS"]) {
+-        NSArray<NSPasteboardType> *types = [self types];
++        NSArray<NSPasteboardType> *types = [[_typeToData allKeys]
++                arrayByAddingObjectsFromArray: [_typeToOwner allKeys]];
+         size_t count = 1;
+         for (NSPasteboardType type in types) {
+             NSArray<NSString *> *ts = [X11Pasteboard targetsForType: type];
+@@ -311,7 +317,8 @@
+         return;
+     }
+ 
+-    NSPasteboardType type = [X11Pasteboard typeForTarget: target];
++    NSPasteboardType type =
++            [self heldNameOfType: [X11Pasteboard typeForTarget: target]];
+ 
+     id<NSPasteboardTypeOwner> owner = _typeToOwner[type];
+     [owner pasteboard: self provideDataForType: type];
