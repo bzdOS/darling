@@ -160,7 +160,7 @@ cancel-points-probe 60
 vulkan-bridge-probe 60
 network-state-probe 60
 stub-class-messages-probe 60
-resolver-threads-probe 60
+resolver-threads-probe 90
 site-connect-probe 60
 no-sigpipe-probe 60
 uttype-probe 60

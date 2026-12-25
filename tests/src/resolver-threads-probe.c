@@ -10,6 +10,7 @@
  * Prints PROBE-OK or one PROBE-FAIL line a failed check.
  * PROBE-LINK: usr/lib/libresolv.9.dylib */
 #include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <mach-o/dyld.h>
@@ -26,6 +27,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -456,6 +458,155 @@ static int open_fds(void)
 	return n;
 }
 
+/* one baseline for the process, taken once the first lookup has opened what it opens for good */
+static int fds_base;
+
+/* a side query of an earlier check holds its socket until its own time limit (6 s here) */
+static void wait_fds(void)
+{
+	int i;
+
+	for (i = 0; i < 160 && open_fds() != fds_base; i++)
+		usleep(50000);
+}
+
+static int is_socket_fd(int fd)
+{
+	struct stat st;
+	int type = 0;
+	socklen_t len = sizeof(type);
+
+	if (fstat(fd, &st) == 0)
+		return S_ISSOCK(st.st_mode);
+	return getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) == 0;
+}
+
+static void fds_snapshot(unsigned char *seen)
+{
+	int fd;
+
+	memset(seen, 0, 512);
+	for (fd = 0; fd < 512; fd++)
+		if (fcntl(fd, F_GETFD) >= 0)
+			seen[fd] = 1;
+}
+
+/* count open descriptors, sockets, and those not in seen */
+static void fds_scan(const unsigned char *seen, int *count, int *sockets, int *fresh, int *fresh_sockets)
+{
+	int fd;
+
+	*count = *sockets = *fresh = *fresh_sockets = 0;
+	for (fd = 0; fd < 512; fd++) {
+		int new_fd;
+
+		if (fcntl(fd, F_GETFD) < 0)
+			continue;
+		new_fd = seen != 0 && !seen[fd];
+		(*count)++;
+		if (new_fd)
+			(*fresh)++;
+		if (is_socket_fd(fd)) {
+			(*sockets)++;
+			if (new_fd)
+				(*fresh_sockets)++;
+		}
+	}
+}
+
+static void fd_addr(const struct sockaddr *sa, char *out, size_t size)
+{
+	const struct sockaddr_in *s4 = (const struct sockaddr_in *)sa;
+	const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)sa;
+	char host[64];
+
+	if (sa->sa_family == AF_INET && inet_ntop(AF_INET, &s4->sin_addr, host, sizeof(host)))
+		snprintf(out, size, "%s:%u", host, (unsigned)ntohs(s4->sin_port));
+	else if (sa->sa_family == AF_INET6 && inet_ntop(AF_INET6, &s6->sin6_addr, host, sizeof(host)))
+		snprintf(out, size, "[%s]:%u", host, (unsigned)ntohs(s6->sin6_port));
+	else
+		snprintf(out, size, "af=%u", (unsigned)sa->sa_family);
+}
+
+static void print_fds(void)
+{
+	int fd;
+
+	for (fd = 0; fd < 512; fd++) {
+		struct stat st;
+		struct sockaddr_storage local, peer;
+		socklen_t local_len = sizeof(local), peer_len = sizeof(peer);
+		int type = 0;
+		socklen_t type_len = sizeof(type);
+		char loc[128] = "-", rem[128] = "-";
+
+		if (fcntl(fd, F_GETFD) < 0)
+			continue;
+		if (fstat(fd, &st) != 0) {
+			printf(NAME " fd=%d fstat failed errno=%d (%s)\n", fd, errno, strerror(errno));
+			continue;
+		}
+		if (S_ISSOCK(st.st_mode)) {
+			const char *kind = "socket";
+
+			if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &type_len) == 0) {
+				if (type == SOCK_DGRAM)
+					kind = "udp-socket";
+				else if (type == SOCK_STREAM)
+					kind = "tcp-socket";
+			}
+			if (getsockname(fd, (struct sockaddr *)&local, &local_len) == 0)
+				fd_addr((struct sockaddr *)&local, loc, sizeof(loc));
+			if (getpeername(fd, (struct sockaddr *)&peer, &peer_len) == 0)
+				fd_addr((struct sockaddr *)&peer, rem, sizeof(rem));
+			printf(NAME " fd=%d %s local=%s peer=%s\n", fd, kind, loc, rem);
+		} else
+			printf(NAME " fd=%d mode=%o\n", fd, (unsigned)(st.st_mode & 0177777));
+	}
+}
+
+static void baseline_fail(const char *why, int before, int after)
+{
+	printf(NAME " first lookup: descriptor audit %d->%d\n", before, after);
+	print_fds();
+	fail(why);
+}
+
+struct fds_check
+{
+	int before, after;
+};
+
+static void settle_after(struct fds_check *c)
+{
+	wait_fds();
+	c->after = open_fds();
+}
+
+/* every before/after comparison goes through here: a difference names every open descriptor */
+static void with_fds(const char *what, const char *mismatch, void (*body)(struct fds_check *), struct fds_check *c)
+{
+	char msg[160];
+
+	c->before = fds_base;
+	c->after = fds_base;
+	wait_fds();
+	if (open_fds() != fds_base) {
+		printf(NAME " %s: descriptor audit %d->%d\n", what, fds_base, open_fds());
+		print_fds();
+		snprintf(msg, sizeof(msg), "%s: a query of an earlier check kept a descriptor", what);
+		fail(msg);
+		return;
+	}
+	body(c);
+	settle_after(c);
+	if (c->after == c->before)
+		return;
+	printf(NAME " %s: descriptor audit %d->%d\n", what, c->before, c->after);
+	print_fds();
+	fail(mismatch);
+}
+
 static int lookup(const char *name, const char *service, int family, int flags, struct addrinfo **res)
 {
 	struct addrinfo hints;
@@ -590,26 +741,30 @@ static void *race_thread(void *arg)
 	return 0;
 }
 
-static void check_race(void)
+static void race_fds(struct fds_check *c)
 {
 	pthread_t th[THREADS];
-	int t, before, after, tcp = n_tcp;
+	int t, tcp = n_tcp;
 
-	before = open_fds();
 	for (t = 0; t < THREADS; t++)
 		pthread_create(&th[t], 0, race_thread, (void *)(intptr_t)t);
 	for (t = 0; t < THREADS; t++)
 		pthread_join(th[t], 0);
 	usleep(500000);
-	after = open_fds();
+	settle_after(c);
 	printf(NAME " race: lookups=%d foreign=%d false-fail=%d false-ok=%d fds=%d->%d udp=%d tcp=%d\n",
-	    done_lookups, foreign, false_fail, false_ok, before, after, n_udp, n_tcp);
+	    done_lookups, foreign, false_fail, false_ok, c->before, c->after, n_udp, n_tcp);
 	if (foreign || false_fail || false_ok || done_lookups != THREADS * NAMES)
 		fail("race: an answer did not belong to its name");
-	if (after != before)
-		fail("race: the number of open descriptors changed");
 	if (n_tcp != tcp)
 		fail("race: a query went over TCP though its reply fits UDP");
+}
+
+static void check_race(void)
+{
+	struct fds_check c;
+
+	with_fds("race", "race: the number of open descriptors changed", race_fds, &c);
 }
 
 static void check_errors(void)
@@ -673,13 +828,30 @@ static void check_replies(void)
 		fail("gethostbyname2: a host without an address of the family");
 }
 
+static void half_fds(struct fds_check *c)
+{
+	unsigned char a4[4];
+	double t0, took;
+
+	addr4(a4, 6, 1);
+	t0 = now();
+	if (!only("half.test", AF_UNSPEC, AI_CANONNAME, AF_INET, a4))
+		fail("AAAA without a reply: not the IPv4 address");
+	took = now() - t0;
+	settle_after(c);
+	printf(NAME " AAAA without a reply: A in %.2fs, fds=%d->%d\n", took, c->before, c->after);
+	if (took > 4)
+		fail("AAAA without a reply: the IPv4 address waited for the whole time limit");
+}
+
 /* AF_UNSPEC when the families differ: one has no record, comes later, or is never answered */
 static void check_families(void)
 {
 	struct addrinfo *res, *a;
-	unsigned char a4[4], a16[16];
+	unsigned char a16[16];
 	double t0, took;
-	int rc, n = 0, before;
+	int rc, n = 0;
+	struct fds_check c;
 
 	addr6(a16, 6);
 	if (!only("only6.test", AF_UNSPEC, AI_CANONNAME, AF_INET6, a16))
@@ -695,19 +867,7 @@ static void check_families(void)
 		fail("AAAA one second after A: not in the answer");
 
 	/* the whole time limit of a query without a reply is 6 s here */
-	addr4(a4, 6, 1);
-	before = open_fds();
-	t0 = now();
-	if (!only("half.test", AF_UNSPEC, AI_CANONNAME, AF_INET, a4))
-		fail("AAAA without a reply: not the IPv4 address");
-	took = now() - t0;
-	for (n = 0; n < 160 && open_fds() != before; n++)
-		usleep(50000);
-	printf(NAME " AAAA without a reply: A in %.2fs, fds=%d->%d\n", took, before, open_fds());
-	if (took > 4)
-		fail("AAAA without a reply: the IPv4 address waited for the whole time limit");
-	if (open_fds() != before)
-		fail("AAAA without a reply: the query left behind kept a descriptor");
+	with_fds("AAAA without a reply", "AAAA without a reply: the query left behind kept a descriptor", half_fds, &c);
 
 	/* A answered NXDOMAIN while AAAA is silent: this must not wait out the whole AAAA limit (6 s here) */
 	t0 = now();
@@ -1020,20 +1180,23 @@ static void *cancelled_thread(void *arg)
 	return arg;
 }
 
-static void check_cancel(void)
+static void cancel_fds(struct fds_check *c)
 {
 	pthread_t t;
-	int before = open_fds(), after;
 
 	pthread_create(&t, 0, cancelled_thread, 0);
 	usleep(500000);
 	pthread_cancel(t);
 	pthread_join(t, 0);
-	usleep(500000);
-	after = open_fds();
-	printf(NAME " cancel during a lookup: fds=%d->%d\n", before, after);
-	if (after != before)
-		fail("cancel: the number of open descriptors changed");
+	settle_after(c);
+	printf(NAME " cancel during a lookup: fds=%d->%d\n", c->before, c->after);
+}
+
+static void check_cancel(void)
+{
+	struct fds_check c;
+
+	with_fds("cancel", "cancel: the number of open descriptors changed", cancel_fds, &c);
 }
 
 /* each check on its own thread: a lookup that never returns is a verdict, not a hung probe */
@@ -1083,6 +1246,9 @@ static void check_first(void)
 
 int main(void)
 {
+	unsigned char before_first[512];
+	int pre_count, pre_sockets, count, sockets, fresh, fresh_sockets, i;
+
 	setvbuf(stdout, 0, _IOLBF, 0);
 	if (!server_start()) {
 		fail("no name server on the loopback");
@@ -1094,6 +1260,8 @@ int main(void)
 		unlink(hosts_path);
 		return 1;
 	}
+	fds_snapshot(before_first);
+	fds_scan(0, &pre_count, &pre_sockets, &fresh, &fresh_sockets);
 	bounded("first lookup", check_first, 20);
 	if (n_udp + n_tcp == 0) {
 		fail("the resolver did not ask the probe's name server");
@@ -1101,10 +1269,23 @@ int main(void)
 		unlink(hosts_path);
 		return 1;
 	}
+	for (i = 0; i < 160; i++) {
+		fds_scan(before_first, &count, &sockets, &fresh, &fresh_sockets);
+		if (sockets == pre_sockets)
+			break;
+		usleep(50000);
+	}
+	if (sockets != pre_sockets || fresh > 1 || fresh_sockets != 0) {
+		baseline_fail("first lookup: a query left behind a descriptor or a socket", pre_count, count);
+		unlink(conf_path);
+		unlink(hosts_path);
+		return 1;
+	}
+	fds_base = count;
 	bounded("race", check_race, 30);
 	bounded("errors", check_errors, 20);
 	bounded("replies", check_replies, 20);
-	bounded("families", check_families, 20);
+	bounded("families", check_families, 35);
 	bounded("reverse", check_reverse, 20);
 	bounded("no service", check_no_service, 15);
 	bounded("hosts", check_hosts, 20);
@@ -1112,7 +1293,7 @@ int main(void)
 	bounded("status", check_status, 20);
 	bounded("mapped", check_mapped, 20);
 	bounded("zones", check_zones, 10);
-	bounded("cancel", check_cancel, 20);
+	bounded("cancel", check_cancel, 30);
 	unlink(conf_path);
 	unlink(hosts_path);
 	if (!fails)
