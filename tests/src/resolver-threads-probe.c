@@ -132,6 +132,7 @@ static const unsigned char v6_addr[16] = { 0x20, 0x01, 0x0d, 0xb8, 0x12, 0x34, 0
 	0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22, 0x33, 0x44 };
 static char rev4[64], rev6[96], rev_hosts[64];
 static const unsigned char nas_addr[4] = { 10, 6, 0, 1 }, both_addr[4] = { 10, 6, 0, 2 };
+static const unsigned char last_addr[4] = { 10, 6, 0, 8 };
 
 /* A record of name kind k and number n */
 static void addr4(unsigned char *a, int kind, int n)
@@ -409,6 +410,10 @@ static int server_start(void)
 	fprintf(f, "%d.%d.%d.%d both.v4.test\n", both_addr[0], both_addr[1], both_addr[2], both_addr[3]);
 	fprintf(f, "%d.%d.%d.%d d4.dual.test\n", 10, 6, 0, 4);
 	fprintf(f, "%d.%d.%d.%d two.test\nfd06::5 two.test\n", 10, 6, 0, 5);
+	fprintf(f, "%d.%d.%d.%d note.test # words of a comment\n", 10, 6, 0, 6);
+	fprintf(f, "%d.%d.%d.%d glued.test#tail\n", 10, 6, 0, 7);
+	/* the last line has no newline */
+	fprintf(f, "%d.%d.%d.%d last.test", last_addr[0], last_addr[1], last_addr[2], last_addr[3]);
 	fclose(f);
 
 	for (i = 0; i < THREADS; i++)
@@ -770,6 +775,16 @@ static void check_hosts(void)
 	memcpy(&s4.sin_addr, nas_addr, 4);
 	if (!reverse((struct sockaddr *)&s4, sizeof(s4), "nas"))
 		fail("hosts: the reverse lookup did not come from the file");
+	h = gethostbyname2("note.test", AF_INET);
+	if (!h || (h->h_aliases && h->h_aliases[0])) {
+		printf(NAME " note.test: h=%d alias=%s\n", h != NULL, h && h->h_aliases ? h->h_aliases[0] : "-");
+		fail("hosts: the words of a comment are aliases");
+	}
+	h = gethostbyname2("glued.test", AF_INET);
+	if (!h || strcmp(h->h_name, "glued.test") != 0)
+		fail("hosts: a comment right after a name is part of it");
+	if (!only("last.test", AF_INET, AI_CANONNAME, AF_INET, last_addr))
+		fail("hosts: the last line without a newline lost its end");
 	printf(NAME " hosts: queries for names of the file=%d\n", n_udp + n_tcp - asked);
 	if (n_udp + n_tcp != asked)
 		fail("hosts: the name server was asked for a name of the file");

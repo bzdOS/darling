@@ -1,0 +1,40 @@
+--- a/lookup.subproj/file_module.c
++++ b/lookup.subproj/file_module.c
+@@ -242,13 +242,16 @@
+ {
+ 	char s[4096];
+ 	char *x, *out;
++	size_t len;
+ 
+ 	s[0] = '\0';
+ 
+ 	x = fgets(s, sizeof(s), fp);
+ 	if ((x == NULL) || (s[0] == '\0')) return NULL;
+ 
+-	if (s[0] != '#') s[strlen(s) - 1] = '\0';
++	// the last line of a file may have no newline
++	len = strlen(s);
++	if (s[len - 1] == '\n') s[len - 1] = '\0';
+ 
+ 	out = _fsi_copy_string(s);
+ 	return out;
+@@ -1394,7 +1397,7 @@
+ static void *
+ _fsi_get_host(si_mod_t *si, const char *name, const void *addr, int af, int which, uint32_t *err)
+ {
+-	char *line;
++	char *line, *p;
+ 	si_item_t *item;
+ 	FILE *f;
+ 	si_list_t *all;
+@@ -1435,6 +1438,10 @@
+ 			continue;
+ 		}
+ 
++		// hosts(5): '#' starts a comment anywhere in a line
++		p = strchr(line, '#');
++		if (p != NULL) *p = '\0';
++
+ 		item = _fsi_parse_host(si, name, addr, af, which, line, va, vb);
+ 		free(line);
+ 		line = NULL;
