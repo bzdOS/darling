@@ -3,7 +3,7 @@
 # PURPOSE: the compiler flags and the compile step of the Cocotron GUI stack, for build-gui.sh and build-appkit.sh.
 # INTENT: sourced, not run. The caller sets SRC, COCOTRON, SDK_FLAT and BUILD first.
 # DEPENDENCIES: clang, python3, xargs.
-# PUBLIC_API: CLANG_BASE, SDK_SYSTEM_INCLUDES, SDK_INCLUDES, compile_component
+# PUBLIC_API: CLANG_BASE, SDK_SYSTEM_INCLUDES, SDK_INCLUDES, compile_list, compile_component
 # END_AI_HEADER
 
 # START_GUI_COMPILE_FLAGS
@@ -43,6 +43,20 @@ PYEOF
 }
 # END_EXTRACT_SOURCES
 
+# START_COMPILE_LIST
+# Contract: compile_list DIR OBJ_DIR LIST FLAGS - compile DIR/<name> for every name in the file LIST into
+# OBJ_DIR/<name with / as _>.o, one clang per processor (JOBS may only lower that). Every file that does not compile
+# is named; the status is non-zero when any did not.
+compile_list() {
+	_n=$(getconf _NPROCESSORS_ONLN)
+	case "${JOBS:-}" in ''|*[!0-9]*|0) ;; *) [ "$JOBS" -ge "$_n" ] || _n=$JOBS ;; esac
+	CC_FLAGS="$4" COMP_DIR="$1" OBJ_DIR="$2" \
+		xargs -P "$_n" -n 1 sh -c '
+			clang ${CC_FLAGS} -c "${COMP_DIR}/$1" -o "${OBJ_DIR}/$(echo "$1" | tr / _).o" || { echo "FAILED $1" >&2; exit 1; }
+		' compile < "$3"
+}
+# END_COMPILE_LIST
+
 # START_COMPILE_COMPONENT
 # Contract: compile_component NAME DIR SOURCES_VARIABLE FLAGS - compile every source of a component, one clang
 # per processor, and print the objects in the order of its CMakeLists.txt. Every file that does not compile is
@@ -57,10 +71,9 @@ compile_component() {
 		echo "FATAL: $3 is empty in ${comp_dir}/CMakeLists.txt" >&2
 		exit 1
 	fi
-	CC_FLAGS="${CLANG_BASE} ${SDK_SYSTEM_INCLUDES} $4 ${SDK_INCLUDES} -w -O0" COMP_DIR="${comp_dir}" OBJ_DIR="${obj_dir}" \
-		xargs -P "$(getconf _NPROCESSORS_ONLN)" -n 1 sh -c '
-			clang ${CC_FLAGS} -c "${COMP_DIR}/$1" -o "${OBJ_DIR}/$(echo "$1" | tr / _).o" || { echo "FAILED $1" >&2; exit 1; }
-		' compile < "${obj_dir}/sources.txt" >&2 || { echo "FATAL: ${comp_name} does not compile" >&2; exit 1; }
+	compile_list "${comp_dir}" "${obj_dir}" "${obj_dir}/sources.txt" \
+		"${CLANG_BASE} ${SDK_SYSTEM_INCLUDES} $4 ${SDK_INCLUDES} -w -O0" >&2 ||
+		{ echo "FATAL: ${comp_name} does not compile" >&2; exit 1; }
 	sed -e 's|/|_|g' -e "s|^|${obj_dir}/|" -e 's|$|.o|' "${obj_dir}/sources.txt" | tr '\n' ' '
 }
 # END_COMPILE_COMPONENT

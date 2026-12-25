@@ -82,7 +82,9 @@ while IFS= read -r rel; do
 	case "${rel}" in
 		*.c) flags="-x objective-c -w -O0" ;;
 	esac
-	found_compile "${BUILD}/found-build/$(echo "${rel}" | tr '/' '_').o" "${FOUND}/${rel}" "${flags}"
+	obj=${rel}   # the path with _ for /, without two processes a source
+	while case ${obj} in */*) : ;; *) false ;; esac; do obj=${obj%%/*}_${obj#*/}; done
+	found_compile "${BUILD}/found-build/${obj}.o" "${FOUND}/${rel}" "${flags}"
 done < "${BUILD}/foundation_sources.txt"
 # URL loading class placeholders (NSURLRequest, NSURLSession, ...): macOS binaries bind them to Foundation
 found_compile "${BUILD}/found-build/freebsd-shims_foundation_url_stubs.o" \

@@ -84,7 +84,9 @@ while IFS= read -r rel; do
     case "${rel}" in
         *.S) echo "SKIP asm: ${rel}"; continue ;;
     esac
-    cf_compile "${BUILD}/cf-build/$(echo "${rel}" | tr '/' '_').o" "${CF}/${rel}"
+    obj=${rel}   # the path with _ for /, without two processes a source
+    while case ${obj} in */*) : ;; *) false ;; esac; do obj=${obj%%/*}_${obj#*/}; done
+    cf_compile "${BUILD}/cf-build/${obj}.o" "${CF}/${rel}"
 done < "${BUILD}/cf_sources.txt"
 # GC no-op stub (objc_isAuto is absent from this runtime).
 cf_compile "${BUILD}/cf-build/cf-gc-stub.o" "${SRC}/build-freebsd/cf-stubs/cf-gc-stub.c"

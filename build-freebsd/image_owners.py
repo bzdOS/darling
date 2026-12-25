@@ -22,6 +22,8 @@ VAR = re.compile(r"\$\{(\w+)(%%:\*|#\*:)?(?::[-?][^}]*)?\}|\$(\w+)")
 ASSIGN = re.compile(r"""(?:^|;)\s*([A-Za-z_]\w*)=("[^"]*"|'[^']*'|[^\s;"']*)""")
 FOR = re.compile(r"(?:^|;)\s*for\s+(\w+)\s+in\s+([^;]+?)\s*(?:;|$)")
 COPY = ("cp", "mv", "install", "install_image")
+# what the shell lexer drops from a word
+QUOTING = str.maketrans("", "", "\"'\\")
 # two recipes of one implementation: a narrow rebuild of what the full build also does
 TWINS = {
     "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit": {"build-appkit.sh", "build-gui.sh"},
@@ -87,6 +89,10 @@ def script_images(path):
             env.setdefault(m.group(1), set()).update(w.strip("\"'") for w in m.group(2).split())
     found = set()
     for line in lines:
+        # the lexer is most of the time of a run, and a destination needs one of these in its line
+        bare = line.translate(QUOTING)
+        if "-o" not in bare and not any(c in bare for c in COPY):
+            continue
         for words in commands(REDIRECT.sub(" ", line)):
             dests = [words[i + 1] for i, w in enumerate(words[:-1]) if w == "-o"]
             # `sudo cp`, `do install_image`: the verb is not always the first word

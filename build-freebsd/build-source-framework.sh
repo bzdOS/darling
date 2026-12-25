@@ -42,14 +42,19 @@ SOURCES=$(grep -oE 'src/[A-Za-z0-9_./+-]+\.(m|c|mm|cc|cpp)' "$CMAKE" | sort -u)
 [ -n "$SOURCES" ] || { echo "no .m/.c sources found in $CMAKE" >&2; exit 1; }
 
 OBJS=""
+LIST="$WORK/sources.txt"
+: > "$LIST"
 for rel in $SOURCES; do
-	src="$FW_DIR/$rel"
-	[ -f "$src" ] || { echo "listed source missing: $rel" >&2; exit 1; }
-	obj="$OBJDIR/$(echo "$rel" | tr '/' '_').o"
-	clang $CLANG_BASE $SDK_SYSTEM_INCLUDES -I"$FW_DIR/include" $SDK_INCLUDES -w -O0 \
-		-c "$src" -o "$obj" || { echo "FAILED $rel" >&2; exit 1; }
-	OBJS="$OBJS $obj"
+	[ -f "$FW_DIR/$rel" ] || { echo "listed source missing: $rel" >&2; exit 1; }
+	echo "$rel" >> "$LIST"
+	# the object name compile_list gives: the path with _ for /
+	obj=$rel
+	while case $obj in */*) : ;; *) false ;; esac; do obj=${obj%%/*}_${obj#*/}; done
+	OBJS="$OBJS $OBJDIR/$obj.o"
 done
+# every source at once; each one that does not compile is named, and nothing is linked then
+compile_list "$FW_DIR" "$OBJDIR" "$LIST" "$CLANG_BASE $SDK_SYSTEM_INCLUDES -I$FW_DIR/include $SDK_INCLUDES -w -O0" ||
+	exit 1
 
 # -syslibroot/-Z: resolve libSystem.B.dylib re-exports inside the staged overlay, not the host.
 # Provider versions 65535.255.255, as build-gui.sh sets them: a binary linked against this framework may require
