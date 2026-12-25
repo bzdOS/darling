@@ -1073,6 +1073,10 @@ darlingserver darlingserver-user-dirs.patch
 xnu udp-options.patch
 # xnu-silent-success.patch: calls which answered success and did nothing now do it, or refuse as XNU does
 xnu xnu-silent-success.patch
+# darlingserver-timer-never.patch: a timer call whose deadline is UINT64_MAX (a saturated relative timeout, mk_timer armed
+# for never) disarmed the host timer, so every timeout already pending stayed unserved until another one was armed.
+# Checked by server-timer-arm-test.sh and wait-timer-probe. Applies after darlingserver-psynch-refusal-log.patch.
+darlingserver darlingserver-timer-never.patch
 # xnu-dserver-rpc-call-without-traps.patch: the ids and the signal hold of a server call come from the loader, no trap.
 # Checked by server-call-signals-probe.
 xnu xnu-dserver-rpc-call-without-traps.patch

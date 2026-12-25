@@ -43,6 +43,7 @@ restage-ma-r58-test.sh gate 120
 resume-selftest.sh guest needs built darlingserver (DARLING_BUILD_DIR/dserver), DSERVER_RESUME_SELFTEST, 300s server selftest; host gate does not run it
 series-count-selftest.sh gate 120
 series-guard-test.sh gate 120
+server-timer-arm-test.sh gate 120
 stage-gate-sweep-test.sh gate 120
 stage-gate-wiring-test.sh gate 120
 stage-once-test.sh gate 120

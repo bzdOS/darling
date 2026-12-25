@@ -1,0 +1,29 @@
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -149,10 +149,18 @@
+ 		return thread->_dtapeThread;
+ 	};
+ 
++	/* START_HOST_TIMER_ARM */
++	// Invariant: the host timer is armed no later than the head of the timer queue, or an expiry of it is on its way
++	// to dtape_timer_fired(), which arms from the head (override). timer_call_enter() asks before its call is queued;
++	// that is sound while one thread runs the duct-taped code and neither of the two gives it up in between.
+ 	static void dtape_hook_timer_arm(uint64_t deadline_ns, bool override) {
+ 		auto& server = DarlingServer::Server::sharedInstance();
+ 
+ 		if (deadline_ns == UINT64_MAX) {
++			// a call that never expires asks for nothing; only the queue head can say there is nothing to wait for
++			if (!override) {
++				return;
++			}
+ 			deadline_ns = 0;
+ 		}
+ 
+@@ -173,6 +181,7 @@
+ 			throw std::system_error(errno, std::generic_category(), "Failed to set timerfd expiration deadline");
+ 		}
+ 	};
++	/* END_HOST_TIMER_ARM */
+ 
+ 	/* START_LOG_CUTOFF */
+ 	static bool dtape_hook_log_enabled(dtape_log_level_t level) {
