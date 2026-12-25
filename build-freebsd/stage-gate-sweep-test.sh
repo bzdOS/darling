@@ -34,11 +34,12 @@ case "$out" in *"cannot open"*|*"No such file"*) false;; *) true;; esac; ck orph
 # --- a live baseline still reports a real orphan (the guard does not mask it)
 PSF="$T/ps.txt"; STAGE_GATE_PS_CMD="cat '$PSF'"; STAGE_GATE_ORPHAN_WAIT=0
 export STAGE_GATE_PS_CMD STAGE_GATE_ORPHAN_WAIT
-echo "100 1 Tue Nov 18 10:00:00 2026 /x/launch-dynamic" >"$PSF"
+echo "$$ 1 Tue Nov 18 10:00:00 2026 sh sh the-gate" >"$PSF"
+echo "100 1 Tue Nov 18 10:00:00 2026 launch-dynamic /x/launch-dynamic" >>"$PSF"
 orphan_begin; ck orphan-begin $?
 out=$(orphan_check FSOPS "$_OPRE" 2>&1); rc=$?
 [ "$rc" = 0 ] && [ -z "$out" ]; ck orphan-live-baseline $?
-echo "200 100 Tue Nov 18 10:01:00 2026 /x/mldr-real/mldr /tmp/y/probe-macho" >>"$PSF"
+echo "200 100 Tue Nov 18 10:01:00 2026 mldr /x/mldr-real/mldr /tmp/y/probe-macho" >>"$PSF"
 out=$(orphan_check FSOPS "$_OPRE" 2>&1); rc=$?
 [ "$rc" = 1 ] && case "$out" in *"PROBE-ORPHAN FAIL FSOPS pids=200 "*"PROBE-ORPHAN-PS 200 100 "*) true;; *) false;; esac; ck orphan-reported $?
 rm -f "$_OPRE"		# the sweep takes the snapshot between two comparisons

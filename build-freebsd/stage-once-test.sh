@@ -54,15 +54,29 @@ grep -q '^EXTRA_IMAGES=.*System/Library/Frameworks/AppKit.framework/Versions/C/A
 
 # --- orphan report with a stubbed ps
 PSF="$T/ps.txt"; STAGE_GATE_PS_CMD="cat '$PSF'"; STAGE_GATE_ORPHAN_WAIT=0; export STAGE_GATE_PS_CMD STAGE_GATE_ORPHAN_WAIT
-echo "100 1 Tue Nov 18 10:00:00 2026 /x/launch-dynamic" >"$PSF"
-echo "300 1 Tue Nov 18 10:00:00 2026 /usr/bin/something-else" >>"$PSF"
+echo "$$ 1 Tue Nov 18 10:00:00 2026 sh sh the-gate" >"$PSF"
+echo "100 1 Tue Nov 18 10:00:00 2026 launch-dynamic /x/launch-dynamic" >>"$PSF"
+echo "300 1 Tue Nov 18 10:00:00 2026 something-else /usr/bin/something-else" >>"$PSF"
 orphan_begin; ck orphan-begin $?
 out=$(orphan_check FSOPS "$_OPRE"); rc=$?; [ "$rc" = 0 ] && [ -z "$out" ]; ck orphan-none-new-ok $?
-echo "200 100 Tue Nov 18 10:01:00 2026 /x/mldr-real/mldr /tmp/y/probe-macho" >>"$PSF"
+echo "200 100 Tue Nov 18 10:01:00 2026 mldr /x/mldr-real/mldr /tmp/y/probe-macho" >>"$PSF"
 out=$(orphan_check FSOPS "$_OPRE"); rc=$?
 [ "$rc" = 1 ] && case "$out" in *"PROBE-ORPHAN FAIL FSOPS pids=200 "*"PROBE-ORPHAN-PS 200 100 "*mldr-real/mldr*) true;; *) false;; esac; ck orphan-reported $?
 STAGE_FAILED=0; orphan_end FSOPS >/dev/null; [ "$STAGE_FAILED" = 1 ]; ck orphan-sets-gate-red $?
-: >"$PSF"; orphan_begin; orphan_end FSOPS >/dev/null; ck orphan-clean-ok $?
+echo "$$ 1 Tue Nov 18 10:00:00 2026 sh sh the-gate" >"$PSF"; orphan_begin; STAGE_FAILED=0; orphan_end FSOPS >/dev/null; ck orphan-clean-ok $?; [ "$STAGE_FAILED" = 0 ]; ck orphan-clean-not-red $?
+echo "400 1 Tue Nov 18 10:00:00 2026 sh sh build-darlingserver.sh launch-dynamic mldr-real/mldr" >>"$PSF"
+out=$(orphan_pids); [ -z "$out" ]; ck orphan-told-by-name-not-arguments $?
+: >"$PSF"; orphan_begin; out=$(orphan_check FSOPS "$_OPRE"); rc=$?; rm -f "$_OPRE"
+[ "$rc" = 1 ] && case "$out" in "PROBE-ORPHAN FAIL FSOPS the process list does not show the gate itself"*) true;; *) false;; esac; ck orphan-blind-list-fails $?
+# the real process list: a program which is left behind is found by the command the gate runs, and nothing else is stubbed
+cp /bin/sleep "$T/launch-dynamic" && chmod 755 "$T/launch-dynamic"; ck orphan-real-program $?
+(unset STAGE_GATE_PS_CMD; orphan_list_sees); ck orphan-real-list-sees-the-gate $?
+(	unset STAGE_GATE_PS_CMD; orphan_begin
+	"$T/launch-dynamic" 60 & _left=$!
+	_i=0; while [ "$(ps -o comm= -p $_left)" != launch-dynamic ] && [ $_i -lt 100 ]; do sleep 0.1; _i=$((_i+1)); done
+	out=$(orphan_check FSOPS "$_OPRE"); rc=$?; kill $_left; wait $_left 2>/dev/null; rm -f "$_OPRE"
+	[ "$rc" = 1 ] && case "$out" in *"PROBE-ORPHAN-PS "*" $_left "*|*"PROBE-ORPHAN-PS $_left "*) true;; *) echo "$out" >&2; false;; esac
+); ck orphan-real-left-behind-reported $?
 grep -q 'orphan_begin' "$GATE" && grep -q 'orphan_end "\$1"' "$GATE"; ck gate-calls-orphan $?
 
 # --- probe launches: the env word is conditional, no other refresh/keep assignment gets past it, series_guard is still called

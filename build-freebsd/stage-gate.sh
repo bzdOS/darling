@@ -155,10 +155,15 @@ stage_check() {
 	return 1
 }
 # END_GATE_SWEEPGUARD
+# START_GATE_ORPHANS
 # Orphans: after a probe, no process of it may remain. New pids (not in the snapshot taken before the probe) of launch-dynamic,
-# mldr or darlingserver are reported with pid and full ps line; nothing is stopped. STAGE_GATE_PS_CMD overrides the ps command (tests);
+# mldr or darlingserver are reported with pid and full ps line; nothing is stopped. The program is told by its own name, not by
+# the arguments: a build or an editor may name these programs. ps here takes one -o per column: with a list, "pid=,ppid=" is the
+# heading of a single column. The gate itself is always listed; a list without it says nothing about orphans and is a failure.
+# STAGE_GATE_PS_CMD overrides the ps command (tests);
 # STAGE_GATE_ORPHAN_WAIT = seconds to let a probe's own teardown finish before it counts (default 10).
-orphan_pids() { eval "${STAGE_GATE_PS_CMD:-ps -axo pid=,ppid=,lstart=,args=}" 2>/dev/null | grep -E 'launch-dynamic|mldr-real/mldr|darlingserver' | grep -v 'grep -E'; }
+orphan_pids() { eval "${STAGE_GATE_PS_CMD:-ps -ax -o pid= -o ppid= -o lstart= -o comm= -o args=}" 2>/dev/null | awk '$8 == "launch-dynamic" || $8 == "mldr" || $8 == "darlingserver"'; }
+orphan_list_sees() { eval "${STAGE_GATE_PS_CMD:-ps -ax -o pid= -o ppid= -o lstart= -o comm= -o args=}" 2>/dev/null | awk -v me=$$ '$1 == me && NF >= 9 { seen = 1 } END { exit !seen }'; }
 gate_tmpdir() { # echo the dir for this run's own temp files; never the swept role TMPDIR
 	if [ -n "$_GSD" ]; then echo "$_GSD"; return 0; fi
 	[ -n "$DARLING_BUILD_DIR" ] && [ -d "$DARLING_BUILD_DIR/scratch" ] && { _GSD="$DARLING_BUILD_DIR/scratch"; echo "$_GSD"; return 0; }
@@ -174,6 +179,7 @@ orphan_check() { # name prefile
 		echo "PROBE-ORPHAN skipped $1 (baseline snapshot lost mid-run: TMPDIR swept; new pids not verifiable)"
 		return 0
 	fi
+	orphan_list_sees || { echo "PROBE-ORPHAN FAIL $1 the process list does not show the gate itself (pid $$): orphans cannot be told"; return 1; }
 	_obase=$(tr '\n' ' ' <"$2") || { echo "PROBE-ORPHAN skipped $1 (baseline snapshot unreadable; new pids not verifiable)"; return 0; }
 	_oi=0
 	while :; do
@@ -191,6 +197,7 @@ orphan_end() { # name
 	[ -n "$_OPRE" ] && rm -f "$_OPRE"
 	[ "$_or" = 0 ] || { echo "STAGECHK FAIL $(echo "$1" | tr A-Z a-z)=orphan"; stage_fail; }
 }
+# END_GATE_ORPHANS
 # END stage-once helpers
 SLIST=$(mktemp "$(gate_tmpdir)/stage-gate-list.XXXXXX"); SBASE=$(mktemp "$(gate_tmpdir)/stage-gate-base.XXXXXX"); SAFTR=$(mktemp "$(gate_tmpdir)/stage-gate-aftr.XXXXXX")
 trap 'rm -f "$SLIST" "$SBASE" "$SAFTR"' EXIT
