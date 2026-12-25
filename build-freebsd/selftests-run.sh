@@ -122,15 +122,16 @@ eval "$(sed -n '/^# START_METER$/,/^# END_METER$/p;/^# START_PROCESSOR_SHARE$/,/
 # START_ROW
 # run_row NAME SECONDS DIR: one row of $_bf under `timeout -k 5 SECONDS` (which kills the whole test group), DIR its
 # empty TMPDIR; DIR/out.log is its output, DIR/rc "<status> <from> <to>" with the seconds of the day it ran.
-# A test makes and removes directories, and the gate exports the real ones: a row gets an empty build directory of its
-# own and none of the other paths. SELFTESTS_BUILD_DIR names the real build directory, to read only.
+# A test makes and removes directories, and the gate exports the real ones; a series exports the settings of its run too.
+# A row gets none of that, only the tools, an empty build directory of its own and what is named here.
+# SELFTESTS_BUILD_DIR names the real build directory, to read only.
 run_row() {
 	case "$1" in *.py) _interp=python3 ;; *) _interp=sh ;; esac
 	mkdir -p "$3/build"
 	_from=$(date +%s)
 	( cd "$_bf/.." 2>/dev/null
-	  env -u DARLING_OVERLAY -u DARLING_INSTALLED_LIBEXEC -u DARLING_BACKUP_DIR -u DARLING_LOCK_HELD -u KEEPONE_ROOT \
-	    -u STAGED_OVERLAY -u OVERLAY -u BUILD -u STAGE_GATE_KEEP_STAGED -u PROBE_ENV \
+	  env -i PATH="$PATH" HOME="${HOME:-/}" LC_ALL=C ${CC:+"CC=$CC"} \
+	    ${DARLING_VULKAN_DRIVER:+"DARLING_VULKAN_DRIVER=$DARLING_VULKAN_DRIVER"} \
 	    TMPDIR="$3" DARLING_BUILD_DIR="$3/build" SELFTESTS_BUILD_DIR="${DARLING_BUILD_DIR:-}" \
 	    DARLING_SRC_DIR="${DARLING_SRC_DIR:-$_bf/..}" \
 	    timeout -k 5 "$2" "$_interp" "$_bf/$1" </dev/null >"$3/out.log" 2>&1 )
@@ -392,11 +393,12 @@ EOT
 	run_gates "$_root/red" 2>&1 | grep -q "GATE bad-test.sh FAIL" && _res="$_res red=ok" || _res="$_res red=BAD"
 	# the paths of the caller: a row that removes what the environment names must not reach the real directories
 	mkdir -p "$_root/paths" "$_root/real/build" "$_root/real/overlay"
-	printf '#!/bin/sh\nrm -rf "${DARLING_BUILD_DIR:-/nonexistent}" "${DARLING_OVERLAY:-/nonexistent}"\n' > "$_root/paths/rm-test.sh"
+	printf '#!/bin/sh\nrm -rf "${DARLING_BUILD_DIR:-/nonexistent}" "${DARLING_OVERLAY:-/nonexistent}"\n[ -z "$EXPECT_MLDR_MD5" ]\n' > "$_root/paths/rm-test.sh"
 	echo "rm-test.sh gate 10" > "$_root/paths/selftests.txt"
-	(DARLING_BUILD_DIR="$_root/real/build"; DARLING_OVERLAY="$_root/real/overlay"; export DARLING_BUILD_DIR DARLING_OVERLAY
-	 run_gates "$_root/paths") >/dev/null 2>&1
-	[ -d "$_root/real/build" ] && [ -d "$_root/real/overlay" ] && _res="$_res paths=ok" || _res="$_res paths=BAD"
+	(DARLING_BUILD_DIR="$_root/real/build"; DARLING_OVERLAY="$_root/real/overlay"; EXPECT_MLDR_MD5=run
+	 export DARLING_BUILD_DIR DARLING_OVERLAY EXPECT_MLDR_MD5
+	 run_gates "$_root/paths") >"$_root/paths/out" 2>&1
+	grep -q "GATE rm-test.sh pass" "$_root/paths/out" && [ -d "$_root/real/build" ] && [ -d "$_root/real/overlay" ] && _res="$_res paths=ok" || _res="$_res paths=BAD"
 	# hung gate: a sleeping gate row (limit 1) is group-killed by timeout, reported FAIL, and no sleep child survives
 	mkdir -p "$_root/hung"; printf '#!/bin/sh\nsleep 30 &\necho $! > "${0%%/*}/child"\nwait\n' > "$_root/hung/hang-test.sh"; chmod +x "$_root/hung/hang-test.sh"
 	echo "hang-test.sh gate 1" > "$_root/hung/selftests.txt"
