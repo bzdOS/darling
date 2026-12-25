@@ -57,3 +57,31 @@ series_summary_write() {
 		done
 	} > "$_sd/$_p.txt" 2>/dev/null
 }
+
+# START_ABORT_REASON
+# series_abort REASON STAGE [TEXT...] - print the abort line and record the reason for the wrapper's EXIT report.
+# SERIES_ABORT_FILE and SERIES_ABORT_TOKEN are created fresh by chrome-series.sh for this series only, so a
+# file left by an earlier run with the same prefix can never be accepted as this run's reason.
+series_abort() {
+	_sar=$1; _sas=${2:-unknown}; shift 2
+	if [ $# -gt 0 ]; then echo "SERIES-ABORT reason=$_sar $*"; else echo "SERIES-ABORT reason=$_sar"; fi
+	series_abort_record reason "$_sar" && series_abort_record stage "$_sas"
+}
+
+# series_abort_record KEY VALUE - append one field to this run's abort file, only with this run's token.
+series_abort_record() {
+	[ -n "${SERIES_ABORT_FILE:-}" ] && [ -n "${SERIES_ABORT_TOKEN:-}" ] && [ -f "$SERIES_ABORT_FILE" ] || return 1
+	IFS= read -r _sat < "$SERIES_ABORT_FILE" || return 1
+	[ "$_sat" = "token=$SERIES_ABORT_TOKEN" ] || return 1
+	printf '%s=%s\n' "$1" "$2" >> "$SERIES_ABORT_FILE"
+}
+
+# series_gate_failed FILE - names from the gate's own FAIL lines, never a second list of checks.
+series_gate_failed() {
+	{
+		sed -n 's/^SELFTESTS FAIL .* failed: *//p' "$1" | tail -1 | tr ' ' '\n'
+		sed -n 's/^GATE \([^ ]*\) FAIL.*/\1/p' "$1"
+		awk '/^GUEST-CONTRACTS-VERDICT FAIL /{for(i=1;i<=NF;i++) if($i ~ /:fail$/) print $i}' "$1"
+	} 2>/dev/null | sed '/^$/d' | awk '!_seen[$0]++' | paste -sd' ' -
+}
+# END_ABORT_REASON

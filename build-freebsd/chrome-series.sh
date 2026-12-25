@@ -215,16 +215,33 @@ leftover_report() {
 	LEFT=$(ps -axww -o pid,command | awk '$2 ~ /(^|\/)darlingserver$/ && ($3 ~ /^\/tmp\/darling-run\./ || $3 == "/tmp/darling-dynamic-smoke-fresh") {n++} END{print n+0}')
 	echo "LEFTOVER dservers=$LEFT"
 	[ "$LEFT" -eq 0 ] || _rc=1
-	if [ "$_rc" -ne 0 ] && [ -n "${P:-}" ] && [ -n "${DARLING_BUILD_DIR:-}" ]; then
-		set -- "$DARLING_BUILD_DIR"/chrome-sr-"$P"*.log
-		if [ ! -e "$1" ]; then
-			SERIES_STAGE=${SERIES_STAGE:-unknown}
-			_fail_line="SERIES-FAIL reason=no-inner-log stage=$SERIES_STAGE rc=$_rc"
-			echo "$_fail_line"
-			printf '%s\n' "$_fail_line" >> "$DARLING_BUILD_DIR/chrome-sr-$P.out" 2>/dev/null || true
-			printf 'pid=%s stage=%s rc=%s reason=no-inner-log\n' "$$" "$SERIES_STAGE" "$_rc" > "$DARLING_BUILD_DIR/chrome-sr-$P.status" 2>/dev/null || true
+	# START_FAIL_REASON
+	# The reason named by this run (from the batch via the token-bound abort file) wins over
+	# the "no inner log" guess: a red gate never started Chromium, so there is no inner log by design.
+	_ab_reason=""; _ab_stage=""; _ab_failed=""
+	if [ -n "${SERIES_ABORT_FILE:-}" ] && [ -f "$SERIES_ABORT_FILE" ] && [ -n "${SERIES_ABORT_TOKEN:-}" ]; then
+		IFS= read -r _ab_tok < "$SERIES_ABORT_FILE"
+		if [ "$_ab_tok" = "token=$SERIES_ABORT_TOKEN" ]; then
+			_ab_reason=$(sed -n 's/^reason=//p' "$SERIES_ABORT_FILE" | tail -1)
+			_ab_stage=$(sed -n 's/^stage=//p' "$SERIES_ABORT_FILE" | tail -1)
+			_ab_failed=$(sed -n 's/^failed=//p' "$SERIES_ABORT_FILE" | tail -1)
 		fi
 	fi
+	if [ "$_rc" -ne 0 ] && [ -n "${P:-}" ] && [ -n "${DARLING_BUILD_DIR:-}" ]; then
+		set -- "$DARLING_BUILD_DIR"/chrome-sr-"$P"*.log
+		if [ -n "$_ab_reason" ] || [ ! -e "$1" ]; then
+			_reason=${_ab_reason:-no-inner-log}
+			_stage=${_ab_stage:-${SERIES_STAGE:-unknown}}
+			_fail_line="SERIES-FAIL reason=$_reason stage=$_stage rc=$_rc"
+			[ -n "$_ab_failed" ] && _fail_line="$_fail_line failed=$_ab_failed"
+			echo "$_fail_line"
+			printf '%s\n' "$_fail_line" >> "$DARLING_BUILD_DIR/chrome-sr-$P.out" 2>/dev/null || true
+			printf 'pid=%s stage=%s rc=%s reason=%s\n' "$$" "$_stage" "$_rc" "$_reason" > "$DARLING_BUILD_DIR/chrome-sr-$P.status" 2>/dev/null || true
+			[ -n "$_ab_failed" ] && printf 'failed=%s\n' "$_ab_failed" >> "$DARLING_BUILD_DIR/chrome-sr-$P.status" 2>/dev/null || true
+		fi
+	fi
+	[ -n "${SERIES_ABORT_FILE:-}" ] && rm -f "$SERIES_ABORT_FILE"
+	# END_FAIL_REASON
 	# stale mldr RPC sockets of dead pids (older than 30 min); live ones are kept
 	sh "$DARLING_SRC_DIR/build-freebsd/keep-one-check.sh" --clean-sockets 2>&1 || true
 	# unconditional guard block (every canon run, any outcome)
@@ -255,6 +272,17 @@ SERIES_STAGE=start
 export CHROME_EXTRA_ARGS; P=${1:?}; N=${2:?}; T=${3:-120}
 : "${DARLING_SRC_DIR:?}" "${DARLING_BUILD_DIR:?}"
 SERIES_STAGE=args
+. "$DARLING_SRC_DIR/build-freebsd/series-count.sh"
+# START_ABORT_FILE
+# A fresh abort file with a per-run token: the batch writes the name of its failure here;
+# a file left by an earlier run with the same prefix never carries this token.
+SERIES_ABORT_FILE=$(mktemp "$DARLING_BUILD_DIR/chrome-sr-$P.abort.XXXXXX" 2>/dev/null) || SERIES_ABORT_FILE=
+SERIES_ABORT_TOKEN="$$-$(date +%s)-${SERIES_ABORT_FILE##*.}"
+if [ -n "$SERIES_ABORT_FILE" ]; then
+	printf 'token=%s\n' "$SERIES_ABORT_TOKEN" > "$SERIES_ABORT_FILE" || SERIES_ABORT_FILE=
+fi
+export SERIES_ABORT_FILE SERIES_ABORT_TOKEN
+# END_ABORT_FILE
 SERIES_WRAPPER_OUT="$DARLING_BUILD_DIR/chrome-sr-$P.out"
 SERIES_WRAPPER_STATUS="$DARLING_BUILD_DIR/chrome-sr-$P.status"
 : >> "$SERIES_WRAPPER_OUT" 2>/dev/null || true
@@ -264,15 +292,14 @@ CORE_SINCE=${CORE_SINCE:-$(date +%s)}; export CORE_SINCE
 # disk guard: one threshold, refuse to start at >= SERIES_DISK_MAX (default DARLING_DISK_MAX, else 85) % root use
 # (the batch loop stops at the same value, SERIES_DISK_STOP default 85, see chrome-sr-batch.sh)
 DISK_USE=$(df -P / | awk 'NR==2{gsub("%","",$5); print $5+0}')
-[ "$DISK_USE" -ge "${SERIES_DISK_MAX:-${DARLING_DISK_MAX:-85}}" ] && { echo "SERIES-ABORT reason=disk use=${DISK_USE}%"; exit 1; }
+[ "$DISK_USE" -ge "${SERIES_DISK_MAX:-${DARLING_DISK_MAX:-85}}" ] && { series_abort disk args "use=${DISK_USE}%"; exit 1; }
 SERIES_STAGE=tmp-sweep
 . "$DARLING_SRC_DIR/build-freebsd/tmp-run-sweep.sh"
 # CHROME_APP default: the CfT bundle (without it every run is invalid, valid=0); a path that does not exist aborts loudly
 SERIES_STAGE=chrome-app
 CHROME_APP=${CHROME_APP:-$(dirname "$DARLING_BUILD_DIR")/chrome-cft/chrome-mac-x64/Google Chrome for Testing.app}; export CHROME_APP
-. "$DARLING_SRC_DIR/build-freebsd/series-count.sh"
 if [ ! -d "$CHROME_APP" ]; then
-	_l="SERIES-ABORT reason=chrome-app path=\"$CHROME_APP\""; echo "$_l"
+	_l=$(series_abort chrome-app chrome-app "path=\"$CHROME_APP\""); echo "$_l"
 	series_summary_write "$DARLING_BUILD_DIR" "$P" "$N" "$_l"; exit 1
 fi
 # Core files (a Mach core can be 14 GB): sudo resets the core limit to 0, so chrome-wl-run.sh runs the guest via
@@ -304,7 +331,9 @@ sh "$DARLING_SRC_DIR/build-freebsd/guest-images.sh" --check || exit 1
 SERIES_STAGE=stage-gate
 CHROME_SERIES_GATE=1; export CHROME_SERIES_GATE
 if [ -n "$EXPECT_MLDR_MD5" ] && [ "$EXPECT_MLDR_MD5" != "$M" ]; then
-	echo "GATE FAIL: expected mldr md5 $EXPECT_MLDR_MD5, installed $M"; exit 1
+	echo "GATE FAIL: expected mldr md5 $EXPECT_MLDR_MD5, installed $M"
+	series_abort_record reason gate; series_abort_record stage stage-gate
+	exit 1
 fi
 # was a foreground call; now background + wait by pid (the batch's own per-run timeouts still apply, this is the outer bound)
 SERIES_PIDWAIT_MAX=${SERIES_PIDWAIT_MAX:-$((N*(T+600)+600))}
@@ -313,8 +342,12 @@ SERIES_STAGE=batch-launch
 sh "$DARLING_SRC_DIR/build-freebsd/chrome-sr-batch.sh" "$P" "$N" "$T" &
 BP=$!
 SERIES_STAGE=batch-wait
-series_pidwait "$BP" "$SERIES_PIDWAIT_MAX" || { echo "SERIES-PIDWAIT-TIMEOUT pid=$BP after=${SERIES_PIDWAIT_MAX}s"; kill -TERM "$BP" 2>/dev/null; sleep 5; kill -KILL "$BP" 2>/dev/null; }
-wait "$BP"
+_bt=0
+series_pidwait "$BP" "$SERIES_PIDWAIT_MAX" || { echo "SERIES-PIDWAIT-TIMEOUT pid=$BP after=${SERIES_PIDWAIT_MAX}s"; kill -TERM "$BP" 2>/dev/null; sleep 5; kill -KILL "$BP" 2>/dev/null; _bt=1; }
+wait "$BP"; _brc=$?
+if [ "$_bt" -eq 0 ] && [ "$_brc" -gt 128 ] && ! grep -q '^reason=' "$SERIES_ABORT_FILE" 2>/dev/null; then
+	series_abort batch-signal batch-wait
+fi
 SERIES_STAGE=series-count
 . "$DARLING_SRC_DIR/build-freebsd/series-count.sh"
 series_count "$DARLING_BUILD_DIR" "$P" "$N" || exit 1

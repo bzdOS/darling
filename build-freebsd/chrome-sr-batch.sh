@@ -16,6 +16,7 @@ if [ -z "$DARLING_LOCK_HELD" ]; then
 fi
 P=${1:?}; N=${2:?}; T=${3:-120}
 : "${DARLING_SRC_DIR:?}" "${DARLING_OVERLAY:?}" "${DARLING_BUILD_DIR:?}"
+. "$DARLING_SRC_DIR/build-freebsd/series-count.sh"
 RUN=/tmp/sr56-run
 mkdir -p "$RUN" && chmod 700 "$RUN"
 : > "$RUN/sway.rc"
@@ -39,7 +40,7 @@ PAGE
 # END_SNAP_PAGE
 # own private runtime dir per series (a shared fixed dir collected sockets of every old/other sway and "ls | head -1" then
 # picked a foreign wayland-1 and sway-ipc: fix14 windows=unknown); the guest sees it via DARLING_GUEST_EXPOSE
-XR=$(mktemp -d /tmp/sr56-xdg.XXXXXX) && chmod 700 "$XR" || { echo "SERIES-ABORT reason=xdg-dir"; exit 1; }
+XR=$(mktemp -d /tmp/sr56-xdg.XXXXXX) && chmod 700 "$XR" || { series_abort xdg-dir batch-start; exit 1; }
 export XDG_RUNTIME_DIR=$XR
 SWAYPID=""
 SWAYWRAP=""
@@ -93,7 +94,7 @@ _LOADED_DYLIB_LINE=$(check_loaded_dylib)
 _ldl_rc=$?
 if [ "$_ldl_rc" -ne 0 ]; then
 	echo "$_LOADED_DYLIB_LINE"
-	echo "SERIES-ABORT reason=stale-loaded-dylib"
+	series_abort stale-loaded-dylib loaded-dylib
 	kill $SWAYPID 2>/dev/null
 	[ -n "$SWAYWRAP" ] && kill $SWAYWRAP 2>/dev/null
 	[ -n "$SWAYRDPID" ] && kill $SWAYRDPID 2>/dev/null
@@ -112,8 +113,21 @@ if [ "${CHROME_SERIES_GATE:-0}" = 1 ]; then
 	# KEEP_LOCAL local overlay is the tree the gate measures, not an empty default.
 	export STAGED_OVERLAY="${STAGED_OVERLAY:-${DARLING_LOCAL_OVERLAY:-/tmp/darling-local-overlay}}"
 	# END_GATE_STAGED_WIRING
-	STAGE_GATE_KEEPONE=1 sh "$DARLING_SRC_DIR/build-freebsd/stage-gate.sh" || {
-		echo "SERIES-ABORT reason=gate"
+	# START_GATE_FAIL_NAMES
+	# Keep a copy of the gate's own lines: failed=<checks> comes from those FAIL lines, not a second list.
+	# A process which the gate leaves behind may hold the pipe, so the end of the gate is a line in it, not its closing.
+	_glog="$RUN/gate.log"; _gpipe="$RUN/gate.pipe.$$"; : > "$_glog"
+	mkfifo "$_gpipe" || { series_abort gate-pipe batch-start; exit 1; }
+	tee "$_glog" < "$_gpipe" &
+	{ STAGE_GATE_KEEPONE=1 sh "$DARLING_SRC_DIR/build-freebsd/stage-gate.sh"; echo "GATE-ENDED rc=$?"; } > "$_gpipe" 2>&1
+	_gn=0
+	while [ $_gn -lt 100 ] && ! grep -aq '^GATE-ENDED rc=' "$_glog"; do sleep 0.1; _gn=$((_gn+1)); done
+	rm -f "$_gpipe"
+	_grc=$(sed -n 's/^GATE-ENDED rc=//p' "$_glog" | tail -1)
+	[ "$_grc" = 0 ] || {
+		_failed=$(series_gate_failed "$_glog")
+		series_abort gate stage-gate
+		[ -n "$_failed" ] && series_abort_record failed "$_failed"
 		kill $SWAYPID 2>/dev/null
 		[ -n "$SWAYWRAP" ] && kill $SWAYWRAP 2>/dev/null
 		[ -n "$SWAYRDPID" ] && kill $SWAYRDPID 2>/dev/null
@@ -121,6 +135,7 @@ if [ "${CHROME_SERIES_GATE:-0}" = 1 ]; then
 		rm -rf "$XR"
 		exit 1
 	}
+	# END_GATE_FAIL_NAMES
 fi
 # SEAT_INPUT=1: give the series sway a virtual keyboard and pointer (seat capabilities 3 instead of 0)
 # with $SEAT_INPUT_BIN (default $DARLING_BUILD_DIR/conjure-wayland-input, built from conjure-wayland-input.c);
@@ -154,7 +169,7 @@ valid=0; i=1
 while [ $valid -lt "$N" ] && [ $i -le $((2*N)) ]; do
 	# disk guard: stop between runs at >= SERIES_DISK_STOP (default 85) % root use
 	DISK_USE=$(df -P / | awk 'NR==2{gsub("%","",$5); print $5+0}')
-	[ "$DISK_USE" -ge "${SERIES_DISK_STOP:-85}" ] && { echo "SERIES-STOP reason=disk use=${DISK_USE}% after=$((i-1))"; break; }
+	[ "$DISK_USE" -ge "${SERIES_DISK_STOP:-85}" ] && { echo "SERIES-STOP reason=disk use=${DISK_USE}% after=$((i-1))"; series_abort_record reason disk; series_abort_record stage series-loop; break; }
 	S=$P$i
 	L=$DARLING_BUILD_DIR/chrome-sr-$S.log
 	PNG=$DARLING_BUILD_DIR/chrome-sr-$S.png
@@ -227,7 +242,7 @@ while [ $valid -lt "$N" ] && [ $i -le $((2*N)) ]; do
 			echo "RUN-INVALID run=$S reason=$INV sway_pid=$SWAYPID display=$WAYLAND_DISPLAY (not counted, retrying)"
 		fi
 		echo "RUN-INVALID reason=$INV" >> "$L"
-		sway_ok || { kill $SWAYPID 2>/dev/null; start_sway || { echo "SERIES-ABORT reason=sway"; break; }; }
+		sway_ok || { kill $SWAYPID 2>/dev/null; start_sway || { series_abort sway sway-restart; break; }; }
 	elif grep -aq GUEST-EXEC "$L"; then valid=$((valid+1)); fi
 	sh "$DARLING_SRC_DIR/build-freebsd/chrome-run-summary.sh" "$L"
 	# crash class (133 SIGTRAP, 134 ABRT, 139 SEGV): IMAGES line (load bases) + image+offset frames, saved as chrome-sr-<run>-crash.txt
