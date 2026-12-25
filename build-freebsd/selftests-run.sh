@@ -3,11 +3,12 @@
 # A selftest nobody decided about is red, not forgotten; selftests.txt is the registry (see its header).
 #
 # Usage:
-#   selftests-run.sh [tree-root]            verify, then run every `gate` row in parallel (own TMPDIR, per-row limit)
+#   selftests-run.sh [tree-root]            verify, then run every `gate` row in parallel (own TMPDIR, per-row limit);
+#                                           a row its limit stopped on a starved machine runs once more, alone
 #   selftests-run.sh --check [tree-root]    verify only: missing/extra rows, unknown kind, a script caller that does not exec it
-#   selftests-run.sh --selftest             internal cases: red/hung gate, missing/extra/comment-only-caller row
+#   selftests-run.sh --selftest             internal cases: red/hung gate, missing/extra/comment-only row, second run
 #
-# Prints SELFTESTS pass|FAIL run=N failed=N seconds=N for a run, SELFTESTS-CHECK pass|FAIL ... for --check,
+# Prints SELFTESTS pass|FAIL run=N failed=N seconds=N [retried=N] for a run, SELFTESTS-CHECK pass|FAIL ... for --check,
 # and SELFTESTS-SELFTEST pass|FAIL ... for --selftest. Exit 0 only on green. The node gate runs the fast
 # --check wiring; the full parallel run is what stage-gate.sh host_checks invokes. Guest/build/server rows
 # (`guest`) and already-wired rows (`script`) are documented, not run by this host runner.
@@ -115,10 +116,76 @@ BAD unknown kind '$_kind' for $_name (want gate|script|guest|obsolete)"
 	return 0
 }
 
-# run_gates BF: every gate row in parallel under `timeout -k 5 <limit>` (which kills the whole test group),
-# own TMPDIR; one wait reaps them; per-test lines and a SELFTESTS summary.
+# the processor meter and its share are those of the guest contracts; PROBE_METER, PROBE_HOST_CC as there
+eval "$(sed -n '/^# START_METER$/,/^# END_METER$/p;/^# START_PROCESSOR_SHARE$/,/^# END_PROCESSOR_SHARE$/p' "$D/guest-probe.sh")"
+
+# START_ROW
+# run_row NAME SECONDS DIR: one row of $_bf under `timeout -k 5 SECONDS` (which kills the whole test group), DIR its
+# empty TMPDIR; DIR/out.log is its output, DIR/rc "<status> <from> <to>" with the seconds of the day it ran.
 # A test makes and removes directories, and the gate exports the real ones: a row gets an empty build directory of its
 # own and none of the other paths. SELFTESTS_BUILD_DIR names the real build directory, to read only.
+run_row() {
+	case "$1" in *.py) _interp=python3 ;; *) _interp=sh ;; esac
+	mkdir -p "$3/build"
+	_from=$(date +%s)
+	( cd "$_bf/.." 2>/dev/null
+	  env -u DARLING_OVERLAY -u DARLING_INSTALLED_LIBEXEC -u DARLING_BACKUP_DIR -u DARLING_LOCK_HELD -u KEEPONE_ROOT \
+	    -u STAGED_OVERLAY -u OVERLAY -u BUILD -u STAGE_GATE_KEEP_STAGED -u PROBE_ENV \
+	    TMPDIR="$3" DARLING_BUILD_DIR="$3/build" SELFTESTS_BUILD_DIR="${DARLING_BUILD_DIR:-}" \
+	    DARLING_SRC_DIR="${DARLING_SRC_DIR:-$_bf/..}" \
+	    timeout -k 5 "$2" "$_interp" "$_bf/$1" </dev/null >"$3/out.log" 2>&1 )
+	_status=$?
+	echo "$_status $_from $(date +%s)" >"$3/rc"
+}
+# END_ROW
+
+# START_STARVED_ROWS
+# starved_rows RUN: of the rows in RUN/entries, those that their limit stopped (timeout says 124, or 137 for its kill)
+# while the machine got less than STARVED_SHARE percent of its processor go to RUN/again. No other status, no 124 from
+# inside a row before its limit, and nothing when more than AGAIN_MOST limits ran out or the meter cannot say.
+# RUN/note.<name> says what was measured for every limit that ran out.
+starved_rows() {
+	_run=$1
+	: >"$_run/late"; : >"$_run/again"
+	while read -r td name secs; do
+		_rc=; read -r _rc _from _to 2>/dev/null <"$td/rc"
+		case "$_rc" in 124|137) ;; *) continue ;; esac
+		[ $((_to - _from)) -lt "$secs" ] || echo "$td $name $secs $_from $_to" >>"$_run/late"
+	done <"$_run/entries"
+	_late=$(($(wc -l <"$_run/late")))
+	while read -r td name secs _from _to; do
+		_said="SELFTESTS-DETAIL $name: out of time after $((_to - _from)) s"
+		set -- $(meter_share "$_from" "$_to")
+		_share=
+		if [ $# -ge 1 ] && [ -n "${1:-}" ]; then
+			_share=$1
+			_said="$_said, the machine got $_share% of its processor then ($2 samples of $3 ms of work against $4 ms)"
+		else
+			# the meter gave no reading for those seconds: the row is not measured and does not run again
+			_said="$_said, the processor of those seconds is not measured"
+		fi
+		if [ -n "$_share" ] && [ "$_share" -lt "$STARVED_SHARE" ] && [ "$_late" -le "$AGAIN_MOST" ]; then
+			# secs are whole-machine seconds; alone on a starved machine the retry gets secs*100/share, capped at
+			# secs*5 so a real hang still ends; share 0 is the fully starved case and goes straight to the cap
+			if [ "$_share" -eq 0 ]; then
+				_again_secs=$(( secs * 5 ))
+			else
+				_again_secs=$(( secs * 100 / _share ))
+				_cap=$(( secs * 5 ))
+				[ "$_again_secs" -gt "$_cap" ] && _again_secs=$_cap
+			fi
+			_said="$_said: not measured, running it again alone, for up to $_again_secs s"
+			echo "$td $name $secs $_again_secs" >>"$_run/again"
+		fi
+		echo "$_said" >"$_run/note.$name"
+	done <"$_run/late"
+	[ "$_late" -le "$AGAIN_MOST" ] ||
+		echo "SELFTESTS-DETAIL $_late rows ran out of time, more than $AGAIN_MOST: none runs again"
+}
+# END_STARVED_ROWS
+
+# run_gates BF: every gate row in parallel, then, one at a time, those of starved_rows once more; per-test lines and a
+# SELFTESTS summary.
 run_gates() {
 	_bf=$1
 	_reg="$_bf/selftests.txt"
@@ -127,37 +194,49 @@ run_gates() {
 	: > "$_tmp/entries"
 
 	_start=$(date +%s)
+	METER_LOG="$_tmp/meter"; METER=${PROBE_METER:-}
+	if [ -z "$METER" ]; then
+		if "${PROBE_HOST_CC:-cc}" -O2 -o "$_tmp/host-meter" "$D/host-meter.c" >&2; then METER="$_tmp/host-meter"
+		else echo "SELFTESTS-DETAIL the processor meter did not build, no row runs again"; fi
+	fi
+	meter_start
+	_pids=
 	while read -r name kind secs; do
 		[ "$kind" = gate ] || continue
 		[ -n "$name" ] || continue
 		case "$secs" in ''|*[!0-9]*) secs=10 ;; esac
-		case "$name" in *.py) interp=python3 ;; *) interp=sh ;; esac
 		td=$(mktemp -d "${TMPDIR:-/tmp}/selftest-$name.XXXXXX") || td="$_tmp/$name"
-		mkdir -p "$td/build"
-		( cd "$_bf/.." 2>/dev/null
-		  env -u DARLING_OVERLAY -u DARLING_INSTALLED_LIBEXEC -u DARLING_BACKUP_DIR -u DARLING_LOCK_HELD -u KEEPONE_ROOT \
-		    -u STAGED_OVERLAY -u OVERLAY -u BUILD -u STAGE_GATE_KEEP_STAGED -u PROBE_ENV \
-		    TMPDIR="$td" DARLING_BUILD_DIR="$td/build" SELFTESTS_BUILD_DIR="${DARLING_BUILD_DIR:-}" \
-		    DARLING_SRC_DIR="${DARLING_SRC_DIR:-$_bf/..}" \
-		    timeout -k 5 "$secs" "$interp" "$_bf/$name" </dev/null >"$td/out.log" 2>&1
-		  echo $? >"$td/rc" ) &
-		printf '%s %s\n' "$td" "$name" >> "$_tmp/entries"
+		run_row "$name" "$secs" "$td" &
+		_pids="$_pids $!"
+		printf '%s %s %s\n' "$td" "$name" "$secs" >> "$_tmp/entries"
 	done < "$_tmp/rows"
 
-	# timeout enforces each limit and kills the group; a single wait reaps every test subshell
-	wait
+	# timeout enforces each limit and kills the group; the rows are waited for by pid, the meter runs on
+	[ -z "$_pids" ] || wait $_pids
+	starved_rows "$_tmp"
+	meter_stop
+	# one at a time, each from an empty directory again: the second run is the result of its row
+	retried=0
+	while read -r td name secs again_secs; do
+		rm -rf "${td:?}"; mkdir -m 700 "$td"
+		[ -n "$again_secs" ] || again_secs=$secs
+		run_row "$name" "$again_secs" "$td"
+		retried=$((retried + 1))
+	done < "$_tmp/again"
 
 	run=0; failed=0; failed_names=""
-	while read -r td name; do
+	while read -r td name secs; do
 		[ -n "$name" ] || continue
 		run=$((run + 1))
-		_rc=$(cat "$td/rc" 2>/dev/null); [ -z "$_rc" ] && _rc=TIMEOUT
+		_rc=; read -r _rc _ 2>/dev/null <"$td/rc"; [ -n "$_rc" ] || _rc=TIMEOUT
 		if [ "$_rc" = 0 ]; then
+			cat "$_tmp/note.$name" 2>/dev/null
 			echo "GATE $name pass"
 		else
 			failed=$((failed + 1))
 			failed_names="$failed_names $name"
-			{ echo "GATE $name FAIL rc=$_rc"; tail -5 "$td/out.log" 2>/dev/null | sed 's/^/    /'; } >> "$_tmp/red"
+			{ echo "GATE $name FAIL rc=$_rc"
+			  { cat "$_tmp/note.$name"; tail -5 "$td/out.log"; } 2>/dev/null | sed 's/^/    /'; } >> "$_tmp/red"
 		fi
 		rm -rf "$td"
 	done < "$_tmp/entries"
@@ -165,6 +244,7 @@ run_gates() {
 	[ -s "$_tmp/red" ] && cat "$_tmp/red"
 	rm -rf "$_tmp"
 	_end=$(date +%s); _secs=$((_end - _start))
+	[ "$retried" = 0 ] || _secs="$_secs retried=$retried"
 
 	if [ "$failed" = 0 ]; then
 		echo "SELFTESTS pass run=$run failed=0 seconds=$_secs"
@@ -174,9 +254,122 @@ run_gates() {
 	return 1
 }
 
+# START_SELFTEST_SECOND_RUN
+# the cases of the second run, each in a directory of $_root that runs once; adds to _res
+selftest_second_run() {
+	row() { # dir name seconds, the body from stdin: every run of it is counted in <script>.runs
+		mkdir -p "$_root/$1"
+		{ echo 'echo run >>"$0.runs"'; cat; } >"$_root/$1/$2"
+		echo "$2 gate $3" >>"$_root/$1/selftests.txt"
+	}
+	runs() { echo $(($(wc -l <"$_root/$1.runs" 2>/dev/null))); }
+	gates() { # dir [meter work]; sets _out
+		_out=$(FAKE_WORK=${2:-5.000}; run_gates "$_root/$1" 2>&1)
+	}
+	has() { printf '%s\n' "$_out" | grep -qF -- "$1"; }
+	# out of time on its first run only; the second one must not find what the first left in TMPDIR
+	row mix once-test.sh 1 <<'EOT'
+[ $(($(wc -l <"$0.runs"))) != 1 ] || { : >"$TMPDIR/left"; exec sleep 20; }
+[ ! -e "$TMPDIR/left" ]
+EOT
+	echo 'exec sleep 20' | row mix stuck-test.sh 1
+	echo 'exit 3' | row mix wrong-test.sh 20
+	echo 'exit 124' | row mix own-124-test.sh 20
+	gates mix
+	has "GATE once-test.sh pass" && [ "$(runs mix/once-test.sh)" = 2 ] && has " retried=2" &&
+		has "once-test.sh: out of time after " && has "the machine got 20% of its processor then (" &&
+		_res="$_res starved=ok" || _res="$_res starved=BAD"
+	has "GATE stuck-test.sh FAIL rc=124" && [ "$(runs mix/stuck-test.sh)" = 2 ] &&
+		has "SELFTESTS FAIL run=4 failed=3 " && _res="$_res twice=ok" || _res="$_res twice=BAD"
+	has "GATE wrong-test.sh FAIL rc=3" && has "GATE own-124-test.sh FAIL rc=124" &&
+		[ "$(runs mix/wrong-test.sh) $(runs mix/own-124-test.sh)" = "1 1" ] && _res="$_res answer=ok" || _res="$_res answer=BAD"
+
+	echo 'exec sleep 20' | row healthy slow-test.sh 1
+	gates healthy 1.000
+	has "GATE slow-test.sh FAIL rc=124" && [ "$(runs healthy/slow-test.sh)" = 1 ] && ! has "retried=" &&
+		has "the machine got 100% of its processor then (" && _res="$_res healthy=ok" || _res="$_res healthy=BAD"
+	echo 'exec sleep 20' | row unmeasured slow-test.sh 1
+	PROBE_METER=true; gates unmeasured; PROBE_METER="$_root/meter"
+	has "GATE slow-test.sh FAIL rc=124" && [ "$(runs unmeasured/slow-test.sh)" = 1 ] &&
+		has "the processor of those seconds is not measured" && _res="$_res unmeasured=ok" || _res="$_res unmeasured=BAD"
+
+	_n=0
+	while [ "$_n" -le "$AGAIN_MOST" ]; do
+		echo 'exec sleep 20' | row many "many$_n-test.sh" 1; _n=$((_n + 1))
+	done
+	gates many
+	has "$_n rows ran out of time, more than $AGAIN_MOST: none runs again" && ! has "retried=" &&
+		[ "$(runs many/many0-test.sh)" = 1 ] && _res="$_res many=ok" || _res="$_res many=BAD"
+
+	# the repeat limit is the first-pass limit scaled by the measured share, capped at 5x
+	row slow3 needs3-test.sh 1 <<'EOT'
+[ $(($(wc -l <"$0.runs"))) != 1 ] || exec sleep 20
+sleep 3
+EOT
+	gates slow3
+	has "GATE needs3-test.sh pass" && [ "$(runs slow3/needs3-test.sh)" = 2 ] && has " retried=1" &&
+		has "the machine got 20% of its processor then (" && has "for up to 5 s" &&
+		_res="$_res share20=ok" || _res="$_res share20=BAD"
+	row mid mid-test.sh 2 <<'EOT'
+[ $(($(wc -l <"$0.runs"))) != 1 ] || exec sleep 20
+exit 0
+EOT
+	gates mid 2.2
+	has "GATE mid-test.sh pass" && [ "$(runs mid/mid-test.sh)" = 2 ] && has " retried=1" &&
+		has "the machine got 45% of its processor then (" && has "for up to 4 s" &&
+		_res="$_res share45=ok" || _res="$_res share45=BAD"
+	echo 'exec sleep 20' | row edge edge50-test.sh 1
+	gates edge 2.0
+	has "GATE edge50-test.sh FAIL rc=124" && [ "$(runs edge/edge50-test.sh)" = 1 ] && ! has "retried=" &&
+		has "the machine got 50% of its processor then (" && _res="$_res share50=ok" || _res="$_res share50=BAD"
+
+	# share 0 is the hungriest machine: the reading is real and the row retries at the 5x cap, not as no measurement
+	echo 'exec sleep 20' | row zero zero-test.sh 1
+	gates zero 200
+	has "GATE zero-test.sh FAIL rc=124" && [ "$(runs zero/zero-test.sh)" = 2 ] && has " retried=1" &&
+		has "the machine got 0% of its processor then (" && has "for up to 5 s" &&
+		_res="$_res share0=ok" || _res="$_res share0=BAD"
+
+	# the choice itself, from statuses written by hand: each row took 3 s of a starved machine, its limit is 2 s but for one
+	mkdir -p "$_root/pick"
+	_now=$(date +%s)
+	awk -v now="$_now" 'BEGIN {
+		for (i = 0; i < 1000; i++) printf "%.3f 1.000 0.000\n", now - 100000 + i / 10
+		for (i = -500; i <= 0; i++) printf "%.3f 5.000 0.000\n", now + i / 50
+	}' >"$_root/pick/lines"
+	: >"$_root/pick/entries"
+	for _case in "124 2" "137 2" "0 2" "1 2" "3 2" "139 2" "124 4"; do
+		set -- $_case; _td="$_root/pick/$1-$2"
+		mkdir -p "$_td"; echo "$1 $((_now - 3)) $_now" >"$_td/rc"; echo "$_td $1-$2 $2" >>"$_root/pick/entries"
+	done
+	(METER_LOG="$_root/pick/lines"; starved_rows "$_root/pick") >/dev/null
+	[ "$(awk '{ printf "%s ", $2 }' "$_root/pick/again")" = "124-2 137-2 " ] && _res="$_res pick=ok" || _res="$_res pick=BAD"
+
+	# the meter of the tree: built, there while the rows run, gone with the run
+	mkdir -p "$_root/tree-meter-tmp"
+	row tree-meter seen-test.sh 20 <<'EOT'
+pgrep -f "${0%/tree-meter/*}/tree-meter-tmp/selftests-run[.][^/]*/host-meter" >"$0.pid"
+EOT
+	_out=$(PROBE_METER=; TMPDIR="$_root/tree-meter-tmp"; export TMPDIR; run_gates "$_root/tree-meter" 2>&1)
+	_pid=$(cat "$_root/tree-meter/seen-test.sh.pid" 2>/dev/null)
+	has "GATE seen-test.sh pass" && [ -n "$_pid" ] && ! kill -0 "$_pid" 2>/dev/null &&
+		_res="$_res meter=ok" || _res="$_res meter=BAD"
+}
+# END_SELFTEST_SECOND_RUN
+
 selftest() {
 	_root=$(mktemp -d "${TMPDIR:-/tmp}/selftests-selftest.XXXXXX") || { echo "SELFTESTS-SELFTEST FAIL no-tmp"; exit 1; }
 	_res=""
+	# the lines of host-meter.c around now, after a run at 1.00 ms: FAKE_WORK=5.000 is a fifth of the processor
+	cat >"$_root/meter" <<'EOT'
+#!/bin/sh
+awk -v now="$(date +%s)" -v work="$FAKE_WORK" 'BEGIN {
+	for (i = 0; i < 1000; i++) printf "%.3f 1.000 0.000\n", now - 100000 + i / 10
+	for (i = -500; i < 3000; i++) printf "%.3f %s 0.000\n", now + i / 50, work
+}'
+EOT
+	chmod +x "$_root/meter"
+	PROBE_METER="$_root/meter"; FAKE_WORK=1.000; export PROBE_METER FAKE_WORK
 	# missing row: an actual selftest with no registry line
 	mkdir -p "$_root/missing"; printf '#!/bin/sh\ntrue\n' > "$_root/missing/orphan-test.sh"; chmod +x "$_root/missing/orphan-test.sh"
 	: > "$_root/missing/selftests.txt"
@@ -208,6 +401,7 @@ selftest() {
 	_child=$(cat "$_root/hung/child" 2>/dev/null)
 	if [ -z "$_child" ] || kill -0 "$_child" 2>/dev/null; then _g="$_g BAD-still-running"; fi
 	case "$_g" in *BAD*) _res="$_res hung=BAD";; *) _res="$_res hung=ok";; esac
+	selftest_second_run
 	rm -rf "$_root"
 	case "$_res" in *BAD*) echo "SELFTESTS-SELFTEST FAIL$_res"; exit 1 ;; esac
 	echo "SELFTESTS-SELFTEST pass$_res"
@@ -227,7 +421,7 @@ done
 
 case "$MODE" in
 help)
-	sed -n '2,16p' "$0"
+	sed -n '2,17p' "$0"
 	exit 0
 	;;
 selftest)

@@ -37,22 +37,61 @@ def get(root, path):
 class SubmoduleSync(unittest.TestCase):
     """trunk = the checkout that has every commit; slot = a tree without submodule content."""
 
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # every case starts from the same trunk+slot fixture: build it once, copy the directory per test
+        cls.tpl_top = tempfile.mkdtemp(prefix="submodule-sync-tpl.")
+        top = cls.tpl_top
+        trunk, slot = os.path.join(top, "trunk"), os.path.join(top, "slot")
+        gitdir = os.path.join(trunk, ".git/modules", SUB)
+        tsub = os.path.join(trunk, SUB)
+        os.makedirs(tsub)
+        git(top, "init", "-q", "-b", "main", trunk)
+        os.makedirs(os.path.dirname(gitdir))
+        git(tsub, "init", "-q", "-b", "main", "--separate-git-dir", gitdir, ".")
+        put(tsub, "a.c", "one\n")
+        put(tsub, "b.c", "keep\n")
+        git(tsub, "add", "-A")
+        git(tsub, "commit", "-qm", "first")
+        put(trunk, "build-freebsd/patches/series", "# order\n")
+        git(trunk, "update-index", "--add", "--cacheinfo",
+            "160000,%s,%s" % (git(tsub, "rev-parse", "HEAD"), SUB))
+        git(trunk, "add", "build-freebsd")
+        git(trunk, "commit", "-qm", "record")
+        git(top, "clone", "-q", trunk, slot)
+        cls.tpl_trunk, cls.tpl_slot = trunk, slot
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tpl_top, ignore_errors=True)
+        super().tearDownClass()
+
+    def _relocate(self, old_top, new_top):
+        # the template's absolute paths are in submodule .git pointers and git configs; point the copy at itself
+        for base in (os.path.join(new_top, "trunk"), os.path.join(new_top, "slot")):
+            for root, _dirs, files in os.walk(base):
+                for fn in files:
+                    if fn not in (".git", "config", "gitdir", "commondir"):
+                        continue
+                    path = os.path.join(root, fn)
+                    try:
+                        with open(path, "r", errors="replace") as f:
+                            data = f.read()
+                    except OSError:
+                        continue
+                    if old_top in data:
+                        with open(path, "w") as f:
+                            f.write(data.replace(old_top, new_top))
+
     def setUp(self):
         self.top = tempfile.mkdtemp(prefix="submodule-sync-test.")
         self.addCleanup(shutil.rmtree, self.top)
         self.trunk, self.slot = os.path.join(self.top, "trunk"), os.path.join(self.top, "slot")
-        gitdir = os.path.join(self.trunk, ".git/modules", SUB)
+        shutil.copytree(self.tpl_trunk, self.trunk, symlinks=True)
+        shutil.copytree(self.tpl_slot, self.slot, symlinks=True)
+        self._relocate(self.tpl_top, self.top)
         self.tsub, self.ssub = os.path.join(self.trunk, SUB), os.path.join(self.slot, SUB)
-        os.makedirs(self.tsub)
-        git(self.top, "init", "-q", "-b", "main", self.trunk)
-        os.makedirs(os.path.dirname(gitdir))
-        git(self.tsub, "init", "-q", "-b", "main", "--separate-git-dir", gitdir, ".")
-        put(self.tsub, "a.c", "one\n")
-        put(self.tsub, "b.c", "keep\n")
-        self.commit_sub("first")
-        put(self.trunk, "build-freebsd/patches/series", "# order\n")
-        self.record()
-        git(self.top, "clone", "-q", self.trunk, self.slot)
 
     def commit_sub(self, message):
         git(self.tsub, "add", "-A")

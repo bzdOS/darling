@@ -109,7 +109,12 @@ meter_stop() {
 # Contract: meter_share <from> <to> (seconds of the day) prints "<share> <samples> <mean ms> <fastest ms>": the share of
 # its processor the machine got then, in percent, as the meter's work at its fastest (5th percentile of the whole run)
 # against its mean work of those seconds. Nothing when there are too few lines to say: under 100 of the run or under 20
-# of the window.
+# of the window. A time that ran out under STARVED_SHARE percent is not measured; more than AGAIN_MOST of them in one run
+# are not the bad luck of one, none runs again. selftests-run.sh takes this section and START_METER for its rows.
+# why 50: in paired samples with the hypervisor's own account, the share was 67 or more while the processor waited for
+# less than a quarter of the time it was wanted, and 48 or less while it waited for half or more.
+STARVED_SHARE=50
+AGAIN_MOST=8
 meter_share() {
 	_fast=$(LC_ALL=C awk 'NF == 3 && $2 + 0 > 0 { print $2 }' "$METER_LOG" 2>/dev/null | LC_ALL=C sort -n |
 		LC_ALL=C awk '{ w[NR] = $1 } END { if (NR >= 100) print w[int(NR / 20) + 1] }')
@@ -357,10 +362,6 @@ run_plan() {
 # value, not a crash or another signal, not a time that ran out on a machine that had its processor, nothing when the
 # server crashed or the meter cannot say, and nothing when more than AGAIN_MOST times ran out: that is a server that
 # answers nobody, not the luck of one probe. A line for every time that ran out says what was measured.
-# why 50: in paired samples with the hypervisor's own account, the share was 67 or more while the processor waited for
-# less than a quarter of the time it was wanted, and 48 or less while it waited for half or more.
-STARVED_SHARE=50
-AGAIN_MOST=8
 AGAIN=
 ask_again() {
 	_late=$(contracts_verdict late)
