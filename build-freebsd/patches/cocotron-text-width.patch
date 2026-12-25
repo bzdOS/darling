@@ -1,0 +1,465 @@
+--- a/AppKit/NSFont.m
++++ b/AppKit/NSFont.m
+@@ -104,6 +104,10 @@
+
+ @end
+ #endif
++
++/* NSGlyph is wider than CGGlyph: NSControlGlyph (0xFFFFFF) cannot be
++ * narrowed into a CGGlyph without naming an unrelated face glyph. NSNullGlyph
++ * is 0, the face's .notdef glyph, and keeps its own advance and drawing. */
+
+ @implementation NSFont
+
+@@ -721,9 +725,13 @@
+ }
+
+ - (NSSize) advancementForGlyph: (NSGlyph) glyph {
+-    CGSize cgSize;
+-    CGGlyph cgGlyphs[1] = {glyph};
++    CGSize cgSize = CGSizeZero;
++    CGGlyph cgGlyphs[1];
+
++    if (glyph == NSControlGlyph)
++        return NSZeroSize;
++
++    cgGlyphs[0] = (CGGlyph) glyph;
+     CTFontGetAdvancesForGlyphs(_ctFont, 0, cgGlyphs, &cgSize, 1);
+
+     return NSMakeSize(cgSize.width, cgSize.height);
+@@ -832,8 +840,16 @@
+             precededByGlyph: (NSGlyph) previous
+                   isNominal: (BOOL *) isNominalp
+ {
+-    return [_ctFont positionOfGlyph: current
+-                    precededByGlyph: previous
+-                          isNominal: isNominalp];
++    CGSize advance = CGSizeZero;
++    CGGlyph cgGlyph;
++
++    *isNominalp = YES;
++    if (previous == NSControlGlyph)
++        return NSZeroPoint;
++
++    cgGlyph = (CGGlyph) previous;
++    CTFontGetAdvancesForGlyphs(_ctFont, 0, &cgGlyph, &advance, 1);
++
++    return NSMakePoint(advance.width, advance.height);
+ }
+
+@@ -842,12 +858,27 @@
+                    count: (NSUInteger) count
+ {
+     CGGlyph cgGlyphs[count];
+-    NSInteger i;
++    NSUInteger indices[count];
++    CGSize cgAdvances[count];
++    NSUInteger cgCount = 0;
++    NSUInteger i;
+
+-    for (i = 0; i < count; i++)
+-        cgGlyphs[i] = glyphs[i];
++    for (i = 0; i < count; i++) {
++        if (glyphs[i] != NSControlGlyph) {
++            indices[cgCount] = i;
++            cgGlyphs[cgCount++] = (CGGlyph) glyphs[i];
++        } else {
++            advancements[i] = NSZeroSize;
++        }
++    }
+
+-    CTFontGetAdvancesForGlyphs(_ctFont, 0, cgGlyphs, advancements, count);
++    if (cgCount == 0)
++        return;
++
++    CTFontGetAdvancesForGlyphs(_ctFont, 0, cgGlyphs, cgAdvances, cgCount);
++
++    for (i = 0; i < cgCount; i++)
++        advancements[indices[i]] = NSMakeSize(cgAdvances[i].width, cgAdvances[i].height);
+ }
+
+ - (void) getAdvancements: (NSSize *) advancements
+@@ -906,7 +937,7 @@
+     for (i = 0; i < length; i++) {
+         NSGlyph check = glyphs[i];
+
+-        if (check != NSNullGlyph && check != NSControlGlyph)
++        if (check != NSControlGlyph)
+             output[result++] = check;
+     }
+
+--- a/CoreText/KTFont.m
++++ b/CoreText/KTFont.m
+@@ -111,11 +111,11 @@
+             precededByGlyph: (CGGlyph) previous
+                   isNominal: (BOOL *) isNominalp
+ {
+-    int advancement;
++    int advancement = 0;
+
+-    if (previous == 0)
+-        return CGPointMake(0, 0);
+-
++    /* The position of current after previous is the nominal advance of
++     * previous. NSControlGlyph never reaches here: NSFont stops it. Glyph 0 is
++     * the face's .notdef and advances by its own width. */
+     *isNominalp = YES;
+     CGFontGetGlyphAdvances(_font, &previous, 1, &advancement);
+
+--- a/CoreText/KTFont_FT.m
++++ b/CoreText/KTFont_FT.m
+@@ -92,14 +92,16 @@
+     O2Font_freetype *o2Font = (O2Font_freetype *) _font;
+     FT_Face face = [o2Font face];
+
++    /* Same contract as KTFont and KTFont_gdi: where current stands after
++     * previous is the nominal advance of previous, not of current. NSControlGlyph
++     * never reaches here: NSFont stops it. Glyph 0 is the face's .notdef. */
+     *isNominalp = YES;
+
+-    if (!current)
+-        return NSZeroPoint;
+-
+     FT_Set_Pixel_Sizes(face, _size, _size);
+
+-    FT_Load_Glyph(face, current, FT_LOAD_DEFAULT);
++    if (FT_Load_Glyph(face, previous, FT_LOAD_DEFAULT) != 0)
++        return NSZeroPoint;
++
+     return NSMakePoint(face->glyph->advance.x / (O2Float)(2 << 5),
+                        face->glyph->advance.y / (O2Float)(2 << 5));
+ }
+--- a/AppKit/Win32.subproj/KTFont_gdi.m
++++ b/AppKit/Win32.subproj/KTFont_gdi.m
+@@ -615,29 +615,23 @@
+     currentInfo = fetchGlyphAdvancementIfNeeded(self, current);
+     *isNominalp = YES;
+
+-    if (previous == CGNullGlyph) {
+-        if (currentInfo != NULL) {
++    if (previousInfo != NULL) {
++        CGFloat delta = previousInfo->advanceA + previousInfo->advanceB +
++                        previousInfo->advanceC;
++        if (_useMacMetrics == NO) {
++            delta = roundf(delta);
+         }
+-    } else {
+-        if (previousInfo != NULL) {
+-            CGFloat delta = previousInfo->advanceA + previousInfo->advanceB +
+-                            previousInfo->advanceC;
+-            if (_useMacMetrics == NO) {
+-                delta = roundf(delta);
+-            }
+-            result.x += delta;
+-        }
++        result.x += delta;
++    }
++
++    if (current != CGNullGlyph && currentInfo != NULL) {
++        int i;
+
+-        if (current == CGNullGlyph) {
+-        } else if (currentInfo != NULL) {
+-            int i;
+-
+-            for (i = 0; i < currentInfo->numberOfKerningOffsets; i++) {
+-                if (currentInfo->kerningOffsets[i].previous == previous) {
+-                    result.x += currentInfo->kerningOffsets[i].xoffset;
+-                    *isNominalp = NO;
+-                    break;
+-                }
++        for (i = 0; i < currentInfo->numberOfKerningOffsets; i++) {
++            if (currentInfo->kerningOffsets[i].previous == previous) {
++                result.x += currentInfo->kerningOffsets[i].xoffset;
++                *isNominalp = NO;
++                break;
+             }
+         }
+     }
+--- a/AppKit/NSStringDrawer.m
++++ b/AppKit/NSStringDrawer.m
+@@ -75,14 +75,13 @@
+         maxSize = NSMakeSize(NSStringDrawerLargeDimension,
+                              NSStringDrawerLargeDimension);
+
+-    static NSStringDrawer_CacheItem* fastCacheKey;
+-    if (!fastCacheKey)
+-        fastCacheKey = [NSStringDrawer_CacheItem alloc];
+-    fastCacheKey->_string = string;
+-    fastCacheKey->_attributes = attributes;
+-    fastCacheKey->_maxSize = maxSize;
+-    
+-    NSValue* entry = [_cache objectForKey: fastCacheKey];
++    NSStringDrawer_CacheItem* lookupKey =
++            [[NSStringDrawer_CacheItem alloc] initWithString: string
++                                                 attributes: attributes
++                                                    maxSize: maxSize];
++
++    NSValue* entry = [_cache objectForKey: lookupKey];
++    [lookupKey release];
+     if (entry != nil)
+     {
+         return [entry sizeValue];
+@@ -163,13 +162,12 @@
+         maxSize = NSMakeSize(NSStringDrawerLargeDimension,
+                              NSStringDrawerLargeDimension);
+
+-    static NSStringDrawer_CacheItem* fastCacheKey;
+-    if (!fastCacheKey)
+-        fastCacheKey = [NSStringDrawer_CacheItem alloc];
+-    fastCacheKey->_maxSize = maxSize;
+-    fastCacheKey->_attributedString = astring;
+-    
+-    NSValue* entry = [_cache objectForKey: fastCacheKey];
++    NSStringDrawer_CacheItem* lookupKey =
++            [[NSStringDrawer_CacheItem alloc] initWithAttributedString: astring
++                                                              maxSize: maxSize];
++
++    NSValue* entry = [_cache objectForKey: lookupKey];
++    [lookupKey release];
+     if (entry != nil)
+     {
+         return [entry sizeValue];
+@@ -296,8 +294,8 @@
+      attributes: (NSDictionary *) attribs
+         maxSize: (NSSize) size
+ {
+-    _string = [string retain];
+-    _attributes = [attribs retain];
++    _string = [string copy];
++    _attributes = [attribs copy];
+     _maxSize = size;
+
+     return self;
+@@ -306,7 +304,7 @@
+ -(instancetype) initWithAttributedString: (NSAttributedString *) string
+                                  maxSize: (NSSize) size;
+ {
+-    _attributedString = [string retain];
++    _attributedString = [string copy];
+     _maxSize = size;
+
+     return self;
+@@ -316,11 +314,12 @@
+     NSUInteger h;
+
+     if (_attributedString != nil)
+-        h = [_attributedString hash];
++        h = [_attributedString hash] ^ 0x9e3779b9UL;
+     else
+         h = [_string hash] ^ [_attributes hash];
+
+-    return h ^ ((unsigned long)(_maxSize.width * _maxSize.height));
++    return h ^ (NSUInteger) _maxSize.width ^
++           ((NSUInteger) _maxSize.height << 16);
+ }
+
+ - (BOOL) isEqual: (id) object {
+@@ -335,20 +334,19 @@
+     if (!CGSizeEqualToSize(_maxSize, oo->_maxSize))
+         return NO;
+
+-    if (_attributedString != nil) {
+-        if (![_attributedString isEqual: oo->_attributedString])
+-            return NO;
+-    } else {
+-        if (![_string isEqual: oo->_string])
+-            return NO;
++    if ((_attributedString != nil) != (oo->_attributedString != nil))
++        return NO;
+
+-        if (_attributes != nil && oo->_attributes != nil) {
+-            if (![_attributes isEqual: oo->_attributes])
+-                return NO;
+-        }
+-    }
++    if (_attributedString != nil)
++        return [_attributedString isEqual: oo->_attributedString];
+
+-    return YES;
++    if (![_string isEqual: oo->_string])
++        return NO;
++
++    if (_attributes == nil || oo->_attributes == nil)
++        return _attributes == nil && oo->_attributes == nil;
++
++    return [_attributes isEqual: oo->_attributes];
+ }
+
+ - (void) dealloc {
+--- a/AppKit/NSTextView.subproj/NSLayoutManager.m
++++ b/AppKit/NSTextView.subproj/NSLayoutManager.m
+@@ -1400,7 +1400,10 @@
+                 // white space lead
+                 fill = fragment->usedRect;
+
+-                NSGlyph glyphs[range.length], previousGlyph = NSNullGlyph;
++                // NSControlGlyph is the only "step over nothing" value: glyph 0
++                // is the face's .notdef and advances by its own width.
++                NSGlyph glyphs[range.length],
++                        previousGlyph = NSControlGlyph;
+                 NSUInteger order[range.length];
+                 NSInteger i, length = [self getOrderedGlyphs: glyphs
+                                                        range: range
+@@ -1408,7 +1411,7 @@
+                                                        order: order];
+                 NSFont *font = [self _fontForGlyphRange: range];
+                 CGFloat advance;
+-                BOOL ignore;
++                BOOL ignore = YES;
+
+                 BOOL ltor = fragment->leftToRight;
+
+@@ -1420,9 +1423,6 @@
+                     for (i = 0; i < length; i++) {
+                         NSGlyph glyph = glyphs[i];
+
+-                        if (glyph == NSControlGlyph)
+-                            glyph = NSNullGlyph;
+-
+                         advance = [font positionOfGlyph: glyph
+                                           precededByGlyph: previousGlyph
+                                                 isNominal: &ignore]
+@@ -1449,9 +1449,6 @@
+                     fill.origin.x = NSMaxX(fragment->usedRect);
+                     for (i = 0; i < length; i++) {
+                         NSGlyph glyph = glyphs[order[i]];
+-
+-                        if (glyph == NSControlGlyph)
+-                            glyph = NSNullGlyph;
+
+                         advance = [font positionOfGlyph: glyph
+                                           precededByGlyph: previousGlyph
+@@ -2228,7 +2225,7 @@
+                         characterRange.location + distanceToEnd;
+             }
+
+-            NSGlyph previousGlyph = NSNullGlyph;
++            NSGlyph previousGlyph = NSControlGlyph;
+             CGFloat partWidth = 0;
+             NSUInteger i = 0;
+             NSUInteger location = range.location;
+@@ -2243,11 +2240,6 @@
+                 NSGlyph glyph = (location < NSMaxRange(range)) ? glyphs[i]
+                                                                : NSNullGlyph;
+
+-                // Glyph is invisible so just translate it to a Null glyph
+-                if (glyph == NSControlGlyph) {
+-                    glyph = NSNullGlyph;
+-                }
+-
+                 // We've found the start of the selected range - so we need to
+                 // draw the glyphs we've processed so far
+                 if (location == intersectRange.location &&
+@@ -2323,7 +2315,7 @@
+             // No intersection with selection so we can just process the whole
+             // thing.
+             [color setFill];
+-            NSGlyph previousGlyph = NSNullGlyph;
++            NSGlyph previousGlyph = NSControlGlyph;
+
+             CGFloat partWidth = 0;
+             BOOL ignore = NO;
+@@ -2331,10 +2323,6 @@
+             for (NSUInteger i = 0; i <= range.length; i++) {
+                 NSGlyph glyph = i < range.length ? glyphs[i] : NSNullGlyph;
+
+-                // Glyph is invisible so just translate it to a Null glyph
+-                if (glyph == NSControlGlyph) {
+-                    glyph = NSNullGlyph;
+-                }
+                 partWidth += [font positionOfGlyph: glyph
+                                      precededByGlyph: previousGlyph
+                                            isNominal: &ignore]
+--- a/AppKit/NSTextView.subproj/NSTypesetter_concrete.m
++++ b/AppKit/NSTextView.subproj/NSTypesetter_concrete.m
+@@ -196,7 +196,7 @@
+
+     NSRange wordWrapRange = NSMakeRange(_nextGlyphLocation, 0);
+     CGFloat wordWrapWidth = 0;
+-    NSGlyph wordWrapPreviousGlyph = NSNullGlyph;
++    NSGlyph wordWrapPreviousGlyph = NSControlGlyph;
+     NSRect fragmentRect = NSZeroRect;
+     BOOL isNominal = YES, advanceScanRect = NO, endOfString = NO,
+          endOfLine = NO;
+@@ -211,7 +211,7 @@
+         NSLog(@"Examining glyph index: %u", glyphIndex);
+ #endif
+
+-        NSGlyph glyph = NSNullGlyph;
++        NSGlyph glyph = NSControlGlyph;
+         unichar character = 0;
+         CGFloat glyphAdvance = 0, glyphMaxWidth = 0;
+         BOOL fragmentExit = NO;
+@@ -271,7 +271,7 @@
+                                             _previousGlyph, &isNominal)
+                                    .x;
+             glyphMaxWidth = size.width;
+-            _previousGlyph = NSNullGlyph;
++            _previousGlyph = NSControlGlyph;
+         } else {
+             if (glyph == NSControlGlyph) {
+ #if DEBUG_GETLINEFRAGMENTRECT
+@@ -280,7 +280,7 @@
+                 fragmentWidth += _positionOfGlyph(_font, NULL, NSNullGlyph,
+                                                   _previousGlyph, &isNominal)
+                                          .x;
+-                _previousGlyph = NSNullGlyph;
++                _previousGlyph = NSControlGlyph;
+
+                 switch ([self actionForControlCharacterAtIndex: glyphIndex]) {
+
+@@ -361,7 +361,7 @@
+                 _lineRange.length--;
+                 fragmentRange.length--;
+                 fragmentWidth += glyphAdvance;
+-                _previousGlyph = NSNullGlyph;
++                _previousGlyph = NSControlGlyph;
+                 fragmentExit = YES;
+                 break;
+             }
+@@ -508,7 +508,7 @@
+ #if DEBUG_GETLINEFRAGMENTRECT
+             NSLog(@"exiting fragment");
+ #endif
+-            _previousGlyph = NSNullGlyph;
++            _previousGlyph = NSControlGlyph;
+             fragmentWidth += glyphAdvance;
+             break;
+         }
+@@ -563,7 +563,7 @@
+
+             // This should be done only when switching font or something?
+             if (glyphIndex == NSMaxRange(_attributesGlyphRange)) {
+-                _previousGlyph = NSNullGlyph;
++                _previousGlyph = NSControlGlyph;
+             } else {
+                 // Break because of full justification
+             }
+@@ -945,7 +945,7 @@
+ #if DEBUG_FETCHATTRIBUTES
+         NSLog(@"switching font to %@", nextFont);
+ #endif
+-        _previousGlyph = NSNullGlyph;
++        _previousGlyph = NSControlGlyph;
+         _font = nextFont;
+         _fontAscender = ceilf([_font ascender]);
+         _fontDefaultLineHeight = ceilf([_font defaultLineHeightForFont]);
+@@ -1011,7 +1011,7 @@
+     _nextGlyphLocation = 0;
+     _numberOfGlyphs = [_string length];
+     _glyphCacheRange = NSMakeRange(0, 0);
+-    _previousGlyph = NSNullGlyph;
++    _previousGlyph = NSControlGlyph;
+
+     NSTextContainer *container = [[_textContainers objectAtIndex: 0] retain];
+
+@@ -1026,7 +1026,7 @@
+
+     _lineRange = NSMakeRange(0, 0);
+     [_glyphRangesInLine removeAllRanges];
+-    _previousGlyph = NSNullGlyph;
++    _previousGlyph = NSControlGlyph;
+     _scanRect.origin.x = 0;
+     _scanRect.origin.y = 0;
+     _scanRect.size.width = 1e7; // That's what Cocoa is sending

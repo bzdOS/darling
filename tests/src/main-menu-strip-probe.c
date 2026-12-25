@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
+#include <math.h>
 #include <dlfcn.h>
 
 #define FW "/System/Library/Frameworks/"
@@ -48,7 +49,7 @@ static unsigned char *(*bitmap_data)(void *);
 static size_t (*bitmap_height)(void *);
 static size_t (*bitmap_stride)(void *);
 
-static id app, run_mode, window;
+static id app, run_mode, window, font_key;
 static int failed, total, did_enter, did_exit, action_hits, item_changes;
 
 static void die(const char *what)
@@ -236,6 +237,54 @@ static unsigned long item_index_rect_at(id view, Point point, Rect *rect)
 	return SEND(unsigned long, Point, Rect *)(view, S("itemIndexAtPoint:rect:"), point, rect);
 }
 
+/* START_MENU_WIDTH_CASE */
+static void dirty_stack(void)
+{
+	volatile unsigned char fill[4096];
+	for (size_t i = 0; i < sizeof fill; i++)
+		fill[i] = 0x7f;
+}
+
+static void text_width_case(void)
+{
+	id font = SEND(id, double)(C("NSFont"), S("menuFontOfSize:"), 0.0);
+	id attrs = SEND(id, id, id)(C("NSDictionary"), S("dictionaryWithObject:forKey:"), font, font_key);
+	unsigned short chars[8] = { 'C', 'h', 'r', 'o', 'm', 'i', 'u', 'm' };
+	unsigned long glyphs[8] = { 0 };
+	Size adv[8] = { { 0, 0 } };
+	Size has = { 0, 0 };
+	double sum = 0;
+	Point at = { 0, 0 };
+	signed char nominal = 0;
+	Rect shown = { 0, 0, 0, 0 };
+
+	if (font == 0 || font_key == 0 || attrs == 0) {
+		res("string-width-matches-advances", 0, shown);
+		res("glyph-position-is-previous-advance", 0, shown);
+		return;
+	}
+	SEND(unsigned long, unsigned long *, const unsigned short *, unsigned long)(font,
+	    S("getGlyphs:forCharacters:length:"), glyphs, chars, 8);
+	SEND(void, Size *, const unsigned long *, unsigned long)(font,
+	    S("getAdvancements:forGlyphs:count:"), adv, glyphs, 8);
+	for (int i = 0; i < 8; i++)
+		sum += adv[i].w;
+
+	dirty_stack();
+	has = SEND(Size, id)(str("Chromium"), S("sizeWithAttributes:"), attrs);
+	shown.w = has.w;
+	shown.h = has.h;
+	res("string-width-matches-advances", sum > 0 && has.w > 0 && fabs(has.w - sum) <= 1.0, shown);
+
+	at = SEND(Point, unsigned long, unsigned long, signed char *)(font,
+	    S("positionOfGlyph:precededByGlyph:isNominal:"), glyphs[1], glyphs[0], &nominal);
+	shown.w = at.x;
+	shown.h = at.y;
+	res("glyph-position-is-previous-advance",
+	    adv[0].w > 0 && nominal != 0 && fabs(at.x - adv[0].w) <= 1.0, shown);
+}
+/* END_MENU_WIDTH_CASE */
+
 int main(void)
 {
 	void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOW | RTLD_GLOBAL);
@@ -254,6 +303,10 @@ int main(void)
 	bitmap_height = need(graphics, "CGBitmapContextGetHeight");
 	bitmap_stride = need(graphics, "CGBitmapContextGetBytesPerRow");
 	run_mode = *(id *)need(foundation, "NSDefaultRunLoopMode");
+	{
+		id *key = dlsym(RTLD_DEFAULT, "NSFontAttributeName");
+		font_key = key ? *key : 0;
+	}
 	id (*allocate_class)(id, const char *, size_t) = need(objc, "objc_allocateClassPair");
 	signed char (*add_method)(id, SEL, void *, const char *) = need(objc, "class_addMethod");
 	void (*register_class)(id) = need(objc, "objc_registerClassPair");
@@ -273,6 +326,7 @@ int main(void)
 	app = SEND(id)(C("NSApplication"), S("sharedApplication"));
 	SEND(signed char, long)(app, S("setActivationPolicy:"), 0);
 	SEND(void)(app, S("finishLaunching"));
+	text_width_case();
 	Rect screen = rect_of(SEND(id)(C("NSScreen"), S("mainScreen")), "frame");
 	double strip_h = menu_height();
 	id delegate = SEND(id)(SEND(id)(C("MenuStripProbeDelegate"), S("alloc")), S("init"));

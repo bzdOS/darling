@@ -1,3 +1,7 @@
+# cocotron-appkit-font-fallback.patch: AppKit chooses fallback faces through CoreText's string selection,
+# caches them by font and Unicode page set, substitutes whole uncovered runs without splitting surrogate pairs,
+# and sizes lines by the tallest font on the line. Checked by text-width-probe (case-cyrillic, case-mixed-sum).
+cocotron cocotron-appkit-font-fallback.patch
 # Ordered patch series: <submodule under src/external> <patch file in this directory>
 # Content of a submodule = the commit the superproject records + its patches from this list, in order.
 # Applied and verified by build-freebsd/submodule-sync.py. A patch that got committed into the submodule
@@ -1260,3 +1264,5 @@ cocotron cocotron-appkit-menu-strip-abandoned.patch
 cocotron cocotron-appkit-panel-listing.patch
 # cocotron-appkit-unowned-window-list.patch: the application window list does not own windows
 cocotron cocotron-appkit-unowned-window-list.patch
+# cocotron-text-width.patch: one glyph position contract and a string-drawer cache key that copies its inputs
+cocotron cocotron-text-width.patch
