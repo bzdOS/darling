@@ -90,8 +90,8 @@ class GuestImages(unittest.TestCase):
         self.top = tempfile.mkdtemp(prefix="guest-images-test.")
         self.addCleanup(shutil.rmtree, self.top)
         self.src, self.bd, self.od = (os.path.join(self.top, n) for n in ("src", "build", "overlay"))
-        for name in ("guest-images.sh", "framework-rebuild-guard.sh", "narrow-build-kernel.sh", "build-dyld-only.sh",
-                     "guest-probe.sh", "chrome-wl-run.sh"):
+        for name in ("guest-images.sh", "framework-rebuild-guard.sh", "framework_rebuild_guard.py",
+                     "narrow-build-kernel.sh", "build-dyld-only.sh", "guest-probe.sh", "chrome-wl-run.sh"):
             os.makedirs(self.src + "/build-freebsd", exist_ok=True)
             shutil.copy(os.path.join(HERE, name), self.src + "/build-freebsd")
         self.rows(KERNEL_ROW, PREBUILT_ROW)

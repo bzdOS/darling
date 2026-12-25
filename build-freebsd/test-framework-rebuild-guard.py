@@ -4,6 +4,7 @@
 # PURPOSE: framework-rebuild-guard.sh on a throwaway tree: what makes it rebuild, what does not, what it refuses.
 # DEPENDENCIES: git, python3, sh, md5. Run: python3 build-freebsd/test-framework-rebuild-guard.py
 # END_AI_HEADER
+import hashlib
 import os
 import re
 import shutil
@@ -25,7 +26,7 @@ class Guard(unittest.TestCase):
         self.src = os.path.join(self.top, "src")
         subprocess.run(["git", "init", "-q", self.src], check=True)
         os.mkdir(os.path.join(self.src, "build-freebsd"))
-        for name in ("framework-rebuild-guard.sh", "submodule-sync.py"):
+        for name in ("framework-rebuild-guard.sh", "framework_rebuild_guard.py", "submodule-sync.py"):
             shutil.copy(os.path.join(HERE, name), os.path.join(self.src, "build-freebsd"))
         self.put("build-freebsd/patches/series", "foo fix.patch\n")
         self.put("build-freebsd/patches/fix.patch", "first version\n")
@@ -47,9 +48,10 @@ class Guard(unittest.TestCase):
         subprocess.run(["git", "-C", self.src, "update-index", "--add", "--cacheinfo",
                         "160000,%s,src/external/foo" % commit], check=True, env=dict(os.environ, **IDENTITY))
 
-    def guard(self, mode, rc=0):
-        env = dict(os.environ, DARLING_SRC_DIR=self.src, OVERLAY=self.top + "/overlay", BUILD=self.top + "/build")
-        r = subprocess.run(["sh", self.src + "/build-freebsd/framework-rebuild-guard.sh", mode],
+    def guard(self, mode, *args, rc=0, **more):
+        env = dict(os.environ, DARLING_SRC_DIR=self.src, OVERLAY=self.top + "/overlay", BUILD=self.top + "/build",
+                   **more)
+        r = subprocess.run(["sh", self.src + "/build-freebsd/framework-rebuild-guard.sh", mode, *args],
                            env=env, capture_output=True, text=True)
         self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
         return r.stdout
@@ -132,6 +134,75 @@ class Guard(unittest.TestCase):
         self.assertEqual(self.runs(), 2)
         os.remove(self.src + "/tool/ld")
         self.assertIn("reason=missing", self.guard("--check", rc=1))
+
+    def test_a_row_sees_what_an_earlier_command_of_the_run_built(self):
+        """The second image is made from the first: one run leaves both current."""
+        self.put("build-freebsd/framework-stage-list.txt",
+                 'lib/One | src/one.c | mkdir -p "$BUILD/out" "$OVERLAY/lib"; '
+                 'cat src/one.c | tee "$BUILD/out/one" >"$OVERLAY/lib/One"\n'
+                 'lib/Two | build:out/ | cat "$BUILD/out/one" >"$OVERLAY/lib/Two"\n')
+        os.mkdir(self.top + "/build/out")
+        for text in ("one\n", "changed\n"):
+            self.put("src/one.c", text)
+            self.guard("--rebuild")
+            self.guard("--check")
+            with open(self.top + "/overlay/lib/Two") as f:
+                self.assertEqual(f.read(), text)
+
+    def test_a_failed_command_may_have_changed_a_source_of_the_next_row(self):
+        self.put("build-freebsd/framework-stage-list.txt",
+                 'lib/One | src/one.c | echo "half built" >src/two.c; exit 3\n'
+                 'lib/Two | src/two.c | mkdir -p "$OVERLAY/lib" && cp src/two.c "$OVERLAY/lib/Two"\n')
+        self.put("src/two.c", "whole\n")
+        self.guard("--rebuild", rc=1)
+        out = self.guard("--check", rc=1)
+        self.assertIn("ok framework=Two", out)
+
+    def test_a_row_without_a_command_is_red_when_stale(self):
+        self.put("build-freebsd/framework-stage-list.txt", "lib/One | src/one.c\n")
+        self.assertIn("One:missing: the row has no command", self.guard("--rebuild", rc=1))
+        self.assertIn("framework=One installed=none reason=missing", self.guard("--check", rc=1))
+
+    def test_a_command_may_record_an_image_of_a_later_row(self):
+        """As the loader's build does: the run goes by the record on disk, not by what it read before."""
+        guard = "sh build-freebsd/framework-rebuild-guard.sh"
+        self.put("build-freebsd/framework-stage-list.txt",
+                 'lib/One | src/one.c | mkdir -p "$OVERLAY/lib" && cp src/one.c "$OVERLAY/lib/One" && '
+                 'cp src/two.c "$OVERLAY/lib/Two" && %s --record lib/Two "$(%s --inputs lib/Two)"\n'
+                 'lib/Two | src/two.c | cp src/two.c "$OVERLAY/lib/Two"\n' % (guard, guard))
+        self.put("src/two.c", "two\n")
+        self.assertIn("keep fw=Two", self.guard("--rebuild"))
+
+    def test_a_record_without_a_final_newline_keeps_its_lines(self):
+        record = self.top + "/build/framework-build-md5.txt"
+        with open(record, "w") as f:
+            f.write("lib/Other 1 2")
+        self.guard("--rebuild")
+        with open(record) as f:
+            lines = f.read().split("\n")
+        self.assertEqual((lines[0], lines[1].split()[0]), ("lib/Other 1 2", "lib/One"))
+
+    def test_inputs_of_a_row_with_a_bad_source_is_not_a_missing_row(self):
+        self.put("build-freebsd/framework-stage-list.txt", ROW.replace("src/one.c", "src/gone.c"))
+        out = self.guard("--inputs", "lib/One", rc=1)
+        self.assertIn("no such source: src/gone.c", out)
+        self.assertNotIn("no row lists", out)
+        self.assertIn("no row lists lib/None", self.guard("--inputs", "lib/None", rc=1))
+
+    def test_a_directory_is_hashed_as_its_md5_listing_in_every_locale(self):
+        """A record holds across runs: md5 -r quotes names the same way whatever locale the run has."""
+        cyrillic = "\u0438\u043c\u044f"
+        for name in ("a b", " lead", "a*b?[c]", "back\\slash", "new\nline", cyrillic, "a-b", "a.c", "sub/a"):
+            self.put("src/dir/" + name, name)
+        os.symlink("a b", self.src + "/src/dir/link to")
+        pipeline = ('set -o pipefail; cd "$1" && { find . -type f -print0 | LC_ALL=C sort -z | xargs -0 md5 -r &&\n'
+                    'find . -type l -print0 | LC_ALL=C sort -z | xargs -0 stat -f "%N %Y"; } | md5 -q')
+        listing = subprocess.run(["/bin/sh", "-c", pipeline, "sh", self.src + "/src/dir/"],
+                                 capture_output=True, text=True, check=True).stdout.strip()
+        want = hashlib.md5(("src/dir/:%s " % listing).encode()).hexdigest()
+        self.put("build-freebsd/framework-stage-list.txt", "lib/One | src/dir/ | :\n")
+        for locale in ("C", "en_US.UTF-8", "ru_RU.KOI8-R"):
+            self.assertEqual(self.guard("--inputs", "lib/One", LC_ALL=locale).strip(), want, locale)
 
     def test_missing_source_is_an_error(self):
         self.put("build-freebsd/framework-stage-list.txt", ROW.replace("src/one.c", "src/gone.c"))

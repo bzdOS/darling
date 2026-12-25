@@ -5,8 +5,8 @@
 #          input of it changed and only then; a build script removes the temporary directory it made.
 # INTENT: throwaway trees with stand-in steps and tools; nothing of this tree, of a build tree or of an overlay is
 #         written.
-# DEPENDENCIES: build-all.sh, framework-rebuild-guard.sh, parallel-compile.sh, guest-images.sh, build-mldr-only.sh,
-#               install-under-canon-lock.sh, build-crash-probe.sh, python3, md5.
+# DEPENDENCIES: build-all.sh, framework-rebuild-guard.sh, framework_rebuild_guard.py, parallel-compile.sh,
+#               guest-images.sh, build-mldr-only.sh, install-under-canon-lock.sh, build-crash-probe.sh, python3, md5.
 # PUBLIC_API: sh build-freebsd/test-build-inputs.sh
 # END_AI_HEADER
 set -u
@@ -87,7 +87,7 @@ EOF
 # the installed image rebuilds it, nothing else does, and an input that is not there is red.
 G=$T/row
 mkdir -p "$G/src/build-freebsd" "$G/build/inc" "$G/overlay/lib" "$G/bin"
-cp "$HERE/framework-rebuild-guard.sh" "$G/src/build-freebsd/"
+cp "$HERE/framework-rebuild-guard.sh" "$HERE/framework_rebuild_guard.py" "$G/src/build-freebsd/"
 tool "$G/bin/fakecc" 'echo "fakecc 1"'
 echo 'int a;' >"$G/src/a.c"
 echo '#define H 1' >"$G/build/inc/h.h"
