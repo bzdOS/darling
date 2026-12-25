@@ -65,10 +65,15 @@ LOG=$DARLING_BUILD_DIR/${CHROME_LOG_PREFIX:-chrome-wl}-$S.log
 # Rotate previous full logs of this chrome-* series before starting a new run:
 # compress other plain .log files for the same prefix into .log.1.gz (skip if
 # target exists), then keep only 3 newest .gz rotated logs for the prefix.
+# The logs of the running series (CHROME_SR_SERIES) stay: the output of this very script goes to one of them, and
+# the series counts them when it ends.
 _CHROME_LOG_PREFIX="${CHROME_LOG_PREFIX:-chrome-wl}"
 for _old in "$DARLING_BUILD_DIR"/${_CHROME_LOG_PREFIX}-*.log; do
 	[ -f "$_old" ] || continue
 	[ "$_old" = "$LOG" ] && continue
+	if [ -n "${CHROME_SR_SERIES:-}" ]; then
+		case ${_old##*/} in "$_CHROME_LOG_PREFIX-$CHROME_SR_SERIES"[0-9]*) continue ;; esac
+	fi
 	_ts=$(date -u +%Y%m%d%H%M%S 2>/dev/null || echo 0)
 	_gz="${_old}.${_ts}.gz"
 	gzip -c "$_old" > "$_gz" && rm -f "$_old"

@@ -183,7 +183,7 @@ esac
 : "${CHROME_GPU_ARGS=--disable-gpu}"
 export CHROME_ARGS="--no-sandbox --user-data-dir=/wlprofile ${CHROME_GPU_ARGS} --no-first-run --no-default-browser-check --disable-background-networking --disable-component-update --disable-sync --disable-breakpad --disable-crash-reporter ${CHROME_EXTRA_ARGS} file:///wlpage/page.html"
 # END_CHROME_ARGS
-export CHROME_LOG_PREFIX=chrome-sr
+export CHROME_LOG_PREFIX=chrome-sr CHROME_SR_SERIES="$P"
 . "$DARLING_SRC_DIR/build-freebsd/tmp-run-sweep.sh"
 valid=0; i=1
 while [ $valid -lt "$N" ] && [ $i -le $((2*N)) ]; do

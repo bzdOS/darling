@@ -228,7 +228,8 @@ leftover_report() {
 		fi
 	fi
 	if [ "$_rc" -ne 0 ] && [ -n "${P:-}" ] && [ -n "${DARLING_BUILD_DIR:-}" ]; then
-		set -- "$DARLING_BUILD_DIR"/chrome-sr-"$P"*.log
+		# a log in any form: the series compresses the big ones, the next run rotates earlier ones
+		set -- "$DARLING_BUILD_DIR"/chrome-sr-"$P"*.log*
 		if [ -n "$_ab_reason" ] || [ ! -e "$1" ]; then
 			_reason=${_ab_reason:-no-inner-log}
 			_stage=${_ab_stage:-${SERIES_STAGE:-unknown}}
@@ -370,14 +371,11 @@ series_count "$DARLING_BUILD_DIR" "$P" "$N" || exit 1
 top="rc?x0"
 [ -n "$rcs" ] && top=$(printf '%s\n' $rcs | sort | uniq -c | sort -rn | awk 'NR==1{print "rc" $2 "x" $1}')
 if [ -n "$fwdlist" ]; then echo "FWDMISS $(printf '%s\n' "$fwdlist" | paste -sd, - | sed 's/,/, /g')"; else echo "FWDMISS none"; fi
+[ "$cut" -eq 0 ] || echo "SERIES-CUT runs=${cutlist# }"
 # rc124 classifier: one NOWINDOW-DIAG line per run that hit the timeout (see nowindow-diag.sh analyze: where the main
 # thread is, wayland connected, windows seen, last stage reached, the NSAlert text if any, and a one-word verdict)
-_i=1
-while [ "$_i" -le "$N" ]; do
-	_L="$DARLING_BUILD_DIR/chrome-sr-$P$_i.log"; _i=$((_i+1))
-	[ -f "$_L" ] || continue
-	[ "$(sed -n 's/^WRAPPER_RC=//p' "$_L" | tail -1)" = 124 ] || continue
-	echo "run $((_i-1)): $(sh "$DARLING_SRC_DIR/build-freebsd/nowindow-diag.sh" analyze "$_L" 2>&1 | tail -1)"
+for _i in $timedout; do
+	echo "run $_i: $(sh "$DARLING_SRC_DIR/build-freebsd/nowindow-diag.sh" analyze "$DARLING_BUILD_DIR/chrome-sr-$P$_i.log" 2>&1 | tail -1)"
 done
 SERIES_LINE="SERIES $P N=$N valid=$valid survived20=$surv top=$top windows=$wins fwdmiss=$fwdmiss mldr=$M args=\"$CHROME_EXTRA_ARGS\""
 echo "$SERIES_LINE"

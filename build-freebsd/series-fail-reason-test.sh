@@ -118,6 +118,13 @@ run_case signal batch-signal batch-wait <<'CASE'
 kill -TERM $$
 CASE
 
+# the run's log is there only compressed: it is read, not reported as missing
+run_case packed none none <<'CASE'
+L=$DARLING_BUILD_DIR/chrome-sr-packed1.log
+printf 'GUEST-EXEC\nWRAPPER_RC=139\nWRAPPER_DURATION=5s TIMEOUT=5s\n' >"$L"
+xz "$L"
+CASE
+
 wait $PIDS
 verify_case gate gate stage-gate 'bad-test.sh dyld-info-death-probe:fail'
 verify_case xdg xdg-dir batch-start
@@ -127,6 +134,8 @@ verify_case disk disk series-loop
 verify_case unnamed no-inner-log series-count
 verify_case stale no-inner-log series-count
 verify_case signal batch-signal batch-wait
+grep -q '^SERIES packed N=1 valid=1 ' "$TD/out-packed" || { ok=0; why="$why [packed:not-counted]"; }
+grep -q '^SERIES-FAIL ' "$TD/out-packed" && { ok=0; why="$why [packed:reported-missing]"; }
 if [ "$CHROME_SERIES_FAIL_NEGCTL" != 1 ] && [ "$ok" -ne 1 ]; then
 	echo "SERIES-FAIL-REASON-TEST fail:$why"; exit 1
 fi
@@ -138,5 +147,5 @@ if [ "$CHROME_SERIES_FAIL_NEGCTL" = 1 ]; then
 fi
 # the gate case must name the red checks, not swallow them as no-inner-log
 grep -q '^SERIES-FAIL reason=gate stage=stage-gate rc=1 failed=bad-test.sh dyld-info-death-probe:fail$' "$TD/out-gate" || { echo "SERIES-FAIL-REASON-TEST fail:gate-checks"; exit 1; }
-echo "SERIES-FAIL-REASON-TEST pass (8 cases: gate names, xdg-dir, stale-loaded-dylib, sway, disk, unnamed, stale file, signal)"
+echo "SERIES-FAIL-REASON-TEST pass (9 cases: gate names, xdg-dir, stale-loaded-dylib, sway, disk, unnamed, stale file, signal, compressed log)"
 # END_FAIL_REASON_TEST

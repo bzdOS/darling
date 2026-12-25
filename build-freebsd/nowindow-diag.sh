@@ -13,11 +13,11 @@ sym() { # image-relative offset -> name via llvm-symbolizer
 	llvm-symbolizer --obj="$1" "$2" 2>/dev/null | head -1
 }
 analyze() {
-	L=$1; G=${2:-${1%.log}-guest.txt}; TL=${1%.log}-windows.txt
-	XT=
-	# a series compresses its big logs at the end: read LOG.xz when the plain log is gone
-	if [ ! -r "$L" ] && [ -r "$L.xz" ]; then XT=$(mktemp "${TMPDIR:-/tmp}/nwd.XXXXXX") && xz -dc "$L.xz" > "$XT" && L=$XT; fi
-	[ -r "$L" ] || { echo "unreadable $L"; return 2; }
+	G=${2:-${1%.log}-guest.txt}; TL=${1%.log}-windows.txt
+	# a series compresses its big logs and a later run rotates earlier ones: read the form the log has by now
+	XT=$(mktemp "${TMPDIR:-/tmp}/nwd.XXXXXX") || return 2
+	. "$W/series-count.sh"
+	L=$(series_log_plain "$1" "$XT") && [ -r "$L" ] || { echo "unreadable $1"; rm -f "$XT"; return 2; }
 	O=$DARLING_OVERLAY
 	wl=no; grep -aq "wl_display_connect returned 0x[0-9a-f]*[1-9a-f]" "$L" && wl=yes
 	rt=no; grep -aq "roundtrip1 returned" "$L" && rt=yes
@@ -55,7 +55,7 @@ analyze() {
 	fi
 	# NSAlert text (ALERT-PROBE from AppKitExtras alert.c): the dialog the main thread is blocked in
 	alert=$(sed -n 's/^ALERT-PROBE runModal message="\(.*\)" informative=.*/\1/p' "$L" | head -1 | tr ' ' '_' | cut -c1-80)
-	[ -n "$XT" ] && rm -f "$XT"
+	rm -f "$XT"
 	if [ "${win:-0}" -gt 0 ]; then v=window-shown; rc=0
 	elif [ "$wl" = no ]; then v=wayland-not-connected; rc=1
 	elif [ "$reached" = startup ]; then v=stalled-before-browser-window; rc=1

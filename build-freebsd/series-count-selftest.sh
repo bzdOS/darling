@@ -56,3 +56,35 @@ case " $ga_empty" in *disable-gpu*) ga_ok=0;; *" --user-data-dir=/wlprofile --no
 case " $ga_set" in *disable-gpu*) ga_ok=0;; *" --use-angle=swiftshader --no-first-run "*) ;; *) ga_ok=0;; esac
 if [ "$ga_ok" = 1 ]; then echo "SERIES-GPU-ARGS-SELFTEST pass unset=disable-gpu empty=none set=replaced"
 else echo "SERIES-GPU-ARGS-SELFTEST FAIL unset=$ga_unset empty=$ga_empty set=$ga_set"; exit 1; fi
+# a run's log in whatever form it has when it is counted: compressed by the series (.xz), rotated by a later run (.gz);
+# a run without an exit status is counted and named as cut off
+T3=$(mktemp -d); trap 'rm -rf "$T" "$T2" "$T3"' EXIT
+printf 'GUEST-EXEC\nOBJC-FWD-MISS -[NSColor zed]\nWRAPPER_RC=124\nWRAPPER_DURATION=30s TIMEOUT=30s\n' >"$T3/chrome-sr-z1.log"
+xz "$T3/chrome-sr-z1.log"
+printf 'GUEST-EXEC\nSNAP windows=1 png=x\nWRAPPER_RC=139\nWRAPPER_DURATION=5s TIMEOUT=30s\n' | gzip -c >"$T3/chrome-sr-z2.log.20250101000000.gz"
+printf 'GUEST-EXEC\n' >"$T3/chrome-sr-z3.log"
+series_cut_mark "$T3" z 3 series-run-timeout; series_cut_mark "$T3" z 3 series-signal
+series_count "$T3" z 3
+SERIES_SUMMARY_DIR="$T3/sum" series_summary_write "$T3" z 3 "SERIES z N=3"
+F=$T3/sum/z.txt
+if [ "$valid" -eq 3 ] && [ "$surv" -eq 1 ] && [ "$wins" -eq 1 ] && [ "$fwdmiss" -eq 1 ] && [ "$timedout" = " 1" ] \
+	&& [ "$cut" -eq 1 ] && [ "$cutlist" = " z3:series-run-timeout" ] && [ "$(grep -c '^RUN-CUT ' "$T3/chrome-sr-z3.log")" = 1 ] \
+	&& grep -q '^run 1 valid rc=124 dur=30$' "$F" && grep -q '^run 2 valid rc=139 dur=5$' "$F" \
+	&& grep -q '^run 3 valid rc= dur= cut:series-run-timeout$' "$F"; then
+	echo "SERIES-LOG-FORMS-SELFTEST pass xz, rotated gz and cut run counted valid=$valid cut=$cut"
+else echo "SERIES-LOG-FORMS-SELFTEST FAIL valid=$valid surv=$surv wins=$wins timedout=$timedout cut=$cut list=$cutlist"; cat "$F"; exit 1; fi
+# the window diagnosis reads a run's log in the same forms
+for i in 1 2; do
+	out=$(DARLING_BUILD_DIR="$T3" DARLING_OVERLAY="$T3" DARLING_SRC_DIR="$HERE/.." sh "$HERE/nowindow-diag.sh" analyze "$T3/chrome-sr-z$i.log" 2>&1)
+	case $out in *"NOWINDOW-DIAG "*) ;; *) echo "SERIES-DIAG-FORMS-SELFTEST FAIL run=$i out=$out"; exit 1;; esac
+done
+echo "SERIES-DIAG-FORMS-SELFTEST pass xz and rotated gz read"
+# the wrapper's log rotation leaves the logs of the running series alone: its own output goes to one, the count reads them
+T4=$(mktemp -d); trap 'rm -rf "$T" "$T2" "$T3" "$T4"' EXIT
+for f in z1 z2-runwrap old1; do echo x >"$T4/chrome-sr-$f.log"; done
+( DARLING_BUILD_DIR="$T4" CHROME_LOG_PREFIX=chrome-sr CHROME_SR_SERIES=z LOG="$T4/chrome-sr-z2.log"
+  eval "$(sed -n '/^# START_LOG_ROTATE/,/^# END_LOG_ROTATE/p' "$HERE/chrome-wl-run.sh")" )
+if [ -f "$T4/chrome-sr-z1.log" ] && [ -f "$T4/chrome-sr-z2-runwrap.log" ] && [ ! -f "$T4/chrome-sr-old1.log" ] \
+	&& ls "$T4"/chrome-sr-old1.log.*.gz >/dev/null 2>&1; then
+	echo "SERIES-ROTATE-SELFTEST pass running series kept, earlier one compressed"
+else echo "SERIES-ROTATE-SELFTEST FAIL $(ls "$T4" | tr '\n' ' ')"; exit 1; fi
