@@ -5,7 +5,8 @@
  * the name, the size and the CGFont that draws it, a CTFontDescriptor a CFDictionary of attributes (the real NS*
  * attribute key strings), a font collection a CFArray of descriptors. Every CTFont and CTFontDescriptor call of this
  * file accepts those objects, and a NULL or foreign argument gets the default font. Glyphs, metrics, tables and
- * outlines are the face's; there is no shaping. A family of a variable font has one face per weight of its wght axis,
+ * outlines are the face's; there is no shaping. Text a face has no glyphs for, and the cascade list, are answered with
+ * the installed faces that have them. A family of a variable font has one face per weight of its wght axis,
  * any other family the one face its name resolves to; variations and weights asked through a descriptor or a symbolic
  * trait move the axes of that face. A family or font name that no installed face carries matches nothing, and a font
  * reports the names of the face that draws it.
@@ -50,6 +51,12 @@ extern CFArrayRef CFArrayCreate(CFAllocatorRef, const void **, CFIndex, const vo
 extern void *CFCharacterSetCreateMutable(CFAllocatorRef);
 extern void CFCharacterSetAddCharactersInRange(void *, CFRange);
 extern CFStringRef CFStringCreateWithCharacters(CFAllocatorRef, const UniChar *, CFIndex);
+extern CFIndex CFStringGetLength(CFStringRef);
+extern void CFStringGetCharacters(CFStringRef, CFRange, UniChar *);
+extern CFIndex CFArrayGetCount(CFArrayRef);
+extern const void *CFArrayGetValueAtIndex(CFArrayRef, CFIndex);
+extern void *malloc(unsigned long);
+extern void free(void *);
 extern long CFStringCompare(CFStringRef, CFStringRef, unsigned long);
 extern CFIndex CFDataGetLength(CFTypeRef);
 extern const unsigned char *CFDataGetBytePtr(CFTypeRef);
@@ -760,14 +767,46 @@ CFTypeRef CTFontCreateCopyWithSymbolicTraits(CFTypeRef font, CGFloat size, const
     return f;
 }
 /* END_CT_SYMBOLIC_COPY */
-CFTypeRef CTFontCreateForString(CFTypeRef font, CFStringRef str, CFRange range)
-{
-    return copy_font(font, 0);
-}
+/* START_CT_FALLBACK */
+/* The font when its face has glyphs for the range of the string, else one of the same size whose installed face has
+ * them; the font itself when no installed face has, there being no last resort face: its caller draws the missing
+ * glyph. Never NULL. */
 CFTypeRef CTFontCreateForStringWithLanguage(CFTypeRef font, CFStringRef str, CFRange range, CFStringRef lang)
 {
-    return copy_font(font, 0);
+    CFMutableDictionaryRef own = copy_font(font, 0), other;
+    CGFontRef face = CFDictionaryGetValue(own, kFontFace), found, moved;
+    CGFontRef (*find)(CGFontRef, const UniChar *, unsigned long, CFStringRef) = sym("O2FontCreateForCharacters");
+    CFIndex length = str && CFGetTypeID(str) == CFStringGetTypeID() ? CFStringGetLength(str) : 0;
+    UniChar small[64], *text = small;
+    double minimum, maximum;
+    FaceTraits traits;
+    if (range.location < 0 || range.location > length) range.location = length;
+    if (range.length < 0 || range.length > length - range.location) range.length = length - range.location;
+    if (!face || !find || !range.length) return own;
+    if (range.length > 64 && !(text = malloc((unsigned long)range.length * sizeof *text))) return own;
+    CFStringGetCharacters(str, range, text);
+    found = find(face, text, (unsigned long)range.length, lang);
+    if (text != small) free(text);
+    if (!found || found == face) {
+        if (found) CFRelease(found);
+        return own;
+    }
+    /* a variable face draws at the weight of the font it stands in for */
+    if (wght_range(found, &minimum, &maximum) && face_traits(face, &traits)) {
+        moved = at_weight(found, traits.weight);
+        CFRelease(found);
+        found = moved;
+    }
+    other = face_font(found, font_size(own));
+    CFRelease(found);
+    CFRelease(own);
+    return other;
 }
+CFTypeRef CTFontCreateForString(CFTypeRef font, CFStringRef str, CFRange range)
+{
+    return CTFontCreateForStringWithLanguage(font, str, range, 0);
+}
+/* END_CT_FALLBACK */
 CFTypeRef CTFontCopyGraphicsFont(CFTypeRef font, CFTypeRef *attrs)
 {
     CGFontRef face = face_of(font);
@@ -902,7 +941,19 @@ const void *CTFontCopyCharacterSet(CFTypeRef font)
     return set;
 }
 /* END_CT_CHARSET */
-CFArrayRef CTFontCopyDefaultCascadeListForLanguages(CFTypeRef font, CFArrayRef languages) { return empty_array(); }
+/* START_CT_CASCADE */
+/* descriptors of the faces CTFontCreateForString picks from, for this font and the first of the languages */
+CFArrayRef CTFontCopyDefaultCascadeListForLanguages(CFTypeRef font, CFArrayRef languages)
+{
+    CFArrayRef (*list)(CGFontRef, CFStringRef) = sym("O2FontCopyCascadeList");
+    CFMutableDictionaryRef own = copy_font(font, 0);
+    CGFontRef face = CFDictionaryGetValue(own, kFontFace);
+    CFStringRef language = languages && CFArrayGetCount(languages) > 0 ? CFArrayGetValueAtIndex(languages, 0) : 0;
+    CFArrayRef faces = face && list ? list(face, language) : 0;
+    CFRelease(own);
+    return faces ? faces : empty_array();
+}
+/* END_CT_CASCADE */
 CFDictionaryRef CTFontCopyVariation(CFTypeRef font) { return variation_of(face_of(font)); }
 CFArrayRef CTFontCopyVariationAxes(CFTypeRef font)
 {
