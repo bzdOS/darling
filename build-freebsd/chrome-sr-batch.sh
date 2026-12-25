@@ -5,6 +5,7 @@
 # Env: DARLING_SRC_DIR DARLING_OVERLAY DARLING_BUILD_DIR CHROME_APP. Starts its own sway (private 0700
 # XDG_RUNTIME_DIR, headless, pixman) for the batch and stops it afterwards. Runs without GUEST-EXEC are
 # invalid and repeated (up to 2N attempts). Prints chrome-run-summary.sh lines.
+# Every process of the batch ends with it (run-held.py).
 [ -n "$CHROME_APP" ] || { echo "CHROME_APP unset" >&2; exit 2; }
 # exclusive run lock: one probe/Chrome run at a time; nested calls (DARLING_LOCK_HELD) do not re-lock
 if [ -z "$DARLING_LOCK_HELD" ]; then
@@ -16,6 +17,11 @@ if [ -z "$DARLING_LOCK_HELD" ]; then
 fi
 P=${1:?}; N=${2:?}; T=${3:-120}
 : "${DARLING_SRC_DIR:?}" "${DARLING_OVERLAY:?}" "${DARLING_BUILD_DIR:?}"
+# START_HELD
+# Contract: whatever this batch starts ends with it, however the batch ends: it runs under run-held.py, the reaper of
+# its tree.
+[ "${RUN_HELD_BY:-}" = "$PPID" ] || exec python3 "$DARLING_SRC_DIR/build-freebsd/run-held.py" sh "$0" "$@"
+# END_HELD
 . "$DARLING_SRC_DIR/build-freebsd/series-count.sh"
 RUN=/tmp/sr56-run
 mkdir -p "$RUN" && chmod 700 "$RUN"
@@ -46,6 +52,20 @@ SWAYPID=""
 SWAYWRAP=""
 SWAYRDPID=""
 SWAYERRF="$RUN/sway.err.$$"
+# START_STOP
+# Contract: a stop reaches the running wrapper first, which ends its guest and its server in order; what else the batch
+# started is ended by its holder.
+WRAPPID=""
+stop_batch() {
+	[ -z "$WRAPPID" ] || { kill -TERM "$WRAPPID" 2>/dev/null; wait "$WRAPPID" 2>/dev/null; }
+	rm -f "$SWAYERRF"
+	rm -rf "$XR"
+	exit "$1"
+}
+trap 'stop_batch 143' TERM
+trap 'stop_batch 130' INT
+trap 'stop_batch 129' HUP
+# END_STOP
 # START_SWAY_INSTR
 # Instrument the series' sway death. sway runs inside a wrapper subshell that
 # is its parent: the wrapper writes sway's real pid to sway.pid (the IPC socket
@@ -200,7 +220,10 @@ while [ $valid -lt "$N" ] && [ $i -le $((2*N)) ]; do
 	# Keep the wrapper's own output (it went to /dev/null: the reason a dead run left no trace)
 	# and remember the launch epoch for the freshness guard below.
 	_START_EPOCH=$(date +%s)
-	sh "$DARLING_SRC_DIR/build-freebsd/chrome-wl-run.sh" "$S" "$T" DARLING_KEEP_LOCAL=1 DARLING_SR_RUN=1 $CHROME_SR_EXTRA > "$DARLING_BUILD_DIR/chrome-sr-$S-runwrap.log" 2>&1
+	sh "$DARLING_SRC_DIR/build-freebsd/chrome-wl-run.sh" "$S" "$T" DARLING_KEEP_LOCAL=1 DARLING_SR_RUN=1 $CHROME_SR_EXTRA > "$DARLING_BUILD_DIR/chrome-sr-$S-runwrap.log" 2>&1 &
+	WRAPPID=$!
+	wait "$WRAPPID" # a trap of the batch is answered while it waits
+	WRAPPID=""
 	_WRAP_START=$(sed -n 's/^WRAPPER_START=\([0-9][0-9]*\).*/\1/p' "$L" 2>/dev/null | head -1)
 	# END_RUN_WRAP_LOG
 	if [ -n "$STARTUP_TRACE" ]; then

@@ -14,7 +14,7 @@
 # Also written to $SERIES_SUMMARY_DIR/<prefix>.txt (default <parent of the build dir>/series-summaries) with a per-run table; a run whose
 #      sway was not healthy afterwards is RUN-INVALID (not counted, retried). CHROME_APP defaults to the CfT bundle, missing -> SERIES-ABORT reason=chrome-app.
 # Exit 1 if the gate fails or valid=0.
-# The batch runs in the background and is waited for by pid (kill -0, SERIES_PIDWAIT_MAX s, default N*(TIMEOUT+600)+600; then killed, SERIES-PIDWAIT-TIMEOUT line).
+# The batch runs in the background and is waited for by pid (kill -0, SERIES_PIDWAIT_MAX s, default N*(TIMEOUT+600)+600; then stopped with all it started, SERIES-PIDWAIT-TIMEOUT line).
 # Very last line: SERIES-EXIT rc=<n> pid=<series pid> (after LEFTOVER); watchers wait on it instead of pgrep -f.
 #      chrome-series.sh --dump-selftest   (no Chrome: fake launcher + fake dump scripts, checks the rc124 hang dump)
 #      CHROME_SR_SERVER_LOG=debug  server runs with DSERVER_LOG_LEVEL=debug; its log is saved: the last 100 MB as chrome-sr-<run>-dserver.txt, all of it as
@@ -266,6 +266,14 @@ series_pidwait() {
 	done
 	return 0
 }
+# series_stop_batch PID: PID is the batch under its holder, which ends every process of the batch when told to stop; a
+# batch still there after SERIES_STOP_WAIT (60) s is killed with everything under it
+series_stop_batch() {
+	kill -TERM "$1" 2>/dev/null
+	series_pidwait "$1" "${SERIES_STOP_WAIT:-60}" && return 0
+	echo "SERIES-BATCH-KILL pid=$1 after=${SERIES_STOP_WAIT:-60}s"
+	python3 "$DARLING_SRC_DIR/build-freebsd/run-held.py" --kill "$1"
+}
 # END series_pidwait
 trap leftover_report EXIT
 SERIES_STAGE=start
@@ -343,8 +351,16 @@ sh "$DARLING_SRC_DIR/build-freebsd/chrome-sr-batch.sh" "$P" "$N" "$T" &
 BP=$!
 SERIES_STAGE=batch-wait
 _bt=0
-series_pidwait "$BP" "$SERIES_PIDWAIT_MAX" || { echo "SERIES-PIDWAIT-TIMEOUT pid=$BP after=${SERIES_PIDWAIT_MAX}s"; kill -TERM "$BP" 2>/dev/null; sleep 5; kill -KILL "$BP" 2>/dev/null; _bt=1; }
+# a series which is told to stop takes its batch with it
+series_stopped() {
+	series_stop_batch "$BP"
+	series_abort series-signal batch-wait
+	exit 143
+}
+trap series_stopped TERM INT HUP
+series_pidwait "$BP" "$SERIES_PIDWAIT_MAX" || { echo "SERIES-PIDWAIT-TIMEOUT pid=$BP after=${SERIES_PIDWAIT_MAX}s"; series_stop_batch "$BP"; _bt=1; }
 wait "$BP"; _brc=$?
+trap - TERM INT HUP
 if [ "$_bt" -eq 0 ] && [ "$_brc" -gt 128 ] && ! grep -q '^reason=' "$SERIES_ABORT_FILE" 2>/dev/null; then
 	series_abort batch-signal batch-wait
 fi
