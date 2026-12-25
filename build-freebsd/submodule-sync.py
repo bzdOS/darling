@@ -39,11 +39,12 @@ import hashlib
 import json
 import os
 import shutil
-import subprocess
 import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from spawn_tool import run_tool  # noqa: E402
 SRC = os.path.abspath(os.environ.get("DARLING_SRC_DIR") or os.path.dirname(HERE))
 PATCHES = os.path.join(SRC, "build-freebsd", "patches")
 EXTERNAL = "src/external/"
@@ -63,7 +64,7 @@ def git(repo, *args, index=None, ok=False):
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
     if index:
         env["GIT_INDEX_FILE"] = index
-    r = subprocess.run(["git", "-C", repo, *args], env=env, capture_output=True, text=True, errors="replace")
+    r = run_tool(["git", "-C", repo, *args], env=env)
     if r.returncode == 0:
         return r.stdout.strip()
     if ok:

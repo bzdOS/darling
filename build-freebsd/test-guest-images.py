@@ -15,6 +15,9 @@ import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+import sys
+sys.path.insert(0, HERE)
+from guard_stand import copy_stand
 KERNEL = "usr/lib/system/libsystem_kernel.dylib"
 TARGET = "src/external/xnu/darling/src/libsystem_kernel/libsystem_kernel.dylib"
 PLATFORM = "usr/lib/system/libsystem_platform.dylib"
@@ -90,10 +93,11 @@ class GuestImages(unittest.TestCase):
         self.top = tempfile.mkdtemp(prefix="guest-images-test.")
         self.addCleanup(shutil.rmtree, self.top)
         self.src, self.bd, self.od = (os.path.join(self.top, n) for n in ("src", "build", "overlay"))
-        for name in ("guest-images.sh", "framework-rebuild-guard.sh", "framework_rebuild_guard.py",
-                     "narrow-build-kernel.sh", "build-dyld-only.sh", "guest-probe.sh", "chrome-wl-run.sh"):
+        for name in ("guest-images.sh", "narrow-build-kernel.sh", "build-dyld-only.sh",
+                     "guest-probe.sh", "chrome-wl-run.sh"):
             os.makedirs(self.src + "/build-freebsd", exist_ok=True)
             shutil.copy(os.path.join(HERE, name), self.src + "/build-freebsd")
+        copy_stand(self.src + "/build-freebsd")
         self.rows(KERNEL_ROW, PREBUILT_ROW)
         self.put(self.src + "/build-freebsd/guest-dyld.md5", "# declared\n%s\n" % hashlib.md5(PREBUILT).hexdigest())
         self.generator("rules one\n")
@@ -211,6 +215,7 @@ done
         self.real_rows("build:dserver/")
         for name in ("build-mldr-only.sh", "install-under-canon-lock.sh", "tree-owner.sh"):
             shutil.copy(os.path.join(HERE, name), self.src + "/build-freebsd")
+        copy_stand(self.src + "/build-freebsd")
         self.generator("# rules one\n")
         self.put(self.src + "/build-freebsd/xlate-table-check.sh", "exit 0\n")
         self.put(self.src + "/src/startup/mldr/mldr.c", "mldr one\n")

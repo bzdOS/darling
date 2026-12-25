@@ -18,6 +18,9 @@ import sys
 import tempfile
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from spawn_tool import run_tool  # noqa: E402
+
 READ_CHUNK = 1 << 20
 WORKERS = 8
 VIS_FLAGS = 0x0001 | 0x0002 | 0x0008 | 0x0010 | 0x0100 | 0x2000 | 0x4000
@@ -179,8 +182,8 @@ class SourceIds:
         script = ('_tp=$(PATH="$1"; command -v "$2") || exit 1\n'
                   '_tv=$("$_tp" --version 2>/dev/null) || exit 1\n'
                   'printf \'%s\\n%s\\n%s\\n\' "$_tv" "$(stat -L -f \'%z %m\' "$_tp")" "$(freebsd-version -u)" | md5 -q')
-        r = subprocess.run(['/bin/sh', '-c', script, 'sh', self.tool_path, name],
-                           capture_output=True, text=True)
+        r = run_tool(['/bin/sh', '-c', script, 'sh', self.tool_path, name],
+                     capture_output=True)
         ident = r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
         self.tool_ids[name] = ident
         return ident
@@ -279,8 +282,8 @@ def load_keys(list_path, src, only):
                         names.append(name)
     if not names:
         return {}
-    r = subprocess.run(['python3', os.path.join(src, 'build-freebsd/submodule-sync.py'), '--key'] + names,
-                       env=dict(os.environ, DARLING_SRC_DIR=src), capture_output=True, text=True)
+    r = run_tool(['python3', os.path.join(src, 'build-freebsd/submodule-sync.py'), '--key'] + names,
+                 env=dict(os.environ, DARLING_SRC_DIR=src), capture_output=True)
     # stderr from --key reaches the guard's stderr (same as shell `>&2` forwarding).
     if r.stderr:
         sys.stderr.write(r.stderr)
@@ -334,7 +337,7 @@ def main():
         if not os.path.isfile(binary):
             print('STAGECHK FAIL framework=CoreText nm=missing')
             return 1
-        r = subprocess.run(['nm', '-g', binary], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        r = run_tool(['nm', '-g', binary], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         got = sum(1 for line in r.stdout.splitlines() if ' _kCT' in line)
         if str(got) != want:
             print('STAGECHK FAIL framework=CoreText nm_kCT=%d expected=%s' % (got, want))
@@ -411,9 +414,9 @@ def main():
                     return None
                 out.append('%s %s\n' % (s, ident))
         if sm:
-            r = subprocess.run(['python3', os.path.join(src, 'build-freebsd/submodule-sync.py'), '--parts'] + sm,
-                               env=dict(os.environ, DARLING_SRC_DIR=src), stdin=subprocess.DEVNULL,
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            r = run_tool(['python3', os.path.join(src, 'build-freebsd/submodule-sync.py'), '--parts'] + sm,
+                         env=dict(os.environ, DARLING_SRC_DIR=src), stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
             if r.returncode != 0:
                 return None
             out.append(r.stdout)
@@ -528,9 +531,9 @@ def main():
         sys.stdout.flush()
         log_line('REBUILD reason=%s src_hash=%s command: %s' % (why, sh, cmd))
         with open(log, 'ab') as lf:
-            r = subprocess.run(['/bin/sh', '-c', cmd], cwd=src,
-                               env=dict(os.environ, SRC=src, OVERLAY=overlay, BUILD=build),
-                               stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+            r = run_tool(['/bin/sh', '-c', cmd], cwd=src,
+                         env=dict(os.environ, SRC=src, OVERLAY=overlay, BUILD=build),
+                         stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         # START_SOURCE_REFRESH_AFTER_COMMAND
         # Contract: a command may write what a later row reads, also when it fails, and may record an image itself,
         #           so nothing hashed or read before it is kept. The submodule keys stay: no command of a list
@@ -576,9 +579,9 @@ def main():
         res = ''
         if images.startswith('resources:'):
             res = images[len('resources:'):]
-            r = subprocess.run(['python3', os.path.join(src, 'build-freebsd/framework-resources.py'),
-                                '--src', src, '--list', res],
-                               capture_output=True, text=True)
+            r = run_tool(['python3', os.path.join(src, 'build-freebsd/framework-resources.py'),
+                          '--src', src, '--list', res],
+                         capture_output=True)
             if r.returncode != 0 or not r.stdout.strip():
                 print('STAGECHK FAIL framework=%s resources=no-list' % res)
                 sys.stderr.write(r.stdout + r.stderr)

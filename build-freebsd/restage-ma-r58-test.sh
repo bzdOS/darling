@@ -29,7 +29,8 @@ mkdir -p "$FB" "$OV/usr/lib/system" \
          "$SRC/src/frameworks/MediaAccessibility/src" "$SRC/build-freebsd" "$BD"
 
 # the script and the guard take each other from DARLING_SRC_DIR/build-freebsd, so the fake tree has both
-cp "$SCRIPT" "$GUARD" "$HERE/framework_rebuild_guard.py" "$SRC/build-freebsd/"
+cp "$SCRIPT" "$SRC/build-freebsd/"
+"$REALPY" "$HERE/guard_stand.py" --cp "$SRC/build-freebsd/"
 
 cat >"$FB/clang" <<'EOF'
 #!/bin/sh

@@ -87,7 +87,7 @@ EOF
 # the installed image rebuilds it, nothing else does, and an input that is not there is red.
 G=$T/row
 mkdir -p "$G/src/build-freebsd" "$G/build/inc" "$G/overlay/lib" "$G/bin"
-cp "$HERE/framework-rebuild-guard.sh" "$HERE/framework_rebuild_guard.py" "$G/src/build-freebsd/"
+python3 "$HERE/guard_stand.py" --cp "$G/src/build-freebsd/"
 tool "$G/bin/fakecc" 'echo "fakecc 1"'
 echo 'int a;' >"$G/src/a.c"
 echo '#define H 1' >"$G/build/inc/h.h"

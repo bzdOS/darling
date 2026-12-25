@@ -13,6 +13,9 @@ import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+import sys
+sys.path.insert(0, HERE)
+from guard_stand import copy_stand, loaded_from
 IDENTITY = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
 ROW = "lib/One lib/Two | submodule:foo src/dir/ src/one.c | sh build.sh\n"
 
@@ -26,8 +29,8 @@ class Guard(unittest.TestCase):
         self.src = os.path.join(self.top, "src")
         subprocess.run(["git", "init", "-q", self.src], check=True)
         os.mkdir(os.path.join(self.src, "build-freebsd"))
-        for name in ("framework-rebuild-guard.sh", "framework_rebuild_guard.py", "submodule-sync.py"):
-            shutil.copy(os.path.join(HERE, name), os.path.join(self.src, "build-freebsd"))
+        shutil.copy(os.path.join(HERE, "submodule-sync.py"), os.path.join(self.src, "build-freebsd"))
+        copy_stand(os.path.join(self.src, "build-freebsd"))
         self.put("build-freebsd/patches/series", "foo fix.patch\n")
         self.put("build-freebsd/patches/fix.patch", "first version\n")
         self.put("build-freebsd/framework-stage-list.txt", ROW)
@@ -263,7 +266,10 @@ class Guard(unittest.TestCase):
                 fake.append("submodule:foo")
                 continue
             self.assertTrue(os.path.exists(os.path.join(HERE, os.pardir, s)), "no such source in the tree: " + s)
-            self.put(s + "behaviors/x.c" if s.endswith("/") else s, "first\n")
+            if s == "build-freebsd/spawn_tool.py":
+                shutil.copy(os.path.join(HERE, "spawn_tool.py"), os.path.join(self.src, s))
+            else:
+                self.put(s + "behaviors/x.c" if s.endswith("/") else s, "first\n")
             fake.append(s)
         self.put("build-freebsd/build-stub-data.sh", 'echo "$@" >>"$BUILD/runs"\nfor i in %s; do\n'
                  '\tmkdir -p "$OVERLAY/${i%%/*}"; echo built >"$OVERLAY/$i"\ndone\n' % images)
@@ -282,35 +288,15 @@ class Guard(unittest.TestCase):
     def test_a_row_names_what_its_sources_run_and_load(self):
         """A script that a source runs, a module or a list that it imports or opens beside itself changes what the row
         builds, as the source does: a row without it keeps a stale image."""
-        loads = {
-            ".sh": r"""(?:\bsh|\bpython3|^[ \t]*\.)[ \t]+(?:-\w+[ \t]+)*"(?:\$\{?SRC\}?/build-freebsd|\$\{?HERE\}?|"""
-                   r"""\$\(dirname "\$0"\))/([\w.-]+\.(?:sh|py))\"""",
-            ".py": r"""^\s*(?:from|import)\s+(\w+)|\bjoin\([^\n]*,\s*["']([\w.-]+\.(?:py|txt))["']\)""",
-        }
-        # two judge whether an image is stale; the third brings a submodule to the state a row names as submodule:
-        not_inputs = {"guest-images.sh", "framework-rebuild-guard.sh", "submodule-sync.py"}
-        # its stand-in pass re-makes two images of the generator row, which names the generator
-        other_row = {("build-foundation-only.sh", "rebuild-stub-data.py")}
         with open(os.path.join(HERE, "framework-stage-list.txt")) as f:
             rows = [r.split("|") for r in f.read().splitlines() if r.count("|") == 2 and not r.startswith("#")]
         missing = []
         for images, sources, _command in rows:
             named = set(sources.split())
-            todo = [s[len("build-freebsd/"):] for s in named if re.match(r"build-freebsd/[^/]+\.(sh|py)$", s)]
-            loaded = set(todo)
-            while todo:
-                script = todo.pop()
-                kind = os.path.splitext(script)[1]
-                with open(os.path.join(HERE, script)) as f:
-                    body = "\n".join(l for l in f.read().split("\n") if not l.lstrip().startswith("#"))
-                for found in re.findall(loads[kind], body, re.M):
-                    name = found if kind == ".sh" else found[1] or found[0] + ".py"
-                    if (script, name) in other_row or name in loaded | not_inputs:
-                        continue
-                    if os.path.isfile(os.path.join(HERE, name)):
-                        loaded.add(name)
-                        if name.endswith((".sh", ".py")):
-                            todo.append(name)
+            top = [s[len("build-freebsd/"):] for s in named if re.match(r"build-freebsd/[^/]+\.(sh|py)$", s)]
+            loaded = set(top)
+            for script in top:
+                loaded |= loaded_from(script)
             missing += [(images.split()[0].rsplit("/", 1)[-1], n) for n in sorted(loaded)
                         if "build-freebsd/" + n not in named]
         self.assertEqual(missing, [])

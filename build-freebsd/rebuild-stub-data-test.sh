@@ -311,4 +311,61 @@ else:
     raise AssertionError("a missing tool is not an error")
 EOF
 
+# START_SPAWN_TOOL_CASES
+# The shared launcher carries env, cwd, a /dev/null stdin, replacement of undecodable output and a
+# file as stdout/stderr: the calls submodule-sync.py and framework_rebuild_guard.py make. A launcher
+# that ignored cwd/env, waited on inherited stdin, raised on bad bytes or dropped a file stream fails.
+PYTHONPATH="$D" python3 - <<'EOF' || fail "spawn_tool launcher options do not match subprocess.run"
+import os
+import subprocess
+import sys
+import tempfile
+import spawn_tool as S
+
+run = S.run_tool
+r = run(["sh", "-c", "printf '%s' \"$MY_VAR\""], env=dict(os.environ, MY_VAR="hello"))
+assert r.returncode == 0 and r.stdout == "hello", ("env", r.returncode, r.stdout, r.stderr)
+
+d = tempfile.mkdtemp()
+r = run(["sh", "-c", "pwd"], cwd=d)
+assert r.returncode == 0 and os.path.realpath(r.stdout.strip()) == os.path.realpath(d), ("cwd", r.stdout, d)
+
+r = run(["cat"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+assert r.returncode == 0 and r.stdout == "", ("stdin", r.returncode, r.stdout)
+
+r = run([sys.executable, "-c", "import sys; sys.stdout.buffer.write(bytes([97, 255, 98]))"],
+       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+assert r.returncode == 0 and r.stdout.startswith("a") and r.stdout.rstrip().endswith("b") \
+    and chr(0xFFFD) in r.stdout, ("replace", r.stdout)
+
+lf_path = os.path.join(d, "guard.log")
+with open(lf_path, "ab") as lf:
+    r = run(["sh", "-c", "echo out; echo err >&2"], cwd=d, env=dict(os.environ, SRC=d),
+            stdout=lf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+assert r.returncode == 0, ("file rc", r.returncode)
+body = open(lf_path, errors="replace").read()
+assert "out" in body and "err" in body, ("file streams", body)
+
+r = run(["sh", "-c", "echo secret >&2; echo keep"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+assert r.returncode == 0 and r.stdout == "keep\n" and r.stderr is None, ("devnull err", r.stdout, r.stderr)
+
+# /dev/null is opened read-write: a python child that writes to a DEVNULL stdout or stderr exits 0
+# as under subprocess; a read-only /dev/null dup'd onto a writable fd gives EBADF and rc 120. The
+# sh echo case above cannot see it: the shell does not return the child's write error.
+py = [sys.executable, "-c", "import sys; sys.stdout.write('out'); sys.stderr.write('err'); sys.stdout.flush(); sys.stderr.flush()"]
+cases = ({"stdout": subprocess.DEVNULL, "stderr": subprocess.PIPE},
+         {"stderr": subprocess.DEVNULL, "stdout": subprocess.PIPE})
+for kw in cases:
+    a = run(py, **kw)
+    b = subprocess.run(py, **kw)
+    assert a.returncode == b.returncode == 0, ("devnull writer", kw, a.returncode, b.returncode)
+
+# CRLF and a lone CR decode to LF as under subprocess.run(text=True)
+crlf = run(["sh", "-c", "printf 'a\\r\\nb\\r'"])
+ref = subprocess.run(["sh", "-c", "printf 'a\\r\\nb\\r'"], capture_output=True, text=True)
+assert crlf.returncode == 0 and crlf.stdout == ref.stdout == "a\nb\n", ("crlf", repr(crlf.stdout), repr(ref.stdout))
+print("spawn_tool cases ok")
+EOF
+# END_SPAWN_TOOL_CASES
+
 if [ "$bad" = 0 ]; then echo "REBUILD-STUB-DATA-TEST pass"; else echo "REBUILD-STUB-DATA-TEST fail"; exit 1; fi
