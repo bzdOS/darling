@@ -1081,6 +1081,9 @@ corefoundation corefoundation-constant-literals.patch
 foundation foundation-constant-literals.patch
 # cocotron-appkit-pasteboard-items.patch: a pasteboard writes and reads objects and items, one datum under both names of a type
 cocotron cocotron-appkit-pasteboard-items.patch
+# cocotron-wayland-pasteboard.patch: a board of every name, and the general one is the clipboard of the compositor. Checked by
+# pasteboard-probe.
+cocotron cocotron-wayland-pasteboard.patch
 # cocotron-font-fallback.patch: a face for characters a font has no glyphs for, chosen through fontconfig among the
 # installed faces, and the cascade list of those faces. Checked by font-fallback-probe.
 cocotron cocotron-font-fallback.patch

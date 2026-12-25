@@ -1,0 +1,1272 @@
+--- a/AppKit/Wayland.backend/WaylandDisplay.h
++++ b/AppKit/Wayland.backend/WaylandDisplay.h
+@@ -54,6 +54,10 @@
+ @class WaylandWindow;
+ @class WaylandInput;
+ @class WaylandCursor;
++/* START_WAYLAND_PASTEBOARD */
++@class WaylandClipboard;
++struct wl_data_device_manager;
++/* END_WAYLAND_PASTEBOARD */
+ 
+ struct wp_cursor_shape_manager_v1;
+ struct wp_cursor_shape_device_v1;
+@@ -159,6 +163,10 @@
+     BOOL _cursorHiddenUntilMove;
+     /* END_WAYLAND_CURSOR */
+ 
++    /* START_WAYLAND_PASTEBOARD_IVAR */
++    WaylandClipboard *_clipboard; // nil if the compositor has no clipboard
++    /* END_WAYLAND_PASTEBOARD_IVAR */
++
+     /* START_WAYLAND_RUNLOOP */
+     CFSocketRef _waylandSocket;
+     CFRunLoopSourceRef _waylandSocketSource;
+--- a/AppKit/Wayland.backend/WaylandDisplay.m
++++ b/AppKit/Wayland.backend/WaylandDisplay.m
+@@ -22,6 +22,9 @@
+ #import "WaylandWindow.h"
+ #import "WaylandInput.h"
+ #import "WaylandCursor.h"
++/* START_WAYLAND_PASTEBOARD_IMPORT */
++#import "WaylandPasteboard.h"
++/* END_WAYLAND_PASTEBOARD_IMPORT */
+ 
+ #include <cursor-shape-v1-client-protocol.h>
+ #include <xdg-activation-v1-client-protocol.h>
+@@ -128,6 +131,18 @@
+         self->_activation = (struct xdg_activation_v1 *) wl_registry_bind(
+                 registry, name, &xdg_activation_v1_interface, 1);
+     }
++    /* START_WAYLAND_PASTEBOARD_GLOBAL */
++    else if (strcmp(interface, wl_data_device_manager_interface.name) == 0 &&
++             self->_clipboard == nil) {
++        struct wl_data_device_manager *manager =
++                (struct wl_data_device_manager *) wl_registry_bind(
++                        registry, name, &wl_data_device_manager_interface,
++                        version < 3 ? version : 3);
++        self->_clipboard = [[WaylandClipboard alloc] initWithDisplay: self
++                                                          connection: self->_display
++                                                             manager: manager];
++    }
++    /* END_WAYLAND_PASTEBOARD_GLOBAL */
+ }
+ 
+ static void _wayland_registry_global_remove(void *data,
+@@ -677,6 +692,10 @@
+ 
+     [_windowsBySurface release];
+     [_input release];
++    /* START_WAYLAND_PASTEBOARD_DISCONNECT */
++    [_clipboard disconnect];
++    [_clipboard release];
++    /* END_WAYLAND_PASTEBOARD_DISCONNECT */
+ 
+     [_cursor release];
+     if (_cursorSurface != NULL)
+@@ -876,12 +895,10 @@
+ /* END_WAYLAND_DISPLAY_MODES */
+ 
+ - (NSPasteboard *) pasteboardWithName: (NSString *) name {
+-    /* TODO: wire this to wl_data_device_manager / gtk-primary-selection for
+-     * real clipboard interop. Returning a plain in-process NSPasteboard
+-     * gives intra-application copy/paste (NSPasteboard's default storage)
+-     * but nothing crosses to other Wayland clients yet. Documented
+-     * limitation, not a silent success. */
+-    return [NSPasteboard pasteboardWithName: name];
++    /* START_WAYLAND_PASTEBOARD_NAMES */
++    /* not +[NSPasteboard pasteboardWithName:], which asks the display again */
++    return [WaylandPasteboard boardWithName: name];
++    /* END_WAYLAND_PASTEBOARD_NAMES */
+ }
+ 
+ - (NSColor *) colorWithName: (NSString *) colorName {
+@@ -1158,6 +1175,9 @@
+         delivered = YES;
+     }
+     delivered = [_input deliverPointerState] || delivered;
++    /* START_WAYLAND_PASTEBOARD_DELIVER */
++    delivered = [_clipboard deliver] || delivered;
++    /* END_WAYLAND_PASTEBOARD_DELIVER */
+     /* START_WAYLAND_CLOSE */
+     /* one a call: the handlers of either may change the windows of the display, and the caller comes back */
+     for (WaylandWindow *window in [_windowsBySurface allValues]) {
+--- /dev/null
++++ b/AppKit/Wayland.backend/WaylandPasteboard.h
+@@ -0,0 +1,67 @@
++/* START_WAYLAND_PASTEBOARD */
++#import "WaylandDisplay.h"
++
++#import <AppKit/NSPasteboard.h>
++
++@class WaylandClipboard;
++
++/* One board a name, its contents held in the process. The general board is also
++ * the one the compositor's clipboard shows to other clients. */
++@interface WaylandPasteboard : NSPasteboard {
++    NSString *_name;
++    WaylandClipboard *_clipboard; // the general board only, not retained
++    NSInteger _changeCount;
++    /* canonical type names, in the order of declaration */
++    NSMutableArray<NSString *> *_types;
++    NSMutableDictionary<NSString *, NSData *> *_data;
++    NSMutableDictionary<NSString *, id> *_promises;   // type -> its owner
++    NSMutableDictionary<NSString *, NSString *> *_promisedAs;
++    NSMutableArray *_owners;     // every owner of these contents
++    NSMutableArray *_lostOwners; // owners still to be told
++    BOOL _foreign; // the contents are another client's, read from the compositor
++    int _providing; // inside a call to an owner that fulfils its promise
++}
++
++/// the board of the name; the same object for every call
+++ (WaylandPasteboard *) boardWithName: (NSString *) name;
++
++@end
++
++/* The wl_data_device of the seat: offers the general board to other clients and
++ * reads what they offer. Its listeners record; application code runs from
++ * -deliver, on the main thread. */
++@interface WaylandClipboard : NSObject {
++    WaylandDisplay *_display; // not retained, the owner
++    struct wl_display *_connection;
++    struct wl_data_device_manager *_manager;
++    struct wl_data_device *_device;
++    struct wl_callback *_globalsBound;
++    WaylandPasteboard *_board; // the general one
++
++    struct wl_data_source *_source; // ours until another replaces it
++    NSArray<NSString *> *_offeredTypes;
++    struct wl_callback *_settling; // from set_selection until it has been seen
++
++    struct WaylandPasteboardOffer *_incoming; // announced, not yet placed
++    struct WaylandPasteboardOffer *_selection; // another client's
++    struct WaylandPasteboardOffer *_drag;
++
++    NSMutableArray *_requests; // descriptors other clients wait on
++    NSInteger _refusedCount;   // the contents a refusal was last logged for
++    BOOL _publishWanted;
++    BOOL _delivering;
++}
++
++- (id) initWithDisplay: (WaylandDisplay *) display
++            connection: (struct wl_display *) connection
++               manager: (struct wl_data_device_manager *) manager;
++
++/// tells owners, serves requests and sets the selection; main thread, from the
++/// event loop. YES if application code ran.
++- (BOOL) deliver;
++
++/// destroys the protocol objects; before the connection goes
++- (void) disconnect;
++
++@end
++/* END_WAYLAND_PASTEBOARD */
+--- /dev/null
++++ b/AppKit/Wayland.backend/WaylandPasteboard.m
+@@ -0,0 +1,1096 @@
++#import "WaylandPasteboard.h"
++
++#include <mach/mach_time.h>
++
++#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <pthread.h>
++#include <signal.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++/* START_WAYLAND_PASTEBOARD_PIPES */
++/* Another client may hang, trickle or never stop: a read ends after this long
++ * without a byte, this long in all, or past this size. */
++#define PASTE_IDLE_MS 2000
++#define PASTE_TOTAL_MS 10000
++#define PASTE_MAX_BYTES ((size_t) 64 << 20)
++/* a reader of ours that takes nothing for this long is given up */
++#define PASTE_STALL_MS 30000
++
++static uint64_t pasteMilliseconds(void) {
++    static mach_timebase_info_data_t timebase;
++    if (timebase.denom == 0)
++        mach_timebase_info(&timebase);
++    return mach_absolute_time() * timebase.numer / timebase.denom / 1000000;
++}
++
++/* Reads to the end of the pipe. NULL, with the reason in *why, unless all of it
++ * came: a part of a clipboard is not the clipboard. The caller frees. */
++static char *pasteRead(int fd, size_t *length, const char **why) {
++    size_t used = 0, size = 65536;
++    char *bytes = malloc(size);
++    uint64_t end = pasteMilliseconds() + PASTE_TOTAL_MS;
++    uint64_t idleEnd = pasteMilliseconds() + PASTE_IDLE_MS;
++
++    *why = bytes != NULL ? NULL : "no memory";
++    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
++    while (*why == NULL) {
++        uint64_t now = pasteMilliseconds();
++        uint64_t until = idleEnd < end ? idleEnd : end;
++        if (now >= until) {
++            *why = "the owner of the selection did not send it in time";
++            break;
++        }
++        struct pollfd readable = { .fd = fd, .events = POLLIN };
++        int ready = poll(&readable, 1, (int) (until - now));
++        if (ready < 0 && errno != EINTR)
++            *why = strerror(errno);
++        if (ready <= 0)
++            continue;
++        if (used == size) {
++            if (size >= PASTE_MAX_BYTES) {
++                /* one more byte tells an exact fit from too much */
++                char more;
++                ssize_t got = read(fd, &more, 1);
++                if (got == 0)
++                    break;
++                if (got > 0)
++                    *why = "the selection is larger than 64 MiB";
++                else if (errno != EAGAIN && errno != EINTR)
++                    *why = strerror(errno);
++                continue;
++            }
++            char *grown = realloc(bytes, size * 2);
++            if (grown == NULL) {
++                *why = "no memory";
++                break;
++            }
++            bytes = grown;
++            size *= 2;
++        }
++        ssize_t got = read(fd, bytes + used, size - used);
++        if (got == 0)
++            break;
++        if (got > 0) {
++            used += got;
++            idleEnd = pasteMilliseconds() + PASTE_IDLE_MS;
++        } else if (errno != EAGAIN && errno != EINTR) {
++            *why = strerror(errno);
++        }
++    }
++    if (*why != NULL) {
++        free(bytes);
++        return NULL;
++    }
++    *length = used;
++    return bytes;
++}
++
++struct pasteWrite {
++    int fd;
++    size_t length;
++    char bytes[];
++};
++
++static void *pasteWriteThread(void *argument) {
++    struct pasteWrite *job = argument;
++    sigset_t brokenPipe;
++    size_t sent = 0;
++
++    /* A reader that leaves early is answered by EPIPE. The signal stays pending
++     * on this thread, which ends here; the disposition of the process is its own. */
++    sigemptyset(&brokenPipe);
++    sigaddset(&brokenPipe, SIGPIPE);
++    pthread_sigmask(SIG_BLOCK, &brokenPipe, NULL);
++
++    fcntl(job->fd, F_SETFL, fcntl(job->fd, F_GETFL) | O_NONBLOCK);
++    while (sent < job->length) {
++        ssize_t put = write(job->fd, job->bytes + sent, job->length - sent);
++        if (put > 0) {
++            sent += put;
++            continue;
++        }
++        if (put < 0 && errno != EAGAIN && errno != EINTR)
++            break;
++        struct pollfd writable = { .fd = job->fd, .events = POLLOUT };
++        int ready = poll(&writable, 1, PASTE_STALL_MS);
++        if (ready == 0 || (ready < 0 && errno != EINTR))
++            break;
++    }
++    close(job->fd);
++    free(job);
++    return NULL;
++}
++
++/* Takes the descriptor over: it is closed whatever happens. A copy of the bytes
++ * is written from a thread of its own, as the reader may be slow. */
++static void pasteWriteAndClose(int fd, const void *bytes, size_t length) {
++    struct pasteWrite *job = malloc(sizeof(*job) + length);
++    pthread_attr_t attributes;
++    pthread_t thread;
++
++    if (job != NULL) {
++        job->fd = fd;
++        job->length = length;
++        memcpy(job->bytes, bytes, length);
++        pthread_attr_init(&attributes);
++        pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
++        int failed = pthread_create(&thread, &attributes, pasteWriteThread, job);
++        pthread_attr_destroy(&attributes);
++        if (!failed)
++            return;
++        free(job);
++    }
++    close(fd);
++}
++/* END_WAYLAND_PASTEBOARD_PIPES */
++
++/* START_WAYLAND_PASTEBOARD_TYPES */
++static NSString *const fileURLType = @"public.file-url";
++static NSString *const uriListMime = @"text/uri-list";
++/* a type only Darling programs offer; it names the source of the offer */
++static NSString *const markPrefix = @"application/x-darling-pasteboard-";
++
++/* The mark of the offers of this process. Not the pid: programs of two Darling
++ * prefixes may share a compositor and have the same one. */
++static NSString *ownMark(void) {
++    static NSString *mark;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++      mark = [[NSString alloc] initWithFormat: @"%@%08x%08x", markPrefix,
++                                               arc4random(), arc4random()];
++    });
++    return mark;
++}
++
++/* The one table of both directions: type, then the MIME types of its wire form,
++ * the preferred first. */
++static NSArray<NSArray<NSString *> *> *mimeTable(void) {
++    static NSArray *table;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++      table = [[NSArray alloc] initWithObjects:
++              @[ @"NSStringPboardType", @"text/plain;charset=utf-8",
++                 @"UTF8_STRING", @"text/plain" ],
++              @[ @"public.html", @"text/html" ],
++              @[ @"public.rtf", @"text/rtf", @"application/rtf" ],
++              @[ @"public.png", @"image/png" ],
++              @[ @"public.tiff", @"image/tiff" ],
++              @[ fileURLType, uriListMime ], nil];
++    });
++    return table;
++}
++
++/* A type that is not in the table goes under its own name if that can be told
++ * apart from a private one. */
++static NSArray<NSString *> *mimesOfType(NSString *type) {
++    for (NSArray *row in mimeTable()) {
++        if ([[row objectAtIndex: 0] isEqualToString: type])
++            return [row subarrayWithRange: NSMakeRange(1, [row count] - 1)];
++    }
++    if ([type rangeOfString: @"/"].location != NSNotFound ||
++        [type rangeOfString: @"."].location != NSNotFound)
++        return [NSArray arrayWithObject: type];
++    return [NSArray array];
++}
++
++static NSString *typeOfMime(NSString *mime) {
++    if ([mime hasPrefix: markPrefix])
++        return nil;
++    for (NSArray *row in mimeTable()) {
++        for (NSUInteger i = 1; i < [row count]; i++) {
++            if ([[row objectAtIndex: i] caseInsensitiveCompare: mime] ==
++                NSOrderedSame)
++                return [row objectAtIndex: 0];
++        }
++    }
++    if ([mime rangeOfString: @"/"].location == NSNotFound &&
++        [mime rangeOfString: @"."].location == NSNotFound)
++        return nil;
++    /* text in another charset is not what the table calls text */
++    if ([[mime lowercaseString] hasPrefix: @"text/plain;"])
++        return nil;
++    return [NSPasteboard _canonicalType: mime];
++}
++
++/* the lines of a text/uri-list or of the file URLs of a board, no comments */
++static NSArray<NSString *> *linesOfList(NSData *data) {
++    NSString *text = [NSPasteboard _stringWithPasteboardData: data];
++    NSMutableArray *lines = [NSMutableArray array];
++    for (NSString *line in [text componentsSeparatedByString: @"\n"]) {
++        if ([line hasSuffix: @"\r"])
++            line = [line substringToIndex: [line length] - 1];
++        if ([line length] > 0 && ![line hasPrefix: @"#"])
++            [lines addObject: line];
++    }
++    return lines;
++}
++
++static NSData *joinedLines(NSArray *lines, NSString *separator) {
++    return [[lines componentsJoinedByString: separator]
++            dataUsingEncoding: NSUTF8StringEncoding];
++}
++/* END_WAYLAND_PASTEBOARD_TYPES */
++
++/* The seat and the serial the clipboard needs from the display. */
++@interface WaylandDisplay (WaylandPasteboard)
++- (struct wl_seat *) pasteboardSeat;
++- (uint32_t) pasteboardSerial;
++@end
++
++@implementation WaylandDisplay (WaylandPasteboard)
++- (struct wl_seat *) pasteboardSeat {
++    return _seat;
++}
++
++/* of the last key, button or focus event */
++- (uint32_t) pasteboardSerial {
++    return _lastInputSerial;
++}
++@end
++
++@interface WaylandClipboard (WaylandPasteboard)
++- (BOOL) publishType: (NSString *) type;
++- (NSArray<NSString *> *) foreignTypes;
++- (NSData *) foreignDataOfType: (NSString *) type;
++@end
++
++@interface WaylandPasteboard (WaylandClipboard)
++- (void) _setClipboard: (WaylandClipboard *) clipboard;
++- (BOOL) _isForeign;
++- (void) _becomeForeign;
++- (void) _loseContents;
++- (BOOL) _tellLostOwners;
++- (NSArray<NSString *> *) _heldTypes;
++- (NSData *) _wireDataForMime: (NSString *) mime askingOwner: (BOOL) ask;
++@end
++
++/* ==========================================================================
++ * The board
++ * ========================================================================== */
++
++@implementation WaylandPasteboard
++
++static NSMutableDictionary *boards;
++
+++ (WaylandPasteboard *) boardWithName: (NSString *) name {
++    if (name == nil)
++        return nil;
++    /* the names of before and after 10.13 are one board */
++    if ([name isEqualToString: NSPasteboardNameGeneral])
++        name = NSGeneralPboard;
++    else if ([name isEqualToString: NSPasteboardNameDrag])
++        name = NSDragPboard;
++    else if ([name isEqualToString: NSPasteboardNameFind])
++        name = NSFindPboard;
++    else if ([name isEqualToString: NSPasteboardNameFont])
++        name = NSFontPboard;
++
++    @synchronized (self) {
++        if (boards == nil)
++            boards = [[NSMutableDictionary alloc] init];
++        WaylandPasteboard *board = [boards objectForKey: name];
++        if (board == nil) {
++            board = [[WaylandPasteboard alloc] initWithName: name];
++            [boards setObject: board forKey: name];
++            [board release];
++        }
++        return board;
++    }
++}
++
++- (id) initWithName: (NSString *) name {
++    self = [super init];
++    if (self != nil) {
++        _name = [name copy];
++        _types = [[NSMutableArray alloc] init];
++        _data = [[NSMutableDictionary alloc] init];
++        _promises = [[NSMutableDictionary alloc] init];
++        _promisedAs = [[NSMutableDictionary alloc] init];
++        _owners = [[NSMutableArray alloc] init];
++        _lostOwners = [[NSMutableArray alloc] init];
++    }
++    return self;
++}
++
++- (void) dealloc {
++    [_name release];
++    [_types release];
++    [_data release];
++    [_promises release];
++    [_promisedAs release];
++    [_owners release];
++    [_lostOwners release];
++    [super dealloc];
++}
++
++/* a released board is not found by its name again; the general one stays */
++- (oneway void) releaseGlobally {
++    if ([_name isEqualToString: NSGeneralPboard])
++        return;
++    [[self retain] autorelease];
++    @synchronized ([WaylandPasteboard class]) {
++        [boards removeObjectForKey: _name];
++    }
++}
++
++- (NSPasteboardName) name {
++    return _name;
++}
++
++- (NSInteger) changeCount {
++    return _changeCount;
++}
++
++- (void) _setClipboard: (WaylandClipboard *) clipboard {
++    _clipboard = clipboard;
++}
++
++- (BOOL) _isForeign {
++    return _foreign;
++}
++
++/* storage only: listeners call these, owners hear of it from -deliver */
++- (void) _forgetContentsKeeping: (id) owner {
++    for (id old in _owners) {
++        if (old != owner &&
++            [_lostOwners indexOfObjectIdenticalTo: old] == NSNotFound)
++            [_lostOwners addObject: old];
++    }
++    [_owners removeAllObjects];
++    [_promises removeAllObjects];
++    [_promisedAs removeAllObjects];
++    [_data removeAllObjects];
++    [_types removeAllObjects];
++}
++
++- (void) _becomeForeign {
++    [self _forgetContentsKeeping: nil];
++    _foreign = YES;
++    _changeCount++;
++}
++
++- (void) _loseContents {
++    [self _forgetContentsKeeping: nil];
++    _foreign = NO;
++    _changeCount++;
++}
++
++- (BOOL) _tellLostOwners {
++    if ([_lostOwners count] == 0)
++        return NO;
++    /* an owner may write to the board from here */
++    NSArray *told = [NSArray arrayWithArray: _lostOwners];
++    [_lostOwners removeAllObjects];
++    for (id owner in told) {
++        if ([owner respondsToSelector: @selector(pasteboardChangedOwner:)])
++            [owner pasteboardChangedOwner: self];
++    }
++    return YES;
++}
++
++/* a write to contents of another client replaces them */
++- (void) _takeOver {
++    if (_foreign)
++        [self _loseContents];
++}
++
++- (NSInteger) _clearKeeping: (id) owner {
++    [self _forgetContentsKeeping: owner];
++    _foreign = NO;
++    NSInteger count = ++_changeCount;
++    [_clipboard publishType: nil];
++    [self _tellLostOwners];
++    return count;
++}
++
++- (NSInteger) clearContents {
++    return [self _clearKeeping: nil];
++}
++
++- (NSInteger) declareTypes: (NSArray<NSPasteboardType> *) types
++                     owner: (id<NSPasteboardTypeOwner>) owner
++{
++    [self _clearKeeping: owner];
++    return [self addTypes: types owner: owner];
++}
++
++- (NSInteger) addTypes: (NSArray<NSPasteboardType> *) types
++                 owner: (id<NSPasteboardTypeOwner>) owner
++{
++    [self _takeOver];
++    for (NSPasteboardType type in types) {
++        NSString *name = [NSPasteboard _canonicalType: type];
++        if (name == nil)
++            continue;
++        if (![_types containsObject: name])
++            [_types addObject: name];
++        [_data removeObjectForKey: name];
++        if (owner != nil) {
++            [_promises setObject: owner forKey: name];
++            [_promisedAs setObject: type forKey: name];
++        } else {
++            [_promises removeObjectForKey: name];
++            [_promisedAs removeObjectForKey: name];
++        }
++    }
++    if (owner != nil && [_owners indexOfObjectIdenticalTo: owner] == NSNotFound)
++        [_owners addObject: owner];
++    for (NSPasteboardType type in types)
++        [_clipboard publishType: [NSPasteboard _canonicalType: type]];
++    [self _tellLostOwners];
++    return _changeCount;
++}
++
++/* NO: the board holds the data, but other clients will not see it. */
++- (BOOL) setData: (NSData *) data forType: (NSPasteboardType) type {
++    NSString *name = [NSPasteboard _canonicalType: type];
++    if (data == nil || name == nil)
++        return NO;
++    [self _takeOver];
++    NSData *held = [[data copy] autorelease];
++    [_data setObject: held forKey: name];
++    [_promises removeObjectForKey: name];
++    [_promisedAs removeObjectForKey: name];
++    if (![_types containsObject: name])
++        [_types addObject: name];
++    [self _tellLostOwners];
++    /* an owner that fulfils its promise changes nothing others can see */
++    if (_providing > 0 || _clipboard == nil)
++        return YES;
++    return [_clipboard publishType: name];
++}
++
++- (NSArray<NSString *> *) _heldTypes {
++    return _types;
++}
++
++- (NSArray<NSPasteboardType> *) types {
++    NSArray *held = _foreign ? [_clipboard foreignTypes] : _types;
++    NSMutableArray *types = [NSMutableArray array];
++    for (NSString *type in held) {
++        for (NSString *name in [NSPasteboard _namesOfType: type]) {
++            if (![types containsObject: name])
++                [types addObject: name];
++        }
++    }
++    return types;
++}
++
++/* every byte held under the canonical name, asking its owner if need be */
++- (NSData *) _allDataOfType: (NSString *) name {
++    if (_foreign)
++        return [_clipboard foreignDataOfType: name];
++
++    id owner = [[[_promises objectForKey: name] retain] autorelease];
++    if (owner != nil &&
++        [owner respondsToSelector: @selector(pasteboard:provideDataForType:)]) {
++        NSString *as = [[[_promisedAs objectForKey: name] retain] autorelease];
++        _providing++;
++        @try {
++            [owner pasteboard: self provideDataForType: as];
++        } @finally {
++            _providing--;
++        }
++    }
++    return [[[_data objectForKey: name] retain] autorelease];
++}
++
++- (NSData *) dataForType: (NSPasteboardType) type {
++    NSString *name = [NSPasteboard _canonicalType: type];
++    if (name == nil)
++        return nil;
++    NSData *data = [self _allDataOfType: name];
++    /* one item's worth: the first of several files */
++    if (data != nil && [name isEqualToString: fileURLType]) {
++        NSArray *lines = linesOfList(data);
++        if ([lines count] > 1)
++            data = joinedLines([lines subarrayWithRange: NSMakeRange(0, 1)],
++                               @"\n");
++    }
++    return data;
++}
++
++- (NSArray<NSData *> *) _dataItemsForType: (NSPasteboardType) type {
++    NSString *name = [NSPasteboard _canonicalType: type];
++    if (![name isEqualToString: fileURLType])
++        return [super _dataItemsForType: type];
++    NSMutableArray *items = [NSMutableArray array];
++    for (NSString *line in linesOfList([self _allDataOfType: name]))
++        [items addObject: [line dataUsingEncoding: NSUTF8StringEncoding]];
++    return items;
++}
++
++/* what another client gets for the MIME type it asked for */
++- (NSData *) _wireDataForMime: (NSString *) mime askingOwner: (BOOL) ask {
++    if (_foreign)
++        return nil;
++    for (NSString *type in [NSArray arrayWithArray: _types]) {
++        if (![mimesOfType(type) containsObject: mime])
++            continue;
++        NSData *data = ask ? [self _allDataOfType: type]
++                           : [_data objectForKey: type];
++        if (data == nil)
++            continue;
++        if ([mime isEqualToString: uriListMime])
++            data = joinedLines([linesOfList(data)
++                                       arrayByAddingObject: @""], @"\r\n");
++        return data;
++    }
++    return nil;
++}
++
++@end
++
++/* ==========================================================================
++ * The clipboard of the compositor
++ * ========================================================================== */
++
++struct WaylandPasteboardOffer {
++    struct wl_data_offer *proxy;
++    NSMutableArray<NSString *> *mimes;
++};
++
++static void destroyOffer(struct WaylandPasteboardOffer **offer) {
++    if (*offer == NULL)
++        return;
++    wl_data_offer_destroy((*offer)->proxy);
++    [(*offer)->mimes release];
++    free(*offer);
++    *offer = NULL;
++}
++
++/* A descriptor another client waits on, from the listener to -deliver. */
++@interface WaylandPasteboardRequest : NSObject {
++@public
++    int fd;
++    NSString *mime;
++    NSData *data; // what was at hand when the request came
++}
++@end
++
++@implementation WaylandPasteboardRequest
++- (void) dealloc {
++    if (fd >= 0)
++        close(fd);
++    [mime release];
++    [data release];
++    [super dealloc];
++}
++@end
++
++@interface WaylandClipboard ()
++- (void) _bindDevice;
++- (void) _schedule;
++- (void) _newOffer: (struct wl_data_offer *) proxy;
++- (void) _dragOffer: (struct wl_data_offer *) proxy;
++- (void) _selectionOffer: (struct wl_data_offer *) proxy;
++- (void) _requestMime: (const char *) mime fd: (int) fd;
++- (void) _cancelled: (struct wl_data_source *) source;
++- (void) _globalsAreBound;
++- (void) _takeSelection;
++- (void) _settled;
++- (void) _dropSource;
++@end
++
++static void offerType(void *data, struct wl_data_offer *proxy,
++                      const char *mime) {
++    struct WaylandPasteboardOffer *offer = data;
++    NSString *name = [NSString stringWithUTF8String: mime];
++    if (name != nil)
++        [offer->mimes addObject: name];
++}
++
++static void offerSourceActions(void *data, struct wl_data_offer *proxy,
++                               uint32_t actions) {
++}
++
++static void offerAction(void *data, struct wl_data_offer *proxy,
++                        uint32_t action) {
++}
++
++static const struct wl_data_offer_listener offerListener = {
++    .offer = offerType,
++    .source_actions = offerSourceActions,
++    .action = offerAction,
++};
++
++static void deviceDataOffer(void *data, struct wl_data_device *device,
++                            struct wl_data_offer *offer) {
++    [(WaylandClipboard *) data _newOffer: offer];
++}
++
++static void deviceEnter(void *data, struct wl_data_device *device,
++                        uint32_t serial, struct wl_surface *surface,
++                        wl_fixed_t x, wl_fixed_t y,
++                        struct wl_data_offer *offer) {
++    [(WaylandClipboard *) data _dragOffer: offer];
++}
++
++static void deviceLeave(void *data, struct wl_data_device *device) {
++    [(WaylandClipboard *) data _dragOffer: NULL];
++}
++
++static void deviceMotion(void *data, struct wl_data_device *device,
++                         uint32_t time, wl_fixed_t x, wl_fixed_t y) {
++}
++
++static void deviceDrop(void *data, struct wl_data_device *device) {
++    [(WaylandClipboard *) data _dragOffer: NULL];
++}
++
++static void deviceSelection(void *data, struct wl_data_device *device,
++                            struct wl_data_offer *offer) {
++    [(WaylandClipboard *) data _selectionOffer: offer];
++}
++
++static const struct wl_data_device_listener deviceListener = {
++    .data_offer = deviceDataOffer,
++    .enter = deviceEnter,
++    .leave = deviceLeave,
++    .motion = deviceMotion,
++    .drop = deviceDrop,
++    .selection = deviceSelection,
++};
++
++static void sourceTarget(void *data, struct wl_data_source *source,
++                         const char *mime) {
++}
++
++static void sourceSend(void *data, struct wl_data_source *source,
++                       const char *mime, int32_t fd) {
++    [(WaylandClipboard *) data _requestMime: mime fd: fd];
++}
++
++static void sourceCancelled(void *data, struct wl_data_source *source) {
++    [(WaylandClipboard *) data _cancelled: source];
++}
++
++static void sourceDropPerformed(void *data, struct wl_data_source *source) {
++}
++
++static void sourceFinished(void *data, struct wl_data_source *source) {
++}
++
++static void sourceAction(void *data, struct wl_data_source *source,
++                         uint32_t action) {
++}
++
++static const struct wl_data_source_listener sourceListener = {
++    .target = sourceTarget,
++    .send = sourceSend,
++    .cancelled = sourceCancelled,
++    .dnd_drop_performed = sourceDropPerformed,
++    .dnd_finished = sourceFinished,
++    .action = sourceAction,
++};
++
++static void globalsBound(void *data, struct wl_callback *callback,
++                         uint32_t time) {
++    [(WaylandClipboard *) data _globalsAreBound];
++}
++
++static const struct wl_callback_listener globalsBoundListener = {
++    .done = globalsBound,
++};
++
++static void selectionSettled(void *data, struct wl_callback *callback,
++                             uint32_t time) {
++    [(WaylandClipboard *) data _settled];
++}
++
++static const struct wl_callback_listener settledListener = {
++    .done = selectionSettled,
++};
++
++/* Sends what is queued, waiting for room in the socket if it is full. */
++static BOOL flushConnection(struct wl_display *connection) {
++    while (wl_display_flush(connection) < 0) {
++        /* errno is the host library's; a full socket is no display error */
++        if (wl_display_get_error(connection) != 0)
++            return NO;
++        struct pollfd writable = { .fd = wl_display_get_fd(connection),
++                                   .events = POLLOUT };
++        if (poll(&writable, 1, PASTE_IDLE_MS) != 1 ||
++            (writable.revents & (POLLERR | POLLHUP)) != 0)
++            return NO;
++    }
++    return YES;
++}
++
++@implementation WaylandClipboard
++
++- (id) initWithDisplay: (WaylandDisplay *) display
++            connection: (struct wl_display *) connection
++               manager: (struct wl_data_device_manager *) manager
++{
++    self = [super init];
++    if (self != nil) {
++        _display = display;
++        _connection = connection;
++        _manager = manager;
++        _requests = [[NSMutableArray alloc] init];
++        _board = [[WaylandPasteboard boardWithName: NSGeneralPboard] retain];
++        [_board _setClipboard: self];
++        /* the seat may be announced after this global: the device is made
++         * once all of them are bound, before any window of ours has focus */
++        _globalsBound = wl_display_sync(connection);
++        wl_callback_add_listener(_globalsBound, &globalsBoundListener, self);
++    }
++    return self;
++}
++
++- (void) disconnect {
++    if (_connection == NULL)
++        return;
++    [_board _setClipboard: nil];
++    destroyOffer(&_incoming);
++    destroyOffer(&_selection);
++    destroyOffer(&_drag);
++    [self _dropSource];
++    [_requests removeAllObjects];
++    if (_globalsBound != NULL)
++        wl_callback_destroy(_globalsBound);
++    _globalsBound = NULL;
++    if (_device != NULL) {
++        if (wl_data_device_get_version(_device) >=
++            WL_DATA_DEVICE_RELEASE_SINCE_VERSION)
++            wl_data_device_release(_device);
++        else
++            wl_data_device_destroy(_device);
++    }
++    _device = NULL;
++    wl_data_device_manager_destroy(_manager);
++    _manager = NULL;
++    _connection = NULL;
++}
++
++- (void) dealloc {
++    [self disconnect];
++    [_requests release];
++    [_board release];
++    [super dealloc];
++}
++
++- (void) _globalsAreBound {
++    wl_callback_destroy(_globalsBound);
++    _globalsBound = NULL;
++    [self _bindDevice];
++}
++
++- (void) _bindDevice {
++    struct wl_seat *seat = [_display pasteboardSeat];
++    if (_device != NULL || _connection == NULL || seat == NULL)
++        return;
++    _device = wl_data_device_manager_get_data_device(_manager, seat);
++    wl_data_device_add_listener(_device, &deviceListener, self);
++}
++
++/* work for -deliver, also in a program that runs a bare run loop */
++- (void) _schedule {
++    [self performSelectorOnMainThread: @selector(deliver)
++                           withObject: nil
++                        waitUntilDone: NO];
++    [_display wakeEventLoop];
++}
++
++/* The contents of the general board changed, by a write of the given type, or
++ * by clearing it (nil). NO if other clients will not see the write. */
++- (BOOL) publishType: (NSString *) type {
++    /* a compositor with no clipboard or no seat: the board is the process's */
++    if (_device == NULL)
++        return YES;
++    /* without the keyboard the compositor may refuse the serial without a word:
++     * such a write answers NO */
++    if ([_display keyboardFocusSurface] != NULL &&
++        [_display pasteboardSerial] != 0) {
++        if (!_publishWanted) {
++            /* an offer the board has taken is older than this write; one that
++             * comes from here on may be what stands, if ours is refused */
++            if (_settling == NULL)
++                destroyOffer(&_selection);
++            _publishWanted = YES;
++            [self _schedule];
++        }
++        return YES;
++    }
++    if (_publishWanted)
++        return YES;
++    /* our source is still the selection and reads the board when asked */
++    if (_source != NULL && type != nil && [_offeredTypes containsObject: type])
++        return YES;
++    if (type != nil && _refusedCount != [_board changeCount]) {
++        _refusedCount = [_board changeCount];
++        NSLog(@"NSPasteboard: %@ stays in this program, which does not have "
++              @"the keyboard focus", type);
++    }
++    return NO;
++}
++
++- (void) _dropSource {
++    if (_settling != NULL)
++        wl_callback_destroy(_settling);
++    _settling = NULL;
++    if (_source != NULL)
++        wl_data_source_destroy(_source);
++    _source = NULL;
++    [_offeredTypes release];
++    _offeredTypes = nil;
++}
++
++/* Sets the selection to what the general board holds now. */
++- (void) _publish {
++    if (!_publishWanted)
++        return;
++    if ([_board _isForeign]) {
++        /* another client's contents have replaced what was to be offered */
++        _publishWanted = NO;
++        return;
++    }
++    uint32_t serial = [_display pasteboardSerial];
++    /* kept until it can be done: every turn of the event loop comes back here */
++    if (_device == NULL || serial == 0)
++        return;
++    _publishWanted = NO;
++
++    /* first: the compositor compares no serials against a destroyed source */
++    [self _dropSource];
++    NSArray *types = [_board _heldTypes];
++    if ([types count] == 0) {
++        wl_data_device_set_selection(_device, NULL, serial);
++    } else {
++        _source = wl_data_device_manager_create_data_source(_manager);
++        wl_data_source_add_listener(_source, &sourceListener, self);
++        NSMutableArray *mimes = [NSMutableArray array];
++        for (NSString *type in types) {
++            for (NSString *mime in mimesOfType(type)) {
++                if (![mimes containsObject: mime])
++                    [mimes addObject: mime];
++            }
++        }
++        /* names the offer as this program's when it comes back to it */
++        [mimes addObject: ownMark()];
++        for (NSString *mime in mimes)
++            wl_data_source_offer(_source, [mime UTF8String]);
++        _offeredTypes = [[NSArray alloc] initWithArray: types];
++        wl_data_device_set_selection(_device, _source, serial);
++    }
++    /* done once the compositor has seen the request */
++    _settling = wl_display_sync(_connection);
++    wl_callback_add_listener(_settling, &settledListener, self);
++    flushConnection(_connection);
++}
++
++/* _selection is what the compositor has: the board is made to agree */
++- (void) _takeSelection {
++    if (_selection != NULL) {
++        [self _dropSource];
++        [_board _becomeForeign];
++    } else if (_source == NULL && [_board _isForeign]) {
++        [_board _loseContents];
++    } else {
++        return;
++    }
++    [self _schedule];
++}
++
++- (void) _settled {
++    wl_callback_destroy(_settling);
++    _settling = NULL;
++    /* An offer that our own did not follow: the compositor refused our serial and
++     * that offer stands. Without the keyboard no echo comes either, and the
++     * selection is announced again with the next focus. */
++    if (_selection == NULL || _publishWanted)
++        return;
++    if ([_display keyboardFocusSurface] != NULL)
++        [self _takeSelection];
++    else
++        destroyOffer(&_selection);
++}
++
++- (void) _serve: (WaylandPasteboardRequest *) request appCodeRan: (BOOL *) ran {
++    NSData *data = [[request->data retain] autorelease];
++    if (data == nil) {
++        /* promised: the owner of the board is asked now */
++        data = [_board _wireDataForMime: request->mime askingOwner: YES];
++        *ran = YES;
++    }
++    /* either way the descriptor is given up now: with nothing to send the
++     * reader sees the end at once */
++    if (data != nil)
++        pasteWriteAndClose(request->fd, [data bytes], [data length]);
++    else
++        close(request->fd);
++    request->fd = -1;
++}
++
++- (BOOL) deliver {
++    BOOL ran = NO;
++
++    if (_connection == NULL || _delivering)
++        return NO;
++    _delivering = YES;
++    @try {
++        [self _bindDevice];
++        ran = [_board _tellLostOwners];
++        while ([_requests count] > 0) {
++            WaylandPasteboardRequest *request =
++                    [[[_requests objectAtIndex: 0] retain] autorelease];
++            [_requests removeObjectAtIndex: 0];
++            [self _serve: request appCodeRan: &ran];
++        }
++        [self _publish];
++    } @finally {
++        _delivering = NO;
++    }
++    return ran;
++}
++
++/* the listeners' side: record, and leave the rest to -deliver */
++
++- (void) _newOffer: (struct wl_data_offer *) proxy {
++    destroyOffer(&_incoming);
++    _incoming = calloc(1, sizeof(*_incoming));
++    if (_incoming == NULL) {
++        wl_data_offer_destroy(proxy);
++        return;
++    }
++    _incoming->proxy = proxy;
++    _incoming->mimes = [[NSMutableArray alloc] init];
++    wl_data_offer_add_listener(proxy, &offerListener, _incoming);
++}
++
++- (struct WaylandPasteboardOffer *) _placedOffer: (struct wl_data_offer *) proxy {
++    if (proxy == NULL || _incoming == NULL || _incoming->proxy != proxy)
++        return NULL;
++    struct WaylandPasteboardOffer *offer = _incoming;
++    _incoming = NULL;
++    return offer;
++}
++
++/* nothing is taken from a drag; its offer only has to be destroyed */
++- (void) _dragOffer: (struct wl_data_offer *) proxy {
++    destroyOffer(&_drag);
++    _drag = [self _placedOffer: proxy];
++}
++
++- (void) _selectionOffer: (struct wl_data_offer *) proxy {
++    struct WaylandPasteboardOffer *offer = [self _placedOffer: proxy];
++    /* Our own source come back: the board has it, and reading it through a pipe
++     * would be waiting for ourselves. A source is cancelled before the selection
++     * that replaces it is announced, so without one the mark is another client's
++     * repeat of our types, as of a clipboard manager. */
++    for (NSString *mime in _source != NULL && offer != NULL ? offer->mimes : nil) {
++        if ([mime isEqualToString: ownMark()]) {
++            destroyOffer(&offer);
++            destroyOffer(&_selection);
++            return;
++        }
++    }
++    destroyOffer(&_selection);
++    _selection = offer;
++    /* Newer contents of this program are to replace it, or have been sent and may
++     * not have: announced before the compositor saw them, it is the older one
++     * unless they are refused, which -_settled finds out. */
++    if (_publishWanted || _settling != NULL)
++        return;
++    [self _takeSelection];
++}
++
++- (void) _requestMime: (const char *) mime fd: (int) fd {
++    WaylandPasteboardRequest *request =
++            [[[WaylandPasteboardRequest alloc] init] autorelease];
++    request->fd = fd;
++    request->mime = [[NSString alloc] initWithUTF8String: mime];
++    request->data = [[_board _wireDataForMime: request->mime
++                                  askingOwner: NO] retain];
++    [_requests addObject: request];
++    [self _schedule];
++}
++
++/* another client has the selection now */
++- (void) _cancelled: (struct wl_data_source *) source {
++    if (source != _source) {
++        wl_data_source_destroy(source);
++        return;
++    }
++    [self _dropSource];
++    if (!_publishWanted)
++        [_board _loseContents];
++    [self _schedule];
++}
++
++/* reading */
++
++- (NSArray<NSString *> *) foreignTypes {
++    NSMutableArray *types = [NSMutableArray array];
++    if (_selection != NULL) {
++        for (NSString *mime in _selection->mimes) {
++            NSString *type = typeOfMime(mime);
++            if (type != nil && ![types containsObject: type])
++                [types addObject: type];
++        }
++    }
++    return types;
++}
++
++/* the offered MIME type to ask for, in the order of the table */
++- (NSString *) _offeredMimeOfType: (NSString *) type {
++    if (_selection == NULL)
++        return nil;
++    for (NSString *wanted in mimesOfType(type)) {
++        for (NSString *mime in _selection->mimes) {
++            if ([mime caseInsensitiveCompare: wanted] == NSOrderedSame)
++                return mime;
++        }
++    }
++    /* offered under another name of the type, as the other names go */
++    for (NSString *mime in _selection->mimes) {
++        if ([typeOfMime(mime) isEqualToString: type])
++            return mime;
++    }
++    return nil;
++}
++
++/* Waits for another client, up to the limits of pasteRead. */
++- (NSData *) foreignDataOfType: (NSString *) type {
++    NSString *mime = [self _offeredMimeOfType: type];
++    int ends[2];
++
++    if (mime == nil || pipe(ends) != 0)
++        return nil;
++    fcntl(ends[0], F_SETFD, FD_CLOEXEC);
++    fcntl(ends[1], F_SETFD, FD_CLOEXEC);
++    wl_data_offer_receive(_selection->proxy, [mime UTF8String], ends[1]);
++    /* the request holds a duplicate: ours would keep the end from coming */
++    close(ends[1]);
++
++    char *bytes = NULL;
++    size_t length = 0;
++    const char *why = "the connection to the compositor failed";
++    if (flushConnection(_connection) && wl_display_get_error(_connection) == 0)
++        bytes = pasteRead(ends[0], &length, &why);
++    close(ends[0]);
++    if (bytes == NULL) {
++        NSLog(@"NSPasteboard: %@ was not read: %s", mime, why);
++        return nil;
++    }
++    NSData *data = [NSData dataWithBytesNoCopy: bytes
++                                        length: length
++                                  freeWhenDone: YES];
++    if ([type isEqualToString: fileURLType]) {
++        /* a uri-list may hold any URL, the type is for files only */
++        NSMutableArray *files = [NSMutableArray array];
++        for (NSString *line in linesOfList(data)) {
++            if ([line hasPrefix: @"file:"])
++                [files addObject: line];
++        }
++        data = [files count] > 0 ? joinedLines(files, @"\n") : nil;
++    }
++    return data;
++}
++
++@end
+--- a/AppKit/CMakeLists.txt
++++ b/AppKit/CMakeLists.txt
+@@ -729,6 +729,7 @@
+ 			Wayland.backend/WaylandWindow.m
+ 			Wayland.backend/WaylandInput.m
+ 			Wayland.backend/WaylandCursor.m
++			Wayland.backend/WaylandPasteboard.m
+ 			${XDG_SHELL_SOURCES}
+ 			${XDG_SHELL_HEADERS}
+ 		INFO_PLIST

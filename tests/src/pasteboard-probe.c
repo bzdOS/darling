@@ -1,0 +1,682 @@
+/* pasteboard-probe: the general pasteboard holds what is written to it, and it is the clipboard of the compositor:
+ * what one program copies another pastes. The probe starts itself again as that other program: once as a second
+ * AppKit program, and once as a bare Wayland client (clipboard-peer.h), which shows the MIME types and bytes on the
+ * wire. They tell each other over pipes what they have done, and run their event loops while they wait: a selection
+ * is sent by its owner when another program asks for it.
+ * Needs a Wayland compositor with a clipboard, ext_data_control_v1 and the virtual input of virtual-input.h, as sway
+ * under the window gate.
+ * The only link dependency is libSystem; everything else is loaded at run time.
+ * Prints "PASTEBOARD <case> ok|FAIL" and then "PROBE-OK pasteboard: N cases" or "PROBE-FAIL pasteboard: F of N cases
+ * failed"; exit code 0 / 1. A program that dies on the way prints no verdict. */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <spawn.h>
+#include <signal.h>
+#include <sys/wait.h>
+
+extern int _NSGetExecutablePath(char *, uint32_t *);
+extern char **environ;
+
+#define FW "/System/Library/Frameworks/"
+
+typedef void *id;
+typedef void *SEL;
+typedef struct { double x, y, w, h; } Rect;
+
+static void *msg;
+static id (*getClass)(const char *);
+static SEL (*selector)(const char *);
+#define S(name) selector(name)
+#define C(name) getClass(name)
+#define SEND(ret, ...) ((ret (*)(id, SEL, ##__VA_ARGS__))msg)
+
+static id app, run_mode, window, board;
+static id text_type, html_type;
+static int failed, total;
+/* what the owner of a promise was asked and told */
+static int asked, lost;
+static id promised_string;
+
+static void die(const char *what)
+{
+	const char *why = dlerror();
+	printf("PROBE-FAIL pasteboard: %s%s%s\n", what, why ? ": " : "", why ? why : "");
+	fflush(stdout);
+	exit(1);
+}
+
+static void *need(void *lib, const char *name)
+{
+	void *symbol = dlsym(lib, name);
+	if (!symbol)
+		die(name);
+	return symbol;
+}
+
+#include "virtual-input.h"
+#include "clipboard-peer.h"
+
+static id str(const char *text)
+{
+	return SEND(id, const char *)(C("NSString"), S("stringWithUTF8String:"), text);
+}
+
+static int equal(id a, id b)
+{
+	return a && b && SEND(signed char, id)(a, S("isEqual:"), b);
+}
+
+/* a text no part of which looks like another, longer than the buffer of a pipe */
+static id long_text(size_t length, int seed)
+{
+	char *bytes = malloc(length + 1);
+	uint32_t state = seed;
+	for (size_t i = 0; i < length; i++) {
+		state = state * 1103515245 + 12345;
+		bytes[i] = 'a' + (state >> 16) % 26;
+	}
+	bytes[length] = 0;
+	id text = str(bytes);
+	free(bytes);
+	return text;
+}
+
+static double seconds(void)
+{
+	return SEND(double)(SEND(id)(C("NSProcessInfo"), S("processInfo")), S("systemUptime"));
+}
+
+static void turn(void)
+{
+	id until = SEND(id, double)(C("NSDate"), S("dateWithTimeIntervalSinceNow:"), 0.05);
+	id event = SEND(id, unsigned long, id, id, signed char)(app, S("nextEventMatchingMask:untilDate:inMode:dequeue:"),
+	    ~0UL, until, run_mode, 1);
+	if (event)
+		SEND(void, id)(app, S("sendEvent:"), event);
+}
+
+static void pump(double time)
+{
+	for (double end = seconds() + time; seconds() < end;)
+		turn();
+}
+
+static int is_key(void) { return SEND(signed char)(window, S("isKeyWindow")); }
+
+static long change_count(void) { return SEND(long)(board, S("changeCount")); }
+
+static id string_of(id type) { return SEND(id, id)(board, S("stringForType:"), type); }
+
+static int set_string(id string, id type)
+{
+	return SEND(signed char, id, id)(board, S("setString:forType:"), string, type);
+}
+
+static int has_type(id type)
+{
+	return SEND(signed char, id)(SEND(id)(board, S("types")), S("containsObject:"), type);
+}
+
+static id pair(id first, id second)
+{
+	id array = SEND(id)(C("NSMutableArray"), S("array"));
+	SEND(void, id)(array, S("addObject:"), first);
+	if (second)
+		SEND(void, id)(array, S("addObject:"), second);
+	return array;
+}
+
+static long declare(id types, id owner)
+{
+	return SEND(long, id, id)(board, S("declareTypes:owner:"), types, owner);
+}
+
+static long clear(void) { return SEND(long)(board, S("clearContents")); }
+
+static void provide(id self, SEL cmd, id sender, id type)
+{
+	asked++;
+	SEND(signed char, id, id)(sender, S("setString:forType:"), promised_string, type);
+}
+
+static void changed_owner(id self, SEL cmd, id sender) { lost++; }
+
+static id owner;
+
+static void result(const char *who, const char *name, int ok)
+{
+	printf("%s %s %s\n", who, name, ok ? "ok" : "FAIL");
+	fflush(stdout);
+}
+
+static void check(const char *name, int ok)
+{
+	result("PASTEBOARD", name, ok);
+	total++;
+	failed += !ok;
+}
+
+static id named(id name)
+{
+	return SEND(id, id)(C("NSPasteboard"), S("pasteboardWithName:"), name);
+}
+
+/* every name has a board the display makes itself; asking NSPasteboard for it again would have no end */
+static int holds_a_string(id found, id text)
+{
+	id before = board;
+	board = found;
+	int ok = found != 0;
+	if (ok) {
+		clear();
+		ok = set_string(text, text_type) && equal(string_of(text_type), text);
+	}
+	board = before;
+	return ok;
+}
+
+static void check_named(const char *what, const char *name)
+{
+	id found = named(str(name));
+	check(what, found != board && found == named(str(name)) && holds_a_string(found, str(name)));
+}
+
+static void open_app(void)
+{
+	void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOW | RTLD_GLOBAL);
+	void *foundation = dlopen(FW "Foundation.framework/Versions/C/Foundation", RTLD_NOW | RTLD_GLOBAL);
+	void *appkit = dlopen(FW "AppKit.framework/Versions/C/AppKit", RTLD_NOW | RTLD_GLOBAL);
+	if (!objc || !foundation || !appkit)
+		die("cannot load the frameworks");
+	msg = need(objc, "objc_msgSend");
+	getClass = need(objc, "objc_getClass");
+	selector = need(objc, "sel_registerName");
+	id (*allocate_class)(id, const char *, size_t) = need(objc, "objc_allocateClassPair");
+	signed char (*add_method)(id, SEL, void *, const char *) = need(objc, "class_addMethod");
+	void (*register_class)(id) = need(objc, "objc_registerClassPair");
+	run_mode = *(id *)need(foundation, "NSDefaultRunLoopMode");
+	text_type = *(id *)need(appkit, "NSPasteboardTypeString");
+	html_type = *(id *)need(appkit, "NSPasteboardTypeHTML");
+	((void *(*)(void))need(objc, "objc_autoreleasePoolPush"))();
+
+	SEND(id)(C("NSObject"), S("class"));
+	id owner_class = allocate_class(C("NSObject"), "PasteboardProbeOwner", 0);
+	add_method(owner_class, S("pasteboard:provideDataForType:"), (void *)provide, "v32@0:8@16@24");
+	add_method(owner_class, S("pasteboardChangedOwner:"), (void *)changed_owner, "v24@0:8@16");
+	register_class(owner_class);
+	owner = SEND(id)(SEND(id)(C("PasteboardProbeOwner"), S("alloc")), S("init"));
+}
+
+static void open_window(void)
+{
+	app = SEND(id)(C("NSApplication"), S("sharedApplication"));
+	SEND(signed char, long)(app, S("setActivationPolicy:"), 0);
+	SEND(void)(app, S("finishLaunching"));
+	Rect content = { 100, 100, 300, 200 };
+	window = SEND(id, Rect, unsigned long, unsigned long, signed char)(SEND(id)(C("NSWindow"), S("alloc")),
+	    S("initWithContentRect:styleMask:backing:defer:"), content, 1 | 2 | 4, 2, 0);
+	SEND(void, signed char)(window, S("setReleasedWhenClosed:"), 0);
+	SEND(void, id)(window, S("makeKeyAndOrderFront:"), 0);
+	for (double end = seconds() + 10; !is_key() && seconds() < end;)
+		turn();
+	if (!is_key())
+		die("the window did not get the keyboard");
+	/* the focus is followed by the offer of the selection */
+	pump(0.3);
+}
+
+/* ---- the other program ---- */
+
+/* one byte from the first program, the event loop running meanwhile */
+static int told(int fd, double limit)
+{
+	struct pollfd in = { .fd = fd, .events = POLLIN };
+	char byte;
+	for (double end = seconds() + limit; seconds() < end; turn()) {
+		if (poll(&in, 1, 0) > 0)
+			return read(fd, &byte, 1) == 1;
+	}
+	return 0;
+}
+
+static int other_program(void)
+{
+	open_app();
+	open_window();
+	board = SEND(id)(C("NSPasteboard"), S("generalPasteboard"));
+
+	id copied = long_text(1 << 20, 1);
+	id got = 0;
+	for (double end = seconds() + 10; !equal(got, copied) && seconds() < end; turn())
+		got = string_of(text_type);
+	result("OTHER", "reads-a-megabyte-of-text", equal(got, copied));
+	result("OTHER", "reads-the-html-beside-it", equal(string_of(html_type), str("<p>from the first</p>")));
+	result("OTHER", "gets-nothing-of-a-selection-too-large",
+	    has_type(str("org.example.large")) && !SEND(id, id)(board, S("dataForType:"), str("org.example.large")));
+	/* the owner lived through a reader that closed its end early */
+	result("OTHER", "reads-again-from-the-same-owner", equal(string_of(text_type), copied));
+
+	promised_string = long_text(300000, 2);
+	declare(pair(text_type, html_type), owner);
+	result("OTHER", "copies-with-the-focus", set_string(str("<i>from the other</i>"), html_type));
+	pump(0.5);
+	SEND(void)(window, S("close"));
+	for (double end = seconds() + 10; is_key() && seconds() < end;)
+		turn();
+	pump(0.3);
+	printf("OTHER copied\n");
+	fflush(stdout);
+
+	if (!told(0, 30))
+		return 1;
+	/* asked for by the first program only, never while this one had no one to send to */
+	result("OTHER", "is-asked-for-the-promised-text", asked == 1);
+	int refused = !SEND(signed char, id, id)(board, S("setData:forType:"),
+	    SEND(id, id, unsigned long)(C("NSData"), S("dataWithBytes:length:"), (id) "late", 4), str("org.example.late"));
+	result("OTHER", "is-refused-a-copy-without-the-focus", refused);
+	return 0;
+}
+
+/* ---- the first program ---- */
+
+/* this program again, its stdout in *from and, if asked for, its stdin from *to */
+static pid_t start(const char *const *what, int *to, int *from)
+{
+	int down[2] = { -1, -1 }, up[2];
+	static char path[1024];
+	uint32_t path_size = sizeof path;
+	if ((to && pipe(down)) || pipe(up) || _NSGetExecutablePath(path, &path_size))
+		die("cannot prepare the other program");
+	posix_spawn_file_actions_t actions;
+	posix_spawn_file_actions_init(&actions);
+	if (to) {
+		posix_spawn_file_actions_adddup2(&actions, down[0], 0);
+		posix_spawn_file_actions_addclose(&actions, down[0]);
+		posix_spawn_file_actions_addclose(&actions, down[1]);
+		/* no later child may keep it open: its end is how this one is told to go */
+		fcntl(down[1], F_SETFD, FD_CLOEXEC);
+	}
+	posix_spawn_file_actions_adddup2(&actions, up[1], 1);
+	posix_spawn_file_actions_addclose(&actions, up[0]);
+	posix_spawn_file_actions_addclose(&actions, up[1]);
+	char *arguments[8] = { path };
+	for (int i = 0; i < 6 && what[i]; i++)
+		arguments[i + 1] = (char *)what[i];
+	pid_t child;
+	if (posix_spawn(&child, path, &actions, NULL, arguments, environ))
+		die("cannot start the other program");
+	posix_spawn_file_actions_destroy(&actions);
+	if (to) {
+		close(down[0]);
+		*to = down[1];
+	}
+	close(up[1]);
+	*from = up[0];
+	return child;
+}
+
+/* the status of a child that ends within the limit, the event loop running; a child that does not is killed */
+static int end_of(pid_t child, double limit)
+{
+	int status = 0;
+	pid_t ended = 0;
+	for (double end = seconds() + limit; !ended && seconds() < end; turn())
+		ended = waitpid(child, &status, WNOHANG);
+	if (!ended) {
+		kill(child, SIGKILL);
+		waitpid(child, &status, 0);
+	}
+	return status;
+}
+
+static char heard[16384];
+static size_t heard_length;
+
+/* takes what the other program has printed; a whole line is printed on */
+static void listen_to(int fd)
+{
+	struct pollfd in = { .fd = fd, .events = POLLIN };
+	static size_t printed;
+	while (heard_length < sizeof heard - 1 && poll(&in, 1, 0) > 0) {
+		ssize_t n = read(fd, heard + heard_length, sizeof heard - 1 - heard_length);
+		if (n <= 0)
+			break;
+		heard_length += n;
+		heard[heard_length] = 0;
+	}
+	for (char *end; (end = strchr(heard + printed, '\n')); printed = end + 1 - heard)
+		printf("%.*s\n", (int)(end - heard - printed), heard + printed);
+	fflush(stdout);
+}
+
+static int said(const char *line)
+{
+	return strstr(heard, line) != 0;
+}
+
+static void check_other(const char *name, const char *line)
+{
+	char ok[128];
+	snprintf(ok, sizeof ok, "OTHER %s ok\n", line);
+	check(name, said(ok));
+}
+
+static void two_programs(void)
+{
+	id copied = long_text(1 << 20, 1);
+	id large = SEND(id, unsigned long)(C("NSMutableData"), S("dataWithLength:"), 65UL << 20);
+	clear();
+	int written = set_string(copied, text_type);
+	written &= set_string(str("<p>from the first</p>"), html_type);
+	written &= SEND(signed char, id, id)(board, S("setData:forType:"), large, str("org.example.large"));
+	check("a-copy-with-the-focus-is-accepted", written);
+	pump(0.5);
+	long before = change_count();
+
+	int to_other, from_other;
+	pid_t other = start((const char *[]){ "other", 0 }, &to_other, &from_other);
+
+	for (double end = seconds() + 40; !said("OTHER copied\n") && seconds() < end; turn())
+		listen_to(from_other);
+
+	id wanted = long_text(300000, 2);
+	id got = 0;
+	for (double end = seconds() + 10; !equal(got, wanted) && seconds() < end; turn())
+		got = string_of(text_type);
+	check("what-another-program-copied-is-pasted", equal(got, wanted));
+	check("with-its-other-type", equal(string_of(html_type), str("<i>from the other</i>")));
+	check("under-both-names-of-plain-text", has_type(str("NSStringPboardType")) &&
+	    has_type(str("public.utf8-plain-text")));
+	check("changeCount-grows-with-anothers-copy", change_count() > before);
+	check("the-keyboard-came-back", is_key());
+
+	int status = 0;
+	/* a write to a program that has gone would end this one by a signal */
+	pid_t ended = waitpid(other, &status, WNOHANG);
+	if (!ended && write(to_other, "g", 1) != 1)
+		die("cannot tell the other program");
+	for (double end = seconds() + 20; !ended && seconds() < end; turn()) {
+		ended = waitpid(other, &status, WNOHANG);
+		listen_to(from_other);
+	}
+	if (!ended) {
+		kill(other, SIGKILL);
+		waitpid(other, &status, 0);
+	}
+	listen_to(from_other);
+	close(to_other);
+	close(from_other);
+
+	check_other("what-this-program-copied-reaches-another", "reads-a-megabyte-of-text");
+	check_other("with-the-html-beside-it", "reads-the-html-beside-it");
+	check_other("a-selection-too-large-is-not-cut-short", "gets-nothing-of-a-selection-too-large");
+	check_other("a-reader-that-leaves-early-ends-nothing", "reads-again-from-the-same-owner");
+	check_other("the-other-program-copies", "copies-with-the-focus");
+	check_other("a-promise-is-asked-for-by-the-reader", "is-asked-for-the-promised-text");
+	check_other("a-copy-without-the-focus-is-refused", "is-refused-a-copy-without-the-focus");
+}
+
+/* ---- the client that is no AppKit program ---- */
+
+/* what the peer prints for a command, this program serving meanwhile what it asks for */
+static const char *peer_says(const char *command, const char *mime)
+{
+	static char said_by_peer[4096];
+	int from;
+	pid_t peer = start((const char *[]){ "peer", command, mime, 0 }, 0, &from);
+	size_t length = 0;
+	ssize_t got = 1;
+	struct pollfd in = { .fd = from, .events = POLLIN };
+	for (double end = seconds() + 15; got > 0 && seconds() < end; turn())
+		while (got > 0 && poll(&in, 1, 0) > 0)
+			if ((got = read(from, said_by_peer + length, sizeof said_by_peer - 1 - length)) > 0)
+				length += got;
+	said_by_peer[length] = 0;
+	close(from);
+	end_of(peer, 5);
+	return said_by_peer;
+}
+
+/* a peer that owns the selection until *stop is closed or another takes it. The event loop runs while it starts,
+ * unless this program is to stay unaware of it. */
+static pid_t peer_serves(const char *const *what, int *stop, int running)
+{
+	int from;
+	pid_t peer = start(what, stop, &from);
+	struct pollfd in = { .fd = from, .events = POLLIN };
+	for (double end = seconds() + 15; running && poll(&in, 1, 0) <= 0 && seconds() < end;)
+		turn();
+	char line[64];
+	if (poll(&in, 1, running ? 0 : 15000) <= 0 || read(from, line, sizeof line) <= 0)
+		printf("PASTEBOARD the peer did not start to serve\n");
+	close(from);
+	return peer;
+}
+
+static pid_t peer_copies(const char *mime, const char *text, int *stop)
+{
+	return peer_serves((const char *[]){ "peer", "copy", mime, text, 0 }, stop, 1);
+}
+
+static void pasted(const char *name, const char *mime, const char *wanted)
+{
+	const char *got = peer_says("paste", mime);
+	if (strcmp(got, wanted))
+		printf("PASTEBOARD the peer got for %s: %.200s\n", mime, got);
+	check(name, !strcmp(got, wanted));
+}
+
+/* A compositor takes a selection only with a serial newer than the selection's: after another client's copy the
+ * program needs an event of input, here a click in its window. */
+static void click(void)
+{
+	move_pointer(500, 500);
+	for (int down = 1; down >= 0; down--) {
+		union wl_argument args[3];
+		args[0].u = input_time += 10;
+		args[1].u = 272; /* BTN_LEFT */
+		args[2].u = down;
+		marshal(virtual_pointer, 2, 0, 1, 0, args);
+		marshal(virtual_pointer, 4, 0, 1, 0, args);
+	}
+	flush(wl);
+	pump(0.5);
+}
+
+static void copy_with_a_click(id text)
+{
+	click();
+	clear();
+	set_string(text, text_type);
+}
+
+/* ---- a clipboard manager, a type that holds nothing, a copy that comes late ---- */
+static void others_in_between(void)
+{
+	id kept = str("kept by a manager \xc3\xa9");
+	copy_with_a_click(kept);
+	pump(0.5);
+	long before = change_count();
+	int stop;
+	pid_t peer = peer_serves((const char *[]){ "peer", "keep", 0 }, &stop, 1);
+	pump(0.5);
+	/* the manager repeats every type, the one that names this program's offers too */
+	check("a-copy-a-clipboard-manager-took-over-is-still-pasted",
+	    strstr(peer_says("types", 0), "application/x-darling-pasteboard-") != 0 && change_count() > before &&
+	    equal(string_of(text_type), kept));
+	close(stop);
+	end_of(peer, 5);
+
+	peer = peer_serves((const char *[]){ "peer", "copy", "text/uri-list", "http://example.org/a\r\n",
+	    "text/plain;charset=utf-8", "http://example.org/a", 0 }, &stop, 1);
+	id found = 0;
+	for (double end = seconds() + 5; SEND(unsigned long)(found, S("count")) != 1 && seconds() < end; turn())
+		found = SEND(id, id, id)(board, S("readObjectsForClasses:options:"), pair(C("NSURL"), C("NSString")), 0);
+	check("a-list-without-files-gives-way-to-the-text", SEND(unsigned long)(found, S("count")) == 1 &&
+	    equal(SEND(id, unsigned long)(found, S("objectAtIndex:"), 0), str("http://example.org/a")));
+	close(stop);
+	end_of(peer, 5);
+
+	/* Another client takes the clipboard and this program writes before it has read of that. Whatever the
+	 * compositor makes of the late copy, the program and the others see the same afterwards. */
+	copy_with_a_click(str("before the other"));
+	pump(0.5);
+	peer = peer_serves((const char *[]){ "peer", "copy", "text/plain;charset=utf-8", "taken meanwhile", 0 }, &stop, 0);
+	set_string(str("copied late"), text_type);
+	pump(0.5);
+	const char *others = peer_says("paste", "text/plain;charset=utf-8");
+	check("a-late-copy-leaves-the-program-and-others-agreed", others[0] && equal(string_of(text_type), str(others)));
+	close(stop);
+	end_of(peer, 5);
+}
+
+static void another_client(void)
+{
+	clear();
+	set_string(str("for another client \xc3\xa9\xe2\x82\xac"), text_type);
+	set_string(str("<b>and its markup</b>"), html_type);
+	pump(0.5);
+	const char *types = peer_says("types", 0);
+	check("another-client-is-offered-the-usual-types", strstr(types, "text/plain;charset=utf-8\n") &&
+	    strstr(types, "UTF8_STRING\n") && strstr(types, "text/html\n"));
+	pasted("another-client-pastes-the-text", "text/plain;charset=utf-8", "for another client \xc3\xa9\xe2\x82\xac");
+	pasted("another-client-pastes-the-markup", "text/html", "<b>and its markup</b>");
+
+	id one = SEND(id, id)(C("NSURL"), S("fileURLWithPath:"), str("/tmp/a file"));
+	id two = SEND(id, id)(C("NSURL"), S("fileURLWithPath:"), str("/tmp/another"));
+	clear();
+	SEND(signed char, id)(board, S("writeObjects:"), pair(one, two));
+	pump(0.5);
+	pasted("another-client-gets-files-as-a-uri-list", "text/uri-list",
+	    "file:///tmp/a%20file\r\nfile:///tmp/another\r\n");
+
+	promised_string = str("never needed");
+	declare(pair(text_type, 0), owner);
+	pump(0.5);
+	lost = 0;
+	long before = change_count();
+	int stop;
+	pid_t peer = peer_copies("text/plain;charset=utf-8", "from another client \xc3\xa9", &stop);
+	id wanted = str("from another client \xc3\xa9");
+	for (double end = seconds() + 5; !(lost && equal(string_of(text_type), wanted)) && seconds() < end;)
+		turn();
+	check("an-owner-hears-that-another-client-took-the-clipboard", lost == 1);
+	check("what-another-client-copies-is-pasted", equal(string_of(text_type), wanted) && change_count() > before);
+	close(stop);
+	end_of(peer, 5);
+
+	peer = peer_copies("text/uri-list",
+	    "# comment\r\nfile:///tmp/from%20outside\r\nhttp://example.org/\r\nfile:///tmp/second\r\n", &stop);
+	id urls = 0;
+	for (double end = seconds() + 5; SEND(unsigned long)(urls, S("count")) != 2 && seconds() < end; turn())
+		urls = SEND(id, id, id)(board, S("readObjectsForClasses:options:"), pair(C("NSURL"), 0), 0);
+	check("files-another-client-copied-are-read", SEND(unsigned long)(urls, S("count")) == 2 &&
+	    equal(SEND(id)(SEND(id, unsigned long)(urls, S("objectAtIndex:"), 0), S("absoluteString")),
+		str("file:///tmp/from%20outside")));
+	close(stop);
+	end_of(peer, 5);
+}
+
+int main(int argc, char **argv)
+{
+	if (argc > 2 && !strcmp(argv[1], "peer"))
+		return clipboard_peer(argc - 2, argv + 2);
+	if (argc > 1 && !strcmp(argv[1], "other"))
+		return other_program();
+	open_app();
+	make_input_devices();
+	open_window();
+
+	printf("PASTEBOARD asking for the general pasteboard\n");
+	fflush(stdout);
+	board = SEND(id)(C("NSPasteboard"), S("generalPasteboard"));
+	check("the-general-pasteboard-is-there", board && board == named(str("NSGeneralPboard")));
+	/* the keyboard of the compositor comes after the window: a copy is refused until then */
+	for (double end = seconds() + 5; !set_string(str("first"), text_type) && seconds() < end;)
+		turn();
+
+	long first = change_count();
+	clear();
+	id hello = str("a line of text \xc3\xa9\xe2\x82\xac");
+	int written = set_string(hello, text_type);
+	check("a-string-written-is-read-back", written && equal(string_of(text_type), hello) && change_count() > first);
+	check("under-its-other-name-too", equal(string_of(str("public.utf8-plain-text")), hello));
+
+	long general = change_count();
+	check_named("the-find-pasteboard", "NSFindPboard");
+	check_named("the-drag-pasteboard", "NSDragPboard");
+	check_named("the-font-pasteboard", "NSFontPboard");
+	check_named("the-ruler-pasteboard", "NSRulerPboard");
+	check_named("a-pasteboard-of-the-application", "org.example.probe.board");
+	check("both-names-of-a-standard-pasteboard-are-one",
+	    named(str("Apple CFPasteboard find")) == named(str("NSFindPboard")) &&
+	    named(str("Apple CFPasteboard general")) == board);
+	id first_unique = SEND(id)(C("NSPasteboard"), S("pasteboardWithUniqueName"));
+	id second_unique = SEND(id)(C("NSPasteboard"), S("pasteboardWithUniqueName"));
+	check("unique-pasteboards-are-apart", first_unique != second_unique &&
+	    holds_a_string(first_unique, str("one")) && holds_a_string(second_unique, str("two")));
+	check("the-others-leave-the-general-one-alone",
+	    change_count() == general && equal(string_of(text_type), hello));
+	long mine = change_count();
+	pump(0.5);
+	double since = seconds();
+	/* the selection has come back to its own program by now */
+	check("the-own-selection-is-read-without-waiting",
+	    equal(string_of(text_type), hello) && seconds() - since < 1 && change_count() == mine);
+
+	id item = SEND(id)(SEND(id)(C("NSPasteboardItem"), S("alloc")), S("init"));
+	id plain = str("the plain one"), rich = str("<b>the rich one</b>");
+	SEND(signed char, id, id)(item, S("setString:forType:"), plain, text_type);
+	SEND(signed char, id, id)(item, S("setString:forType:"), rich, html_type);
+	clear();
+	written = SEND(signed char, id)(board, S("writeObjects:"), pair(item, 0));
+	check("an-item-of-two-types-is-read-back",
+	    written && equal(string_of(text_type), plain) && equal(string_of(html_type), rich));
+	id items = SEND(id)(board, S("pasteboardItems"));
+	id read_item = SEND(unsigned long)(items, S("count")) == 1 ? SEND(id, unsigned long)(items,
+	    S("objectAtIndex:"), 0) : 0;
+	check("as-one-item", read_item && equal(SEND(id, id)(read_item, S("stringForType:"), html_type), rich));
+	id strings = SEND(id, id, id)(board, S("readObjectsForClasses:options:"), pair(C("NSString"), 0), 0);
+	check("readObjectsForClasses-gives-the-string", SEND(unsigned long)(strings, S("count")) == 1 &&
+	    equal(SEND(id, unsigned long)(strings, S("objectAtIndex:"), 0), plain));
+
+	id one = SEND(id, id)(C("NSURL"), S("fileURLWithPath:"), str("/tmp/a file"));
+	id two = SEND(id, id)(C("NSURL"), S("fileURLWithPath:"), str("/tmp/another"));
+	clear();
+	written = SEND(signed char, id)(board, S("writeObjects:"), pair(one, two));
+	id urls = SEND(id, id, id)(board, S("readObjectsForClasses:options:"), pair(C("NSURL"), 0), 0);
+	check("two-files-are-read-back", written && SEND(unsigned long)(urls, S("count")) == 2 &&
+	    equal(SEND(id, unsigned long)(urls, S("objectAtIndex:"), 0), one) &&
+	    equal(SEND(id, unsigned long)(urls, S("objectAtIndex:"), 1), two));
+
+	promised_string = str("provided only when asked for");
+	asked = lost = 0;
+	declare(pair(text_type, 0), owner);
+	pump(0.5);
+	int quiet = !asked;
+	check("a-lazy-owner-is-asked-when-read", quiet && equal(string_of(text_type), promised_string) && asked == 1);
+	clear();
+	check("an-owner-hears-that-it-lost-the-board", lost == 1);
+
+	two_programs();
+	another_client();
+
+	others_in_between();
+	/* written with the keyboard, the window gone before the event loop ran: the copy still reaches others */
+	copy_with_a_click(str("copied as the window closed"));
+	SEND(void)(window, S("close"));
+	pump(0.5);
+	pasted("a-copy-made-as-the-window-closes-reaches-others", "text/plain;charset=utf-8", "copied as the window closed");
+	if (failed)
+		printf("PROBE-FAIL pasteboard: %d of %d cases failed\n", failed, total);
+	else
+		printf("PROBE-OK pasteboard: %d cases\n", total);
+	fflush(stdout);
+	return failed != 0;
+}
