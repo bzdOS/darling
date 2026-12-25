@@ -222,19 +222,22 @@ static void undelivered(void) {
 
 #define WAITERS 4
 
+#define WAIT_MS 60
+
 struct waiter {
 	int kq;
 	int events;
+	uint64_t start;
 	long took;
 };
 
 static void* wait_once(void* argument) {
 	struct waiter* waiter = argument;
 	struct kevent64_s event;
-	uint64_t start = mach_absolute_time();
 
-	waiter->events = take(waiter->kq, &event, 1, 60);
-	waiter->took = milliseconds_since(start);
+	waiter->start = mach_absolute_time();
+	waiter->events = take(waiter->kq, &event, 1, WAIT_MS);
+	waiter->took = milliseconds_since(waiter->start);
 	return NULL;
 }
 
@@ -246,9 +249,28 @@ static int user(int kq, uint16_t flags, uint32_t fflags) {
 	return kevent64(kq, &one, 1, NULL, 0, 0, NULL) == 0 ? 0 : errno;
 }
 
-/* 0: every round was right, 1: an event reported twice or lost, 2: another waiter came back early */
+/* START_LATE_EVENT */
+/* An event made after every waiter's time was out finds nobody: such a round says nothing about the queue. A
+ * waiter's own time starts after its .start, so an event made before .start + WAIT_MS of any waiter has to be
+ * taken by one of them. */
+static int made_too_late(const struct waiter* waiters, uint64_t made) {
+	mach_timebase_info_data_t base;
+	int i;
+
+	mach_timebase_info(&base);
+	for (i = 0; i < WAITERS; ++i) {
+		if (made < waiters[i].start || (made - waiters[i].start) * base.numer / base.denom < WAIT_MS * 1000000ull) {
+			return 0;
+		}
+	}
+	return 1;
+}
+/* END_LATE_EVENT */
+
+/* 0: every round was right, 1: an event reported twice or lost, 2: another waiter came back early, 3: no
+ * round could be measured */
 static int waiters_rounds(int16_t filter, int rounds) {
-	int ends[2], kq = ready(ends, 0), round, i, twice = 0, early = 0;
+	int ends[2], kq = ready(ends, 0), round, i, twice = 0, lost = 0, early = 0, late = 0;
 	int error = filter == EVFILT_USER ? user(kq, EV_ADD | EV_DISPATCH, 0) : change(kq, ends[0], EV_ADD | EV_DISPATCH, 1);
 	char byte;
 
@@ -258,6 +280,8 @@ static int waiters_rounds(int16_t filter, int rounds) {
 	for (round = 0; round < rounds; ++round) {
 		struct waiter waiters[WAITERS];
 		pthread_t threads[WAITERS];
+		struct kevent64_s event;
+		uint64_t made;
 		int got = 0, sum = 0;
 
 		for (i = 0; i < WAITERS; ++i) {
@@ -272,6 +296,7 @@ static int waiters_rounds(int16_t filter, int rounds) {
 		if (filter == EVFILT_USER ? user(kq, 0, NOTE_TRIGGER) != 0 : write(ends[1], "x", 1) != 1) {
 			die("the event");
 		}
+		made = mach_absolute_time();
 		for (i = 0; i < WAITERS; ++i) {
 			pthread_join(threads[i], NULL);
 			sum += waiters[i].events;
@@ -280,18 +305,27 @@ static int waiters_rounds(int16_t filter, int rounds) {
 				++early;
 			}
 		}
-		if (got != 1 || sum != 1) {
+		if (got == 0 && made_too_late(waiters, made) && take(kq, &event, 1, 1000) == 1) {
+			++late;
+			--round;
+		} else if (got == 0) {
+			++lost;
+		} else if (got != 1 || sum != 1) {
 			++twice;
 		}
 		if (filter == EVFILT_USER ? user(kq, EV_ENABLE, 0) != 0
 				: read(ends[0], &byte, 1) != 1 || change(kq, ends[0], EV_ENABLE, 1) != 0) {
 			die("the next round");
 		}
+		if (late > rounds) {
+			break;
+		}
 	}
-	if (twice != 0 || early != 0) {
-		say("kqueue-udata: waiters of filter %d: %d rounds without exactly one event, %d early returns\n", filter, twice, early);
+	if (twice != 0 || lost != 0 || early != 0 || late != 0) {
+		say("kqueue-udata: waiters of filter %d: %d events taken twice, %d lost, %d early returns, %d events made too late to measure\n",
+				filter, twice, lost, early, late);
 	}
-	return twice != 0 ? 1 : early != 0 ? 2 : 0;
+	return twice != 0 || lost != 0 ? 1 : early != 0 ? 2 : late > rounds ? 3 : 0;
 }
 
 static void several_waiters(int16_t filter, int rounds, const char* what) {
