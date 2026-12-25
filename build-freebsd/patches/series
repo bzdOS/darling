@@ -1070,6 +1070,9 @@ darlingserver darlingserver-psynch-refusal-log.patch
 # before the server, its names without case; a silent AAAA query does not hold IPv4 back. Checked by
 # resolver-threads-probe.
 Libinfo libinfo-resolver-per-call-state.patch
+# libresolv-tcp-reply-time-limit.patch: a name server which does not take the TCP connection, or takes it and does not
+# answer, ends the attempt after the time of one UDP attempt, instead of holding getaddrinfo().
+libresolv libresolv-tcp-reply-time-limit.patch
 # no-sigpipe.patch: SO_NOSIGPIPE, F_SETNOSIGPIPE and F_GETNOSIGPIPE reach the host socket
 xnu no-sigpipe.patch
 # darlingserver-user-dirs.patch: the server reads user-dirs.dirs instead of running xdg-user-dir

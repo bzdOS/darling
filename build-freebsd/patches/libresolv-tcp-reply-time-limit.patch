@@ -1,0 +1,136 @@
+--- a/res_send.c
++++ b/res_send.c
+@@ -100,6 +100,7 @@
+ 
+ #include <errno.h>
+ #include <netdb.h>
++#include <poll.h>
+ #include <resolv.h>
+ #include <signal.h>
+ #include <stdio.h>
+@@ -880,8 +881,67 @@
+ 		 *   EXT(statp).ext->nsaddrs[n].
+ 		 */
+ 		return (struct sockaddr *)(void *)&statp->nsaddr_list[n];
++	}
++}
++
++/* START_RES_BY */
++/* A network which loses the SYN, or a server which takes the connection and says nothing, would hold the caller: */
++/* every wait on the TCP socket ends at finish. */
++static int
++wait_by(int s, short events, struct timespec finish)
++{
++	struct pollfd pfd = { s, events, 0 };
++	struct timespec now, left;
++	int n;
++
++	do
++	{
++		now = evNowTime();
++		if (evCmpTime(finish, now) <= 0)
++		{
++			n = 0;
++			break;
++		}
++		left = evSubTime(finish, now);
++		/* rounded up, so a rest below a millisecond is waited for */
++		n = poll(&pfd, 1, (int)(left.tv_sec * 1000 + (left.tv_nsec + 999999) / 1000000));
++	}
++	while (n < 0 && errno == EINTR);
++
++	if (n == 0) errno = ETIMEDOUT;
++	return (n > 0) ? 0 : -1;
++}
++
++static ssize_t
++read_by(int s, void *buf, size_t len, struct timespec finish)
++{
++	if (wait_by(s, POLLIN, finish) < 0) return -1;
++	return read(s, buf, len);
++}
++
++/* connect() of a blocking socket, but ending at finish */
++static int
++connect_by(int s, const struct sockaddr *sa, socklen_t salen, struct timespec finish)
++{
++	int flags, error = 0;
++	socklen_t size = sizeof error;
++
++	flags = fcntl(s, F_GETFL, 0);
++	if (flags < 0 || fcntl(s, F_SETFL, flags | O_NONBLOCK) < 0) return -1;
++	if (connect(s, sa, salen) < 0)
++	{
++		if (errno != EINPROGRESS && errno != EINTR) return -1;
++		if (wait_by(s, POLLOUT, finish) < 0) return -1;
++		if (getsockopt(s, SOL_SOCKET, SO_ERROR, &error, &size) < 0) return -1;
++		if (error != 0)
++		{
++			errno = error;
++			return -1;
++		}
+ 	}
++	return (fcntl(s, F_SETFL, flags) < 0) ? -1 : 0;
+ }
++/* END_RES_BY */
+ 
+ static int
+ send_vc(res_state statp, const u_char *buf, int buflen, u_char *ans, int *anssiz, int *terrno, int ns, struct sockaddr *from, int *fromlen, int notify_token)
+@@ -897,6 +957,8 @@
+ 	void *tmp;
+ 	int status;
+ 	uint64_t exit_requested;
++	struct timespec finish;
++	int ntry, limit;
+ 
+ 	nsap = get_nsaddr(statp, ns);
+ 	nsaplen = get_salen(nsap);
+@@ -918,6 +980,12 @@
+ 	}
+ 
+ 	truncating = 0;
++
++	/* connect and the whole reply have together as long as one attempt over UDP */
++	ntry = statp->nscount * statp->retry;
++	limit = (statp->retrans * 1000) / ((ntry > 0) ? ntry : 1);
++	if (limit < 1000) limit = 1000;
++	finish = evAddTime(evNowTime(), evConsTime(limit / 1000, (limit % 1000) * 1000000L));
+ 
+ 	/* Are we still talking to whom we want to talk? */
+ 	if (statp->_vcsock >= 0 && (statp->_flags & RES_F_VC) != 0)
+@@ -951,7 +1019,7 @@
+ 		}
+ 
+ 		errno = 0;
+-		if (connect(statp->_vcsock, nsap, nsaplen) < 0)
++		if (connect_by(statp->_vcsock, nsap, nsaplen, finish) < 0)
+ 		{
+ 			*terrno = errno;
+ 			Aerror(statp, stderr, "connect(vc)", errno, nsap, nsaplen);
+@@ -1000,7 +1068,7 @@
+ 
+ 	cp = ans;
+ 	len = NS_INT16SZ;
+-	while ((n = read(statp->_vcsock, (char *)cp, (int)len)) > 0)
++	while ((n = read_by(statp->_vcsock, (char *)cp, (int)len, finish)) > 0)
+ 	{
+ 		cp += n;
+ 		if ((len -= n) <= 0) break;
+@@ -1057,7 +1125,7 @@
+ 	}
+ 
+ 	cp = ans;
+-	while (len != 0 && (n = read(statp->_vcsock, (char *)cp, (int)len)) > 0)
++	while (len != 0 && (n = read_by(statp->_vcsock, (char *)cp, (int)len, finish)) > 0)
+ 	{
+ 		cp += n;
+ 		len -= n;
+@@ -1082,7 +1150,7 @@
+ 		{
+ 			char junk[NS_PACKETSZ];
+ 
+-			n = read(statp->_vcsock, junk, (len > sizeof junk) ? sizeof junk : len);
++			n = read_by(statp->_vcsock, junk, (len > sizeof junk) ? sizeof junk : len, finish);
+ 			if (n > 0) len -= n;
+ 			else break;
+ 		}
