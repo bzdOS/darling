@@ -116,6 +116,7 @@ mkdir -p "${OVERLAY}/System/Library/Frameworks/Foundation.framework/Versions/C"
 FDEST="${OVERLAY}/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"
 cp "${STAGED_OVERLAY}/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation" "${FDEST}.new-$$"
 mv -f "${FDEST}.new-$$" "${FDEST}"
+python3 "${SRC}/build-freebsd/framework-resources.py" --install --src "${SRC}" --overlay "${OVERLAY}" Foundation
 
 stand_in_data_pass
 echo "=== Foundation rebuilt and installed to overlay ==="

@@ -5,8 +5,10 @@
 # INTENT: one row of the stage list = one build command, all the images it installs, all the sources it reads.
 #         Staleness is content only: a branch switch touches files without changing them.
 #         An image is a path under the overlay, build:<path> under $BUILD, or src:<path> under the tree. A source
-#         is a path under the tree, build:<path> under $BUILD, submodule:<name> or tool:<name>.
-# DEPENDENCIES: framework-stage-list.txt, submodule-sync.py --key, md5, stat, freebsd-version.
+#         is a path under the tree, build:<path> under $BUILD, submodule:<name> or tool:<name>. A row of
+#         resources:<framework> alone stands for every resource that framework lists.
+# DEPENDENCIES: framework-stage-list.txt, submodule-sync.py --key, framework-resources.py --list (rows of resources),
+#               md5, stat, freebsd-version.
 # PUBLIC_API: framework-rebuild-guard.sh [--rebuild [image]|--check|--key|--nm <binary> <expected-kct>]
 #             framework-rebuild-guard.sh --inputs <image> | --record <image> <inputs>
 #   --rebuild  run the command of every stale row once and record md5 + sources of each image; with <image>, only
@@ -74,7 +76,7 @@ record() {
 KEYS=
 load_keys() {
 	_names=$(awk -F'|' -v only="$ONLY" '/^[[:space:]]*#/ || NF < 3 { next }
-		only != "" && !index(" " $1 " ", " " only " ") { next }
+		only != "" && !index(" " $1 " ", " " only " ") && $1 !~ /^resources:/ { next }
 		{ n = split($2, s, " ")
 		  for (i = 1; i <= n; i++) if (sub(/^submodule:/, "", s[i]) && !seen[s[i]]++) print s[i] }' "$LIST")
 	[ -n "$_names" ] || return 0
@@ -174,7 +176,7 @@ report_changed() {
 		_names=$(printf '%s\n' "$_now" | awk 'NR == FNR { was[$1] = $2; next }
 			{ if (was[$1] != $2) print $1; delete was[$1] }
 			END { for (name in was) print name }' "$_was" - | paste -s -d , -)
-		echo "FRAMEWORK-CHK changed framework=$(basename "$rel") sources=${_names:-order-of-patches}"
+		echo "FRAMEWORK-CHK changed framework=$(label "$rel") sources=${_names:-order-of-patches}"
 		return 0
 	done
 }
@@ -192,6 +194,19 @@ image_state() {
 }
 # END_IMAGE_STATE
 
+# START_RESOURCE_ROW
+# Contract: the images of a resources:<framework> row are the files that framework's CMakeLists.txt lists, each
+# recorded by itself. They are named by their path below Frameworks/ (two frameworks have an Info.plist), and the
+# ones which are as they should be are counted, not listed. A list that cannot be read is an error, never an empty row.
+res=
+resource_images() {
+	_list=$(python3 "$SRC/build-freebsd/framework-resources.py" --src "$SRC" --list "$1") && [ -n "$_list" ] ||
+		{ printf '%s\n' "$_list" >&2; return 1; }
+	printf '%s' "$_list" | tr '\n' ' '
+}
+label() { if [ -n "$res" ]; then printf '%s' "${1#System/Library/Frameworks/}"; else basename "$1"; fi; }
+# END_RESOURCE_ROW
+
 # START_REBUILD_ROW
 # Contract: run $cmd once when any image of the row is stale, then record every image it installed.
 rebuild_row() {
@@ -199,9 +214,10 @@ rebuild_row() {
 	report_changed "$images" "$srcs" "$sh"
 	why=""
 	for rel in $images; do
-		_w=$(image_state "$rel" "$sh"); [ -z "$_w" ] || why="$why${why:+,}$(basename "$rel"):$_w"
+		_w=$(image_state "$rel" "$sh"); [ -z "$_w" ] || why="$why${why:+,}$(label "$rel"):$_w"
 	done
 	if [ -z "$why" ]; then
+		if [ -n "$res" ]; then set -- $images; echo "FRAMEWORK-REBUILD keep resources=$res files=$#"; return 0; fi
 		for rel in $images; do echo "FRAMEWORK-REBUILD keep fw=$(basename "$rel") installed=$(m "$(image_path "$rel")")"; done
 		return 0
 	fi
@@ -214,11 +230,12 @@ rebuild_row() {
 	fi
 	for rel in $images; do
 		_nb=$(m "$(image_path "$rel")")
-		[ "$_nb" != none ] || { echo "STAGECHK FAIL framework=$(basename "$rel") the command did not install it"; return 1; }
-		record "$rel" "$_nb" "$sh" || { echo "STAGECHK FAIL framework=$(basename "$rel") record=FAIL"; return 1; }
-		log "REBUILD OK fw=$(basename "$rel") md5_after=$_nb src_hash=$sh"
-		echo "FRAMEWORK-REBUILD rebuilt fw=$(basename "$rel") md5_after=$_nb"
+		[ "$_nb" != none ] || { echo "STAGECHK FAIL framework=$(label "$rel") the command did not install it"; return 1; }
+		record "$rel" "$_nb" "$sh" || { echo "STAGECHK FAIL framework=$(label "$rel") record=FAIL"; return 1; }
+		log "REBUILD OK fw=$(label "$rel") md5_after=$_nb src_hash=$sh"
+		[ -n "$res" ] || echo "FRAMEWORK-REBUILD rebuilt fw=$(basename "$rel") md5_after=$_nb"
 	done
+	if [ -n "$res" ]; then set -- $images; echo "FRAMEWORK-REBUILD rebuilt resources=$res files=$#"; fi
 }
 # END_REBUILD_ROW
 
@@ -228,6 +245,11 @@ listed=
 while IFS='|' read -r images srcs cmd; do
 	images=$(printf '%s' "$images" | trim)
 	case "$images" in ''|'#'*) continue;; esac
+	res=
+	case "$images" in resources:*)
+		res=${images#resources:}
+		images=$(resource_images "$res") || { echo "STAGECHK FAIL framework=$res resources=no-list"; rc=1; continue; } ;;
+	esac
 	if [ "$mode" = --inputs ]; then case " $images " in *" ${2:-} "*) ;; *) continue ;; esac; fi
 	if [ -n "$ONLY" ]; then case " $images " in *" $ONLY "*) listed=1 ;; *) continue ;; esac; fi
 	srcs=$(printf '%s' "$srcs" | trim); cmd=$(printf '%s' "$cmd" | trim)
@@ -238,19 +260,27 @@ while IFS='|' read -r images srcs cmd; do
 	--inputs) save_parts "$srcs" "$sh"; printf '%s\n' "$sh"; exit 0 ;;
 	--rebuild) rebuild_row || rc=1 ;;
 	--check)
+		_good=0
 		for rel in $images; do
 			why=$(image_state "$rel" "$sh")
 			if [ -n "$why" ]; then
-				echo "STAGECHK FAIL framework=$(basename "$rel") installed=$(m "$(image_path "$rel")") reason=$why"; rc=1
+				echo "STAGECHK FAIL framework=$(label "$rel") installed=$(m "$(image_path "$rel")") reason=$why"; rc=1
+			elif [ -n "$res" ]; then
+				_good=$((_good + 1))
 			else
 				echo "FRAMEWORK-CHK ok framework=$(basename "$rel") installed=$(m "$(image_path "$rel")")"
 			fi
 		done
+		[ -z "$res" ] || echo "FRAMEWORK-CHK resources=$res ok=$_good"
 		report_changed "$images" "$srcs" "$sh" ;;
 	--key)
+		_good=0 _all=0
 		for rel in $images; do
-			_ri=$(recorded "$rel" 2); printf 'fw=%s:%s==%s ' "$(basename "$rel")" "$(m "$(image_path "$rel")")" "${_ri:-none}"
-		done ;;
+			_ri=$(recorded "$rel" 2)
+			if [ -z "$res" ]; then printf 'fw=%s:%s==%s ' "$(basename "$rel")" "$(m "$(image_path "$rel")")" "${_ri:-none}"; continue; fi
+			_all=$((_all + 1)); [ "$(m "$(image_path "$rel")")" != "${_ri:-none}" ] || _good=$((_good + 1))
+		done
+		[ -z "$res" ] || printf 'resources=%s:%s/%s ' "$res" "$_good" "$_all" ;;
 	*) echo "FRAMEWORK-GUARD FAIL unknown mode $mode"; exit 1 ;;
 	esac
 done <<EOT

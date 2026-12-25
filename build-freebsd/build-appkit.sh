@@ -4,7 +4,7 @@
 # build-gui.sh is the only other script that builds AppKit, but it wipes its whole build dir and rebuilds Onyx2D,
 # CoreGraphics, the stub frameworks and ImageIO first. This script does none of that: it compiles the AppKit sources
 # with the same flags, links against the dylibs that are in $DARLING_OVERLAY right now (no staged copy of the overlay),
-# and installs exactly one file: AppKit.framework/Versions/C/AppKit. The compile step is
+# and installs AppKit.framework/Versions/C/AppKit and the resources beside it (framework-resources.py). The compile step is
 # gui-compile.sh for both; AK_FLAGS and the link line are copies, build-appkit-sync-test.sh fails if they drift apart.
 #
 # Sources: src/external/cocotron as submodule-sync.py leaves it (recorded commit + patches/series).
@@ -140,4 +140,6 @@ if [ "${BUILT_MD5}" != "${STAGED_MD5}" ]; then
 	echo "FATAL: staged AppKit md5 differs from the built one." >&2
 	exit 1
 fi
+# the key bindings, images and nibs AppKit's CMakeLists.txt lists
+python3 "${SRC}/build-freebsd/framework-resources.py" --install --src "${SRC}" --overlay "${OVERLAY}" AppKit
 echo "BUILD-APPKIT done md5=${STAGED_MD5}"

@@ -521,6 +521,8 @@ ld64.lld ${LD_FLAGS} ${FW_VERSION_FLAGS} -dylib \
 mkdir -p "${OVERLAY}/System/Library/Frameworks/AppKit.framework/Versions/C"
 cp "${STAGED_OVERLAY}/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit" \
 	"${OVERLAY}/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"
+# the key bindings, images and nibs AppKit's CMakeLists.txt lists
+python3 "${SRC}/build-freebsd/framework-resources.py" --install --src "${SRC}" --overlay "${OVERLAY}" AppKit
 
 # Contract: a changed cocotron gitlink must change the AppKit binary md5. The state lives in the
 # build root, not ${BUILD} (wiped on every run). An unchanged gitlink with an unchanged md5 is a

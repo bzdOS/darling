@@ -21,3 +21,4 @@ function-keys-probe 120
 window-decoration-probe 120
 window-drag-probe 120
 window-fullscreen-probe 120
+key-bindings-probe 120

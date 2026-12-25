@@ -63,3 +63,4 @@ function-keys-probe script window-draw-probe.sh
 window-decoration-probe script window-draw-probe.sh
 window-drag-probe script window-draw-probe.sh
 window-fullscreen-probe script window-draw-probe.sh
+key-bindings-probe script window-draw-probe.sh

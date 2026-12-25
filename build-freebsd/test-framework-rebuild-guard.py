@@ -143,6 +143,39 @@ class Guard(unittest.TestCase):
         self.put("build-freebsd/framework-stage-list.txt", ROW.replace("lib/Two", "lib/Three"))
         self.assertIn("framework=Three the command did not install it", self.guard("--rebuild", rc=1))
 
+    def test_a_resources_row_holds_every_listed_file(self):
+        """A row of resources:<framework> takes its images from the framework's CMakeLists.txt, each one checked."""
+        shutil.copy(os.path.join(HERE, "framework-resources.py"), os.path.join(self.src, "build-freebsd"))
+        appkit = "src/external/cocotron/AppKit/"
+        cmake = ('set(FRAMEWORK_VERSION "C")\nset(AppKit_resources\n Info.plist Info.plist\n en.lproj/A.nib a.nib\n)\n'
+                 "add_framework(AppKit CURRENT_VERSION RESOURCES ${AppKit_resources} VERSION ${FRAMEWORK_VERSION})\n")
+        self.put(appkit + "CMakeLists.txt", cmake)
+        self.put(appkit + "Info.plist", "plist\n")
+        self.put(appkit + "a.nib", "nib\n")
+        self.put("build-freebsd/framework-stage-list.txt", "resources:AppKit | %s | python3 build-freebsd/"
+                 'framework-resources.py --install --src "$SRC" --overlay "$OVERLAY" AppKit\n' % appkit)
+        self.assertIn("rebuilt resources=AppKit files=2", self.guard("--rebuild"))
+        self.assertIn("resources=AppKit ok=2", self.guard("--check"))
+        self.assertIn("resources=AppKit:2/2", self.guard("--key"))
+        nib = "AppKit.framework/Versions/C/Resources/en.lproj/A.nib"
+        installed = self.top + "/overlay/System/Library/Frameworks/" + nib
+        os.remove(installed)
+        out = self.guard("--check", rc=1)
+        self.assertIn("framework=%s installed=none reason=missing" % nib, out)
+        self.assertIn("resources=AppKit ok=1", out)
+        self.guard("--rebuild")
+        with open(installed, "w") as f:
+            f.write("another\n")
+        self.assertIn("reason=md5-drift", self.guard("--check", rc=1))
+        self.guard("--rebuild")
+        self.put(appkit + "a.nib", "changed\n")
+        self.assertIn("reason=source-changed", self.guard("--check", rc=1))
+        self.guard("--rebuild")
+        with open(installed) as f:
+            self.assertEqual(f.read(), "changed\n")
+        self.put(appkit + "CMakeLists.txt", "add_framework(AppKit)\n")
+        self.assertIn("framework=AppKit resources=no-list", self.guard("--check", rc=1))
+
     def test_the_tree_list_runs_the_stub_generator_when_its_inputs_change(self):
         """The tree's own row, on the throwaway tree with a stand-in for the generator's script."""
         with open(os.path.join(HERE, "framework-stage-list.txt")) as f:

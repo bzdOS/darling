@@ -592,7 +592,8 @@ python3 "$HERE/linux-syscall-coverage.py" --check --src "$SRCD/src/startup/mldr/
 # guest's Desktop, Downloads and the like lead (user-dirs-selftest), that
 # the build goes red on a failing step and builds an image again when its inputs changed (test-build-inputs.sh), that
 # the CPU time told of tasks and threads never goes back (cpu-times-check.sh), that a build leaves nothing of root's
-# in a tree of its user (tree-owner-test.sh), and that no script writes a fixed name in /tmp (fixed-tmp-names-check.sh).
+# in a tree of its user (tree-owner-test.sh), that no script writes a fixed name in /tmp (fixed-tmp-names-check.sh), and
+# that a framework installs every resource its sources ask for by name (framework-resources-check.sh).
 # One line each, <NAME> pass|FAIL; a check that could not be built is a FAIL too.
 # They share nothing (each works in its own temporary directory), so they run side by side; the lines come out in the
 # order of the list once all of them have ended, and a check that leaves no status is a FAIL.
@@ -622,6 +623,7 @@ host_checks "RPC-REPLY rpc-own-reply-check.sh" "SHARED-MEMORY shared-memory-self
 	"MEDIA-WORDS media-words-check.sh" "CSOPS-SIGNATURE csops-signature-test.sh" \
 	"QUIET-START ../tests/host/mldr-quiet-start-test.sh" \
 	"ABSTRACT-METHODS abstract-methods-check.sh" \
+	"FRAMEWORK-RESOURCES framework-resources-check.sh" \
 	"SELFTESTS selftests-run.sh"
 # END_SERVER_HOST_CHECKS
 # START_GUEST_COPY_CHECK

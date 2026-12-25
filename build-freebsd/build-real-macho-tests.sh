@@ -195,6 +195,7 @@ ld64.lld ${LD_FLAGS} -dylib \
 mkdir -p "${OVERLAY}/System/Library/Frameworks/Foundation.framework/Versions/C"
 cp "${STAGED_OVERLAY}/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation" \
 	"${OVERLAY}/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"
+python3 "${SRC}/build-freebsd/framework-resources.py" --install --src "${SRC}" --overlay "${OVERLAY}" Foundation
 
 clang ${CLANG_FLAGS} -fblocks -fconstant-cfstrings -fobjc-runtime=macosx-10.12 -DDARLING \
 	-F"${SDK_FLAT}/Frameworks" -I"${FOUND}/include" -x objective-c -O1 -w \
