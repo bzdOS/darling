@@ -1,0 +1,22 @@
+--- a/AppKit/NSEvent.subproj/NSEvent.m
++++ b/AppKit/NSEvent.subproj/NSEvent.m
+@@ -28,6 +28,7 @@
+ #import <AppKit/NSWindow.h>
+ #import <Foundation/NSDate.h>
+ #import <Foundation/NSException.h>
++#import <Foundation/NSProcessInfo.h>
+ #import <Foundation/NSRaise.h>
+ 
+ @interface _NSEventMonitor : NSObject {
+@@ -69,7 +70,10 @@
+                        window: (NSWindow *) window
+ {
+     _type = type;
+-    _timestamp = [NSDate timeIntervalSinceReferenceDate];
++    /* START_EVENT_TIMESTAMP */
++    // seconds since the startup, as on macOS: programs set it against -[NSProcessInfo systemUptime]
++    _timestamp = [[NSProcessInfo processInfo] systemUptime];
++    /* END_EVENT_TIMESTAMP */
+     _locationInWindow = location;
+     _modifierFlags = modifierFlags;
+     _windowNumber = [window windowNumber];
