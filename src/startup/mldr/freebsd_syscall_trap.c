@@ -911,8 +911,8 @@ mldr_spill_give_back(struct mldr_sigstk_hdr *h, uint64_t pos, uint64_t serial)
  * The guest context under a signal. It is uc itself unless mldr's own frames were
  * interrupted; then it is the frame the kernel wrote at the top of the
  * altstack when the thread came onto it. That frame is valid from the first
- * instruction, unlike anything mldr records itself: libthr restores the signal mask
- * before it calls a trap handler, and a pending signal is delivered right there.
+ * instruction, unlike anything mldr records itself: a pending signal can be delivered
+ * before the first instruction of a trap handler.
  */
 static ucontext_t *
 mldr_guest_ucontext(const struct mldr_sigstk_hdr *h, ucontext_t *uc)
@@ -8466,16 +8466,21 @@ setup_macos_syscall_trap(void)
         }
     }
 
+    /* START_TRAP_HANDLERS_NATIVE
+     * The two trap handlers are registered with the kernel itself: libthr's sigaction() runs its own handler first,
+     * which sets the mask with a system call, one more for every system call of the guest. It never defers a trap,
+     * and no thread of mldr is cancelled through it. */
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = sigsys_handler;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
 
-    if (sigaction(SIGSYS, &sa, NULL) < 0) {
+    long r = freebsd_raw_syscall(SYS_sigaction, SIGSYS, (long)&sa, 0, 0, 0, 0);
+    if (r < 0) {
         fprintf(stderr,
             "[darling-mldr] FATAL: sigaction(SIGSYS) failed: %s\n",
-            strerror(errno));
+            strerror((int)-r));
     } else if (mldr_trap_log_enabled) {
         fprintf(stderr,
             "[darling-mldr] macOS BSD syscall trap installed (SIGSYS/"
@@ -8497,11 +8502,13 @@ setup_macos_syscall_trap(void)
     sa_ill.sa_sigaction = sigill_handler;
     sigemptyset(&sa_ill.sa_mask);
     sa_ill.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
-    if (sigaction(SIGILL, &sa_ill, NULL) < 0) {
+    r = freebsd_raw_syscall(SYS_sigaction, SIGILL, (long)&sa_ill, 0, 0, 0, 0);
+    if (r < 0) {
         fprintf(stderr,
             "[darling-mldr] FATAL: sigaction(SIGILL) failed: %s\n",
-            strerror(errno));
+            strerror((int)-r));
     }
+    /* END_TRAP_HANDLERS_NATIVE */
 
     /* Control #76: SIGTRAP for the 0xCC planted at the Chrome framework
      * stub 0x64d020 entry (file patch, reported + resumed per hit). */
