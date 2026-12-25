@@ -1,0 +1,19 @@
+diff --git a/darling-resolver/resolver.c b/darling-resolver/resolver.c
+index 27120a6..4cbd027 100644
+--- a/darling-resolver/resolver.c
++++ b/darling-resolver/resolver.c
+@@ -594,9 +594,12 @@ dr_addrinfo(si_mod_t *si, const void *node, const void *serv, uint32_t family, u
+ 			long long limit = -1;
+ 
+ 			i = 0;
+-			if (family == AF_UNSPEC && dr_open(&q4, &msg) && dr_next(&msg, &i, ns_t_a, 4, &rr))
++			if (family == AF_UNSPEC && ((dr_open(&q4, &msg) && dr_next(&msg, &i, ns_t_a, 4, &rr)) ||
++				q4.herr == HOST_NOT_FOUND))
+ 			{
+-				// the time A took has passed once already, so this ends at twice that time plus the extra
++				// the time A took has passed once already, so this ends at twice that time plus the extra.
++				// NXDOMAIN from A says the name does not exist for any type (RFC 2308, RFC 8020); NO_DATA
++				// and TRY_AGAIN keep the whole wait so a late IPv6 address is not lost.
+ 				limit = (long long)((dr_clock_ns() - start) / 1000000ULL) + DR_AAAA_EXTRA_MS;
+ 			}
+ 			if (dr_side_wait(side, limit))

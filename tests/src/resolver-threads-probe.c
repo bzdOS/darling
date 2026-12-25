@@ -215,7 +215,7 @@ static int answer(const unsigned char *q, int qlen, unsigned char *r, int tcp)
 	num = atoi(p);
 	if (strncmp(name, "silent", 6) == 0)
 		return -1;
-	if (strncmp(name, "slow", 4) == 0)
+	if (strncmp(name, "slow", 4) == 0 && strcmp(name, "slow6.test") != 0)
 		sleep(1);
 
 	if (ends(name, ".v4.test")) {
@@ -243,6 +243,17 @@ static int answer(const unsigned char *q, int qlen, unsigned char *r, int tcp)
 		if (type == 28) { n += put_rr(r + n, "End.Chain.test", 28, a16, 16); an++; }
 	} else if (strcmp(name, "tryagain.test") == 0) {
 		rcode = 2;	/* SERVFAIL */
+	} else if (strcmp(name, "nx6.test") == 0) {
+		if (type == 28)
+			return -1;
+		rcode = 3;	/* NXDOMAIN for A, no reply for AAAA */
+	} else if (strcmp(name, "slow6.test") == 0) {
+		addr6(a16, 6);
+		if (type == 28) {
+			usleep(2500000);	/* AAAA 2.5 s after A answered NOERROR without addresses */
+			n += put_rr(r + n, name, 28, a16, 16);
+			an++;
+		}
 	} else if (strcmp(name, "sixfail.test") == 0) {
 		rcode = type == 28 ? 2 : 3;	/* SERVFAIL for AAAA, NXDOMAIN for A */
 	} else if (strcmp(name, "only6.test") == 0) {
@@ -697,6 +708,29 @@ static void check_families(void)
 		fail("AAAA without a reply: the IPv4 address waited for the whole time limit");
 	if (open_fds() != before)
 		fail("AAAA without a reply: the query left behind kept a descriptor");
+
+	/* A answered NXDOMAIN while AAAA is silent: this must not wait out the whole AAAA limit (6 s here) */
+	t0 = now();
+	rc = lookup("nx6.test", "80", AF_UNSPEC, AI_CANONNAME, &res);
+	took = now() - t0;
+	if (res)
+		freeaddrinfo(res);
+	printf(NAME " A failed, AAAA silent: rc=%d in %.2fs\n", rc, took);
+	if (rc != EAI_NONAME || took > 4)
+		fail("A failed, AAAA silent: waited for the whole time limit");
+
+	/* A answered NOERROR without addresses while AAAA came later: the IPv6 address must survive */
+	t0 = now();
+	rc = lookup("slow6.test", "80", AF_UNSPEC, AI_CANONNAME, &res);
+	took = now() - t0;
+	for (n = 0, a = res; a; a = a->ai_next)
+		if (a->ai_family == AF_INET6)
+			n++;
+	if (res)
+		freeaddrinfo(res);
+	printf(NAME " A no data, AAAA after 2.5 s: rc=%d v6=%d in %.2fs\n", rc, n, took);
+	if (rc != 0 || n != 1 || took > 4)
+		fail("A no data, AAAA after 2.5 s: the IPv6 address was lost");
 }
 
 static int reverse(const struct sockaddr *sa, socklen_t len, const char *want)

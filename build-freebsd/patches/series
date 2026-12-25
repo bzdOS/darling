@@ -1242,3 +1242,7 @@ cocotron cocotron-layer-stack-pairing.patch
 cocotron cocotron-wayland-window-memory.patch
 # foundation-notification-center.patch: NSNotificationCenter holds a weak reference to its observer, cleans dead records, treats nil name/object as "any" on removal, removes block tokens by identity, and filters nil-object notifications; checked by notification-center-probe.
 foundation foundation-notification-center.patch
+# libinfo-resolver-aaaa-limit.patch: after an IPv4 address or NXDOMAIN from A, a silent AAAA query no longer
+# holds the caller for the whole time limit; NO_DATA and TRY_AGAIN keep the whole wait so a late IPv6 address
+# is not lost. Checked by resolver-threads-probe (half.test, nx6.test and slow6.test).
+Libinfo libinfo-resolver-aaaa-limit.patch
