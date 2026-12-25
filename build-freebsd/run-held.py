@@ -8,6 +8,7 @@
 # PUBLIC_API: run-held.py COMMAND [ARG...]  runs it with RUN_HELD_BY=<holder pid> and answers its status (128+n: signal n).
 #             TERM, INT or HUP to the holder is passed to the command as TERM; RUN_HELD_GRACE (10) seconds later, or
 #             when the command has ended, what is left gets TERM and after as long again KILL.
+#             RUN_HELD_LEFT=FILE  gets a line left=PID:NAME for every process ended that way: the caller judges them.
 #             run-held.py --kill PID  SIGKILL to PID and everything under it; returns once they have ended.
 # END_AI_HEADER
 import ctypes
@@ -88,6 +89,18 @@ def say(text):
         pass  # the reader of the pipe is gone; the processes still have to end
 
 
+def record(left):
+    """What is ended here is gone from every later listing of processes; the file named by the caller still tells it."""
+    path = os.environ.get('RUN_HELD_LEFT')
+    if not path:
+        return
+    try:
+        with open(path, 'a', encoding='utf-8') as notes:
+            notes.writelines('left=%d:%s\n' % item for item in sorted(left.items()))
+    except OSError as error:
+        say('FAIL the record of what was left: %s' % error)
+
+
 # START_HOLD
 def hold(argv):
     libc = ctypes.CDLL(None, use_errno=True)
@@ -103,7 +116,9 @@ def hold(argv):
         # one which the caller ignores stays ignored, in the command too
         if signal.getsignal(sig) != signal.SIG_IGN:
             signal.signal(sig, lambda number, _: stops.append(number))
-    command = subprocess.Popen(argv, close_fds=False, env=dict(os.environ, RUN_HELD_BY=str(os.getpid())))
+    environment = dict(os.environ, RUN_HELD_BY=str(os.getpid()))
+    environment.pop('RUN_HELD_LEFT', None)  # the record of this holder, not of one inside the command
+    command = subprocess.Popen(argv, close_fds=False, env=environment)
     status = None
 
     def wait(done, seconds):
@@ -136,6 +151,7 @@ def hold(argv):
     left = under(os.getpid())
     if left:
         say('ending %d left behind: %s' % (len(left), ' '.join('%d:%s' % item for item in sorted(left.items()))))
+        record(left)
         send(left, signal.SIGTERM)
         send(left, signal.SIGCONT)
         wait(empty, GRACE)

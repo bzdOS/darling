@@ -212,11 +212,12 @@ if [ -z "$DARLING_LOCK_HELD" ]; then
 	exit $rc
 fi
 # On every exit: count darlingservers of our prefixes (this launcher's unique /tmp/darling-run.* or the
-# old fixed one); print LEFTOVER dservers=<n> last and exit 1 if n>0.
+# old fixed one) and those which the holder of the batch had to end; print LEFTOVER dservers=<n> last and exit 1 if n>0.
 leftover_report() {
 	_rc=$?
 	type cores_prune >/dev/null 2>&1 && cores_prune
 	LEFT=$(ps -axww -o pid,command | awk '$2 ~ /(^|\/)darlingserver$/ && ($3 ~ /^\/tmp\/darling-run\./ || $3 == "/tmp/darling-dynamic-smoke-fresh") {n++} END{print n+0}')
+	[ ! -f "${SERIES_ABORT_FILE:-}" ] || LEFT=$((LEFT + $(grep -c '^left=[0-9]*:darlingserver$' "$SERIES_ABORT_FILE")))
 	echo "LEFTOVER dservers=$LEFT"
 	[ "$LEFT" -eq 0 ] || _rc=1
 	# START_FAIL_REASON
@@ -342,7 +343,8 @@ SERIES_ABORT_TOKEN="$$-$(date +%s)-${SERIES_ABORT_FILE##*.}"
 if [ -n "$SERIES_ABORT_FILE" ]; then
 	printf 'token=%s\n' "$SERIES_ABORT_TOKEN" > "$SERIES_ABORT_FILE" || SERIES_ABORT_FILE=
 fi
-export SERIES_ABORT_FILE SERIES_ABORT_TOKEN
+RUN_HELD_LEFT=$SERIES_ABORT_FILE
+export SERIES_ABORT_FILE SERIES_ABORT_TOKEN RUN_HELD_LEFT
 # END_ABORT_FILE
 SERIES_WRAPPER_OUT="$DARLING_BUILD_DIR/chrome-sr-$P.out"
 SERIES_WRAPPER_STATUS="$DARLING_BUILD_DIR/chrome-sr-$P.status"
