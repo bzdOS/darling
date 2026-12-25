@@ -1061,3 +1061,5 @@ xnu xnu-file-calls-true.patch
 # cocotron-wayland-connection-lost.patch: an application that loses the compositor says why and ends, instead of waiting for
 # events that cannot come
 cocotron cocotron-wayland-connection-lost.patch
+# xnu-emulation-cancel-points.patch: waitid, fsync and fdatasync end at pthread_cancel, waitid$NOCANCEL does not
+xnu xnu-emulation-cancel-points.patch

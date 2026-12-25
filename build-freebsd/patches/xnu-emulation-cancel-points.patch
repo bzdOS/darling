@@ -1,0 +1,72 @@
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/process/waitid.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/process/waitid.h
+@@ -90,5 +90,6 @@
+ #define linux_si_band		_sifields._sigpoll.si_band
+ 
+ long sys_waitid(int idtype, int id, siginfo_t* si, int options);
++long sys_waitid_nocancel(int idtype, int id, siginfo_t* si, int options);
+ 
+ #endif // LINUX_WAITID_H
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/waitid.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/waitid.c
+@@ -7,6 +7,7 @@
+ #include <darling/emulation/conversion/process/wait4.h>
+ #include <darling/emulation/conversion/signal/duct_signals.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/process/wait4.h>
++#include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ 
+ static void siginfo_linux_to_bsd(const linux_siginfo_t* linux_si, siginfo_t* si);
+@@ -14,6 +15,12 @@
+ extern void* memset(void* dest, int v, __SIZE_TYPE__ len);
+ 
+ long sys_waitid(int idtype, int id, siginfo_t* si, int options)
++{
++	CANCELATION_POINT();
++	return sys_waitid_nocancel(idtype, id, si, options);
++}
++
++long sys_waitid_nocancel(int idtype, int id, siginfo_t* si, int options)
+ {
+ 	int ret, linux_options;
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fsync.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fsync.c
+@@ -3,9 +3,11 @@
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++#include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+ 
+ long sys_fsync(int fd)
+ {
++	CANCELATION_POINT();
+ 	return sys_fsync_nocancel(fd);
+ }
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
+@@ -455,6 +455,7 @@
+ 	[413] = sys_sendto_nocancel,
+ 	[414] = sys_pread_nocancel,
+ 	[415] = sys_pwrite_nocancel,
++	[416] = sys_waitid_nocancel,
+ 	[417] = sys_poll_nocancel,
+ 	[420] = sys_sem_wait_nocancel,
+ 	[422] = sys_sigwait_nocancel,
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fdatasync.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fdatasync.c
+@@ -3,11 +3,13 @@
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++#include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+ 
+ long sys_fdatasync(int fd)
+ {
+ 	int ret;
+ 
++	CANCELATION_POINT();
+ 	ret = LINUX_SYSCALL1(__NR_fdatasync, fd);
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);
