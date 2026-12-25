@@ -1185,6 +1185,8 @@ darlingserver darlingserver-async-runners.patch
 # cocotron-appkit-toolbar-let-go.patch: a freed toolbar is forgotten by its items and its delegate subscriptions, and items
 # set as a whole move the row of the window. Checked by toolbar-view-probe.
 cocotron cocotron-appkit-toolbar-let-go.patch
+# foundation-user-activity.patch: NSUserActivity keeps what it is given instead of forwarding every message. Checked by absent-services-probe.
+foundation foundation-user-activity.patch
 # xnu-dserver-rpc-call-without-traps.patch: the ids and the signal hold of a server call come from the loader, no trap.
 # Checked by server-call-signals-probe.
 xnu xnu-dserver-rpc-call-without-traps.patch

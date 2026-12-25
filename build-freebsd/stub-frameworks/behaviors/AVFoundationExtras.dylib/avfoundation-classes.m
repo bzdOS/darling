@@ -19,6 +19,11 @@
 extern void dispatch_async(void *queue, void (^block)(void));
 extern void *dispatch_get_global_queue(long identifier, unsigned long flags);
 #include "../../root-class-methods.h"
+extern Class objc_getClass(const char *name);
+extern SEL sel_registerName(const char *name);
+extern id objc_msgSend(id self, SEL cmd, ...);
+extern id class_createInstance(Class cls, unsigned long extraBytes);
+extern id objc_autorelease(id obj);
 /* START_AVFOUNDATIONEXTRAS_DYLIB_AVCAPTUREDEVICE */
 @interface AVCaptureDevice : NSObject
 @end
@@ -40,6 +45,16 @@ STUB_NSOBJECT_ALLOC_NIL
 
 @implementation AVCaptureDeviceDiscoverySession
 STUB_NSOBJECT_ALLOC_NIL
+/* no capture device: a query is answered with a session whose device list is empty, in both images alike */
++ (id)discoverySessionWithDeviceTypes:(id)deviceTypes mediaType:(id)mediaType position:(long)position
+{
+    (void)deviceTypes; (void)mediaType; (void)position;
+    return objc_autorelease(class_createInstance((Class)self, 0));
+}
+- (id)devices
+{
+    return ((id (*)(Class, SEL))objc_msgSend)(objc_getClass("NSArray"), sel_registerName("array"));
+}
 @end
 /* END_AVFOUNDATIONEXTRAS_DYLIB_AVCAPTUREDEVICEDISCOVERYSESSION */
 /* START_AVFOUNDATIONEXTRAS_DYLIB_AVCAPTUREDEVICEINPUT */

@@ -1,0 +1,108 @@
+--- a/src/NSUserActivity.m
++++ b/src/NSUserActivity.m
+@@ -18,19 +18,66 @@
+ */
+ 
+ #import <Foundation/NSUserActivity.h>
+-#import <Foundation/NSMethodSignature.h>
+-#import <Foundation/NSInvocation.h>
++#import <Foundation/NSDictionary.h>
++#import <Foundation/NSSet.h>
++#import <Foundation/NSString.h>
++#import <Foundation/NSURL.h>
+ 
++/* START_NSUSERACTIVITY_STORE */
++/* Contract: there is no Handoff service, so an activity is a store of what its owner gives it; becoming current,
++ * resigning and invalidating reach no other device. */
+ @implementation NSUserActivity
+ 
+-- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
++- (instancetype)init
+ {
+-    return [NSMethodSignature signatureWithObjCTypes: "v@:"];
++    return [self initWithActivityType: nil];
+ }
+ 
+-- (void)forwardInvocation:(NSInvocation *)anInvocation
++- (instancetype)initWithActivityType: (NSString *)activityType
++{
++    self = [super init];
++    if (self)
++    {
++        _activityType = [activityType copy];
++        _eligibleForHandoff = YES; /* the only eligibility that is on by default */
++    }
++    return self;
++}
++
++- (void)dealloc
++{
++    [_activityType release];
++    [_title release];
++    [_userInfo release];
++    [_requiredUserInfoKeys release];
++    [_webpageURL release];
++    [_referrerURL release];
++    [_expirationDate release];
++    [_keywords release];
++    [_persistentIdentifier release];
++    [_targetContentIdentifier release];
++    [super dealloc];
++}
++
++- (void)addUserInfoEntriesFromDictionary: (NSDictionary *)otherDictionary
++{
++    NSMutableDictionary *merged = [NSMutableDictionary dictionary];
++    [merged addEntriesFromDictionary: self.userInfo];
++    [merged addEntriesFromDictionary: otherDictionary];
++    self.userInfo = merged;
++}
++
++- (void)becomeCurrent
++{
++}
++
++- (void)resignCurrent
++{
++}
++
++- (void)invalidate
+ {
+-    NSLog(@"Stub called: %@ in %@", NSStringFromSelector([anInvocation selector]), [self class]);
+ }
+ 
+ @end
++/* END_NSUSERACTIVITY_STORE */
+--- a/include/Foundation/NSUserActivity.h
++++ b/include/Foundation/NSUserActivity.h
+@@ -20,4 +20,30 @@
+ #import <Foundation/Foundation.h>
+ 
+ @interface NSUserActivity : NSObject
++
++- (instancetype)initWithActivityType:(NSString *)activityType;
++
++@property (readonly, copy) NSString *activityType;
++@property (copy) NSString *title;
++@property (copy) NSDictionary *userInfo;
++@property (copy) NSSet *requiredUserInfoKeys;
++@property (copy) NSURL *webpageURL;
++@property BOOL needsSave;
++@property (getter=isEligibleForHandoff) BOOL eligibleForHandoff;
++@property (getter=isEligibleForSearch) BOOL eligibleForSearch;
++@property (getter=isEligibleForPublicIndexing) BOOL eligibleForPublicIndexing;
++@property (getter=isEligibleForPrediction) BOOL eligibleForPrediction;
++@property (assign) id delegate; /* never messaged */
++@property (copy) NSURL *referrerURL;
++@property (copy) NSDate *expirationDate;
++@property (copy) NSSet *keywords;
++@property (copy) NSString *persistentIdentifier;
++@property (copy) NSString *targetContentIdentifier;
++@property BOOL supportsContinuationStreams;
++
++- (void)addUserInfoEntriesFromDictionary:(NSDictionary *)otherDictionary;
++- (void)becomeCurrent;
++- (void)resignCurrent;
++- (void)invalidate;
++
+ @end

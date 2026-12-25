@@ -9,6 +9,7 @@
  *   -[NSApplication isFullKeyboardAccessEnabled] = NO (on the class, so the Chrome subclass inherits it)
  *   +[NSImage imageWithSystemSymbolName:accessibilityDescription:] = nil (no SF Symbols)
  *   +[NSAccessibilityRemoteUIElement remoteTokenForLocalUIElement:] = empty NSData (skipped when AppKit has no such class)
+ *   +[NSAccessibilityRemoteUIElement setRemoteUIApp:] accepted: there is no remote UI service to switch on
  */
 /* START_APPKIT_WINDOW_FILL */
 #include "../objc-proto.h"
@@ -66,6 +67,8 @@ static id ax_remote_token(id self, SEL cmd, id elem)
     return MSG(id, id, SEL)(objc_getClass("NSData"), sel_registerName("data"));
 }
 
+static void ax_set_remote_ui_app(id self, SEL cmd, signed char app) { (void)self; (void)cmd; (void)app; }
+
 static int done;
 
 static void try_add(void)
@@ -85,8 +88,10 @@ static void try_add(void)
     class_addMethod(object_getClass((id)ev), sel_registerName("pressedMouseButtons"), (IMP)ev_pressed_buttons, "Q16@0:8");
     class_addMethod(app, sel_registerName("isFullKeyboardAccessEnabled"), (IMP)app_full_keyboard, "c16@0:8");
     class_addMethod(object_getClass((id)img), sel_registerName("imageWithSystemSymbolName:accessibilityDescription:"), (IMP)img_symbol, "@32@0:8@16@24");
-    if (ax)
+    if (ax) {
         class_addMethod(object_getClass((id)ax), sel_registerName("remoteTokenForLocalUIElement:"), (IMP)ax_remote_token, "@24@0:8@16");
+        class_addMethod(object_getClass((id)ax), sel_registerName("setRemoteUIApp:"), (IMP)ax_set_remote_ui_app, "v20@0:8c16");
+    }
     /* START_APPKIT_EXTRA_METHOD_WIRING */
     class_addMethod(view, sel_registerName("allowedTouchTypes"), (IMP)view_touch_types, "Q16@0:8");
     class_addMethod(view, sel_registerName("setAllowedTouchTypes:"), (IMP)view_set_touch_types, "v24@0:8Q16");
