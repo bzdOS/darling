@@ -5,13 +5,22 @@
 # 1. llvm-nm, llvm-otool and llvm-objdump failing on an image end the run, the file is named;
 # 2. a framework built from its sources that is not in the overlay ends the run, the file is named: for the
 #    injected image and for a wrapper that re-exports it;
-# 3. with every input readable the same runs pass.
+# 3. with every input readable the same runs pass;
+# 4. with one job and with six, finishing in another order, the output, the installed images and the work files are
+#    the same, and an image sees what an earlier one of the list installed;
+# 5. a failed link or compile of one job of several ends the run, the file is named, and nothing behind it in the list
+#    is installed; of two failures the one that comes first in the list is reported;
+# 6. no llvm tool reads a file twice in a run that installs nothing;
+# 7. the runner of the tools (stub_data_rules.run_tool) answers what subprocess.run answers.
 # Prints REBUILD-STUB-DATA-TEST pass|fail; exit 0 only on the green path.
 set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"
 D="$(cd "${1:-$HERE}" && pwd)"
 T=$(mktemp -d)
 trap 'rm -rf "${T}"' EXIT INT TERM
+# a small pool: the fakes do nothing worth sharing out, and the host is shared (--jobs of a case overrides)
+JOBS=4
+export JOBS
 bad=0
 fail() { echo "rebuild-stub-data-test: $1" >&2; bad=1; }
 
@@ -72,5 +81,184 @@ rm "$OV/$REAL"
 refused "framework missing, injected image" "$OV/$REAL is not in the overlay" "$INJECTED"
 refused "framework missing, wrapper" "$OV/$REAL is not in the overlay" "$WRAPPER"
 out=$(gen "$PLAIN") || fail "an image that leaves no name to the framework needs it: $out"
+
+# START_JOBS_CASES
+# Fakes that keep a little state: an image is a text of "ID name", "DEP command name" and "SYM segment section name"
+# lines; the compiler copies its source and the linker writes the image its command line and objects describe.
+mkdir -p "$T/jbin"
+# the fakes are shell builtins alone where they can be: one process a call
+cat > "$T/jbin/llvm-nm" <<'EOF'
+#!/bin/sh
+for f; do :; done
+echo "nm $f" >> "$CALLS"
+case "$f" in *"${FAIL_NM:-//}"*) echo "cannot read this file" >&2; exit 1 ;; esac
+[ -f "$f" ] || exit 0
+while read -r k a b c; do
+	[ "$k" != SYM ] || echo "0000000000000000 ($a,$b) external $c"
+done < "$f"
+EOF
+cat > "$T/jbin/llvm-otool" <<'EOF'
+#!/bin/sh
+for f; do :; done
+echo "otool $f" >> "$CALLS"
+while read -r k a b; do
+	case "$k" in
+	ID) printf 'Load command 0\n cmd LC_ID_DYLIB\n name %s (offset 24)\n current version 1.0.0\ncompatibility version 1.0.0\n' "$a" ;;
+	DEP) printf 'Load command 1\n cmd %s\n name %s (offset 24)\n' "$a" "$b" ;;
+	esac
+done < "$f"
+EOF
+cat > "$T/jbin/llvm-objdump" <<'EOF'
+#!/bin/sh
+for f; do :; done
+echo "objdump $f" >> "$CALLS"
+EOF
+cat > "$T/jbin/clang" <<'EOF'
+#!/bin/sh
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-c) src=$2; shift ;;
+	-o) out=$2; shift ;;
+	esac
+	shift
+done
+case "$src" in *"${FAIL_CC:-//}"*) echo "cannot compile $src" >&2; exit 1 ;; esac
+while IFS= read -r line; do printf '%s\n' "$line"; done < "$src" > "$out"
+EOF
+cat > "$T/jbin/ld64.lld" <<'EOF'
+#!/bin/sh
+deps= objs=
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-o) out=$2; shift 2 ;;
+	-install_name) id=$2; shift 2 ;;
+	-needed_library) deps="$deps LC_LOAD_DYLIB:${2#"$OVJ"}"; shift 2 ;;
+	-reexport_library) deps="$deps LC_REEXPORT_DYLIB:${2#"$OVJ"}"; shift 2 ;;
+	-arch | -current_version | -compatibility_version | -syslibroot | -undefined) shift 2 ;;
+	-platform_version) shift 4 ;;
+	-dylib | -bind_at_load) shift ;;
+	*) objs="$objs $1"; shift ;;
+	esac
+done
+# the earlier an image is in the list, the later its link ends
+case "$out" in *A) sleep 0.9 ;; *tdC_dylib) sleep 0.6 ;; *tdD_dylib) sleep 0.3 ;; esac
+case "$out" in *"${FAIL_LD:-//}"*) echo "cannot link $out" >&2; exit 1 ;; esac
+{
+	echo "ID $id"
+	for d in $deps; do echo "DEP ${d%%:*} ${d#*:}"; done
+	g= s=
+	for o in $objs; do
+		while read -r k a rest; do
+			case "$k" in
+			.text) g=__TEXT s=__text ;;
+			.section) g=${a%%,*}; s=${a#*,}; s=${s%%,*} ;;
+			.globl) echo "SYM $g $s $a" ;;
+			esac
+		done < "$o"
+	done
+} > "$out"
+EOF
+chmod +x "$T/jbin"/*
+
+A="$FW/TdA.framework/Versions/A/TdA"
+B=usr/lib/tdB.dylib
+LIST="$A $B usr/lib/tdC.dylib usr/lib/tdD.dylib usr/lib/tdE.dylib"
+# fresh <dir>: the overlay of the cases. A and B export _tdShared as code and B loads A; every image has a name of its own
+fresh() {
+	rm -rf "$1"
+	mkdir -p "$1/ov/usr/lib" "$1/ov/$(dirname "$A")"
+	: > "$1/ov/usr/lib/libSystem.B.dylib"
+	: > "$1/data"
+	for i in $LIST; do
+		n=$(basename "$i" .dylib)
+		printf 'ID /%s\nSYM __TEXT __text _%s\n' "$i" "$n" > "$1/ov/$i"
+		echo "_$n" >> "$1/data"
+	done
+	echo "SYM __TEXT __text _tdShared" >> "$1/ov/$A"
+	printf 'SYM __TEXT __text _tdShared\nDEP LC_LOAD_DYLIB /%s\n' "$A" >> "$1/ov/$B"
+	# E loads C: the run waits for C in the middle of the list, with D queued behind it
+	echo 'DEP LC_LOAD_DYLIB /usr/lib/tdC.dylib' >> "$1/ov/usr/lib/tdE.dylib"
+	echo _tdShared >> "$1/data"
+}
+# run <dir> <jobs> [image...]: a pass that installs; DIR/out has what it printed
+run_jobs() {
+	_d=$1 _j=$2
+	shift 2
+	PATH="$T/jbin:$PATH" OVJ="$_d/ov" CALLS="$_d/calls" \
+		FAIL_LD="${FAIL_LD:-}" FAIL_NM="${FAIL_NM:-}" FAIL_CC="${FAIL_CC:-}" \
+		python3 "$D/rebuild-stub-data.py" --overlay "$_d/ov" --work "$_d/work" --data-list "$_d/data" --jobs "$_j" "$@" \
+		> "$_d/out" 2>&1
+}
+# sums <dir>: the images and the work files of a case by name and content
+sums() { (cd "$1" && for f in $(find ov work -type f | sort); do printf '%s %s\n' "$f" "$(cksum < "$f")"; done); }
+
+# shellcheck disable=SC2086
+for j in 1 6; do
+	fresh "$T/j$j"
+	run_jobs "$T/j$j" $j --install $LIST || fail "--jobs $j: the run failed: $(cat "$T/j$j/out")"
+	sums "$T/j$j" > "$T/j$j.sums"
+	sed "s|$T/j$j|@|g" "$T/j$j/out" > "$T/j$j.out"
+done
+cmp -s "$T/j1.sums" "$T/j6.sums" || fail "one job and six write different files: $(diff "$T/j1.sums" "$T/j6.sums")"
+cmp -s "$T/j1.out" "$T/j6.out" || fail "one job and six print differently: $(diff "$T/j1.out" "$T/j6.out")"
+grep -q '^rebuild-stub-data: 5 images rebuilt$' "$T/j6.out" || fail "five images were to be rebuilt: $(cat "$T/j6.out")"
+grep -q "^rebuilt $B: 0 functions, 1 data objects, 0 ObjC classes, 1 dropped" "$T/j6.out" ||
+	fail "B does not see what A installed: $(cat "$T/j6.out")"
+
+# red <label> <what the output has to say> <images that must be installed> <images that must be untouched>
+red() {
+	for w in "$2"; do grep -qF "$w" "$T/red/out" || fail "$1: no '$w' in: $(cat "$T/red/out")"; done
+	for i in $3; do cmp -s "$T/red/ov/$i" "$T/pristine/ov/$i" && fail "$1: $i was not installed"; done
+	for i in $4; do cmp -s "$T/red/ov/$i" "$T/pristine/ov/$i" || fail "$1: $i was installed behind the failure"; done
+}
+fresh "$T/pristine"
+C=usr/lib/tdC.dylib
+BEHIND="usr/lib/tdD.dylib usr/lib/tdE.dylib"
+# shellcheck disable=SC2086
+{
+	fresh "$T/red"
+	if FAIL_LD=tdC_dylib run_jobs "$T/red" 6 --install $LIST; then fail "a failed link: the run passed"; fi
+	red "a failed link" "rebuild-stub-data: FAIL $C: not built" "$A $B" "$C $BEHIND"
+	fresh "$T/red"
+	if FAIL_LD=tdB_dylib FAIL_NM=tdD.dylib run_jobs "$T/red" 6 --install $LIST; then fail "two failures: the run passed"; fi
+	red "two failures" "rebuild-stub-data: FAIL $B: not built" "$A" "$B $C $BEHIND"
+	fresh "$T/red"
+	if FAIL_NM=tdD.dylib run_jobs "$T/red" 6 --install $LIST; then fail "a failed read: the run passed"; fi
+	red "a failed read" "llvm-nm failed on $T/red/ov/usr/lib/tdD.dylib" "$A $B $C" "$BEHIND"
+}
+
+# a behaviour source that does not compile is named
+BIMG=usr/lib/IOKitExtras.dylib
+BSRC=$(ls "$D/stub-frameworks/behaviors/${BIMG##*/}"/*.c | head -n 1)
+fresh "$T/red"
+printf 'ID /%s\n' "$BIMG" > "$T/red/ov/$BIMG"
+if FAIL_CC="$BSRC" run_jobs "$T/red" 6 --install $LIST "$BIMG"; then fail "a failed compile: the run passed"; fi
+grep -qF "rebuild-stub-data: FAIL $BSRC: not compiled" "$T/red/out" ||
+	fail "a failed compile: the source is not named: $(cat "$T/red/out")"
+
+fresh "$T/once"
+printf 'ID /%s\n' "$BIMG" > "$T/once/ov/$BIMG"
+# shellcheck disable=SC2086
+run_jobs "$T/once" 6 $LIST "$BIMG" || fail "a run that installs nothing failed: $(cat "$T/once/out")"
+[ -s "$T/once/calls" ] || fail "no llvm tool was seen to run"
+twice=$(sort "$T/once/calls" | uniq -d)
+[ -z "$twice" ] || fail "read twice in one run: $twice"
+# END_JOBS_CASES
+PYTHONPATH="$D" python3 - <<'EOF' || fail "run_tool does not answer as subprocess.run"
+import subprocess
+import stub_data_rules as R
+
+# the exit code, both streams, a death by signal, and SIGPIPE left to its default in the child
+for script in ("echo out; echo err >&2; exit 3", "kill -TERM $$", "yes | head -n 1"):
+    a = R.run_tool(["sh", "-c", script])
+    b = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
+    assert (a.returncode, a.stdout, a.stderr) == (b.returncode, b.stdout, b.stderr), (script, a, b)
+try:
+    R.run_tool(["no-such-tool-of-the-stub-pass"])
+except FileNotFoundError:
+    pass
+else:
+    raise AssertionError("a missing tool is not an error")
+EOF
 
 if [ "$bad" = 0 ]; then echo "REBUILD-STUB-DATA-TEST pass"; else echo "REBUILD-STUB-DATA-TEST fail"; exit 1; fi

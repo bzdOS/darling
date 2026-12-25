@@ -6,7 +6,26 @@ so the gate and the generators cannot disagree about a name.
 """
 import os
 import re
+import signal
+import subprocess
 import sys
+import tempfile
+
+
+
+# Contract: subprocess.run(argv, capture_output=True, text=True), started with posix_spawn. The stub tools start
+# hundreds of compilers, linkers and readers, and a fork copies the page tables of the caller: from a process which
+# holds a census of the overlay that is most of a second a call on FreeBSD.
+def run_tool(argv):
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        pid = os.posix_spawnp(argv[0], argv, os.environ, setsigdef=(signal.SIGPIPE,),
+                              file_actions=((os.POSIX_SPAWN_DUP2, out.fileno(), 1),
+                                            (os.POSIX_SPAWN_DUP2, err.fileno(), 2)))
+        code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        out.seek(0)
+        err.seek(0)
+        return subprocess.CompletedProcess(argv, code, out.read().decode(), err.read().decode())
+
 
 OBJC = re.compile(r"^_OBJC_(CLASS|METACLASS|IVAR|EHTYPE)_\$_")
 BLOCKS = re.compile(r"^_?_NSConcrete")

@@ -30,17 +30,24 @@ into the overlay besides the image itself; backup-dir defaults to ../backup next
 replaced by the rebuilt one. --work holds the build reference of every processed image, a
 copy of the image for one that is left alone.
 
+Compiles, links and llvm reads that do not depend on each other run together, one a CPU (JOBS may lower that, --jobs
+sets it). What an image gets, what is printed and what is installed is what one job at a time gives: results are taken
+in list order, and a file that an earlier image of the list still has to install is waited for before it is read.
+
 An image that a build script installs (image_owners.py) is refused, and nothing is rebuilt, unless that script
 runs the pass (--owner). A run over a stub list that holds such images leaves them alone with --skip-owned.
 
-Usage: rebuild-stub-data.py --overlay DIR --work DIR --data-list FILE [--install] [--owner | --skip-owned] IMAGE...
+Usage: rebuild-stub-data.py --overlay DIR --work DIR --data-list FILE [--install] [--owner | --skip-owned] [--jobs N]
+       IMAGE...
 """
 import argparse
+import collections
+import concurrent.futures
+import functools
 import hashlib
 import os
 import re
 import shutil
-import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -49,7 +56,7 @@ import stub_data_rules as R  # noqa: E402
 
 
 def run(*a, check=False):
-    r = subprocess.run(a, capture_output=True, text=True)
+    r = R.run_tool(a)
     if check and r.returncode:
         sys.exit("FATAL %s: %s" % (" ".join(a[:3]), r.stderr[:400]))
     return r.stdout
@@ -57,7 +64,7 @@ def run(*a, check=False):
 
 def inspect(path, *tool):
     """output of an llvm tool that reads `path`"""
-    r = subprocess.run(tool + (path,), capture_output=True, text=True)
+    r = R.run_tool(tool + (path,))
     if r.returncode:
         sys.exit("FATAL %s failed on %s: %s" % (tool[0], path, r.stderr.strip()[:400]))
     return r.stdout
@@ -127,41 +134,162 @@ REAL_FRAMEWORKS = tuple("/System/Library/Frameworks/%s.framework/Versions/A/%s" 
 BEHAVIORS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stub-frameworks", "behaviors")
 
 
-def real_exports(overlay, name, image):
+def real_exports(read, overlay, name, image):
     """names of a framework built from its sources, which `image` has to leave to it"""
     if not os.path.exists(overlay + name):
         sys.exit("FATAL %s: %s is not in the overlay" % (os.path.basename(image), overlay + name))
-    return set(exports(overlay + name))
+    return set(read(overlay + name))
 
 
-def compile_behaviors(img_name, work):
-    """compile stub-frameworks/behaviors/<img_name>/*.c; returns the object files"""
-    objs = []
-    bdir = os.path.join(BEHAVIORS, img_name)
-    if os.path.isdir(bdir):
+# START_JOBS
+def job_count(asked):
+    """--jobs, else one job a CPU; JOBS may only lower that (parallel-compile.sh takes it the same way)"""
+    if asked:
+        return max(1, asked)
+    cpus = os.cpu_count() or 1
+    env = os.environ.get("JOBS", "")
+    return max(1, min(int(env), cpus)) if env.isdigit() else cpus
+
+
+def finished(job, what):
+    """the result of a job; a failed one ends the run with its own message and then the file it was about"""
+    try:
+        return job.result()
+    except (Exception, SystemExit) as e:
+        sys.exit("%s\nrebuild-stub-data: FAIL %s" % (e, what))
+# END_JOBS
+
+
+# START_BEHAVIORS
+class Behaviors:
+    """objects of stub-frameworks/behaviors/<image>/*.{c,m}; every source is compiled once a run"""
+
+    def __init__(self, pool, work):
+        self.pool, self.work, self.jobs = pool, work, {}
+
+    def start(self, img_name):
+        if img_name in self.jobs:
+            return
+        self.jobs[img_name] = jobs = []
+        bdir = os.path.join(BEHAVIORS, img_name)
+        if not os.path.isdir(bdir):
+            return
         for fn in sorted(os.listdir(bdir)):
-            if fn.endswith(".c"):
-                bo = os.path.join(work, img_name + "." + fn + ".o")
-                run("clang", "-target", "x86_64-apple-macos10.12", "-O1", "-fno-stack-protector",
-                    "-c", os.path.join(bdir, fn), "-o", bo, check=True)
-                objs.append(bo)
-            elif fn.endswith(".m"):
-                bo = os.path.join(work, img_name + "." + fn + ".o")
-                run("clang", "-target", "x86_64-apple-macos10.12", "-O1", "-fobjc-runtime=macosx-10.12",
-                    "-c", os.path.join(bdir, fn), "-o", bo, check=True)
-                objs.append(bo)
-    return objs
+            if not fn.endswith((".c", ".m")):
+                continue
+            src = os.path.join(bdir, fn)
+            bo = os.path.join(self.work, img_name + "." + fn + ".o")
+            lang = ["-fno-stack-protector"] if fn.endswith(".c") else ["-fobjc-runtime=macosx-10.12"]
+            jobs.append((src, bo, self.pool.submit(run, "clang", "-target", "x86_64-apple-macos10.12", "-O1", *lang,
+                                                   "-c", src, "-o", bo, check=True)))
+
+    def objects(self, img_name):
+        """the object files, in source name order"""
+        self.start(img_name)
+        for src, _, job in self.jobs[img_name]:
+            finished(job, "%s: not compiled" % src)
+        return [bo for _, bo, _ in self.jobs[img_name]]
+# END_BEHAVIORS
 
 
-def behavior_names(work, skip=None):
+# START_SHARED_READS
+# Contract: each llvm tool reads a file once a run; an install forgets the file. A read that failed is not kept, so it
+# fails again, with the same message, where a run of one job at a time meets it.
+class Reads:
+    def __init__(self):
+        self.done = {}
+
+    def get(self, tool, path):
+        key = (tool, os.path.realpath(path))
+        if key not in self.done:
+            self.done[key] = tool(path)
+        return self.done[key]
+
+    def prefetch(self, pool, wanted):
+        """read the (tool, path) pairs together"""
+        jobs = {}
+        for tool, path in wanted:
+            key = (tool, os.path.realpath(path))
+            if key not in self.done and key not in jobs:
+                jobs[key] = pool.submit(tool, path)
+        for key, job in jobs.items():
+            if job.exception() is None:
+                self.done[key] = job.result()
+
+    def forget(self, path):
+        real = os.path.realpath(path)
+        for key in [k for k in self.done if k[1] == real]:
+            del self.done[key]
+# END_SHARED_READS
+
+
+# START_LIST_ORDER
+# Contract: results are taken (printed, installed) in list order, and behind a failed one nothing is installed. Whoever
+# needs a file that a queued result still writes waits for it here.
+class InOrder:
+    def __init__(self):
+        self.queue = collections.deque()
+        self.held = collections.Counter()
+
+    def add(self, holds, commit):
+        self.queue.append((holds, commit))
+        self.held.update(holds)
+
+    def step(self):
+        holds, commit = self.queue.popleft()
+        try:
+            commit()
+        except BaseException:
+            self.queue.clear()
+            raise
+        self.held.subtract(holds)
+
+    def wait(self, hold):
+        while self.held[hold] > 0 and self.queue:
+            self.step()
+
+    def drain(self):
+        while self.queue:
+            self.step()
+# END_LIST_ORDER
+
+
+def behavior_names(behaviors, read, skip=None):
     """names exported by the behaviours of the SHADOW_FROM images (except `skip`)"""
     names = set()
     if os.path.isdir(BEHAVIORS):
         for d in sorted(os.listdir(BEHAVIORS)):
             if d != skip and d in SHADOW_FROM:
-                for bo in compile_behaviors(d, work):
-                    names |= set(exports(bo))
+                for bo in behaviors.objects(d):
+                    names |= set(read(bo))
     return names
+
+
+def build(cmds):
+    for c in cmds:
+        run(*c, check=True)
+
+
+def prefetch(reads, pool, behaviors, ov, images, others):
+    """start the behaviour compiles and read what the images and their dependencies hold, before anything is written"""
+    for p in images:
+        behaviors.start(os.path.basename(p))
+    if any(os.path.basename(p) in INJECTED for p in images):
+        for d in SHADOW_FROM:
+            behaviors.start(d)
+    reads.prefetch(pool, [(tool, p) for p in images for tool in (exports, load_info, bodies)])
+    level, seen = list(images), set()
+    while level:
+        reads.prefetch(pool, [(load_info, p) for p in level])
+        deps = []
+        for p in level:
+            info = reads.done.get((load_info, os.path.realpath(p)))
+            for _, n in info["deps"] if info else []:
+                if ov + n not in seen and os.path.exists(ov + n):
+                    seen.add(ov + n)
+                    deps.append(ov + n)
+        level = deps
+    reads.prefetch(pool, [(exports, p) for p in sorted(seen) + [p for p in others if os.path.exists(p)]])
 
 
 def main():
@@ -179,6 +307,7 @@ def main():
                     "over what it has just built")
     ap.add_argument("--skip-owned", action="store_true", help="a run over a stub list: images that have a builder "
                     "are left alone instead of failing the run")
+    ap.add_argument("--jobs", type=int, help="compiles, links and reads at once (default: one a CPU, JOBS lowers it)")
     ap.add_argument("images", nargs="+")
     a = ap.parse_args()
     ov = a.overlay.rstrip("/")
@@ -190,7 +319,7 @@ def main():
         dsc = importlib.util.module_from_spec(sp)
         sp.loader.exec_module(dsc)
         have = {os.path.realpath(i if os.path.isabs(i) else os.path.join(ov, i)) for i in a.images}
-        for sym, prov, typ, who in dsc.chrome_imports(ov, a.chrome_providers, None):
+        for sym, prov, typ, who in dsc.chrome_imports(ov, a.chrome_providers, None, job_count(a.jobs)):
             p = os.path.join(ov, prov)
             # stub sized images only: a real framework is never rewritten
             if typ == "string" and os.path.realpath(p) not in have and os.path.getsize(p) <= 256 * 1024:
@@ -217,18 +346,56 @@ def main():
     if named and not a.skip_owned:
         sys.exit("rebuild-stub-data: FAIL nothing rebuilt: %s (--skip-owned for a run over a stub list)" % "; ".join(named))
     # END_ONE_OWNER
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=job_count(a.jobs))
+    reads, order, behaviors = Reads(), InOrder(), Behaviors(pool, a.work)
+
+    def reader(tool, path):
+        order.wait(("installs", os.path.realpath(path)))
+        return reads.get(tool, path)
+
+    exports_of = functools.partial(reader, exports)
+    info_of = functools.partial(reader, load_info)
+
+    paths = [os.path.join(ov, i) for i in a.images]
+    prefetch(reads, pool, behaviors, ov,
+             [p for p in paths if not R.is_excluded_image(p) and os.path.realpath(p) not in owned],
+             closure + [ov + n for n in REAL_FRAMEWORKS])
     pcache = {}
-    rebuilt = 0
-    for img in a.images:
+    rebuilt = []
+
+    def keep_reference(path, ref):
+        # the image is its own build: without a reference the stage gate has nothing to compare it with
+        shutil.copyfile(path, ref)
+        print("unchanged %s" % os.path.relpath(path, ov))
+
+    def take(job, path, out, lines):
+        finished(job, "%s: not built" % os.path.relpath(path, ov))
+        for line in lines:
+            print(line)
+        rebuilt.append(path)
+        if a.install:
+            bdir = os.path.join(backup_root, os.path.basename(path))
+            bak = os.path.join(bdir, "pre-dataascode")
+            if not os.path.exists(bak):
+                os.makedirs(bdir, exist_ok=True)
+                shutil.copy2(path, bak)
+            shutil.copyfile(out, path)
+            try:
+                os.chmod(path, 0o755)
+            except PermissionError:   # replaced in place, mode kept (file owned by another user)
+                pass
+            reads.forget(path)
+
+    def rebuild(img):
         path = img if os.path.isabs(img) else os.path.join(ov, img)
         if R.is_excluded_image(path):
-            continue
+            return
         by = owned.get(os.path.realpath(path))
         if by:
-            print("skipped %s: built by %s" % (os.path.relpath(path, ov), " ".join(by)))
-            continue
-        ex = exports(path)
-        info = load_info(path)
+            order.add([], functools.partial(print, "skipped %s: built by %s" % (os.path.relpath(path, ov), " ".join(by))))
+            return
+        ex = exports_of(path)
+        info = info_of(path)
         provs = list(closure)
         # the image's dependencies and theirs (a constant defined two hops away, e.g. in
         # CoreFoundation behind Foundation, must not be shadowed either)
@@ -241,16 +408,16 @@ def main():
             seen.add(n)
             if ov + n not in provs and ov + n != path:
                 provs.append(ov + n)
-            todo += [m for k, m in load_info(ov + n)["deps"]]
+            todo += [m for k, m in info_of(ov + n)["deps"]]
         for p in provs:
             if p not in pcache:
-                pcache[p] = exports(p)
+                pcache[p] = exports_of(p)
         # START_REAL_FRAMEWORK_OWNS
         # an image that re-exports a framework built from its sources has none of its names of its own
         owned_by_real = set()
         for k, n in info["deps"]:
             if k == "LC_REEXPORT_DYLIB" and n in REAL_FRAMEWORKS:
-                owned_by_real |= real_exports(ov, n, path)
+                owned_by_real |= real_exports(exports_of, ov, n, path)
         # END_REAL_FRAMEWORK_OWNS
         funcs, datas, drop = [], [], []
         for n, (sg, sn) in sorted(ex.items()):
@@ -270,7 +437,7 @@ def main():
                 funcs.append(n)
         # hand written behaviour (stub-frameworks/behaviors/<image file name>/*.c) replaces the
         # generic no-op for the names it defines; it is compiled and linked into the image
-        behaviors = compile_behaviors(os.path.basename(path), a.work)
+        objects = behaviors.objects(os.path.basename(path))
         # START_BEHAVIOR_CLASS_GUARD
         # classes already provided by a hand-written behaviour must not be re-emitted by
         # classes_m (that would be a duplicate symbol at link time); the same class in two
@@ -278,8 +445,8 @@ def main():
         # instead of surfacing as ld64.lld's "duplicate symbol" later.
         behavior_classes = set()
         behavior_sym = {}
-        for bo in behaviors:
-            for n in exports(bo):
+        for bo in objects:
+            for n in exports_of(bo):
                 m = re.match(r"^_OBJC_(CLASS|METACLASS)_\$_(.+)$", n)
                 if not m:
                     continue
@@ -292,9 +459,9 @@ def main():
         # END_BEHAVIOR_CLASS_GUARD
         shadow = []
         if os.path.basename(path) in INJECTED:
-            real = behavior_names(a.work, skip=os.path.basename(path))
+            real = behavior_names(behaviors, exports_of, skip=os.path.basename(path))
             for p in REAL_FRAMEWORKS:
-                real |= real_exports(ov, p, path)
+                real |= real_exports(exports_of, ov, p, path)
             shadow = sorted(n for n in funcs + datas if n in real)
             funcs = [n for n in funcs if n not in real]
             datas = [n for n in datas if n not in real]
@@ -302,10 +469,10 @@ def main():
             dshadow = sorted(n for n in datas if R.is_injected_data_shadow(n))
             datas = [n for n in datas if n not in dshadow]
             shadow = sorted(set(shadow) | set(dshadow))
-        if behaviors:
+        if objects:
             defined = set()
-            for bo in behaviors:
-                defined |= set(exports(bo))
+            for bo in objects:
+                defined |= set(exports_of(bo))
             funcs = [n for n in funcs if n not in defined]
             datas = [n for n in datas if n not in defined]
         classes = [c for c in R.class_names(ex) if c not in behavior_classes]
@@ -336,15 +503,15 @@ def main():
                 n not in fix and ex[n][0].startswith("__DATA") and n not in drop]
         # START_STALE_STUB_BODIES
         # a stub built by an older rule keeps its body until the image is rebuilt, so the body is part of the test
-        code = bodies(path)
+        code = reader(bodies, path)
         stale = [n for n in funcs if R.stub_body_is_stale(n, code.get(n, []))]
         base = re.sub(r"[^A-Za-z0-9_]", "_", os.path.basename(path))
-        if not fix and not behaviors and not shadow and not stale:
-            # the image is its own build: without a reference the stage gate has nothing to compare it with
-            shutil.copyfile(path, os.path.join(a.work, base))
-            print("unchanged %s" % os.path.relpath(path, ov))
-            continue
-        if stale and not (fix or behaviors or shadow):
+        order.wait(("work", base))   # images of one file name share their files in --work
+        holds = [("work", base)] + ([("installs", os.path.realpath(path))] if a.install else [])
+        if not fix and not objects and not shadow and not stale:
+            order.add(holds, functools.partial(keep_reference, path, os.path.join(a.work, base)))
+            return
+        if stale and not (fix or objects or shadow):
             real = [n for n in funcs if not R.is_stub_body(code.get(n, []))]
             if real:
                 sys.exit("rebuild-stub-data: FAIL %s: stubs that do not answer their return type (%s), but a rebuild "
@@ -361,14 +528,15 @@ def main():
                 f.write("\n".join(R.data_asm(n, strings=True)) + "\n")
             if classes:
                 f.write(R.EMPTY_CACHE_S)
-        objs = [os.path.join(a.work, base + ".s.o")] + behaviors
-        run("clang", "-target", "x86_64-apple-macos10.12", "-c", s, "-o", objs[0], check=True)
+        objs = [os.path.join(a.work, base + ".s.o")] + objects
+        compiles = [("clang", "-target", "x86_64-apple-macos10.12", "-c", s, "-o", objs[0])]
         if classes:
             m = os.path.join(a.work, base + ".m")
-            open(m, "w").write(R.classes_m(classes))
+            with open(m, "w") as f:
+                f.write(R.classes_m(classes))
             objs.append(m + ".o")
-            run("clang", "-target", "x86_64-apple-macos10.12", "-fobjc-runtime=macosx-10.12",
-                "-c", m, "-o", m + ".o", check=True)
+            compiles.append(("clang", "-target", "x86_64-apple-macos10.12", "-fobjc-runtime=macosx-10.12",
+                             "-c", m, "-o", m + ".o"))
         out = os.path.join(a.work, base)
         cmd = ["ld64.lld", "-dylib", "-arch", "x86_64", "-platform_version", "macos", "10.12", "10.12",
                "-install_name", info["id"], "-current_version", info["cur"],
@@ -376,9 +544,9 @@ def main():
         for k, n in info["deps"]:
             if os.path.exists(ov + n):
                 cmd += ["-reexport_library" if k == "LC_REEXPORT_DYLIB" else "-needed_library", ov + n]
-        if behaviors:
+        if objects:
             cmd += ["-undefined", "dynamic_lookup", "-bind_at_load"]
-        if behaviors or any(R.is_string_const(n) for n in datas):
+        if objects or any(R.is_string_const(n) for n in datas):
             # the overlay is the SDK root: dependencies re-export by install name
             # (Foundation -> CoreFoundation, libSystem -> libsystem_*), so the linker
             # must resolve those names under it, whether the image carries string
@@ -403,27 +571,33 @@ def main():
                 if any(n in pcache[p] for n in drop):
                     cmd += ["-reexport_library", p]
         cmd += ["-o", out] + objs
-        run(*cmd, check=True)
-        print("rebuilt %s: %d functions, %d data objects, %d ObjC classes, %d dropped (provider has them), %d retyped, "
-              "%d stale bodies" % (os.path.relpath(path, ov), len(funcs), len(datas), len(classes), len(drop), len(fix),
-                                   len(stale)))
+        # the linker also reads what its inputs re-export: none of those may still wait for an install
+        todo, seen = [x for x in cmd if x.startswith(ov + "/") and x != out], set()
+        while todo:
+            p = todo.pop()
+            if p not in seen and os.path.isfile(p):
+                seen.add(p)
+                todo += [ov + n for k, n in info_of(p)["deps"] if k == "LC_REEXPORT_DYLIB"]
+        lines = ["rebuilt %s: %d functions, %d data objects, %d ObjC classes, %d dropped (provider has them), "
+                 "%d retyped, %d stale bodies" % (os.path.relpath(path, ov), len(funcs), len(datas), len(classes),
+                                                  len(drop), len(fix), len(stale))]
         if drop:
-            print("  dropped: " + " ".join(drop))
+            lines.append("  dropped: " + " ".join(drop))
         if shadow:
-            print("  not exported (another image implements them): %d: %s" % (len(shadow), " ".join(shadow)))
-        rebuilt += 1
-        if a.install:
-            bdir = os.path.join(backup_root, os.path.basename(path))
-            bak = os.path.join(bdir, "pre-dataascode")
-            if not os.path.exists(bak):
-                os.makedirs(bdir, exist_ok=True)
-                shutil.copy2(path, bak)
-            shutil.copyfile(out, path)
-            try:
-                os.chmod(path, 0o755)
-            except PermissionError:   # replaced in place, mode kept (file owned by another user)
-                pass
-    print("rebuild-stub-data: %d images rebuilt" % rebuilt)
+            lines.append("  not exported (another image implements them): %d: %s" % (len(shadow), " ".join(shadow)))
+        order.add(holds, functools.partial(take, pool.submit(build, compiles + [cmd]), path, out, lines))
+
+    try:
+        try:
+            for img in a.images:
+                rebuild(img)
+        except (Exception, SystemExit):
+            order.drain()   # the images in front of the failed one are complete, as in a run of one job at a time
+            raise
+        order.drain()
+    finally:
+        pool.shutdown(cancel_futures=True)
+    print("rebuild-stub-data: %d images rebuilt" % len(rebuilt))
 
 
 if __name__ == "__main__":

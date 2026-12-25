@@ -18,15 +18,18 @@ own behaviour (defines stub-frameworks/behaviors/<wrapper>/*.{c,m}) implements o
 purpose, to answer instead of the target. src-root defaults to $DARLING_SRC_DIR;
 without it no class is exempt.
 """
+import concurrent.futures
 import importlib.util
 import os
 import re
-import subprocess
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from stub_data_rules import run_tool  # noqa: E402
 
 
 def run(cmd):
-    return subprocess.run(cmd, capture_output=True, text=True).stdout
+    return run_tool(cmd).stdout
 
 
 def syms(path):
@@ -82,18 +85,27 @@ def main():
     lib = os.path.join(ov, "usr/lib")
     total = 0
     built = real_frameworks()
-    for fn in sorted(os.listdir(lib)):
-        if not fn.endswith("Extras.dylib") or fn == "darling-extras.dylib":
-            continue
-        wrapper = os.path.join(lib, fn)
-        w = syms(wrapper)
+    wrappers = [os.path.join(lib, fn) for fn in sorted(os.listdir(lib))
+                if fn.endswith("Extras.dylib") and fn != "darling-extras.dylib"]
+    # images are read side by side, one a CPU (JOBS may only lower that); a target of two wrappers is read once
+    cpus, asked = os.cpu_count() or 1, os.environ.get("JOBS", "")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(int(asked), cpus)) if asked.isdigit()
+                                               else cpus) as pool:
+        exported = dict(zip(wrappers, pool.map(syms, wrappers)))
+        targets = dict(zip(wrappers, pool.map(reexport_targets, wrappers)))
+        reals = list(dict.fromkeys(ov + t for w in wrappers for t in targets[w]
+                                   if ov + t not in exported and os.path.exists(ov + t)))
+        exported.update(zip(reals, pool.map(syms, reals)))
+    for wrapper in wrappers:
+        fn = os.path.basename(wrapper)
+        w = exported[wrapper]
         wds = {s: t for s, t in w.items() if t in ("B", "D", "S")}
         keep = behavior_class_syms(src, fn)
-        for target in reexport_targets(wrapper):
+        for target in targets[wrapper]:
             real = ov + target
             if not os.path.exists(real):
                 continue
-            r = syms(real)
+            r = exported[real]
             mine, what = (w, "names") if target in built else (wds, "B/D/S")
             exempt = set() if target in built else keep
             dups = [(s, mine[s], r[s]) for s in sorted(mine) if s in r]

@@ -48,16 +48,16 @@ Exit 1 and the list of offenders on any violation.
 """
 import argparse
 import bisect
+import concurrent.futures
 import mmap
 import os
 import re
 import struct
-import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import image_owners  # noqa: E402
-from stub_data_rules import OBJC, BLOCKS, DATA_NAMES, LISTED  # noqa: E402
+from stub_data_rules import OBJC, BLOCKS, DATA_NAMES, LISTED, run_tool  # noqa: E402
 
 MH_MAGIC_64 = 0xFEEDFACF
 LC_SEGMENT_64 = 0x19
@@ -84,8 +84,15 @@ STUB_LIST_HEAD = """\
 
 
 def run(*a):
-    r = subprocess.run(a, capture_output=True, text=True)
+    r = run_tool(a)
     return r.stdout
+
+
+def job_count():
+    """images read at once: one a CPU, JOBS may only lower that"""
+    cpus = os.cpu_count() or 1
+    env = os.environ.get("JOBS", "")
+    return max(1, min(int(env), cpus)) if env.isdigit() else cpus
 
 
 def is_macho(path):
@@ -448,19 +455,23 @@ def main():
     # an image replaced by a real one is still a stub here and is re-emitted again
     # START_STANDIN_COVERAGE
     # stand-ins with their own builder are checked like the generated ones (the generator skips them)
-    stubs = {} if a.no_discover else {
-        p: nm_defined(p) for f in (a.stub_list, image_owners.owned_list(a.stub_list)) for p in tree_stub_images(ov, f)}
+    declared = [] if a.no_discover else [
+        p for f in (a.stub_list, image_owners.owned_list(a.stub_list)) for p in tree_stub_images(ov, f)]
     # END_STANDIN_COVERAGE
     loadpath = {}   # stub file -> the path consumers load it by (dyld uses the path, not the id)
     for spec in a.stub:
         p, _, lp = spec.partition("=")
-        stubs[p] = nm_defined(p)
+        declared.append(p)
         if lp:
             loadpath[p] = lp
-    if a.list_stubs:
-        for p in sorted(stubs):
+    declared = list(dict.fromkeys(declared))
+    if a.list_stubs:   # the paths are the answer: no image is read for it
+        for p in sorted(declared):
             print(p)
         return 0
+    # images are read side by side; what is decided from them, and printed, stays in the order below
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=job_count())
+    stubs = dict(zip(declared, pool.map(nm_defined, declared)))
 
     # names by which a consumer's load command refers to each stub
     names = {}
@@ -495,13 +506,12 @@ def main():
                 out.append(cand)
         return out
 
+    wanted = list(dict.fromkeys(p for stub in stubs for p in providers_for(stub) if os.path.exists(p)))
+    prov_cache.update(zip(wanted, pool.map(nm_defined, wanted)))
+
     # consumer evidence: (stub, symbol) -> {consumer: kinds}
     evidence = {}
-    for c in consumers:
-        try:
-            binds = consumer_binds(c)
-        except SystemExit:
-            raise
+    for c, binds in zip(consumers, pool.map(consumer_binds, consumers)):
         for (lib, sym), kinds in binds.items():
             if lib is None:
                 continue

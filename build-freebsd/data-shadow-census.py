@@ -23,10 +23,12 @@ Usage:
 Needs llvm-nm and llvm-objdump. Reads images only through those tools and seek-sized reads.
 """
 import argparse
+import atexit
+import concurrent.futures
 import os
 import re
+import shutil
 import struct
-import subprocess
 import sys
 
 DEFAULT_OV = os.environ.get("DARLING_OVERLAY", "/opt/darling/overlay")
@@ -34,8 +36,12 @@ TREES = ("System/Library/Frameworks", "System/Library/PrivateFrameworks", "usr/l
 MAX_SIZE = 200 * 1024 * 1024
 
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from stub_data_rules import run_tool  # noqa: E402
+
+
 def run(*a):
-    return subprocess.run(a, capture_output=True, text=True).stdout
+    return run_tool(a).stdout
 
 
 def is_macho64(path):
@@ -239,6 +245,7 @@ def thin(path):
                     if not _thin_dir:
                         import tempfile
                         _thin_dir.append(tempfile.mkdtemp(prefix="census-thin-"))
+                        atexit.register(shutil.rmtree, _thin_dir[0], True)   # tens of megabytes a run
                     out = os.path.join(_thin_dir[0], "%d" % len(_thin))
                     f.seek(off)
                     with open(out, "wb") as g:
@@ -312,13 +319,18 @@ def behavior_set_names():
     return out
 
 
+def provider_layout(path):
+    """(sections, fixup addresses, sorted export addresses) of an image"""
+    return sections(path), fixup_addrs(path), sorted(a for _, a in all_exports(path).values())
+
+
 def object_is_zero(path, sym):
     """True when the object (up to the next symbol, 64 bytes at most) holds no byte, rebase or bind"""
     seg, addr = all_exports(path)[sym]
     if not seg.startswith("__DATA"):
         return None   # code or read-only: not a zero data object
     if path not in _sec_cache:
-        _sec_cache[path] = (sections(path), fixup_addrs(path), sorted(a for _, a in all_exports(path).values()))
+        _sec_cache[path] = provider_layout(path)
     secs, fx, addrs = _sec_cache[path]
     import bisect
     i = bisect.bisect_right(addrs, addr)
@@ -367,8 +379,7 @@ def sdk_type(sym, sdk=None):
     structs CMTime / CATransform3D / callbacks; other is a non-string object (UTType *, blocks, os_log_t)."""
     nm = sym[1:]
     if sdk:
-        out = subprocess.run(["grep", "-rhwE", "--include=*.h", r"%s *(;|[A-Z_]+ *;|__OSX|API_|NS_|CF_|CA_|CV_)" % re.escape(nm), sdk],
-                             capture_output=True, text=True).stdout
+        out = run("grep", "-rhwE", "--include=*.h", r"%s *(;|[A-Z_]+ *;|__OSX|API_|NS_|CF_|CA_|CV_)" % re.escape(nm), sdk)
         for l in out.splitlines():
             pre = l.split(nm)[0]
             if "(" in pre:
@@ -384,13 +395,20 @@ def sdk_type(sym, sdk=None):
     return "string" if is_string_const(sym) else "other"
 
 
-def chrome_imports(ov, root, sdk):
+def chrome_imports(ov, root, sdk, jobs=None):
+    """rows of the zero constants; the images are read `jobs` at a time (default: one a CPU)"""
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs or os.cpu_count() or 1) as pool:
+        return _chrome_imports(ov, root, sdk, pool)
+
+
+def _chrome_imports(ov, root, sdk, pool):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     global is_string_const
     from stub_data_rules import is_string_const
     order = overlay_order(ov)
     runtime_set = behavior_set_names()
-    found = {}   # symbol -> (provider, set of importers)
+    list(pool.map(all_exports, order))   # one llvm-nm an image: a flat lookup goes through them in order
+    bound = []   # (symbol, provider, importer)
     for img in chrome_images(root):
         deps = macho_deps(img)
         imps = macho_imports(img) or opcode_imports(img)
@@ -406,14 +424,19 @@ def chrome_imports(ov, root, sdk):
                     if sym in all_exports(p):
                         prov = p
                         break
-            if not prov:
-                continue
-            try:
-                z = object_is_zero(prov, sym)
-            except KeyError:
-                continue
-            if z and sym not in RUNTIME_ZERO and sym not in runtime_set:
-                found.setdefault(sym, (prov, set()))[1].add(rel)
+            if prov:
+                bound.append((sym, prov, rel))
+    # the providers of data objects are read together too (three llvm-objdump runs each)
+    held = sorted({p for s, p, _ in bound if all_exports(p).get(s, ("",))[0].startswith("__DATA")})
+    _sec_cache.update(zip(held, pool.map(provider_layout, held)))
+    found = {}   # symbol -> (provider, set of importers)
+    for sym, prov, rel in bound:
+        try:
+            z = object_is_zero(prov, sym)
+        except KeyError:
+            continue
+        if z and sym not in RUNTIME_ZERO and sym not in runtime_set:
+            found.setdefault(sym, (prov, set()))[1].add(rel)
     rows = []
     for sym, (prov, who) in sorted(found.items()):
         rows.append((sym, os.path.relpath(_thin.get(prov, prov), ov), sdk_type(sym, sdk), sorted(who)))
