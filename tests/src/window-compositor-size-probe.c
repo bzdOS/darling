@@ -36,6 +36,7 @@ static int failed, total;
 static Rect screen;
 /* what the delegate of the window heard, and the frame the window had when it did */
 static int resized, will_enter, did_enter, will_exit, did_exit;
+static double resized_at;
 static Rect at_resize, at_enter, at_exit;
 /* the delegate asks for the way back from the resize that fills the screen */
 static int leave_when_filled;
@@ -69,9 +70,15 @@ static Rect rect_of(id object, const char *name)
 
 static int same_size(Rect a, Rect b) { return a.w == b.w && a.h == b.h; }
 
+static double seconds(void)
+{
+	return SEND(double)(SEND(id)(C("NSProcessInfo"), S("processInfo")), S("systemUptime"));
+}
+
 static void on_resize(id self, SEL cmd, id note)
 {
-	resized++;
+	if (!resized++)
+		resized_at = seconds();
 	at_resize = rect_of(window, "frame");
 	if (leave_when_filled && same_size(at_resize, screen)) {
 		leave_when_filled = 0;
@@ -101,11 +108,6 @@ static void pump(int milliseconds, const int *count)
 static long asked_at, held_at;
 static void ask_nothing(id self, SEL cmd) { *((signed char *)self + asked_at) = 1; }
 static void acknowledge_nothing(id self, SEL cmd, uint32_t serial) { *((signed char *)self + held_at) = 0; }
-
-static double seconds(void)
-{
-	return SEND(double)(SEND(id)(C("NSProcessInfo"), S("processInfo")), S("systemUptime"));
-}
 
 static void res(const char *name, int ok, Rect is)
 {
@@ -316,7 +318,8 @@ int main(void)
 	    rect_of(window, "frame"));
 
 	/* sway does not minimize: the backend is told otherwise, and that the window was active all along, as only a
-	 * change to that restores it. The restore comes from a timer, which ends no wait */
+	 * change to that restores it. The restore comes from a timer, and what it does ends no wait for an event: what
+	 * counts is when the size arrived */
 	SEND(void, signed char)(platform, S("_setActivated:"), 1);
 	SEND(void, signed char)(platform, S("_setCompositorMinimizes:"), 1);
 	SEND(void, id)(window, S("miniaturize:"), 0);
@@ -332,7 +335,8 @@ int main(void)
 		SEND(id, unsigned long, id, id, signed char)(app, S("nextEventMatchingMask:untilDate:inMode:dequeue:"), ~0UL,
 		    until, run_mode, 1);
 	}
-	double took = seconds() - since;
+	double took = resized_at - since;
+	printf("COMPOSITOR-SIZE miniaturized it was %.0fx%.0f, the restore took %.2f s\n", held.w, held.h, took);
 	res("a-size-held-while-miniaturized-arrives-with-the-restore", same_size(held, alone) && resized > 0 &&
 	    rect_of(window, "frame").w < alone.w * 0.7 && took < 2, rect_of(window, "frame"));
 	SEND(void, signed char)(platform, S("_setCompositorMinimizes:"), 0);

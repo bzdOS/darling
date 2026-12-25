@@ -1,0 +1,20 @@
+--- a/src/NSProcessInfo.m
++++ b/src/NSProcessInfo.m
+@@ -296,13 +296,10 @@
+ 
+ - (NSTimeInterval)systemUptime
+ {
+-    struct timeval t;
+-    size_t len = sizeof(struct timeval);
+-    if (sysctlbyname("kern.boottime", &t, &len, 0, 0) != 0)
+-    {
+-        return 0.0;
+-    }
+-    return t.tv_sec + t.tv_usec / (NSTimeInterval)USEC_PER_SEC;
++    // the time since the startup, on the clock of mach_absolute_time(): kern.boottime is its date
++    mach_timebase_info_data_t timebase;
++    mach_timebase_info(&timebase);
++    return (NSTimeInterval)mach_absolute_time() * timebase.numer / timebase.denom / 1e9;
+ }
+ 
+ - (NSOperatingSystemVersion)operatingSystemVersion
