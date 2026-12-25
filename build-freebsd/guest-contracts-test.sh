@@ -74,7 +74,8 @@ for _b in $(printf '%s' "$DARLING_TEST_EXTRA_BINARIES" | tr ':' ' '); do
 	cp "$DARLING_SRC_DIR/tests/$_b" "$FAKE_DIR/guest/$_b"
 done
 if [ -n "$FAKE_SERVER" ]; then
-	"$FAKE_DIR/darlingserver" </dev/null >/dev/null 2>&1 &
+	rm -f "$FAKE_DIR/lifetime"; mkfifo "$FAKE_DIR/lifetime" || exit 1
+	"$FAKE_DIR/darlingserver" "$FAKE_DIR/lifetime" </dev/null >/dev/null 2>&1 &
 	echo $! >"$FAKE_DIR/server.pid"
 fi
 GUEST_CONTRACTS_DIR="$FAKE_DIR/guest" exec "$FAKE_DIR/runner"
@@ -92,8 +93,9 @@ awk -v now="$(date +%s)" -v how="${FAKE_METER:-healthy}" 'BEGIN {
 }'
 EOT
 chmod 755 "$T/cc" "$T/bd/launch-dynamic" "$T/meter"
-# a process that the wrapper takes for the server of the run by its name
-printf '#include <unistd.h>\nint main(void) { alarm(60); pause(); return 0; }\n' >"$T/darlingserver.c"
+# a process that the wrapper takes for the server of the run by its name; as the server does with its guests, it holds
+# the write end of the pipe it is given until it dies
+printf '#include <fcntl.h>\n#include <unistd.h>\nint main(int c, char** v) { alarm(60); if (c > 1) (void)open(v[1], O_WRONLY); pause(); return 0; }\n' >"$T/darlingserver.c"
 "${CC:-cc}" -o "$T/darlingserver" "$T/darlingserver.c" 2>"$T/cc.log" ||
 	{ cat "$T/cc.log" >&2; echo "GUEST-CONTRACTS-TEST fail server-does-not-build"; exit 1; }
 
@@ -157,7 +159,9 @@ probe env-probe <<'EOT'
 EOT
 # with PROBE_SERVER_KILL: asks for the kill, then FAKE_SAY processes say that the server is gone and end, as the guest's
 # watch on its server makes each of them do (one of them stands for the runner, which has no such watch here); with
-# FAKE_SAY=never nothing notices. The probe itself is the first to end, as it may be in the guest: the others are left alone
+# FAKE_SAY=never nothing notices. The probe itself is the first to end, as it may be in the guest: the others are left
+# alone. Nothing here is a matter of time: the end of the server is the end of file on its pipe, the others wait for the
+# probe to be gone
 probe departing-probe <<'EOT'
 [ -n "${PROBE_SERVER_KILL:-}" ] || { echo "PROBE-OK departing: all cases"; exit 0; }
 # the first run of a never-once line is a never one, the second ends as it should
@@ -165,19 +169,17 @@ if [ "${FAKE_SAY:-}" = never-once ]; then
 	[ -e "$FAKE_DIR/once.departing" ] && FAKE_SAY=3 || { : >"$FAKE_DIR/once.departing"; FAKE_SAY=never; }
 fi
 [ "${FAKE_SAY:-3}" != never ] || { echo "PROBE kill-server"; exec sleep 60; }
-watch() {
-	while :; do
-		case "$(ps -o state= -p "$(cat "$FAKE_DIR/server.pid")" 2>/dev/null)" in ""|Z*) break ;; esac
-		sleep 1
-	done
-	sleep "$2"
+# open before the kill is asked for: an end of file is not missed
+exec 5<"$FAKE_DIR/lifetime"
+watch() { # number: 0 is the probe itself
+	read -r _ <&5
+	[ "$1" = 0 ] || while kill -0 $$ 2>/dev/null; do sleep 0.1; done
 	echo "darling: darlingserver is gone, terminating process $1"
 }
 n=1
-while [ "$n" -lt "${FAKE_SAY:-3}" ]; do watch "$n" 1 & n=$((n + 1)); done
-sleep 1
+while [ "$n" -lt "${FAKE_SAY:-3}" ]; do watch "$n" & n=$((n + 1)); done
 echo "PROBE kill-server"
-watch 0 0
+watch 0
 EOT
 # ends without asking for the kill, and looks two seconds later whether the runner is still there and left this alone
 probe early-probe <<'EOT'
@@ -472,7 +474,8 @@ ck departure-unnoticed-detail $?
 run_list 'ok-probe 10
 departing-probe 10 PROBE_SERVER_KILL=10 FAKE_SAY=2' FAKE_SERVER=1
 [ "$rc" = 1 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT FAIL ok=1 fail=1 departing-probe.server-kill:departure" ]; ck departure-silent $?
-has "$T/out" "processes ended without saying that the server is gone (2 lines)"; ck departure-silent-detail $?
+has "$T/out" "processes ended without saying that the server is gone (2 lines)"
+ck "departure-silent-detail[$(sed -n 's/^PROBE-DETAIL GUEST-CONTRACTS: departing-probe[^:]*: PROBE-FAIL departing-probe[^ ]* //p' "$T/out")]" $?
 # a probe that never asks for the kill showed nothing about it
 run_list 'early-probe 10 PROBE_SERVER_KILL=5' FAKE_SERVER=1
 [ "$rc" = 1 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT FAIL ok=0 fail=1 early-probe.server-kill:no-kill-request" ]; ck departure-not-asked $?
