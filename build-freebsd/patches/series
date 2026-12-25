@@ -1067,6 +1067,12 @@ xnu xnu-emulation-cancel-points.patch
 darlingserver darlingserver-psynch-refusal-log.patch
 # foundation-system-uptime.patch: -systemUptime returned the date of the startup. Checked by key-repeat-probe.
 foundation foundation-system-uptime.patch
+# corefoundation-constant-literals.patch: NSConstantArray, NSConstantDictionary and the empty literals, and the
+# dictionary questions CF asks an Objective-C object. Checked by constant-literals-probe.
+corefoundation corefoundation-constant-literals.patch
+# foundation-constant-literals.patch: NSConstantIntegerNumber, NSConstantFloatNumber, NSConstantDoubleNumber are
+# NSNumbers. Checked by constant-literals-probe.
+foundation foundation-constant-literals.patch
 # libinfo-resolver-per-call-state.patch: each name lookup has its own resolver state and asks a configured server over
 # UDP with a time limit; errors, the reverse lookup, the search domains and AI_ADDRCONFIG work; the hosts file answers
 # before the server, its names without case; a silent AAAA query does not hold IPv4 back. Checked by

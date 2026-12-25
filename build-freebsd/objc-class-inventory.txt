@@ -56,10 +56,6 @@ MTLVertexBufferLayoutDescriptor	Metal
 MTLVertexDescriptor	Metal
 NSAccessibilityCustomAction	AppKit
 NSColorSampler	AppKit
-NSConstantArray	CoreFoundation
-NSConstantDictionary	CoreFoundation
-NSConstantDoubleNumber	Foundation
-NSConstantIntegerNumber	Foundation
 NSNetService	Foundation
 NSNetServiceBrowser	Foundation
 NSObject	libobjc

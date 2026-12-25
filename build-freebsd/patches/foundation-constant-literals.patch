@@ -1,0 +1,345 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -54,6 +54,7 @@
+ 	src/NSComparisonPredicateOperator.m
+ 	src/NSCompoundPredicate.m
+ 	src/NSCompoundPredicateOperator.m
++	src/NSConstantNumber.m
+ 	src/NSConstantValueExpression.m
+ 	src/NSCustomPredicateOperator.m
+ 	src/NSDataDetector.m
+--- a/src/NSArray.m
++++ b/src/NSArray.m
+@@ -19,14 +19,6 @@
+ 
+ CF_EXPORT CFTypeRef _CFPropertyListCreateFromXMLData(CFAllocatorRef allocator, CFDataRef xmlData, CFOptionFlags option, CFStringRef *errorString, Boolean allNewTypes, CFPropertyListFormat *format);
+ 
+-/* START_FOUNDATION_NSARRAY0_STRUCT */
+-/* Empty-array singleton storage expected by macOS binaries (Chrome Framework
+-   references ___NSArray0__struct as an undefined data symbol). Cocotron has no
+-   __NSArray0__ subclass, so expose a single global instance slot; dlopen only
+-   requires the symbol to resolve. */
+-void *__NSArray0__struct = 0;
+-/* END_FOUNDATION_NSARRAY0_STRUCT */
+-
+ @implementation NSArray (NSArray)
+ 
+ + (id)newWithContentsOf:(id)pathOrURL immutable:(BOOL)immutable
+--- /dev/null
++++ b/src/NSConstantNumber.m
+@@ -0,0 +1,302 @@
++//
++//  NSConstantNumber.m
++//  Foundation
++//
++//  The objects clang emits for @1, @1.0f and @1.0 under -fobjc-constant-literals. They are data of the image that
++//  wrote them: never allocated, never written, never freed. The layouts below are the compiler's (CGObjCMac.cpp).
++//  Each one answers as the NSNumber +numberWith... makes of the same C value: it hashes, compares and converts
++//  through that number, so it cannot disagree with it.
++//
++
++#import <Foundation/NSValue.h>
++#import <Foundation/NSException.h>
++#import <Foundation/NSObjCRuntime.h>
++#import <CoreFoundation/CFNumber.h>
++
++#import "NSObjectInternal.h"
++
++struct NSConstantIntegerRecord {
++    Class isa;
++    const char *encoding;
++    long long value;
++};
++
++struct NSConstantFloatRecord {
++    Class isa;
++    float value;
++};
++
++struct NSConstantDoubleRecord {
++    Class isa;
++    double value;
++};
++
++#define RECORD(type) ((const struct type *)self)
++
++@interface NSObject (NSConstantNumberKinds)
++- (BOOL)isNSNumber__;
++@end
++
++__attribute__((visibility("hidden")))
++@interface __NSConstantNumber : NSNumber
++// the ordinary number of the same value, owned by the caller
++- (NSNumber *)_newNumber;
++@end
++
++@interface NSConstantIntegerNumber : __NSConstantNumber
++@end
++
++@interface NSConstantFloatNumber : __NSConstantNumber
++@end
++
++@interface NSConstantDoubleNumber : __NSConstantNumber
++@end
++
++#define NSCONSTANT_VALUE(type, name) \
++- (type)name \
++{ \
++    NSNumber *number = [self _newNumber]; \
++    type value = [number name]; \
++    [number release]; \
++    return value; \
++}
++
++@implementation __NSConstantNumber
++
++SINGLETON_RR()
++
++- (BOOL)_tryRetain
++{
++    return YES;
++}
++
++- (BOOL)_isDeallocating
++{
++    return NO;
++}
++
++- (id)copyWithZone:(NSZone *)zone
++{
++    return self;
++}
++
++- (NSNumber *)_newNumber
++{
++    [NSException raise:NSInternalInconsistencyException format:@"%@ has no value", [self class]];
++    return nil;
++}
++
++NSCONSTANT_VALUE(char, charValue)
++NSCONSTANT_VALUE(unsigned char, unsignedCharValue)
++NSCONSTANT_VALUE(short, shortValue)
++NSCONSTANT_VALUE(unsigned short, unsignedShortValue)
++NSCONSTANT_VALUE(int, intValue)
++NSCONSTANT_VALUE(unsigned int, unsignedIntValue)
++NSCONSTANT_VALUE(long, longValue)
++NSCONSTANT_VALUE(unsigned long, unsignedLongValue)
++NSCONSTANT_VALUE(long long, longLongValue)
++NSCONSTANT_VALUE(unsigned long long, unsignedLongLongValue)
++NSCONSTANT_VALUE(float, floatValue)
++NSCONSTANT_VALUE(double, doubleValue)
++NSCONSTANT_VALUE(BOOL, boolValue)
++NSCONSTANT_VALUE(NSInteger, integerValue)
++NSCONSTANT_VALUE(NSUInteger, unsignedIntegerValue)
++
++- (CFTypeID)_cfTypeID
++{
++    return CFNumberGetTypeID();
++}
++
++- (CFNumberType)_cfNumberType
++{
++    NSNumber *number = [self _newNumber];
++    CFNumberType type = CFNumberGetType((CFNumberRef)number);
++    [number release];
++    return type;
++}
++
++- (Boolean)_getValue:(void *)value forType:(CFNumberType)type
++{
++    NSNumber *number = [self _newNumber];
++    Boolean exact = CFNumberGetValue((CFNumberRef)number, type, value);
++    [number release];
++    return exact;
++}
++
++- (NSUInteger)hash
++{
++    NSNumber *number = [self _newNumber];
++    NSUInteger hash = CFHash((CFTypeRef)number);
++    [number release];
++    return hash;
++}
++
++- (NSComparisonResult)compare:(NSNumber *)other
++{
++    if (other == nil)
++    {
++        [NSException raise:NSInvalidArgumentException format:@"cannot compare to nil"];
++        return NSOrderedSame;
++    }
++    if (other == self)
++    {
++        return NSOrderedSame;
++    }
++    NSNumber *number = [self _newNumber];
++    NSNumber *operand = nil;
++    if ([other isKindOfClass:[__NSConstantNumber class]])
++    {
++        operand = [(__NSConstantNumber *)other _newNumber];
++    }
++    else if (CFGetTypeID((CFTypeRef)other) == CFBooleanGetTypeID())
++    {
++        // CFNumberCompare reads a CFNumber header, which a CFBoolean does not have
++        operand = [[NSNumber alloc] initWithChar:[other charValue]];
++    }
++    else
++    {
++        operand = [other retain];
++    }
++    NSComparisonResult result = (NSComparisonResult)CFNumberCompare((CFNumberRef)number, (CFNumberRef)operand, NULL);
++    [operand release];
++    [number release];
++    return result;
++}
++
++// CFNumberCompare(other, self) asks self: the answer is how other stands to it
++- (NSComparisonResult)_reverseCompare:(NSNumber *)other
++{
++    return (NSComparisonResult)-[self compare:other];
++}
++
++- (BOOL)isEqualToNumber:(NSNumber *)other
++{
++    return other != nil && [self compare:other] == NSOrderedSame;
++}
++
++- (BOOL)isEqual:(id)other
++{
++    if (other == self)
++    {
++        return YES;
++    }
++    return [other isNSNumber__] && [self isEqualToNumber:other];
++}
++
++- (BOOL)isEqualToValue:(NSValue *)other
++{
++    return [self isEqual:other];
++}
++
++- (BOOL)isNSNumber__
++{
++    return YES;
++}
++
++- (NSString *)descriptionWithLocale:(id)locale
++{
++    NSNumber *number = [self _newNumber];
++    NSString *description = [number descriptionWithLocale:locale];
++    [number release];
++    return description;
++}
++
++- (NSString *)description
++{
++    return [self descriptionWithLocale:nil];
++}
++
++- (NSString *)stringValue
++{
++    return [self descriptionWithLocale:nil];
++}
++
++@end
++
++@implementation NSConstantIntegerNumber
++
++- (const char *)objCType
++{
++    return RECORD(NSConstantIntegerRecord)->encoding;
++}
++
++- (void)getValue:(void *)value
++{
++    // little endian: the low bytes of the stored 64 bits are the value in the encoded width
++    NSUInteger size = 0;
++    NSGetSizeAndAlignment(RECORD(NSConstantIntegerRecord)->encoding, &size, NULL);
++    memcpy(value, &RECORD(NSConstantIntegerRecord)->value, size);
++}
++
++- (NSNumber *)_newNumber
++{
++    long long value = RECORD(NSConstantIntegerRecord)->value;
++    switch (RECORD(NSConstantIntegerRecord)->encoding[0])
++    {
++        case 'c':
++            return [[NSNumber alloc] initWithChar:(char)value];
++        case 'C':
++            return [[NSNumber alloc] initWithUnsignedChar:(unsigned char)value];
++        case 's':
++            return [[NSNumber alloc] initWithShort:(short)value];
++        case 'S':
++            return [[NSNumber alloc] initWithUnsignedShort:(unsigned short)value];
++        case 'i':
++            return [[NSNumber alloc] initWithInt:(int)value];
++        case 'I':
++            return [[NSNumber alloc] initWithUnsignedInt:(unsigned int)value];
++        case 'l':
++            return [[NSNumber alloc] initWithLong:(long)value];
++        case 'L':
++            return [[NSNumber alloc] initWithUnsignedLong:(unsigned long)value];
++        case 'q':
++            return [[NSNumber alloc] initWithLongLong:value];
++        case 'Q':
++            return [[NSNumber alloc] initWithUnsignedLongLong:(unsigned long long)value];
++        case 'B':
++            return [[NSNumber alloc] initWithBool:value != 0];
++    }
++    [NSException raise:NSInternalInconsistencyException format:@"constant integer of an unknown type '%s'",
++        RECORD(NSConstantIntegerRecord)->encoding];
++    return nil;
++}
++
++@end
++
++@implementation NSConstantFloatNumber
++
++- (const char *)objCType
++{
++    return @encode(float);
++}
++
++- (void)getValue:(void *)value
++{
++    *(float *)value = RECORD(NSConstantFloatRecord)->value;
++}
++
++- (NSNumber *)_newNumber
++{
++    return [[NSNumber alloc] initWithFloat:RECORD(NSConstantFloatRecord)->value];
++}
++
++@end
++
++@implementation NSConstantDoubleNumber
++
++- (const char *)objCType
++{
++    return @encode(double);
++}
++
++- (void)getValue:(void *)value
++{
++    *(double *)value = RECORD(NSConstantDoubleRecord)->value;
++}
++
++- (NSNumber *)_newNumber
++{
++    return [[NSNumber alloc] initWithDouble:RECORD(NSConstantDoubleRecord)->value];
++}
++
++@end
+--- a/src/NSDictionary.m
++++ b/src/NSDictionary.m
+@@ -7,10 +7,6 @@
+ 
+ #import <Foundation/NSDictionary.h>
+ 
+-/* START_FOUNDATION_NSDICTIONARY0_STRUCT */
+-void *__NSDictionary0__struct = 0;
+-/* END_FOUNDATION_NSDICTIONARY0_STRUCT */
+-
+ #import <Foundation/NSArray.h>
+ #import "NSCoderInternal.h"
+ #import <Foundation/NSData.h>

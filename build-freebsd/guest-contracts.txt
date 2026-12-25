@@ -91,6 +91,7 @@ sc-stubs-probe 60
 sc-chrome-bind-probe 60
 sandbox-chrome-bind-probe 60
 fwdmiss-probe 60
+constant-literals-probe 90
 ulock-noerrno-probe 60
 ulock-trap-probe 60
 xlate-probe 60

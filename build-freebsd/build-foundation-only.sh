@@ -87,18 +87,6 @@ done < "${BUILD}/foundation_sources.txt"
 # URL loading class placeholders (NSURLRequest, NSURLSession, ...): macOS binaries bind them to Foundation
 found_compile "${BUILD}/found-build/freebsd-shims_foundation_url_stubs.o" \
 	"${SRC}/src/freebsd-shims/foundation_url_stubs.m" "-w -O0"
-# START_FOUNDATION_BEHAVIOR
-# Contract: stub-frameworks/behaviors/Foundation/*.m are classes a consumer binds two-level to
-# Foundation.framework (NSConstantIntegerNumber); the copy in FoundationExtras.dylib is not consulted
-# for that bind. They are linked into the real Foundation image here, never through
-# rebuild-stub-data.py: Foundation is a real implementation, and that tool re-emits every export as a
-# stub (measured on the installed image: 263 functions, 685 data objects and 247 ObjC classes
-# replaced, 2664072 -> 468912 bytes).
-for b in "${SRC}/build-freebsd/stub-frameworks/behaviors/Foundation"/*.m; do
-	[ -f "$b" ] || continue
-	found_compile "${BUILD}/found-build/behavior_$(basename "$b").o" "$b" "-w -O1"
-done
-# END_FOUNDATION_BEHAVIOR
 CC_FLAGS="${FOUND_FLAGS}"
 parallel_compile "${jobs}"
 # a header read from a place the row does not name would never make the image stale

@@ -1,0 +1,303 @@
+--- a/CFArray.c
++++ b/CFArray.c
+@@ -31,15 +31,6 @@
+ #include "CFInternal.h"
+ #include <string.h>
+ 
+-/* START_CF_NSARRAY0_STRUCT */
+-/* Empty-array singleton storage expected by macOS binaries (Chrome Framework
+-   references ___NSArray0__struct as an undefined data symbol expected in
+-   CoreFoundation). Expose a global instance slot; dlopen requires the symbol
+-   to resolve. */
+-void *__NSArray0__struct = 0;
+-/* END_CF_NSARRAY0_STRUCT */
+-
+-
+ const CFArrayCallBacks kCFTypeArrayCallBacks = {0, __CFTypeCollectionRetain, __CFTypeCollectionRelease, CFCopyDescription, CFEqual};
+ static const CFArrayCallBacks __kCFNullArrayCallBacks = {0, NULL, NULL, NULL, NULL};
+ 
+--- a/CFDictionary.c
++++ b/CFDictionary.c
+@@ -33,9 +33,6 @@
+ 
+ #include <CoreFoundation/CFDictionary.h>
+ 
+-/* START_CF_NSDICTIONARY0_STRUCT */
+-void *__NSDictionary0__struct = 0;
+-/* END_CF_NSDICTIONARY0_STRUCT */
+ #include "CFInternal.h"
+ #include "CFBasicHash.h"
+ #include <CoreFoundation/CFString.h>
+@@ -455,6 +452,7 @@
+ }
+ 
+ CF_EXPORT Boolean CFDictionaryGetKeyIfPresent(CFHashRef hc, const_any_pointer_t key, const_any_pointer_t *actualkey) {
++    CF_OBJC_FUNCDISPATCHV(CFDictionaryGetTypeID(), Boolean, (NSDictionary *)hc, __getKey:(id *)actualkey forKey:(id)key);
+     __CFGenericValidateType(hc, CFDictionaryGetTypeID());
+     CFBasicHashBucket bkt = CFBasicHashFindBucket((CFBasicHashRef)hc, (uintptr_t)key);
+     if (0 < bkt.count) {
+--- a/CFRuntime.c
++++ b/CFRuntime.c
+@@ -754,6 +754,8 @@
+ 
+ CFAllocatorRef CFGetAllocator(CFTypeRef cf) {
+     if (NULL == cf) return kCFAllocatorSystemDefault;
++    // an object that is not a CFType has no CF header to read an allocator from
++    if (CFTYPE_IS_OBJC(cf)) return kCFAllocatorSystemDefault;
+     if (__kCFAllocatorTypeID_CONST == __CFGenericTypeID_inline(cf)) {
+ 	return __CFAllocatorGetAllocator(cf);
+     }
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -124,6 +124,7 @@
+ 	NSCache.m
+ 	NSCalendar.m
+ 	NSCFType.m
++	NSConstantLiterals.m
+ 	NSConstantString.m
+ 	NSData.m
+ 	NSDateComponents.m
+--- /dev/null
++++ b/NSConstantLiterals.m
+@@ -0,0 +1,175 @@
++//
++//  NSConstantLiterals.m
++//  CoreFoundation
++//
++//  The objects clang emits for @[ ] and @{ } under -fobjc-constant-literals. They are data of the image that wrote
++//  them: never allocated, never written, never freed. The layouts below are the compiler's (CGObjCMac.cpp).
++//
++
++#import <Foundation/NSArray.h>
++#import <Foundation/NSDictionary.h>
++#import <Foundation/NSException.h>
++
++#import "NSObjectInternal.h"
++#import "NSFastEnumerationEnumerator.h"
++
++struct NSConstantArrayRecord {
++    Class isa;
++    NSUInteger count;
++    const id *objects;
++};
++
++// the keys are sorted by the compiler when bit 0 of options is set
++struct NSConstantDictionaryRecord {
++    Class isa;
++    NSUInteger options;
++    NSUInteger count;
++    const id *keys;
++    const id *objects;
++};
++
++#define RECORD(type) ((const struct type *)self)
++
++// enumerating a constant collection sees no mutation, ever
++static unsigned long NSConstantMutations;
++
++#define NSCONSTANT_LIFETIME(cluster) \
++SINGLETON_RR() \
++- (BOOL)_tryRetain { return YES; } \
++- (BOOL)_isDeallocating { return NO; } \
++- (id)copyWithZone:(NSZone *)zone { return self; } \
++- (Class)classForCoder { return [cluster class]; }
++
++@interface NSConstantArray : NSArray
++@end
++
++@interface NSConstantDictionary : NSDictionary
++@end
++
++@implementation NSConstantArray
++
++NSCONSTANT_LIFETIME(NSArray)
++
++- (NSUInteger)count
++{
++    return RECORD(NSConstantArrayRecord)->count;
++}
++
++- (id)objectAtIndex:(NSUInteger)idx
++{
++    if (idx >= RECORD(NSConstantArrayRecord)->count)
++    {
++        [NSException raise:NSRangeException format:@"index %lu beyond bounds of a constant array of %lu",
++            (unsigned long)idx, (unsigned long)RECORD(NSConstantArrayRecord)->count];
++    }
++    return RECORD(NSConstantArrayRecord)->objects[idx];
++}
++
++- (void)getObjects:(id __unsafe_unretained [])objects range:(NSRange)range
++{
++    NSUInteger count = RECORD(NSConstantArrayRecord)->count;
++    if (range.location > count || range.length > count - range.location)
++    {
++        [NSException raise:NSRangeException format:@"range beyond bounds of a constant array of %lu",
++            (unsigned long)count];
++    }
++    for (NSUInteger idx = 0; idx < range.length; idx++)
++    {
++        objects[idx] = RECORD(NSConstantArrayRecord)->objects[range.location + idx];
++    }
++}
++
++- (NSUInteger)countByEnumeratingWithState:(NSFastEnumerationState *)state objects:(id __unsafe_unretained [])buffer count:(NSUInteger)len
++{
++    if (state->state != 0)
++    {
++        return 0;
++    }
++    state->state = 1;
++    state->itemsPtr = (id *)RECORD(NSConstantArrayRecord)->objects;
++    state->mutationsPtr = &NSConstantMutations;
++    return RECORD(NSConstantArrayRecord)->count;
++}
++
++@end
++
++@implementation NSConstantDictionary
++
++NSCONSTANT_LIFETIME(NSDictionary)
++
++- (NSUInteger)count
++{
++    return RECORD(NSConstantDictionaryRecord)->count;
++}
++
++- (id)objectForKey:(id)aKey
++{
++    const struct NSConstantDictionaryRecord *record = RECORD(NSConstantDictionaryRecord);
++    if (aKey == nil)
++    {
++        return nil;
++    }
++    // equal literals of one image are one object; any other key is compared, whatever order the keys are in
++    for (NSUInteger idx = 0; idx < record->count; idx++)
++    {
++        if (record->keys[idx] == aKey)
++        {
++            return record->objects[idx];
++        }
++    }
++    for (NSUInteger idx = 0; idx < record->count; idx++)
++    {
++        if ([record->keys[idx] isEqual:aKey])
++        {
++            return record->objects[idx];
++        }
++    }
++    return nil;
++}
++
++- (NSEnumerator *)keyEnumerator
++{
++    return [[[__NSFastEnumerationEnumerator alloc] initWithObject:self] autorelease];
++}
++
++- (void)getObjects:(id __unsafe_unretained [])objects andKeys:(id __unsafe_unretained [])keys count:(NSUInteger)count
++{
++    const struct NSConstantDictionaryRecord *record = RECORD(NSConstantDictionaryRecord);
++    for (NSUInteger idx = 0; idx < record->count && idx < count; idx++)
++    {
++        if (keys != NULL)
++        {
++            keys[idx] = record->keys[idx];
++        }
++        if (objects != NULL)
++        {
++            objects[idx] = record->objects[idx];
++        }
++    }
++}
++
++- (void)getObjects:(id __unsafe_unretained [])objects andKeys:(id __unsafe_unretained [])keys
++{
++    [self getObjects:objects andKeys:keys count:RECORD(NSConstantDictionaryRecord)->count];
++}
++
++- (NSUInteger)countByEnumeratingWithState:(NSFastEnumerationState *)state objects:(id __unsafe_unretained [])buffer count:(NSUInteger)len
++{
++    if (state->state != 0)
++    {
++        return 0;
++    }
++    state->state = 1;
++    state->itemsPtr = (id *)RECORD(NSConstantDictionaryRecord)->keys;
++    state->mutationsPtr = &NSConstantMutations;
++    return RECORD(NSConstantDictionaryRecord)->count;
++}
++
++@end
++
++// @[] and @{} are not records of the image that writes them: it refers to these two objects of CoreFoundation
++extern void *NSConstantArrayClassObject __asm__("_OBJC_CLASS_$_NSConstantArray");
++extern void *NSConstantDictionaryClassObject __asm__("_OBJC_CLASS_$_NSConstantDictionary");
++
++struct NSConstantArrayRecord __NSArray0__struct = { (Class)&NSConstantArrayClassObject, 0, NULL };
++struct NSConstantDictionaryRecord __NSDictionary0__struct = { (Class)&NSConstantDictionaryClassObject, 1, 0, NULL, NULL };
+--- a/NSDictionary.m
++++ b/NSDictionary.m
+@@ -743,6 +743,63 @@
+ 
+ @implementation NSDictionary (NSExtendedDictionary)
+ 
++// The questions CFDictionary asks a dictionary that is not a CFDictionary: without an answer the forwarding
++// machinery says nil, and CF reads that as "no such key".
++- (BOOL)containsKey:(id)aKey
++{
++    return [self objectForKey:aKey] != nil;
++}
++
++- (NSUInteger)countForKey:(id)aKey
++{
++    return [self objectForKey:aKey] != nil ? 1 : 0;
++}
++
++- (BOOL)__getValue:(id *)value forKey:(id)aKey
++{
++    id found = [self objectForKey:aKey];
++    if (found != nil && value != NULL)
++    {
++        *value = found;
++    }
++    return found != nil;
++}
++
++- (BOOL)__getKey:(id *)actualKey forKey:(id)aKey
++{
++    for (id key in self)
++    {
++        if (key == aKey || [key isEqual:aKey])
++        {
++            if (actualKey != NULL)
++            {
++                *actualKey = key;
++            }
++            return YES;
++        }
++    }
++    return NO;
++}
++
++- (NSUInteger)countForObject:(id)anObject
++{
++    NSUInteger found = 0;
++    for (id key in self)
++    {
++        id value = [self objectForKey:key];
++        if (value == anObject || [value isEqual:anObject])
++        {
++            found++;
++        }
++    }
++    return found;
++}
++
++- (BOOL)containsObject:(id)anObject
++{
++    return [self countForObject:anObject] != 0;
++}
++
+ - (void)__apply:(void (*)(const void *, const void *, void *))applier context:(void *)context
+ {
+     for (id<NSCopying> key in self)

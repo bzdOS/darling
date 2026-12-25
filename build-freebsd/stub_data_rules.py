@@ -337,42 +337,10 @@ def data_asm(name, size=DATA_SIZE, strings=False):
 # END_DATA_ASM_NON_STRING
 
 
-# Per-class additions to the template (classes_m): ivars and methods appended verbatim,
-# only for the named class. NSConstantDictionary answers its nine measured selectors
-# itself instead of the global forward handler: build-freebsd/SERIES-FIX24-DIAG.md
-# measured all nine as OBJC-FWD-MISS in every fix24 run (41 % of the hits), and the
-# forward handler's nil/0 is the empty-dictionary answer the rc133 class hangs on.
-# Two string primitives (OBJC-FWD-MISS in a Chrome run, right after the Wayland
-# event class registers): something hands a dictionary record to CFString code. A dictionary has no characters, so
-# _encodingCantBeStoredInEightBitCFString answers NO and getCharacters:range: writes `range.length` zero characters
-# instead of leaving the caller's buffer uninitialised.
-# Its instances are the constant records the linker emits into __objc_dictobj: measured
-# over the six records of one framework binary, the record is
-# {isa, word, count, keys, values}, 40 bytes, the key/value arrays holding `count`
-# pointers each. length answers the stored pair count; _fastCharacterContents answers
-# NULL — the stored pairs have no flat character buffer (the tree's own
-# -[NSString _fastCharacterContents] answers NULL the same way, NSString.m). The six
-# isX__ are the NSObject-level NO (NSObject (__NSIsKinds) in
-# src/external/corefoundation/NSObject.m); release is a no-op on a static record.
-# The generated file is compiled without an include path, so BOOL/NO come from this
-# typedef: the runtime's x86_64 BOOL is signed char (objc.h).
-_NSCT_PRELUDE = "typedef signed char BOOL;\n#define NO ((BOOL)0)\ntypedef struct { unsigned long location, length; } NSRange;\n\n"
-_NSCT_IVARS = ("    unsigned long _flags;\n    unsigned long _count;\n"
-               "    id *_keys;\n    id *_values;\n")
-_NSCT_METHODS = (
-    "- (unsigned long)length { return _count; }\n"
-    "- (const unsigned short *)_fastCharacterContents { return 0; }\n"
-    "- (BOOL)isNSArray__ { return NO; }\n"
-    "- (BOOL)isNSData__ { return NO; }\n"
-    "- (BOOL)isNSDate__ { return NO; }\n"
-    "- (BOOL)isNSDictionary__ { return NO; }\n"
-    "- (BOOL)isNSNumber__ { return NO; }\n"
-    "- (BOOL)isNSString__ { return NO; }\n"
-    "- (void)release { }\n"
-    "- (BOOL)_encodingCantBeStoredInEightBitCFString { return NO; }\n"
-    "- (void)getCharacters:(unsigned short *)buffer range:(NSRange)range"
-    " { unsigned long i; for (i = 0; i < range.length; i++) buffer[i] = 0; }\n")
-EXTRAS = {"NSConstantDictionary": (_NSCT_PRELUDE, _NSCT_IVARS, _NSCT_METHODS)}
+# Per-class additions to the template (classes_m): class name -> (prelude, ivars, methods),
+# appended verbatim for that class. A class whose instances real code reads is not a stub: it
+# is built from source into the framework that owns it.
+EXTRAS = {}
 
 
 def noreturn_stub_asm(name):

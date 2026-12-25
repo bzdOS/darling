@@ -3,8 +3,8 @@
  *   dock          -[NSUserDefaults persistentDomainForName:@"com.apple.dock"] is an NSDictionary (chrome/browser/mac/dock.mm)
  *   ubiquity      -[NSFileManager ubiquityIdentityToken] is implemented and answers nil
  *   utype         +[UTType typeWithMIMEType:] is implemented
- *   constdict-enc -[NSConstantDictionary _encodingCantBeStoredInEightBitCFString] is implemented (NO)
- *   constdict-chr -[NSConstantDictionary getCharacters:range:] is implemented and fills the buffer (zero characters)
+ *   constdict-*   a constant dictionary record is a dictionary: its description is a string of its own, with real
+ *                 characters, and not the record that CFString code would then be handed
  * PROBE-LINK: usr/lib/libobjc.A.dylib
  * PROBE-LINK: System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation
  * PROBE-LINK: System/Library/Frameworks/Foundation.framework/Versions/C/Foundation
@@ -14,7 +14,6 @@
 typedef void *id; typedef void *SEL; typedef void *Class;
 extern int printf(const char *, ...);
 extern int fflush(void *);
-extern void *calloc(unsigned long, unsigned long);
 extern id objc_getClass(const char *);
 extern SEL sel_registerName(const char *);
 extern id objc_msgSend(id, SEL, ...);
@@ -47,16 +46,20 @@ int main(void)
 	res("utype", ut && class_respondsToSelector(object_getClass(ut), S("typeWithMIMEType:")));
 	if (ut) objc_msgSend(ut, S("typeWithMIMEType:"), mime);
 
+	/* a record as the compiler writes it: isa, options, count, keys, values */
 	id cd = objc_getClass("NSConstantDictionary");
-	void **rec = calloc(5, sizeof(void *));
-	rec[0] = cd;
-	res("constdict-enc", cd && class_respondsToSelector(cd, S("_encodingCantBeStoredInEightBitCFString")) ? 1 : 0);
-	res("constdict-enc-answer", cd && !(unsigned char)(long)objc_msgSend((id)rec, S("_encodingCantBeStoredInEightBitCFString")));
+	id keys[1] = { CFStringCreateWithCString(0, "key", 0x08000100) };
+	id values[1] = { CFStringCreateWithCString(0, "value", 0x08000100) };
+	void *rec[5] = { cd, (void *)1, (void *)1, keys, values };
+	id dict = cd ? (id)rec : 0;
+	id text = objc_msgSend(dict, S("description"));
+	res("constdict-enc", text && text != dict && (unsigned char)(long)objc_msgSend(text, S("isKindOfClass:"), objc_getClass("NSString")));
+	res("constdict-enc-answer", dict && MSG(long)(dict, S("count")) == 1 && objc_msgSend(dict, S("objectForKey:"), keys[0]) == values[0]);
 	unsigned short buf[4] = { 0x5a5a, 0x5a5a, 0x5a5a, 0x5a5a };
-	struct { long loc, len; } rg = { 0, 3 };
-	res("constdict-chr", cd && class_respondsToSelector(cd, S("getCharacters:range:")) ? 1 : 0);
-	if (cd) ((void (*)(id, SEL, unsigned short *, long, long))objc_msgSend)((id)rec, S("getCharacters:range:"), buf, rg.loc, rg.len);
-	res("constdict-chr-filled", buf[0] == 0 && buf[2] == 0 && buf[3] == 0x5a5a);
+	long length = text && text != dict ? MSG(long)(text, S("length")) : 0;
+	res("constdict-chr", length > 8);
+	if (length > 8) ((void (*)(id, SEL, unsigned short *, long, long))objc_msgSend)(text, S("getCharacters:range:"), buf, 0, 3);
+	res("constdict-chr-filled", buf[0] == '{' && buf[2] != 0x5a5a && buf[3] == 0x5a5a);
 	printf("PROBE-%s fwdmiss-probe: fail=%d\n", bad ? "FAIL" : "OK", bad);
 	printf("FWDM DONE fail=%d\n", bad); fflush(0);
 	return bad != 0;
