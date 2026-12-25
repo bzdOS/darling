@@ -128,14 +128,6 @@ _UNNotificationDefaultActionIdentifier
 _UNNotificationDismissActionIdentifier
 _UTTagClassFilenameExtension
 _UTTagClassMIMEType
-_UTTypeContent
-_UTTypeHTML
-_UTTypeImage
-_UTTypeInternetLocation
-_UTTypeInternetShortcut
-_UTTypePNG
-_UTTypeSVG
-_UTTypeUTF8PlainText
 _VNBarcodeSymbologyAztec
 _VNBarcodeSymbologyCode128
 _VNBarcodeSymbologyCode39

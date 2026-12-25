@@ -578,6 +578,11 @@ python3 "$HERE/gen-from-schema.py" --check --out "$DARLING_BUILD_DIR" || { echo 
 python3 "$HERE/syscall-arg-width-check.py" --selftest && python3 "$HERE/syscall-arg-width-check.py" --xnu "$SRCD/src/external/xnu" \
 	|| { echo "STAGECHK FAIL syscall-arg-width=FAIL"; stage_fail; }
 # END_SYSCALL_ARG_WIDTH
+# START_UTTYPE_TABLE
+# The type table of UniformTypeIdentifiers is what CoreServices declares (gen-uttype-table.py --check, sources only):
+# one line UTTYPE-TABLE pass|FAIL; FAIL fails the gate.
+python3 "$HERE/gen-uttype-table.py" --check || { echo "STAGECHK FAIL uttype-table=FAIL"; stage_fail; }
+# END_UTTYPE_TABLE
 # START_LINUX_SYSCALLS
 # Every Linux syscall number the guest library can issue is dispatched by mldr or listed with a reason
 # (linux-syscall-coverage.py --check, sources only): one line LINUX-SYSCALLS pass|FAIL; FAIL fails the gate.

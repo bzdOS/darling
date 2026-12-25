@@ -160,5 +160,6 @@ stub-class-messages-probe 60
 resolver-threads-probe 60
 site-connect-probe 60
 no-sigpipe-probe 60
+uttype-probe 60
 silent-success-probe 60
 pointer-functions-probe 60

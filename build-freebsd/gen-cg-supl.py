@@ -178,6 +178,9 @@ _COMMON = [
     "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics",
     "/usr/lib/CoreGraphicsExtras.dylib",
     "/usr/lib/SystemConfigurationExtras.dylib",
+    # the framework binds the UTType constants here: its fixups name the supplement, while its symbol
+    # table, which dyld does not read, names another image
+    "/System/Library/Frameworks/UniformTypeIdentifiers.framework/Versions/A/UniformTypeIdentifiers",
 ]
 WRAPPER_REEXPORTS = {
     "suppl": _COMMON,

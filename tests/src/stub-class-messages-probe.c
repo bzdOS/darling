@@ -89,7 +89,7 @@ static const struct stub_case cases[] = {
 	{ "NSStatusBarButton", "AppKit", "AppKitExtras.dylib", 1 },
 	{ "NSTask", "Foundation", "FoundationExtras.dylib", 1 },
 	{ "NSURLProtocol", "Foundation", "Foundation", REAL },
-	{ "UTType", "UniformTypeIdentifiers", "UniformTypeIdentifiers", 0 },
+	{ "UTType", "UniformTypeIdentifiers", "UniformTypeIdentifiers", REAL },
 	{ "VNDetectBarcodesRequest", "Vision", "Vision", 0 },
 	{ "VNDetectFaceLandmarksRequest", "Vision", "Vision", 0 },
 	{ "VNImageRequestHandler", "Vision", "Vision", 0 },
