@@ -1,0 +1,363 @@
+diff --git a/darling-resolver/resolver.c b/darling-resolver/resolver.c
+index 26374c0..27120a6 100644
+--- a/darling-resolver/resolver.c
++++ b/darling-resolver/resolver.c
+@@ -20,6 +20,7 @@
+ #include <dispatch/dispatch.h>
+ #include <errno.h>
+ #include <ifaddrs.h>
++#include <mach/mach_time.h>
+ #include <net/if.h>
+ #include <pthread.h>
+ #include <resolv.h>
+@@ -28,7 +29,6 @@
+ #include <string.h>
+ #include <strings.h>
+ #include <sys/param.h>
+-#include <sys/time.h>
+ #include <time.h>
+ 
+ // no reply is longer: the length of a message over TCP has 16 bits
+@@ -91,6 +91,19 @@ dr_ask(void *arg)
+ }
+ /* END_DR_ASK */
+ 
++/* START_DR_CLOCK */
++// For time limits and elapsed times: nobody sets this clock, so a change of the wall clock moves neither
++static uint64_t
++dr_clock_ns(void)
++{
++	// on the stack: every thread has the whole fraction
++	mach_timebase_info_data_t timebase;
++
++	mach_timebase_info(&timebase);
++	return mach_absolute_time() * timebase.numer / timebase.denom;
++}
++/* END_DR_CLOCK */
++
+ /* START_DR_SIDE */
+ // A query on a thread of its own. The caller may leave before it ends, so nothing of it is in the caller's frame:
+ // caller and thread both hold the block, and the one which lets go last frees it.
+@@ -176,29 +189,27 @@ dr_side_start(const char* name, int type)
+ static bool
+ dr_side_wait(struct dr_side* side, long long ms)
+ {
+-	struct timespec until = { 0, 0 };
+-	struct timeval now;
++	uint64_t until = (ms < 0) ? 0 : dr_clock_ns() + (uint64_t)ms * 1000000ULL;
+ 	bool done;
+ 
+-	if (ms >= 0)
+-	{
+-		gettimeofday(&now, NULL);
+-		until.tv_sec = now.tv_sec + ms / 1000;
+-		until.tv_nsec = now.tv_usec * 1000L + (ms % 1000) * 1000000L;
+-		if (until.tv_nsec >= 1000000000L)
+-		{
+-			until.tv_sec++;
+-			until.tv_nsec -= 1000000000L;
+-		}
+-	}
+-
+ 	pthread_mutex_lock(&side->lock);
+ 	while (!side->done)
+ 	{
+ 		if (ms < 0)
+ 			pthread_cond_wait(&side->ended, &side->lock);
+-		else if (pthread_cond_timedwait(&side->ended, &side->lock, &until) != 0)
+-			break;
++		else
++		{
++			// what is left is counted again after every wakeup
++			uint64_t now = dr_clock_ns();
++			struct timespec left;
++
++			if (now >= until)
++				break;
++			left.tv_sec = (until - now) / 1000000000ULL;
++			left.tv_nsec = (until - now) % 1000000000ULL;
++			if (pthread_cond_timedwait_relative_np(&side->ended, &side->lock, &left) != 0)
++				break;
++		}
+ 	}
+ 	done = side->done;
+ 	pthread_mutex_unlock(&side->lock);
+@@ -226,6 +237,23 @@ dr_next(ns_msg* msg, int* i, int type, int size, ns_rr* rr)
+ 	return false;
+ }
+ 
++/* START_DR_OWNER */
++// The owner of a record in the form the mdns module of Libinfo gives a name: lower case, no final dot. Behind a
++// chain of CNAMEs the owner of an address record is the end of the chain, which is the canonical name.
++static const char*
++dr_owner(ns_rr* rr)
++{
++	char* p;
++
++	for (p = rr->name; *p != '\0'; p++)
++	{
++		if (*p >= 'A' && *p <= 'Z')
++			*p += 'a' - 'A';
++	}
++	return rr->name;
++}
++/* END_DR_OWNER */
++
+ // The h_errno values are the SI_STATUS_H_ERRNO_ ones; a reply without the wanted record is NO_DATA
+ static uint32_t
+ dr_status(const struct dr_question* q)
+@@ -240,9 +268,11 @@ static si_item_t *
+ dr_hostbyname(si_mod_t *si, const char *name, int af, const char *interface, uint32_t *err)
+ {
+ 	struct dr_question q = { name, 0, NULL, -1, 0 };
+-	int elem_length, i, count, found = 0, cancel_state;
++	int elem_length, i, count, found = 0, alias_count = 0, cancel_state;
+ 	ns_msg msg;
+ 	ns_rr rr;
++	char canon[NS_MAXDNAME];
++	char** aliases = NULL;
+ 	char* addr_buf = NULL;
+ 	char** addr_ptrs = NULL;
+ 	si_item_t* item = NULL;
+@@ -271,23 +301,35 @@ dr_hostbyname(si_mod_t *si, const char *name, int af, const char *interface, uin
+ 	{
+ 		addr_buf = malloc(count * elem_length);
+ 		addr_ptrs = calloc(count + 1, sizeof(char*));
++		aliases = calloc(count + 1, sizeof(char*));
+ 
+ 		for (i = 0; addr_buf != NULL && addr_ptrs != NULL && dr_next(&msg, &i, q.type, elem_length, &rr); found++)
+ 		{
++			if (found == 0)
++				strlcpy(canon, dr_owner(&rr), sizeof(canon));
+ 			addr_ptrs[found] = memcpy(addr_buf + found * elem_length, ns_rr_rdata(rr), elem_length);
+ 			ttl = MIN(ttl, ns_rr_ttl(rr));
+ 		}
++		// the aliases are the names which led to the canonical one
++		for (i = 0; aliases != NULL && dr_next(&msg, &i, ns_t_cname, 0, &rr);)
++		{
++			if ((aliases[alias_count] = strdup(dr_owner(&rr))) != NULL)
++				alias_count++;
++		}
+ 	}
+ 
+ 	if (found > 0)
+ 	{
+ 		item = (si_item_t *)LI_ils_create((af == AF_INET) ? "L4488s*44a" : "L4488s*44c", (unsigned long)si,
+ 				(af == AF_INET) ? CATEGORY_HOST_IPV4 : CATEGORY_HOST_IPV6, 1,
+-				(uint64_t)time(NULL) + ttl, 0LL, name, NULL, af, elem_length, addr_ptrs);
++				(uint64_t)time(NULL) + ttl, 0LL, canon, aliases, af, elem_length, addr_ptrs);
+ 	}
+ 	if (item == NULL && err != NULL)
+ 		*err = dr_status(&q);
+ 
++	while (alias_count > 0)
++		free(aliases[--alias_count]);
++	free(aliases);
+ 	free(addr_ptrs);
+ 	free(addr_buf);
+ 	free(q.buf);
+@@ -508,7 +550,7 @@ dr_addrinfo(si_mod_t *si, const void *node, const void *serv, uint32_t family, u
+ 		struct dr_question q6 = { node, ns_t_aaaa, NULL, -1, 0 };
+ 		const struct dr_question* six = &q6;	// the AAAA reply, of this thread or of the other
+ 		struct dr_side* side = NULL;
+-		struct timeval start, now;
++		uint64_t start;
+ 		si_list_t *out = NULL;
+ 		si_list_t *list;
+ 
+@@ -524,7 +566,7 @@ dr_addrinfo(si_mod_t *si, const void *node, const void *serv, uint32_t family, u
+ 			resolveV6 = resolveV6 && has6;
+ 		}
+ 
+-		gettimeofday(&start, NULL);
++		start = dr_clock_ns();
+ 
+ 		// macOS asks for both families at once; without a thread for that one query follows the other
+ 		if (resolveV4 && resolveV6 && (family == AF_UNSPEC || (flags & AI_ALL)))
+@@ -555,9 +597,7 @@ dr_addrinfo(si_mod_t *si, const void *node, const void *serv, uint32_t family, u
+ 			if (family == AF_UNSPEC && dr_open(&q4, &msg) && dr_next(&msg, &i, ns_t_a, 4, &rr))
+ 			{
+ 				// the time A took has passed once already, so this ends at twice that time plus the extra
+-				gettimeofday(&now, NULL);
+-				limit = (now.tv_sec - start.tv_sec) * 1000LL + (now.tv_usec - start.tv_usec) / 1000;
+-				limit = MAX(limit, 0) + DR_AAAA_EXTRA_MS;
++				limit = (long long)((dr_clock_ns() - start) / 1000000ULL) + DR_AAAA_EXTRA_MS;
+ 			}
+ 			if (dr_side_wait(side, limit))
+ 				six = &side->q;
+@@ -571,7 +611,7 @@ dr_addrinfo(si_mod_t *si, const void *node, const void *serv, uint32_t family, u
+ 
+ 				memcpy(&addr6, ns_rr_rdata(rr), sizeof(addr6));
+ 				list = si_addrinfo_list(si, flags, socktype, proto, NULL,
+-						&addr6, servPort, 0, NULL, (const char*) node);
++						&addr6, servPort, 0, NULL, dr_owner(&rr));
+ 
+ 				out = si_list_concat(out, list);
+ 				si_list_release(list);
+@@ -594,12 +634,12 @@ dr_addrinfo(si_mod_t *si, const void *node, const void *serv, uint32_t family, u
+ 					mapped.__u6_addr.__u6_addr32[3] = addr4.s_addr;
+ 
+ 					list = si_addrinfo_list(si, flags, socktype, proto, NULL,
+-							&mapped, servPort, 0, NULL, (const char*) node);
++							&mapped, servPort, 0, NULL, dr_owner(&rr));
+ 				}
+ 				else
+ 				{
+ 					list = si_addrinfo_list(si, flags, socktype, proto,
+-							&addr4, NULL, servPort, 0, (const char*) node, NULL);
++							&addr4, NULL, servPort, 0, dr_owner(&rr), NULL);
+ 				}
+ 
+ 				out = si_list_concat(out, list);
+diff --git a/lookup.subproj/search_module.c b/lookup.subproj/search_module.c
+index 2ab79f8..bdcbde2 100644
+--- a/lookup.subproj/search_module.c
++++ b/lookup.subproj/search_module.c
+@@ -488,12 +488,16 @@ search_host_byname(si_mod_t *si, const char *name, int af, const char *interface
+ 		item = si_host_byname(src, name, af, interface, err);
+ 		if (item != NULL)
+ 		{
++			// a module asked before this one had no answer: that is not a failure of the lookup
++			if (err != NULL) *err = SI_STATUS_NO_ERROR;
+ 			si_cache_add_item(search_cat_cache(pp, cat), src, item);
+ 			return item;
+ 		}
+ 	}
+ 
+-	if (err != NULL) *err = SI_STATUS_H_ERRNO_HOST_NOT_FOUND;
++	// the status is the one of the last module which gave one: a temporary failure stays temporary
++	if (err != NULL && *err == SI_STATUS_NO_ERROR)
++		*err = SI_STATUS_H_ERRNO_HOST_NOT_FOUND;
+ 	return NULL;
+ }
+ 
+@@ -530,12 +534,16 @@ search_host_byaddr(si_mod_t *si, const void *addr, int af, const char *interface
+ 		item = si_host_byaddr(src, addr, af, interface, err);
+ 		if (item != NULL)
+ 		{
++			// a module asked before this one had no answer: that is not a failure of the lookup
++			if (err != NULL) *err = SI_STATUS_NO_ERROR;
+ 			si_cache_add_item(search_cat_cache(pp, cat), src, item);
+ 			return item;
+ 		}
+ 	}
+ 
+-	if (err != NULL) *err = SI_STATUS_H_ERRNO_HOST_NOT_FOUND;
++	// the status is the one of the last module which gave one: a temporary failure stays temporary
++	if (err != NULL && *err == SI_STATUS_NO_ERROR)
++		*err = SI_STATUS_H_ERRNO_HOST_NOT_FOUND;
+ 	return NULL;
+ }
+ 
+@@ -778,12 +786,32 @@ search_wants_addrinfo(si_mod_t *si)
+ 	return 0;
+ }
+ 
++/* START_SEARCH_HAS_IPV6 */
++// An address of the list is IPv6 proper, not IPv4-mapped
++static int
++search_has_ipv6(const si_list_t *list)
++{
++	uint32_t i;
++
++	for (i = 0; i < list->count; i++)
++	{
++		const si_addrinfo_t *a = (const si_addrinfo_t *)((uintptr_t)list->entry[i] + sizeof(si_item_t));
++		const struct sockaddr_in6 *sa = (const struct sockaddr_in6 *)(const void *)a->ai_addr.x;
++
++		if ((a->ai_family == AF_INET6) && !IN6_IS_ADDR_V4MAPPED(&sa->sin6_addr)) return 1;
++	}
++
++	return 0;
++}
++/* END_SEARCH_HAS_IPV6 */
++
+ static si_list_t *
+ search_addrinfo(si_mod_t *si, const void *node, const void *serv, uint32_t family, uint32_t socktype, uint32_t protocol, uint32_t flags, const char *interface, uint32_t *err)
+ {
+ 	int i, cat;
+ 	search_si_private_t *pp;
+ 	si_list_t *list = NULL;
++	si_list_t *mapped = NULL;
+ 	si_mod_t *src;
+ 
+ 	if (err != NULL) *err = SI_STATUS_EAI_FAIL;
+@@ -802,11 +830,33 @@ search_addrinfo(si_mod_t *si, const void *node, const void *serv, uint32_t famil
+ 
+ 		if (src->vtable->sim_addrinfo != NULL)
+ 		{
+-			list = src->vtable->sim_addrinfo(src, node, serv, family, socktype, protocol, flags, interface, err);
+-			if (list != NULL) return list;
++			list = src->vtable->sim_addrinfo(src, node, serv, family, socktype, protocol,
++					(mapped == NULL) ? flags : (flags & ~(AI_V4MAPPED | AI_ALL)), interface, err);
++			if (list == NULL) continue;
++
++			/* START_SEARCH_ADDRINFO_V4MAPPED */
++			// AI_V4MAPPED must not cost a name its IPv6 address: an answer of mapped addresses only (an IPv4
++			// line of the hosts file) is kept, and the modules after it are asked for IPv6.
++			if (mapped != NULL)
++			{
++				if (flags & AI_ALL) list = si_list_concat(list, mapped);
++				si_list_release(mapped);
++				return list;
++			}
++			if ((family != AF_INET6) || !(flags & AI_V4MAPPED) || (flags & AI_NUMERICHOST) || search_has_ipv6(list))
++				return list;
++			mapped = list;
++			/* END_SEARCH_ADDRINFO_V4MAPPED */
+ 		}
+ 	}
+ 
++	if (mapped != NULL)
++	{
++		// the last module asked may have left "no such name"
++		if (err != NULL) *err = SI_STATUS_NO_ERROR;
++		return mapped;
++	}
++
+ 	if ((i > 0) && (err != NULL)) *err = SI_STATUS_EAI_NONAME;
+ 	return NULL;
+ }
+diff --git a/lookup.subproj/si_getaddrinfo.c b/lookup.subproj/si_getaddrinfo.c
+index 8f9e8e9..ede89a8 100644
+--- a/lookup.subproj/si_getaddrinfo.c
++++ b/lookup.subproj/si_getaddrinfo.c
+@@ -944,6 +944,14 @@ _gai_simple(si_mod_t *si, const void *nodeptr, const void *servptr, uint32_t fam
+ 		{
+ 			h6_item = si_host_byname(si, nodeptr, AF_INET6, interface, NULL);
+ 		}
++
++		/* START_SI_GETADDRINFO_V4MAPPED */
++		// AI_V4MAPPED: IPv4 answers as ::ffff:a.b.c.d for a name without IPv6, and beside it with AI_ALL
++		if ((family == AF_INET6) && (flags & AI_V4MAPPED) && ((h6_item == NULL) || (flags & AI_ALL)))
++		{
++			h4_item = si_host_byname(si, nodeptr, AF_INET, interface, NULL);
++		}
++		/* END_SI_GETADDRINFO_V4MAPPED */
+ 	}
+ 
+ 	if (h4_item != NULL)
+@@ -1996,20 +2004,20 @@ si_ipnode_byname(si_mod_t *si, const char *name, int family, int flags, const ch
+ 	if (want == WANT_A4_ONLY)
+ 	{
+ 		si_item_release(item6);
+-		if ((item4 == NULL) && (err != NULL)) *err = SI_STATUS_H_ERRNO_HOST_NOT_FOUND;
++		if ((item4 == NULL) && (err != NULL) && (*err == SI_STATUS_NO_ERROR)) *err = SI_STATUS_H_ERRNO_HOST_NOT_FOUND;
+ 		return item4;
+ 	}
+ 
+ 	if (want == WANT_A6_ONLY)
+ 	{
+ 		si_item_release(item4);
+-		if ((item6 == NULL) && (err != NULL)) *err = SI_STATUS_H_ERRNO_HOST_NOT_FOUND;
++		if ((item6 == NULL) && (err != NULL) && (*err == SI_STATUS_NO_ERROR)) *err = SI_STATUS_H_ERRNO_HOST_NOT_FOUND;
+ 		return item6;
+ 	}
+ 
+ 	if ((item6 == NULL) && (item4 == NULL))
+ 	{
+-		if (err != NULL) *err = SI_STATUS_H_ERRNO_HOST_NOT_FOUND;
++		if ((err != NULL) && (*err == SI_STATUS_NO_ERROR)) *err = SI_STATUS_H_ERRNO_HOST_NOT_FOUND;
+ 		return NULL;
+ 	}
+ 

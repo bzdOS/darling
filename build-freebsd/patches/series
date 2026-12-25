@@ -1065,6 +1065,11 @@ cocotron cocotron-wayland-connection-lost.patch
 xnu xnu-emulation-cancel-points.patch
 # darlingserver-psynch-refusal-log.patch: a psynch call that was refused leaves a line with its thread, code and lock
 darlingserver darlingserver-psynch-refusal-log.patch
+# libinfo-resolver-per-call-state.patch: each name lookup has its own resolver state and asks a configured server over
+# UDP with a time limit; errors, the reverse lookup, the search domains and AI_ADDRCONFIG work; the hosts file answers
+# before the server, its names without case; a silent AAAA query does not hold IPv4 back. Checked by
+# resolver-threads-probe.
+Libinfo libinfo-resolver-per-call-state.patch
 # no-sigpipe.patch: SO_NOSIGPIPE, F_SETNOSIGPIPE and F_GETNOSIGPIPE reach the host socket
 xnu no-sigpipe.patch
 # darlingserver-user-dirs.patch: the server reads user-dirs.dirs instead of running xdg-user-dir
@@ -1077,6 +1082,11 @@ xnu xnu-silent-success.patch
 # for never) disarmed the host timer, so every timeout already pending stayed unserved until another one was armed.
 # Checked by server-timer-arm-test.sh and wait-timer-probe. Applies after darlingserver-psynch-refusal-log.patch.
 darlingserver darlingserver-timer-never.patch
+# libinfo-resolver-rest.patch: the canonical name of a DNS answer is the owner of its address records; a success leaves
+# no failure status behind and a temporary failure stays TRY_AGAIN; AI_V4MAPPED maps an IPv4 line of the hosts file
+# without losing an IPv6 address; the AAAA limit is counted on a monotonic clock. All but the clock is checked by
+# resolver-threads-probe.
+Libinfo libinfo-resolver-rest.patch
 # darlingserver-async-runners.patch: a function queued behind one that blocks gets a runner of its own, and runners stay
 # instead of leaving. Back-to-back functions shared the idle runners, so a timer expiry behind a blocked one left every
 # timeout unserved. Checked by resume-selftest.sh.
