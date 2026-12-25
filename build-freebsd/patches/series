@@ -1215,3 +1215,6 @@ cocotron cocotron-appkit-spell-async.patch
 # cocotron-wayland-drag-drop.patch: drag and drop over wl_data_device, and the NSDraggingSession API.
 # Checked by wayland-drag-probe.
 cocotron cocotron-wayland-drag-drop.patch
+# libinfo-ipnode-byname-status.patch: an answer of either family leaves no failure status, and a temporary failure of the
+# AAAA lookup is not hidden by the A lookup. Checked by resolver-threads-probe.
+Libinfo libinfo-ipnode-byname-status.patch

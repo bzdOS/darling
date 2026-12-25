@@ -1,0 +1,34 @@
+--- a/lookup.subproj/si_getaddrinfo.c
++++ b/lookup.subproj/si_getaddrinfo.c
+@@ -1849,6 +1849,7 @@
+ 	build_hostent_t *out;
+ 	struct hostent *h;
+ 	uint64_t unused;
++	uint32_t status6;
+ 
+ 	memset(&addr4, 0, sizeof(struct in_addr));
+ 	memset(&addr6, 0, sizeof(struct in6_addr));
+@@ -1994,6 +1995,7 @@
+ 	{
+ 		item6 = si_host_byname(si, name, AF_INET6, interface, (uint32_t *)err);
+ 	}
++	status6 = (err != NULL) ? *err : SI_STATUS_NO_ERROR;
+ 
+ 	/* fetch IPv4 data if required */
+ 	if ((want == WANT_A4_ONLY) || (want == WANT_A6_PLUS_MAPPED_A4) || ((want == WANT_A6_OR_MAPPED_A4_IF_NO_A6) && (item6 == NULL)))
+@@ -2001,6 +2003,15 @@
+ 		item4 = si_host_byname(si, name, AF_INET, interface, (uint32_t *)err);
+ 	}
+ 
++	/* START_SI_IPNODE_BYNAME_STATUS */
++	// Each lookup writes *err. An answer of either family is a success, and without one a temporary failure stays.
++	if (err != NULL)
++	{
++		if ((item4 != NULL) || (item6 != NULL)) *err = SI_STATUS_NO_ERROR;
++		else if (status6 == SI_STATUS_H_ERRNO_TRY_AGAIN) *err = status6;
++	}
++	/* END_SI_IPNODE_BYNAME_STATUS */
++
+ 	if (want == WANT_A4_ONLY)
+ 	{
+ 		si_item_release(item6);

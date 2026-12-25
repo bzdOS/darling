@@ -237,6 +237,8 @@ static int answer(const unsigned char *q, int qlen, unsigned char *r, int tcp)
 		if (type == 28) { n += put_rr(r + n, "End.Chain.test", 28, a16, 16); an++; }
 	} else if (strcmp(name, "tryagain.test") == 0) {
 		rcode = 2;	/* SERVFAIL */
+	} else if (strcmp(name, "sixfail.test") == 0) {
+		rcode = type == 28 ? 2 : 3;	/* SERVFAIL for AAAA, NXDOMAIN for A */
 	} else if (strcmp(name, "only6.test") == 0) {
 		addr6(a16, 6);
 		if (type == 28) { n += put_rr(r + n, name, 28, a16, 16); an++; }
@@ -802,10 +804,10 @@ static void check_names(void)
 		fail("canonical name: not in lower case without a CNAME");
 }
 
-static void temporary(const char *what, int family, int flags)
+static void temporary(const char *name, const char *what, int family, int flags)
 {
 	int err = 0;
-	struct hostent *h = getipnodebyname("tryagain.test", family, flags, &err);
+	struct hostent *h = getipnodebyname(name, family, flags, &err);
 
 	if (h != NULL || err != TRY_AGAIN) {
 		printf(NAME " getipnodebyname %s: error=%d\n", what, err);
@@ -838,9 +840,20 @@ static void check_status(void)
 		printf(NAME " tryagain: h_errno=%d\n", h_errno);
 		fail("gethostbyname2: a temporary failure is not TRY_AGAIN");
 	}
-	temporary("IPv4", AF_INET, 0);
-	temporary("IPv6", AF_INET6, 0);
-	temporary("mapped", AF_INET6, AI_V4MAPPED);
+	temporary("tryagain.test", "IPv4", AF_INET, 0);
+	temporary("tryagain.test", "IPv6", AF_INET6, 0);
+	temporary("tryagain.test", "mapped", AF_INET6, AI_V4MAPPED);
+	temporary("sixfail.test", "mapped, AAAA alone failed", AF_INET6, AI_V4MAPPED);
+	temporary("sixfail.test", "mapped with AI_ALL, AAAA alone failed", AF_INET6, AI_V4MAPPED | AI_ALL);
+	/* both families are asked, one has an answer */
+	err = -1;
+	h = getipnodebyname("only6.test", AF_INET6, AI_V4MAPPED | AI_ALL, &err);
+	if (!h || err != 0) {
+		printf(NAME " AAAA alone with AI_ALL: h=%d error=%d\n", h != NULL, err);
+		fail("getipnodebyname: the family without an answer left its failure in the error number");
+	}
+	if (h)
+		freehostent(h);
 	h = gethostbyname2("n1.nx.test", AF_INET);
 	if (h != NULL || h_errno != HOST_NOT_FOUND)
 		fail("gethostbyname2: a name which does not exist is not HOST_NOT_FOUND");
