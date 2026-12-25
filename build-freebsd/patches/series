@@ -2,6 +2,43 @@
 # Content of a submodule = the commit the superproject records + its patches from this list, in order.
 # Applied and verified by build-freebsd/submodule-sync.py. A patch that got committed into the submodule
 # must leave this list in the same commit that moves the submodule pointer (the sync refuses it otherwise).
+# <submodule>-local-commits.patch: what this port committed to a submodule before it had a patch series.
+# The commit the superproject records is one upstream publishes, so a fresh clone can fetch it. Each of these
+# patches comes first in the order of its submodule.
+# IOKitUser-local-commits.patch: the seven IOKit headers of the SDK include path, as files instead of links into other repositories.
+IOKitUser IOKitUser-local-commits.patch
+# cocotron-local-commits.patch: the Wayland backend of AppKit, the includes and exports CoreGraphics needs here, a font fallback.
+cocotron cocotron-local-commits.patch
+# compiler-rt-local-commits.patch: atomic.c is built, it has the generic __atomic_* calls.
+compiler-rt compiler-rt-local-commits.patch
+# configd-local-commits.patch: the reachability stubs of SystemConfiguration answer with real objects instead of NULL.
+configd configd-local-commits.patch
+# copyfile-local-commits.patch: the membership calls of Libinfo, provided inside copyfile.
+copyfile copyfile-local-commits.patch
+# corefoundation-local-commits.patch: exports of the empty collections, kCFAllocatorDefault, hyphenation stubs and CFProxy constants.
+corefoundation corefoundation-local-commits.patch
+# darlingserver-local-commits.patch: the FreeBSD port of the server and of duct-tape.
+darlingserver darlingserver-local-commits.patch
+# dyld-local-commits.patch: a NULL check in _dyld_get_image_slide, dyld/VersionMap.h, a first pass without chained fixups.
+dyld dyld-local-commits.patch
+# foundation-local-commits.patch: NSData without the NSURLConnection types, persistent domains are stored, empty collection exports.
+foundation foundation-local-commits.patch
+# libc-local-commits.patch: the membership calls of Libinfo for ACL translation, strtoq typed as the Darwin header has it.
+libc libc-local-commits.patch
+# libkqueue-local-commits.patch: a knote that cannot be copied out is reported instead of aborting the guest.
+libkqueue libkqueue-local-commits.patch
+# libmalloc-local-commits.patch: the arm64 build, a raw line on fd 2 before abort.
+libmalloc libmalloc-local-commits.patch
+# libplatform-local-commits.patch: the arm64 build, os_unfair_lock exported to the sibling libraries, lock traces.
+libplatform libplatform-local-commits.patch
+# libxpc-local-commits.patch: IOKit/hidsystem/IOLLEvent.h for the CoreGraphics include.
+libxpc libxpc-local-commits.patch
+# objc4-local-commits.patch: the arm64 build, a malloc zone may report a larger usable size.
+objc4 objc4-local-commits.patch
+# syslog-local-commits.patch: the membership and configuration profile calls asl needs, uuid strings without uuid_string_t.
+syslog syslog-local-commits.patch
+# xnu-local-commits.patch: the arm64 guest libraries, failure reports of libsystem_kernel and fixes of its host calls.
+xnu xnu-local-commits.patch
 xnu xnu-ulock-ret-probe.patch
 # xnu-ulock-noerrno-contract.patch: ULF_NO_ERRNO contract (xnu ulock_wait2/ulock_wake
 # munge_retval returns the error as the syscall return value -errno, not through
@@ -56,7 +93,6 @@ cocotron cocotron-appkit-crashpad-conform.patch
 xnu xnu-dserver-rpc-send-retry-enobufs.patch
 dyld dyld-freebsd-rebase.patch
 xnu xnu-bsd-machine-i386-types.patch
-IOKitUser IOKitUser-stub-files.patch
 libc libc-stub-files.patch
 libdispatch libdispatch-stub-files.patch
 libsystem libsystem-stub-files.patch
@@ -151,7 +187,7 @@ cocotron cocotron-onyx2d-png-straight-alpha-layouts.patch
 # (the server's main loop) owns the mutex by holding that queue lock, with no owner recorded, so
 # the attempt succeeded on a held lock and dropped the holder's: waitq_pull_thread_locked removed
 # a waiter the holder had just selected and re_queue_tail panicked on its cleared links.
-# Applies to gitlink 2c11fe2 after darlingserver-s2c-reply-match.patch.
+# Applies after darlingserver-s2c-reply-match.patch.
 darlingserver darlingserver-mutex-try-lock-owner.patch
 # darlingserver-interrupt-own-context.patch: the resume context of an interrupted call lived in the
 # thread, not next to its saved stack. An interrupt_enter microthread that parked on a contended lock

@@ -3,7 +3,7 @@ diff -ru a/src/process.cpp b/src/process.cpp
 +++ b/src/process.cpp
 @@ -36,6 +36,7 @@
  #endif
- #include <sys/ptrace.h> /* PT_ATTACH/PT_DETACH — #198 process_vm_readv/writev shim needs an active attach */
+ #include <sys/ptrace.h> /* PT_ATTACH/PT_DETACH — the process_vm_readv/writev shim needs an active attach */
  #include <sys/wait.h>   /* waitpid — sync with PT_ATTACH's stop before PT_IO */
 +void dsdiagRingEvent(int kind, int tid, int nstid, uint64_t n); /* thread.cpp: diag ring */
  #endif

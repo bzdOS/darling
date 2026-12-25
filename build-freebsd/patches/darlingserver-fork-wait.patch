@@ -82,7 +82,7 @@
  #include <sys/user.h>   /* struct kinfo_proc */
 +#include <sys/proc.h>   /* SZOMB */
  #endif
- #include <sys/ptrace.h> /* PT_ATTACH/PT_DETACH — #198 process_vm_readv/writev shim needs an active attach */
+ #include <sys/ptrace.h> /* PT_ATTACH/PT_DETACH — the process_vm_readv/writev shim needs an active attach */
  #include <sys/wait.h>   /* waitpid — sync with PT_ATTACH's stop before PT_IO */
 @@ -495,7 +496,7 @@
  	return _readOrWriteMemory(true, remoteAddress, const_cast<void*>(localBuffer), length, errorCode);

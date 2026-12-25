@@ -1,0 +1,41 @@
+diff --git a/src/linux/platform.c b/src/linux/platform.c
+index 482ffb29d4ddc2c7bd7e3eb74bc5be4e79af052a..4a431e307915c88ef7b5a371e0922ddbc363198a 100644
+--- a/src/linux/platform.c
++++ b/src/linux/platform.c
+@@ -17,6 +17,9 @@
+ # define _GNU_SOURCE
+ # include <poll.h>
+ #include <pthread.h>
++#include <stdio.h>
++#include <unistd.h>
++#include <errno.h>
+ #include "../common/private.h"
+ 
+ #ifdef DARLING
+@@ -212,9 +215,24 @@ linux_kevent_copyout(struct kqueue *kq, int nready,
+         filt = &kq->kq_filt[~(kn->kev.filter)];
+         rv = filt->kf_copyout(event, kn, ev);
+         if (slowpath(rv < 0)) {
++            char diag[128];
++            int diag_errno = errno;
++            int diag_len = snprintf(diag, sizeof(diag),
++                "libkqueue: knote_copyout failed filter=%d rv=%d errno=%d ident=%llu\n",
++                (int)kn->kev.filter, rv, diag_errno, (unsigned long long)kn->kev.ident);
++            if (diag_len > 0)
++                (void)write(2, diag, (size_t)diag_len);
+             dbg_puts("knote_copyout failed");
+-            /* XXX-FIXME: hard to handle this without losing events */
+-            abort();
++            /* The event is lost, the guest is not: report the failure to the caller
++             * (kevent64 -> -1 with errno), as posix_kevent_copyout does, instead of
++             * aborting the whole process. errno must be non-zero: the syscall wrapper
++             * turns a negative return into -errno, and errno == 0 would look like a
++             * timeout to the caller. */
++            if (diag_errno == 0)
++                diag_errno = EFAULT;
++            errno = diag_errno;
++            nret = -1;
++            break;
+         }
+ 
+         /* If an empty kevent structure is returned, the event is discarded. */

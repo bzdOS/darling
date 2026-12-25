@@ -107,9 +107,8 @@ file with the right name is enough to let that `#include` succeed.
   (`"-RRRRRGGGGGBBBBB"`, 1 ignored + 5 red + 6 green + 5 blue; and
   `"--------RRRRRRRRGGGGGGGGBBBBBBBB"`, 8 ignored + 8 red + 8 green + 8
   blue). That path is a real 76 KB tracked file of the `IOKitUser`
-  **submodule** (commit b164735, "stage IOKit headers in the SDK include
-  path"), so a superproject `git grep` never searches it -- which is how
-  the identifiers read as "defined nowhere". Still NOT VERIFIED: that
+  **submodule** (written by `IOKitUser-local-commits.patch`), so a superproject
+  `git grep` does not search the checked-out file. Still NOT VERIFIED: that
   copy's fidelity to the SDK revision this port targets, and what
   consumers compare the returned pixel encoding against (AppKit, out of
   scope, per the SPEC).

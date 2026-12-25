@@ -1,0 +1,76 @@
+diff --git a/runtime/CMakeLists.txt b/runtime/CMakeLists.txt
+index be9456abc2715c7a484675a03273d8f03dbbeb4c..6637af25f219beccca177cd338e9c1e4c0dba0c7 100644
+--- a/runtime/CMakeLists.txt
++++ b/runtime/CMakeLists.txt
+@@ -15,15 +15,21 @@ endif(COMMAND cmake_policy)
+ add_definitions(-D__STDC_NO_ATOMICS__)
+ 
+ # Override DEBUG CFLAGS because -O0 has been triggering strange bugs
+-set(CMAKE_C_FLAGS_DEBUG "-ggdb -DOBJC_IS_DEBUG_BUILD=1")
+-set(CMAKE_CXX_FLAGS_DEBUG "-ggdb -DOBJC_IS_DEBUG_BUILD=1")
++set(CMAKE_C_FLAGS_DEBUG "-ggdb")
++set(CMAKE_CXX_FLAGS_DEBUG "-ggdb")
+ 
+ set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -nostdinc -O2 -D__DARWIN_UNIX03 -fPIC -fblocks -fobjc-legacy-dispatch -fvisibility-inlines-hidden -fstrict-aliasing -fno-delete-null-pointer-checks")
+ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -nostdinc -nostdinc++ -O2 -std=gnu++14 -D__DARWIN_UNIX03 -fPIC -fblocks -fobjc-legacy-dispatch \
+ 			-fno-rtti -fno-exceptions -Wno-c++11-narrowing -fvisibility-inlines-hidden -Wno-invalid-offsetof -Wno-deprecated-objc-isa-usage \
+ 			-Wno-cast-of-sel-type -Wstrict-aliasing=2 -Wstrict-overflow=4 -fstrict-aliasing -fno-delete-null-pointer-checks")
+ 
+-add_definitions(-DOBJC_NO_GC -DOBJC_IS_DEBUG_BUILD=1)
++# OBJC_IS_DEBUG_BUILD must match objc-config.h's DEBUG (which is !NDEBUG).
++# Release/RelWithDebInfo/MinSizeRel inject -DNDEBUG -> DEBUG=0 -> need =0.
++# Debug and empty build types do not -> DEBUG=1 -> need =1.
++add_compile_definitions(
++	OBJC_NO_GC
++	$<IF:$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>,$<CONFIG:MinSizeRel>>,OBJC_IS_DEBUG_BUILD=0,OBJC_IS_DEBUG_BUILD=1>
++)
+ add_definitions(-DTARGET_OS_IPHONE=0 -DOS_OBJECT_USE_OBJC=0 -D_LIBCPP_VISIBLE="")
+ 
+ include_directories(${CMAKE_CURRENT_SOURCE_DIR})
+diff --git a/runtime/isa.h b/runtime/isa.h
+index 8b552c2f3737bbfb6272895a80cfac47e8d725dd..bdaa53f99e5d166d6f8af7094cb3d628f1e31e6e 100644
+--- a/runtime/isa.h
++++ b/runtime/isa.h
+@@ -71,6 +71,25 @@
+         uintptr_t extra_rc          : 8
+ #     define RC_ONE   (1ULL<<56)
+ #     define RC_HALF  (1ULL<<7)
++#   elif defined(DARLING) && defined(PLATFORM_MacOSX)
++    // Darling on ARM64 macOS: use same layout as x86_64 to cover
++    // the full macOS virtual address space (MACH_VM_MAX_ADDRESS 0x7FFFFE000000)
++#     define ISA_MASK        0x00007ffffffffff8ULL
++#     define ISA_MAGIC_MASK  0x001f800000000001ULL
++#     define ISA_MAGIC_VALUE 0x001d800000000001ULL
++#     define ISA_HAS_CXX_DTOR_BIT 1
++#     define ISA_BITFIELD                                                      \
++        uintptr_t nonpointer        : 1;                                       \
++        uintptr_t has_assoc         : 1;                                       \
++        uintptr_t has_cxx_dtor      : 1;                                       \
++        uintptr_t shiftcls          : 44; /*MACH_VM_MAX_ADDRESS 0x7FFFFE000000*/ \
++        uintptr_t magic             : 6;                                       \
++        uintptr_t weakly_referenced : 1;                                       \
++        uintptr_t unused            : 1;                                       \
++        uintptr_t has_sidetable_rc  : 1;                                       \
++        uintptr_t extra_rc          : 8
++#     define RC_ONE   (1ULL<<56)
++#     define RC_HALF  (1ULL<<7)
+ #   else
+ #     define ISA_MASK        0x0000000ffffffff8ULL
+ #     define ISA_MAGIC_MASK  0x000003f000000001ULL
+diff --git a/runtime/objc-runtime-new.mm b/runtime/objc-runtime-new.mm
+index df3f9fa36520306763753347040a9dad6f4d756f..fc92c65d7037ed232abd26b7052d7afa3ce12489 100644
+--- a/runtime/objc-runtime-new.mm
++++ b/runtime/objc-runtime-new.mm
+@@ -2590,7 +2590,11 @@ static void validateAlreadyRealizedClass(Class cls) {
+ 
+     // Note: this check will need some adjustment if class_rw_t's
+     // size changes to not match the malloc bucket.
+-    if (rwSize != sizeof(class_rw_t))
++    // A third-party malloc zone may report a larger usable size than the
++    // request (PartitionAlloc, with its in-slot metadata, reports 40 for the
++    // 32 bytes of a class_rw_t). A block smaller than class_rw_t, or no heap
++    // block at all (size 0), is still corrupt.
++    if (rwSize < sizeof(class_rw_t))
+         _objc_fatal("realized class %p has corrupt data pointer %p", cls, rw);
+ #endif
+ }

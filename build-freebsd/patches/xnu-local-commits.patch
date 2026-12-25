@@ -1,0 +1,3747 @@
+diff --git a/darling/src/libsystem_kernel/CMakeLists.txt b/darling/src/libsystem_kernel/CMakeLists.txt
+index e14e7ea9ddefba0a909d42891c34f45378c1dde6..c6b7a3ae371254bd74abcf24932f94625f6b6ac0 100644
+--- a/darling/src/libsystem_kernel/CMakeLists.txt
++++ b/darling/src/libsystem_kernel/CMakeLists.txt
+@@ -10,7 +10,11 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR})
+ 
+ add_subdirectory(emulation)
+ 
+-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -msse -msse2 -msse3 -w -fblocks -ffreestanding")
++# DARLING: -msse* is x86-only; gate by target arch.
++if (TARGET_i386 OR TARGET_x86_64)
++	set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -msse -msse2 -msse3")
++endif()
++set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -w -fblocks -ffreestanding")
+ 
+ # Why -bind_at_load is necessary:
+ # I couldn't find something like -Bsymbolic in Apple's ld
+@@ -46,6 +50,8 @@ add_circular(system_kernel FAT
+ 		system_c
+ 		compiler_rt
+ 		system_dyld
++	STRONG_SIBLINGS
++		platform
+ 	DEPENDENCIES
+ 		libsimple_darling
+ )
+diff --git a/darling/src/libsystem_kernel/emulation/CMakeLists.txt b/darling/src/libsystem_kernel/emulation/CMakeLists.txt
+index 5b2e765dfba7f1ff923dd87728447739a418e4c9..bf6096e673406299a9476a34a1c90a91304314fe 100644
+--- a/darling/src/libsystem_kernel/emulation/CMakeLists.txt
++++ b/darling/src/libsystem_kernel/emulation/CMakeLists.txt
+@@ -141,6 +141,7 @@ set(xnu_syscall_bsd_sources
+ 	src/xnu_syscall/bsd/impl/kqueue/kevent_qos.c
+ 	src/xnu_syscall/bsd/impl/kqueue/kqueue.c
+ 	src/xnu_syscall/bsd/impl/misc/abort_with_payload.c
++	src/xnu_syscall/bsd/impl/misc/mremap_encrypted.c
+ 	src/xnu_syscall/bsd/impl/misc/clonefile.c
+ 	src/xnu_syscall/bsd/impl/misc/csops.c
+ 	src/xnu_syscall/bsd/impl/misc/csrctl.c
+diff --git a/darling/src/libsystem_kernel/emulation/include/common/base.h b/darling/src/libsystem_kernel/emulation/include/common/base.h
+index 207dae687ce6d51fd4a3188b61d51bd109e1d5ef..b3e75915d081d60bd94f25fac144f4bb344fda24 100644
+--- a/darling/src/libsystem_kernel/emulation/include/common/base.h
++++ b/darling/src/libsystem_kernel/emulation/include/common/base.h
+@@ -34,7 +34,7 @@ int __linux_syscall(int nr, ...);
+ 
+ #endif /* BUILDING_BASE_C */
+ 
+-#ifdef __x86_64__
++#if defined(__x86_64__) || defined(__aarch64__)
+ #	define LL_ARG(x) (x)
+ #else
+ #	define LL_ARG(x) ((union { long long ll; long l[2]; }){ .ll = x }).l[0], \
+diff --git a/darling/src/libsystem_kernel/emulation/include/common/simple.h b/darling/src/libsystem_kernel/emulation/include/common/simple.h
+index 38496fa616aca2c47aea8c70f4ba109b54685ae7..ee2434532eb7eaec3721e83e63249d230f66f5e9 100644
+--- a/darling/src/libsystem_kernel/emulation/include/common/simple.h
++++ b/darling/src/libsystem_kernel/emulation/include/common/simple.h
+@@ -37,6 +37,19 @@ char* __simple_readline(int fd, struct simple_readline_buf* buf, char* out, int
+ __attribute__((noreturn))
+ void __simple_abort(void);
+ 
++// Aborts after logging `what`/`code` straight to fd 2 with the raw write syscall.
++// printf and kprintf go through the server RPC, which is exactly what just failed,
++// so the reason is lost before the abort lands; the raw syscall survives as long as
++// the process does (the sigexc_note precedent).
++__attribute__((noreturn))
++void __simple_abort_note(const char* what, long code);
++
++// Prints a raw-write backtrace of the calling thread to fd 2, each frame with its
++// module base and name resolved through dladdr. Used to name the guest initiator of
++// an abort before the PthreadKill MIG request is sent; the line survives the death
++// of the RPC channel (the sigexc_note precedent). `what` is a short tag.
++void __simple_backtrace_note(const char* what);
++
+ CPP_EXTERN_END
+ 
+ #endif // LINUX_DEBUG_H
+diff --git a/darling/src/libsystem_kernel/emulation/include/conversion/fcntl/open.h b/darling/src/libsystem_kernel/emulation/include/conversion/fcntl/open.h
+index 61fd673453bff88391871ee9293fe3db5427d0be..adc53c1fec7bf442db02c5bf293dbb0f88bc8901 100644
+--- a/darling/src/libsystem_kernel/emulation/include/conversion/fcntl/open.h
++++ b/darling/src/libsystem_kernel/emulation/include/conversion/fcntl/open.h
+@@ -13,9 +13,19 @@
+ #define LINUX_O_SYNC 04010000
+ #define LINUX_O_ASYNC 020000
+ #define LINUX_O_CLOEXEC 02000000
+-#define LINUX_O_LARGEFILE 0100000
+-#define LINUX_O_NOFOLLOW 0400000
+-#define LINUX_O_DIRECTORY 0200000
++// O_DIRECTORY/O_NOFOLLOW/O_LARGEFILE differ between x86_64 and aarch64 in the
++// Linux kernel uapi headers. aarch64 overrides them in <asm/fcntl.h> while
++// x86_64 inherits asm-generic values. Get this wrong and open(path, O_DIRECTORY)
++// becomes open(path, O_DIRECT) on aarch64 → EINVAL on regular directories.
++#if defined(__aarch64__) || defined(__arm64__)
++#  define LINUX_O_DIRECTORY 040000  /* aarch64: 0x4000 */
++#  define LINUX_O_NOFOLLOW 0100000  /* aarch64: 0x8000 */
++#  define LINUX_O_LARGEFILE 0400000 /* aarch64: 0x20000 */
++#else
++#  define LINUX_O_LARGEFILE 0100000
++#  define LINUX_O_NOFOLLOW 0400000
++#  define LINUX_O_DIRECTORY 0200000
++#endif
+ 
+ #define BSD_O_RDONLY 0
+ #define BSD_O_WRONLY 1
+diff --git a/darling/src/libsystem_kernel/emulation/include/conversion/signal/sigaction.h b/darling/src/libsystem_kernel/emulation/include/conversion/signal/sigaction.h
+index fcba08dbe5cc96d9261401c74f3cde2a74490a81..e164580be8ceabeb5d5578ae6619fe6a35b8c716 100644
+--- a/darling/src/libsystem_kernel/emulation/include/conversion/signal/sigaction.h
++++ b/darling/src/libsystem_kernel/emulation/include/conversion/signal/sigaction.h
+@@ -101,7 +101,7 @@ struct linux_sigaction
+ 	linux_sigset_t sa_mask;
+ };
+ 
+-#ifdef __x86_64__
++#if defined(__x86_64__)
+ typedef struct _fpstate {
+         unsigned short cwd, swd, ftw, fop;
+         unsigned long long rip, rdp;
+@@ -123,7 +123,7 @@ struct linux_gregset
+ 	long long err, trapno, oldmask, cr2;
+ };
+ 
+-#else // now the i386 version
++#elif defined(__i386__)
+ 
+ typedef struct _fpstate {
+         unsigned long cw, sw, tag, ipoff, cssel, dataoff, datasel;
+@@ -150,16 +150,51 @@ struct linux_gregset
+ 	int trapno, err, eip, cs, efl, uesp;
+ 	int ss;
+ };
++
++#elif defined(__aarch64__) || defined(__arm64__)
++
++// ARM64 Linux FPSIMD context header
++struct linux_aarch64_ctx {
++	unsigned int magic;
++	unsigned int size;
++};
++
++// ARM64 Linux FPSIMD state (embedded in sigcontext.__reserved)
++struct linux_fpsimd_context {
++	struct linux_aarch64_ctx head;
++	unsigned int fpsr;
++	unsigned int fpcr;
++	__uint128_t vregs[32];
++};
++
++typedef struct linux_fpsimd_context *linux_fpregset_t;
++
++// ARM64 Linux general-purpose registers (matches sigcontext layout)
++struct linux_gregset
++{
++	unsigned long long regs[31]; // x0-x30
++	unsigned long long sp;
++	unsigned long long pc;
++	unsigned long long pstate;
++	unsigned long long fault_address;
++};
++
+ #endif
+ 
+ struct linux_mcontext
+ {
++#if defined(__aarch64__) || defined(__arm64__)
++	struct linux_gregset gregs;
++	// On ARM64 Linux, fpsimd is in __reserved area of sigcontext
++	unsigned char __reserved[4096] __attribute__((__aligned__(16)));
++#else
+ 	struct linux_gregset gregs;
+ 	linux_fpregset_t fpregs;
+ #ifdef __x86_64__
+ 	unsigned long long __reserved[8];
+ #else
+ 	unsigned long oldmask, cr2;
++#endif
+ #endif
+ 	// +reserved
+ };
+@@ -184,12 +219,16 @@ struct bsd_exception_state
+ 
+ struct bsd_thread_state
+ {
+-#ifdef __x86_64__
++#if defined(__x86_64__)
+ 	long long rax, rbx, rcx, rdx, rdi, rsi, rbp, rsp, r8, r9, r10;
+ 	long long r11, r12, r13, r14, r15, rip, rflags, cs, fs, gs;
+-#else
++#elif defined(__i386__)
+ 	int eax, ebx, ecx, edx, edi, esi, ebp, esp, ss, eflags;
+ 	int eip, cs, ds, es, fs, gs;
++#elif defined(__aarch64__) || defined(__arm64__)
++	unsigned long long x[29];
++	unsigned long long fp, lr, sp, pc;
++	unsigned int cpsr;
+ #endif
+ };
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/include/conversion/stat/common.h b/darling/src/libsystem_kernel/emulation/include/conversion/stat/common.h
+index e79d4967cf78f8f5d43421771ee9cd4ec5be6627..9e85cc841a0a11918a16f97a10260169d32dc693 100644
+--- a/darling/src/libsystem_kernel/emulation/include/conversion/stat/common.h
++++ b/darling/src/libsystem_kernel/emulation/include/conversion/stat/common.h
+@@ -42,6 +42,47 @@ struct linux_stat {
+ 	unsigned long long      st_ino;
+ };
+ 
++#elif defined(__aarch64__) || defined(__arm64__)
++
++/* Linux ARM64 follows the generic ABI; layout is different from x86_64:
++ *  - st_mode/uid/gid come right after dev/ino (no extra st_nlink upfront)
++ *  - st_blksize is `int` not `long`
++ *  - field order matches asm-generic/stat.h
++ */
++typedef unsigned long long __kernel_ulong_t;
++typedef long long __kernel_long_t;
++
++#ifdef st_atime
++#	undef st_atime
++#	undef st_mtime
++#	undef st_ctime
++#	undef __unused
++#endif
++
++struct linux_stat {
++	__kernel_ulong_t  st_dev;          /* 0 */
++	__kernel_ulong_t  st_ino;          /* 8 */
++	unsigned int      st_mode;         /* 16 */
++	unsigned int      st_nlink;        /* 20 */
++	unsigned int      st_uid;          /* 24 */
++	unsigned int      st_gid;          /* 28 */
++	__kernel_ulong_t  st_rdev;         /* 32 */
++	__kernel_ulong_t  __pad1;          /* 40 */
++	__kernel_long_t   st_size;         /* 48 */
++	int               st_blksize;      /* 56 */
++	int               __pad2;          /* 60 */
++	__kernel_long_t   st_blocks;       /* 64 */
++
++	__kernel_ulong_t  st_atime;        /* 72 */
++	__kernel_ulong_t  st_atime_nsec;   /* 80 */
++	__kernel_ulong_t  st_mtime;        /* 88 */
++	__kernel_ulong_t  st_mtime_nsec;   /* 96 */
++	__kernel_ulong_t  st_ctime;        /* 104 */
++	__kernel_ulong_t  st_ctime_nsec;   /* 112 */
++	unsigned int      __unused4;       /* 120 */
++	unsigned int      __unused5;       /* 124 */
++};
++
+ #else
+ 
+ typedef unsigned long long __kernel_ulong_t;
+@@ -142,10 +183,16 @@ struct linux_statfs64
+ };
+ 
+ struct stat;
++#if !defined(__aarch64__) && !defined(__arm64__)
+ struct stat64;
++#endif
+ 
+ void stat_linux_to_bsd(const struct linux_stat* lstat, struct stat* stat);
++#if defined(__aarch64__) || defined(__arm64__)
++void stat_linux_to_bsd64(const struct linux_stat* lstat, struct stat* stat);
++#else
+ void stat_linux_to_bsd64(const struct linux_stat* lstat, struct stat64* stat);
++#endif
+ void statfs_linux_to_bsd(const struct linux_statfs64* lstat, struct bsd_statfs* stat);
+ void statfs_linux_to_bsd64(const struct linux_statfs64* lstat, struct bsd_statfs64* stat);
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/include/linux_premigration/resources/dserver-rpc-defs.h b/darling/src/libsystem_kernel/emulation/include/linux_premigration/resources/dserver-rpc-defs.h
+index f6588cc53a2d8bd26753a58636fd515260bd6310..3ad91bf7a723098830d21d3385ef3329571405e4 100644
+--- a/darling/src/libsystem_kernel/emulation/include/linux_premigration/resources/dserver-rpc-defs.h
++++ b/darling/src/libsystem_kernel/emulation/include/linux_premigration/resources/dserver-rpc-defs.h
+@@ -75,6 +75,9 @@ struct linux_sockaddr_un {
+ 
+ #define dserver_rpc_hooks_memcpy memcpy
+ 
++// The single-shot sender below is renamed to dserver_rpc_hooks_send_message_once; the retrying
++// dserver_rpc_hooks_send_message is defined at the end of this header.
++#define dserver_rpc_hooks_send_message dserver_rpc_hooks_send_message_once
+ static long int dserver_rpc_hooks_send_message(int socket, const dserver_rpc_hooks_msghdr_t* message) {
+ #ifdef __NR_socketcall
+ 	return LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_SENDMSG, ((long[6]) { socket, message, 0 }));
+@@ -296,3 +299,27 @@ static void dserver_rpc_hooks_atomic_end(dserver_rpc_hooks_atomic_save_t* atomic
+ 
+ extern void __dserver_rpc_hooks_push_reply(int socket, const dserver_rpc_hooks_msghdr_t* reply, size_t size);
+ #define dserver_rpc_hooks_push_reply __dserver_rpc_hooks_push_reply
++
++// A full server receive queue makes sendmsg fail with ENOBUFS (or EAGAIN); every caller turns that
++// into an abort. Retry with a bounded backoff: a few sched_yield()s, then poll() sleeps of 1, 2, 4, 8
++// and then 10 ms, about 2 s in total, after which the error is returned as before. Any other error
++// (ECONNREFUSED included) is returned at once.
++#undef dserver_rpc_hooks_send_message
++__attribute__((unused)) static long int dserver_rpc_hooks_send_message(int socket, const dserver_rpc_hooks_msghdr_t* message) {
++	long int ret = dserver_rpc_hooks_send_message_once(socket, message);
++	int waited_ms = 0;
++	int step = 0;
++	while ((ret == -LINUX_ENOBUFS || ret == -LINUX_EAGAIN) && waited_ms < 2000) {
++		if (step < 4) {
++			LINUX_SYSCALL(__NR_sched_yield);
++		} else {
++			int ms = 1 << (step - 4);
++			if (ms > 10) ms = 10;
++			LINUX_SYSCALL(__NR_poll, 0, 0, ms);
++			waited_ms += ms;
++		}
++		step++;
++		ret = dserver_rpc_hooks_send_message_once(socket, message);
++	}
++	return ret;
++}
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/abort_with_payload.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/abort_with_payload.h
+index 830cb5dd9b4f132bff8588e33259dc4ba8a5c0f9..ebd3df40413715e5ef9a00edaab01c800a2e348e 100644
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/abort_with_payload.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/abort_with_payload.h
+@@ -2,5 +2,6 @@
+ #define LINUX_ABORT_WITH_PAYLOAD_H
+ 
+ long sys_abort_with_payload(unsigned int reason_namespace, unsigned long long reason_code, void *payload, unsigned int payload_size, const char *reason_string, unsigned long long reason_flags);
++long sys_terminate_with_payload(int pid, unsigned int reason_namespace, unsigned long long reason_code, void *payload, unsigned int payload_size, const char *reason_string, unsigned long long reason_flags);
+ 
+ #endif // LINUX_ABORT_WITH_PAYLOAD_H
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/mremap_encrypted.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/mremap_encrypted.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..53fa15a08388b4a9561659123f2ef1b12811c4fe
+--- /dev/null
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/mremap_encrypted.h
+@@ -0,0 +1,6 @@
++#ifndef LINUX_MREMAP_ENCRYPTED_H
++#define LINUX_MREMAP_ENCRYPTED_H
++
++long sys_mremap_encrypted(void* addr, unsigned long len, unsigned int cryptid, unsigned int cputype, unsigned int cpusubtype);
++
++#endif
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/machdep/impl/tls.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/machdep/impl/tls.h
+index b9ab3ac4649b6611679841f21c54ae7252384daf..df020b90df9c5ff20520292e3a6316d741f203e8 100644
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/machdep/impl/tls.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/machdep/impl/tls.h
+@@ -5,4 +5,8 @@
+ 
+ void sys_thread_set_tsd_base(void* ptr, int unk);
+ 
++#if defined(__aarch64__)
++void* sys_thread_get_tsd_base(void);
++#endif
++
+ #endif // LINUX_TLS_H
+diff --git a/darling/src/libsystem_kernel/emulation/src/common/simple.c b/darling/src/libsystem_kernel/emulation/src/common/simple.c
+index c645c65365428bce9cb89e59d4d035e0af55d6b0..6b9b85ce63e27a5461f6b5fb71fd9328473752ce 100644
+--- a/darling/src/libsystem_kernel/emulation/src/common/simple.c
++++ b/darling/src/libsystem_kernel/emulation/src/common/simple.c
+@@ -576,8 +576,133 @@ have_nl:
+ 	return out;
+ }
+ 
++__attribute__ ((visibility ("default")))
++void __simple_abort_note(const char* what, long code) {
++	char buf[128];
++	int len = __simple_sprintf(buf, "ABORT-MARKER: %s failed code=%ld (aborting)\n", what, code);
++	if (len > 0)
++		LINUX_SYSCALL(__NR_write, 2, buf, len);
++	__simple_abort();
++};
++
++// Minimal Dl_info / dladdr so this freestanding file needs no dlfcn.h. libdyld is
++// loaded before libsystem_kernel (it is the loader), so the undefined reference
++// resolves at load time like dyld_stub_binder does.
++typedef struct __simple_dl_info {
++	const char* dli_fname;
++	void* dli_fbase;
++	const char* dli_sname;
++	void* dli_saddr;
++} __simple_Dl_info;
++extern int dladdr(const void* addr, __simple_Dl_info* info);
++
++__attribute__ ((visibility ("default")))
++__attribute__((optimize("no-omit-frame-pointer")))
++void __simple_backtrace_note(const char* what) {
++	char buf[256];
++	int len;
++
++	len = __simple_sprintf(buf, "ABORT-CALLER: %s backtrace:\n", what ? what : "(?)");
++	if (len > 0)
++		LINUX_SYSCALL(__NR_write, 2, buf, len);
++
++	// Frame-pointer walk: [fp] is the caller's fp, [fp+8] the return address into
++	// the caller. This function and sys_pthread_kill carry no-omit-frame-pointer, so
++	// the chain is intact at least up to the libc abort caller. Collect first, then
++	// print: dladdr on the huge guest framework costs ~2 s per call, enough to push
++	// the abort past the wrapper timeout, so resolve only the first and the top frame
++	// and print the rest raw (the head maps them by address against the named base).
++	void* frames[16];
++	int n = 0;
++	void** fp = (void**)__builtin_frame_address(0);
++	while (fp && n < 16) {
++		void* ret = fp[1];
++		if (!ret)
++			break;
++		frames[n++] = ret;
++		void** next = (void**)fp[0];
++		// A frame record must move strictly up the stack, else stop (corrupt chain).
++		if (next <= fp)
++			break;
++		fp = next;
++	}
++
++	/* START_ABORT_CALLER_ATTRIBUTION */
++	// Attribute every frame to a loaded guest image by range, not only frames 0 and
++	// n-1: dladdr on the huge guest framework costs ~2s per call and was skipped
++	// for the middle frames, leaving them as module=? base=0x0. The image list
++	// (dyld) is available at abort time and the range test is cheap pointer math;
++	// dladdr is still used for the name where it resolves.
++	extern void* _dyld_get_image_header_containing_address(const void* address);
++	extern unsigned int _dyld_image_count(void);
++	extern const char* _dyld_get_image_name(unsigned int image_index);
++	extern void* _dyld_get_image_header(unsigned int image_index);
++	for (int i = 0; i < n; i++) {
++		const char* name = "outside images";
++		void* base = NULL;
++		void* hdr = _dyld_get_image_header_containing_address(frames[i]);
++		if (hdr) {
++			unsigned int count = _dyld_image_count();
++			for (unsigned int j = 0; j < count; j++) {
++				if (_dyld_get_image_header(j) == hdr) {
++					const char* imgname = _dyld_get_image_name(j);
++					if (imgname)
++						name = imgname;
++					base = hdr;
++					break;
++				}
++			}
++			__simple_Dl_info info;
++			if (dladdr(frames[i], &info)) {
++				if (info.dli_fname)
++					name = info.dli_fname;
++				if (info.dli_fbase)
++					base = info.dli_fbase;
++			}
++		}
++		len = __simple_sprintf(buf, "ABORT-CALLER: #%d addr=%p base=%p module=%s\n",
++			i, frames[i], base, name);
++		if (len > 0)
++			LINUX_SYSCALL(__NR_write, 2, buf, len);
++	}
++	/* END_ABORT_CALLER_ATTRIBUTION */
++};
++
++/* START_ABORT_REENTRY_GUARD */
++/* ABORT-REENTRY-GUARD: __simple_abort resolves its caller with dladdr, and
++ * dladdr takes the dyld global lock, a pthread mutex whose slow path is a
++ * psynch RPC — the same psynch service whose failure called us. A second entry
++ * on the same thread is therefore the cycle dladdr -> dyld recursive mutex ->
++ * psynch RPC -> (failure) -> __simple_abort_note -> __simple_abort -> dladdr,
++ * which ran the canon death into a guard-page stack overflow (nesting 2x by
++ * frame markers, build-freebsd/DSERVER-LOG-REENTRY.md). Contract: the first
++ * entry on a thread behaves exactly as before; a re-entry skips dladdr (no
++ * lock is taken) and prints the raw return address with module=?, which the
++ * head maps by base. The guard is thread-local, so other threads still
++ * resolve, and it is scoped to this function only. */
++static __thread int in_abort;
++/* END_ABORT_REENTRY_GUARD */
++
+ __attribute__ ((visibility ("default")))
+ void __simple_abort(void) {
++	char buf[512];
++	int len;
++	void* ret = __builtin_return_address(0);
++	__simple_Dl_info info;
++	const char* module = "?";
++	void* base = NULL;
++	long offset = 0;
++	if (!in_abort) {
++		in_abort = 1;
++		if (dladdr(ret, &info)) {
++			if (info.dli_fname) module = info.dli_fname;
++			base = info.dli_fbase;
++			offset = base ? (long)((unsigned char*)ret - (unsigned char*)base) : 0;
++		}
++		in_abort = 0;
++	}
++	len = __simple_sprintf(buf, "ABORT-MARKER: abortor module=%s offset=0x%lx\n", module, offset);
++	if (len > 0) LINUX_SYSCALL(__NR_write, 2, buf, len);
+ 	sys_kill(sys_getpid(), SIGABRT, 1);
+ 	__builtin_unreachable();
+ };
+diff --git a/darling/src/libsystem_kernel/emulation/src/conversion/signal/sigaction.c b/darling/src/libsystem_kernel/emulation/src/conversion/signal/sigaction.c
+index bb30b3ffc04a9cee19c4af130177a45396c5cce8..6311dcf09421c169273d16dc6da9b099b096471b 100644
+--- a/darling/src/libsystem_kernel/emulation/src/conversion/signal/sigaction.c
++++ b/darling/src/libsystem_kernel/emulation/src/conversion/signal/sigaction.c
+@@ -90,6 +90,20 @@ static void ucontext_linux_to_bsd(const struct linux_ucontext* lc, struct bsd_uc
+ 	bc->uc_stack.ss_size = lc->uc_stack.ss_size;
+ 	bc->uc_stack.ss_sp = lc->uc_stack.ss_sp;
+ 	
++#if defined(__aarch64__) || defined(__arm64__)
++	bm->es.trapno = 0;
++	bm->es.cpu = 0;
++	bm->es.err = 0;
++	bm->es.faultvaddr = lc->uc_mcontext.gregs.fault_address;
++
++	for (int i = 0; i < 29; i++)
++		bm->ss.x[i] = lc->uc_mcontext.gregs.regs[i];
++	bm->ss.fp = lc->uc_mcontext.gregs.regs[29];
++	bm->ss.lr = lc->uc_mcontext.gregs.regs[30];
++	bm->ss.sp = lc->uc_mcontext.gregs.sp;
++	bm->ss.pc = lc->uc_mcontext.gregs.pc;
++	bm->ss.cpsr = (unsigned int)lc->uc_mcontext.gregs.pstate;
++#else
+ 	bm->es.trapno = lc->uc_mcontext.gregs.trapno;
+ 	bm->es.cpu = 0;
+ 	bm->es.err = lc->uc_mcontext.gregs.err;
+@@ -98,9 +112,9 @@ static void ucontext_linux_to_bsd(const struct linux_ucontext* lc, struct bsd_uc
+ #else
+ 	bm->es.faultvaddr = lc->uc_mcontext.gregs.eip;
+ #endif
+-	
++
+ #define copyreg(__name) bm->ss.__name = lc->uc_mcontext.gregs.__name
+-	
++
+ #ifdef __x86_64__
+ 	copyreg(rax); copyreg(rbx); copyreg(rcx); copyreg(rdx); copyreg(rdi); copyreg(rsi);
+ 	copyreg(rbp); copyreg(rsp); copyreg(r8); copyreg(r9); copyreg(r10);
+@@ -114,15 +128,23 @@ static void ucontext_linux_to_bsd(const struct linux_ucontext* lc, struct bsd_uc
+ 	copyreg(eip); copyreg(cs); copyreg(ds); copyreg(es); copyreg(fs); copyreg(gs);
+ 	bm->ss.eflags = lc->uc_mcontext.gregs.efl;
+ 	bm->ss.ss = 0;
+-#else
+-#	warning Missing code for current arch
+ #endif
+-	
++#endif /* __aarch64__ || __arm64__ */
++
+ #undef copyreg
+ }
+ 
+ static void mcontext_bsd_to_linux(const struct bsd_mcontext* bm, struct linux_mcontext* lm)
+ {
++#if defined(__aarch64__) || defined(__arm64__)
++	for (int i = 0; i < 29; i++)
++		lm->gregs.regs[i] = bm->ss.x[i];
++	lm->gregs.regs[29] = bm->ss.fp;
++	lm->gregs.regs[30] = bm->ss.lr;
++	lm->gregs.sp = bm->ss.sp;
++	lm->gregs.pc = bm->ss.pc;
++	lm->gregs.pstate = bm->ss.cpsr;
++#else
+ #define copyreg(__name) lm->gregs.__name = bm->ss.__name
+ 
+ #ifdef __x86_64__
+@@ -136,8 +158,7 @@ static void mcontext_bsd_to_linux(const struct bsd_mcontext* bm, struct linux_mc
+ 	copyreg(ebp); copyreg(esp);
+ 	copyreg(eip); copyreg(cs); copyreg(ds); copyreg(es); copyreg(fs); copyreg(gs);
+ 	lm->gregs.efl = bm->ss.eflags;
+-#else
+-#	warning Missing code for current arch
+ #endif
++#endif /* __aarch64__ || __arm64__ */
+ 
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/conversion/stat/common.c b/darling/src/libsystem_kernel/emulation/src/conversion/stat/common.c
+index 4d1f43793d466979f1cfec87d557bcefdc183c01..ad1fada64c614ae31290972fc294e01bb0fdfc17 100644
+--- a/darling/src/libsystem_kernel/emulation/src/conversion/stat/common.c
++++ b/darling/src/libsystem_kernel/emulation/src/conversion/stat/common.c
+@@ -1,5 +1,8 @@
+ // This is needed so stat is not stat64
++// On ARM64, only 64-bit inodes are available, so this is not needed/allowed
++#if !defined(__aarch64__) && !defined(__arm64__)
+ #define _DARWIN_NO_64_BIT_INODE
++#endif
+ 
+ // NOTE: in this case, platform-include/sys/stat.h is used
+ #include <sys/stat.h>
+@@ -29,7 +32,12 @@ void stat_linux_to_bsd(const struct linux_stat* lstat, struct stat* stat)
+ 	stat->st_flags = 0;
+ }
+ 
++// On ARM64, stat64 is the same as stat (only 64-bit inodes exist)
++#if defined(__aarch64__) || defined(__arm64__)
++void stat_linux_to_bsd64(const struct linux_stat* lstat, struct stat* stat)
++#else
+ void stat_linux_to_bsd64(const struct linux_stat* lstat, struct stat64* stat)
++#endif
+ {
+ 	stat->st_dev = lstat->st_dev;
+ 	stat->st_mode = lstat->st_mode;
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/elfcalls_wrapper.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/elfcalls_wrapper.c
+index 01213e293cb9cffc601b5134881eeea241d44fc6..9477207caf65dbca58c2b5a8d78d8a08b78559f7 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/elfcalls_wrapper.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/elfcalls_wrapper.c
+@@ -19,8 +19,7 @@ struct elf_calls* elfcalls(void)
+ 		// __simple_printf("_elfcalls is at %p\n", ptr);
+ 		// __simple_printf("*_elfcalls = %p\n", *ptr);
+ 		//_elfcalls = *(struct elf_calls**) dlsym(module, "_elfcalls");
+-		__simple_printf("elfcalls not found?\n");
+-		__simple_abort();
++		__simple_abort_note("elfcalls_not_found", 0);
+ 	}
+ 	return _elfcalls;
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/file_handle.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/file_handle.c
+index 08c05fd8e2e03211787c30022e49820ac280c5c1..3edb547a6b7feafbf8f6881b7f41c68ca9b118cc 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/file_handle.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/file_handle.c
+@@ -29,9 +29,6 @@ static struct SavedRef g_savedRefs[200];
+ static int g_nextSavedRef = 0, g_nextGen = 0;
+ static os_unfair_lock g_savedRefLock = OS_UNFAIR_LOCK_INIT;
+ 
+-void __attribute__((weak)) os_unfair_lock_unlock(os_unfair_lock_t lock) {}
+-void __attribute__((weak)) os_unfair_lock_lock(os_unfair_lock_t lock) {}
+-
+ VISIBLE
+ int sys_name_to_handle(const char* name, RefData* ref, int follow)
+ {
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/for-libelfloader.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/for-libelfloader.c
+index dcc07ea427b02d726231facbf43e20466176b215..a7bbfc0ff1ac55c94b0963d6cbf8a78197f20e28 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/for-libelfloader.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/ext/for-libelfloader.c
+@@ -16,7 +16,13 @@ long _open_for_libelfloader(const char* path, int flags, unsigned int mode) {
+ 	CANCELATION_POINT();
+ 
+ 	linux_flags = oflags_bsd_to_linux(flags);
+-	wd = oflags_bsd_to_linux(flags);
++	// wd is the dirfd argument of openat(2) and has nothing to do with the
++	// open flags. This line gave it the flags, so the syscall was called
++	// with a flag bit in the dirfd slot — for O_RDWR|O_CREAT|O_EXCL that is
++	// openat(194, …), which is a descriptor nobody opened. The correct form
++	// is in _access_for_libelfloader below, and in every other openat
++	// wrapper in this tree.
++	wd = get_perthread_wd();
+ 
+ 	if (sizeof(void*) == 4) {
+ 		linux_flags |= LINUX_O_LARGEFILE;
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/linux-syscall.S b/darling/src/libsystem_kernel/emulation/src/linux_premigration/linux-syscall.S
+index e7b9f53ca022ee36fd12662d05bca58643a6159c..609978bf08c05ee1c19e3325fb0d09e7d3c355f0 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/linux-syscall.S
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/linux-syscall.S
+@@ -69,6 +69,15 @@ _linux_syscall:
+ 	pop %ebp
+ 	ret
+ 
++#elif defined(__aarch64__)
++
++	// ARM64 Linux syscall convention:
++	// syscall number in x8, arguments in x0-x5, return value in x0
++	// In the C calling convention, the 7th argument (syscall number) is in x6
++	mov  x8, x6
++	svc  #0
++	ret
++
+ #else
+ 
+ #	error Missing assembly!
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/resources/dserver-rpc-defs.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/resources/dserver-rpc-defs.c
+index 0e18240fd80c597d0960f9041a30fecb8ade3614..4411e9aa0b12a1f5d162524c9868617c42e30f6c 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/resources/dserver-rpc-defs.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/resources/dserver-rpc-defs.c
+@@ -55,7 +55,7 @@ void __dserver_rpc_hooks_push_reply(int socket, const dserver_rpc_hooks_msghdr_t
+ 	long_status = sys_pipe(pipe_ends);
+ 	if (long_status < 0) {
+ 		dserver_rpc_hooks_printf("*** sys_pipe failed: %ld ***\n", long_status);
+-		__simple_abort();
++		__simple_abort_note("rpc_hooks_push_reply_pipe", long_status);
+ 	}
+ 
+ 	// give the write end to the server and keep the read end
+@@ -65,12 +65,12 @@ void __dserver_rpc_hooks_push_reply(int socket, const dserver_rpc_hooks_msghdr_t
+ 
+ 	if (long_status < 0) {
+ 		dserver_rpc_hooks_printf("*** %d:%d: %s: BAD SEND STATUS: %ld ***\n", dserver_rpc_hooks_get_pid(), dserver_rpc_hooks_get_tid(), __func__, long_status);
+-		__simple_abort();
++		__simple_abort_note("rpc_hooks_push_reply_send", long_status);
+ 	}
+ 
+ 	if (long_status != sizeof(call)) {
+ 		dserver_rpc_hooks_printf("*** %d:%d: %s: BAD SEND LENGTH: %ld (expected %zu) ***\n", dserver_rpc_hooks_get_pid(), dserver_rpc_hooks_get_tid(), __func__, long_status, sizeof(call));
+-		__simple_abort();
++		__simple_abort_note("rpc_hooks_push_reply_len", long_status);
+ 	}
+ 
+ 	// close the write end
+@@ -87,7 +87,7 @@ static int printf_file = -1;
+ static libsimple_once_t printf_file_token = LIBSIMPLE_ONCE_INITIALIZER;
+ 
+ static void printf_file_init(void* context) {
+-	printf_file = LINUX_SYSCALL(__NR_open, "/tmp/dserver-client-rpc.log", LINUX_O_WRONLY | LINUX_O_CREAT | LINUX_O_APPEND, 0644);
++	printf_file = LINUX_SYSCALL(__NR_openat, -100 /* AT_FDCWD */, "/tmp/dserver-client-rpc.log", LINUX_O_WRONLY | LINUX_O_CREAT | LINUX_O_APPEND, 0644);
+ }
+ #endif
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sig_restorer.S b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sig_restorer.S
+index 916c2cbe736b0690b14f11f20a2a34489a53dc67..ba6e3b2790bc802c15667c981c1d01a8378e6acc 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sig_restorer.S
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sig_restorer.S
+@@ -12,4 +12,10 @@ _sig_restorer:
+ _sig_restorer:
+ 	movl $173, %eax
+ 	int $0x80
++
++#elif defined(__aarch64__)
++
++_sig_restorer:
++	mov x8, #139
++	svc #0
+ #endif
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+index 206e92e4623b15ec9b156a15ba73618d0d669e66..a156bab9eaa703edd5f5951b2d6336634c85b45f 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/signal/sigexc.c
+@@ -56,6 +56,13 @@ static void mcontext_to_thread_state(const struct linux_gregset* regs, x86_threa
+ static void mcontext_to_float_state(const linux_fpregset_t fx, x86_float_state32_t* s);
+ static void thread_state_to_mcontext(const x86_thread_state32_t* s, struct linux_gregset* regs);
+ static void float_state_to_mcontext(const x86_float_state32_t* s, linux_fpregset_t fx);
++#elif defined(__aarch64__) || defined(__arm64__)
++#include <mach/arm/thread_status.h>
++typedef struct { unsigned int fpsr; unsigned int fpcr; __uint128_t vregs[32]; } arm_neon_state64_t_linux;
++static void mcontext_to_thread_state(const struct linux_gregset* regs, arm_thread_state64_t* s);
++static void mcontext_to_float_state(const unsigned char* reserved, arm_neon_state64_t_linux* s);
++static void thread_state_to_mcontext(const arm_thread_state64_t* s, struct linux_gregset* regs);
++static void float_state_to_mcontext(const arm_neon_state64_t_linux* s, unsigned char* reserved);
+ #endif
+ 
+ static void state_from_kernel(struct linux_ucontext* ctxt, const void* tstate, const void* fstate);
+@@ -68,6 +75,19 @@ static void state_to_kernel(struct linux_ucontext* ctxt, void* tstate, void* fst
+ #define kern_printf(...)
+ #endif
+ 
++// Log a degraded-RPC fault straight to fd 2 with the raw write syscall. Both kprintf and
++// printf go through the server RPC, which is exactly what just failed, so their output is
++// lost before an abort can land; the syscall survives as long as the process does.
++// START_SIGEXC_NOTE
++static void sigexc_note(const char* what, int code)
++{
++	char buf[128];
++	int len = __simple_sprintf(buf, "sigexc: %s failed code=%d (continuing)\n", what, code);
++	if (len > 0)
++		LINUX_SYSCALL(__NR_write, 2, buf, len);
++}
++// END_SIGEXC_NOTE
++
+ void sigexc_setup1(void)
+ {
+ 	handle_rt_signal(SIGNAL_SIGEXC_SUSPEND);
+@@ -76,12 +96,20 @@ void sigexc_setup1(void)
+ 
+ void sigexc_setup2(void)
+ {
+-	linux_sigset_t set;
+-	set = (1ull << (SIGNAL_SIGEXC_SUSPEND-1));
+-	set |= (1ull << (SIGNAL_S2C-1));
+-
+-	LINUX_SYSCALL(__NR_rt_sigprocmask, 1 /* LINUX_SIG_UNBLOCK */,
+-		&set, NULL, sizeof(linux_sigset_t));
++// START_SIGEXC_SETUP2_MASK
++	linux_sigset_t set = 0;
++	// The 8-byte guest mask names signals 1..64 only. SIGNAL_SIGEXC_SUSPEND / SIGNAL_S2C are 65 / 66 on this host, and
++	// `1ull << 64` is undefined (on x86 it is bit 0 = SIGHUP, so SIGHUP was unblocked and 65/66 never were).
++	// The loader (mldr) unblocks the native signals 65/66 itself (mldr-sig65-unblock-count.patch).
++	if (SIGNAL_SIGEXC_SUSPEND >= 1 && SIGNAL_SIGEXC_SUSPEND <= 64)
++		set |= (1ull << (SIGNAL_SIGEXC_SUSPEND-1));
++	if (SIGNAL_S2C >= 1 && SIGNAL_S2C <= 64)
++		set |= (1ull << (SIGNAL_S2C-1));
++
++	if (set != 0)
++		LINUX_SYSCALL(__NR_rt_sigprocmask, 1 /* LINUX_SIG_UNBLOCK */,
++			&set, NULL, sizeof(linux_sigset_t));
++// END_SIGEXC_SETUP2_MASK
+ }
+ 
+ static void dump_gregs(const struct linux_gregset* regs)
+@@ -99,7 +127,15 @@ static void handle_rt_signal(int signum)
+ 	struct linux_sigaction sa;
+ 
+ 	sa.sa_sigaction = (linux_sig_handler*)sigrt_handler;
+-	sa.sa_mask = (1ull << (SIGNAL_SIGEXC_SUSPEND-1)) | (1ull << (signum-1));
++// START_SIGEXC_RT_SIGNAL_MASK
++	// signals 65/66 do not fit the 8-byte mask (a shift by 64/65 is undefined: it set bits 0/1 = SIGHUP/SIGINT);
++	// the host blocks the signal being handled by itself and mldr adds 65/66 natively (sigaction_translate.c, step 57)
++	sa.sa_mask = 0;
++	if (SIGNAL_SIGEXC_SUSPEND >= 1 && SIGNAL_SIGEXC_SUSPEND <= 64)
++		sa.sa_mask |= (1ull << (SIGNAL_SIGEXC_SUSPEND-1));
++	if (signum >= 1 && signum <= 64)
++		sa.sa_mask |= (1ull << (signum-1));
++// END_SIGEXC_RT_SIGNAL_MASK
+ 	sa.sa_flags = LINUX_SA_RESTORER | LINUX_SA_SIGINFO | LINUX_SA_RESTART | LINUX_SA_ONSTACK;
+ 	sa.sa_restorer = sig_restorer;
+ 
+@@ -122,8 +158,7 @@ void sigexc_setup(void)
+ 	bool started_suspended;
+ 	int code = dserver_rpc_started_suspended(&started_suspended);
+ 	if (code < 0) {
+-		__simple_printf("Failed to get started_suspended status: %d\n", code);
+-		__simple_abort();
++		__simple_abort_note("sigexc_started_suspended", code);
+ 	}
+ 	if (started_suspended) {
+ 		kern_printf("sigexc: start_suspended -> suspending (ret to %p)\n", __builtin_return_address(0));
+@@ -133,8 +168,7 @@ void sigexc_setup(void)
+ 		int32_t tracer;
+ 		code = dserver_rpc_get_tracer(&tracer);
+ 		if (code < 0) {
+-			__simple_printf("Failed to get tracer status: %d\n", code);
+-			__simple_abort();
++			__simple_abort_note("sigexc_get_tracer", code);
+ 		}
+ 		if (tracer != 0) {
+ 			kern_printf("sigexc: already traced -> SIGTRAP\n");
+@@ -150,10 +184,13 @@ void sigrt_handler(int signum, struct linux_siginfo* info, struct linux_ucontext
+ {
+ 	int status = dserver_rpc_interrupt_enter();
+ 
++// START_SIGEXC_DEGRADE_INTERRUPT_ENTER
+ 	if (status != 0) {
+-		__simple_printf("*** dserver_rpc_interrupt_enter failed with code %d ***\n", status);
+-		__simple_abort();
++		// enter is the one RPC designed to tolerate degradation (generate-rpc-wrappers.py):
++		// losing the bookkeeping must not kill the process — keep handling the signal
++		sigexc_note("dserver_rpc_interrupt_enter", status);
+ 	}
++// END_SIGEXC_DEGRADE_INTERRUPT_ENTER
+ 
+ 	if (signum == SIGNAL_SIGEXC_SUSPEND) {
+ #if defined(__x86_64__)
+@@ -162,6 +199,9 @@ void sigrt_handler(int signum, struct linux_siginfo* info, struct linux_ucontext
+ #elif defined(__i386__)
+ 	x86_thread_state32_t tstate;
+ 	x86_float_state32_t fstate;
++#elif defined(__aarch64__) || defined(__arm64__)
++	arm_thread_state64_t tstate;
++	arm_neon_state64_t_linux fstate;
+ #endif
+ 
+ 	kern_printf("sigexc: sigrt_handler SUSPEND\n");
+@@ -170,20 +210,26 @@ void sigrt_handler(int signum, struct linux_siginfo* info, struct linux_ucontext
+ 	state_to_kernel(ctxt, &tstate, &fstate);
+ 
+ 	int ret = dserver_rpc_thread_suspended(&tstate, &fstate);
++// START_SIGEXC_DEGRADE_THREAD_SUSPENDED
+ 	if (ret < 0) {
+-		__simple_printf("dserver_rpc_thread_suspended failed internally: %d", ret);
+-		__simple_abort();
++		// the server did not take the state: leave the ucontext as captured and return
++		// so the thread resumes natively (the server watchdog re-sends the suspend)
++		sigexc_note("dserver_rpc_thread_suspended", ret);
++		return;
+ 	}
++// END_SIGEXC_DEGRADE_THREAD_SUSPENDED
+ 
+ 	state_from_kernel(ctxt, &tstate, &fstate);
+ 	} else if (signum == SIGNAL_S2C) {
+ 		__simple_kprintf("sigexc: sigrt_handler S2C");
+ 
+ 		int ret = dserver_rpc_s2c_perform();
++// START_SIGEXC_DEGRADE_S2C_PERFORM
+ 		if (ret < 0) {
+-			__simple_printf("dserver_rpc_s2c_perform failed internally: %d", ret);
+-			__simple_abort();
++			sigexc_note("dserver_rpc_s2c_perform", ret);
++			return;
+ 		}
++// END_SIGEXC_DEGRADE_S2C_PERFORM
+ 	} else {
+ 		__simple_printf("Unknown/unrecognized real-time signal: %d", signum);
+ 	}
+@@ -191,8 +237,7 @@ void sigrt_handler(int signum, struct linux_siginfo* info, struct linux_ucontext
+ 	status = dserver_rpc_interrupt_exit();
+ 
+ 	if (status != 0) {
+-		__simple_printf("*** dserver_rpc_interrupt_exit failed with code %d ***\n", status);
+-		__simple_abort();
++		sigexc_note("dserver_rpc_interrupt_exit", status);
+ 	}
+ }
+ 
+@@ -211,7 +256,8 @@ void darling_sigexc_self(void)
+ 		struct linux_sigaction sa;
+ 		sa.sa_sigaction = (linux_sig_handler*) sigexc_handler;
+ 		sa.sa_mask = 0x7fffffff; // all other standard Unix signals should be blocked while the handler is run
+-		sa.sa_mask |= (1ull << (SIGNAL_SIGEXC_SUSPEND-1));
++		if (SIGNAL_SIGEXC_SUSPEND >= 1 && SIGNAL_SIGEXC_SUSPEND <= 64)
++			sa.sa_mask |= (1ull << (SIGNAL_SIGEXC_SUSPEND-1));
+ 		sa.sa_flags = LINUX_SA_RESTORER | LINUX_SA_SIGINFO | LINUX_SA_RESTART | LINUX_SA_ONSTACK;
+ 		sa.sa_restorer = sig_restorer;
+ 
+@@ -248,6 +294,9 @@ static void state_to_kernel(struct linux_ucontext* ctxt, void* tstate, void* fst
+ #elif defined(__i386__)
+ 	mcontext_to_thread_state(&ctxt->uc_mcontext.gregs, (x86_thread_state32_t*) tstate);
+ 	mcontext_to_float_state(ctxt->uc_mcontext.fpregs, (x86_float_state32_t*) fstate);
++#elif defined(__aarch64__) || defined(__arm64__)
++	mcontext_to_thread_state(&ctxt->uc_mcontext.gregs, (arm_thread_state64_t*) tstate);
++	mcontext_to_float_state(ctxt->uc_mcontext.__reserved, (arm_neon_state64_t_linux*) fstate);
+ #endif
+ 
+ }
+@@ -264,6 +313,9 @@ static void state_from_kernel(struct linux_ucontext* ctxt, const void* tstate, c
+ #elif defined(__i386__)
+ 	thread_state_to_mcontext((const x86_thread_state32_t*) tstate, &ctxt->uc_mcontext.gregs);
+ 	float_state_to_mcontext((const x86_float_state32_t*) fstate, ctxt->uc_mcontext.fpregs);
++#elif defined(__aarch64__) || defined(__arm64__)
++	thread_state_to_mcontext((const arm_thread_state64_t*) tstate, &ctxt->uc_mcontext.gregs);
++	float_state_to_mcontext((const arm_neon_state64_t_linux*) fstate, ctxt->uc_mcontext.__reserved);
+ #endif
+ }
+ 
+@@ -271,10 +323,14 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
+ {
+ 	int status = dserver_rpc_interrupt_enter();
+ 
++// START_SIGEXC_DEGRADE_INTERRUPT_ENTER_HANDLER
+ 	if (status != 0) {
+-		__simple_printf("*** dserver_rpc_interrupt_enter failed with code %d ***\n", status);
+-		__simple_abort();
++		// enter is the one RPC designed to tolerate degradation (generate-rpc-wrappers.py):
++		// aborting here turned every signal delivered while the RPC channel was degraded
++		// (e.g. SIGTRAP from the app's ImmediateCrash) into a SIGILL-abort teardown storm
++		sigexc_note("dserver_rpc_interrupt_enter", status);
+ 	}
++// END_SIGEXC_DEGRADE_INTERRUPT_ENTER_HANDLER
+ 
+ 	kern_printf("sigexc_handler(%d, %p, %p)\n", linux_signum, info, ctxt);
+ 
+@@ -301,14 +357,31 @@ void sigexc_handler(int linux_signum, struct linux_siginfo* info, struct linux_u
+ #elif defined(__i386__)
+ 	x86_thread_state32_t tstate;
+ 	x86_float_state32_t fstate;
++#elif defined(__aarch64__) || defined(__arm64__)
++	arm_thread_state64_t tstate;
++	arm_neon_state64_t_linux fstate;
+ #endif
+ 
+ 	state_to_kernel(ctxt, &tstate, &fstate);
+ 	int ret = dserver_rpc_sigprocess(bsd_signum, linux_signum, info->si_pid, info->si_code, info->si_addr, &tstate, &fstate, &bsd_signum);
++// START_SIGEXC_DEGRADE_SIGPROCESS
+ 	if (ret < 0) {
+-		__simple_printf("sigprocess failed internally while processing Linux signal %d: %d", linux_signum, ret);
+-		__simple_abort();
++		// the server could not classify the signal: with an app handler installed, forward
++		// the signal as-is so the app's own handler (e.g. the crash reporter) still runs
++		{
++			char _buf[192];
++			int _n = __simple_sprintf(_buf,
++				"sigexc: dserver_rpc_sigprocess failed code=%d (guest_errno=%d host_ECONNREFUSED=61 maps->111) pid=%d tid=%d linux_signum=%d\n",
++				ret, -ret, (int)LINUX_SYSCALL(__NR_getpid), (int)LINUX_SYSCALL(__NR_gettid), linux_signum);
++			if (_n > 0)
++				LINUX_SYSCALL(__NR_write, 2, _buf, _n);
++		}
++		if (sig_handlers[linux_signum] && sig_handlers[linux_signum] != SIG_IGN) {
++			handler_linux_to_bsd(linux_signum, info, ctxt);
++		}
++		goto out;
+ 	}
++// END_SIGEXC_DEGRADE_SIGPROCESS
+ 	state_from_kernel(ctxt, &tstate, &fstate);
+ 
+ 	if (!bsd_signum)
+@@ -370,8 +443,7 @@ out:
+ 	status = dserver_rpc_interrupt_exit();
+ 
+ 	if (status != 0) {
+-		__simple_printf("*** dserver_rpc_interrupt_exit failed with code %d ***\n", status);
+-		__simple_abort();
++		sigexc_note("dserver_rpc_interrupt_exit", status);
+ 	}
+ }
+ 
+@@ -575,6 +647,80 @@ void float_state_to_mcontext(const x86_float_state32_t* s, linux_fpregset_t fx)
+ }
+ #endif
+ 
++#if defined(__aarch64__) || defined(__arm64__)
++
++#define FPSIMD_MAGIC 0x46508001
++
++void mcontext_to_thread_state(const struct linux_gregset* regs, arm_thread_state64_t* s)
++{
++	for (int i = 0; i < 29; i++)
++		s->__x[i] = regs->regs[i];
++	s->__fp = regs->regs[29];
++	s->__lr = regs->regs[30];
++	s->__sp = regs->sp;
++	s->__pc = regs->pc;
++	s->__cpsr = (uint32_t)regs->pstate;
++}
++
++void thread_state_to_mcontext(const arm_thread_state64_t* s, struct linux_gregset* regs)
++{
++	for (int i = 0; i < 29; i++)
++		regs->regs[i] = s->__x[i];
++	regs->regs[29] = s->__fp;
++	regs->regs[30] = s->__lr;
++	regs->sp = s->__sp;
++	regs->pc = s->__pc;
++	regs->pstate = s->__cpsr;
++}
++
++/* Bound for scanning the __reserved area; arbitrarily malformed `size`
++ * fields must not cause us to walk off the end. Linux fixed __reserved at
++ * 4096 bytes for ARM64. */
++#define LINUX_MCONTEXT_RESERVED_SIZE 4096
++
++void mcontext_to_float_state(const unsigned char* reserved, arm_neon_state64_t_linux* s)
++{
++	const unsigned char* end = reserved + LINUX_MCONTEXT_RESERVED_SIZE;
++	const struct linux_aarch64_ctx* ctx = (const struct linux_aarch64_ctx*)reserved;
++	while ((const unsigned char*)ctx + sizeof(*ctx) <= end && ctx->magic != 0) {
++		if (ctx->magic == FPSIMD_MAGIC) {
++			const struct linux_fpsimd_context* fpsimd = (const struct linux_fpsimd_context*)ctx;
++			if ((const unsigned char*)fpsimd + sizeof(*fpsimd) > end)
++				break;
++			s->fpsr = fpsimd->fpsr;
++			s->fpcr = fpsimd->fpcr;
++			memcpy(s->vregs, fpsimd->vregs, sizeof(s->vregs));
++			return;
++		}
++		if (ctx->size == 0)
++			break;
++		ctx = (const struct linux_aarch64_ctx*)((const unsigned char*)ctx + ctx->size);
++	}
++	memset(s, 0, sizeof(*s));
++}
++
++void float_state_to_mcontext(const arm_neon_state64_t_linux* s, unsigned char* reserved)
++{
++	unsigned char* end = reserved + LINUX_MCONTEXT_RESERVED_SIZE;
++	struct linux_aarch64_ctx* ctx = (struct linux_aarch64_ctx*)reserved;
++	while ((unsigned char*)ctx + sizeof(*ctx) <= end && ctx->magic != 0) {
++		if (ctx->magic == FPSIMD_MAGIC) {
++			struct linux_fpsimd_context* fpsimd = (struct linux_fpsimd_context*)ctx;
++			if ((unsigned char*)fpsimd + sizeof(*fpsimd) > end)
++				return;
++			fpsimd->fpsr = s->fpsr;
++			fpsimd->fpcr = s->fpcr;
++			memcpy(fpsimd->vregs, s->vregs, sizeof(s->vregs));
++			return;
++		}
++		if (ctx->size == 0)
++			return;
++		ctx = (struct linux_aarch64_ctx*)((unsigned char*)ctx + ctx->size);
++	}
++}
++
++#endif /* __aarch64__ || __arm64__ */
++
+ void sigexc_thread_setup(void)
+ {
+ 	struct bsd_stack newstack = {
+diff --git a/darling/src/libsystem_kernel/emulation/src/linux_premigration/vchroot_userspace.c b/darling/src/libsystem_kernel/emulation/src/linux_premigration/vchroot_userspace.c
+index 2b72ad9d330c60bed3d3185531a0ffc615f84ab1..68594d4a3803f50bea8db1bee9198b885fd68161 100644
+--- a/darling/src/libsystem_kernel/emulation/src/linux_premigration/vchroot_userspace.c
++++ b/darling/src/libsystem_kernel/emulation/src/linux_premigration/vchroot_userspace.c
+@@ -157,8 +157,7 @@ static void init_vchroot_path(void)
+ 	uint64_t tmp_len;
+ 	int code = dserver_rpc_vchroot_path(prefix_path, sizeof(prefix_path), &tmp_len);
+ 	if (code < 0) {
+-		__simple_printf("Failed to get vchroot path: %d\n", code);
+-		__simple_abort();
++		__simple_abort_note("vchroot_path", code);
+ 	}
+ 
+ 	prefix_path_len = (int)tmp_len;
+diff --git a/darling/src/libsystem_kernel/emulation/src/other/mach/lkm.c b/darling/src/libsystem_kernel/emulation/src/other/mach/lkm.c
+index 8c6d5d9e3f49d9726732e3b08716ea82d07a3278..d8016bc8d7d4524e9a89a167b23e69128ec02d9f 100644
+--- a/darling/src/libsystem_kernel/emulation/src/other/mach/lkm.c
++++ b/darling/src/libsystem_kernel/emulation/src/other/mach/lkm.c
+@@ -13,7 +13,11 @@
+ #include <darling/emulation/common/guarded/table.h>
+ #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
+ #include <darling/emulation/linux_premigration/ext/sys/linux_time.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/fileport_makeport.h>
+ 
++#include <darlingserver/rpc.h>
++
++#include <errno.h>
+ #include <elfcalls.h>
+ 
+ extern int sys_open(const char*, int, int);
+@@ -99,18 +103,46 @@ void mach_driver_init(const char** applep)
+ 	}
+ }
+ 
++/*
++ * START_LKM_FILEPORT_DISPATCH
++ *
++ * Contract: lkm_call() is the guest-side march of the old LKM API. Every NR_
++ * it dispatches must have a dserver RPC that ends in the matching duct-tape
++ * handler; an NR_ without one answers ENOSYS instead of trapping (ud2), so a
++ * missing handler is an error the caller can see, not a SIGILL in the client.
++ */
++static int _lkm_fileport_makeport(void* arg)
++{
++	struct fileport_makeport_args* args = (struct fileport_makeport_args*)arg;
++	uint32_t retval = 0;
++	int ret = dserver_rpc_fileport_makeport(args->fd, (uint64_t)(uintptr_t)&args->port_out, &retval);
++
++	if (ret != 0) {
++		return (ret < 0) ? ret : -ret;
++	}
++
++	return 0;
++}
++/* END_LKM_FILEPORT_DISPATCH */
++
+ __attribute__((visibility("default")))
+ int lkm_call(int call_nr, void* arg)
+ {
++	switch (call_nr) {
++		case NR_fileport_makeport:
++			return _lkm_fileport_makeport(arg);
++		default:
++			break;
++	}
++
+ 	__simple_printf("Something called the old LKM API (nr = %d)\n", call_nr);
+-	__builtin_unreachable();
++	return -ENOSYS;
+ }
+ 
+ __attribute__((visibility("default")))
+ int lkm_call_raw(int call_nr, void* arg)
+ {
+-	__simple_printf("Something called the old LKM API (nr = %d)\n", call_nr);
+-	__builtin_unreachable();
++	return lkm_call(call_nr, arg);
+ }
+ 
+ VISIBLE
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall.S b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall.S
+index a26ae39ccc83de68afede4143861d7c63612b210..99b599cd9e854db3b0dc7250f5cf15a6ce4e2fab 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall.S
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall.S
+@@ -96,6 +96,44 @@ __darling_bsd_syscall_exit:
+ 
+ .subsections_via_symbols
+ 
++#elif defined(__aarch64__)
++
++__darling_bsd_syscall:
++	// Save fp/lr around the blr; otherwise ret returns to itself.
++	stp  x29, x30, [sp, #-16]!
++	mov  x29, sp
++Lentry_hook:
++	// NOP sled for xtrace hook (ARM64 NOP = 0xd503201f)
++	nop
++	nop
++	nop
++	nop
++	adrp x9, ___bsd_syscall_table@GOTPAGE
++	ldr  x9, [x9, ___bsd_syscall_table@GOTPAGEOFF]
++	ldr  x9, [x9, x16, lsl #3]    // table[syscall_nr * 8]
++	cbz  x9, .no_sys
++	blr  x9                        // call handler, args already in x0-x7
++.std_ret:
++Lexit_hook:
++	nop
++	nop
++	nop
++	nop
++	ldp  x29, x30, [sp], #16
++	ret
++.no_sys:
++	mov  x0, x16
++	bl   ___unknown_syscall
++	b    .std_ret
++
++.section        __DATA,__data
++.globl __darling_bsd_syscall_entry
++.globl __darling_bsd_syscall_exit
++__darling_bsd_syscall_entry:
++	.quad Lentry_hook
++__darling_bsd_syscall_exit:
++	.quad Lexit_hook
++
+ #else
+ #	error Missing assembly
+ #endif
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
+index 7d5ef80e0a488d2564079260d2d6624a9fb359ed..0ef8b2fd29fb88b9c44607fdbf7747d4ad0973f8 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/bsd_syscall_table.c
+@@ -32,6 +32,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/kqueue/kevent_qos.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/kqueue/kqueue.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/abort_with_payload.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/mremap_encrypted.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/clonefile.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/csops.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/csrctl.h>
+@@ -484,6 +485,8 @@ void* __bsd_syscall_table[600] = {
+ 	[515] = sys_ulock_wait,
+ 	[516] = sys_ulock_wake,
+ 	[517] = sys_fclonefileat,
++	[489] = sys_mremap_encrypted,
++	[520] = sys_terminate_with_payload,
+ 	[521] = sys_abort_with_payload,
+ 	[524] = sys_setattrlistat,
+ };
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
+index bd9cdc2ad88e65c3de2f9f1e51bb19d618af639c..c52e5429491eb2179450c162f2c7fe32f31816e5 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_kern.c
+@@ -46,6 +46,11 @@ static sysctl_handler(handle_usrstack64);
+ static sysctl_handler(handle_sysv_semmns);
+ static sysctl_handler(handle_osproductversion);
+ static sysctl_handler(handle_osrevision);
++static sysctl_handler(handle_hv_vmm_present);
++
++enum {
++	_KERN_HV_VMM_PRESENT = 9000,
++};
+ 
+ extern int _sysctl_proc(int what, int flag, struct kinfo_proc* out, unsigned long* buflen);
+ extern int _sysctl_procargs(int pid, char* buf, unsigned long* buflen);
+@@ -77,6 +82,7 @@ const struct known_sysctl sysctls_kern[] = {
+ 	{ .oid = _KERN_OSPRODUCTVERSION, .type = CTLTYPE_STRING, .exttype = "S", .name = "osproductversion", .handler = handle_osproductversion },
+ 	{ .oid = KERN_OSREV, .type = CTLTYPE_INT, .exttype = "I", .name = "osrevision", .handler = handle_osrevision },
+ 	{ .oid = KERN_SYSV, .type = CTLTYPE_NODE, .exttype = "", .name = "sysv", .subctls = sysctls_kern_sysv },
++	{ .oid = _KERN_HV_VMM_PRESENT, .type = CTLTYPE_INT, .exttype = "I", .name = "hv_vmm_present", .handler = handle_hv_vmm_present },
+ 	{ .oid = -1 }
+ };
+ 
+@@ -335,6 +341,15 @@ static sysctl_handler(handle_osproductversion) {
+ // https://lists.apple.com/archives/darwin-dev/2005/Jul/msg00029.html
+ #define EMULATED_OSREVISION 199506
+ 
++// 0: bare metal (the emulated machine is not a hypervisor guest).
++static sysctl_handler(handle_hv_vmm_present) {
++	int* ovalue = (int*)old;
++	if (ovalue)
++		*ovalue = 0;
++	*oldlen = sizeof(*ovalue);
++	return 0;
++}
++
+ static sysctl_handler(handle_osrevision) {
+ 	int* ovalue = (int*)old;
+ 	if (ovalue)
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_machdep.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_machdep.c
+index 4319355722fbf816ba618141178c914018fe6913..3559b1da9ac3d3617437618737559262de86dfd2 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_machdep.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_machdep.c
+@@ -9,6 +9,66 @@
+ #include <darling/emulation/xnu_syscall/bsd/helper/misc/readline.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
+ 
++#if defined(__aarch64__) || defined(__arm64__)
++// ARM64: provide stub sysctl tables (no CPUID on ARM)
++
++extern char *strncpy(char *dest, const char *src, __SIZE_TYPE__ n);
++
++static sysctl_handler(handle_arm_stub)
++{
++	copyout_string("ARM64", (char*) old, oldlen);
++	return 0;
++}
++
++enum {
++	_MACHDEP_CPU = 1000,
++};
++
++enum {
++	_CPU_VENDOR = 1000,
++	_CPU_BRAND_STRING,
++	_CPU_CORE_COUNT,
++};
++
++static sysctl_handler(handle_core_count);
++
++const struct known_sysctl sysctls_machdep_cpu[] = {
++	{ .oid = _CPU_VENDOR, .type = CTLTYPE_STRING, .exttype = "S", .name = "vendor", .handler = handle_arm_stub },
++	{ .oid = _CPU_BRAND_STRING, .type = CTLTYPE_STRING, .exttype = "S", .name = "brand_string", .handler = handle_arm_stub },
++	{ .oid = _CPU_CORE_COUNT, .type = CTLTYPE_INT, .exttype = "I", .name = "core_count", .handler = handle_core_count },
++	{ .oid = -1 }
++};
++
++const struct known_sysctl sysctls_machdep[] = {
++	{ .oid = _MACHDEP_CPU, .type = CTLTYPE_NODE, .exttype = "", .name = "cpu", .subctls = sysctls_machdep_cpu },
++	{ .oid = -1 }
++};
++
++sysctl_handler(handle_core_count)
++{
++	int fd = sys_open("/proc/cpuinfo", LINUX_O_RDONLY, 0);
++	if (fd < 0) {
++		copyout_string("1", (char*)old, oldlen);
++		return 0;
++	}
++	int count = 0;
++	char line[256];
++	struct simple_readline_buf rbuf;
++	__simple_readline_init(&rbuf);
++	while (__simple_readline(fd, &rbuf, line, sizeof(line))) {
++		if (strncmp(line, "processor", 9) == 0)
++			count++;
++	}
++	sys_close(fd);
++	if (count == 0) count = 1;
++	char tmp[64];
++	__simple_sprintf(tmp, "%d", count);
++	copyout_string(tmp, (char*)old, oldlen);
++	return 0;
++}
++
++#else /* x86 */
++
+ extern char *strncpy(char *dest, const char *src, __SIZE_TYPE__ n);
+ extern int strncmp(const char* str1, const char* str2, __SIZE_TYPE__ n);;
+ 
+@@ -319,3 +379,5 @@ out:
+ 		*oldlen = sizeof(uint32_t);
+ 	return 0;
+ }
++
++#endif /* __aarch64__ || __arm64__ */
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_sysctl.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_sysctl.c
+index 5a4988217e6aae4b41a552479c344900c5fdaf9b..5ffe3fe253d78630c1990833f78012fea1386735 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_sysctl.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_sysctl.c
+@@ -7,15 +7,31 @@
+ 
+ enum {
+ 	_PROC_CPUTYPE = 1000,
++	_PROC_TRANSLATED = 1001,
+ };
+ 
+ static sysctl_handler(handle_proc_cputype);
++static sysctl_handler(handle_proc_translated);
+ 
+ const struct known_sysctl sysctls_sysctl[] = {
+ 	{ .oid = _PROC_CPUTYPE, .type = CTLTYPE_INT, .exttype = "I", .name = "proc_cputype", .handler = handle_proc_cputype },
++	{ .oid = _PROC_TRANSLATED, .type = CTLTYPE_INT, .exttype = "I", .name = "proc_translated", .handler = handle_proc_translated },
+ 	{ .oid = -1 }
+ };
+ 
++// 0: not running under Rosetta. The name exists on every macOS 11+ and Chromium
++// treats a missing name as an unexpected failure.
++sysctl_handler(handle_proc_translated)
++{
++	if (old != NULL) {
++		if (*oldlen < sizeof(int))
++			return -EINVAL;
++		*((int*) old) = 0;
++	}
++	*oldlen = sizeof(int);
++	return 0;
++}
++
+ sysctl_handler(handle_proc_cputype)
+ {
+ 	if (nlen < 3)
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.c
+index 919205b82d2d5fa3c52cefd9f2b1b53bc4a26ae1..39407dcc75915515a1758331da42d091bc598505 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/bsdthread_register.c
+@@ -45,8 +45,9 @@ long sys_bsdthread_register(void* thread_start, void* wqthread, int pthsize,
+ 
+ 	uintptr_t pthread_handle = _pthread_getspecific_direct(_PTHREAD_TSD_SLOT_PTHREAD_SELF);
+ 	uintptr_t dispatch_qaddr = pthread_handle + g_pth_regdata.tsd_offset + g_pth_regdata.dispatch_queue_offset;
+-	if (dserver_rpc_set_thread_handles(pthread_handle, dispatch_qaddr) < 0) {
+-		__simple_abort();
++	int rv = dserver_rpc_set_thread_handles(pthread_handle, dispatch_qaddr);
++	if (rv < 0) {
++		__simple_abort_note("bsdthread_register_workq_set_thread_handles", rv);
+ 	}
+ 
+ 	return /* WORKQ_FEATURE_KEVENT | WORKQ_FEATURE_FINEPRIO | PTHREAD_FEATURE_QOS_MAINTENANCE 
+@@ -63,8 +64,9 @@ void pthread_entry_point_wrapper(void* self, int thread_port, void* funptr,
+ 
+ 	uintptr_t pthread_handle = (unsigned long) self;
+ 	uintptr_t dispatch_qaddr = pthread_handle + g_pth_regdata.tsd_offset + g_pth_regdata.dispatch_queue_offset;
+-	if (dserver_rpc_set_thread_handles(pthread_handle, dispatch_qaddr) < 0) {
+-		__simple_abort();
++	int rv = dserver_rpc_set_thread_handles(pthread_handle, dispatch_qaddr);
++	if (rv < 0) {
++		__simple_abort_note("bsdthread_register_entry_set_thread_handles", rv);
+ 	}
+ 
+ 	// No additional function calls should occur beyond this point. Otherwise, we will risk our
+@@ -84,12 +86,19 @@ void pthread_entry_point_wrapper(void* self, int thread_port, void* funptr,
+ 	register void*         arg4 asm("edx") = funarg;
+ 	register unsigned long arg5 asm("edi") = stack_addr;
+ 	register unsigned int  arg6 asm("esi") = flags;
++#elif defined(__aarch64__) || defined(__arm64__)
++	register void*         arg1 asm("x0") = self;
++	register int           arg2 asm("w1") = thread_port;
++	register void*         arg3 asm("x2") = funptr;
++	register void*         arg4 asm("x3") = funarg;
++	register unsigned long arg5 asm("x4") = stack_addr;
++	register unsigned int  arg6 asm("w5") = flags;
+ #endif
+ 
+ #if __x86_64__
+ 	__asm__ __volatile__ (
+-		// `_thread_start` does not expect the stack to be aligned (using the 
+-		// call instruction will add the return address to the stack, causing 
++		// `_thread_start` does not expect the stack to be aligned (using the
++		// call instruction will add the return address to the stack, causing
+ 		// it to be aligned).
+ 		"jmpq *%[pthread_entry_point]\n"
+ 		::
+@@ -103,11 +112,18 @@ void pthread_entry_point_wrapper(void* self, int thread_port, void* funptr,
+ 		"jmpl *%[pthread_entry_point]\n"
+ 		::
+ 		// `_thread_start` does not follow the i386 calling conventions
+-		// for arguments. Instead of storing the arguments into the stack, 
++		// for arguments. Instead of storing the arguments into the stack,
+ 		// the arguments are stored in the registers.
+ 		"r"(arg1),"r"(arg2),"r"(arg3),"r"(arg4),"r"(arg5),"r"(arg6),
+ 		[pthread_entry_point] "rmi"(pthread_entry_point)
+ 	);
++#elif defined(__aarch64__) || defined(__arm64__)
++	__asm__ __volatile__ (
++		"br %[pthread_entry_point]\n"
++		::
++		"r"(arg1),"r"(arg2),"r"(arg3),"r"(arg4),"r"(arg5),"r"(arg6),
++		[pthread_entry_point] "r"(pthread_entry_point)
++	);
+ #else
+ 	#error "Missing assembly for architecture"
+ 	// pthread_entry_point(self, thread_port, funptr, funarg, stack_addr, flags);
+@@ -149,12 +165,19 @@ void wqueue_entry_point_asm_jump(void* self, int thread_port, void* stackaddr,
+ 	register void* arg4 asm("edx") = item;
+ 	register int   arg5 asm("edi") = reuse;
+ 	register int   arg6 asm("esi") = nevents;
++#elif defined(__aarch64__) || defined(__arm64__)
++	register void* arg1 asm("x0") = self;
++	register int   arg2 asm("w1") = thread_port;
++	register void* arg3 asm("x2") = stackaddr;
++	register void* arg4 asm("x3") = item;
++	register int   arg5 asm("w4") = reuse;
++	register int   arg6 asm("w5") = nevents;
+ #endif
+ 
+ #if __x86_64__
+ 	__asm__ __volatile__ (
+-		// `_start_wqthread` does not expect the stack to be aligned (using the 
+-		// call instruction will add the return address to the stack, causing 
++		// `_start_wqthread` does not expect the stack to be aligned (using the
++		// call instruction will add the return address to the stack, causing
+ 		// it to be aligned).
+ 		"jmpq *%[wqueue_entry_point]\n"
+ 		::
+@@ -168,11 +191,18 @@ void wqueue_entry_point_asm_jump(void* self, int thread_port, void* stackaddr,
+ 		"jmpl *%[wqueue_entry_point]\n"
+ 		::
+ 		// `_start_wqthread` does not follow the i386 calling conventions
+-		// for arguments. Instead of storing the arguments into the stack, 
++		// for arguments. Instead of storing the arguments into the stack,
+ 		// the arguments are stored in the registers.
+ 		"r"(arg1),"r"(arg2),"r"(arg3),"r"(arg4),"r"(arg5),"r"(arg6),
+ 		[wqueue_entry_point] "rmi"(wqueue_entry_point)
+ 	);
++#elif defined(__aarch64__) || defined(__arm64__)
++	__asm__ __volatile__ (
++		"br %[wqueue_entry_point]\n"
++		::
++		"r"(arg1),"r"(arg2),"r"(arg3),"r"(arg4),"r"(arg5),"r"(arg6),
++		[wqueue_entry_point] "r"(wqueue_entry_point)
++	);
+ #else
+ 	#error "Missing assembly for architecture"
+ 	// wqueue_entry_point(self, thread_port, stackaddr, item, reuse, nevents);
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/pthread_kill.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/pthread_kill.c
+index cc2bed7a94f74fe30e90c36876d7a186438be81a..15e3ce28d22830dd6d32af290f54c93cdfd50d16 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/pthread_kill.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/pthread_kill.c
+@@ -1,6 +1,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/pthread_kill.h>
+ 
+ #include <sys/errno.h>
++#include <sys/signal.h>
+ #include <stddef.h>
+ 
+ #include <darling/emulation/common/base.h>
+@@ -10,8 +11,19 @@
+ 
+ #include <darlingserver/rpc.h>
+ 
++// no-omit-frame-pointer: __simple_backtrace_note walks this frame to name the
++// abort initiator; the relink canon recompiles with the tree's -O3 command, so the
++// attribute (not the CMake flag) is what keeps the chain intact there.
++__attribute__((optimize("no-omit-frame-pointer")))
+ long sys_pthread_kill(int thread_port, int sig)
+ {
++	// Name the guest initiator of an abort before the MIG request is sent: the
++	// server delivers the SIGABRT back to us (PthreadKill::processCall), so the
++	// thread that asked to die is the one running here. Raw-write backtrace only
++	// for SIGABRT; other signals (the 65 watchdog) would just flood the log.
++	if (sig == SIGABRT)
++		__simple_backtrace_note("pthread_kill");
++
+ 	int ret = dserver_rpc_pthread_kill(thread_port, signum_bsd_to_linux(sig));
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.c
+index dbcdd980cc20894a078ee1694dc220662ef25ceb..01124fac7c9dc465d36a9f9e045d5a8b0e58e7be 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/workq_kernreturn.c
+@@ -83,10 +83,6 @@ struct timespec
+ 	long tv_sec;
+ 	long tv_nsec;
+ };
+-
+-void __attribute__((weak)) os_unfair_lock_unlock(os_unfair_lock_t lock) {}
+-void __attribute__((weak)) os_unfair_lock_lock(os_unfair_lock_t lock) {}
+-
+ //void* __attribute__((weak)) __attribute__((visibility("default"))) pthread_getspecific(unsigned long key) { return NULL; }
+ //int __attribute__((weak)) __attribute__((visibility("default"))) pthread_setspecific(unsigned long key, const void* value) { return 1; }
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/fcntl/openat.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/fcntl/openat.c
+index 0ad74ed2bb94441a8386f57b0d308f20bf16a419..c8f0909650703665100dec012eebdf5954d6e244 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/fcntl/openat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/fcntl/openat.c
+@@ -56,8 +56,7 @@ long sys_openat_nocancel(int fd, const char* filename, int flags, unsigned int m
+ 		// redirect console output to darlingserver
+ 		int err = dserver_rpc_console_open(&ret);
+ 		if (err < 0) {
+-			__simple_printf("dserver_rpc_console_open failed internally: %d", err);
+-			__simple_abort();
++			__simple_abort_note("dserver_rpc_console_open", err);
+ 		}
+ 		if (err > 0) {
+ 			ret = errno_linux_to_bsd(-err);
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/abort_with_payload.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/abort_with_payload.c
+index 4328a5fad82f83efa36e4ec16f985749c4046b51..c84724a6f58af8fcb7a900f5301571d09e683939 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/abort_with_payload.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/abort_with_payload.c
+@@ -4,10 +4,32 @@
+ 
+ #include <darling/emulation/xnu_syscall/bsd/impl/signal/kill.h>
+ #include <darling/emulation/common/simple.h>
++#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ 
+ long sys_abort_with_payload(unsigned int reason_namespace, unsigned long long reason_code, void *payload, unsigned int payload_size, const char *reason_string, unsigned long long reason_flags)
+ {
+-	__simple_printf("abort_with_payload: reason: %s; code: %lu\n", reason_string, reason_code);
++	__simple_printf("abort_with_payload: reason: %s; code: %lu\n",
++	                reason_string ? reason_string : "(null)", reason_code);
++	// First raise SIGABRT for the current thread so a coredump / signal
++	// handler can run. Then ensure the process actually terminates — caller
++	// (dyld's abort_with_payload_wrapper) treats this as __noreturn__ and
++	// emits `brk #1` if we ever return.
+ 	sys_kill(0, SIGABRT, 1);
++	LINUX_SYSCALL1(__NR_exit_group, 128 + SIGABRT);
++	__builtin_unreachable();
++}
++
++long sys_terminate_with_payload(int pid, unsigned int reason_namespace, unsigned long long reason_code, void *payload, unsigned int payload_size, const char *reason_string, unsigned long long reason_flags)
++{
++	__simple_printf("terminate_with_payload: pid=%d reason: %s; code: %lu\n",
++	                pid, reason_string ? reason_string : "(null)", reason_code);
++	// On Darwin this targets the given pid; we approximate by exiting if it
++	// refers to us (pid<=0 means current process group / -1 means self in
++	// many call sites). For other pids we send SIGKILL.
++	if (pid <= 0) {
++		LINUX_SYSCALL1(__NR_exit_group, 128 + SIGKILL);
++		__builtin_unreachable();
++	}
++	sys_kill(pid, SIGKILL, 1);
+ 	return 0;
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/mremap_encrypted.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/mremap_encrypted.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..89fc5281138d4f4ddd71fac506a5f0339d9942c2
+--- /dev/null
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/mremap_encrypted.c
+@@ -0,0 +1,25 @@
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/mremap_encrypted.h>
++#include <darling/emulation/common/simple.h>
++
++/*
++ * BSD syscall 489: mremap_encrypted (FairPlay decryption registration).
++ *
++ * On real iOS/macOS this asks the kernel to set up on-the-fly decryption for an
++ * encrypted segment of a Mach-O. Darling-shipped Mach-Os always have cryptid=0
++ * (not actually encrypted), and dyld still issues the call. For cryptid=0 it is
++ * effectively a no-op so we just return success.
++ *
++ * For cryptid != 0 we have no way to actually decrypt — return success and let
++ * the binary's signature/integrity checks catch any real issue.
++ */
++long sys_mremap_encrypted(void* addr, unsigned long len, unsigned int cryptid, unsigned int cputype, unsigned int cpusubtype)
++{
++	(void)addr;
++	(void)len;
++	(void)cputype;
++	(void)cpusubtype;
++	if (cryptid != 0) {
++		__simple_printf("mremap_encrypted: stub ignoring cryptid=%u\n", cryptid);
++	}
++	return 0;
++}
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
+index c2f70fbb0e3b399c69a4b6fa890fa3fbf0f282eb..64de882fd8e34699766afb05dde27eed8592dfb8 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/proc_info.c
+@@ -658,8 +658,7 @@ static long _proc_pidinfo_pathinfo(int32_t pid, void* buffer, int32_t bufsize)
+ 
+ 	if (rv < 0) 
+ 	{
+-		__simple_printf("dserver_rpc_get_executable_path failed internally: %d\n", rv);
+-		__simple_abort();
++		__simple_abort_note("dserver_rpc_get_executable_path", rv);
+ 	}
+ 	else if (rv > 0) 
+ 	{
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/ptrace.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/ptrace.c
+index 0a8f1e42fd29e3a26f82e7160a7c3cb1e0cdc5cd..54b84903eb3bbc68937f277832c7269e5c49927f 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/ptrace.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/ptrace.c
+@@ -36,8 +36,7 @@ long sys_ptrace(int request, int pid, void* addr, int data)
+ 			// Use darlingserver mechanisms to set a tracing task (->disallow anyone else to attach)
+ 			ret = dserver_rpc_set_tracer(0, sys_getppid());
+ 			if (ret < 0) {
+-				__simple_printf("dserver_rpc_set_tracer failed internally: %d", ret);
+-				__simple_abort();
++				__simple_abort_note("dserver_rpc_set_tracer", ret);
+ 			}
+ 			ret = errno_linux_to_bsd(-ret);
+ 			
+@@ -59,8 +58,7 @@ long sys_ptrace(int request, int pid, void* addr, int data)
+ 			// Use darlingserver mechanisms to set a tracing task (->disallow anyone else to attach)
+ 			ret = dserver_rpc_set_tracer(pid, getpid());
+ 			if (ret < 0) {
+-				__simple_printf("dserver_rpc_set_tracer failed internally: %d", ret);
+-				__simple_abort();
++				__simple_abort_note("dserver_rpc_set_tracer", ret);
+ 			}
+ 			ret = errno_linux_to_bsd(-ret);
+ 
+@@ -68,8 +66,7 @@ long sys_ptrace(int request, int pid, void* addr, int data)
+ 
+ 			ret = dserver_rpc_ptrace_sigexc(pid, true);
+ 			if (ret < 0) {
+-				__simple_printf("dserver_rpc_ptrace_sigexc failed internally: %d", ret);
+-				__simple_abort();
++				__simple_abort_note("dserver_rpc_ptrace_sigexc", ret);
+ 			}
+ 			ret = errno_linux_to_bsd(-ret);
+ 
+@@ -106,8 +103,7 @@ long sys_ptrace(int request, int pid, void* addr, int data)
+ 
+ 			ret = dserver_rpc_ptrace_sigexc(pid, false);
+ 			if (ret < 0) {
+-				__simple_printf("dserver_rpc_ptrace_sigexc failed internally: %d", ret);
+-				__simple_abort();
++				__simple_abort_note("dserver_rpc_ptrace_sigexc", ret);
+ 			}
+ 			ret = errno_linux_to_bsd(-ret);
+ 			
+@@ -123,8 +119,7 @@ long sys_ptrace(int request, int pid, void* addr, int data)
+ 
+ 			ret = dserver_rpc_ptrace_sigexc(getpid(), true);
+ 			if (ret < 0) {
+-				__simple_printf("dserver_rpc_ptrace_sigexc failed internally: %d", ret);
+-				__simple_abort();
++				__simple_abort_note("dserver_rpc_ptrace_sigexc", ret);
+ 			}
+ 			ret = errno_linux_to_bsd(-ret);
+ 
+@@ -154,8 +149,7 @@ long sys_ptrace(int request, int pid, void* addr, int data)
+ 			int tid = -1;
+ 			ret = dserver_rpc_tid_for_thread(addr, &tid);
+ 			if (ret < 0) {
+-				__simple_printf("dserver_rpc_tid_for_thread failed internally: %d", ret);
+-				__simple_abort();
++				__simple_abort_note("dserver_rpc_tid_for_thread", ret);
+ 			} else if (ret > 0) {
+ 				ret = errno_linux_to_bsd(-ret);
+ 				return ret;
+@@ -163,8 +157,7 @@ long sys_ptrace(int request, int pid, void* addr, int data)
+ 
+ 			ret = dserver_rpc_ptrace_thupdate(tid, data);
+ 			if (ret < 0) {
+-				__simple_printf("dserver_rpc_ptrace_thupdate failed internally: %d", ret);
+-				__simple_abort();
++				__simple_abort_note("dserver_rpc_ptrace_thupdate", ret);
+ 			}
+ 			ret = errno_linux_to_bsd(-ret);
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/sysctl.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/sysctl.c
+index 10f39a512b0d78fb29c6f8aa62da1a55905692ba..d7c1f4664a78889d5baf21e082d98144bad6f8fd 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/sysctl.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/sysctl.c
+@@ -42,11 +42,20 @@ const struct known_sysctl sysctls_root = {
+ 
+ void copyout_string(const char* str, char* out, unsigned long* out_len)
+ {
+-	unsigned long len;
+-	if (out != NULL)
+-		len = strlcpy(out, str, *out_len);
+-	else
+-		len = strlen(str);
++	/* START_COPYOUT_STRING_NUL */
++	// XNU's string sysctls report the length including the terminating NUL,
++	// and callers rely on it (they build a std::string of size - 1). Reporting
++	// strlen() made "11.7.4" arrive as "11.7." in a caller doing that.
++	unsigned long len = strlen(str) + 1;
++
++	if (out != NULL && out_len != NULL)
++	{
++		if (*out_len > 0)
++			strlcpy(out, str, *out_len);
++		if (len > *out_len)
++			len = *out_len;
++	}
++	/* END_COPYOUT_STRING_NUL */
+ 
+ 	if (out_len != NULL)
+ 		*out_len = len;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/connect.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/connect.c
+index 4e5aba4059d1ac4d74f64a241a81cb5387c96390..4c9a88cf0ea31f92158f8d548330218feb514930 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/connect.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/connect.c
+@@ -27,7 +27,6 @@ long sys_connect(int fd, const void* name, int socklen)
+ long sys_connect_nocancel(int fd, const void* name, int socklen)
+ {
+ 	int ret;
+-	int linux_domain;
+ 	struct sockaddr_fixup* fixed;
+ 
+ 	if (socklen > 512)
+@@ -38,12 +37,30 @@ long sys_connect_nocancel(int fd, const void* name, int socklen)
+ 	if (ret < 0)
+ 		return ret;
+ 
++	// DARLING workaround: Darwin clients on Darling-arm64 often set
++	// O_NONBLOCK on the socket and then wait for connect completion via
++	// Mach kqueue paths that Darling's kqueue plumbing doesn't yet wire
++	// through to Linux socket-fd readiness events. Temporarily clear
++	// O_NONBLOCK so the underlying Linux connect() blocks until the TCP
++	// handshake completes, then restore the original flags. The caller
++	// sees ret=0 instead of EINPROGRESS — close enough for the typical
++	// "connect then send" sequence to work without polling.
++	long flags = LINUX_SYSCALL(__NR_fcntl, fd, 3 /*F_GETFL*/, 0);
++	int was_nonblock = (flags >= 0) && (flags & 0x800 /*O_NONBLOCK*/);
++	if (was_nonblock) {
++		LINUX_SYSCALL(__NR_fcntl, fd, 4 /*F_SETFL*/, flags & ~0x800L);
++	}
++
+ #ifdef __NR_socketcall
+ 	ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_CONNECT, ((long[6]) { fd, fixed, socklen }));
+ #else
+ 	ret = LINUX_SYSCALL(__NR_connect, fd, fixed, socklen);
+ #endif
+ 
++	if (was_nonblock) {
++		LINUX_SYSCALL(__NR_fcntl, fd, 4 /*F_SETFL*/, flags);  // restore O_NONBLOCK
++	}
++
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/socket.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/socket.c
+index afd72b794bc3ce800d7bc43ffe1723808e1aafe7..04e70e43cece2040d61c3d1f707c6206216e5611 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/socket.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/socket.c
+@@ -36,6 +36,24 @@ long sys_socket(int domain, int type, int protocol)
+ 	ret = LINUX_SYSCALL(__NR_socket, linux_domain, type, protocol);
+ #endif
+ 
++	if (ret == -24 /*-EMFILE*/) {
++		// DARLING arm64 fix: per-thread RPC sockets occupy fd 1021/1022/1023;
++		// combined with the initial dyld-mmap'd dylib fds, a fresh Darwin
++		// process already has all 1024 of its soft-limited fd slots taken,
++		// so the very first user socket() call hits EMFILE. Raise the soft
++		// limit to the hard limit (~512k in our container) and retry.
++		struct { unsigned long cur; unsigned long max; } rlim = {0, 0};
++		LINUX_SYSCALL(__NR_prlimit64, 0, 7 /*RLIMIT_NOFILE*/, 0, &rlim);
++		struct { unsigned long cur; unsigned long max; } newrlim = { rlim.max, rlim.max };
++		LINUX_SYSCALL(__NR_prlimit64, 0, 7, &newrlim, 0);
++
++#ifdef __NR_socketcall
++		ret = LINUX_SYSCALL(__NR_socketcall, LINUX_SYS_SOCKET, ((long[6]){ linux_domain, type, protocol }));
++#else
++		ret = LINUX_SYSCALL(__NR_socket, linux_domain, type, protocol);
++#endif
++	}
++
+ 	if (ret < 0)
+ 		ret = errno_linux_to_bsd(ret);
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/fork.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/fork.c
+index 76b6f53e21dec0ed37d252ba852d9090e50a2bba..692a1f52a8b1aa9d2cad8887b9721bff35a7de0f 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/fork.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/fork.c
+@@ -18,6 +18,29 @@
+ 
+ extern _libkernel_functions_t _libkernel_functions;
+ 
++/* Threads whose fork() failed, keyed by their RPC socket (+1). The parent
++ * handler of a failed fork must not wait for a child that does not exist
++ * (see _mach_fork_parent). Consumed by exactly that call on the same thread. */
++#define FORK_FAILED_SLOTS 16
++static volatile int fork_failed_sockets[FORK_FAILED_SLOTS];
++
++static void fork_failed_mark(void)
++{
++	int key = __dserver_per_thread_socket() + 1;
++	for (int i = 0; i < FORK_FAILED_SLOTS; i++)
++		if (__sync_bool_compare_and_swap(&fork_failed_sockets[i], 0, key))
++			return;
++}
++
++int __darling_fork_failed_consume(void)
++{
++	int key = __dserver_per_thread_socket() + 1;
++	for (int i = 0; i < FORK_FAILED_SLOTS; i++)
++		if (__sync_bool_compare_and_swap(&fork_failed_sockets[i], key, 0))
++			return 1;
++	return 0;
++}
++
+ long sys_fork(void)
+ {
+ 	int ret;
+@@ -29,7 +52,10 @@ long sys_fork(void)
+ 	ret = LINUX_SYSCALL(__NR_clone, LINUX_SIGCHLD, 0);
+ #endif
+ 	if (ret < 0)
++	{
+ 		ret = errno_linux_to_bsd(ret);
++		fork_failed_mark();
++	}
+ 	else if (ret == 0)
+ 	{
+ 		// in the child
+@@ -58,8 +84,7 @@ long sys_fork(void)
+ 		int dummy_stack_variable;
+ 		if (dserver_rpc_checkin(true, &dummy_stack_variable, newReadFd) < 0) {
+ 			// we can't do ANYTHING if darlingserver fails to acknowledge us
+-			__simple_printf("Failed to checkin with darlingserver after fork\n");
+-			__simple_abort();
++			__simple_abort_note("fork_checkin", 0);
+ 		}
+ 		if (wdfd >= 0)
+ 			sys_fchdir(wdfd);
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
+index dd675730eb79e9440e380bdf2655de40b69c840c..f442c645ce31a91494ddd81cfc5374f19133f2e6 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/posix_spawn.c
+@@ -104,8 +104,7 @@ no_fork:
+ 			{
+ 				int status = dserver_rpc_stop_after_exec();
+ 				if (status < 0) {
+-					__simple_printf("Failed to tell darlingserver to stop us after exec: %d", status);
+-					__simple_abort();
++					__simple_abort_note("posix_spawn_stop_after_exec", status);
+ 				}
+ 			}
+ 
+@@ -118,8 +117,36 @@ no_fork:
+ 				//__simple_kprintf("asked for cloexec default\n");
+ 
+ 				if (dir < 0) {
+-					ret = dir;
+-					goto fail;
++					// No /proc/self/fd (FreeBSD host): walk the descriptor range instead.
++					// Same rules as the listing below: skip the commpage fd and the
++					// descriptors the file actions create; closed descriptors are skipped.
++					for (int fd = 0; fd < 4096; fd++) {
++						int skip = (fd == 1023);
++						if (!skip && desc && desc->factp) {
++							for (size_t j = 0; j < desc->factp->psfa_act_count; j++) {
++								const struct xnu__psfa_action* act = &desc->factp->psfa_act_acts[j];
++								int maybe_fd = act->psfaa_filedes;
++								if (act->psfaa_type == XNU_PSFA_DUP2 || act->psfaa_type == XNU_PSFA_FILEPORT_DUP2)
++									maybe_fd = act->psfaa_dup2args.psfad_newfiledes;
++								else if (act->psfaa_type != XNU_PSFA_OPEN && act->psfaa_type != XNU_PSFA_INHERIT)
++									continue;
++								if (fd == maybe_fd) {
++									skip = 1;
++									break;
++								}
++							}
++						}
++						if (skip)
++							continue;
++						ret = sys_fcntl(fd, F_GETFD, 0);
++						if (ret < 0)
++							continue;
++						ret = sys_fcntl(fd, F_SETFD, ret | FD_CLOEXEC);
++						if (ret < 0)
++							goto fail;
++					}
++					ret = 0;
++					goto cloexec_done;
+ 				}
+ 
+ 				while ((len = LINUX_SYSCALL(__NR_getdents64, dir, buf, sizeof(buf))) > 0) {
+@@ -198,6 +225,8 @@ no_fork:
+ 					ret = len;
+ 					goto fail;
+ 				}
++cloexec_done:
++				;
+ 			}
+ 
+ 			// TODO: other attributes
+@@ -242,6 +271,16 @@ no_fork:
+ 						ret = sys_dup2(act->psfaa_filedes, act->psfaa_dup2args.psfad_newfiledes);
+ 						if (ret < 0)
+ 							goto fail;
++						// XNU: dup2 onto the same descriptor clears FD_CLOEXEC (that is how
++						// crashpad passes --handshake-fd); Linux dup2(fd, fd) is a no-op.
++						if (act->psfaa_filedes == act->psfaa_dup2args.psfad_newfiledes) {
++							ret = sys_fcntl(act->psfaa_filedes, F_GETFD, 0);
++							if (ret < 0)
++								goto fail;
++							ret = sys_fcntl(act->psfaa_filedes, F_SETFD, ret & ~FD_CLOEXEC);
++							if (ret < 0)
++								goto fail;
++						}
+ 						break;
+ 
+ 					case XNU_PSFA_OPEN:
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvbroad.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvbroad.c
+index 997b2a8d85987497f871d4f1af7e24e730ee105b..ba8220cdca3e55fc369d754e9ca79690c9909f1b 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvbroad.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvbroad.c
+@@ -13,8 +13,7 @@ long sys_psynch_cvbroad(void* cv, uint64_t cvlsgen, uint64_t cvudgen, uint32_t f
+ 	int ret = dserver_rpc_psynch_cvbroad(cv, cvlsgen, cvudgen, flags, mugen, mugen, tid, &retval);
+ 
+ 	if (ret < 0) {
+-		__simple_printf("psynch_cvbroad failed internally: %d", ret);
+-		__simple_abort();
++		__simple_abort_note("psynch_cvbroad", ret);
+ 	}
+ 
+ 	return (ret) ? ret : retval;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvclrprepost.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvclrprepost.c
+index d9130034f9e6de12a5a04da268f0a865532da962..3abaef4cce0d23d0512b9690855cabdbff8b66fa 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvclrprepost.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvclrprepost.c
+@@ -12,8 +12,7 @@ long sys_psynch_cvclrprepost(void* cv, uint32_t cvgen, uint32_t cvugen, uint32_t
+ 	int ret = dserver_rpc_psynch_cvclrprepost(cv, cvgen, cvugen, cvsgen, prepocnt, preposeq, flags, &retval);
+ 
+ 	if (ret < 0) {
+-		__simple_printf("psynch_cvclrprepost failed internally: %d", ret);
+-		__simple_abort();
++		__simple_abort_note("psynch_cvclrprepost", ret);
+ 	}
+ 
+ 	return (ret) ? ret : retval;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvsignal.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvsignal.c
+index a11c77cf48829f644baac340cf072652bba1f188..7c052654374446b17e25d44129d632255f2ec23b 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvsignal.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvsignal.c
+@@ -13,8 +13,7 @@ long sys_psynch_cvsignal(void* cv, uint32_t cvlsgen, uint32_t cvugen, int thread
+ 	int ret = dserver_rpc_psynch_cvsignal(cv, cvlsgen, cvugen, thread_port, mutex, mugen, tid, flags, &retval);
+ 
+ 	if (ret < 0) {
+-		__simple_printf("psynch_cvsignal failed internally: %d", ret);
+-		__simple_abort();
++		__simple_abort_note("psynch_cvsignal", ret);
+ 	}
+ 
+ 	return (ret) ? ret : retval;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvwait.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvwait.c
+index d093b7392fb179a60803a543adc311f4f476fe71..8f272c23fdca79185214acfb645eeb50e355880a 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvwait.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_cvwait.c
+@@ -17,8 +17,7 @@ long sys_psynch_cvwait(void* cv, uint64_t cvlsgen, uint32_t cvugen, void * mutex
+ 		if (ret == -LINUX_EINTR) {
+ 			return -EINTR;
+ 		}
+-		__simple_printf("psynch_cvwait failed internally: %d", ret);
+-		__simple_abort();
++		__simple_abort_note("psynch_cvwait", ret);
+ 	}
+ 
+ 	return (ret) ? ret : retval;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_mutexdrop.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_mutexdrop.c
+index 1799f6018925715de81e32c89ceb0491a819b328..dd72f85f21aa6b859d146b595811cc13edac1131 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_mutexdrop.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_mutexdrop.c
+@@ -12,8 +12,7 @@ long sys_psynch_mutexdrop(void* mutex, uint32_t mgen, uint32_t ugen, uint64_t ti
+ 	int ret = dserver_rpc_psynch_mutexdrop(mutex, mgen, ugen, tid, flags, &retval);
+ 
+ 	if (ret < 0) {
+-		__simple_printf("psynch_mutexdrop failed internally: %d", ret);
+-		__simple_abort();
++		__simple_abort_note("psynch_mutexdrop", ret);
+ 	}
+ 
+ 	return (ret) ? ret : retval;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_mutexwait.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_mutexwait.c
+index 2a0525128238bf15e6546be74b00fddb564251d2..942ef6e2e5170a48bb14792482f07078b1d993ff 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_mutexwait.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_mutexwait.c
+@@ -17,8 +17,7 @@ long sys_psynch_mutexwait(void* mutex, uint32_t mgen, uint32_t ugen, uint64_t ti
+ 		if (ret == -LINUX_EINTR) {
+ 			return -EINTR;
+ 		}
+-		__simple_printf("psynch_mutexwait failed internally: %d", ret);
+-		__simple_abort();
++		__simple_abort_note("psynch_mutexwait", ret);
+ 	}
+ 
+ 	return (ret) ? ret : retval;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_rw_rdlock.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_rw_rdlock.c
+index b002d68e81b76bc036a0b0014eb4375cae88908b..f4fd2e1f43e6731129c627e085f8f8e3bf6a6a61 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_rw_rdlock.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_rw_rdlock.c
+@@ -16,8 +16,7 @@ long sys_psynch_rw_rdlock(void* rwlock, uint32_t lgenval, uint32_t ugenval, uint
+ 		if (ret == -LINUX_EINTR) {
+ 			return -EINTR;
+ 		}
+-		__simple_printf("psynch_rw_rdlock failed internally: %d", ret);
+-		__simple_abort();
++		__simple_abort_note("psynch_rw_rdlock", ret);
+ 	}
+ 
+ 	return (ret) ? ret : retval;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_rw_unlock.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_rw_unlock.c
+index 9c980bf206938686adc38bcf431a54b5556ae8b0..ce8ecad75789c8107883ef229a13dc0897d31046 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_rw_unlock.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_rw_unlock.c
+@@ -12,8 +12,7 @@ long sys_psynch_rw_unlock(void* rwlock, uint32_t lgenval, uint32_t ugenval, uint
+ 	int ret = dserver_rpc_psynch_rw_unlock(rwlock, lgenval, ugenval, rw_wc, flags, &retval);
+ 
+ 	if (ret < 0) {
+-		__simple_printf("psynch_rw_unlock failed internally: %d", ret);
+-		__simple_abort();
++		__simple_abort_note("psynch_rw_unlock", ret);
+ 	}
+ 
+ 	return (ret) ? ret : retval;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_rw_wrlock.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_rw_wrlock.c
+index 38427a7260085ed73de9f4b2045546108c0a41c0..1951ab2b0af51a2852cf7bb70ec74db027cdb381 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_rw_wrlock.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/psynch_rw_wrlock.c
+@@ -16,8 +16,7 @@ long sys_psynch_rw_wrlock(void* rwlock, uint32_t lgenval, uint32_t ugenval, uint
+ 		if (ret == -LINUX_EINTR) {
+ 			return -EINTR;
+ 		}
+-		__simple_printf("psynch_rw_wrlock failed internally: %d", ret);
+-		__simple_abort();
++		__simple_abort_note("psynch_rw_wrlock", ret);
+ 	}
+ 
+ 	return (ret) ? ret : retval;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wait.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wait.c
+index f26ec28df7742d8ae9cad301b61bfbb4e1bd1519..e6abb7f47acc87cb5d704c57b1692b2c9555ea7f 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wait.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wait.c
+@@ -8,6 +8,12 @@
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/conversion/duct_errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++/* START_ULOCK_RET_PROBE_INC */
++// Diagnostic only (lens-17): raw-return logging on the unfair-lock front.
++// No behaviour change.
++#include <darling/emulation/common/simple.h>
++#include <darling/emulation/other/mach/lkm.h>
++/* END_ULOCK_RET_PROBE_INC */
+ 
+ struct timespec
+ {
+@@ -38,6 +44,35 @@ long sys_ulock_wait(uint32_t operation, void* addr, uint64_t value, uint32_t tim
+ 	{
+ 		ret = LINUX_SYSCALL(__NR_futex, addr, FUTEX_WAIT | FUTEX_PRIVATE_FLAG,
+ 			value, (timeout != 0) ? & ts : NULL);
++/* START_ULOCK_RET_PROBE_WAIT */
++		{
++			/* PROBE lens-17: log wait return on the post-nul unfair-lock word */
++			unsigned long _a = (unsigned long)addr;
++			if ((op == XNU_UL_UNFAIR_LOCK) || (_a == 0x000031f121c05940UL))
++			{
++				char _b[160];
++				__simple_sprintf(_b, "ULOCK-PROBE wait op=0x%x addr=%p val=0x%llx to=%u noerr=%d raw=%d\n",
++					operation, addr, (unsigned long long)value, timeout, (int)no_errno, ret);
++				__simple_printf("%s", _b);
++			}
++		}
++/* END_ULOCK_RET_PROBE_WAIT */
++
++		/* START_ULOCK_OWNERDEAD_NOERR */
++		/*
++		 * XNU ulock_wait returns EOWNERDEAD (105) only when the owner thread
++		 * port cannot be resolved (sys_ulock.c: owner_name == MACH_PORT_DEAD ?
++		 * ESRCH : EOWNERDEAD), and libplatform treats -EOWNERDEAD from
++		 * __ulock_wait as unfair-lock corruption (lock.c: case EOWNERDEAD ->
++		 * _os_unfair_lock_corruption_abort). Linux FUTEX_WAIT has no owner-
++		 * death concept for plain/unfair waits; a spuriously surfaced owner-
++		 * dead error would abort a live lock. Map owner-dead to a normal wake
++		 * (0 -> ret=1 below) so the waiter re-checks the lock word in userspace.
++		 * Guard both Linux and already-mapped BSD EOWNERDEAD values (105).
++		 */
++		if (ret == -LINUX_EOWNERDEAD || ret == -105)
++			ret = 0;
++		/* END_ULOCK_OWNERDEAD_NOERR */
+ 
+ 		// unlike ulock_wait(), futex(FUTEX_WAIT) does not return how many
+ 		// other threads are now (still) waiting for the lock.
+@@ -56,6 +91,12 @@ long sys_ulock_wait(uint32_t operation, void* addr, uint64_t value, uint32_t tim
+ 		ret = errno_linux_to_bsd(ret);
+ 		if (no_errno)
+ 			ret &= ~0x800;
++		/* START_ULOCK_OWNERDEAD_NOERR_BSD */
++		/* Same owner-dead guard for a value that became BSD EOWNERDEAD after mapping
++		 * (the no_errno mask above runs first, so the BSD value is matched as is). */
++		if (ret == -105)
++			ret = 0;
++		/* END_ULOCK_OWNERDEAD_NOERR_BSD */
+ 	}
+ 
+ 	return ret;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wake.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wake.c
+index 71e32f9e46497b5966c5c94443f14bd89c763c7b..674d937a7cb17afa4d1e34c462ee9952299080cb 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wake.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/psynch/ulock_wake.c
+@@ -8,6 +8,12 @@
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++/* START_ULOCK_RET_PROBE_INC */
++// Diagnostic only (lens-17): raw-return logging on the unfair-lock front.
++// No behaviour change.
++#include <darling/emulation/common/simple.h>
++#include <darling/emulation/other/mach/lkm.h>
++/* END_ULOCK_RET_PROBE_INC */
+ 
+ long sys_ulock_wake(uint32_t operation, void* addr, uint64_t wake_value)
+ {
+@@ -32,6 +38,19 @@ long sys_ulock_wake(uint32_t operation, void* addr, uint64_t wake_value)
+ 
+ 		ret = LINUX_SYSCALL(__NR_futex, addr, FUTEX_WAKE | FUTEX_PRIVATE_FLAG,
+ 			value);
++/* START_ULOCK_RET_PROBE_WAKE */
++		{
++			/* PROBE lens-17: log wake return on the post-nul unfair-lock word */
++			unsigned long _a = (unsigned long)addr;
++			if ((op == XNU_UL_UNFAIR_LOCK) || (_a == 0x000031f121c05940UL))
++			{
++				char _b[160];
++				__simple_sprintf(_b, "ULOCK-PROBE wake op=0x%x addr=%p noerr=%d raw=%d\n",
++					operation, addr, (int)no_errno, ret);
++				__simple_printf("%s", _b);
++			}
++		}
++/* END_ULOCK_RET_PROBE_WAKE */
+ 	}
+ 	else
+ 		return no_errno ? -(EINVAL | 0x800) : -EINVAL;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/select/poll.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/select/poll.c
+index 1577b3dd4c7b7323077562382629d39e0fa7340d..362d35d0e02c3d008923d3602a54032e9a0cfac8 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/select/poll.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/select/poll.c
+@@ -25,11 +25,14 @@ long sys_poll_nocancel(struct pollfd* fds, unsigned int nfds, int timeout)
+ 	#if defined(__NR_poll)
+ 		ret = LINUX_SYSCALL(__NR_poll, fds, nfds, timeout);
+ 	#else
++		// Bug fix: tv_sec / tv_nsec were swapped. Linux uses ppoll() when
++		// __NR_poll is unavailable (arm64). The poll() timeout argument is in
++		// MILLISECONDS — split into seconds and nanoseconds-within-second.
+ 		struct ppoll_timespec timeout_ts = {
+-			.tv_sec = (timeout % 1000) * 1000000,
+-			.tv_nsec = timeout / 1000
++			.tv_sec  = timeout / 1000,
++			.tv_nsec = (long)(timeout % 1000) * 1000000L
+ 		};
+-		
++
+ 		ret = LINUX_SYSCALL(__NR_ppoll, fds, nfds, (timeout < 0) ? NULL : &timeout_ts, NULL);
+ 	#endif
+ 	if (ret < 0)
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/select/pselect.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/select/pselect.c
+index 8bef4e6e606947c9affa27b11a9a6e3f88cc6ef5..e3346b8063fb1ba15b54091329c2f872f0d1340b 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/select/pselect.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/select/pselect.c
+@@ -16,13 +16,17 @@ long sys_pselect(int nfds, void* rfds, void* wfds, void* efds, struct bsd_timeva
+ long sys_pselect_nocancel(int nfds, void* rfds, void* wfds, void* efds, struct bsd_timeval* timeout, const sigset_t* mask)
+ {
+ 	int ret;
+-	struct linux_timeval ltv;
++	// Linux pselect6 takes a TIMESPEC (sec + nanoseconds), not a TIMEVAL
++	// (sec + microseconds). Upstream code passed a timeval-shaped struct
++	// directly; the kernel re-interpreted the tv_usec field as tv_nsec,
++	// shrinking every timeout by 1000x. Convert properly.
++	struct linux_timespec { long tv_sec; long tv_nsec; } lts;
+ 	long data[2];
+ 
+ 	if (timeout != NULL)
+ 	{
+-		ltv.tv_sec = timeout->tv_sec;
+-		ltv.tv_usec = timeout->tv_usec;
++		lts.tv_sec = timeout->tv_sec;
++		lts.tv_nsec = (long)timeout->tv_usec * 1000L;
+ 	}
+ 	if (mask != NULL)
+ 	{
+@@ -35,7 +39,7 @@ long sys_pselect_nocancel(int nfds, void* rfds, void* wfds, void* efds, struct b
+ 	}
+ 
+ 	ret = LINUX_SYSCALL(__NR_pselect6, nfds, rfds, wfds, efds,
+-			(timeout != NULL) ? &ltv : NULL,
++			(timeout != NULL) ? &lts : NULL,
+ 			(mask != NULL) ? data : NULL);
+ 
+ 	if (ret < 0)
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstatfs.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstatfs.c
+index 1098510c6766cfba090e581b061b9ff7ee06553f..364818f86b335db7063ea412a45ab10b024dee8c 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstatfs.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstatfs.c
+@@ -49,14 +49,22 @@ long sys_fstatfs64(int fd, struct bsd_statfs64* buf)
+ 
+ 	statfs_linux_to_bsd64(&lbuf, buf);
+ 
+-	ret = fdpath(fd, path, sizeof(path));
+-
+-	if (ret < 0)
+-		return ret;
++	buf->f_mntonname[0] = 0;
++	buf->f_fstypename[0] = 0;
++	buf->f_mntfromname[0] = 0;
++	buf->f_iosize = 512;
+ 
+-	fd_m = sys_open("/proc/self/mounts", O_RDONLY, 0);
++	ret = fdpath(fd, path, sizeof(path));
++	fd_m = ret < 0 ? ret : sys_open("/proc/self/mounts", O_RDONLY, 0);
+ 	if (fd_m < 0)
+-		return fd_m;
++	{
++		/* the mount table is not always readable (the guest root has no /proc): the statfs result itself is valid,
++		 * only the mount name and type are unknown, so answer success with a generic root mount instead of failing */
++		strlcpy(buf->f_mntonname, "/", sizeof(buf->f_mntonname));
++		strlcpy(buf->f_fstypename, "darling", sizeof(buf->f_fstypename));
++		strlcpy(buf->f_mntfromname, "darling", sizeof(buf->f_mntfromname));
++		return 0;
++	}
+ 	
+ 	__simple_readline_init(&rbuf);
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/statfs.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/statfs.c
+index a6a51627935ce7e11871d237158dd4cd48bd7128..0054037769682562247850300bd8dd4f5c75658d 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/statfs.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/statfs.c
+@@ -58,9 +58,20 @@ long sys_statfs64(const char* path, struct bsd_statfs64* buf)
+ 
+ 	statfs_linux_to_bsd64(&lbuf, buf);
+ 
++	buf->f_mntonname[0] = 0;
++	buf->f_fstypename[0] = 0;
++	buf->f_mntfromname[0] = 0;
++
+ 	fd = sys_open("/proc/self/mounts", O_RDONLY, 0);
+ 	if (fd < 0)
+-		return fd;
++	{
++		/* the mount table is not always readable (the guest root has no /proc): the statfs result itself is valid,
++		 * only the mount name and type are unknown, so answer success with a generic root mount instead of failing */
++		strlcpy(buf->f_mntonname, "/", sizeof(buf->f_mntonname));
++		strlcpy(buf->f_fstypename, "darling", sizeof(buf->f_fstypename));
++		strlcpy(buf->f_mntfromname, "darling", sizeof(buf->f_mntfromname));
++		return 0;
++	}
+ 	
+ 	__simple_readline_init(&rbuf);
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/dup2.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/dup2.c
+index 62c0a2a6ae352a8459acb7beade40038fbe4d204..89b885385ae43b195827881bf86fb05d0345f568 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/dup2.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/dup2.c
+@@ -16,7 +16,7 @@ long sys_dup2(int fd_from, int fd_to)
+ 
+ 	if (guard_table_check(fd_to, guard_flag_prevent_close)) {
+ 		__simple_kprintf("*** Someone tried to close a guarded FD (%d) via dup2! ***", fd_to);
+-		__simple_abort();
++		__simple_abort_note("dup2_guarded_fd", fd_to);
+ 	}
+ 
+ 	#if defined(__NR_dup2)
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/getgroups.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/getgroups.c
+index c84fb92ac5f8ace00b906faf01aaf92814589c74..8fff2c6689504127c1b0cce9ee3205d09f45bbbe 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/getgroups.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/getgroups.c
+@@ -43,8 +43,9 @@ long __getgroups(unsigned int size, unsigned int* gidset) {
+ 		if (groups[0] == -1) {
+ 			// fetch them from the server
+ 			memset(groups, 0xff, sizeof(groups)); // effectively fills the array with `-1`
+-			if (dserver_rpc_groups(NULL, 0, groups, sizeof(groups) / sizeof(*groups), NULL) < 0) {
+-				__simple_abort();
++			int rv = dserver_rpc_groups(NULL, 0, groups, sizeof(groups) / sizeof(*groups), NULL);
++			if (rv < 0) {
++				__simple_abort_note("getgroups_fetch", rv);
+ 			}
+ 		}
+ 		memcpy(groups_copy, groups, sizeof(groups_copy));
+@@ -75,8 +76,9 @@ long __setgroups(unsigned int size, const unsigned int* gidset) {
+ 	}
+ 
+ 	libsimple_rwlock_lock_write(&groups_rwlock);
+-	if (dserver_rpc_groups(gidset, size, NULL, 0, NULL) < 0) {
+-		__simple_abort();
++	int rv = dserver_rpc_groups(gidset, size, NULL, 0, NULL);
++	if (rv < 0) {
++		__simple_abort_note("setgroups_rpc", rv);
+ 	}
+ 	memset(groups, 0xff, sizeof(groups)); // effectively fills the array with `-1`
+ 	memcpy(groups, gidset, size * sizeof(gid_t));
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/getuid.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/getuid.c
+index c8e3bd753e8edf671a8a3096f3f2327c9a0b42a5..c2cada95c25aed0495c9551baf85bdcf5bb998be 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/getuid.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/getuid.c
+@@ -38,8 +38,9 @@ void __getuidgid(int32_t* uid, int32_t* gid) {
+ 			//       remain locked after returning from a syscall). since the server doesn't even know about
+ 			//       the `uidgid_rwlock` here, there's no chance of someone holding the task lock in the
+ 			//       server while wanting the `uidgid_lock`.
+-			if (dserver_rpc_uidgid(-1, -1, &stored_uid, &stored_gid) < 0) {
+-				__simple_abort();
++			int rv = dserver_rpc_uidgid(-1, -1, &stored_uid, &stored_gid);
++			if (rv < 0) {
++				__simple_abort_note("getuid_fetch_uidgid", rv);
+ 			}
+ 		}
+ 		tmp_uid = stored_uid;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/wrapped/sem_open.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/wrapped/sem_open.c
+index ba19a147550631ba3207a2e29b26122fde45499f..c04a2b5ef3197eea31ad38bb0a0820659913d752 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/wrapped/sem_open.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/wrapped/sem_open.c
+@@ -19,8 +19,13 @@ long sys_sem_open(const char* name, int oflag, int mode, int value)
+ 	int* ptr;
+ 	
+ 	// __simple_printf("sem_open %s, %d, %d, %d\n", name, oflag, mode, value);
+-	
+-	ptr = elfcalls()->sem_open(name, oflags_bsd_to_linux(oflag), mode, value);
++
++	// The flags go down as they came: elfcalls()->sem_open is the HOST's
++	// sem_open, filled from the host's symbols (elfcalls.c:118), and it
++	// takes BSD flags. Translating them here is the same defect that kept
++	// shm_open's pool from ever existing, in the neighbouring POSIX slot —
++	// see WORKAROUND-344.md §12 and the fix in wrapped/shm_open.c.
++	ptr = elfcalls()->sem_open(name, oflag, mode, value);
+ 	//__simple_printf("sem_open -> %p\n", ptr);
+ 	
+ 	if (!ptr)
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/wrapped/shm_open.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/wrapped/shm_open.c
+index 471c97836e94ca58a6e86d2e54c64f8f454a4c38..f334cc941996f280e5ce22ae8542787fa3004bcb 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/wrapped/shm_open.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/wrapped/shm_open.c
+@@ -17,7 +17,25 @@ long sys_shm_open(const char* name, int oflag, int mode)
+ #ifndef VARIANT_DYLD
+ 	int ret;
+ 
+-	ret = elfcalls()->shm_open(name, oflags_bsd_to_linux(oflag), mode);
++	/* The flags go down AS THEY CAME. Do not translate them.
++	 *
++	 * elfcalls()->shm_open is the HOST's shm_open — mldr fills that table
++	 * from the host's own symbols (src/startup/mldr/elfcalls/elfcalls.c:118,
++	 * into the slot declared at elfcalls.h:51) — so it takes BSD flags.
++	 * Translating them here converted the caller's O_CREAT into a bit the
++	 * host reads as O_ASYNC, and every call carrying O_CREAT then failed
++	 * with EINVAL no matter what the name was:
++	 *
++	 *     caller 0x202 -> host got 0x042 -> EINVAL
++	 *     caller 0xa02 -> host got 0x0c2 -> EINVAL
++	 *
++	 * which is the whole of why the window probe's shm pool never came
++	 * into being. See WORKAROUND-344.md §12 and §13.
++	 *
++	 * The translation is still needed on the path that reaches a Linux
++	 * syscall — impl/fcntl/* goes to LINUX_SYSCALL and that one is
++	 * correct. This is a different contract and only this one is wrong. */
++	ret = elfcalls()->shm_open(name, oflag, mode);
+ 	if (ret == -1)
+ 		ret = -errno_linux_to_bsd(elfcalls()->get_errno());
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/fgetxattr.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/fgetxattr.c
+index 6dca73878c80283f7d3d9840a9b5a12faaa7dc7f..9e3b47342f0b515fc3aa13adb58454f0049fec1a 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/fgetxattr.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/fgetxattr.c
+@@ -16,6 +16,9 @@ long sys_fgetxattr(int fd, const char* name, char* value,
+ 
+ 	ret = LINUX_SYSCALL(__NR_fgetxattr, fd, name, value, size);
+ 
++	// Linux ENODATA (61) means "no such attribute"; macOS callers expect ENOATTR.
++	if (ret == -61)
++		return -ENOATTR;
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/getxattr.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/getxattr.c
+index daca861333f2d58634d95c235a390c03d2764716..42a57432df238638a7897d9991a22c75261f15b5 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/getxattr.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/getxattr.c
+@@ -31,8 +31,11 @@ long sys_getxattr(const char* path, const char* name, char* value,
+ 
+ 	ret = LINUX_SYSCALL(__NR_getxattr, vc.path, name, value, size);
+ 
++	// Linux ENODATA (61) means "no such attribute"; macOS callers expect ENOATTR.
++	if (ret == -61)
++		return -ENOATTR;
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+ 
+-	return 0;
++	return ret;
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/setxattr.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/setxattr.c
+index c1b2d50e5212cab93fc4d827f3fe503d138ee579..49bfef6afdeac977b4f8de51b95b0b31506765ab 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/setxattr.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/setxattr.c
+@@ -5,6 +5,8 @@
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++#include <darling/emulation/linux_premigration/vchroot_expand.h>
++#include <darling/emulation/common/bsdthread/per_thread_wd.h>
+ 
+ #define XATTR_NOFOLLOW	1
+ 
+@@ -16,14 +18,21 @@ long sys_setxattr(const char* path, const char* name, const void* value,
+ 	if (pos != 0)
+ 		return -ERANGE;
+ 
+-	if (options & XATTR_NOFOLLOW)
+-	{
+-		ret = LINUX_SYSCALL(__NR_lsetxattr, path, name, value, size);
+-	}
+-	else
+-	{
+-		ret = LINUX_SYSCALL(__NR_setxattr, path, name, value, size);
+-	}
++	struct vchroot_expand_args vc;
++	vc.flags = (options & XATTR_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
++	vc.dfd = get_perthread_wd();
++
++	strcpy(vc.path, path);
++	ret = vchroot_expand(&vc);
++
++	if (ret < 0)
++		return errno_linux_to_bsd(ret);
++
++	// macOS XATTR_CREATE 0x2 / XATTR_REPLACE 0x4 -> Linux XATTR_CREATE 1 / XATTR_REPLACE 2.
++	int lflags = ((options & 0x2) ? 1 : 0) | ((options & 0x4) ? 2 : 0);
++
++	// vchroot_expand already resolved a final symlink unless XATTR_NOFOLLOW was given.
++	ret = LINUX_SYSCALL(__NR_setxattr, vc.path, name, value, size, lflags);
+ 
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c
+index b998456fa41b459b833196269f616e50abe08805..ddf5aba2aafb0df215ec82c4a4b999ed8d04151b 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/impl/mach_traps.c
+@@ -11,12 +11,33 @@
+ #include <darling/emulation/xnu_syscall/mach/impl/mach_traps.h>
+ #include <darling/emulation/linux_premigration/ext/mremap.h>
+ #include <darling/emulation/common/simple.h>
++#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/conversion/duct_errno.h>
+ 
+ #include <darlingserver/rpc.h>
+ 
+ #define UNIMPLEMENTED_TRAP() { char msg[] = "Called unimplemented Mach trap: "; write(2, msg, sizeof(msg)-1); write(2, __FUNCTION__, sizeof(__FUNCTION__)-1); write(2, "\n", 1); }
+ 
++// A negative result from a dserver RPC stub is a transport failure: the RPC could
++// not be delivered or answered (ECONNREFUSED, EPIPE, ECOMM, EBADMSG, ...) and the
++// trap never ran server-side. Genuine port/argument errors are returned by the
++// server as non-negative kern_return_t values and reach the caller directly.
++// Degradation of the dserver transport must not kill the guest: aborting the whole
++// process on one failed trap turns every server hiccup into a SIGABRT teardown.
++// Instead the caller gets a Mach error: waits report interruption (KERN_ABORTED,
++// the same code an interrupted wait already returns), everything else KERN_FAILURE.
++static kern_return_t mach_trap_transport_failed(const char* trap, int code, kern_return_t fallback) {
++	// __simple_printf goes through the server RPC, which is exactly what just failed, so the
++	// marker would be lost before the caller sees the failure; the raw write syscall survives
++	// as long as the process does (the sigexc_note precedent).
++	char buf[128];
++	int len = __simple_sprintf(buf, "%s failed (internally): %d (transport degraded: returning %d)\n", trap, code, fallback);
++	if (len > 0)
++		LINUX_SYSCALL(__NR_write, 2, buf, len);
++	return fallback;
++}
++
++
+ mach_port_name_t mach_reply_port_impl(void)
+ {
+ 	unsigned int port_name;
+@@ -91,8 +112,7 @@ retry:
+ 				goto retry;
+ 			}
+ 		}
+-		__simple_printf("mach_msg_overwrite failed (internally): %d\n", code);
+-		__simple_abort();
++		return mach_trap_transport_failed("mach_msg_overwrite", code, KERN_FAILURE);
+ 	}
+ 
+ 	return code;
+@@ -104,8 +124,7 @@ kern_return_t semaphore_signal_trap_impl(
+ 	int code = dserver_rpc_semaphore_signal(signal_name);
+ 
+ 	if (code < 0) {
+-		__simple_printf("semaphore_signal failed (internally): %d\n", code);
+-		__simple_abort();
++		return mach_trap_transport_failed("semaphore_signal", code, KERN_FAILURE);
+ 	}
+ 
+ 	return code;
+@@ -117,8 +136,7 @@ kern_return_t semaphore_signal_all_trap_impl(
+ 	int code = dserver_rpc_semaphore_signal_all(signal_name);
+ 
+ 	if (code < 0) {
+-		__simple_printf("semaphore_signal_all failed (internally): %d\n", code);
+-		__simple_abort();
++		return mach_trap_transport_failed("semaphore_signal_all", code, KERN_FAILURE);
+ 	}
+ 
+ 	return code;
+@@ -141,8 +159,7 @@ kern_return_t semaphore_wait_trap_impl(
+ 		if (code == -LINUX_EINTR) {
+ 			return KERN_ABORTED;
+ 		}
+-		__simple_printf("semaphore_wait failed (internally): %d\n", code);
+-		__simple_abort();
++		return mach_trap_transport_failed("semaphore_wait", code, KERN_ABORTED);
+ 	}
+ 
+ 	return code;
+@@ -158,8 +175,7 @@ kern_return_t semaphore_wait_signal_trap_impl(
+ 		if (code == -LINUX_EINTR) {
+ 			return KERN_ABORTED;
+ 		}
+-		__simple_printf("semaphore_wait_signal failed (internally): %d\n", code);
+-		__simple_abort();
++		return mach_trap_transport_failed("semaphore_wait_signal", code, KERN_ABORTED);
+ 	}
+ 
+ 	return code;
+@@ -176,8 +192,7 @@ kern_return_t semaphore_timedwait_trap_impl(
+ 		if (code == -LINUX_EINTR) {
+ 			return KERN_ABORTED;
+ 		}
+-		__simple_printf("semaphore_timedwait failed (internally): %d\n", code);
+-		__simple_abort();
++		return mach_trap_transport_failed("semaphore_timedwait", code, KERN_ABORTED);
+ 	}
+ 
+ 	return code;
+@@ -195,8 +210,7 @@ kern_return_t semaphore_timedwait_signal_trap_impl(
+ 		if (code == -LINUX_EINTR) {
+ 			return KERN_ABORTED;
+ 		}
+-		__simple_printf("semaphore_timedwait_signal failed (internally): %d\n", code);
+-		__simple_abort();
++		return mach_trap_transport_failed("semaphore_timedwait_signal", code, KERN_ABORTED);
+ 	}
+ 
+ 	return code;
+@@ -224,8 +238,7 @@ kern_return_t _kernelrpc_mach_vm_allocate_trap_impl(
+ 		int code = dserver_rpc_mach_vm_allocate(target, addr, size, flags);
+ 
+ 		if (code < 0) {
+-			__simple_printf("mach_vm_allocate failed (internally): %d\n", code);
+-			__simple_abort();
++			return mach_trap_transport_failed("mach_vm_allocate", code, KERN_FAILURE);
+ 		}
+ 
+ 		return code;
+@@ -250,8 +263,7 @@ kern_return_t _kernelrpc_mach_vm_deallocate_trap_impl(
+ 		int code = dserver_rpc_mach_vm_deallocate(target, address, size);
+ 
+ 		if (code < 0) {
+-			__simple_printf("mach_vm_deallocate failed (internally): %d\n", code);
+-			__simple_abort();
++			return mach_trap_transport_failed("mach_vm_deallocate", code, KERN_FAILURE);
+ 		}
+ 
+ 		return code;
+@@ -335,9 +347,33 @@ kern_return_t _kernelrpc_mach_vm_map_trap_impl(
+ 		posix_flags |= MAP_FIXED;
+ 	if ((flags >> 24) == VM_MEMORY_REALLOC)
+ 		addr = (void*)__linux_mremap(((char*)*address) - 0x1000, 0x1000, 0x1000 + size, 0, NULL);
+-	else
++	else {
++#if defined(__aarch64__) || defined(__arm64__)
++		// libobjc's class_data_bits_t stores class_rw_t* using FAST_DATA_MASK
++		// (0x00007ffffffffff8 — 47 bits). Linux ARM64 user space is up to 48-bit,
++		// so glibc mmap can return addresses with bit 47 set (e.g.
++		// 0xf8b170b00000) for any ANYWHERE allocation, regardless of hint.
++		// Those values get truncated by FAST_DATA_MASK into unmapped pointers.
++		// Solution: when the kernel hands us a >= 2^47 address for an ANYWHERE
++		// request, drop it and re-mmap with MAP_FIXED into a managed low-VA
++		// arena. (FIXED requests with explicit addresses are honored as-is.)
++		static uintptr_t next_low_vm_addr = 0x500000000ULL;
++		const uintptr_t LOW_VA_LIMIT = 0x800000000000ULL; /* 2^47 */
+ 		addr = mmap((void*)*address, size, prot, posix_flags, -1, 0);
+-	
++		if ((flags & VM_FLAGS_ANYWHERE) && addr != MAP_FAILED
++				&& (uintptr_t)addr >= LOW_VA_LIMIT) {
++			munmap(addr, size);
++			addr = mmap((void*)next_low_vm_addr, size, prot,
++					posix_flags | MAP_FIXED, -1, 0);
++			if (addr != MAP_FAILED)
++				next_low_vm_addr = ((uintptr_t)addr + size + 0xffffff)
++						& ~0xffffffULL;
++		}
++#else
++		addr = mmap((void*)*address, size, prot, posix_flags, -1, 0);
++#endif
++	}
++
+ 	if (addr == MAP_FAILED)
+ 	{
+ 		return KERN_FAILURE;
+@@ -381,8 +417,7 @@ kern_return_t _kernelrpc_mach_port_allocate_trap_impl(
+ 	int code = dserver_rpc_mach_port_allocate(target, right, name);
+ 
+ 	if (code < 0) {
+-		__simple_printf("mach_port_allocate failed (internally): %d\n", code);
+-		__simple_abort();
++		return mach_trap_transport_failed("mach_port_allocate", code, KERN_FAILURE);
+ 	}
+ 
+ 	return code;
+@@ -397,8 +432,7 @@ kern_return_t _kernelrpc_mach_port_destroy_trap_impl(
+ 	int code = dserver_rpc_mach_port_destruct(target, name, 0, 0);
+ 
+ 	if (code < 0) {
+-		__simple_printf("mach_port_destroy failed (internally): %d\n", code);
+-		__simple_abort();
++		return mach_trap_transport_failed("mach_port_destroy", code, KERN_FAILURE);
+ 	}
+ 
+ 	return code;
+@@ -412,8 +446,7 @@ kern_return_t _kernelrpc_mach_port_deallocate_trap_impl(
+ 	int code = dserver_rpc_mach_port_deallocate(target, name);
+ 
+ 	if (code < 0) {
+-		__simple_printf("mach_port_deallocate failed (internally): %d\n", code);
+-		__simple_abort();
++		return mach_trap_transport_failed("mach_port_deallocate", code, KERN_FAILURE);
+ 	}
+ 
+ 	return code;
+@@ -429,8 +462,7 @@ kern_return_t _kernelrpc_mach_port_mod_refs_trap_impl(
+ 	int code = dserver_rpc_mach_port_mod_refs(target, name, right, delta);
+ 
+ 	if (code < 0) {
+-		__simple_printf("mach_port_deallocate failed (internally): %d\n", code);
+-		__simple_abort();
++		return mach_trap_transport_failed("mach_port_deallocate", code, KERN_FAILURE);
+ 	}
+ 
+ 	return code;
+@@ -445,8 +477,7 @@ kern_return_t _kernelrpc_mach_port_move_member_trap_impl(
+ 	int code = dserver_rpc_mach_port_move_member(target, member, after);
+ 
+ 	if (code < 0) {
+-		__simple_printf("mach_port_move_member failed (internally): %d\n", code);
+-		__simple_abort();
++		return mach_trap_transport_failed("mach_port_move_member", code, KERN_FAILURE);
+ 	}
+ 
+ 	return code;
+@@ -462,8 +493,7 @@ kern_return_t _kernelrpc_mach_port_insert_right_trap_impl(
+ 	int code = dserver_rpc_mach_port_insert_right(target, name, poly, polyPoly);
+ 
+ 	if (code < 0) {
+-		__simple_printf("mach_port_insert_right failed (internally): %d\n", code);
+-		__simple_abort();
++		return mach_trap_transport_failed("mach_port_insert_right", code, KERN_FAILURE);
+ 	}
+ 
+ 	return code;
+@@ -478,8 +508,7 @@ kern_return_t _kernelrpc_mach_port_insert_member_trap_impl(
+ 	int code = dserver_rpc_mach_port_insert_member(target, name, pset);
+ 
+ 	if (code < 0) {
+-		__simple_printf("mach_port_insert_member failed (internally): %d\n", code);
+-		__simple_abort();
++		return mach_trap_transport_failed("mach_port_insert_member", code, KERN_FAILURE);
+ 	}
+ 
+ 	return code;
+@@ -494,8 +523,7 @@ kern_return_t _kernelrpc_mach_port_extract_member_trap_impl(
+ 	int code = dserver_rpc_mach_port_extract_member(target, name, pset);
+ 
+ 	if (code < 0) {
+-		__simple_printf("mach_port_extract_member failed (internally): %d\n", code);
+-		__simple_abort();
++		return mach_trap_transport_failed("mach_port_extract_member", code, KERN_FAILURE);
+ 	}
+ 
+ 	return code;
+@@ -511,8 +539,7 @@ kern_return_t _kernelrpc_mach_port_construct_trap_impl(
+ 	int code = dserver_rpc_mach_port_construct(target, options, context, name);
+ 
+ 	if (code < 0) {
+-		__simple_printf("mach_port_construct failed (internally): %d\n", code);
+-		__simple_abort();
++		return mach_trap_transport_failed("mach_port_construct", code, KERN_FAILURE);
+ 	}
+ 
+ 	return code;
+@@ -528,8 +555,7 @@ kern_return_t _kernelrpc_mach_port_destruct_trap_impl(
+ 	int code = dserver_rpc_mach_port_destruct(target, name, srdelta, guard);
+ 
+ 	if (code < 0) {
+-		__simple_printf("mach_port_destruct failed (internally): %d\n", code);
+-		__simple_abort();
++		return mach_trap_transport_failed("mach_port_destruct", code, KERN_FAILURE);
+ 	}
+ 
+ 	return code;
+@@ -545,8 +571,7 @@ kern_return_t _kernelrpc_mach_port_guard_trap_impl(
+ 	int code = dserver_rpc_mach_port_guard(target, name, guard, strict);
+ 
+ 	if (code < 0) {
+-		__simple_printf("mach_port_guard failed (internally): %d\n", code);
+-		__simple_abort();
++		return mach_trap_transport_failed("mach_port_guard", code, KERN_FAILURE);
+ 	}
+ 
+ 	return code;
+@@ -561,8 +586,7 @@ kern_return_t _kernelrpc_mach_port_unguard_trap_impl(
+ 	int code = dserver_rpc_mach_port_unguard(target, name, guard);
+ 
+ 	if (code < 0) {
+-		__simple_printf("mach_port_unguard failed (internally): %d\n", code);
+-		__simple_abort();
++		return mach_trap_transport_failed("mach_port_unguard", code, KERN_FAILURE);
+ 	}
+ 
+ 	return code;
+@@ -590,8 +614,7 @@ kern_return_t _kernelrpc_mach_port_request_notification_impl(
+ 	int code = dserver_rpc_mach_port_request_notification(task, name, msgid, sync, notify, notifyPoly, previous);
+ 
+ 	if (code < 0) {
+-		__simple_printf("mach_port_request_notification failed (internally): %d\n", code);
+-		__simple_abort();
++		return mach_trap_transport_failed("mach_port_request_notification", code, KERN_FAILURE);
+ 	}
+ 
+ 	return code;
+@@ -608,8 +631,7 @@ kern_return_t _kernelrpc_mach_port_get_attributes_impl(
+ 	int code = dserver_rpc_mach_port_get_attributes(target, name, flavor, port_info_out, port_info_outCnt);
+ 
+ 	if (code < 0) {
+-		__simple_printf("mach_port_get_attributes failed (internally): %d\n", code);
+-		__simple_abort();
++		return mach_trap_transport_failed("mach_port_get_attributes", code, KERN_FAILURE);
+ 	}
+ 
+ 	return code;
+@@ -624,8 +646,7 @@ kern_return_t _kernelrpc_mach_port_type_impl(
+ 	int code = dserver_rpc_mach_port_type(task, name, ptype);
+ 
+ 	if (code < 0) {
+-		__simple_printf("mach_port_type failed (internally): %d\n", code);
+-		__simple_abort();
++		return mach_trap_transport_failed("mach_port_type", code, KERN_FAILURE);
+ 	}
+ 
+ 	return code;
+@@ -724,8 +745,7 @@ kern_return_t task_for_pid_impl(
+ 	int code = dserver_rpc_task_for_pid(target_tport, pid, t);
+ 
+ 	if (code < 0) {
+-		__simple_printf("task_for_pid failed (internally): %d\n", code);
+-		__simple_abort();
++		return mach_trap_transport_failed("task_for_pid", code, KERN_FAILURE);
+ 	}
+ 
+ 	return code;
+@@ -739,8 +759,7 @@ kern_return_t task_name_for_pid_impl(
+ 	int code = dserver_rpc_task_name_for_pid(target_tport, pid, tn);
+ 
+ 	if (code < 0) {
+-		__simple_printf("task_name_for_pid failed (internally): %d\n", code);
+-		__simple_abort();
++		return mach_trap_transport_failed("task_name_for_pid", code, KERN_FAILURE);
+ 	}
+ 
+ 	return code;
+@@ -753,8 +772,7 @@ kern_return_t pid_for_task_impl(
+ 	int code = dserver_rpc_pid_for_task(t, x);
+ 
+ 	if (code < 0) {
+-		__simple_printf("pid_for_task failed (internally): %d\n", code);
+-		__simple_abort();
++		return mach_trap_transport_failed("pid_for_task", code, KERN_FAILURE);
+ 	}
+ 
+ 	return code;
+@@ -780,8 +798,7 @@ kern_return_t mk_timer_destroy_impl(mach_port_name_t name)
+ 	int code = dserver_rpc_mk_timer_destroy(name);
+ 
+ 	if (code < 0) {
+-		__simple_printf("mk_timer_destroy failed (internally): %d\n", code);
+-		__simple_abort();
++		return mach_trap_transport_failed("mk_timer_destroy", code, KERN_FAILURE);
+ 	}
+ 
+ 	return code;
+@@ -792,8 +809,7 @@ kern_return_t mk_timer_arm_impl(mach_port_name_t name, uint64_t expire_time)
+ 	int code = dserver_rpc_mk_timer_arm(name, expire_time);
+ 
+ 	if (code < 0) {
+-		__simple_printf("mk_timer_arm failed (internally): %d\n", code);
+-		__simple_abort();
++		return mach_trap_transport_failed("mk_timer_arm", code, KERN_FAILURE);
+ 	}
+ 
+ 	return code;
+@@ -804,8 +820,7 @@ kern_return_t mk_timer_cancel_impl(mach_port_name_t name, uint64_t *result_time)
+ 	int code = dserver_rpc_mk_timer_cancel(name, result_time);
+ 
+ 	if (code < 0) {
+-		__simple_printf("mk_timer_cancel failed (internally): %d\n", code);
+-		__simple_abort();
++		return mach_trap_transport_failed("mk_timer_cancel", code, KERN_FAILURE);
+ 	}
+ 
+ 	return code;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/mach_syscall.S b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/mach_syscall.S
+index b02d447b424f110803faaaf7f90d1c5087221eb0..783e7df4b01e07efa645c5b980d48c35c17ae5ea 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/mach_syscall.S
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/mach/mach_syscall.S
+@@ -106,6 +106,48 @@ __darling_mach_syscall_exit:
+ 
+ .subsections_via_symbols
+ 
++#elif defined(__aarch64__)
++
++__darling_mach_syscall:
++	// Save fp/lr around the blr; otherwise ret returns to itself.
++	stp  x29, x30, [sp, #-16]!
++	mov  x29, sp
++	cmp  x16, #0
++	b.ge Lpositive
++	neg  x16, x16
++Lpositive:
++Lentry_hook:
++	// NOP sled for xtrace hook
++	nop
++	nop
++	nop
++	nop
++	adrp x9, ___mach_syscall_table@GOTPAGE
++	ldr  x9, [x9, ___mach_syscall_table@GOTPAGEOFF]
++	ldr  x9, [x9, x16, lsl #3]    // table[trap_nr * 8]
++	cbz  x9, .no_sys
++	blr  x9                        // call handler, args already in x0-x7
++.std_ret:
++Lexit_hook:
++	nop
++	nop
++	nop
++	nop
++	ldp  x29, x30, [sp], #16
++	ret
++.no_sys:
++	mov  x0, x16
++	bl   ___unknown_mach_syscall
++	b    .std_ret
++
++.section        __DATA,__data
++.globl __darling_mach_syscall_entry
++.globl __darling_mach_syscall_exit
++__darling_mach_syscall_entry:
++	.quad Lentry_hook
++__darling_mach_syscall_exit:
++	.quad Lexit_hook
++
+ #else
+ #	error Missing assembly
+ #endif
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/machdep/impl/tls.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/machdep/impl/tls.c
+index 1e640e3e6d1f95a5dc86c127c30d423c8a74040a..d63533ba00cae4d847ce4a19774614170240e67c 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/machdep/impl/tls.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/machdep/impl/tls.c
+@@ -4,6 +4,101 @@
+ 
+ #define ARCH_SET_GS	0x1001
+ 
++#if defined(__aarch64__)
++// On ARM64 Linux, there's only one user TLS register (TPIDR_EL0), already
++// used by Linux pthreads. We cannot use a __thread variable here because:
++//   1. tls.c.o gets linked into dyld (the loader executable, via libsystem_kernel_static64.a)
++//   2. The dyld executable bootstraps before TLV support, so __thread variables
++//      compiled for Darwin emit unresolved __tlv_bootstrap references at link time.
++// Instead, we use a small open-addressed hash table keyed by Linux tid (from gettid).
++// This is slower than a register but works correctly without TLV.
++
++#define TSD_TABLE_SIZE 1024  /* power of two; > expected max thread count */
++
++struct tsd_entry {
++	long tid;       /* Linux tid; 0 means empty slot */
++	void* base;
++};
++
++static struct tsd_entry tsd_table[TSD_TABLE_SIZE];
++
++/* Fallback zero TSD page returned before pthread/dyld has set up a real one.
++ * Some early-init code in dyld (e.g. __os_once) dereferences offsets off the
++ * TSD base before _pthread_set_self_dyld() has called us. Returning NULL there
++ * causes a NULL-deref SIGSEGV; returning a zero page makes those reads return 0
++ * and lets initialization proceed until pthread installs the real TSD. The
++ * page is intentionally 4K-aligned and big enough for the largest TSD index. */
++static void* __attribute__((aligned(4096))) tsd_zero_page[4096 / sizeof(void*)];
++
++static inline unsigned int tsd_hash(long tid)
++{
++	/* Simple multiplicative hash; collisions resolved by linear probing. */
++	return (unsigned int)((tid * 2654435761u) & (TSD_TABLE_SIZE - 1));
++}
++
++/* Use the Linux thread pointer (TPIDR_EL0) as the thread identity. It's a
++ * unique address per pthread, readable without a syscall, and stable across
++ * the thread's lifetime. Using gettid() here would call __NR_gettid on every
++ * TSD access (~ tens of thousands per second), wasting CPU. */
++static inline long current_tid(void)
++{
++	return (long)__builtin_thread_pointer();
++}
++
++/* Single-entry cache. gettid() is a Linux syscall and we are called *very*
++ * frequently (every errno read, every pthread_self()), so an uncached path
++ * burns the process at ~100% CPU on a syscall trampoline. The cache is
++ * deliberately not __thread (we cannot rely on TLV in dyld) — it's a regular
++ * global. Concurrent readers/writers race harmlessly: a stale tid means we
++ * fall through to the slow path and refresh. */
++static volatile long  tsd_cache_tid;
++static void* volatile tsd_cache_base = (void*)0; /* unused before first set */
++
++__attribute__((visibility("default")))
++void* sys_thread_get_tsd_base(void)
++{
++	long tid = current_tid();
++	/* Fast path: hits when the same thread keeps calling us (common
++	 * during single-threaded dyld init and launchd setup). */
++	if (tid == tsd_cache_tid && tsd_cache_base != (void*)0)
++		return tsd_cache_base;
++
++	unsigned int i = tsd_hash(tid);
++	for (unsigned int step = 0; step < TSD_TABLE_SIZE; step++)
++	{
++		struct tsd_entry* e = &tsd_table[(i + step) & (TSD_TABLE_SIZE - 1)];
++		if (e->tid == tid) {
++			tsd_cache_tid = tid;
++			tsd_cache_base = e->base;
++			return e->base;
++		}
++		if (e->tid == 0)
++			break;
++	}
++	return tsd_zero_page;
++}
++
++static void tsd_set(long tid, void* base)
++{
++	unsigned int i = tsd_hash(tid);
++	for (unsigned int step = 0; step < TSD_TABLE_SIZE; step++)
++	{
++		struct tsd_entry* e = &tsd_table[(i + step) & (TSD_TABLE_SIZE - 1)];
++		if (e->tid == 0 || e->tid == tid)
++		{
++			e->base = base;
++			e->tid = tid;
++			/* Warm the fast path so the next get on this tid is O(1). */
++			tsd_cache_base = base;
++			tsd_cache_tid = tid;
++			return;
++		}
++	}
++	/* Table full; this would only happen with > 1024 concurrent threads.
++	 * Real Darwin TSD never spills, so behavior is undefined here. */
++}
++#endif
++
+ void sys_thread_set_tsd_base(void* ptr, int unk)
+ {
+ #ifdef __x86_64__
+@@ -39,5 +134,7 @@ void sys_thread_set_tsd_base(void* ptr, int unk)
+ 
+ 	entry_number = desc.entry_number;
+ 	__asm__ ("movl %0, %%fs" :: "r" (desc.entry_number*8 + 3));
++#elif defined(__aarch64__)
++	tsd_set(current_tid(), ptr);
+ #endif
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/machdep/machdep_syscall.S b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/machdep/machdep_syscall.S
+index a4ed177d45bf8a25f48ff4472e88251318a248ec..6cf2c60ee6f90c483d57201aa3d2e2ca823c5c19 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/machdep/machdep_syscall.S
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/machdep/machdep_syscall.S
+@@ -63,6 +63,26 @@ L___machdep_syscall_table$non_lazy_ptr:
+ 
+ .subsections_via_symbols
+ 
++#elif defined(__aarch64__)
++
++__darling_machdep_syscall:
++	// Save fp/lr — we make a function call (blr x9) and then RET back to caller.
++	stp  x29, x30, [sp, #-16]!
++	mov  x29, sp
++	and  x16, x16, #0xff
++	adrp x9, ___machdep_syscall_table@GOTPAGE
++	ldr  x9, [x9, ___machdep_syscall_table@GOTPAGEOFF]
++	ldr  x9, [x9, x16, lsl #3]    // table[syscall_nr * 8]
++	cbz  x9, .no_sys
++	blr  x9                        // call handler, args already in x0-x7
++.std_ret:
++	ldp  x29, x30, [sp], #16
++	ret
++.no_sys:
++	mov  x0, x16
++	bl   ___unknown_syscall_machdep
++	b    .std_ret
++
+ #else
+ #	error Missing assembly
+ #endif
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/xtrace-hooks.S b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/xtrace-hooks.S
+index 76e3f5f1bf0425f8531ed7f785e22b17ece3a60f..d7fdcd132e20f882ba99fb7466a6b2dad50b8300 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/xtrace-hooks.S
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/xtrace-hooks.S
+@@ -18,6 +18,19 @@
+ 		ret
+ .endm
+ 
++#elif defined(__aarch64__) || defined(__arm64__)
++
++.macro xtrace_hook name
++	.text
++	.globl _\name
++	_\name\():
++		nop
++		nop
++		nop
++		nop
++		ret
++.endm
++
+ #else
+ 
+ #error Missing xtrace hook dummy function macro for this architecture
+diff --git a/gen/bsdsyscalls/SYS.h b/gen/bsdsyscalls/SYS.h
+index 1367abd56934dcad466e2af663d16d7254590c2a..511c450cbf6f11a8762b13956e24a7e0bc52da91 100644
+--- a/gen/bsdsyscalls/SYS.h
++++ b/gen/bsdsyscalls/SYS.h
+@@ -475,6 +475,27 @@ pseudo:									;\
+  * TBD
+  */
+ 
++#ifdef DARLING
++/* On Darling/ARM64, we call into __darling_bsd_syscall via `bl` rather than
++ * executing `svc` directly. `bl` clobbers LR, so we must save+restore it
++ * around the call — the macOS-style wrappers fall through to `ret` on the
++ * success path without their own stp/ldp. */
++#define DO_SYSCALL(num, cerror)                 \
++	mov   x16, #(num)                     %%\
++	stp   x29, x30, [sp, #-16]!           %%\
++	mov   x29, sp                         %%\
++	bl    __darling_bsd_syscall           %%\
++	ldp   x29, x30, [sp], #16             %%\
++	cmp   x0, #-4095                      %%\
++	b.lo  2f                              %%\
++	neg   x0, x0                          %%\
++	ARM64_STACK_PROLOG                    %%\
++	PUSH_FRAME                            %%\
++	bl    _##cerror                       %%\
++	POP_FRAME                             %%\
++	ARM64_STACK_EPILOG                    %%\
++2:
++#else
+ #define DO_SYSCALL(num, cerror)                 \
+ 	mov   x16, #(num)                     %%\
+ 	svc   #SWI_SYSCALL                    %%\
+@@ -485,6 +506,7 @@ pseudo:									;\
+ 	POP_FRAME                             %%\
+ 	ARM64_STACK_EPILOG                    %%\
+ 2:
++#endif
+ 
+ #define MI_GET_ADDRESS(reg,var)  \
+    adrp	reg, var@page      %%\
+diff --git a/gen/bsdsyscalls/___fork.S b/gen/bsdsyscalls/___fork.S
+index 9f4de9d66c7fe7575553fac37a9ff1f0a45d9521..1889c54fe747b9bb319941660d7ad18af67bfa1b 100644
+--- a/gen/bsdsyscalls/___fork.S
++++ b/gen/bsdsyscalls/___fork.S
+@@ -86,8 +86,11 @@ LEAF(___fork, 0)
+ #ifdef DARLING
+ 	movl	$ SYS_fork, %eax
+ 	call	__darling_bsd_syscall
+-	cmpq	$0, %rax
+-	jnb L1
++	// the Darling syscall layer returns -errno (same test as UNIX_SYSCALL in
++	// SYS.h); `cmpq $0` / `jnb` never took the error path, so a failed fork
++	// returned its negative errno as if it were a pid.
++	cmpq	$-4095, %rax
++	jb L1
+ #else
+ 	movl 	$ SYSCALL_CONSTRUCT_UNIX(SYS_fork),%eax; // code for fork -> rax
+ 	UNIX_SYSCALL_TRAP		// do the system call
+@@ -95,6 +98,9 @@ LEAF(___fork, 0)
+ #endif
+ 
+ 	movq	%rax, %rdi
++#ifdef DARLING
++	negq	%rdi
++#endif
+ 	CALL_EXTERN(_cerror)
+ 	movq	$-1, %rax
+ 	addq	$24, %rsp   // restore the stack
+@@ -148,10 +154,38 @@ Lparent:
+ #elif defined(__arm64__)
+ 
+ #include <mach/arm64/asm.h>
+-	
++
+ MI_ENTRY_POINT(___fork)
+ 	ARM64_STACK_PROLOG
+ 	PUSH_FRAME
++#ifdef DARLING
++	// Darling: route through __darling_bsd_syscall instead of svc trap
++	// (svc would enter the Linux kernel, which does not know XNU syscalls).
++	// __darling_bsd_syscall returns: x0 > 0 parent (child PID), x0 == 0 child,
++	// x0 in [-4095, -1] is -errno.
++	mov		x16, #SYS_fork
++	bl		__darling_bsd_syscall
++	tbnz	x0, #63, Lbotch_neg			// negative => error
++	cbnz	x0, Lparent					// positive => parent (child PID in x0)
++
++	// Child (x0 == 0)
++	MI_GET_ADDRESS(x9, __current_pid)
++	mov		w0, #0
++	str		w0, [x9]
++	POP_FRAME
++	ARM64_STACK_EPILOG
++
++Lbotch_neg:
++	neg		x0, x0						// convert -errno -> errno
++	MI_CALL_EXTERNAL(_cerror)
++	mov		w0, #-1
++	POP_FRAME
++	ARM64_STACK_EPILOG
++
++Lparent:
++	POP_FRAME
++	ARM64_STACK_EPILOG
++#else
+ 	// ARM moves a 1 in to r1 here, but I can't see why.
+ 	mov		x16, #SYS_fork				// Syscall code
+ 	svc		#SWI_SYSCALL				// Trap to kernel
+@@ -160,8 +194,8 @@ MI_ENTRY_POINT(___fork)
+ 
+ 	// Child
+ 	MI_GET_ADDRESS(x9, __current_pid)	// Get address of cached "current pid"
+-	mov		w0, #0	
+-	str		w0, [x9]					// Clear cached current pid				
++	mov		w0, #0
++	str		w0, [x9]					// Clear cached current pid
+ 	POP_FRAME							// And done
+ 	ARM64_STACK_EPILOG
+ 
+@@ -171,6 +205,7 @@ Lbotch:
+ Lparent:
+ 	POP_FRAME							// Return
+ 	ARM64_STACK_EPILOG
++#endif
+ 
+ #else
+ #error Unsupported architecture
+diff --git a/gen/bsdsyscalls/___pipe.S b/gen/bsdsyscalls/___pipe.S
+index b8e54a05cd19cec5a9483a20b5595108beaf6a63..292b856c8184280950607f2d31ca04976439bd7e 100644
+--- a/gen/bsdsyscalls/___pipe.S
++++ b/gen/bsdsyscalls/___pipe.S
+@@ -59,11 +59,25 @@ MI_ENTRY_POINT(___pipe)
+ #elif defined(__arm64__)
+ 
+ MI_ENTRY_POINT(___pipe)
++#ifdef DARLING
++	// Darling's DO_SYSCALL expands to `bl __darling_bsd_syscall`, which clobbers
++	// caller-saved regs (x9..x18). Native macOS uses `svc` (preserves all GPRs),
++	// so the upstream code stashes the FD array in x9 across the syscall. On
++	// darling we must use a callee-saved register (x19) and save it on the stack.
++	stp		x19, x20, [sp, #-16]!
++	mov		x19, x0				// Stash FD array (callee-saved)
++	SYSCALL_NONAME(pipe, 0, cerror_nocancel)
++	stp		w0, w1, [x19]		// Save results
++	mov		x0, #0				// Success
++	ldp		x19, x20, [sp], #16
++	ret
++#else
+ 	mov		x9, x0				// Stash FD array
+ 	SYSCALL_NONAME(pipe, 0, cerror_nocancel)
+ 	stp		w0, w1, [x9]		// Save results
+ 	mov		x0, #0				// Success
+ 	ret							// Done
++#endif
+ 
+ #else
+ #error Unsupported architecture
+diff --git a/gen/bsdsyscalls/___vfork.S b/gen/bsdsyscalls/___vfork.S
+index b159626bb2039418df8f4c8fdb5ec803aa156e16..104cf11be31d4d2cdc6899286eac07407026120b 100644
+--- a/gen/bsdsyscalls/___vfork.S
++++ b/gen/bsdsyscalls/___vfork.S
+@@ -228,7 +228,38 @@ Ltry_set_vfork:
+ 	csel	w12, w11, w10, pl	// If >= 0, set to -1, else set to (current - 1)
+ 	stxr	w13, w12, [x9]		// Attempt exclusive store to current pid
+ 	cbnz	w13, Ltry_set_vfork	// If store failed, retry
+-	
++
++#ifdef DARLING
++	// Darling: route through __darling_bsd_syscall instead of svc.
++	// Like the fork fix in ___fork.S, the macOS asm assumes XNU kernel
++	// semantics (svc returns child PID in x0, 0/1 in x1, errors via carry).
++	// On Linux that doesn't apply. Route through __darling_bsd_syscall and
++	// dispatch by x0 sign/value.
++	PUSH_FRAME
++	mov		x16, #SYS_vfork
++	bl		__darling_bsd_syscall
++	POP_FRAME
++	tbnz	x0, #63, Lbotch_neg			// x0 < 0 => error
++	cbnz	x0, Lparent					// x0 > 0 => parent (child PID)
++	// Child (x0 == 0): just return 0 with current_pid bookkeeping deferred
++	ARM64_STACK_EPILOG
++
++Lbotch_neg:
++	neg		x0, x0						// -errno -> errno
++	PUSH_FRAME
++	bl		_cerror
++	mov		w0, #-1
++	MI_GET_ADDRESS(x9, __current_pid)
++	POP_FRAME
++	// fall through to Lparent for bookkeeping
++
++Lparent:
++	ldxr	w10, [x9]
++	add		w10, w10, #1
++	stxr	w11, w10, [x9]
++	cbnz	w11, Lparent
++	ARM64_STACK_EPILOG
++#else
+ 	// ARM sets r1 to 1 here.  I don't see why.
+ 	mov		w16, #SYS_vfork		// Set syscall code
+ 	svc		#SWI_SYSCALL
+@@ -246,13 +277,14 @@ Lbotch:
+ 	mov		w0, #-1				// Set return value
+ 	MI_GET_ADDRESS(x9, __current_pid) // Reload current pid address
+ 	POP_FRAME
+-	// Fall through	
++	// Fall through
+ Lparent:
+ 	ldxr	w10, [x9]			// Exclusive load current pid value
+ 	add		w10, w10, #1		// Increment (i.e. decrement vfork count)
+ 	stxr	w11, w10, [x9]		// Attempt exclusive store of updated vfork count
+ 	cbnz	w11, Lparent		// If exclusive store failed, retry
+ 	ARM64_STACK_EPILOG		// Done, return
++#endif // DARLING
+ 
+ #else
+ #error Unsupported architecture
+diff --git a/gen/bsdsyscalls/custom.S b/gen/bsdsyscalls/custom.S
+index 4d8f04fed94a8d2f416679e48cc36b10b71104c0..3f72013314c58f729ed7ee2efb8506597afae471 100644
+--- a/gen/bsdsyscalls/custom.S
++++ b/gen/bsdsyscalls/custom.S
+@@ -137,10 +137,22 @@ __thread_set_tsd_base:
+ 	.align 2
+ 	.globl __thread_set_tsd_base
+ __thread_set_tsd_base:
++#ifdef DARLING
++	// x0 already has the tsd base from the C caller; pass 0 as the second
++	// arg ("unk") and route through Darling's machdep syscall dispatcher.
++	mov	x1, #0
++	mov	x16, #3              // machdep syscall #3 = thread_set_tsd_base
++	stp	x29, x30, [sp, #-16]!
++	mov	x29, sp
++	bl	__darling_machdep_syscall
++	ldp	x29, x30, [sp], #16
++	ret
++#else
+ 	mov	x3, #2
+ 	mov	x16, #0x80000000
+ 	svc 	#SWI_SYSCALL
+ 	ret
++#endif
+ 
+ #else
+ #error unknown architecture
+diff --git a/libkern/libkern/arm/OSByteOrder.h b/libkern/libkern/arm/OSByteOrder.h
+index 0cd44a579bf0921482a21f9f825d6c313d83398e..0a206c827efb61955c58146416476df37d28aaed 100644
+--- a/libkern/libkern/arm/OSByteOrder.h
++++ b/libkern/libkern/arm/OSByteOrder.h
+@@ -73,17 +73,6 @@ struct _OSUnalignedU64 {
+ 	volatile uint64_t __val;
+ } __attribute__((__packed__));
+ 
+-#if defined(_POSIX_C_SOURCE) || defined(_XOPEN_SOURCE)
+-__DARWIN_OS_INLINE
+-uint16_t
+-_OSReadSwapInt16(
+-	const volatile void   * _base,
+-	uintptr_t       _offset
+-	)
+-{
+-	return _OSSwapInt16(((struct _OSUnalignedU16 *)((uintptr_t)_base + _offset))->__val);
+-}
+-#else
+ __DARWIN_OS_INLINE
+ uint16_t
+ OSReadSwapInt16(
+@@ -93,19 +82,7 @@ OSReadSwapInt16(
+ {
+ 	return _OSSwapInt16(((struct _OSUnalignedU16 *)((uintptr_t)_base + _offset))->__val);
+ }
+-#endif
+ 
+-#if defined(_POSIX_C_SOURCE) || defined(_XOPEN_SOURCE)
+-__DARWIN_OS_INLINE
+-uint32_t
+-_OSReadSwapInt32(
+-	const volatile void   * _base,
+-	uintptr_t       _offset
+-	)
+-{
+-	return _OSSwapInt32(((struct _OSUnalignedU32 *)((uintptr_t)_base + _offset))->__val);
+-}
+-#else
+ __DARWIN_OS_INLINE
+ uint32_t
+ OSReadSwapInt32(
+@@ -115,19 +92,7 @@ OSReadSwapInt32(
+ {
+ 	return _OSSwapInt32(((struct _OSUnalignedU32 *)((uintptr_t)_base + _offset))->__val);
+ }
+-#endif
+ 
+-#if defined(_POSIX_C_SOURCE) || defined(_XOPEN_SOURCE)
+-__DARWIN_OS_INLINE
+-uint64_t
+-_OSReadSwapInt64(
+-	const volatile void   * _base,
+-	uintptr_t       _offset
+-	)
+-{
+-	return _OSSwapInt64(((struct _OSUnalignedU64 *)((uintptr_t)_base + _offset))->__val);
+-}
+-#else
+ __DARWIN_OS_INLINE
+ uint64_t
+ OSReadSwapInt64(
+@@ -137,22 +102,9 @@ OSReadSwapInt64(
+ {
+ 	return _OSSwapInt64(((struct _OSUnalignedU64 *)((uintptr_t)_base + _offset))->__val);
+ }
+-#endif
+ 
+ /* Functions for byte reversed stores. */
+ 
+-#if defined(_POSIX_C_SOURCE) || defined(_XOPEN_SOURCE)
+-__DARWIN_OS_INLINE
+-void
+-_OSWriteSwapInt16(
+-	volatile void   * _base,
+-	uintptr_t       _offset,
+-	uint16_t        _data
+-	)
+-{
+-	((struct _OSUnalignedU16 *)((uintptr_t)_base + _offset))->__val = _OSSwapInt16(_data);
+-}
+-#else
+ __DARWIN_OS_INLINE
+ void
+ OSWriteSwapInt16(
+@@ -163,20 +115,7 @@ OSWriteSwapInt16(
+ {
+ 	((struct _OSUnalignedU16 *)((uintptr_t)_base + _offset))->__val = _OSSwapInt16(_data);
+ }
+-#endif
+ 
+-#if defined(_POSIX_C_SOURCE) || defined(_XOPEN_SOURCE)
+-__DARWIN_OS_INLINE
+-void
+-_OSWriteSwapInt32(
+-	volatile void   * _base,
+-	uintptr_t       _offset,
+-	uint32_t        _data
+-	)
+-{
+-	((struct _OSUnalignedU32 *)((uintptr_t)_base + _offset))->__val = _OSSwapInt32(_data);
+-}
+-#else
+ __DARWIN_OS_INLINE
+ void
+ OSWriteSwapInt32(
+@@ -187,20 +126,7 @@ OSWriteSwapInt32(
+ {
+ 	((struct _OSUnalignedU32 *)((uintptr_t)_base + _offset))->__val = _OSSwapInt32(_data);
+ }
+-#endif
+ 
+-#if defined(_POSIX_C_SOURCE) || defined(_XOPEN_SOURCE)
+-__DARWIN_OS_INLINE
+-void
+-_OSWriteSwapInt64(
+-	volatile void    * _base,
+-	uintptr_t        _offset,
+-	uint64_t         _data
+-	)
+-{
+-	((struct _OSUnalignedU64 *)((uintptr_t)_base + _offset))->__val = _OSSwapInt64(_data);
+-}
+-#else
+ __DARWIN_OS_INLINE
+ void
+ OSWriteSwapInt64(
+@@ -211,6 +137,5 @@ OSWriteSwapInt64(
+ {
+ 	((struct _OSUnalignedU64 *)((uintptr_t)_base + _offset))->__val = _OSSwapInt64(_data);
+ }
+-#endif
+ 
+ #endif /* ! _OS_OSBYTEORDERARM_H */
+diff --git a/libsyscall/CMakeLists.txt b/libsyscall/CMakeLists.txt
+index c16b498a0d203cc6e18959f36041f799da5367cf..b89bce3a37d4d6193851c069b28a796d6dbb7821 100755
+--- a/libsyscall/CMakeLists.txt
++++ b/libsyscall/CMakeLists.txt
+@@ -166,6 +166,12 @@ set(syscall_dynamic_sources
+ 	wrappers/_libc_funcptr.c
+ 	wrappers/_libkernel_init.c)
+ 
++# select-pre1050 conflicts with select-cancel on ARM64 (duplicate symbols);
++# pre-1050 legacy wrappers are only needed for i386/x86_64 compatibility
++if (NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")
++	set(syscall_select_pre1050_source wrappers/legacy/select-pre1050.c)
++endif()
++
+ set(syscall_sources
+ 	mach/mach_traps.S
+ 
+@@ -237,7 +243,7 @@ set(syscall_sources
+ 	wrappers/cancelable/sigsuspend-cancel.c
+ 
+ 	${syscall_legacy_sources}
+-	wrappers/legacy/select-pre1050.c
++	${syscall_select_pre1050_source}
+ 
+ 	wrappers/libproc/libproc.c
+ 	wrappers/libproc/proc_listpidspath.c
+@@ -731,7 +737,9 @@ set(syscall_sources
+ )
+ 
+ set_source_files_properties(${syscall_legacy_sources} PROPERTIES COMPILE_FLAGS "-U_DARWIN_C_SOURCE -U__DARWIN_UNIX03 -D__DARWIN_UNIX03=0 -U__DARWIN_C_LEVEL")
+-set_source_files_properties(wrappers/legacy/select-pre1050.c PROPERTIES COMPILE_FLAGS "-U_DARWIN_C_SOURCE -DSYSCALL_PRE1050")
++if (syscall_select_pre1050_source)
++	set_source_files_properties(wrappers/legacy/select-pre1050.c PROPERTIES COMPILE_FLAGS "-U_DARWIN_C_SOURCE -DSYSCALL_PRE1050")
++endif()
+ set_source_files_properties(wrappers/cancelable/select-cancel.c PROPERTIES COMPILE_FLAGS "-U_DARWIN_C_SOURCE")
+ set_source_files_properties(wrappers/cancelable/select.c PROPERTIES COMPILE_FLAGS "-U_DARWIN_C_SOURCE")
+ 
+diff --git a/libsyscall/custom/SYS.h b/libsyscall/custom/SYS.h
+index 1367abd56934dcad466e2af663d16d7254590c2a..dd1b5584d3ac20d82157924faa565cbbc80c6c85 100644
+--- a/libsyscall/custom/SYS.h
++++ b/libsyscall/custom/SYS.h
+@@ -475,6 +475,24 @@ pseudo:									;\
+  * TBD
+  */
+ 
++#ifdef DARLING
++/* See identical comment in darling/.../bsdsyscalls/SYS.h: bl clobbers LR. */
++#define DO_SYSCALL(num, cerror)                 \
++	mov   x16, #(num)                     %%\
++	stp   x29, x30, [sp, #-16]!           %%\
++	mov   x29, sp                         %%\
++	bl    __darling_bsd_syscall           %%\
++	ldp   x29, x30, [sp], #16             %%\
++	cmp   x0, #-4095                      %%\
++	b.lo  2f                              %%\
++	neg   x0, x0                          %%\
++	ARM64_STACK_PROLOG                    %%\
++	PUSH_FRAME                            %%\
++	bl    _##cerror                       %%\
++	POP_FRAME                             %%\
++	ARM64_STACK_EPILOG                    %%\
++2:
++#else
+ #define DO_SYSCALL(num, cerror)                 \
+ 	mov   x16, #(num)                     %%\
+ 	svc   #SWI_SYSCALL                    %%\
+@@ -485,6 +503,7 @@ pseudo:									;\
+ 	POP_FRAME                             %%\
+ 	ARM64_STACK_EPILOG                    %%\
+ 2:
++#endif
+ 
+ #define MI_GET_ADDRESS(reg,var)  \
+    adrp	reg, var@page      %%\
+diff --git a/libsyscall/custom/__fork.S b/libsyscall/custom/__fork.S
+index 9f4de9d66c7fe7575553fac37a9ff1f0a45d9521..b9b10960486fe640a445008613947337e947a306 100644
+--- a/libsyscall/custom/__fork.S
++++ b/libsyscall/custom/__fork.S
+@@ -148,10 +148,38 @@ Lparent:
+ #elif defined(__arm64__)
+ 
+ #include <mach/arm64/asm.h>
+-	
++
+ MI_ENTRY_POINT(___fork)
+ 	ARM64_STACK_PROLOG
+ 	PUSH_FRAME
++#ifdef DARLING
++	// Darling: route through __darling_bsd_syscall instead of svc trap
++	// (svc would enter the Linux kernel, which does not know XNU syscalls).
++	// __darling_bsd_syscall returns: x0 > 0 parent (child PID), x0 == 0 child,
++	// x0 in [-4095, -1] is -errno (we test via sign bit since values are small).
++	mov		x16, #SYS_fork
++	bl		__darling_bsd_syscall
++	tbnz	x0, #63, Lbotch_neg			// negative => error
++	cbnz	x0, Lparent					// positive => parent (child PID in x0)
++
++	// Child (x0 == 0)
++	MI_GET_ADDRESS(x9, __current_pid)
++	mov		w0, #0
++	str		w0, [x9]
++	POP_FRAME
++	ARM64_STACK_EPILOG
++
++Lbotch_neg:
++	neg		x0, x0						// convert -errno -> errno
++	MI_CALL_EXTERNAL(_cerror)
++	mov		w0, #-1
++	POP_FRAME
++	ARM64_STACK_EPILOG
++
++Lparent:
++	POP_FRAME
++	ARM64_STACK_EPILOG
++#else
+ 	// ARM moves a 1 in to r1 here, but I can't see why.
+ 	mov		x16, #SYS_fork				// Syscall code
+ 	svc		#SWI_SYSCALL				// Trap to kernel
+@@ -160,8 +188,8 @@ MI_ENTRY_POINT(___fork)
+ 
+ 	// Child
+ 	MI_GET_ADDRESS(x9, __current_pid)	// Get address of cached "current pid"
+-	mov		w0, #0	
+-	str		w0, [x9]					// Clear cached current pid				
++	mov		w0, #0
++	str		w0, [x9]					// Clear cached current pid
+ 	POP_FRAME							// And done
+ 	ARM64_STACK_EPILOG
+ 
+@@ -171,6 +199,7 @@ Lbotch:
+ Lparent:
+ 	POP_FRAME							// Return
+ 	ARM64_STACK_EPILOG
++#endif // DARLING
+ 
+ #else
+ #error Unsupported architecture
+diff --git a/libsyscall/custom/__pipe.S b/libsyscall/custom/__pipe.S
+index 0c527d5ea6671c375b03e744d167012798c70206..6e098d643ce21472f76fbdd2d09edbe414c24742 100644
+--- a/libsyscall/custom/__pipe.S
++++ b/libsyscall/custom/__pipe.S
+@@ -59,11 +59,25 @@ MI_ENTRY_POINT(___pipe)
+ #elif defined(__arm64__)
+ 
+ MI_ENTRY_POINT(___pipe)
++#ifdef DARLING
++	// Darling's DO_SYSCALL expands to `bl __darling_bsd_syscall`, which clobbers
++	// caller-saved regs (x9..x18). Native macOS uses `svc` (preserves all GPRs),
++	// so the upstream code stashes the FD array in x9 across the syscall. On
++	// darling we must use a callee-saved register (x19) and save it on the stack.
++	stp		x19, x20, [sp, #-16]!
++	mov		x19, x0				// Stash FD array (callee-saved)
++	SYSCALL_NONAME(pipe, 0, cerror_nocancel)
++	stp		w0, w1, [x19]		// Save results
++	mov		x0, #0				// Success
++	ldp		x19, x20, [sp], #16
++	ret
++#else
+ 	mov		x9, x0				// Stash FD array
+ 	SYSCALL_NONAME(pipe, 0, cerror_nocancel)
+ 	stp		w0, w1, [x9]		// Save results
+ 	mov		x0, #0				// Success
+ 	ret							// Done
++#endif
+ 
+ #else
+ #error Unsupported architecture
+diff --git a/libsyscall/custom/custom.S b/libsyscall/custom/custom.S
+index 4d8f04fed94a8d2f416679e48cc36b10b71104c0..3f72013314c58f729ed7ee2efb8506597afae471 100644
+--- a/libsyscall/custom/custom.S
++++ b/libsyscall/custom/custom.S
+@@ -137,10 +137,22 @@ __thread_set_tsd_base:
+ 	.align 2
+ 	.globl __thread_set_tsd_base
+ __thread_set_tsd_base:
++#ifdef DARLING
++	// x0 already has the tsd base from the C caller; pass 0 as the second
++	// arg ("unk") and route through Darling's machdep syscall dispatcher.
++	mov	x1, #0
++	mov	x16, #3              // machdep syscall #3 = thread_set_tsd_base
++	stp	x29, x30, [sp, #-16]!
++	mov	x29, sp
++	bl	__darling_machdep_syscall
++	ldp	x29, x30, [sp], #16
++	ret
++#else
+ 	mov	x3, #2
+ 	mov	x16, #0x80000000
+ 	svc 	#SWI_SYSCALL
+ 	ret
++#endif
+ 
+ #else
+ #error unknown architecture
+diff --git a/libsyscall/mach/error_codes.c b/libsyscall/mach/error_codes.c
+index 4aae84fc27ce6094c071e568aa333efd5a186cec..8cc344bf445d99d40385d1dc8de0eb641603623f 100644
+--- a/libsyscall/mach/error_codes.c
++++ b/libsyscall/mach/error_codes.c
+@@ -63,6 +63,9 @@
+  */
+ 
+ #include <TargetConditionals.h>
++// Darling builds don't yet have IOKit/USB/FireWire framework headers in the
++// SDK, so skip libkern/iokit error tables (same as DriverKit builds)
++#define TARGET_OS_DRIVERKIT 1
+ #include <mach/error.h>
+ #include "errorlib.h"
+ #if !TARGET_OS_DRIVERKIT
+diff --git a/libsyscall/mach/mach_init.c b/libsyscall/mach/mach_init.c
+index 74a72ee6349a30787aa39103e970428d89482752..9e6035dbe96b104d4c831030eabf79d5183f75a1 100644
+--- a/libsyscall/mach/mach_init.c
++++ b/libsyscall/mach/mach_init.c
+@@ -144,9 +144,16 @@ _mach_fork_child(void)
+ }
+ 
+ #ifdef DARLING
++extern int __darling_fork_failed_consume(void);
++
+ int _mach_fork_parent(void) {
+ 	int result;
+ 
++	// fork() failed on this thread: no child will ever check in, so waiting
++	// for one would block this thread forever.
++	if (__darling_fork_failed_consume())
++		return 0;
++
+ retry:
+ 	result = dserver_rpc_fork_wait_for_child();
+ 	if (result < 0) {
+diff --git a/libsyscall/os/tsd.h b/libsyscall/os/tsd.h
+index 6619381c23737ad67b6691332c3404adbc046434..8a895f1317b57c52923541c4f7b074d443c1f426 100644
+--- a/libsyscall/os/tsd.h
++++ b/libsyscall/os/tsd.h
+@@ -135,6 +135,26 @@ _os_tsd_set_direct(unsigned long slot, void *val)
+ 
+ #elif defined(__arm__) || defined(__arm64__)
+ 
++#if defined(DARLING) && defined(__arm64__)
++/* On Linux/aarch64, TPIDRRO_EL0 is owned by Linux pthread, not Darwin TSD.
++ * Phase 3 stores the Darwin TSD base in a tid-keyed hash table accessed via
++ * sys_thread_get_tsd_base(). Use that instead of the hardware register. */
++#ifdef __cplusplus
++extern "C" {
++#endif
++extern void* sys_thread_get_tsd_base(void);
++#ifdef __cplusplus
++}
++#endif
++
++__attribute__((always_inline))
++static __inline__ void**
++_os_tsd_get_base(void)
++{
++	return (void**)sys_thread_get_tsd_base();
++}
++#define _os_tsd_get_base()  _os_tsd_get_base()
++#else
+ __attribute__((always_inline, pure))
+ static __inline__ void**
+ _os_tsd_get_base(void)
+@@ -154,6 +174,7 @@ _os_tsd_get_base(void)
+ 	return (void**)(uintptr_t)tsd;
+ }
+ #define _os_tsd_get_base()  _os_tsd_get_base()
++#endif /* DARLING && __arm64__ */
+ 
+ #else
+ #error _os_tsd_get_base not implemented on this architecture
+@@ -221,10 +242,22 @@ _os_ptr_munge(uintptr_t ptr)
+ 
+ #elif defined(__arm64__)
+ 
++#if defined(DARLING)
++/* On Linux/aarch64, TPIDRRO_EL0 is owned by the kernel (returns 0 to user
++ * mode), and TPIDR_EL0 belongs to glibc's pthread, not Darwin TSD. The C-side
++ * Darwin TSD lookup uses a tid-keyed hash table (see tls.c) which we cannot
++ * cheaply call from asm. Disable PTR_MUNGE here by using a zero token —
++ * XOR-with-zero is the identity transform, so setjmp/longjmp still match,
++ * we just lose the obfuscation hardening. The same change is required for
++ * any other asm site using _OS_PTR_MUNGE on darling arm64. */
++#define _OS_PTR_MUNGE_TOKEN(_reg, _token) \
++	mov	_token, #0
++#else
+ #define _OS_PTR_MUNGE_TOKEN(_reg, _token) \
+ 	mrs _reg, TPIDRRO_EL0 %% \
+ 	and	_reg, _reg, #~0x7 %% \
+ 	ldr	_token, [ _reg,  #_OS_TSD_OFFSET(__TSD_PTR_MUNGE) ]
++#endif // DARLING
+ 
+ #endif // defined(__arm64__)
+ 
+diff --git a/osfmk/mach/arm/syscall_sw.h b/osfmk/mach/arm/syscall_sw.h
+index af11c26688410594deb5615c53627fdd24145cae..e11404f62941afcd32fd0143d47da73487df7f10 100644
+--- a/osfmk/mach/arm/syscall_sw.h
++++ b/osfmk/mach/arm/syscall_sw.h
+@@ -107,6 +107,21 @@
+ 
+ #include <mach/machine/vm_param.h>
+ 
++#ifdef DARLING
++/* Route Mach traps through Darling's dispatcher. We need to save/restore LR
++ * because the bl clobbers it and our caller will `ret` on the success path. */
++#define kernel_trap(trap_name, trap_number, num_args) \
++.globl _##trap_name                                           %% \
++.text                                                         %% \
++.align  2                                                     %% \
++_##trap_name:                                                 %% \
++    mov x16, #(trap_number)                                   %% \
++    stp x29, x30, [sp, #-16]!                                 %% \
++    mov x29, sp                                               %% \
++    bl  __darling_mach_syscall                                %% \
++    ldp x29, x30, [sp], #16                                   %% \
++    ret
++#else
+ #define kernel_trap(trap_name, trap_number, num_args) \
+ .globl _##trap_name                                           %% \
+ .text                                                         %% \
+@@ -115,6 +130,7 @@ _##trap_name:                                                 %% \
+     mov x16, #(trap_number)                                   %% \
+     svc #SWI_SYSCALL                                          %% \
+     ret
++#endif
+ 
+ #else
+ #error Unsupported architecture
+diff --git a/osfmk/mach/machine/boolean.h b/osfmk/mach/machine/boolean.h
+index dcc5d133f9c775e0390afa2e001ff02343a3ee0d..26d0c62e34f6aba8faaaca09315c2212841582cb 100644
+--- a/osfmk/mach/machine/boolean.h
++++ b/osfmk/mach/machine/boolean.h
+@@ -31,7 +31,7 @@
+ 
+ #if defined (__i386__) || defined(__x86_64__)
+ #include "mach/i386/boolean.h"
+-#elif defined (__arm__) || defined (__arm64__)
++#elif defined (__arm__) || defined (__arm64__) || defined (__aarch64__)
+ #include "mach/arm/boolean.h"
+ #else
+ #error architecture not supported

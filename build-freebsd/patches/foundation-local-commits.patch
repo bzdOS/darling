@@ -1,0 +1,195 @@
+diff --git a/src/NSArray.m b/src/NSArray.m
+index d5254114a5efc68a6d9fa228c2bec149142212b7..a7fd4bc6d2cce83a337ff267c62c3f48c8787128 100644
+--- a/src/NSArray.m
++++ b/src/NSArray.m
+@@ -19,6 +19,14 @@
+ 
+ CF_EXPORT CFTypeRef _CFPropertyListCreateFromXMLData(CFAllocatorRef allocator, CFDataRef xmlData, CFOptionFlags option, CFStringRef *errorString, Boolean allNewTypes, CFPropertyListFormat *format);
+ 
++/* START_FOUNDATION_NSARRAY0_STRUCT */
++/* Empty-array singleton storage expected by macOS binaries (Chrome Framework
++   references ___NSArray0__struct as an undefined data symbol). Cocotron has no
++   __NSArray0__ subclass, so expose a single global instance slot; dlopen only
++   requires the symbol to resolve. */
++void *__NSArray0__struct = 0;
++/* END_FOUNDATION_NSARRAY0_STRUCT */
++
+ @implementation NSArray (NSArray)
+ 
+ + (id)newWithContentsOf:(id)pathOrURL immutable:(BOOL)immutable
+diff --git a/src/NSData.m b/src/NSData.m
+index c45cd4df0fb25d2fbdede4f7f919d72f5098845e..d6defc54e6b9689d3debbbcd5b8e717a77b7c2b7 100644
+--- a/src/NSData.m
++++ b/src/NSData.m
+@@ -885,36 +885,27 @@ OBJC_PROTOCOL_IMPL_POP
+     }
+     else
+     {
+-        NSURLRequest *request = [[NSURLRequest alloc] initWithURL:url];
+-        NSHTTPURLResponse *response = nil;
+-        NSData *data = [NSURLConnection sendSynchronousRequest:request returningResponse:&response error:errorPtr];
+-        [request release];
+-        NSInteger statusCode = [response statusCode];
+-        BOOL isError = [NSHTTPURLResponse isErrorStatusCode:statusCode];
+-        // 404 and whatnot should return nil bytes, not the error page
+-        if (data && !isError)
++        /* HTTP(S)/non-file URL loading needs NSURLConnection/NSURLRequest/
++         * NSHTTPURLResponse, none of which have an implementation anywhere
++         * in this submodule (no NSURLConnection.m et al. — the real
++         * networking stack is CFNetwork's job, per this repo's own
++         * Foundation/CMakeLists.txt DEPENDENCIES list: CFNetwork_firstpass,
++         * which doesn't exist in this build at all yet). Referencing those
++         * classes' symbols compiled fine but crashed at *load* time
++         * (dyld resolves ObjC class references eagerly, not lazily, so
++         * `-undefined dynamic_lookup`/`-U` at link time doesn't help — the
++         * class ref has to actually resolve for the whole dylib to load,
++         * even though this specific branch is never taken by anything that
++         * doesn't fetch data over a real network). Fail honestly instead of
++         * either crashing at load or silently returning wrong data. */
++        if (errorPtr)
+         {
+-            return [self initWithData:data];
+-        }
+-        else
+-        {
+-            if (isError && errorPtr)
+-            {
+-                *errorPtr = [NSError errorWithDomain:NSCocoaErrorDomain code:-1 userInfo:@{
+-                    NSLocalizedDescriptionKey:[NSHTTPURLResponse localizedStringForStatusCode:statusCode],
+-                    NSURLErrorKey:url
+-                }];
+-            }
+-            else if (errorPtr)
+-            {
+-                *errorPtr = [NSError errorWithDomain:NSCocoaErrorDomain code:-1 userInfo:@{
+-                    NSLocalizedDescriptionKey:@"connection either timed out or disconnected",
+-                    NSURLErrorKey:url
+-                }];
+-            }
+-            [self release];
+-            return nil;
++            *errorPtr = [NSError errorWithDomain:NSCocoaErrorDomain code:-1 userInfo:@{
++                NSLocalizedDescriptionKey:@"loading data from a non-file URL needs CFNetwork, which isn't built yet"
++            }];
+         }
++        [self release];
++        return nil;
+     }
+ }
+ 
+diff --git a/src/NSDictionary.m b/src/NSDictionary.m
+index f85e090b047cf42521191a9a7ae00a91248a97db..c0f2f9227733956474147de2f2911e4e598ffd73 100644
+--- a/src/NSDictionary.m
++++ b/src/NSDictionary.m
+@@ -7,6 +7,10 @@
+ 
+ #import <Foundation/NSDictionary.h>
+ 
++/* START_FOUNDATION_NSDICTIONARY0_STRUCT */
++void *__NSDictionary0__struct = 0;
++/* END_FOUNDATION_NSDICTIONARY0_STRUCT */
++
+ #import <Foundation/NSArray.h>
+ #import "NSCoderInternal.h"
+ #import <Foundation/NSData.h>
+diff --git a/src/NSPlatform_posix.m b/src/NSPlatform_posix.m
+index bb8f5ffd9067e875ab7c8e6f9e618c000e024f03..989e864767494f037af81b7c443c9b9420bb69e6 100644
+--- a/src/NSPlatform_posix.m
++++ b/src/NSPlatform_posix.m
+@@ -48,6 +48,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #include <pwd.h>
+ #import <rpc/types.h>
+ #include <stdio.h>
++#include <string.h> /* strerror — _checkAndGetPWEnt's lookup-failure report */
+ #include <sys/mman.h>
+ #include <sys/param.h>
+ #import <sys/socket.h>
+@@ -105,10 +106,38 @@ static struct passwd *pwent = NULL;
+ 
+ - (void) _checkAndGetPWEnt {
+     if (pwent == NULL) {
+-        pwent = getpwuid(getuid());
+-        if (pwent == NULL)
++        uid_t uid = getuid();
++        errno = 0;
++        pwent = getpwuid(uid);
++        if (pwent == NULL) {
++            /*
++             * Report before raising. This raise is the first thing a process
++             * hits when anything asks for NSHomeDirectory()/NSUserName(), and
++             * the resulting exception is routinely uncaught — under mldr it
++             * surfaces only as dyld's generic "dyld std::__terminate()", which
++             * names neither the exception nor this function, so the actual
++             * cause (a passwd lookup that returned nothing) is invisible.
++             *
++             * Raw write(2) rather than NSLog: NSLog goes through CoreFoundation
++             * string formatting, and on this path Foundation may not be far
++             * enough along for that to work — a diagnostic that can itself fail
++             * is worse than none, since its silence looks like the code never
++             * ran. errno is captured because getpwuid() reports "no such user"
++             * (errno untouched) and "lookup backend unavailable" identically,
++             * as NULL, and telling those two apart is the whole question here.
++             */
++            char msg[256];
++            int n = snprintf(msg, sizeof(msg),
++                "[Foundation] _checkAndGetPWEnt: getpwuid(%u) returned NULL"
++                " (errno=%d %s) — raising %s\n",
++                (unsigned)uid, errno, errno ? strerror(errno) : "unset",
++                "NSInternalInconsistencyException");
++            if (n > 0)
++                (void)write(STDERR_FILENO, msg, (size_t)(n < (int)sizeof(msg) ? n : (int)sizeof(msg) - 1));
++
+             NSRaiseException(NSInternalInconsistencyException, self, _cmd,
+                              @"Can't obtain user's information from system");
++        }
+     }
+ }
+ 
+diff --git a/src/NSUserDefaults.m b/src/NSUserDefaults.m
+index 5a9ffc76548b33a3871365dd0a6474871ed86560..282be3d594d5a13d100dac284d341e779b8c4f1b 100644
+--- a/src/NSUserDefaults.m
++++ b/src/NSUserDefaults.m
+@@ -476,7 +476,18 @@ static void initQueues() {
+         [defaults removeObjectForKey: key];
+     }
+ 
+-    [defaults registerDefaults: domain];
++    /*
++     * setObject:forKey:, not registerDefaults:. registerDefaults: populates
++     * NSRegistrationDomain — the volatile "factory defaults" layer, which is
++     * consulted for reads but never written to disk. Using it here made
++     * setPersistentDomain:forName: a no-op that reported success: `defaults
++     * write com.example Key Value` returned silently and left no plist behind,
++     * because the values only ever existed in memory and synchronize had
++     * nothing persistent to flush.
++     */
++    for (id key in domain) {
++        [defaults setObject: [domain objectForKey: key] forKey: key];
++    }
+     [defaults synchronize];
+ 
+     // Post a notification on self.
+@@ -485,11 +496,19 @@ static void initQueues() {
+ 
+ - (void) removePersistentDomainForName: (NSString *) domainName
+ {
+-    NSDictionary *defaultsDictionary = [self dictionaryRepresentation];
+-    for (NSString *key in [defaultsDictionary allKeys]) {
+-        [self removeObjectForKey:key];
++    /*
++     * Operate on the NAMED domain, as the selector says. This used to clear
++     * `self` instead, ignoring domainName entirely — so removing some other
++     * application's domain wiped the caller's own defaults and left the
++     * intended one untouched. Same shape of mistake as
++     * setPersistentDomain:forName: above.
++     */
++    NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName: domainName];
++
++    for (NSString *key in [[defaults dictionaryRepresentation] allKeys]) {
++        [defaults removeObjectForKey: key];
+     }
+-    [self synchronize];
++    [defaults synchronize];
+ }
+ 
+ - (void) addSuiteNamed: (NSString *) suiteName {

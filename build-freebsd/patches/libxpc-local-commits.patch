@@ -1,0 +1,28 @@
+diff --git a/include/IOKit/hidsystem/IOLLEvent.h b/include/IOKit/hidsystem/IOLLEvent.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..08e19ef364e7c7db81dba20712ef005a82b7363d
+--- /dev/null
++++ b/include/IOKit/hidsystem/IOLLEvent.h
+@@ -0,0 +1,22 @@
++/*
++ * Darling/FreeBSD port shim.
++ *
++ * The upstream IOLLEvent.h lives in IOKit/hidsystem, whose framework
++ * headers are not deployed in this workspace (the IOKit.framework Headers
++ * symlink dangles).  CoreGraphicsPrivate.h includes it for NXEventData,
++ * which it embeds by value in _CGSEventRecord ("type-dependent data:
++ * 40 bytes").  No in-tree consumer reads the event payload fields, so a
++ * size-correct opaque union carries the layout contract without inventing
++ * kernel event semantics.
++ */
++
++#ifndef DARLING_XPC_IOLLEVENT_H
++#define DARLING_XPC_IOLLEVENT_H
++
++/* START_NXEVENTDATA */
++typedef union {
++	unsigned char raw[40];
++} NXEventData;
++/* END_NXEVENTDATA */
++
++#endif /* DARLING_XPC_IOLLEVENT_H */

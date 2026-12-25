@@ -8,7 +8,7 @@ index 08c05fd..12b17fa 100644
  
 -void __attribute__((weak)) os_unfair_lock_unlock(os_unfair_lock_t lock) {}
 -void __attribute__((weak)) os_unfair_lock_lock(os_unfair_lock_t lock) {}
-+/* Control #113: these weak definitions must NOT be exported. As exported weak
++/* These weak definitions must NOT be exported. As exported weak
 + * symbols they let the Chrome stub 0xdbbeffc bind to libsystem_kernel's empty
 + * copy instead of libsystem_platform's real implementation. Hidden keeps them
 + * for intra-dylib linking only. */
@@ -27,7 +27,7 @@ index dbcdd98..29a79d3 100644
  
 -void __attribute__((weak)) os_unfair_lock_unlock(os_unfair_lock_t lock) {}
 -void __attribute__((weak)) os_unfair_lock_lock(os_unfair_lock_t lock) {}
-+/* Control #113: hidden, so this empty copy is not exported and the Chrome stub
++/* Hidden, so this empty copy is not exported and the Chrome stub
 + * 0xdbbeffc binds to libsystem_platform's real _os_unfair_lock_unlock instead. */
 +void __attribute__((weak, visibility("hidden"))) os_unfair_lock_unlock(os_unfair_lock_t lock) {}
 +void __attribute__((weak, visibility("hidden"))) os_unfair_lock_lock(os_unfair_lock_t lock) {}

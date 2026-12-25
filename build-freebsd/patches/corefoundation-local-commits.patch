@@ -1,0 +1,104 @@
+diff --git a/CFArray.c b/CFArray.c
+index b2a30435eb13d0ab44ab62cdaf93c97d4f985390..db12d760e644272a9c9bf78ec8205d6e7f59acf3 100644
+--- a/CFArray.c
++++ b/CFArray.c
+@@ -31,6 +31,14 @@
+ #include "CFInternal.h"
+ #include <string.h>
+ 
++/* START_CF_NSARRAY0_STRUCT */
++/* Empty-array singleton storage expected by macOS binaries (Chrome Framework
++   references ___NSArray0__struct as an undefined data symbol expected in
++   CoreFoundation). Expose a global instance slot; dlopen requires the symbol
++   to resolve. */
++void *__NSArray0__struct = 0;
++/* END_CF_NSARRAY0_STRUCT */
++
+ 
+ const CFArrayCallBacks kCFTypeArrayCallBacks = {0, __CFTypeCollectionRetain, __CFTypeCollectionRelease, CFCopyDescription, CFEqual};
+ static const CFArrayCallBacks __kCFNullArrayCallBacks = {0, NULL, NULL, NULL, NULL};
+diff --git a/CFBase.c b/CFBase.c
+index 8ee88f4902763f2d7ad579936948834220a2ff8e..7a8ea965c59f556005e03aba00cb8201a8ca4017 100644
+--- a/CFBase.c
++++ b/CFBase.c
+@@ -385,7 +385,9 @@ static struct __CFAllocator __kCFAllocatorNull = {
+     {0, NULL, NULL, NULL, NULL, __CFAllocatorNullAllocate, __CFAllocatorNullReallocate, NULL, NULL}
+ };
+ 
+-const CFAllocatorRef kCFAllocatorDefault = NULL;
++/* START_CF_KCFALLOCATORDEFAULT */
++const CFAllocatorRef kCFAllocatorDefault = &__kCFAllocatorSystemDefault;
++/* END_CF_KCFALLOCATORDEFAULT */
+ const CFAllocatorRef kCFAllocatorSystemDefault = &__kCFAllocatorSystemDefault;
+ const CFAllocatorRef kCFAllocatorMalloc = &__kCFAllocatorMalloc;
+ const CFAllocatorRef kCFAllocatorMallocZone = &__kCFAllocatorMallocZone;
+diff --git a/CFDictionary.c b/CFDictionary.c
+index 4a2483daa9ed101eda6c1154181884b6fb976cc7..d90ac30199c77e7ee6acaa92bbebad4b542beef9 100644
+--- a/CFDictionary.c
++++ b/CFDictionary.c
+@@ -32,6 +32,10 @@
+ 
+ 
+ #include <CoreFoundation/CFDictionary.h>
++
++/* START_CF_NSDICTIONARY0_STRUCT */
++void *__NSDictionary0__struct = 0;
++/* END_CF_NSDICTIONARY0_STRUCT */
+ #include "CFInternal.h"
+ #include "CFBasicHash.h"
+ #include <CoreFoundation/CFString.h>
+diff --git a/CFProxyConstants.c b/CFProxyConstants.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..44fa9b450be3a0c104b992a0e43eec8af3e3be5a
+--- /dev/null
++++ b/CFProxyConstants.c
+@@ -0,0 +1,16 @@
++/* CFProxy constants for Chrome Framework compatibility.
++ *
++ * Chrome Framework references these CFStringRef constants as undefined symbols
++ * expected in CoreFoundation. They mirror the CFNetwork CFProxySupport.h constants
++ * but are provided here in CoreFoundation for dlopen resolution. */
++
++#include <CoreFoundation/CFString.h>
++
++/* START_CF_CFPROXY_CONSTANTS */
++const CFStringRef kCFProxyTypeKey = CFSTR("kCFProxyTypeKey");
++const CFStringRef kCFProxyHTTPHeaderKey = CFSTR("kCFProxyHTTPHeaderKey");
++const CFStringRef kCFProxyHostNameKey = CFSTR("kCFProxyHostNameKey");
++const CFStringRef kCFProxyPortNumberKey = CFSTR("kCFProxyPortNumberKey");
++const CFStringRef kCFProxyAutoConfigurationURLKey = CFSTR("kCFProxyAutoConfigurationURLKey");
++const CFStringRef kCFProxyUsernameKey = CFSTR("kCFProxyUsernameKey");
++/* END_CF_CFPROXY_CONSTANTS */
+diff --git a/CFString.c b/CFString.c
+index 162403a50459dee5a59deb7b218c59f9f441a60c..48bab492154003b6e37b54c8b4768827aca5567c 100644
+--- a/CFString.c
++++ b/CFString.c
+@@ -6572,3 +6572,16 @@ void CFShowStr(CFStringRef str) {
+ #undef HANGUL_TCOUNT
+ #undef HANGUL_NCOUNT
+ 
++/* START_CF_HYPHENATION_STUBS */
++CFIndex CFStringGetHyphenationLocationBeforeIndex(CFStringRef string, CFIndex location, CFRange limitRange, CFOptionFlags options, CFLocaleRef locale, UTF32Char *character) {
++    (void)string; (void)location; (void)limitRange; (void)options; (void)locale;
++    if (character) *character = 0;
++    return kCFNotFound;
++}
++
++Boolean CFStringIsHyphenationAvailableForLocale(CFLocaleRef locale) {
++    (void)locale;
++    return false;
++}
++/* END_CF_HYPHENATION_STUBS */
++
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 27864ad4471f304e582659131c54ad43a3bf79bb..0b3bf8edb03e65cabecf1cb90be3b1e894e0a7c5 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -101,6 +101,7 @@ set(cf_c_sources
+ 	CFURLAccess.c
+ 	CFURL.c
+ 	CFURLConstants.c
++	CFProxyConstants.c
+ 	CFUserNotification.c
+ 	CFUtilities.c
+ 	CFUUID.c

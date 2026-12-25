@@ -1,0 +1,46 @@
+diff --git a/src/malloc_printf.c b/src/malloc_printf.c
+index 9f3b8a570a24e235a4fbc640d05c725d913d3644..89e7a47e2eb298374e500a32bbacca2d6347c3bd 100644
+--- a/src/malloc_printf.c
++++ b/src/malloc_printf.c
+@@ -22,6 +22,14 @@
+  */
+ #include "internal.h"
+ 
++/* darling: raw fd-2 printers from libsystem_kernel (default-visibility exports,
++ * confirmed with nm in the staged dylib). The regular report path below prints
++ * through stdio/asl, whose output rides the server RPC; that channel is already
++ * degraded when a malloc crash is imminent, so the report is lost before the
++ * abort lands. The raw write syscall survives as long as the process does
++ * (the sigexc_note precedent). */
++extern void __simple_fprintf(int fd, const char* format, ...) __attribute__((format(printf, 2, 3)));
++
+ /* global flag to suppress ASL logging e.g. for syslogd */
+ int _malloc_no_asl_log = 0;
+ 
+@@ -179,6 +187,13 @@ malloc_vreport(uint32_t flags, unsigned sleep_time, const char *prefix_msg,
+ 	}
+ 
+ 	if (flags & MALLOC_REPORT_CRASH) {
++		/* darling: name the crash on fd 2 via the raw write syscall before
++		 * aborting; the report above goes through stdio/asl and is lost when
++		 * the server RPC is degraded (the sigexc_note precedent). */
++		__simple_fprintf(2, "malloc: *** error (CRASH report, raw write)\n");
++		if (crash_msg != NULL) {
++			__simple_fprintf(2, "%s", crash_msg);
++		}
+ 		_os_set_crash_log_message_dynamic(crash_msg);
+ 		abort();
+ 	}
+diff --git a/src/nano_zone.h b/src/nano_zone.h
+index e9828c58383e85a8f068ba73214b54449635e49e..e8911a238a843c22c7165a3475f2441c44738410 100644
+--- a/src/nano_zone.h
++++ b/src/nano_zone.h
+@@ -33,7 +33,7 @@
+ 
+ /*************          nanozone address field layout        ******************/
+ 
+-#if defined(__x86_64)
++#if defined(__x86_64) || defined(__arm64__) || defined(__aarch64__)
+ #define NANO_MAG_BITS			6
+ #define NANO_BAND_BITS			17
+ #define NANO_SLOT_BITS			4

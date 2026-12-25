@@ -1,0 +1,189 @@
+diff --git a/posix1e/CMakeLists.txt b/posix1e/CMakeLists.txt
+index 18958ff766b6f9d064bba0da8e34a9a8d60055c6..9412e52ce8c633e570b67d4030a373b9d6559aff 100644
+--- a/posix1e/CMakeLists.txt
++++ b/posix1e/CMakeLists.txt
+@@ -2,6 +2,8 @@ project(libc-posix1e)
+ 
+ cmake_minimum_required(VERSION 3.13)
+ 
++include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
++
+ set(posix1e_sources
+ 	acl.c
+ 	acl_entry.c
+@@ -9,6 +11,7 @@ set(posix1e_sources
+ 	acl_flag.c
+ 	acl_perm.c
+ 	acl_translate.c # doesn't build, ducted
++	membership_shim.c
+ )
+ 
+ add_library(libc-posix1e OBJECT ${posix1e_sources})
+diff --git a/posix1e/include/membership.h b/posix1e/include/membership.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2499e0add706ef6354861c2550594cb576243a19
+--- /dev/null
++++ b/posix1e/include/membership.h
+@@ -0,0 +1,27 @@
++/*
++ * Darling/FreeBSD port shim.
++ *
++ * The upstream membership.h and membershipPriv.h live in Libinfo's
++ * membership.subproj, which is not deployed in this workspace (the Libinfo
++ * submodule carries a stub and the SDK symlink to it dangles).  These are
++ * the declarations the posix1e sources compile against; the definitions
++ * live in membership_shim.c.
++ */
++
++#ifndef DARLING_POSIX1E_MEMBERSHIP_H
++#define DARLING_POSIX1E_MEMBERSHIP_H
++
++#include <sys/types.h>
++#include <uuid/uuid.h>
++
++__BEGIN_DECLS
++
++/* START_MEMBERSHIP_API */
++int mbr_uid_to_uuid(uid_t id, uuid_t uu);
++int mbr_gid_to_uuid(gid_t id, uuid_t uu);
++int mbr_uuid_to_id(const uuid_t uu, uid_t *id, int *idtype);
++/* END_MEMBERSHIP_API */
++
++__END_DECLS
++
++#endif /* DARLING_POSIX1E_MEMBERSHIP_H */
+diff --git a/posix1e/include/membershipPriv.h b/posix1e/include/membershipPriv.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..23de6732ea45cfa4385682ae6efa50272ebbe4b7
+--- /dev/null
++++ b/posix1e/include/membershipPriv.h
+@@ -0,0 +1,16 @@
++/*
++ * Darling/FreeBSD port shim.
++ *
++ * The upstream membershipPriv.h lives in Libinfo's membership.subproj,
++ * which is not deployed in this workspace (the Libinfo submodule carries
++ * a stub and the SDK symlink to it dangles).  These are the declarations
++ * the posix1e sources compile against.
++ */
++
++#ifndef DARLING_POSIX1E_MEMBERSHIPPRIV_H
++#define DARLING_POSIX1E_MEMBERSHIPPRIV_H
++
++#define ID_TYPE_UID 0
++#define ID_TYPE_GID 1
++
++#endif /* DARLING_POSIX1E_MEMBERSHIPPRIV_H */
+diff --git a/posix1e/membership_shim.c b/posix1e/membership_shim.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..a9e6cb8f476fc7f314d2f11b6db7007fd42a297d
+--- /dev/null
++++ b/posix1e/membership_shim.c
+@@ -0,0 +1,80 @@
++/*
++ * Darling/FreeBSD port shim for pieces of Libinfo whose submodule is not
++ * deployed in this workspace (membership.subproj).
++ *
++ * The posix1e sources use these entry points only to translate a uid/gid
++ * into an ACL uuid qualifier and back.  A local, self-consistent encoding
++ * is sufficient: byte 0 carries the marker, byte 1 the id kind, bytes 8-15
++ * the id in big-endian order; an unrecognized uuid decodes as ENOENT and
++ * the acl_translate caller falls through to its existing error path.
++ */
++
++#include <membership.h>
++#include <membershipPriv.h>
++
++#include <errno.h>
++#include <string.h>
++
++/* START_MEMBERSHIP_LOCAL_UUID */
++#define MB_SHIM_MARKER 0xF7
++#define MB_SHIM_KIND_UID 1
++#define MB_SHIM_KIND_GID 2
++
++static void
++mb_shim_id_to_uuid(unsigned long long id, unsigned char kind, uuid_t out)
++{
++	memset(out, 0, sizeof(uuid_t));
++	out[0] = MB_SHIM_MARKER;
++	out[1] = kind;
++	for (int i = 0; i < 8; i++)
++		out[15 - i] = (unsigned char)((id >> (8 * i)) & 0xFF);
++}
++
++static int
++mb_shim_uuid_to_id(const uuid_t uu, unsigned long long *id, unsigned char *kind)
++{
++	if (uu[0] != MB_SHIM_MARKER)
++		return ENOENT;
++	if (uu[1] != MB_SHIM_KIND_UID && uu[1] != MB_SHIM_KIND_GID)
++		return ENOENT;
++	for (int i = 2; i < 8; i++) {
++		if (uu[i] != 0)
++			return ENOENT;
++	}
++	unsigned long long out = 0;
++	for (int i = 8; i < 16; i++)
++		out = (out << 8) | uu[i];
++	*id = out;
++	*kind = uu[1];
++	return 0;
++}
++/* END_MEMBERSHIP_LOCAL_UUID */
++
++int
++mbr_uid_to_uuid(uid_t id, uuid_t uu)
++{
++	mb_shim_id_to_uuid((unsigned long long)id, MB_SHIM_KIND_UID, uu);
++	return 0;
++}
++
++int
++mbr_gid_to_uuid(gid_t id, uuid_t uu)
++{
++	mb_shim_id_to_uuid((unsigned long long)id, MB_SHIM_KIND_GID, uu);
++	return 0;
++}
++
++/* START_MEMBERSHIP_UUID_TO_ID */
++int
++mbr_uuid_to_id(const uuid_t uu, uid_t *id, int *idtype)
++{
++	unsigned long long raw;
++	unsigned char kind;
++
++	if (mb_shim_uuid_to_id(uu, &raw, &kind) != 0)
++		return ENOENT;
++	*id = (uid_t)raw;
++	*idtype = (kind == MB_SHIM_KIND_UID) ? ID_TYPE_UID : ID_TYPE_GID;
++	return 0;
++}
++/* END_MEMBERSHIP_UUID_TO_ID */
+diff --git a/stdlib/FreeBSD/strtoq.c b/stdlib/FreeBSD/strtoq.c
+index 9dd03e200ba9d302a860dd9c4c2ed80caaf9aac9..6f7d3d2c6f59234fb169888549cebd9ee3e374c9 100644
+--- a/stdlib/FreeBSD/strtoq.c
++++ b/stdlib/FreeBSD/strtoq.c
+@@ -41,15 +41,20 @@ __FBSDID("$FreeBSD: src/lib/libc/stdlib/strtoq.c,v 1.12 2007/01/09 00:28:10 imp
+ 
+ /*
+  * Convert a string to a quad integer.
++ *
++ * The return type is spelled long long to match the generated Darwin
++ * stdlib.h declaration (long long strtoq(...)). FreeBSD's quad_t is long
++ * on LP64, which conflicts with that declaration even though both are
++ * 64 bits wide.
+  */
+-quad_t
++long long
+ strtoq(const char *nptr, char **endptr, int base)
+ {
+ 
+ 	return strtoll_l(nptr, endptr, base, __current_locale());
+ }
+ 
+-quad_t
++long long
+ strtoq_l(const char *nptr, char **endptr, int base, locale_t loc)
+ {
+ 

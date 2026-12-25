@@ -158,8 +158,8 @@ index 9eafbbe..341ada5 100644
 -	 * id() (`_pid`) comes from the AF_UNIX credential control message
 -	 * (cmsgcred/SCM_CREDS) attached to whichever message first registered
 -	 * this Process — a kernel-verified pid, meant to guard against a
--	 * namespaced client lying about its own pid. Confirmed live on 185
--	 * (#198): id() reads back as 0 for every Process on this port (the
+-	 * namespaced client lying about its own pid. Confirmed on a live
+-	 * server: id() reads back as 0 for every Process on this port (the
 -	 * cmsgcred parsing path isn't yet reliable here — a separate, still-open
 -	 * gap), while nsid() (the client's self-reported pid from the RPC
 -	 * header) is always correct. FreeBSD has no PID/TID namespaces at all

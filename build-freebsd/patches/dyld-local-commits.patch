@@ -1,0 +1,93 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e4c6115746f67ce86bdc7c5c81bb67ba9b32b505..b86bb9bd7f6248e83a2631342e6b96eb26d20fca 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -78,6 +78,11 @@ set_property(TARGET system_dyld_obj APPEND_STRING PROPERTY
+ 	COMPILE_FLAGS " -fno-exceptions -fno-rtti -DBUILDING_LIBDYLD=1")
+ set_property(TARGET system_dyld APPEND_STRING PROPERTY
+ 	LINK_FLAGS " -Wl,-compatibility_version,1.0.0 -Wl,-current_version,421.1.0")
++# Firstpass is a build-time-only symbol bag (never installed or loaded), so it
++# links without chained fixups: the host ld64 cannot convert a jump-table
++# relocation it generates for a block-invoke helper in MachOAnalyzer.cpp.o
++# ("chained binds not implemented yet"), and neither the final system_dyld
++# link above nor any other firstpass library uses -fixup_chains.
+ #target_link_libraries(system_dyld PRIVATE platform_static32 platform_static64 system_c system_kernel compiler_rt launch)
+ 
+ set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS_SAVED} -nostdlib")
+diff --git a/dyld3/APIs.cpp b/dyld3/APIs.cpp
+index caae427035226594aae536aa6de4bbf557400331..97b9bcf64f5f9f0e1e3d24452212f7711e02ba3a 100644
+--- a/dyld3/APIs.cpp
++++ b/dyld3/APIs.cpp
+@@ -97,6 +97,9 @@ intptr_t _dyld_get_image_slide(const mach_header* mh)
+ {
+     log_apis("_dyld_get_image_slide(%p)\n", mh);
+ 
++    if ( mh == nullptr )
++        return 0;
++
+     const MachOLoaded* mf = (MachOLoaded*)mh;
+     if ( !mf->hasMachOMagic() )
+         return 0;
+diff --git a/include/dyld/VersionMap.h b/include/dyld/VersionMap.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9a70d124ce9df1a7d5a79a3a1f5f3f88dc4affc3
+--- /dev/null
++++ b/include/dyld/VersionMap.h
+@@ -0,0 +1,57 @@
++/*
++ * Darling/FreeBSD port shim for Apple's generated dyld/VersionMap.h.
++ *
++ * The upstream header is generated at build time from the dyld version-set
++ * database and is not carried in this workspace, so dyld3/APIs.cpp dies
++ * with "fatal error: 'dyld/VersionMap.h' file not found".  APIs.cpp is the
++ * only consumer: it lower_bounds sVersionMap by the version-set number and
++ * reads the per-platform packed OS versions plus the set equivalent.
++ *
++ * Contract: entries are sorted ascending by version (the version-set
++ * number); each row maps one fall release to its per-platform packed
++ * versions ((major << 16) | (minor << 8) | patch).  The table covers the
++ * fall 2018 - fall 2021 sets contemporary with this SDK era.  Data rows
++ * are public release facts, cf. the dyld_fall_*_os_versions constants in
++ * mach-o/dyld_priv.h.
++ */
++
++#ifndef DARLING_DYLD_VERSIONMAP_H
++#define DARLING_DYLD_VERSIONMAP_H
++
++#include <array>
++#include <cstdint>
++
++/* START_VERSIONMAP_ENTRY */
++struct VersionSetEntry {
++    uint32_t version;
++    uint32_t set;
++    uint32_t macos;
++    uint32_t ios;
++    uint32_t watchos;
++    uint32_t tvos;
++    uint32_t bridgeos;
++};
++
++inline bool operator<(const VersionSetEntry& lhs, const VersionSetEntry& rhs) {
++    return lhs.version < rhs.version;
++}
++
++inline bool operator<(const VersionSetEntry& lhs, uint32_t rhs) {
++    return lhs.version < rhs;
++}
++
++inline bool operator<(uint32_t lhs, const VersionSetEntry& rhs) {
++    return lhs < rhs.version;
++}
++/* END_VERSIONMAP_ENTRY */
++
++/* START_VERSIONMAP_TABLE */
++static const std::array<VersionSetEntry, 4> sVersionMap = {{
++    { 1, 1, 0x000A0E00, 0x000C0000, 0x00050000, 0x000C0000, 0x00030000 },
++    { 2, 2, 0x000A0F00, 0x000D0000, 0x00060000, 0x000D0000, 0x00040000 },
++    { 3, 3, 0x000B0000, 0x000E0000, 0x00070000, 0x000E0000, 0x00050000 },
++    { 4, 4, 0x000C0000, 0x000F0000, 0x00080000, 0x000F0000, 0x00060000 },
++}};
++/* END_VERSIONMAP_TABLE */
++
++#endif /* DARLING_DYLD_VERSIONMAP_H */
