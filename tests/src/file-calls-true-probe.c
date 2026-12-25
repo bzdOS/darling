@@ -22,6 +22,9 @@
 #ifndef F_FULLFSYNC
 #define F_FULLFSYNC 51
 #endif
+#ifndef F_BARRIERFSYNC
+#define F_BARRIERFSYNC 85
+#endif
 #ifndef AT_FDCWD
 #define AT_FDCWD -100
 #endif
@@ -182,17 +185,23 @@ int main(void)
 	}
 
 	if (pipe(pipefd) == 0) {
-		int fs_e, fc_e;
+		char detail[128];
 		errno = 0;
-		fsync(pipefd[1]);
-		fs_e = errno;
+		int fc_r = fcntl(pipefd[1], F_FULLFSYNC);
+		int fc_e = errno;
 		errno = 0;
-		fcntl(pipefd[1], F_FULLFSYNC);
-		fc_e = errno;
-		/* the stub returned 0 after translating the error; both must report the same failure */
-		note("fullfsync-pipe-matches-fsync", (fc_e == fs_e),
-		     (fc_e == fs_e) ? "same errno as fsync(fd)" :
-		                      "F_FULLFSYNC swallowed the error (returned success)");
+		int fbc_r = fcntl(pipefd[1], F_BARRIERFSYNC);
+		int fbc_e = errno;
+		snprintf(detail, sizeof(detail),
+		         "rc=%d/%d errno=%d/%d, want -1/-1 EBADF/EBADF",
+		         fc_r, fbc_r, fc_e, fbc_e);
+		note("fullfsync-pipe-matches-fsync",
+		     (fc_r == -1 && fc_e == EBADF && fbc_r == -1 && fbc_e == EBADF),
+		     detail);
+		errno = 0;
+		int fs_r = fsync(pipefd[1]);
+		snprintf(detail, sizeof(detail), "rc=%d, want -1", fs_r);
+		note("fsync-pipe-fail", fs_r == -1, detail);
 		close(pipefd[0]);
 		close(pipefd[1]);
 	}

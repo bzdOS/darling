@@ -1067,3 +1067,5 @@ xnu xnu-emulation-cancel-points.patch
 xnu no-sigpipe.patch
 # udp-options.patch: UDP options and cmsg types for QUIC
 xnu udp-options.patch
+# xnu-silent-success.patch: calls which answered success and did nothing now do it, or refuse as XNU does
+xnu xnu-silent-success.patch

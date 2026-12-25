@@ -18,7 +18,7 @@ typedef struct {
 } mldr_const_xlate_entry;
 
 /* START_CONST_SCHEMA_TABLES */
-/* 363 records, 30 domains */
+/* 365 records, 30 domains */
 
 static const mldr_const_xlate_entry mldr_xlate_arch_prctl[4] = {
 	{ "LINUX_ARCH_SET_GS", 4097, NULL, "mc->mc_gsbase", 0, NULL, "error(ENOSYS) no-migrate", "linux_to_freebsd" },
@@ -75,11 +75,12 @@ static const mldr_const_xlate_entry mldr_xlate_fcntl_cmd[11] = {
 	{ "L_DUPFD_CLOEXEC", 1030, NULL, "F_DUPFD_CLOEXEC", 17, NULL, "error(EINVAL)", "linux_to_freebsd" },
 };
 
-static const mldr_const_xlate_entry mldr_xlate_fcntl_flag[4] = {
+static const mldr_const_xlate_entry mldr_xlate_fcntl_flag[5] = {
 	{ "LINUX_O_NONBLOCK", 2048, NULL, "O_NONBLOCK", 4, NULL, "drop_bit", "bidirectional" },
 	{ "LINUX_O_APPEND", 1024, NULL, "O_APPEND", 8, NULL, "drop_bit", "bidirectional" },
 	{ "LINUX_O_DSYNC", 4096, NULL, "O_DSYNC", 16777216, NULL, "drop_bit", "bidirectional" },
 	{ "LINUX___O_SYNC", 1048576, NULL, "O_SYNC", 128, NULL, "drop_bit", "bidirectional" },
+	{ "LINUX_O_ASYNC", 8192, NULL, "O_ASYNC", 64, NULL, "drop_bit", "bidirectional" },
 };
 
 static const mldr_const_xlate_entry mldr_xlate_flock_type[3] = {
@@ -142,7 +143,7 @@ static const mldr_const_xlate_entry mldr_xlate_msg_flag[10] = {
 	{ "LINUX_MSG_CMSG_CLOEXEC", 1073741824, NULL, "MSG_CMSG_CLOEXEC", 262144, NULL, "drop_bit", "linux_to_freebsd" },
 };
 
-static const mldr_const_xlate_entry mldr_xlate_open_flag[14] = {
+static const mldr_const_xlate_entry mldr_xlate_open_flag[15] = {
 	{ "LINUX_O_CREAT", 64, NULL, "O_CREAT", 512, NULL, "drop_bit", "linux_to_freebsd" },
 	{ "LINUX_O_EXCL", 128, NULL, "O_EXCL", 2048, NULL, "drop_bit", "linux_to_freebsd" },
 	{ "LINUX_O_TRUNC", 512, NULL, "O_TRUNC", 1024, NULL, "drop_bit", "linux_to_freebsd" },
@@ -157,6 +158,7 @@ static const mldr_const_xlate_entry mldr_xlate_open_flag[14] = {
 	{ "LINUX___O_SYNC", 1048576, NULL, "O_SYNC", 128, NULL, "drop_bit", "linux_to_freebsd" },
 	{ "DARLING_O_SHLOCK", 268435456, NULL, "O_SHLOCK", 16, NULL, "drop_bit", "linux_to_freebsd" },
 	{ "DARLING_O_EXLOCK", 536870912, NULL, "O_EXLOCK", 32, NULL, "drop_bit", "linux_to_freebsd" },
+	{ "LINUX_O_ASYNC", 8192, NULL, "O_ASYNC", 64, NULL, "drop_bit", "linux_to_freebsd" },
 };
 
 static const mldr_const_xlate_entry mldr_xlate_rlimit[10] = {

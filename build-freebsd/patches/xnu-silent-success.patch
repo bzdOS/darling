@@ -1,0 +1,794 @@
+--- /dev/null
++++ b/darling/src/libsystem_kernel/emulation/include/common/guest_access.h
+@@ -0,0 +1,54 @@
++#ifndef _DARLING_EMULATION_GUEST_ACCESS_H_
++#define _DARLING_EMULATION_GUEST_ACCESS_H_
++
++// A pointer of the program may be bad, which XNU answers with EFAULT: the host checks the range first.
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include <darling/emulation/common/base.h>
++#include <darling/emulation/conversion/duct_errno.h>
++#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++
++extern void* memcpy(void* dest, const void* src, __SIZE_TYPE__ len);
++
++// The host copies a signal set in before it refuses an unknown `how`, so the mask never changes.
++static inline bool guest_readable(const void* address, size_t length)
++{
++	const uintptr_t start = (uintptr_t)address, end = start + length;
++	uintptr_t word;
++
++	if (length == 0)
++		return true;
++	if (start < 4096 || end < start)
++		return false;
++	// an aligned word never crosses a page
++	for (word = start & ~(uintptr_t)7; word < end; word += 8)
++	{
++		if (LINUX_SYSCALL(__NR_rt_sigprocmask, -1, word, 0, 8) == -LINUX_EFAULT)
++			return false;
++	}
++	return true;
++}
++
++static inline bool guest_copyin(void* to, const void* from, size_t length)
++{
++	if (!guest_readable(from, length))
++		return false;
++	memcpy(to, from, length);
++	return true;
++}
++
++// For at most 256 bytes, which the host's getrandom writes whole or not at all; the copy then overwrites them.
++static inline bool guest_copyout(void* to, const void* from, size_t length)
++{
++	if (length == 0)
++		return true;
++	if (LINUX_SYSCALL(__NR_getrandom, to, length, 0) != (long)length)
++		return false;
++	memcpy(to, from, length);
++	return true;
++}
++
++#endif // _DARLING_EMULATION_GUEST_ACCESS_H_
+--- a/darling/src/libsystem_kernel/emulation/include/common/tsd.h
++++ b/darling/src/libsystem_kernel/emulation/include/common/tsd.h
+@@ -8,6 +8,7 @@
+ #define __PTK_DARLING_PERTHREAD_WD_FD     __PTK_DARLING_KEY2
+ #define __PTK_DARLING_CANCEL_REGION       __PTK_DARLING_KEY3
+ #define __PTK_DARLING_CANCEL_INTERRUPTED  __PTK_DARLING_KEY4
++#define __PTK_DARLING_IOPOLICY            __PTK_DARLING_KEY5
+ // the remaining __PTK_DARLING_KEYs are unused
+ 
+ #endif // _DARLING_EMULATION_TSD_H_
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_hw.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/misc/sysctl_hw.h
+@@ -1,8 +1,13 @@
+ #ifndef _SYSCTL_HW_H
+ #define _SYSCTL_HW_H
+ 
++#include <stdbool.h>
++
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/sysctl.h>
+ 
+ extern const struct known_sysctl sysctls_hw[];
+ 
++// the count hw.logicalcpu or hw.physicalcpu reports
++int darling_hw_cpu_count(bool logical);
++
+ #endif // _SYSCTL_HW_H
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/setlogin.h
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/impl/misc/setlogin.h
+@@ -3,4 +3,7 @@
+ 
+ long sys_setlogin(const char* buf);
+ 
++// the name setlogin was given, NULL before it
++const char* darling_login_name(void);
++
+ #endif // LINUX_SETLOGIN_H
+--- a/darling/src/libsystem_kernel/emulation/src/conversion/fcntl/open.c
++++ b/darling/src/libsystem_kernel/emulation/src/conversion/fcntl/open.c
+@@ -14,6 +14,8 @@ int oflags_bsd_to_linux(int flags)
+ 		linux_flags |= LINUX_O_NONBLOCK;
+ 	if (flags & BSD_O_APPEND)
+ 		linux_flags |= LINUX_O_APPEND;
++	if (flags & BSD_O_ASYNC)
++		linux_flags |= LINUX_O_ASYNC;
+ 	if (flags & BSD_O_CREAT)
+ 		linux_flags |= LINUX_O_CREAT;
+ 	if (flags & BSD_O_TRUNC)
+@@ -57,6 +59,8 @@ int oflags_linux_to_bsd(int flags)
+ 		bsd_flags |= BSD_O_NONBLOCK;
+ 	if (flags & LINUX_O_APPEND)
+ 		bsd_flags |= BSD_O_APPEND;
++	if (flags & LINUX_O_ASYNC)
++		bsd_flags |= BSD_O_ASYNC;
+ 	if (flags & LINUX_O_CREAT)
+ 		bsd_flags |= BSD_O_CREAT;
+ 	if (flags & LINUX_O_TRUNC)
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_hw.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/helper/misc/sysctl_hw.c
+@@ -144,6 +144,11 @@ static const struct host_basic_info* get
+ 	return &hinfo;
+ }
+ 
++int darling_hw_cpu_count(bool logical)
++{
++	return logical ? gethostinfo()->logical_cpu : gethostinfo()->physical_cpu;
++}
++
+ sysctl_handler(handle_availcpu)
+ {
+ 	sysctl_handle_size(sizeof(int));
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/audit/audit_session_join.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/audit/audit_session_join.c
+@@ -1,5 +1,8 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/audit/audit_session_join.h>
+ 
++#include <sys/errno.h>
++
+ long sys_audit_session_join(mach_port_name_t audit_session) {
+-	return 0;
++	// no port names a session here (audit_session_self gives none): XNU answers EINVAL to such a one
++	return -EINVAL;
+ };
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/bsdthread_ctl.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/bsdthread_ctl.c
+@@ -1,5 +1,72 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/bsdthread/bsdthread_ctl.h>
+ 
+-long sys_bsdthread_ctl(long command, void* arg1, void* arg2, void* arg3) {
+-	return 0;
+-};
++#include <stdbool.h>
++#include <stdint.h>
++#include <sys/errno.h>
++#include <mach/port.h>
++
++#define __PTHREAD_EXPOSE_INTERNALS__ 1
++#include <pthread/bsdthread_private.h>
++#include <pthread/priority_private.h>
++
++#include <darling/emulation/xnu_syscall/bsd/helper/misc/sysctl_hw.h>
++
++// THREAD_QOS_LAST of XNU: the classes are 1..6
++#define QOS_CLASSES_END 7
++
++// The host has no QoS clusters, so every class runs on every processor.
++// The argument checks are those of bsdthread_get_max_parallelism in XNU.
++static long max_parallelism(uint8_t qos, unsigned long flags)
++{
++	if (flags & ~(unsigned long)(_PTHREAD_QOS_PARALLELISM_COUNT_LOGICAL | _PTHREAD_QOS_PARALLELISM_REALTIME))
++		return -EINVAL;
++	if (flags & _PTHREAD_QOS_PARALLELISM_REALTIME)
++	{
++		if (qos != 0)
++			return -EINVAL;
++	}
++	else if (qos == 0 || qos >= QOS_CLASSES_END)
++		return -EINVAL;
++
++	return darling_hw_cpu_count((flags & _PTHREAD_QOS_PARALLELISM_COUNT_LOGICAL) != 0);
++}
++
++// A thread priority, a QoS override and a voucher are hints to the scheduler of XNU. The host's scheduler
++// takes none, and no call reads them back from the kernel, so a hint with usable arguments is accepted.
++long sys_bsdthread_ctl(long command, void* arg1, void* arg2, void* arg3)
++{
++	switch (command)
++	{
++		case BSDTHREAD_CTL_QOS_MAX_PARALLELISM:
++			if (arg3 != 0)
++				return -EINVAL;
++			return max_parallelism((uint8_t)(uintptr_t)arg1, (unsigned long)arg2);
++
++		case BSDTHREAD_CTL_QOS_OVERRIDE_START:
++		case BSDTHREAD_CTL_QOS_OVERRIDE_DISPATCH:
++			// XNU wants a QoS class in the priority and a thread behind the port
++			if (((uintptr_t)arg2 & _PTHREAD_PRIORITY_QOS_CLASS_MASK) == 0)
++				return -EINVAL;
++			// fall through
++		case BSDTHREAD_CTL_QOS_OVERRIDE_END:
++			if (command == BSDTHREAD_CTL_QOS_OVERRIDE_END && arg3 != 0)
++				return -EINVAL;
++			return MACH_PORT_VALID((mach_port_name_t)(uintptr_t)arg1) ? 0 : -ESRCH;
++
++		case BSDTHREAD_CTL_SET_SELF:
++		case BSDTHREAD_CTL_QOS_OVERRIDE_RESET:
++			return 0;
++
++		case BSDTHREAD_CTL_WORKQ_ALLOW_KILL:
++			return arg2 != 0 || arg3 != 0 ? -EINVAL : 0;
++
++		case BSDTHREAD_CTL_SET_QOS:
++		case BSDTHREAD_CTL_QOS_DISPATCH_ASYNCHRONOUS_OVERRIDE_ADD:
++		case BSDTHREAD_CTL_QOS_DISPATCH_ASYNCHRONOUS_OVERRIDE_RESET:
++			// XNU supports these no longer either
++			return -ENOTSUP;
++
++		default:
++			return -EINVAL;
++	}
++}
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/workq_open.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/bsdthread/workq_open.c
+@@ -6,5 +6,6 @@
+ 
+ long sys_workq_open(void)
+ {
++	// XNU's workq_open sizes the pool of a registered process; here workq_kernreturn makes threads on demand
+ 	return 0;
+ }
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/fcntl/fcntl.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/fcntl/fcntl.c
+@@ -7,6 +7,7 @@
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/common/simple.h>
+ #include <darling/emulation/common/guarded/guest.h>
++#include <darling/emulation/common/guest_access.h>
+ #include <darling/emulation/conversion/fcntl/fcntl.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/conversion/network/getsockopt.h>
+@@ -68,6 +69,14 @@ static int cmd_bsd_to_linux(int bsd) {
+ 	};
+ };
+ 
++// XNU takes the commands about a file's data for a vnode only and answers EBADF to a pipe or a socket.
++// The host refuses to seek exactly those (and a named FIFO, which XNU would take).
++static int check_vnode(int fd)
++{
++	const long ret = LINUX_SYSCALL3(__NR_lseek, fd, 0, SEEK_CUR);
++	return ret == -LINUX_ESPIPE || ret == -LINUX_EBADF ? -EBADF : 0;
++}
++
+ long sys_fcntl(int fd, int cmd, long arg)
+ {
+ 	CANCELATION_POINT();
+@@ -82,7 +91,15 @@ long sys_fcntl_nocancel(int fd, int cmd,
+ 	switch (cmd)
+ 	{
+ 		case F_CHECK_LV:
+-			return 0;
++			// no library validation is enforced here: XNU's answer when the policy allows the file
++			ret = check_vnode(fd);
++			if (ret < 0)
++				return ret;
++			return guest_readable((const void*)arg, sizeof(fchecklv_t)) ? 0 : -EFAULT;
++		case F_RDAHEAD:
++		case F_NOCACHE:
++			// advice to the cache of XNU, which the host has no switch for: nothing about the file changes
++			return check_vnode(fd);
+ 		case F_DUPFD:
+ 		case F_DUPFD_CLOEXEC:
+ 			ret = guest_guard_deny(fd, GUEST_GUARD_DUP, GUEST_GUARD_EXC_DUP);
+@@ -123,7 +140,12 @@ long sys_fcntl_nocancel(int fd, int cmd,
+ 			linux_struct->l_pid = bsd_struct->l_pid;
+ 			arg = linux_struct;
+ 		} break;
+-		case F_FULLFSYNC: {
++		case F_FULLFSYNC:
++		case F_BARRIERFSYNC: {
++			// fsync orders the writes as the barrier does, and waits for them as well
++			ret = check_vnode(fd);
++			if (ret < 0)
++				return ret;
+ 			ret = LINUX_SYSCALL1(__NR_fsync, fd);
+ 			if (ret < 0)
+ 				return errno_linux_to_bsd(ret);
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/getlogin.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/getlogin.c
+@@ -1,28 +1,30 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/getlogin.h>
+ 
+ #include <stddef.h>
++#include <sys/errno.h>
++#include <sys/param.h>
+ 
+ #include <darling/emulation/common/base.h>
+-#include <darling/emulation/conversion/errno.h>
+-#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++#include <darling/emulation/common/guest_access.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/misc/setlogin.h>
+ 
+ extern char *getenv(const char *name);
+ extern unsigned long strlcpy(char* dst, const char* src, unsigned long size);
++extern void* memset(void* dest, int value, __SIZE_TYPE__ len);
+ 
+ long sys_getlogin(char* buf, unsigned int len)
+ {
+-	int ret;
+-	char* e;
++	char name[MAXLOGNAME];
++	const char* login = darling_login_name();
+ 
+-	e = getenv("USER");
+-	if (e != NULL)
+-	{
+-		return strlcpy(buf, e, len);
+-	}
+-	else
+-	{
+-		if (len > 0)
+-			*buf = '\0';
+-		return 0;
+-	}
++	if (login == NULL)
++		login = getenv("USER");
++	memset(name, 0, sizeof(name));
++	if (login != NULL)
++		strlcpy(name, login, sizeof(name));
++
++	// XNU copies out what fits of MAXLOGNAME bytes and answers 0; ERANGE is getlogin_r's own
++	if (len > sizeof(name))
++		len = sizeof(name);
++	return guest_copyout(buf, name, len) ? 0 : -EFAULT;
+ }
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/iopolicysys.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/iopolicysys.c
+@@ -1,13 +1,108 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/iopolicysys.h>
+ 
+ #include <sys/errno.h>
+-#include <stddef.h>
++// the commands and the parameter block are private in <sys/resource.h>
++#define PRIVATE 1
++#include <sys/resource.h>
++#undef PRIVATE
+ 
+-#include <darling/emulation/common/base.h>
+-#include <darling/emulation/common/simple.h>
+-#include <darling/emulation/conversion/errno.h>
++#include <darling/emulation/common/guest_access.h>
++#include <darling/emulation/common/tsd.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/unistd/geteuid.h>
++
++#define POLICY_TYPES (IOPOL_TYPE_VFS_SKIP_MTIME_UPDATE + 1)
++
++// What each type takes (bsd/kern/kern_resource.c of XNU)
++static const struct {
++	unsigned char values;    // bit n: SET takes the value n
++	unsigned char per_thread;
++	unsigned char root;      // SET needs root
++	unsigned char entitled;  // SET needs a private entitlement, which nothing has here
++} policy_types[POLICY_TYPES] = {
++	[IOPOL_TYPE_DISK] = { .values = 0x3f, .per_thread = 1 },
++	[IOPOL_TYPE_VFS_HFS_CASE_SENSITIVITY] = { .values = 0x3, .root = 1 },
++	[IOPOL_TYPE_VFS_ATIME_UPDATES] = { .values = 0x3, .per_thread = 1 },
++	[IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES] = { .values = 0x7, .per_thread = 1 },
++	[IOPOL_TYPE_VFS_STATFS_NO_DATA_VOLUME] = { .values = 0x3, .root = 1 },
++	[IOPOL_TYPE_VFS_TRIGGER_RESOLVE] = { .values = 0x3 },
++	[IOPOL_TYPE_VFS_IGNORE_CONTENT_PROTECTION] = { .values = 0x3, .root = 1 },
++	[IOPOL_TYPE_VFS_IGNORE_PERMISSIONS] = { .entitled = 1 },
++	[IOPOL_TYPE_VFS_SKIP_MTIME_UPDATE] = { .entitled = 1 },
++};
++
++// The policies only steer I/O scheduling and file system hints the host has no part of: they are kept
++// to be read back. fork copies the process values; a thread holds its own, four bits a type, in one TSD word.
++static int process_policies[POLICY_TYPES] = {
++	[IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES] = IOPOL_MATERIALIZE_DATALESS_FILES_OFF,
++};
++static int background_disk_policy = IOPOL_UTILITY;
+ 
+ long sys_iopolicysys(int cmd, void* arg)
+ {
++	struct _iopol_param_t param;
++
++	if (!guest_copyin(&param, arg, sizeof(param)))
++		return -EFAULT;
++
++	const int type = param.iop_iotype;
++	if (type < 0 || type >= POLICY_TYPES)
++		return -EINVAL;
++
++	int* process = &process_policies[type];
++	const int thread = param.iop_scope == IOPOL_SCOPE_THREAD && policy_types[type].per_thread;
++	const int background = param.iop_scope == IOPOL_SCOPE_DARWIN_BG && type == IOPOL_TYPE_DISK;
++
++	if (background)
++		process = &background_disk_policy;
++	else if (!thread && param.iop_scope != IOPOL_SCOPE_PROCESS)
++		return -EINVAL;
++
++	const unsigned int shift = thread ? type * 4 : 0;
++	uintptr_t held = (uintptr_t)_pthread_getspecific_direct(__PTK_DARLING_IOPOLICY);
++
++	if (cmd == IOPOL_CMD_GET)
++	{
++		param.iop_policy = thread ? (int)((held >> shift) & 0xf) : *process;
++		return guest_copyout(arg, &param, sizeof(param)) ? 0 : -EFAULT;
++	}
++	// XNU asks for this entitlement before it looks at the command
++	if (type == IOPOL_TYPE_VFS_SKIP_MTIME_UPDATE)
++		return -EPERM;
++	if (cmd != IOPOL_CMD_SET)
++		return -EINVAL;
++	if (policy_types[type].entitled)
++		return -EPERM;
++
++	int value = param.iop_policy;
++	if (value < 0 || value > 7 || !(policy_types[type].values & (1 << value)))
++		return -EINVAL;
++	if (policy_types[type].root && sys_geteuid() != 0)
++		return -EPERM;
++
++	if (background)
++	{
++		if (value == IOPOL_DEFAULT)
++			value = IOPOL_UTILITY;
++		else if (value != IOPOL_UTILITY && value != IOPOL_THROTTLE)
++			return -EINVAL;
++	}
++	else if (type == IOPOL_TYPE_DISK && value == IOPOL_IMPORTANT)
++	{
++		// the tier of an important process is the one XNU reports as the default
++		value = IOPOL_DEFAULT;
++	}
++	else if (type == IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES && !thread
++		&& value == IOPOL_MATERIALIZE_DATALESS_FILES_DEFAULT)
++	{
++		value = IOPOL_MATERIALIZE_DATALESS_FILES_OFF;
++	}
++
++	if (thread)
++	{
++		held = (held & ~((uintptr_t)0xf << shift)) | ((uintptr_t)value << shift);
++		_pthread_setspecific_direct(__PTK_DARLING_IOPOLICY, (void*)held);
++	}
++	else
++		*process = value;
+ 	return 0;
+ }
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/mremap_encrypted.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/mremap_encrypted.c
+@@ -1,25 +1,20 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/mremap_encrypted.h>
+-#include <darling/emulation/common/simple.h>
++#include <sys/errno.h>
+ 
+ /*
+- * BSD syscall 489: mremap_encrypted (FairPlay decryption registration).
+- *
+- * On real iOS/macOS this asks the kernel to set up on-the-fly decryption for an
+- * encrypted segment of a Mach-O. Darling-shipped Mach-Os always have cryptid=0
+- * (not actually encrypted), and dyld still issues the call. For cryptid=0 it is
+- * effectively a no-op so we just return success.
+- *
+- * For cryptid != 0 we have no way to actually decrypt — return success and let
+- * the binary's signature/integrity checks catch any real issue.
++ * BSD syscall 489: XNU arranges decryption of an encrypted segment of a Mach-O
++ * (bsd/kern/kern_mman.c: mremap_encrypted). Nothing here can decrypt, so only a
++ * segment which is not encrypted (cryptid 0) succeeds.
+  */
+ long sys_mremap_encrypted(void* addr, unsigned long len, unsigned int cryptid, unsigned int cputype, unsigned int cpusubtype)
+ {
+-	(void)addr;
+ 	(void)len;
+ 	(void)cputype;
+ 	(void)cpusubtype;
+-	if (cryptid != 0) {
+-		__simple_printf("mremap_encrypted: stub ignoring cryptid=%u\n", cryptid);
+-	}
+-	return 0;
++	if ((unsigned long)addr & 4095)
++		return -EINVAL;
++	if (cryptid == 0)
++		return 0;
++	// the ids XNU has a decrypter for
++	return cryptid == 1 || cryptid == 2 || cryptid == 0x10 ? -ENOTSUP : -EINVAL;
+ }
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/setlogin.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/setlogin.c
+@@ -1,12 +1,44 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/misc/setlogin.h>
+ 
+ #include <stddef.h>
++#include <sys/errno.h>
++#include <sys/param.h>
+ 
+ #include <darling/emulation/common/base.h>
+-#include <darling/emulation/conversion/errno.h>
+-#include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
++#include <darling/emulation/common/guest_access.h>
++#include <darling/emulation/xnu_syscall/bsd/impl/unistd/geteuid.h>
++
++extern void* memset(void* dest, int value, __SIZE_TYPE__ len);
++
++// XNU keeps the name in the session; here it lives in the process: fork copies it, exec does not
++static char login_name[MAXLOGNAME];
++static bool login_name_set;
++
++const char* darling_login_name(void)
++{
++	return login_name_set ? login_name : NULL;
++}
+ 
+ long sys_setlogin(const char* buf)
+ {
+-	return 0;
++	char name[MAXLOGNAME];
++	size_t i;
++
++	if (sys_geteuid() != 0)
++		return -EPERM;
++
++	memset(name, 0, sizeof(name));
++	// copyinstr of XNU takes MAXLOGNAME - 1 bytes with the terminator, and a longer name is EINVAL
++	for (i = 0; i < MAXLOGNAME - 1; i++)
++	{
++		if ((i == 0 || ((uintptr_t)(buf + i) & 7) == 0) && !guest_readable(buf + i, 1))
++			return -EFAULT;
++		if ((name[i] = buf[i]) == '\0')
++		{
++			memcpy(login_name, name, sizeof(login_name));
++			login_name_set = true;
++			return 0;
++		}
++	}
++	return -EINVAL;
+ }
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/sysctl.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/misc/sysctl.c
+@@ -114,9 +114,19 @@ long sys_sysctlbyname(const char* name,
+ 	char name_copy[128];
+ 	// __simple_printf("sysctlbyname: %s\n", name);
+ 
+-	// Used by launchd, assumed to succeed
++	// A process flag about hung remote mounts, of which there are none. XNU wants the pid in newp
++	// and reads the flag back only along with it (bsd/vfs/vfs_subr.c: sysctl_vfs_noremotehang).
+ 	if (strcmp(name, "vfs.generic.noremotehang") == 0)
++	{
++		if (_new == NULL || newlen < sizeof(int))
++			return -EINVAL;
++		if (old != NULL && oldlen != NULL && *oldlen >= sizeof(int))
++		{
++			*(int*)old = 0;
++			*oldlen = sizeof(int);
++		}
+ 		return 0;
++	}
+ 	
+ 	strlcpy(name_copy, name, sizeof(name_copy));
+ 	token = strtok_r(name_copy, ".", &saveptr);
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mman/mman.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/mman/mman.c
+@@ -7,6 +7,9 @@
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ 
++/* the smallest page a host has */
++#define MINCORE_PAGE_SIZE 4096UL
++
+ static int prot_bsd_to_linux(int prot)
+ {
+ 	int linux_prot = 0;
+@@ -21,16 +24,51 @@ static int prot_bsd_to_linux(int prot)
+ 	return linux_prot;
+ }
+ 
++// The SDK headers give MAP_32BIT only to programs built for 10.15 and later
++#ifndef MAP_32BIT
++#define MAP_32BIT 0x8000
++#endif
++
++// every flag XNU knows (bsd/kern/kern_mman.c: mmap)
++#define BSD_MAP_KNOWN (MAP_SHARED | MAP_PRIVATE | MAP_FIXED | MAP_RENAME | MAP_NORESERVE | MAP_RESERVED0080 \
++	| MAP_NOEXTEND | MAP_HASSEMAPHORE | MAP_NOCACHE | MAP_JIT | MAP_FILE | MAP_ANON | MAP_RESILIENT_CODESIGN \
++	| MAP_RESILIENT_MEDIA | MAP_32BIT | MAP_TRANSLATED_ALLOW_EXECUTE | MAP_UNIX03)
++
++// The refusals of XNU which the host would not make. Unknown bits are refused for programs built
++// for macOS 11 and later; here for all of them, the SDK of a program is not known at this level.
++static int mmap_check(unsigned long len, int prot, int flags, long pos)
++{
++	if (flags & ~BSD_MAP_KNOWN)
++		return -EINVAL;
++	if ((flags & MAP_UNIX03)
++		&& ((pos & (MINCORE_PAGE_SIZE - 1)) || !(flags & (MAP_PRIVATE | MAP_SHARED)) || len == 0))
++		return -EINVAL;
++	if ((flags & MAP_JIT)
++		&& ((flags & (MAP_FIXED | MAP_SHARED | MAP_RESILIENT_CODESIGN | MAP_RESILIENT_MEDIA)) || !(flags & MAP_ANON)))
++		return -EINVAL;
++	if ((flags & (MAP_RESILIENT_CODESIGN | MAP_RESILIENT_MEDIA)) && (flags & MAP_ANON))
++		return -EINVAL;
++	if ((flags & MAP_RESILIENT_CODESIGN)
++		&& (prot & ((flags & MAP_PRIVATE) ? PROT_EXEC : (PROT_WRITE | PROT_EXEC))))
++		return -EPERM;
++	return 0;
++}
++
+ void* sys_mmap(void* start, unsigned long len, int prot, int flags, int fd, long pos)
+ {
+ 	int linux_prot;
+ 	int linux_flags = 0;
+ 	void* ret;
++	const int refused = mmap_check(len, prot, flags, pos);
++
++	if (refused)
++		return (void*)(long)refused;
+ 
+ 	linux_prot = prot_bsd_to_linux(prot);
+ 
+-	// if (flags & MAP_32BIT)
+-	// 	linux_flags |= LINUX_MAP_32BIT;
++	// a fixed address stands as given; otherwise the caller wants one that fits in 32 bits
++	if ((flags & (MAP_32BIT | MAP_FIXED)) == MAP_32BIT)
++		linux_flags |= LINUX_MAP_32BIT;
+ 	if (flags & MAP_ANON)
+ 		linux_flags |= LINUX_MAP_ANONYMOUS;
+ 	if (flags & MAP_FIXED)
+@@ -39,8 +77,7 @@ void* sys_mmap(void* start, unsigned lon
+ 		linux_flags |= LINUX_MAP_SHARED;
+ 	if (flags & MAP_PRIVATE)
+ 		linux_flags |= LINUX_MAP_PRIVATE;
+-	// if (flags & MAP_STACK)
+-	// 	linux_flags |= LINUX_MAP_STACK;
++	// the remaining flags are advice to the pager of XNU, or ask for what a mapping of the host has anyway
+ 
+ #ifdef __NR_mmap2
+ #ifdef __i386__
+@@ -81,9 +118,7 @@ long sys_mprotect(void* addr, unsigned l
+ 	return ret;
+ }
+ 
+-/* the smallest page a host has: one byte of the answer per page */
+-#define MINCORE_PAGE_SIZE 4096UL
+-
++/* one byte of the answer per page */
+ static int host_mincore(unsigned long addr, unsigned long len, unsigned char* vec)
+ {
+ 	int ret;
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/fork.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/process/fork.c
+@@ -9,6 +9,7 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/fchdir.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/common/simple.h>
++#include <darling/emulation/common/tsd.h>
+ #include <darling/emulation/linux_premigration/elfcalls_wrapper.h>
+ #include <darling/emulation/other/mach/lkm.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/close.h>
+@@ -88,6 +89,8 @@ long sys_fork(void)
+ 		// that should also take care of closing descriptors for any other threads.
+ 		guard_table_postfork_child();
+ 		sigexc_fork_child();
++		// the thread of a child is a new one: XNU gives it no I/O policy of its own
++		_pthread_setspecific_direct(__PTK_DARLING_IOPOLICY, NULL);
+ 
+ 		// create a new dserver RPC socket
+ 		__dserver_per_thread_socket_refresh();
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigaction.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigaction.c
+@@ -32,20 +32,10 @@ long sys_sigaction(int signum, const str
+ 	struct linux_sigaction sa, olsa;
+ 
+ 	linux_signum = signum_bsd_to_linux(signum);
+-	if (linux_signum == 0)
+-	{
+-		// Some software (e.g. Node.js) tries to set up handlers for all signals by
+-		// walking through all signal numbers incrementally. They end up hitting
+-		// signals that don't exist on Linux and then bail out if they receive
+-		// an error.
+-		// Fake that everyting is all right.
+-
+-		if (osa != NULL)
+-			memset(osa, 0, sizeof(*osa));
+-		
+-		return 0;
+-	}
+-
++	// Every signal of XNU has a host number. XNU refuses what is no signal, and SIGKILL and SIGSTOP
++	// even to be read (bsd/kern/kern_sig.c: sigaction).
++	if (linux_signum == 0 || signum == SIGKILL || signum == SIGSTOP)
++		return -EINVAL;
+ 	if (nsa != NULL && (linux_signum == LINUX_SIGCHLD || linux_signum == LINUX_SIGTTOU))
+ 	{
+ 		sa_tramp = nsa->sa_tramp;
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigreturn.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/signal/sigreturn.c
+@@ -5,8 +5,7 @@
+ 
+ long sys_sigreturn()
+ {
+-	// Apple's libc invokes sigreturn directly,
+-	// but Linux injects a rt_sigreturn() syscall on its own.
+-	// Hance we must ignore this call.
++	// handlers return through the host's frame and sigaltstack reads the stack pointer: nothing to restore
++	// (XNU's sigreturn restores both from its arguments)
+ 	return 0;
+ }
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstatfs.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstatfs.c
+@@ -1,3 +1,4 @@
++#include <sys/errno.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/stat/fstatfs.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/stat/statfs.h>
+ 
+@@ -37,7 +38,7 @@ long sys_fstatfs(int fd, struct bsd_stat
+ 	/* END_FSTATFS_LEGACY_BUFFER */
+ #else
+ #	warning Not implemented
+-	return 0;
++	return -ENOSYS;
+ #endif
+ }
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/getfsstat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/getfsstat.c
+@@ -1,3 +1,4 @@
++#include <sys/errno.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/stat/getfsstat.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/stat/statfs.h>
+ 
+@@ -139,7 +140,7 @@ long sys_getfsstat(struct bsd_statfs* bu
+ 	return getfsstat_table(NULL, buf, bufsize);
+ #else
+ #	warning Not implemented
+-	return 0;
++	return -ENOSYS;
+ #endif
+ }
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/lstat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/lstat.c
+@@ -32,9 +32,9 @@ long sys_lstat(const char* path, struct
+ 		ret = LINUX_SYSCALL(__NR_lstat, vc.path, &lstat);
+ 	#else
+ 		#if defined(__NR_newfstatat)
+-			int status = LINUX_SYSCALL(__NR_newfstatat, LINUX_AT_FDCWD, vc.path, &lstat, LINUX_AT_SYMLINK_NOFOLLOW);
++			ret = LINUX_SYSCALL(__NR_newfstatat, vc.dfd, vc.path, &lstat, LINUX_AT_SYMLINK_NOFOLLOW);
+ 		#else
+-			int status = LINUX_SYSCALL(__NR_fstatat64, LINUX_AT_FDCWD, vc.path, &lstat, LINUX_AT_SYMLINK_NOFOLLOW);
++			ret = LINUX_SYSCALL(__NR_fstatat64, vc.dfd, vc.path, &lstat, LINUX_AT_SYMLINK_NOFOLLOW);
+ 		#endif
+ 	#endif
+ 
+@@ -65,9 +65,9 @@ long sys_lstat64(const char* path, struc
+ 		ret = LINUX_SYSCALL(__NR_lstat, vc.path, &lstat);
+ 	#else
+ 		#if defined(__NR_newfstatat)
+-			int status = LINUX_SYSCALL(__NR_newfstatat, LINUX_AT_FDCWD, vc.path, &lstat, LINUX_AT_SYMLINK_NOFOLLOW);
++			ret = LINUX_SYSCALL(__NR_newfstatat, vc.dfd, vc.path, &lstat, LINUX_AT_SYMLINK_NOFOLLOW);
+ 		#else
+-			int status = LINUX_SYSCALL(__NR_fstatat64, LINUX_AT_FDCWD, vc.path, &lstat, LINUX_AT_SYMLINK_NOFOLLOW);
++			ret = LINUX_SYSCALL(__NR_fstatat64, vc.dfd, vc.path, &lstat, LINUX_AT_SYMLINK_NOFOLLOW);
+ 		#endif
+ 	#endif
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/statfs.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/statfs.c
+@@ -1,3 +1,4 @@
++#include <sys/errno.h>
+ #include <darling/emulation/xnu_syscall/bsd/impl/stat/statfs.h>
+ 
+ #include <stddef.h>
+@@ -96,7 +97,7 @@ long sys_statfs(const char* path, struct
+ 	/* END_STATFS_LEGACY_BUFFER */
+ #else
+ #	warning Not implemented
+-	return 0;
++	return -ENOSYS;
+ #endif
+ }
+ 
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/sysv_sem/semctl.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/sysv_sem/semctl.c
+@@ -60,5 +60,5 @@ long sys_semctl(int semid, int semnum, i
+ 		arg.buf->sem_ctime = orig.sem_ctime;
+ 	}
+ 
+-	return 0;
++	return ret; // GETVAL, GETPID and the counts are answered here
+ }
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/sysv_sem/semget.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/sysv_sem/semget.c
+@@ -18,5 +18,5 @@ long sys_semget(int32_t key, int n, int
+ 
+ 	if (ret < 0)
+ 		return errno_linux_to_bsd(ret);
+-	return 0;
++	return ret; // the identifier of the set
+ }

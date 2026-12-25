@@ -4070,6 +4070,11 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
          * and _simple_salloc silently returned NULL — surfacing many calls
          * later as dyld's generic "mkstringf, out of memory error". */
         long freebsd_flags = bsdos_mmap_flags_guest_to_host(a4);
+#ifdef MAP_32BIT
+        /* 0x40 is the guest's MAP_32BIT. The host's window is the low 2 GB, inside the 4 GB asked for. */
+        if (a4 & 0x40)
+            freebsd_flags |= MAP_32BIT;
+#endif
         /* Darwin ignores fd under MAP_ANON; FreeBSD rejects a non-(-1) fd
          * with EINVAL, so anonymous mappings forward fd=-1. */
         /* Snapshot what is handed to the host: the syscall wrapper leaves
