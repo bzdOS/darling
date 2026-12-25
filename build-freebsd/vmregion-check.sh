@@ -15,7 +15,7 @@ ld64.lld -arch x86_64 -platform_version macos 10.12 10.12 -syslibroot "$OD" -Z -
 	|| { echo "VMR RESULT FAIL (build: compile or link error)"; exit 1; }
 LOG="$BD/vmregion-check.log"
 . "$(dirname "$0")/probe-launch.sh"
-probe_launch "$LOG" "$WAIT" "VMR DONE" sudo timeout -k 5 120 env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
+probe_launch "$LOG" "$WAIT" "VMR DONE" sudo timeout -k 5 "$(probe_outer_limit "$WAIT")" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	DARLING_SMOKE_REFRESH=1 "$BD/launch-dynamic"
 probe_owned_kill
 probe_server_gate "$LOG" "VMR RESULT FAIL"

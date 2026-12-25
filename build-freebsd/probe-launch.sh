@@ -2,6 +2,9 @@
 # probe-launch.sh - sourced by the darling probes (. "$(dirname "$0")/probe-launch.sh").
 # probe_launch LOG WAIT PATTERN cmd...: truncate LOG synchronously, run cmd in the background appending to LOG,
 # wait until PATTERN is in LOG, cmd is gone, or WAIT seconds pass. Status: 0 pattern seen, 1 cmd exited without it, 2 timeout.
+# When the command is launch-dynamic (the launcher that prints GUEST-EXEC once the guest root is staged and the guest
+# starts), the WAIT is counted from that line, and staging has PROBE_STAGING_LIMIT seconds before it gives up with
+# status 3 and the last STAGE-STEP on stderr. Any other command is timed from its start as before.
 # Truncating here (not inside the launching subshell) stops a wait loop from matching the previous run's log.
 #
 # Ownership: probe_launch records the launcher pid in _pl_pid. Everything the probe
@@ -14,24 +17,68 @@
 # probe_server_gate / probe_server_crash (below): every probe asks, after its run and before its verdict, whether
 # the server crashed; runners that launch on their own source this file for that too.
 # probe_server_end (below): the one way to stop a server on purpose.
+# START_PROBE_LAUNCH
+# Contract: launch-dynamic prints GUEST-EXEC when the guest starts; only then is the probe WAIT counted from that line
+# and staging limited by PROBE_STAGING_LIMIT (300 s). Any other command keeps the WAIT from its start.
 probe_launch() {
 	_pl_log=$1; _pl_wait=$2; _pl_pat=$3; shift 3
+	_pl_guest=0
+	for _pl_arg in "$@"; do
+		case "$_pl_arg" in
+			*/launch-dynamic|launch-dynamic) _pl_guest=1 ;;
+		esac
+	done
 	probe_sweep_run_dirs
 	: > "$_pl_log"
 	"$@" >> "$_pl_log" 2>&1 &
 	_pl_pid=$!
 	_pl_from=0
-	_pl_until=$(($(date +%s) + _pl_wait))
-	while [ "$(date +%s)" -lt "$_pl_until" ]; do
+	_pl_now=$(date +%s)
+	if [ "$_pl_guest" -eq 1 ]; then
+		_pl_gexec=0
+		_pl_gfrom=0
+		_pl_stage=${PROBE_STAGING_LIMIT:-300}
+		_pl_until=$((_pl_now + _pl_stage))
+	else
+		_pl_gexec=1
+		_pl_until=$((_pl_now + _pl_wait))
+	fi
+	while :; do
+		_pl_now=$(date +%s)
 		# the state is read before the log: what a command wrote before it ended is still searched
 		_pl_state=$(ps -o state= -p "$_pl_pid" 2>/dev/null)
+		if [ "$_pl_gexec" -eq 0 ]; then
+			_pl_size=$(stat -f %z "$_pl_log" 2>/dev/null) || _pl_size=0
+			if [ "$_pl_size" -gt "$_pl_gfrom" ]; then
+				tail -c "+$((_pl_gfrom + 1))" "$_pl_log" 2>/dev/null | grep -qa 'GUEST-EXEC' && {
+					_pl_gexec=1
+					_pl_until=$((_pl_now + _pl_wait))
+				}
+				_pl_gfrom=$((_pl_size > 4096 ? _pl_size - 4096 : 0))
+			fi
+		fi
 		_pl_seen "$_pl_pat" "$_pl_log" && return 0
 		case "$_pl_state" in ""|Z*) return 1;; esac
+		if [ "$_pl_now" -ge "$_pl_until" ]; then
+			if [ "$_pl_gexec" -eq 0 ]; then
+				_pl_step=$(grep -a 'STAGE-STEP' "$_pl_log" 2>/dev/null | tail -1)
+				echo "probe-launch: the guest root did not stage in ${_pl_stage}s${_pl_step:+; last: $_pl_step}" >&2
+				return 3
+			fi
+			break
+		fi
 		sleep 1
 	done
 	_pl_seen "$_pl_pat" "$_pl_log" && return 0
 	return 2
 }
+# probe_outer_limit WAIT - seconds for the outer `timeout -k 5` wrapping launch-dynamic: staging the guest root can
+# take up to PROBE_STAGING_LIMIT, then the probe gets WAIT from GUEST-EXEC, plus a 30 s grace. One formula for every
+# caller, so a slow staging is not killed by a start-based outer timeout.
+probe_outer_limit() {
+	echo "$((${PROBE_STAGING_LIMIT:-300} + $1 + 30))"
+}
+# END_PROBE_LAUNCH
 
 # _pl_seen PATTERN LOG - is PATTERN in the part of LOG written since the last call. A guest writes
 # hundreds of megabytes, and a search from the start on every turn takes longer than the wait itself.
@@ -83,7 +130,7 @@ probe_owned_kill() {
 	wait "$_pl_root" 2>/dev/null
 	# launch-dynamic only removes its /tmp/darling-run.* prefix on its error paths;
 	# a normal or signal exit leaves it behind. The probe owns that prefix (it is the
-	# one this launch printed), so the trap removes it here — "свои добивает trap".
+	# one this launch printed), so the trap removes it here.
 	# Only a /tmp/darling-run.* path from OUR log is ever removed, and only once no
 	# darlingserver still names it.
 	_pl_prefix=$(sed -n 's/^prefix *: *//p' "$_pl_log" 2>/dev/null | tail -1)

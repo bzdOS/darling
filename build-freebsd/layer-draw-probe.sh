@@ -53,7 +53,7 @@ LOG=$BD/layer-draw-probe.log; PNG=${LOG%.log}.png; rm -f "$LOG" "$PNG"
 # the guest writes straight to the log: a filter in between holds READY back until its buffer is full, and the
 # snapshot is then taken after the guest has gone. The guest keeps its window until the snapshot is reported taken
 probe_launch "$LOG" 40 "LAYER-DRAW-PROBE READY" \
-	sudo -n timeout -k 5 "${WAIT:-60}" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
+	sudo -n timeout -k 5 "$(probe_outer_limit "${WAIT:-60}")" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
 	DARLING_KEEP_LOCAL=1 DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks:private/etc \
 	XDG_RUNTIME_DIR="$XR" WAYLAND_DISPLAY="$WD" DARLING_GUEST_EXPOSE="$XR" DRAW_PROBE_TAKEN="/Volumes/SystemRoot$XR/snapshot-taken" \
 	"$BD/launch-dynamic"

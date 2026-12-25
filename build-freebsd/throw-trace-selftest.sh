@@ -20,7 +20,7 @@ ld64.lld -arch x86_64 -platform_version macos 10.12 10.12 -syslibroot "$OD" -Z -
 	|| { echo "$F0 bad=[build: $(tail -1 "$W/cc.err" "$W/link.err" | tr "\n" " " | cut -c1-200)]"; exit 1; }
 LOG="$BD/throw-trace-selftest.log"
 . "$(dirname "$0")/probe-launch.sh"
-probe_launch "$LOG" "$WAIT" "SELFTEST-DONE" sudo timeout -k 5 "$WAIT" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" DARLING_SMOKE_REFRESH=1 \
+probe_launch "$LOG" "$WAIT" "SELFTEST-DONE" sudo timeout -k 5 "$(probe_outer_limit "$WAIT")" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" DARLING_SMOKE_REFRESH=1 \
 	DARLING_GUEST_MKDIR=/throwtrace "DARLING_GUEST_COPY=$HOOK=/throwtrace/throw-trace.dylib" \
 	DYLD_INSERT_LIBRARIES=/throwtrace/throw-trace.dylib DARLING_THROW_TRACE=1 "$BD/launch-dynamic"
 probe_owned_kill

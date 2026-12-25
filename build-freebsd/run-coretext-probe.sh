@@ -14,20 +14,9 @@ done
 tot=0; allbad=""; rc=0
 for t in coretext-probe-macho coretext-extras-probe-macho; do
     LOG="${BD}/${t}.log"
-    : > "$LOG"
-    before=$(pgrep -x darlingserver | tr "\n" " ")
-    ( sudo timeout -k 5 $((WAIT+30)) env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
-        "DARLING_TEST_BINARY=${t}" $([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) ${PROBE_ENV} "${BD}/launch-dynamic" >>"${LOG}" 2>&1 & )
-    i=0
-    while [ "$i" -lt "$WAIT" ]; do
-        grep -qa "CORETEXT-VERDICT\|GUEST-EXIT pid=" "${LOG}" 2>/dev/null && break
-        sleep 1; i=$((i+1))
-    done
-    sleep 1
-    for p in $(pgrep -x darlingserver); do
-        case " $before " in *" $p "*) ;; *) probe_server_end "$p" ;; esac
-    done
-    for g in $(pgrep -f "mldr-real/mldr .*${t}"); do sudo kill -9 "$g" 2>/dev/null; done
+    probe_launch "$LOG" "$WAIT" "CORETEXT-VERDICT\|GUEST-EXIT pid=" sudo timeout -k 5 "$(probe_outer_limit "$WAIT")" env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
+        "DARLING_TEST_BINARY=${t}" $([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) ${PROBE_ENV} ${BD}/launch-dynamic
+    probe_owned_kill
     probe_server_gate "$LOG" "CORETEXT-VERDICT FAIL"
     pre=""; [ "$t" = coretext-extras-probe-macho ] && pre="x:"
     L=$(grep -a "^CORETEXT-VERDICT" "$LOG" | head -1)

@@ -8,6 +8,8 @@
 # silent past WAIT. Passes only if the runner fails AND its FAIL line names bytes=,
 # mtime=, prefix_files= and the saved copy (fsops-probe.fail-<ts>.log), and the copy
 # holds the guest line.
+# Scenario 3 (crashed server, no verdict): the crash gate ends the runner red, yet the
+# saved copy of the log exists and holds both the crash line and the guest line.
 # Self-sufficient: stages a temp SRC with the runner + a fake macho so no real build needed.
 # Usage: sh build-freebsd/probe-log-sync-test.sh
 set -u
@@ -15,9 +17,9 @@ REAL_SRC="${DARLING_SRC_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 # Every directory is its own: the build directory and the overlay of the caller are never read or removed.
 T=$(mktemp -d "${TMPDIR:-/tmp}/probe-log-sync-test.XXXXXX") || exit 1
 trap 'rm -rf "$T"' EXIT
-BD="$T/build"; TMP_SRC="$T/src"; BD2="$T/build2"
+BD="$T/build"; TMP_SRC="$T/src"; BD2="$T/build2"; BD3="$T/build3"
 fail() { echo "FAIL: $*"; exit 1; }
-mkdir -p "$BD" "$BD2" "$TMP_SRC/build-freebsd" "$TMP_SRC/tests" "$T/overlay"
+mkdir -p "$BD" "$BD2" "$BD3" "$TMP_SRC/build-freebsd" "$TMP_SRC/tests" "$T/overlay"
 # the run lock of this test, not any run lock of the machine
 export SERIES_LOCK_FILE="$BD/.darling-run.lock"
 # stage the runner and its sourced helpers into temp SRC
@@ -26,9 +28,12 @@ cp "$REAL_SRC/build-freebsd/probe-launch.sh" "$TMP_SRC/build-freebsd/"
 cp "$REAL_SRC/build-freebsd/fsops-verdict-report.sh" "$TMP_SRC/build-freebsd/" 2>/dev/null || true
 cp "$REAL_SRC/build-freebsd/series-guard.sh" "$TMP_SRC/build-freebsd/" 2>/dev/null || true
 touch "$TMP_SRC/tests/fsops-probe-macho"
+# Every fake launch-dynamic prints GUEST-EXEC first, as the real one does once the guest root is staged: the runner
+# then counts WAIT from that line, and no scenario depends on how fast the fake starts on a busy machine.
 # fake launch-dynamic: sleeps 2s then prints fresh verdict
 cat > "$BD/launch-dynamic" <<'EOF'
 #!/bin/sh
+echo "[launch] GUEST-EXEC"
 sleep 2
 echo "FSOPS-VERDICT pass n=27 bad=0"
 EOF
@@ -54,6 +59,7 @@ echo "probe-log-sync-test: PASS (n=27, elapsed=${ELAPSED}s)"
 # and the path of the saved copy, and the copy keeps what the guest printed.
 cat > "$BD2/launch-dynamic" <<'EOF'
 #!/bin/sh
+echo "[launch] GUEST-EXEC"
 echo "guest started, no verdict follows"
 sleep 8
 EOF
@@ -72,4 +78,28 @@ SAVED=$(ls "$BD2"/fsops-probe.fail-*.log 2>/dev/null | head -1)
 printf '%s\n' "$OUT" | grep -q "saved=$SAVED" || fail "saved=$SAVED missing from the FAIL line"
 grep -q "guest started" "$SAVED" || fail "saved copy has no guest line"
 echo "probe-log-sync-test: PASS no-verdict (saved=$SAVED)"
+# Scenario 3: crashed server with no verdict -> the crash gate exits red, but the
+# saved copy of the log was made before the gate and holds the crash and guest lines.
+CRASH_PID=999999
+while ps -p "$CRASH_PID" >/dev/null 2>&1; do CRASH_PID=$((CRASH_PID - 1)); done
+cat > "$BD3/launch-dynamic" <<EOF
+#!/bin/sh
+echo "[launch] GUEST-EXEC"
+echo "[launch] DSERVER pid=$CRASH_PID"
+echo "[launch] DSERVER-CRASH signal=11 pid=$CRASH_PID status=crashed"
+echo "guest started, server crashed, no verdict follows"
+sleep 8
+EOF
+chmod +x "$BD3/launch-dynamic"
+OUT=$(DARLING_SRC_DIR="$TMP_SRC" DARLING_BUILD_DIR="$BD3" sh "$TMP_SRC/build-freebsd/run-fsops-probe.sh" 2 2>&1)
+RC=$?
+echo "probe-log-sync-test crash-no-verdict: rc=$RC"
+printf '%s\n' "$OUT"
+[ "$RC" -eq 1 ] || fail "crash-no-verdict runner rc=$RC (expected 1)"
+printf '%s\n' "$OUT" | grep -q 'FSOPS-VERDICT FAIL server crashed:' || fail "server-crash gate line missing"
+SAVED3=$(ls "$BD3"/fsops-probe.fail-*.log 2>/dev/null | head -1)
+[ -n "$SAVED3" ] || fail "no saved copy fsops-probe.fail-<ts>.log after server crash"
+grep -q 'DSERVER-CRASH signal=11' "$SAVED3" || fail "saved copy has no server crash line"
+grep -q 'guest started, server crashed' "$SAVED3" || fail "saved copy has no guest line"
+echo "probe-log-sync-test: PASS crash-no-verdict (saved=$SAVED3)"
 exit 0

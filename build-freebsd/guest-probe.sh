@@ -341,11 +341,17 @@ run_plan() {
 	DEPARTED=; DEPARTED_AT=
 	_end='^CONTRACT-DONE '
 	[ -z "$DEPARTURE" ] || _end="${_end}\|^PROBE kill-server"
+	_pl_rc=0
 	probe_launch "$LOG" "$2" "$_end" \
-		$SUDO timeout -k 5 "$(($2 + 30))" env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" \
+		$SUDO timeout -k 5 "$(probe_outer_limit "$2")" env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" \
 		"DARLING_BUILD_DIR=${BD}" "DARLING_TEST_BINARY=guest-contracts-runner-macho" \
 		${DARLING_SMOKE_REFRESH:+"DARLING_SMOKE_REFRESH=$DARLING_SMOKE_REFRESH"} "DARLING_TEST_EXTRA_BINARIES=${EXTRA}" \
-		"GUEST_CONTRACTS_PLAN=$1" ${PROBE_ENV} "${BD}/launch-dynamic" 8>&- 9>&-
+		"GUEST_CONTRACTS_PLAN=$1" ${PROBE_ENV} "${BD}/launch-dynamic" 8>&- 9>&- || _pl_rc=$?
+	if [ "$_pl_rc" = 3 ]; then
+		probe_owned_kill
+		_pl_step=$(grep -a 'STAGE-STEP' "$LOG" 2>/dev/null | tail -1)
+		not_run "the guest root did not stage in ${PROBE_STAGING_LIMIT:-300}s${_pl_step:+; last: $_pl_step}"
+	fi
 	if [ -n "$DEPARTURE" ] && grep -qa '^PROBE kill-server' "$LOG"; then
 		_secs=$(printf '%s\n' "$1" | sed -n 's/^[^ ]*[.]server-kill .* PROBE_SERVER_KILL=\([0-9]*\).*/\1/p')
 		# the runner waits for the probe: in a list it is one more process that has to say it
@@ -429,11 +435,21 @@ DECLARED_ENV=$(sed -n 's/^ \* *PROBE-ENV: *//p' "${SRC}/tests/src/${NAME}.c")
 EVIDENCE=$(sed -n 's/^ \* *PROBE-EVIDENCE: *//p' "${SRC}/tests/src/${NAME}.c" | head -1)
 _wait_for="^${VERDICT}-OK\|^${VERDICT}-RAN \|^${VERDICT}-FAIL\|^${VERDICT} pass\|^${VERDICT} fail\|^${VERDICT} FAIL"
 [ -z "${PROBE_SERVER_KILL:-}" ] || _wait_for="${_wait_for}\|^${VERDICT} kill-server"
+_pl_rc=0
 probe_launch "$LOG" "$WAIT" "$_wait_for" \
-	$SUDO timeout -k 5 "$((WAIT + 30))" env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
+	$SUDO timeout -k 5 "$(probe_outer_limit "$WAIT")" env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
 	"DARLING_TEST_BINARY=${NAME}-macho" ${DARLING_SMOKE_REFRESH:+"DARLING_SMOKE_REFRESH=$DARLING_SMOKE_REFRESH"} ${DECLARED_ENV} ${PROBE_ENV} \
 	${PROBE_SERVER_KILL:+PROBE_SERVER_KILL=$PROBE_SERVER_KILL} \
-	"${BD}/launch-dynamic" 8>&- 9>&-
+	"${BD}/launch-dynamic" 8>&- 9>&- || _pl_rc=$?
+if [ "$_pl_rc" != 0 ] && ! grep -qa 'GUEST-EXEC' "$LOG"; then
+	probe_owned_kill
+	echo "log=$LOG" >&2
+	_pl_step=$(grep -a 'STAGE-STEP' "$LOG" 2>/dev/null | tail -1)
+	if [ "$_pl_rc" = 3 ]; then
+		not_run "the guest root did not stage in ${PROBE_STAGING_LIMIT:-300}s${_pl_step:+; last: $_pl_step}"
+	fi
+	not_run "the guest did not start: the launcher ended with status ${_pl_rc}${_pl_step:+; last: $_pl_step}"
+fi
 if [ -n "${PROBE_SERVER_KILL:-}" ]; then
 	# the departure is what such a run is for: a probe that never asked for the kill showed nothing about it
 	if ! grep -qa "^${VERDICT} kill-server" "$LOG"; then

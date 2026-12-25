@@ -12,23 +12,12 @@ PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
 . "$(dirname "$0")/series-guard.sh"; series_guard || exit 2
 . "$(dirname "$0")/probe-launch.sh" # probe_server_end
 LOG="${BD}/fork-fail-probe.log"
-: > "$LOG"
-before=$(pgrep -x darlingserver | tr "\n" " ")
 # PROBE_KTRACE=<points> (letters only, e.g. cnf): trace the launcher and every guest process inside sudo
 KT=; [ -n "${PROBE_KTRACE:-}" ] && KT="ktrace -i -t ${PROBE_KTRACE} -f ${LOG%.log}-ktrace.out"
-( sudo timeout -k 5 $((WAIT+30)) env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
+probe_launch "$LOG" "$WAIT" "FORK-VERDICT\|GUEST-EXIT pid=" sudo timeout -k 5 "$(probe_outer_limit "$WAIT")" env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
     "DARLING_TEST_BINARY=fork-fail-probe-macho" "DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:usr/bin" $([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) ${PROBE_ENV} \
-    ${KT} "${BD}/launch-dynamic" >>"${LOG}" 2>&1 & )
-i=0
-while [ "$i" -lt "$WAIT" ]; do
-    grep -qa "FORK-VERDICT\|GUEST-EXIT pid=" "${LOG}" 2>/dev/null && break
-    sleep 1; i=$((i+1))
-done
-sleep 1
-for p in $(pgrep -x darlingserver); do
-    case " $before " in *" $p "*) ;; *) probe_server_end "$p" ;; esac
-done
-for g in $(pgrep -f "mldr-real/mldr .*fork-fail-probe-macho"); do sudo kill -9 "$g" 2>/dev/null; done
+    ${KT} ${BD}/launch-dynamic
+probe_owned_kill
 probe_server_gate "$LOG" "FORK-VERDICT FAIL"
 if grep -qa "^FORK-VERDICT" "$LOG"; then
     grep -a "^FORK-VERDICT" "$LOG" | head -1

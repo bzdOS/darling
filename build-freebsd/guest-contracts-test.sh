@@ -16,6 +16,33 @@ ck() { # name rc-of-the-condition(0 = ok)
 	[ "$2" = 0 ] || tfail="$tfail $1"
 }
 has() { grep -qF -- "$2" "$1"; } # file text
+# Join backslash-continued lines into whole commands, then print guest launches (timeout +
+# launch-dynamic) whose outer timeout does not call the shared probe_outer_limit formula.
+outer_bad_lines() { # file
+	awk '{ l=$0; while (l ~ /\\$/) { sub(/\\$/,"",l); if ((getline n) <= 0) break; l=l " " n } print l }' "$1" |
+		awk '
+			/^[[:space:]]*#/ { next }
+			/(^|[^A-Za-z0-9_.-])timeout[[:space:]]/ && /launch-dynamic/ && $0 !~ /probe_outer_limit/ { print }
+		'
+}
+# The one registry of debug helpers that the outer-limit rule does not cover, and why. The
+# caller walk and the registry check below both read it; a missing or already-migrated name is red.
+outer_exception_list='
+log-writer.sh|debug log writer, gives no probe verdict
+tty-fast.sh|debug tty helper, gives no probe verdict
+tty-watch.sh|debug tty watcher, gives no probe verdict
+target-exit.sh|debug target helper, gives no probe verdict
+wchan-watch.sh|debug wait-channel watcher, gives no probe verdict
+dyld-bindings-probe.sh|debug dyld binding helper, gives no probe verdict
+'
+outer_exception_reason() { # file
+	while IFS='|' read -r _en _er; do
+		[ "$_en" = "$1" ] && { printf '%s\n' "$_er"; return 0; }
+	done <<EOF
+$outer_exception_list
+EOF
+	return 1
+}
 
 SRC="$T/src"; mkdir -p "$SRC/build-freebsd" "$SRC/tests/src" "$T/bd" "$T/sdk/usr/include" "$T/overlay"
 cp "$HERE/guest-probe.sh" "$HERE/host-meter.c" "$SRC/build-freebsd/"
@@ -25,8 +52,14 @@ cp "$HERE/guest-probe.sh" "$HERE/host-meter.c" "$SRC/build-freebsd/"
 echo 'exit ${FAKE_IMAGES_RC:-0}' >"$SRC/build-freebsd/guest-images.sh"
 cat >"$SRC/build-freebsd/probe-launch.sh" <<'EOT'
 probe_launch() {
-	_pl_log=$1; printf '%s\n' "$2" >"$FAKE_DIR/wait.seen"; printf '%s\n' "$3" >"$FAKE_DIR/pattern.seen"
-	_pat=$3; shift 3
+	_pl_log=$1; _pl_wait=$2; _pl_pat=$3; shift 3
+	printf '%s\n' "$_pl_wait" >"$FAKE_DIR/wait.seen"; printf '%s\n' "$_pl_pat" >"$FAKE_DIR/pattern.seen"
+	# the staging/timing cases run the real launcher: its GUEST-EXEC wait and staging limit are not copied here
+	if [ -n "${PROBE_STAGING_LIMIT:-}" ]; then
+		_real_probe_launch "$_pl_log" "$_pl_wait" "$_pl_pat" "$@"
+		return $?
+	fi
+	_pat=$_pl_pat
 	[ -n "$FAKE_SERVER" ] || { "$@" >"$_pl_log" 2>&1; return 0; }
 	# as the real one: the run stays behind when the pattern is there
 	"$@" >"$_pl_log" 2>&1 &
@@ -39,9 +72,14 @@ probe_launch() {
 	done
 }
 probe_owned_kill() { :; }
+probe_sweep_run_dirs() { :; }
 EOT
 # the walk over the processes of the run is the real one
 sed -n '/^_pl_descendants() {/,/^}/p' "$HERE/probe-launch.sh" >>"$SRC/build-freebsd/probe-launch.sh"
+# the real launch timing for the staging cases: the fake routes those to it, its wait loop is not copied
+sed -n '/^probe_launch() {/,/^}/p' "$HERE/probe-launch.sh" | sed 's/^probe_launch() {/_real_probe_launch() {/' >>"$SRC/build-freebsd/probe-launch.sh"
+sed -n '/^_pl_seen() {/,/^}/p' "$HERE/probe-launch.sh" >>"$SRC/build-freebsd/probe-launch.sh"
+sed -n '/^probe_outer_limit() {/,/^}/p' "$HERE/probe-launch.sh" >>"$SRC/build-freebsd/probe-launch.sh"
 # the functions that look for a crash of the server are the real ones
 sed -n '/^# START_SERVER_CRASH/,/^# END_SERVER_CRASH/p' "$HERE/probe-launch.sh" >>"$SRC/build-freebsd/probe-launch.sh"
 sed -n '/^# START_SERVER_END/,/^# END_SERVER_END/p' "$HERE/probe-launch.sh" >>"$SRC/build-freebsd/probe-launch.sh"
@@ -485,6 +523,40 @@ kill "$(cat "$T/server.pid")" 2>/dev/null
 run_list 'ok-probe 10'
 ! echo "PROBE kill-server" | grep -q "$(cat "$T/pattern.seen")"; ck no-departure-pattern $?
 
+# guest root staging has its own limit, and the probe wait starts at GUEST-EXEC
+probe stage-slow-probe <<'EOT'
+echo "[launch] STAGE-STEP trees t=2s"
+sleep 2
+echo "[launch] GUEST-EXEC pid=1 t=2s"
+echo "PROBE-OK stage-slow: all cases"
+EOT
+probe stage-over-probe <<'EOT'
+echo "[launch] STAGE-STEP trees t=1s"
+sleep 6
+EOT
+probe stage-silent-probe <<'EOT'
+echo "[launch] GUEST-EXEC pid=1 t=0s"
+sleep 12
+EOT
+run_probe_guest() { # probe wait [PROBE_STAGING_LIMIT]; rc and outputs in $T/out $T/err
+	env "DARLING_SRC_DIR=$SRC" "DARLING_BUILD_DIR=$T/bd" "DARLING_OVERLAY=$T/overlay" "BSD_SDK_FLAT=$T/sdk" \
+		"FAKE_DIR=$T" "PROBE_SUDO=" "PROBE_CC=$T/cc" "PROBE_LD=$T/cc" DARLING_LOCK_HELD=1 "${3:-}" \
+		sh "$SRC/build-freebsd/guest-probe.sh" "$1" "$2" >"$T/out" 2>"$T/err"
+	rc=$?
+}
+# staging longer than the probe wait, probe green: the wait counts from GUEST-EXEC (old code fails this)
+run_probe_guest stage-slow-probe 1 PROBE_STAGING_LIMIT=10
+[ "$rc" = 0 ] && [ "$(cat "$T/out")" = "PROBE-OK stage-slow: all cases" ]; ck stage-green-despite-staging $?
+# stdout is exactly the one PROBE-OK line: GUEST-EXEC is the launcher's word in the probe journal, not in out
+has "$T/bd/stage-slow-probe.log" "GUEST-EXEC"; ck stage-gexec-seen $?
+# staging longer than its own limit: not run, code 2, with the last STAGE-STEP on stderr and in the verdict
+run_probe_guest stage-over-probe 10 PROBE_STAGING_LIMIT=2
+[ "$rc" = 2 ] && [ "$(head -1 "$T/out")" = "PROBE-FAIL stage-over-probe not run: the guest root did not stage in 2s; last: [launch] STAGE-STEP trees t=1s" ]; ck stage-over-limit $?
+has "$T/err" "probe-launch: the guest root did not stage in 2s; last: [launch] STAGE-STEP trees t=1s"; ck stage-over-stderr $?
+# guest silent beyond the wait: FAIL, code 1
+run_probe_guest stage-silent-probe 2 PROBE_STAGING_LIMIT=30
+[ "$rc" = 1 ] && [ "$(head -1 "$T/out")" = "PROBE-FAIL stage-silent-probe no verdict: the probe died or hung" ]; ck stage-silent-fail $?
+
 for bad in '# only a comment' '' 'ok-probe' 'ok-probe ten' 'ok-probe 0' 'ok-probe 10 nonsense' '../ok 10' 'ok-probe 10
 ok-probe 10' 'ok-probe 10 full nonsense' 'ok-probe 10 full' 'ok-probe 10 WHAT=1 full' 'ok-probe 10 PROBE_SERVER_KILL=5
 two-probe 10 PROBE_SERVER_KILL=5' 'ok-probe 10 PROBE_SERVER_KILL=5 PROBE_SERVER_KILL=6' 'ok-probe 10 PROBE_SERVER_KILL=0' \
@@ -649,7 +721,7 @@ printf '%s\n' "[launch] DSERVER pid=$gone" "[launch] DSERVER-EXIT pid=$gone grac
 (. "$HERE/probe-launch.sh"; probe_server_gate "$T/srv.log" "X-VERDICT FAIL"; echo went-on) >"$T/out" 2>&1
 [ $? = 0 ] && [ "$(cat "$T/out")" = went-on ]; ck gate-silent $?
 # every probe that starts a guest and gives a verdict asks: whoever launches through probe_launch, and whoever the
-# stage gate runs (sig-reentry-probe-run.sh is neither)
+# stage gate runs
 n=0
 for f in $({ grep -lE '^[[:space:]]*probe_launch ' "$HERE"/*.sh
 	grep -oE '\$HERE/[A-Za-z0-9._/-]+\.sh' "$HERE/stage-gate.sh"
@@ -659,8 +731,35 @@ for f in $({ grep -lE '^[[:space:]]*probe_launch ' "$HERE"/*.sh
 	grep -qE '^[^#]*(probe_launch |launch-dynamic)' "$HERE/$f" 2>/dev/null || continue
 	n=$((n + 1))
 	grep -qE 'probe_server_(gate|crash) "\$LOG"' "$HERE/$f"; ck "asks-about-the-server:$f" $?
+	# Outer timeout of a guest launch through probe_launch uses the shared staging-aware formula.
+	# outer_bad_lines joins backslash continuations first: guest-probe and the draw probes put
+	# probe_launch, timeout and launch-dynamic on separate lines, and any timeout form is covered.
+	# The single exception registry holds the debug helpers this class does not cover.
+	if outer_exception_reason "$f" >/dev/null; then
+		:
+	elif grep -qE 'probe_launch ' "$HERE/$f" && grep -qE 'launch-dynamic' "$HERE/$f" && grep -q 'timeout' "$HERE/$f"; then
+		if [ -n "$(outer_bad_lines "$HERE/$f")" ]; then ck "outer-limit-is-shared:$f" 1; else ck "outer-limit-is-shared:$f" 0; fi
+	fi
 done
 [ "$n" -ge 40 ]; ck "asks-about-the-server-list:$n" $?
+
+# the named exception registry must not rot: every exact name exists and is still outside
+# the rule; a missing file or an already-migrated (probe_outer_limit) entry is red
+while IFS='|' read -r _en _er; do
+	[ -n "$_en" ] || continue
+	if [ -f "$HERE/$_en" ]; then ck "outer-exception-exists:$_en" 0; else ck "outer-exception-exists:$_en" 1; fi
+	if grep -q probe_outer_limit "$HERE/$_en" 2>/dev/null; then ck "outer-exception-still-out:$_en" 1; else ck "outer-exception-still-out:$_en" 0; fi
+done <<EOF
+$outer_exception_list
+EOF
+
+# guard negative/positive control: a start-based hardcoded limit in the multi-line guest-probe
+# launch is caught (red); the same copy with the shared formula and the real tree file are clean
+cp "$HERE/guest-probe.sh" "$T/gp-good.sh"
+cp "$HERE/guest-probe.sh" "$T/gp-bad.sh"
+sed 's/probe_outer_limit "\$2"/120/; s/probe_outer_limit "\$WAIT"/120/' "$T/gp-bad.sh" > "$T/gp-bad.tmp" && mv "$T/gp-bad.tmp" "$T/gp-bad.sh"
+if [ -n "$(outer_bad_lines "$T/gp-bad.sh")" ]; then ck outer-limit-negative-control 0; else ck outer-limit-negative-control 1; fi
+if [ -z "$(outer_bad_lines "$T/gp-good.sh")" ] && [ -z "$(outer_bad_lines "$HERE/guest-probe.sh")" ]; then ck outer-limit-positive-control 0; else ck outer-limit-positive-control 1; fi
 
 # every probe of the tree's list has its source
 n=0
@@ -848,7 +947,7 @@ awk '/START_SERVER_END_ORDER_HANDLER/ { h = NR } /pid_t dserver_pid = fork\(\);/
 ck order-handler-before-the-server $?
 
 # no script stops a server behind its launcher's back (by name: the NOKILL check of stage-gate.sh, for every process),
-# and whoever uses probe_server_end has it by then
+# and whoever stops a server through probe_server_end or the owned tree stop has it by then
 hits=$(cd "$HERE" && awk '
 	FNR == 1 { loop = 0 }
 	/^[[:space:]]*#/ { next }
@@ -858,10 +957,10 @@ hits=$(cd "$HERE" && awk '
 ' $(ls *.sh probes/*.sh | grep -v '^guest-contracts-test\.sh$') | tr '\n' ' ')
 [ -z "$hits" ]; ck "server-killed-without-order:$hits" $?
 n=0
-for f in $(cd "$HERE" && grep -l '^[^#]*probe_server_end ' *.sh probes/*.sh); do
+for f in $(cd "$HERE" && grep -lE '^[^#]*(probe_server_end|probe_owned_kill)([ \t]|$)' *.sh probes/*.sh); do
 	case "$f" in probe-launch.sh | guest-contracts-test.sh) continue ;; esac
 	n=$((n + 1))
-	awk '/^\. .*probe-launch\.sh/ { s = 1 } /^[^#]*probe_server_end / && !s { bad = 1 } END { exit bad }' "$HERE/$f"
+	awk '/^\. .*probe-launch\.sh/ { s = 1 } /^[^#]*(probe_server_end|probe_owned_kill)([ \t]|$)/ && !s { bad = 1 } END { exit bad }' "$HERE/$f"
 	ck "server-end-not-sourced:$f" $?
 done
 [ "$n" -ge 20 ]; ck "server-end-users:$n" $?

@@ -17,16 +17,14 @@ PATH="/usr/local/bin/:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PAT
 . "${SRC}/build-freebsd/dserver-prefix.sh"
 dsp_new || exit 2
 LOG="${BD}/dserver-survive-probe.log"
-: > "$LOG"
 n=0; nbad=0; bad=""
 chk() { n=$((n+1)); if [ "$2" = ok ]; then :; else nbad=$((nbad+1)); bad="${bad}$1,"; fi; echo "SURVIVE-T $1 $2 $3" >> "$LOG"; }
-( sudo timeout -k 5 100 env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" "DARLING_PREFIX=${DARLING_PREFIX}" \
-    "DARLING_TEST_BINARY=dserver-survive-probe-macho" $([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) \
-    "${BD}/launch-dynamic" >>"${LOG}" 2>&1 & )
 ticks() { grep -ac "^SURVIVE-GUEST tick" "$LOG"; }
 srvpid() { ps -axww -o pid,command | awk -v P="$DARLING_PREFIX" '$2 ~ /(^|\/)darlingserver$/ && $3 == P {printf "%s%s", (n++?",":""), $1}'; }
 diag() { echo "SURVIVE-DIAG $1 servers=[$(srvpid)] ticks=$(ticks)" >> "$LOG"; }
-i=0; while [ "$i" -lt 60 ] && [ "$(ticks)" -lt 3 ]; do sleep 1; i=$((i+1)); done
+probe_launch "$LOG" 60 "SURVIVE-GUEST tick 3" sudo timeout -k 5 "$(probe_outer_limit 60)" env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" "DARLING_PREFIX=${DARLING_PREFIX}" \
+    "DARLING_TEST_BINARY=dserver-survive-probe-macho" $([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) \
+    "${BD}/launch-dynamic"
 SP=$(srvpid)
 if [ "$(ticks)" -lt 3 ] || [ -z "$SP" ]; then
 	echo "DSERVER-SURVIVE-VERDICT FAIL n=0 bad=incomplete [guest-never-ticked]"; echo "log=$LOG" >&2; exit 1
@@ -62,8 +60,8 @@ sleep 3
 if [ -n "$(srvpid)" ]; then chk kill-client ok "server=$(srvpid) guest_pid=$GP"; else chk kill-client bad "server gone after guest kill"; fi
 sudo tail -c 3000 "$DARLING_PREFIX/private/var/log/dserver.log" 2>/dev/null | tail -5 | cut -c1-200 | sed 's/^/SURVIVE-SRVLOG /' >> "$LOG"
 echo "SURVIVE-INFO dropped=$(grep -ac "\[dserver\] dropped a call" "$LOG")"
+probe_owned_kill
 dsp_reap
-for g in $(pgrep -f "mldr-real/mldr .*dserver-survive-probe-macho"); do sudo kill -9 "$g" 2>/dev/null; done
 probe_server_gate "$LOG" "DSERVER-SURVIVE-VERDICT FAIL"
 echo "DSERVER-SURVIVE-VERDICT $([ "$nbad" = 0 ] && echo pass || echo FAIL) n=$n bad=$nbad [$bad]"
 echo "log=$LOG" >&2

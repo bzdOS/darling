@@ -16,21 +16,10 @@ if [ -z "$DARLING_LOCK_HELD" ]; then
     exit $rc
 fi
 LOG="${BD}/suspend-wake-probe.log"
-before=$(pgrep -x darlingserver | tr "\n" " ")
-: > "${LOG}"
-( sudo timeout -k 5 $((WAIT+30)) env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
+probe_launch "$LOG" "$WAIT" "SUSPEND-WAKE-VERDICT\|GUEST-EXIT pid=" sudo timeout -k 5 "$(probe_outer_limit "$WAIT")" env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
     "DARLING_TEST_BINARY=suspend-wake-probe-macho" DARLING_SMOKE_REFRESH=1 ${PROBE_ENV} \
-    "${BD}/launch-dynamic" >>"${LOG}" 2>&1 & )
-i=0
-while [ "$i" -lt "$WAIT" ]; do
-    grep -qa "SUSPEND-WAKE-VERDICT\|GUEST-EXIT pid=" "${LOG}" 2>/dev/null && break
-    sleep 1; i=$((i+1))
-done
-sleep 1
-for p in $(pgrep -x darlingserver); do
-    case " $before " in *" $p "*) ;; *) probe_server_end "$p" ;; esac
-done
-for g in $(pgrep -f "mldr-real/mldr .*suspend-wake-probe-macho"); do sudo kill -9 "$g" 2>/dev/null; done
+    ${BD}/launch-dynamic
+probe_owned_kill
 probe_server_gate "$LOG" "SUSPEND-WAKE-VERDICT fail"
 if grep -qa "^SUSPEND-WAKE-VERDICT" "$LOG"; then
     grep -a "^SUSPEND-WAKE-VERDICT" "$LOG" | head -1

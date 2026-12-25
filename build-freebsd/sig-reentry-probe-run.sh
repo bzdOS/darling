@@ -108,9 +108,12 @@ while [ $valid -lt "$N" ] && [ $i -le $((N*3)) ]; do
 	/usr/local/bin/sudo -n env DARLING_PREFIX="$DARLING_PREFIX" DARLING_SRC_DIR="$DARLING_SRC_DIR" DARLING_OVERLAY="$DARLING_OVERLAY" \
 	  DARLING_BUILD_DIR="$DARLING_BUILD_DIR" DARLING_TEST_BINARY="$PB" DARLING_KEEP_LOCAL=1 \
 	  DARLING_TEST_ARGS="$SU $SP $IW" $PROBE_ENV ${SL:+DSERVER_LOG_LEVEL=$SL} ${DSERVER_SOCKET_RCVBUF:+DSERVER_SOCKET_RCVBUF=$DSERVER_SOCKET_RCVBUF} $PROBE_EXTRA_ENV \
-	  $KT timeout -k 5 "$T" "$DARLING_BUILD_DIR/launch-dynamic" >> "$LOG" 2>&1
+	  $KT timeout -k 5 "$(probe_outer_limit "$T")" "$DARLING_BUILD_DIR/launch-dynamic" >> "$LOG" 2>&1 &
+	_pl_pid=$!
+	wait "$_pl_pid"
 	rc=$?
 	kill "$SNAPW" 2>/dev/null; wait "$SNAPW" 2>/dev/null
+	probe_owned_kill
 	END=$(date +%s); LM=$(stat -f %m "$LOG" 2>/dev/null || echo "$END")
 	# exit code always in the run log and in the per-rc tally of the SUMMARY line (rc0/rc3/rc124/rc137/other)
 	echo "PROBE-RC rc=$rc" >> "$LOG"

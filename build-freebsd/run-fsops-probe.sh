@@ -11,24 +11,13 @@ PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
 . "$(dirname "$0")/series-guard.sh"; series_guard || exit 2
 . "$(dirname "$0")/probe-launch.sh" # probe_server_end
 LOG="${BD}/fsops-probe.log"
-: > "$LOG"
-before=$(pgrep -x darlingserver | tr "\n" " ")
-( sudo timeout -k 5 $((WAIT+30)) env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
+probe_launch "$LOG" "$WAIT" "FSOPS-VERDICT\|GUEST-EXIT pid=" sudo timeout -k 5 "$(probe_outer_limit "$WAIT")" env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
     "DARLING_TEST_BINARY=fsops-probe-macho" $([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) ${PROBE_ENV} ${DSERVER_LOG_LEVEL:+"DSERVER_LOG_LEVEL=${DSERVER_LOG_LEVEL}"} \
-    "${BD}/launch-dynamic" >>"${LOG}" 2>&1 & )
-i=0
-while [ "$i" -lt "$WAIT" ]; do
-    grep -qa "FSOPS-VERDICT\|GUEST-EXIT pid=" "${LOG}" 2>/dev/null && break
-    sleep 1; i=$((i+1))
-done
-sleep 1
-for p in $(pgrep -x darlingserver); do
-    case " $before " in *" $p "*) ;; *) probe_server_end "$p" ;; esac
-done
-for g in $(pgrep -f "mldr-real/mldr .*fsops-probe-macho"); do sudo kill -9 "$g" 2>/dev/null; done
+    ${BD}/launch-dynamic
+probe_owned_kill
 . "$(dirname "$0")/fsops-verdict-report.sh"
 # No verdict: the next run truncates $LOG, so keep a copy of this one first. The
-# truncate above stays synchronous in the parent (the child only appends).
+# copy is made before the crash gate can exit, so a crashed server keeps its log.
 FSOPS_FAIL_LOG=
 if ! grep -qa 'FSOPS-VERDICT' "$LOG" 2>/dev/null; then
 	FSOPS_FAIL_LOG="${BD}/fsops-probe.fail-$(date +%Y%m%d-%H%M%S).log"

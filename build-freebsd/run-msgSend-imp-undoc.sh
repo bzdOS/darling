@@ -34,47 +34,18 @@ export PATH
 LOG="${BD}/msgSend-imp-undoc.log"
 echo "LOG=$LOG"
 
-stop_server() {
-    for p in $(pgrep -x darlingserver || true); do
-        echo "stopping darlingserver pid=$p ($(ps -p "$p" -o comm= 2>/dev/null || echo '?'))"
-        probe_server_end "$p"
-    done
-    sleep 1
-}
-stop_server
-
 : > "${LOG}"
-( sudo timeout -k 5 300 env \
+probe_launch "$LOG" "$WAIT" "SENDUNDOC DONE\|ret1=\|GUEST-EXIT pid=" sudo timeout -k 5 "$(probe_outer_limit "$WAIT")" env \
     "DARLING_SRC_DIR=${SRC}" \
     "DARLING_OVERLAY=${OD}" \
     "DARLING_BUILD_DIR=${BD}" \
     "DARLING_TEST_BINARY=${TEST}" \
     "DARLING_SMOKE_REFRESH=1" \
-    "${BD}/launch-dynamic" >>"${LOG}" 2>&1 & )
+    ${BD}/launch-dynamic || :
+probe_owned_kill
+probe_server_gate "$LOG" "RESULT FAIL"
 
-i=0
-while [ "$i" -lt "$WAIT" ]; do
-    if grep -qa "SENDUNDOC DONE\|ret1=\|GUEST-EXIT pid=" "${LOG}" 2>/dev/null; then
-        break
-    fi
-    sleep 1
-    i=$((i+1))
-done
-sleep 1
-
-if grep -qa "FATAL signal" "${LOG}" 2>/dev/null; then
-    echo "--- mldr died; waiting 65 s to prove the server outlives it ---"
-    sleep 65
-    if pgrep -x darlingserver >/dev/null 2>&1; then
-        echo "server liveness: darlingserver ALIVE 65+ s after mldr death (ok)"
-    else
-        echo "server liveness: darlingserver GONE after mldr death (server collapsed — run is ambiguous)"
-    fi
-fi
-
-stop_server
-
-echo "=== probe result ($(basename "$LOG"), waited ${i}s) ==="
+echo "=== probe result ($(basename "$LOG"), waited <=${WAIT}s) ==="
 echo "--- acceptance line ---"
 grep -a "^undoc " "${LOG}" || echo "(no undoc line in log)"
 echo "--- markers ---"
