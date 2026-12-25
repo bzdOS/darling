@@ -431,11 +431,24 @@ static void fraction_alpha_cases(id red)
 	set_alpha(c.context, 0.5);
 	draw_into(&c, 0, 1);
 	SEND(void, Rect, Rect, unsigned long, double)(red, S("drawInRect:fromRect:operation:fraction:"),
-	    (Rect){0, 0, 8, 16}, ZERO, SOURCE_OVER, 1.0);
+	    (Rect){0, 0, 8, 12}, ZERO, SOURCE_OVER, 1.0);
 	SEND(void, Rect, Rect, unsigned long, double)(red, S("drawInRect:fromRect:operation:fraction:"),
-	    (Rect){8, 0, 8, 16}, ZERO, SOURCE_OVER, 0.5);
+	    (Rect){8, 0, 8, 12}, ZERO, SOURCE_OVER, 0.5);
 	check("image-fraction-multiplies-global-alpha",
 	    at(&c, 4, 8, HALF_RED) && at(&c, 12, 8, QUARTER_RED) && at(&c, 4, 2, WHITE));
+
+	set_rgb(c.context, 1, 0, 0, 1);
+	fill_rect(c.context, (Rect){0, 12, 16, 16});
+	check("image-fraction-keeps-the-canvas-alpha", at(&c, 4, 1, HALF_RED));
+
+	Canvas opaque = canvas(16, 16);
+	set_rgb(opaque.context, 1, 1, 1, 1);
+	fill_rect(opaque.context, (Rect){0, 0, 16, 16});
+	draw_into(&opaque, 0, 1);
+	SEND(void, Rect, Rect, unsigned long, double)(red, S("drawInRect:fromRect:operation:fraction:"),
+	    (Rect){0, 0, 8, 12}, ZERO, SOURCE_OVER, 0.5);
+	check("image-fraction-blends-on-an-opaque-canvas",
+	    at(&opaque, 4, 8, HALF_RED) && at(&opaque, 4, 2, WHITE));
 	use(0);
 }
 /* END_PROBE_FRACTION_ALPHA */

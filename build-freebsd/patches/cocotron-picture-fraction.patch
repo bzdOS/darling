@@ -1,0 +1,86 @@
+diff --git a/AppKit/NSImageRep.m b/AppKit/NSImageRep.m
+index 8d366be..33cfaa4 100644
+--- a/AppKit/NSImageRep.m
++++ b/AppKit/NSImageRep.m
+@@ -110,20 +110,10 @@ void NSImageDrawPicture(CGImageRef image, NSSize pictureSize, NSRect rect,
+     setHintedInterpolation(context, hints);
+     CGContextSetBlendMode(context, blendModeForOperation(operation));
+ 
+-    // The fraction is a clip coverage, not global state alpha: setting global
+-    // alpha here would overwrite the context's own alpha instead of multiplying it
+-    uint8_t coverage[1] = {MIN(MAX(0, fraction * 255), 255)};
+-
+-    if (fraction != 1.0) {
+-        CGDataProviderRef provider =
+-                CGDataProviderCreateWithData(NULL, coverage, 1, NULL);
+-        CGImageRef mask =
+-                CGImageMaskCreate(1, 1, 8, 8, 1, provider, NULL, NO);
+-
+-        CGContextClipToMask(context, rect, mask);
+-        CGImageRelease(mask);
+-        CGDataProviderRelease(provider);
+-    }
++    if (fraction != 1.0)
++        CGContextSetAlpha(context,
++                          MIN(MAX(0.0, fraction), 1.0) *
++                                  CGContextGetAlpha(context));
+ 
+     if (!NSEqualRects(source, NSMakeRect(0, 0, pictureSize.width,
+                                          pictureSize.height)))
+diff --git a/CoreGraphics/CGContext.m b/CoreGraphics/CGContext.m
+index a7d5b43..18cf9ca 100644
+--- a/CoreGraphics/CGContext.m
++++ b/CoreGraphics/CGContext.m
+@@ -57,6 +57,10 @@ CGRect CGContextGetPathBoundingBox(CGContextRef context) {
+     return O2ContextGetPathBoundingBox(context);
+ }
+ 
++CGFloat CGContextGetAlpha(CGContextRef context) {
++    return O2ContextGetAlpha(context);
++}
++
+ bool CGContextSupportsGlobalAlpha(CGContextRef context) {
+     return O2ContextSupportsGlobalAlpha(context);
+ }
+diff --git a/CoreGraphics/include/CoreGraphics/CGContext.h b/CoreGraphics/include/CoreGraphics/CGContext.h
+index 973670b..7493535 100644
+--- a/CoreGraphics/include/CoreGraphics/CGContext.h
++++ b/CoreGraphics/include/CoreGraphics/CGContext.h
+@@ -396,6 +396,7 @@ COREGRAPHICS_EXPORT CFDataRef CGContextCaptureBitmap(CGContextRef context,
+                                                      CGRect rect);
+ COREGRAPHICS_EXPORT void CGContextCopyBits(CGContextRef context, CGRect rect,
+                                            CGPoint point, int gState);
++COREGRAPHICS_EXPORT CGFloat CGContextGetAlpha(CGContextRef context);
+ COREGRAPHICS_EXPORT bool CGContextSupportsGlobalAlpha(CGContextRef context);
+ COREGRAPHICS_EXPORT bool CGContextIsBitmapContext(CGContextRef context);
+ COREGRAPHICS_EXPORT void
+diff --git a/Onyx2D/O2Context.m b/Onyx2D/O2Context.m
+index 0cedfc4..33d1742 100644
+--- a/Onyx2D/O2Context.m
++++ b/Onyx2D/O2Context.m
+@@ -882,6 +882,13 @@ void O2ContextSetCMYKFillColor(O2ContextRef self, O2Float c, O2Float m,
+     O2ColorSpaceRelease(colorSpace);
+ }
+ 
++O2Float O2ContextGetAlpha(O2ContextRef self) {
++    if (self == nil)
++        return 1.0f;
++
++    return O2GStateAlpha(O2ContextCurrentGState(self));
++}
++
+ void O2ContextSetAlpha(O2ContextRef self, O2Float alpha) {
+     if (self == nil)
+         return;
+diff --git a/Onyx2D/include/Onyx2D/O2Context.h b/Onyx2D/include/Onyx2D/O2Context.h
+index b875c26..8f6e61f 100644
+--- a/Onyx2D/include/Onyx2D/O2Context.h
++++ b/Onyx2D/include/Onyx2D/O2Context.h
+@@ -315,6 +315,7 @@ void O2ContextSetCalibratedRGBFillColor(O2ContextRef self, O2Float red,
+                                         O2Float green, O2Float blue,
+                                         O2Float alpha);
+ 
++O2Float O2ContextGetAlpha(O2ContextRef self);
+ void O2ContextSetAlpha(O2ContextRef self, O2Float alpha);
+ 
+ void O2ContextSetPatternPhase(O2ContextRef self, O2Size phase);

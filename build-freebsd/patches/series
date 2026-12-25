@@ -1250,3 +1250,5 @@ foundation foundation-notification-center.patch
 Libinfo libinfo-resolver-aaaa-limit.patch
 # cocotron-global-alpha.patch: the alpha of the graphics state multiplies every paint, gray surfaces included
 cocotron cocotron-global-alpha.patch
+# cocotron-picture-fraction.patch: the fraction of a picture multiplies the canvas global alpha
+cocotron cocotron-picture-fraction.patch
