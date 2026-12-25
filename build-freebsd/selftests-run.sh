@@ -224,14 +224,17 @@ run_gates() {
 		retried=$((retried + 1))
 	done < "$_tmp/again"
 
-	run=0; failed=0; failed_names=""
+	run=0; failed=0; failed_names=""; skipped=0
 	while read -r td name secs; do
 		[ -n "$name" ] || continue
 		run=$((run + 1))
 		_rc=; read -r _rc _ 2>/dev/null <"$td/rc"; [ -n "$_rc" ] || _rc=TIMEOUT
 		if [ "$_rc" = 0 ]; then
 			cat "$_tmp/note.$name" 2>/dev/null
-			echo "GATE $name pass"
+			# a test that lacks something on this host ends with "<NAME> skip: <reason>"
+			_skip=$(tail -1 "$td/out.log" 2>/dev/null | sed -nE 's/^[A-Z0-9-]+ skip: *//p')
+			if [ -n "$_skip" ]; then skipped=$((skipped + 1)); echo "GATE $name skip: $_skip"
+			else echo "GATE $name pass"; fi
 		else
 			failed=$((failed + 1))
 			failed_names="$failed_names $name"
@@ -245,6 +248,7 @@ run_gates() {
 	rm -rf "$_tmp"
 	_end=$(date +%s); _secs=$((_end - _start))
 	[ "$retried" = 0 ] || _secs="$_secs retried=$retried"
+	[ "$skipped" = 0 ] || _secs="$_secs skipped=$skipped"
 
 	if [ "$failed" = 0 ]; then
 		echo "SELFTESTS pass run=$run failed=0 seconds=$_secs"
@@ -401,6 +405,15 @@ EOT
 	_child=$(cat "$_root/hung/child" 2>/dev/null)
 	if [ -z "$_child" ] || kill -0 "$_child" 2>/dev/null; then _g="$_g BAD-still-running"; fi
 	case "$_g" in *BAD*) _res="$_res hung=BAD";; *) _res="$_res hung=ok";; esac
+	mkdir -p "$_root/skip"
+	echo 'echo "AWAY skip: no driver here"' >"$_root/skip/away-test.sh"
+	echo 'echo "HERE pass skip: 0"' >"$_root/skip/here-test.sh"
+	printf '%s gate 20\n' away-test.sh here-test.sh >"$_root/skip/selftests.txt"
+	_hout=$(run_gates "$_root/skip" 2>&1)
+	case "$_hout" in
+	*"GATE away-test.sh skip: no driver here"*"GATE here-test.sh pass"*"SELFTESTS pass"*" skipped=1"*) _res="$_res skip=ok" ;;
+	*) _res="$_res skip=BAD" ;;
+	esac
 	selftest_second_run
 	rm -rf "$_root"
 	case "$_res" in *BAD*) echo "SELFTESTS-SELFTEST FAIL$_res"; exit 1 ;; esac
