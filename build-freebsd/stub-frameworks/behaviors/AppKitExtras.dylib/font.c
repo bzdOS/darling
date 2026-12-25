@@ -3,25 +3,29 @@
  * The AppKit stub class NSFont had no methods: +systemFontOfSize: and +fontWithName:size: answered nil, and a browser's font
  * code then went on with a missing font (ascender, descender, capHeight, leading read from nothing; the cast to CTFontRef of
  * a nil font fed the CoreText calls NULL). Here an NSFont instance wraps a CoreText CTFont (CoreText behaviour: a CFDictionary
- * holding name and size) kept in the bytes after the instance; the CoreText functions of this tree unwrap an NSFont given
- * where a CTFontRef is expected. Installed (replacing the stub's no-op answer when it has one):
+ * holding name and size) kept in its _ctFont; the CoreText functions of this tree unwrap an NSFont given where a CTFontRef
+ * is expected. Installed (replacing the stub's no-op answer when it has one):
  *   +systemFontOfSize: boldSystemFontOfSize: messageFontOfSize: menuFontOfSize: labelFontOfSize: userFontOfSize:
  *   userFixedPitchFontOfSize: controlContentFontOfSize: toolTipsFontOfSize: titleBarFontOfSize: paletteFontOfSize:
  *   systemFontOfSize:weight: monospacedDigitSystemFontOfSize:weight: fontWithName:size: fontWithDescriptor:size:
  *   +systemFontSize smallSystemFontSize labelFontSize buttonFontSize
  *   -ascender descender capHeight xHeight leading pointSize italicAngle underlinePosition underlineThickness numberOfGlyphs
  *   -fontName familyName displayName fontDescriptor isFixedPitch isVertical screenFont printerFont copyWithZone:
+ *   -positionOfGlyph:precededByGlyph:isNominal:
  * The font families of the display are not here: the Wayland backend answers them itself (WaylandDisplay). */
 #include "../objc-proto.h"
 extern Class object_getClass(id obj);
 extern IMP class_replaceMethod(Class cls, SEL name, IMP imp, const char *types);
+extern IMP class_getMethodImplementation(Class cls, SEL name);
 extern unsigned char class_addMethod(Class cls, SEL name, IMP imp, const char *types);
-extern id class_createInstance(Class cls, unsigned long extra);
-extern unsigned long class_getInstanceSize(Class cls);
+extern unsigned char class_respondsToSelector(Class cls, SEL sel);
 extern void *class_getInstanceVariable(Class cls, const char *name);
 extern long ivar_getOffset(void *ivar);
 extern void *dlsym(void *, const char *);
 extern const void *CFRetain(const void *);
+extern unsigned char CFEqual(const void *, const void *);
+extern unsigned long CFHash(const void *);
+extern unsigned long CFDictionaryGetTypeID(void);
 extern unsigned char CFStringGetCString(const void *, char *, long, unsigned);
 extern const void *CFStringCreateWithCString(const void *, const char *, unsigned);
 struct mach_header;
@@ -68,17 +72,9 @@ static const void *newct(const void *name, double size)
     const void *(*mk)(const void *, double, const void *) = ct("CTFontCreateWithName");
     return mk ? mk(name, size > 0 ? size : 13.0, 0) : 0;
 }
-static id wrap(const void *font)
-{
-    id o;
-    if (!font || !nsfont) return 0;
-    o = class_createInstance(nsfont, sizeof(void *));
-    if (o) *(const void **)((char *)o + class_getInstanceSize(nsfont)) = font;
-    return o;
-}
 /* START_FONT_INNER */
-/* An NSFont that AppKit initialised itself (it has a name) keeps its CTFont in _ctFont and has nothing behind it, and
- * the replaced methods run on it as well; only the wrapper made here has the CTFont after the instance. */
+/* Every NSFont keeps its CTFont in _ctFont, one that AppKit initialised (it has a name) and one that CoreText returned:
+ * -[NSFont dealloc] releases it, after it has asked the font its name and size. */
 static const void *ivar_value(id self, const char *name)
 {
     void *iv = class_getInstanceVariable(nsfont, name);
@@ -86,8 +82,8 @@ static const void *ivar_value(id self, const char *name)
 }
 static const void *inner(id self)
 {
-    if (ivar_value(self, "_name")) return ivar_value(self, "_ctFont");
-    return *(const void **)((char *)self + class_getInstanceSize(nsfont));
+    if (!self || object_getClass(self) != nsfont) return self;
+    return ivar_value(self, "_ctFont");
 }
 /* END_FONT_INNER */
 static double metric(id self, const char *sym, double dflt, double scale)
@@ -96,7 +92,7 @@ static double metric(id self, const char *sym, double dflt, double scale)
     return f ? f(inner(self)) * scale : dflt;
 }
 
-static id by_name(const char *name, double size) { return wrap(newct(cfs(face_alias(name)), size)); }
+static id by_name(const char *name, double size) { return (id)newct(cfs(face_alias(name)), size); }
 static id c_system(id s, SEL c, double sz) { return by_name("Helvetica", sz); }
 static id c_bold(id s, SEL c, double sz) { return by_name("Helvetica-Bold", sz); }
 static id c_fixed(id s, SEL c, double sz) { return by_name("Menlo-Regular", sz); }
@@ -124,7 +120,7 @@ static id c_name(id s, SEL c, id name, double sz)
 static id c_desc(id s, SEL c, id desc, double sz)
 {
     const void *(*mk)(const void *, double, const void *) = ct("CTFontCreateWithFontDescriptor");
-    return wrap(mk && desc ? mk(desc, sz > 0 ? sz : 13.0, 0) : newct(cfs(default_family), sz));
+    return (id)(mk && desc ? mk(desc, sz > 0 ? sz : 13.0, 0) : newct(cfs(default_family), sz));
 }
 static double sz13(id s, SEL c) { return 13.0; }
 static double sz11(id s, SEL c) { return 11.0; }
@@ -144,10 +140,12 @@ static unsigned long i_glyphs(id s, SEL c)
     long (*f)(const void *) = ct("CTFontGetGlyphCount");
     return f ? (unsigned long)f(inner(s)) : 256;
 }
+/* the getters of macOS answer an autoreleased object */
 static id i_copy_str(id s, const char *sym)
 {
     const void *(*f)(const void *) = ct(sym);
-    return f ? (id)f(inner(s)) : (id)cfs(default_family);
+    id r = f ? (id)f(inner(s)) : (id)cfs(default_family);
+    return r ? objc_msgSend(r, S("autorelease")) : r;
 }
 static id i_fontName(id s, SEL c) { return i_copy_str(s, "CTFontCopyPostScriptName"); }
 static id i_family(id s, SEL c) { return i_copy_str(s, "CTFontCopyFamilyName"); }
@@ -159,9 +157,57 @@ static unsigned char i_fixed(id s, SEL c)
     return CFStringGetCString(i_fontName(s, c), b, sizeof b, UTF8) &&
            (__builtin_strstr(b, "Menlo") || __builtin_strstr(b, "Courier") || __builtin_strstr(b, "Monaco") || __builtin_strstr(b, "Mono"));
 }
+/* START_FONT_GLYPH_POSITION */
+/* The origin of a glyph from that of the glyph before it: the advance of the latter, kerning pairs not applied.
+ * AppKit's own method asks _ctFont as an object, which a CTFont dictionary does not answer. */
+typedef struct { double x, y; } GlyphPoint;
+typedef struct { double width, height; } GlyphAdvance;
+static GlyphPoint i_glyph_position(id s, SEL c, unsigned long current, unsigned long previous, signed char *nominal)
+{
+    double (*advances)(const void *, int, const unsigned short *, GlyphAdvance *, long) = ct("CTFontGetAdvancesForGlyphs");
+    unsigned short glyph = (unsigned short)previous;
+    GlyphAdvance advance = { 0, 0 };
+    GlyphPoint at = { 0, 0 };
+    (void)c; (void)current;
+    if (nominal) *nominal = 1;
+    /* nothing to step over after NSNullGlyph (0) or NSControlGlyph (0xFFFFFF) */
+    if (previous && previous != 0xFFFFFF && advances) {
+        advances(inner(s), 0, &glyph, &advance, 1);
+        at.x = advance.width;
+    }
+    return at;
+}
+/* END_FONT_GLYPH_POSITION */
 static unsigned char i_no(id s, SEL c) { return 0; }
 static id i_self(id s, SEL c) { return s; }
 static id i_copy(id s, SEL c, void *zone) { return objc_msgSend(s, S("retain")); }
+/* START_FONT_BRIDGE */
+/* CFRuntime.c dispatches CFGetTypeID/CFRetain/CFRelease/CFEqual/CFHash on ObjC objects through -_cfTypeID,
+ * -retain, -release, -isEqual: and -hash. The wrapper owns the dictionary in _ctFont; CFDictionaryGetTypeID is the
+ * same ID CTFontGetTypeID answers, so CFCast<CTFontRef> accepts both forms. */
+static IMP font_equal, font_hash;
+static id i_bridge(id s, SEL c) { (void)c; return (id)inner(s); }
+static unsigned long i_cftypeid(id s, SEL c) { (void)s; (void)c; return CFDictionaryGetTypeID(); }
+static const void *peer(id o) { return o && object_getClass(o) == nsfont ? inner(o) : o; }
+static unsigned char i_equal(id s, SEL c, id other)
+{
+    const void *a, *b;
+    if (ivar_value(s, "_name"))
+        return font_equal ? ((unsigned char (*)(id, SEL, id))font_equal)(s, c, other) : s == other;
+    if (!other) return 0;
+    a = inner(s);
+    b = peer(other);
+    return a == b || (a && b && CFEqual(a, b));
+}
+static unsigned long i_hash(id s, SEL c)
+{
+    const void *a;
+    if (ivar_value(s, "_name")) return font_hash ? ((unsigned long (*)(id, SEL))font_hash)(s, c) : (unsigned long)s;
+    a = inner(s);
+    return a ? CFHash(a) : (unsigned long)s;
+}
+static id i_dict_attributes(id s, SEL c) { (void)c; return s; }
+/* END_FONT_BRIDGE */
 /* -convertFont:toHaveTrait: is an NSFontManager selector (the guest calls it on the shared manager, not on NSFont),
  * and the no-op stub answered nil, so the browser's font path then freed a half-built font (malloc_report -> _free
  * heap corruption, SIGABRT). The manager is not a font: never return self. Return the argument font when there is
@@ -185,7 +231,7 @@ static id converted(id font, unsigned int trait)
     const void *(*copy)(const void *, double, const void *, unsigned, unsigned) = ct("CTFontCreateCopyWithSymbolicTraits");
     id other;
     if (!(trait & 6) || !copy) return font;
-    other = wrap(copy(inner(font), 0, 0, trait & 2, 2));
+    other = (id)copy(inner(font), 0, 0, trait & 2, 2);
     return other ? objc_msgSend(other, S("autorelease")) : font;
 }
 static id i_convert_trait(id s, SEL c, id font, unsigned int trait)
@@ -257,7 +303,20 @@ static void try_add(void)
     IM("screenFont", i_self, "@16@0:8");
     IM("printerFont", i_self, "@16@0:8");
     IM("copyWithZone:", i_copy, "@24@0:8^v16");
+    IM("positionOfGlyph:precededByGlyph:isNominal:", i_glyph_position, "{CGPoint=dd}40@0:8Q16Q24^c32");
     IM("convertFont:toHaveTrait:", i_convert_trait, "@24@0:8@16I20");
+    IM("_cfTypeID", i_cftypeid, "L16@0:8");
+    font_equal = class_getMethodImplementation(nsfont, S("isEqual:"));
+    font_hash = class_getMethodImplementation(nsfont, S("hash"));
+    IM("isEqual:", i_equal, "c24@0:8@16");
+    IM("hash", i_hash, "L16@0:8");
+    {
+        Class dict = objc_getClass("__NSCFDictionary");
+        if (dict && !class_respondsToSelector(dict, S("fontAttributes")))
+            class_addMethod(dict, S("fontAttributes"), (IMP)i_dict_attributes, "@16@0:8");
+    }
+    /* last: CoreText starts to return NSFont instances once one answers this */
+    IM("_ctFontBridge", i_bridge, "@16@0:8");
     done = 1;
     try_mgr();
 }

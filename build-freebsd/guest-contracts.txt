@@ -15,6 +15,7 @@ unix-address-echo-probe 60
 guest-syscall-coverage-probe 60
 nonblocking-connect-probe 90
 coretext-fallback-probe 90
+ctfont-bridge-probe 60
 font-fallback-probe 90
 font-variation-probe 90
 spawn-cloexec-default-probe 60

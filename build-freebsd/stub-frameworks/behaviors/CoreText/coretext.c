@@ -165,13 +165,16 @@ static CFStringRef face_alias(CFStringRef name)
 }
 // END_CT_FACE_RESOLVE
 
-/* An NSFont (AppKitExtras font.c) wraps a CTFont in the bytes after the instance; CTFontRef parameters are often NSFont casts. */
+/* An NSFont (AppKitExtras font.c) keeps its CTFont in _ctFont; CTFontRef parameters are often NSFont casts. */
 extern void *objc_getClass(const char *);
 extern void *object_getClass(const void *);
-extern unsigned long class_getInstanceSize(void *);
 extern void *class_getInstanceVariable(void *, const char *);
 extern long ivar_getOffset(void *);
 /* START_CT_UNWRAP */
+extern void *sel_registerName(const char *);
+extern unsigned char class_respondsToSelector(void *, void *);
+extern void *class_createInstance(void *, unsigned long);
+extern void *objc_msgSend(void *, void *, ...);
 /* an object ivar of the instance, 0 when the class has none of that name */
 static CFTypeRef ivar_value(CFTypeRef o, void *cls, const char *name)
 {
@@ -180,16 +183,25 @@ static CFTypeRef ivar_value(CFTypeRef o, void *cls, const char *name)
 }
 static CFTypeRef unwrap(CFTypeRef o)
 {
-    void *nf;
+    void *nf, *cls, *sel;
     CFTypeRef in;
+    int guard;
     if (!o) return o;
     nf = objc_getClass("NSFont");
-    if (nf && object_getClass(o) == nf) {
-        /* An NSFont that AppKit initialised itself has a name, keeps its CTFont in _ctFont and has nothing behind it;
-         * the wrapper's ivars are all zero. */
-        in = ivar_value(o, nf, "_name") ? ivar_value(o, nf, "_ctFont")
-                                        : *(const CFTypeRef *)((const char *)o + class_getInstanceSize(nf));
-        return in ? in : o;
+    if (!nf) return o;
+    sel = sel_registerName("_ctFontBridge");
+    for (guard = 0; guard < 4; guard++) {
+        cls = object_getClass(o);
+        if (class_respondsToSelector(cls, sel))
+            in = ((CFTypeRef (*)(void *, void *))objc_msgSend)((void *)o, sel);
+        else if (cls == nf)
+            /* NSFont before font.c installed the bridge */
+            in = ivar_value(o, nf, "_ctFont");
+        else
+            return o;
+        /* an NSFont without a CTFont is no font, as NULL is */
+        if (!in || in == o) return in;
+        o = in;
     }
     return o;
 }
@@ -714,10 +726,30 @@ static CFArrayRef array_of(CFTypeRef owned)
     return a;
 }
 
+/* START_CT_AS_NSFONT */
+/* On macOS CTFont and NSFont are toll-free; Chromium casts CTFontRef to NSFont* and reads -ascender, -capHeight and
+ * -leading. font.c installs the NSFont methods and the -_ctFontBridge marker; when NSFont answers that selector every
+ * CTFont creator returns an NSFont instance with the dictionary in _ctFont. The instance takes over the creator's +1:
+ * -[NSFont dealloc] releases _ctFont after it has asked the font its name and size. Before font.c has run, or without
+ * NSFont, creators return the dictionary as before, and unwrap() accepts either form. */
+static CFTypeRef as_nsfont(CFTypeRef font)
+{
+    void *nf, *o, *iv;
+    if (!font) return 0;
+    nf = objc_getClass("NSFont");
+    if (!nf || !class_respondsToSelector(nf, sel_registerName("_ctFontBridge"))) return font;
+    iv = class_getInstanceVariable(nf, "_ctFont");
+    if (!iv || !(o = class_createInstance(nf, 0))) return font;
+    *(CFTypeRef *)((char *)o + ivar_getOffset(iv)) = font;
+    return o;
+}
+/* END_CT_AS_NSFONT */
+unsigned long CTFontGetTypeID(void) { return CFDictionaryGetTypeID(); }
+
 /* ---- font creation ---- */
 CFTypeRef CTFontCreateWithName(CFStringRef name, CGFloat size, const void *matrix)
 {
-    return make_font(name, size > 0 ? size : 12.0);
+    return as_nsfont(make_font(name, size > 0 ? size : 12.0));
 }
 CFTypeRef CTFontCreateWithFontDescriptor(CFTypeRef desc, CGFloat size, const void *matrix)
 {
@@ -732,8 +764,8 @@ CFTypeRef CTFontCreateWithFontDescriptor(CFTypeRef desc, CGFloat size, const voi
         sz = CFDictionaryGetValue(desc, kCTFontSizeAttribute);
     }
     if (size <= 0 && sz) CFNumberGetValue(sz, 6, &v); else v = size;
-    if (face) return with_face(face_font(face, v), face_asked(face, desc, 0));
-    return asked_font(make_font(n, v), desc);
+    if (face) return as_nsfont(with_face(face_font(face, v), face_asked(face, desc, 0)));
+    return as_nsfont(asked_font(make_font(n, v), desc));
 }
 CFTypeRef CTFontCreateUIFontForLanguage(int uiType, CGFloat size, CFStringRef language)
 {
@@ -742,17 +774,17 @@ CFTypeRef CTFontCreateUIFontForLanguage(int uiType, CGFloat size, CFStringRef la
      * EmphasizedSystemDetail */
     if (uiType == 3 || uiType == 5 || uiType == 7 || uiType == 15 || uiType == 18 || uiType == 20)
         f = with_face(f, at_weight(CFDictionaryGetValue(f, kFontFace), 700));
-    return f;
+    return as_nsfont(f);
 }
 CFTypeRef CTFontCreateWithGraphicsFont(CFTypeRef gfont, CGFloat size, const void *matrix, CFTypeRef attrs)
 {
     CFMutableDictionaryRef f = gfont ? face_font(gfont, size) : make_font(0, size > 0 ? size : 12.0);
     if (isdict(attrs)) f = with_face(f, face_asked(CFDictionaryGetValue(f, kFontFace), attrs, 0));
-    return f;
+    return as_nsfont(f);
 }
 CFTypeRef CTFontCreateCopyWithAttributes(CFTypeRef font, CGFloat size, const void *matrix, CFTypeRef attrs)
 {
-    return asked_font(copy_font(font, size), attrs);
+    return as_nsfont(asked_font(copy_font(font, size), attrs));
 }
 /* START_CT_SYMBOLIC_COPY */
 /* Bold is a weight of the wght axis. There is no italic face to turn to: the copy stays, never NULL, and the caller
@@ -764,7 +796,7 @@ CFTypeRef CTFontCreateCopyWithSymbolicTraits(CFTypeRef font, CGFloat size, const
     FaceTraits now;
     if ((mask & 2) && face_traits(face, &now) && !(traits & 2) != !(now.weight >= 600))
         f = with_face(f, at_weight(face, traits & 2 ? 700 : 400));
-    return f;
+    return as_nsfont(f);
 }
 /* END_CT_SYMBOLIC_COPY */
 /* START_CT_FALLBACK */
@@ -782,14 +814,14 @@ CFTypeRef CTFontCreateForStringWithLanguage(CFTypeRef font, CFStringRef str, CFR
     FaceTraits traits;
     if (range.location < 0 || range.location > length) range.location = length;
     if (range.length < 0 || range.length > length - range.location) range.length = length - range.location;
-    if (!face || !find || !range.length) return own;
-    if (range.length > 64 && !(text = malloc((unsigned long)range.length * sizeof *text))) return own;
+    if (!face || !find || !range.length) return as_nsfont(own);
+    if (range.length > 64 && !(text = malloc((unsigned long)range.length * sizeof *text))) return as_nsfont(own);
     CFStringGetCharacters(str, range, text);
     found = find(face, text, (unsigned long)range.length, lang);
     if (text != small) free(text);
     if (!found || found == face) {
         if (found) CFRelease(found);
-        return own;
+        return as_nsfont(own);
     }
     /* a variable face draws at the weight of the font it stands in for */
     if (wght_range(found, &minimum, &maximum) && face_traits(face, &traits)) {
@@ -800,7 +832,7 @@ CFTypeRef CTFontCreateForStringWithLanguage(CFTypeRef font, CFStringRef str, CFR
     other = face_font(found, font_size(own));
     CFRelease(found);
     CFRelease(own);
-    return other;
+    return as_nsfont(other);
 }
 CFTypeRef CTFontCreateForString(CFTypeRef font, CFStringRef str, CFRange range)
 {
