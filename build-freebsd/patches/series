@@ -1077,6 +1077,10 @@ xnu xnu-silent-success.patch
 # for never) disarmed the host timer, so every timeout already pending stayed unserved until another one was armed.
 # Checked by server-timer-arm-test.sh and wait-timer-probe. Applies after darlingserver-psynch-refusal-log.patch.
 darlingserver darlingserver-timer-never.patch
+# darlingserver-async-runners.patch: a function queued behind one that blocks gets a runner of its own, and runners stay
+# instead of leaving. Back-to-back functions shared the idle runners, so a timer expiry behind a blocked one left every
+# timeout unserved. Checked by resume-selftest.sh.
+darlingserver darlingserver-async-runners.patch
 # xnu-dserver-rpc-call-without-traps.patch: the ids and the signal hold of a server call come from the loader, no trap.
 # Checked by server-call-signals-probe.
 xnu xnu-dserver-rpc-call-without-traps.patch

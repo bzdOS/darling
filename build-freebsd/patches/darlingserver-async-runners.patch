@@ -1,0 +1,217 @@
+--- a/src/thread.cpp
++++ b/src/thread.cpp
+@@ -1322,44 +1322,27 @@
+ // XXX: we could use a std::mutex if we add an overload to `suspend` for it.
+ static libsimple_lock_t kernelAsyncRunnerQueueLock;
+ static dtape_semaphore_t* kernelAsyncRunnerQueueSempahore = nullptr;
++// the runners which are not running a function, those not started yet included
+ static uint64_t kernelAsyncRunnersAvailable = 0;
+-static std::vector<std::shared_ptr<DarlingServer::Thread>> permanentKernelAsyncRunners;
+-
+-#define MAX_PERMANENT_KERNEL_RUNNERS 10
+-
+-static void kernelAsyncRunnerThreadWorker(bool permanent, std::shared_ptr<DarlingServer::Thread> self) {
+-	do {
+-		// we're going to wait for work; we're available now.
+-		libsimple_lock_lock(&kernelAsyncRunnerQueueLock);
+-		++kernelAsyncRunnersAvailable;
+-		libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
++static std::vector<std::shared_ptr<DarlingServer::Thread>> kernelAsyncRunners;
+ 
++/* START_ASYNC_RUNNER */
++// A runner never leaves: the release of its thread is a queued function, so a runner which leaves asks for a runner,
++// and a burst ends up starting many more of them than it has functions. The pool stays as large as the most functions
++// that were queued or blocked at once.
++static void kernelAsyncRunnerThreadWorker() {
++	while (true) {
+ 		if (!dtape_semaphore_down_simple(kernelAsyncRunnerQueueSempahore)) {
+-			// we were interrupted. go again if we're permanent; otherwise, die.
+-			libsimple_lock_lock(&kernelAsyncRunnerQueueLock);
+-			--kernelAsyncRunnersAvailable;
+-			libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
+-
+-			if (permanent) {
+-				continue;
+-			} else {
+-				break;
+-			}
++			// we were interrupted; go again
++			continue;
+ 		}
+ 
+ 		libsimple_lock_lock(&kernelAsyncRunnerQueueLock);
+ 
+ 		if (kernelAsyncRunnerQueue.empty()) {
+-			// we didn't find any work (we were probably awoken spuriously).
+-			// go again if we're permanent; otherwise, die.
+-			--kernelAsyncRunnersAvailable;
++			// we didn't find any work (we were probably awoken spuriously); go again
+ 			libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
+-
+-			if (permanent) {
+-				continue;
+-			} else {
+-				break;
+-			}
++			continue;
+ 		}
+ 
+ 		// we're going to perform some work; we're no longer available
+@@ -1372,12 +1355,15 @@
+ 
+ 		// perform the work
+ 		func();
+-	} while (permanent);
++		// what it holds may queue or wait as it is destroyed, so that happens while we still count as busy
++		func = nullptr;
+ 
+-	self = nullptr;
+-	DarlingServer::Thread::currentThread()->terminate();
+-	__builtin_unreachable();
++		libsimple_lock_lock(&kernelAsyncRunnerQueueLock);
++		++kernelAsyncRunnersAvailable;
++		libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
++	}
+ };
++/* END_ASYNC_RUNNER */
+ 
+ void DarlingServer::Thread::kernelAsync(std::function<void()> fn) {
+ 	static bool inited = []() {
+@@ -1387,33 +1373,53 @@
+ 
+ 	libsimple_lock_lock(&kernelAsyncRunnerQueueLock);
+ 	kernelAsyncRunnerQueue.push(fn);
+-	if (kernelAsyncRunnersAvailable == 0) {
+-		// we need to get some work done, but there are no workers available.
+-		// if we have less workers than the max permanent number of workers,
+-		// let's spawn a permanent worker. otherwise, just spawn a temporary worker.
++	/* START_ASYNC_BACKLOG_SPAWN */
++	// Every queued function has a runner of its own: a function may block, and the one behind it can be the very one
++	// which ends that wait, or the expiry of the host timer, which every timeout of the guest hangs on. A runner is
++	// counted from its creation: one which has yet to start must not be made up for again by every later call.
++	if (kernelAsyncRunnerQueue.size() > kernelAsyncRunnersAvailable) {
+ 		auto thread = std::make_shared<Thread>(KernelThreadConstructorTag());
+-		auto permanent = permanentKernelAsyncRunners.size() < MAX_PERMANENT_KERNEL_RUNNERS;
+-		thread->startKernelThread(std::bind(kernelAsyncRunnerThreadWorker, permanent, thread));
+-		if (permanent) {
+-			permanentKernelAsyncRunners.push_back(std::move(thread));
+-		}
++		thread->startKernelThread(kernelAsyncRunnerThreadWorker);
++		kernelAsyncRunners.push_back(std::move(thread));
++		++kernelAsyncRunnersAvailable;
+ 	}
++	/* END_ASYNC_BACKLOG_SPAWN */
+ 	libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
+ 
+ 	// increment the semaphore to let workers know there's work available.
+ 	dtape_semaphore_up(kernelAsyncRunnerQueueSempahore);
+ };
+ 
++// releases `count` waiters of `gate` after it has queued itself `links` times
++static void kernelAsyncSelfTestRelease(dtape_semaphore_t* gate, int count, int links) {
++	if (links > 0) {
++		DarlingServer::Thread::kernelAsync([=]() {
++			kernelAsyncSelfTestRelease(gate, count, links - 1);
++		});
++		return;
++	}
++	for (int i = 0; i < count; ++i) {
++		dtape_semaphore_up(gate);
++	}
++};
++
+ void DarlingServer::Thread::resumeSelfTest() {
+ 	// Bursts of kernelAsync() lambdas: every enqueue wakes a runner through Thread::resume(), many while that
+ 	// runner is still running. A lost wakeup leaves lambdas unexecuted, which shows up as a timeout here.
+ 	const int rounds = 200, perRound = 64;
+ 	const int timeoutSec = 20;
+ 	std::atomic<int> done{0};
++	// kernel threads are numbered as they are made; the highest number which ran a function
++	std::atomic<uint64_t> newest{DTAPE_KERNEL_THREAD_ID_THRESHOLD};
+ 	for (int r = 0; r < rounds; ++r) {
+ 		done = 0;
+ 		for (int i = 0; i < perRound; ++i) {
+-			kernelAsync([&done]() { ++done; });
++			kernelAsync([&done, &newest]() {
++				const uint64_t id = static_cast<uint64_t>(currentThread()->nsid());
++				for (uint64_t seen = newest.load(); id > seen && !newest.compare_exchange_weak(seen, id);) {
++				}
++				++done;
++			});
+ 		}
+ 		for (int waited = 0; done.load() < perRound; waited += 1) {
+ 			if (waited > timeoutSec * 1000) {
+@@ -1423,6 +1429,73 @@
+ 			usleep(1000);
+ 		}
+ 	}
++
++	// bursts start no more kernel threads than they have functions, rather than more with every burst
++	const uint64_t made = newest.load() - DTAPE_KERNEL_THREAD_ID_THRESHOLD;
++	if (made > static_cast<uint64_t>(4 * perRound)) {
++		fprintf(stderr, "RESUME-SELFTEST FAIL: %lu kernel threads for bursts of %d functions\n", made, perRound);
++		_exit(1);
++	}
++
++	// Functions which block, and after them the one which releases them. They are queued from a runner, so with a single
++	// worker thread no runner takes any of them before all are queued, and there have to be idle runners at that moment.
++	// A function which waits for one it queued itself leaves at least two behind.
++	auto warmup = dtape_semaphore_create(Process::kernelProcess()->_dtapeTask, 0);
++	auto gate = dtape_semaphore_create(Process::kernelProcess()->_dtapeTask, 0);
++	done = 0;
++	kernelAsync([&done, warmup]() {
++		kernelAsync([warmup]() {
++			dtape_semaphore_up(warmup);
++		});
++		while (!dtape_semaphore_down_simple(warmup)) {
++		}
++		++done;
++	});
++	size_t idle = 0;
++	for (int waited = 0; done.load() < 1 || idle < 2; waited += 1) {
++		if (waited > timeoutSec * 1000) {
++			fprintf(stderr, "RESUME-SELFTEST FAIL: %zu runners idle after %ds, two were expected\n", idle, timeoutSec);
++			_exit(1);
++		}
++		usleep(1000);
++		libsimple_lock_lock(&kernelAsyncRunnerQueueLock);
++		idle = kernelAsyncRunnersAvailable;
++		libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
++	}
++
++	// one more for every idle runner, one for the runner which queues them, and one which is left waiting
++	const int blocked = static_cast<int>(idle) + 1;
++	// the one which releases them first queues itself many times over. The runner it is on takes each of these at
++	// once, so a runner started meanwhile does not get to run, and must not be started a second time
++	const int links = 1000;
++	done = 0;
++	kernelAsync([&done, gate, blocked, links]() {
++		for (int i = 0; i < blocked; ++i) {
++			kernelAsync([&done, gate]() {
++				while (!dtape_semaphore_down_simple(gate)) {
++				}
++				++done;
++			});
++		}
++		kernelAsync([gate, blocked, links]() {
++			kernelAsyncSelfTestRelease(gate, blocked, links);
++		});
++	});
++	for (int waited = 0; done.load() < blocked; waited += 1) {
++		if (waited > timeoutSec * 1000) {
++			fprintf(stderr, "RESUME-SELFTEST FAIL: %d of %d blocked functions released in %ds, the one which releases them has no runner\n", done.load(), blocked, timeoutSec);
++			_exit(1);
++		}
++		usleep(1000);
++	}
++	libsimple_lock_lock(&kernelAsyncRunnerQueueLock);
++	const size_t runners = kernelAsyncRunners.size();
++	libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
++	if (runners > static_cast<size_t>(4 * perRound)) {
++		fprintf(stderr, "RESUME-SELFTEST FAIL: %zu runners after %d calls queued one by another\n", runners, links);
++		_exit(1);
++	}
++
+ 	fprintf(stderr, "RESUME-SELFTEST PASS: %d rounds x %d lambdas, early=%lu absorbed=%lu\n", rounds, perRound, dsdiag_resume_early_not_suspended.load(), dsdiag_suspend_absorbed_wakeup.load());
+ 	_exit(0);
+ };
