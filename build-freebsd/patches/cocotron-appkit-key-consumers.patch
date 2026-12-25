@@ -1,0 +1,229 @@
+diff --git a/AppKit/NSButton.m b/AppKit/NSButton.m
+index cd79e72..4d2c68d 100644
+--- a/AppKit/NSButton.m
++++ b/AppKit/NSButton.m
+@@ -225,7 +225,6 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ }
+ 
+ - (BOOL) performKeyEquivalent: (NSEvent *) event {
+-    NSString *characters = [event charactersIgnoringModifiers];
+     unsigned modifiers = [event modifierFlags];
+ 
+     if (![self isEnabled])
+@@ -236,7 +235,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+          (NSCommandKeyMask | NSAlternateKeyMask))) {
+         NSString *key = [self keyEquivalent];
+ 
+-        if ([key isEqualToString: characters]) {
++        if ([event _matchesKeyEquivalent: key]) {
+             [self performClick: nil];
+             return YES;
+         }
+diff --git a/AppKit/NSEvent.subproj/NSEvent.m b/AppKit/NSEvent.subproj/NSEvent.m
+index 4a9fc13..60a84bd 100644
+--- a/AppKit/NSEvent.subproj/NSEvent.m
++++ b/AppKit/NSEvent.subproj/NSEvent.m
+@@ -81,6 +81,23 @@ static NSMutableArray *eventMonitors = nil;
+ }
+ /* END_KEY_REPEAT_SETTINGS */
+ 
++/* START_KEY_EQUIVALENT */
++/* Key equivalents are written with Backspace, Return and Tab; the keys type NSDeleteCharacter, the keypad's Enter
++ * NSEnterCharacter and Shift+Tab NSBackTabCharacter, and macOS matches each to its equivalent. */
++- (BOOL) _matchesKeyEquivalent: (NSString *) key {
++    NSString *characters = [self charactersIgnoringModifiers];
++    // no equivalent names no key, not even one which types nothing
++    if ([key length] == 0)
++        return NO;
++    if ([key isEqualToString: characters])
++        return YES;
++    if ([key length] != 1 || [characters length] != 1)
++        return NO;
++    unichar written = [key characterAtIndex: 0], typed = [characters characterAtIndex: 0];
++    return (written == 0x08 && typed == 0x7F) || (written == '\r' && typed == 0x03) || (written == '\t' && typed == 0x19);
++}
++/* END_KEY_EQUIVALENT */
++
+ - (instancetype) initWithType: (NSEventType) type
+                      location: (NSPoint) location
+                 modifierFlags: (NSEventModifierFlags) modifierFlags
+diff --git a/AppKit/NSKeyboardBinding/NSKeyboardBindingManager.m b/AppKit/NSKeyboardBinding/NSKeyboardBindingManager.m
+index d0fca92..279f759 100644
+--- a/AppKit/NSKeyboardBinding/NSKeyboardBindingManager.m
++++ b/AppKit/NSKeyboardBinding/NSKeyboardBindingManager.m
+@@ -172,8 +172,9 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ {
+     int i, count = [_keyBindings count];
+ 
+-    flags &= ~NSNumericPadKeyMask;
+-    flags &= ~NSAlphaShiftKeyMask;
++    /* START_BINDING_MODIFIERS */
++    // only these choose a binding: not the lock, not what the key is (function, keypad), not which side is down
++    flags &= NSShiftKeyMask | NSControlKeyMask | NSAlternateKeyMask | NSCommandKeyMask;
+ 
+     for (i = 0; i < count; ++i) {
+         NSKeyboardBinding *keyBinding = [_keyBindings objectAtIndex: i];
+@@ -182,6 +183,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+             (flags == ([keyBinding modifierMask] & ~NSNumericPadKeyMask)))
+             return keyBinding;
+     }
++    /* END_BINDING_MODIFIERS */
+ 
+     return [_nextKeyBindingManager keyBindingWithString: string
+                                           modifierFlags: flags];
+diff --git a/AppKit/NSKeyboardBinding/StandardKeyBindings.keybindings b/AppKit/NSKeyboardBinding/StandardKeyBindings.keybindings
+index 55d88c7..109ec8e 100644
+--- a/AppKit/NSKeyboardBinding/StandardKeyBindings.keybindings
++++ b/AppKit/NSKeyboardBinding/StandardKeyBindings.keybindings
+@@ -12,11 +12,14 @@
+ 	"command,0x0061" = "selectAll:";				/* command-a */
+ 
+ 	"0x0008" = "deleteBackward:";			/* (backspace? heh) */
++	"0x007F" = "deleteBackward:";			/* Backspace: NSDeleteCharacter */
+ 	"0x001B" = "cancel:";				/* Escape */
+ 	"0x0009" = "insertTab:";
+ 	"shift,0x0009" = "insertBacktab:";
++	"shift,0x0019" = "insertBacktab:";		/* NSBackTabCharacter */
+ 	"0x000A" = "insertNewline:";
+ 	"0x000D" = "insertNewline:";
++	"0x0003" = "insertNewline:";		/* NSEnterCharacter */
+ 
+ 	"keypad,0xF700" = "moveUp:";			/* NSUpArrowFunctionKey */
+ 	"keypad,0xF701" = "moveDown:";			/* NSDownArrowFunctionKey */
+@@ -42,7 +45,9 @@
+ 	"keypad,0xF728" = "deleteForward:";			/* NSDeleteFunctionKey */
+ 	"command,keypad,0xF728" = "deleteWordForward:";
+ 	"alt,0x0008" = "deleteWordBackward:";			/* command + 0x0008 produces 0x007F */
++	"alt,0x007F" = "deleteWordBackward:";
+ 	"alt,shift,0x0008" = "deleteToBeginningOfLine:";
++	"alt,shift,0x007F" = "deleteToBeginningOfLine:";
+ 	"alt,keypad,0xF728" = "deleteToEndOfLine:";
+ 	"command,0x0004" = "deleteToBeginningOfParagraph:";	/* control-d */
+ 	"command,shift,keypad,0xF728" = "deleteToEndOfParagraph:";
+@@ -66,20 +71,11 @@
+ 	"command,shift,keypad,0xF729" = "moveToBeginningOfDocumentAndModifySelection:";
+ 	"command,shift,keypad,0xF72B" = "moveToEndOfDocumentAndModifySelection:";
+ 
+-	/* hmm. command + { - } produces no codes? these are menu keyEquivs anyway,just bound for testing */
+-	"alt,shift,0x007b" = "alignLeft:";			/* { */
+-	"alt,0x002d" = "alignCenter:";				/* - */
+-	"alt,shift,0x007d" = "alignRight:";			/* } */
+-
+-	"alt,0x0075" = "underline:";				/* u */
++	/* No binding takes Option with a printable character: as on macOS, that types the layout's character. */
+ 
+ 	/* kill buffer! */
+ 	"command,0x0019" = "yank:";				/* control-y */
+ 
+-	/* transposition */
+-	"alt,0x0071" = "transpose:";				/* q */
+-	"alt,0x0077" = "transposeWords:";			/* w */
+-
+ 	/* completion */
+ 	"0xF704" = "complete:";					/* F1 */
+ }
+diff --git a/AppKit/NSMenu.subproj/NSMenu.m b/AppKit/NSMenu.subproj/NSMenu.m
+index e80e49d..fc961a2 100644
+--- a/AppKit/NSMenu.subproj/NSMenu.m
++++ b/AppKit/NSMenu.subproj/NSMenu.m
+@@ -441,7 +441,6 @@ BOOL itemIsEnabled(NSMenuItem *item) {
+ 
+ - (BOOL) performKeyEquivalent: (NSEvent *) event {
+     NSInteger i, count = [_itemArray count];
+-    NSString *characters = [event charactersIgnoringModifiers];
+     unsigned modifiers = [event modifierFlags];
+ 
+     if (_autoenablesItems)
+@@ -456,7 +455,7 @@ BOOL itemIsEnabled(NSMenuItem *item) {
+         if ((modifiers & (NSCommandKeyMask | NSAlternateKeyMask)) ==
+             itemModifiers) {
+ 
+-            if ([key isEqualToString: characters]) {
++            if ([event _matchesKeyEquivalent: key]) {
+                 /* This *must* accurately reflect menu validation when ignoring
+                    or processing key equivalents. Relying on update to keep
+                    isEnabled in the proper state is unfortunately too tenuous.
+diff --git a/AppKit/NSMenu.subproj/NSMenuView.m b/AppKit/NSMenu.subproj/NSMenuView.m
+index d2dedd1..a84591c 100644
+--- a/AppKit/NSMenu.subproj/NSMenuView.m
++++ b/AppKit/NSMenu.subproj/NSMenuView.m
+@@ -325,6 +325,7 @@ const NSTimeInterval kMouseMovementThreshold = .001f;
+                 keyboardNavigationAction = kNSMenuKeyboardNavigationRight;
+                 break;
+ 
++            case 0x03: // the keypad's Enter, NSEnterCharacter
+             case '\r': // Return = select the current item and exit the loop
+                 MENUDEBUG(@"Selecting current item and exit");
+                 state = STATE_EXIT;
+diff --git a/AppKit/NSResponder.m b/AppKit/NSResponder.m
+index daede4e..953d437 100644
+--- a/AppKit/NSResponder.m
++++ b/AppKit/NSResponder.m
+@@ -32,6 +32,23 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ static char responderMenuKey;
+ static char responderTouchBarKey;
+ 
++/* START_TYPED_CHARACTERS */
++/* What of a key's characters goes into a text when no binding took the key: function keys, Delete and backtab type
++ * nothing, other control characters a space. Edits buffer in place and returns the new length. */
++static NSUInteger _typedCharacters(unichar *buffer, NSUInteger length) {
++    NSUInteger typed = 0;
++
++    for (NSUInteger i = 0; i < length; i++) {
++        unichar c = buffer[i];
++
++        if ((c >= NSUpArrowFunctionKey && c <= NSModeSwitchFunctionKey) || c == 0x7F || c == 0x19)
++            continue;
++        buffer[typed++] = c < ' ' ? ' ' : c;
++    }
++    return typed;
++}
++/* END_TYPED_CHARACTERS */
++
+ @implementation NSResponder
+ 
+ - (void) encodeWithCoder: (NSCoder *) coder {
+@@ -139,25 +156,13 @@ static char responderTouchBarKey;
+             if ([string length] >
+                 0) { // FIX THIS IN APPKIT shouldnt get 0 length
+ 
+-                unsigned j, length = [string length];
++                NSUInteger length = [string length];
+                 unichar buffer[length];
+ 
+                 [string getCharacters: buffer];
+-                for (j = 0; j < length; j++) {
+-                    unichar check = buffer[j];
+-
+-                    // Filter non char codes - Apple functions keys and ctrl
+-                    // chars
+-                    if (check >= NSUpArrowFunctionKey &&
+-                        check <= NSModeSwitchFunctionKey)
+-                        check = ' ';
+-                    else if (check < ' ')
+-                        check = ' ';
+-
+-                    buffer[j] = check;
+-                }
+-                string = [NSString stringWithCharacters: buffer length: length];
+-                [self insertText: string];
++                length = _typedCharacters(buffer, length);
++                if (length > 0)
++                    [self insertText: [NSString stringWithCharacters: buffer length: length]];
+             }
+         }
+     }
+diff --git a/AppKit/include/AppKit/NSEvent.h b/AppKit/include/AppKit/NSEvent.h
+index 04fe640..c373a29 100644
+--- a/AppKit/include/AppKit/NSEvent.h
++++ b/AppKit/include/AppKit/NSEvent.h
+@@ -218,6 +218,9 @@ enum { NSApplicationActivated = 0, NSApplicationDeactivated = 1 };
+ + (NSTimeInterval) keyRepeatDelay;
+ + (NSTimeInterval) keyRepeatInterval;
+ 
++/* whether a key equivalent of a menu item or a button names the key of this event */
++- (BOOL) _matchesKeyEquivalent: (NSString *) key;
++
+ - (instancetype) initWithType: (NSEventType) type
+                      location: (NSPoint) location
+                 modifierFlags: (NSEventModifierFlags) modifierFlags

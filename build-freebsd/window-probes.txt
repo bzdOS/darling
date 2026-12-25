@@ -16,3 +16,4 @@ own-window-activation-probe 120
 window-coordinates-probe 120
 window-compositor-size-probe 120
 wayland-connection-lost-probe 120
+function-keys-probe 120

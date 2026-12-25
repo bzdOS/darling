@@ -1085,6 +1085,12 @@ cocotron cocotron-font-fallback.patch
 # cocotron-appkit-keysym-table.patch: AppKit builds the keysym table, which gives the characters of macOS.
 # Checked by function-keys-probe.
 cocotron cocotron-appkit-keysym-table.patch
+# cocotron-wayland-function-keys.patch: function and modifier keys and the repeat settings as on macOS. Applies
+# after cocotron-appkit-keysym-table.patch. Checked by function-keys-probe and key-repeat-probe.
+cocotron cocotron-wayland-function-keys.patch
+# cocotron-appkit-key-consumers.patch: menus, buttons, key bindings and text take the characters of macOS. Applies
+# after cocotron-wayland-function-keys.patch. Checked by function-keys-probe.
+cocotron cocotron-appkit-key-consumers.patch
 # libinfo-resolver-per-call-state.patch: each name lookup has its own resolver state and asks a configured server over
 # UDP with a time limit; errors, the reverse lookup, the search domains and AI_ADDRCONFIG work; the hosts file answers
 # before the server, its names without case; a silent AAAA query does not hold IPv4 back. Checked by

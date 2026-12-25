@@ -123,6 +123,7 @@ static int count;
 #define LEFT_UP 2
 #define KEY_DOWN 10
 #define KEY_UP 11
+#define FLAGS_CHANGED 12
 #define SCROLL 22
 
 static void copy_string(id string, unsigned long *length, unsigned short *units)
@@ -138,7 +139,7 @@ static void record(id event)
 	int of_keyboard = type == KEY_DOWN || type == KEY_UP;
 	int of_pointer = (type >= LEFT_DOWN && type <= 7) || type == SCROLL;
 
-	if ((of_keyboard || of_pointer) && count < 2048) {
+	if ((of_keyboard || of_pointer || type == FLAGS_CHANGED) && count < 2048) {
 		struct seen *s = &events[count++];
 		memset(s, 0, sizeof *s);
 		s->type = type;
@@ -285,8 +286,11 @@ int main(void)
 	key(KEY_LEFTSHIFT, 0);
 	modifiers(0);
 	pump(0.2);
-	first = down_after(from);
-	check("a-modifier-does-not-repeat", first >= 0 && !events[first].repeat && downs_after(from) == 1, from);
+	int changes = 0;
+	for (int i = from; i < count; i++)
+		changes += events[i].type == FLAGS_CHANGED;
+	/* its press and its release change the flags, and it types no key */
+	check("a-modifier-does-not-repeat", changes == 2 && downs_after(from) == 0, from);
 
 	/* a modifier pressed while another key repeats */
 	from = count;

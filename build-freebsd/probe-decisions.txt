@@ -58,3 +58,4 @@ s2c-late-reply-probe manual declares PROBE-ENV and PROBE-EVIDENCE, which a list 
 s2c-nested-interrupt-probe manual declares PROBE-ENV and PROBE-EVIDENCE, which a list row refuses
 
 spawn-special-port-probe duplicate spawn-port-actions-probe
+function-keys-probe script window-draw-probe.sh
