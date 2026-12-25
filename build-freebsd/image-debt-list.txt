@@ -97,7 +97,6 @@ usr/lib/libxslt.1.dylib base
 usr/lib/native/libfuse.dylib base
 usr/lib/libbsm.0.dylib cmake
 usr/lib/libbz2.1.0.dylib cmake
-usr/lib/libresolv.9.dylib cmake
 usr/lib/system/libcache.dylib cmake
 usr/lib/system/libcommonCrypto.dylib cmake
 usr/lib/system/libdispatch.dylib cmake
