@@ -28,6 +28,7 @@ extern char **environ;
 typedef void *id;
 typedef void *SEL;
 typedef struct { double x, y, w, h; } Rect;
+typedef struct { double w, h; } Size;
 
 static void *msg;
 static id (*getClass)(const char *);
@@ -583,6 +584,191 @@ static void another_client(void)
 	end_of(peer, 5);
 }
 
+/* ---- an image copied and pasted, including by a bare Wayland client ---- */
+
+/* A 2x2 PNG with four different colours: red, green, blue and yellow. */
+static const unsigned char picture_png[] = {
+	0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+	0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02,
+	0x08, 0x06, 0x00, 0x00, 0x00, 0x72, 0xb6, 0x0d, 0x24, 0x00, 0x00, 0x00,
+	0x14, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0,
+	0x1f, 0x0c, 0x81, 0x34, 0x10, 0x30, 0xfc, 0x07, 0x00, 0x47, 0xca, 0x08,
+	0xf8, 0x8b, 0x4e, 0x43, 0x85, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+	0x44, 0xae, 0x42, 0x60, 0x82,
+};
+
+static double component(id color, const char *name)
+{
+	return SEND(double)(color, S(name));
+}
+
+static int same_color(id a, id b)
+{
+	const char *parts[] = { "redComponent", "greenComponent", "blueComponent", "alphaComponent" };
+	if (!a || !b)
+		return 0;
+	for (size_t i = 0; i < sizeof parts / sizeof parts[0]; i++) {
+		double d = component(a, parts[i]) - component(b, parts[i]);
+		if ((d < 0 ? -d : d) > 0.02)
+			return 0;
+	}
+	return 1;
+}
+
+static id color_rgb(double r, double g, double b)
+{
+	return SEND(id, double, double, double, double)(C("NSColor"),
+	    S("colorWithDeviceRed:green:blue:alpha:"), r, g, b, 1.0);
+}
+
+static int same_picture(id image)
+{
+	Size size = SEND(Size)(image, S("size"));
+	id reps = SEND(id)(image, S("representations"));
+	if (size.w != 2 || size.h != 2 || SEND(unsigned long)(reps, S("count")) != 1)
+		return 0;
+	id rep = SEND(id, unsigned long)(reps, S("objectAtIndex:"), 0);
+	const int xs[] = { 0, 1, 0, 1 }, ys[] = { 0, 0, 1, 1 };
+	const double rgb[4][3] = { {1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {1, 1, 0} };
+	for (size_t i = 0; i < 4; i++) {
+		id got = SEND(id, long, long)(rep, S("colorAtX:y:"), xs[i], ys[i]);
+		id want = color_rgb(rgb[i][0], rgb[i][1], rgb[i][2]);
+		if (!same_color(got, want))
+			return 0;
+	}
+	return 1;
+}
+
+/* START_PROBE_TRANSLUCENT_IMAGES */
+/* the colour of a picture's first pixel */
+static id first_pixel(id rep)
+{
+	return rep ? SEND(id, long, long)(rep, S("colorAtX:y:"), 0, 0) : 0;
+}
+
+/* writes the image, leaves only its PNG on the board and reads that back */
+static id first_pixel_of_the_copy(id image)
+{
+	id png_type = str("public.png");
+	clear();
+	SEND(signed char, id)(board, S("writeObjects:"), pair(image, 0));
+	id png = SEND(id, id)(board, S("dataForType:"), png_type);
+	if (!png)
+		return 0;
+	clear();
+	SEND(signed char, id, id)(board, S("setData:forType:"), png, png_type);
+	id copy = SEND(id, id)(SEND(id)(C("NSImage"), S("alloc")), S("initWithPasteboard:"), board);
+	id reps = copy ? SEND(id)(copy, S("representations")) : 0;
+	return reps && SEND(unsigned long)(reps, S("count")) == 1
+	    ? first_pixel(SEND(id, unsigned long)(reps, S("objectAtIndex:"), 0)) : 0;
+}
+
+static id image_of(id rep)
+{
+	Size size = { 2, 2 };
+	id image = SEND(id, Size)(SEND(id)(C("NSImage"), S("alloc")), S("initWithSize:"), size);
+	if (rep)
+		SEND(void, id)(image, S("addRepresentation:"), rep);
+	return image;
+}
+
+/* half transparent orange, drawn by AppKit or given as the blue-first premultiplied bytes of a CGImage */
+static void translucent_image_checks(void)
+{
+	void *appkit = dlopen(FW "AppKit.framework/Versions/C/AppKit", RTLD_NOW);
+	void *cg = dlopen(FW "CoreGraphics.framework/Versions/A/CoreGraphics", RTLD_NOW);
+	if (!appkit || !cg)
+		die("cannot load the frameworks");
+	void (*fill)(Rect) = need(appkit, "NSRectFill");
+	id space_name = *(id *)need(appkit, "NSDeviceRGBColorSpace");
+	id (*provider_of)(void *, const void *, size_t, void *) = need(cg, "CGDataProviderCreateWithData");
+	id (*image_of_bytes)(size_t, size_t, size_t, size_t, size_t, id, uint32_t, id, const void *, int, int) =
+	    need(cg, "CGImageCreate");
+	id (*device_rgb)(void) = need(cg, "CGColorSpaceCreateDeviceRGB");
+	id orange = SEND(id, double, double, double, double)(C("NSColor"),
+	    S("colorWithDeviceRed:green:blue:alpha:"), 1.0, 0.5, 0.0, 0.5);
+
+	id drawn = SEND(id, void *, int, int, int, int, signed char, signed char, id, int, int)(
+	    SEND(id)(C("NSBitmapImageRep"), S("alloc")),
+	    S("initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:"
+	      "colorSpaceName:bytesPerRow:bitsPerPixel:"), 0, 2, 2, 8, 4, 1, 0, space_name, 0, 32);
+	id before = SEND(id)(C("NSGraphicsContext"), S("currentContext"));
+	SEND(void, id)(C("NSGraphicsContext"), S("setCurrentContext:"),
+	    SEND(id, id)(C("NSGraphicsContext"), S("graphicsContextWithBitmapImageRep:"), drawn));
+	SEND(void)(orange, S("set"));
+	Rect all = { 0, 0, 2, 2 };
+	fill(all);
+	SEND(void, id)(C("NSGraphicsContext"), S("setCurrentContext:"), before);
+	check("a-drawn-translucent-pixel-survives-a-copy", same_color(first_pixel_of_the_copy(image_of(drawn)), orange));
+
+	/* blue, green, red, alpha, the colours multiplied by the alpha: the layout a browser hands over */
+	static const unsigned char bgra[16] = {
+		0, 64, 128, 128, 0, 64, 128, 128, 0, 64, 128, 128, 0, 64, 128, 128,
+	};
+	/* 2: premultiplied alpha first; 0x2000: 32-bit little endian */
+	id image = image_of_bytes(2, 2, 8, 32, 8, device_rgb(), 2 | 0x2000,
+	    provider_of(0, bgra, sizeof bgra, 0), 0, 0, 0);
+	id blue_first = SEND(id, id)(SEND(id)(C("NSBitmapImageRep"), S("alloc")), S("initWithCGImage:"), image);
+	check("the-colour-of-a-blue-first-image-is-straight", same_color(first_pixel(blue_first), orange));
+	check("a-blue-first-image-survives-a-copy",
+	    same_color(first_pixel_of_the_copy(image_of(blue_first)), orange));
+
+	id types = SEND(id, id)(image_of(0), S("writableTypesForPasteboard:"), board);
+	check("an-image-without-a-representation-offers-no-type", SEND(unsigned long)(types, S("count")) == 0);
+}
+/* END_PROBE_TRANSLUCENT_IMAGES */
+
+static void image_checks(void)
+{
+	id png_data = SEND(id, const void *, unsigned long)(C("NSData"),
+	    S("dataWithBytes:length:"), picture_png, sizeof picture_png);
+	id image = SEND(id, id)(SEND(id)(C("NSImage"), S("alloc")),
+	    S("initWithData:"), png_data);
+	check("an-image-is-made-from-png-bytes", image != 0 && same_picture(image));
+	if (!image)
+		return;
+
+	id png_type = str("public.png"), tiff_type = str("public.tiff");
+	clear();
+	int written = SEND(signed char, id)(board, S("writeObjects:"), pair(image, 0));
+	check("writeObjects-offers-png-and-tiff",
+	    written && has_type(png_type) && has_type(tiff_type));
+	if (!written)
+		return;
+
+	id from_pb = SEND(id, id)(SEND(id)(C("NSImage"), S("alloc")),
+	    S("initWithPasteboard:"), board);
+	check("initWithPasteboard-reads-the-image", from_pb != 0 && same_picture(from_pb));
+	id objects = SEND(id, id, id)(board, S("readObjectsForClasses:options:"),
+	    pair(C("NSImage"), 0), 0);
+	check("readObjectsForClasses-gives-the-image",
+	    SEND(unsigned long)(objects, S("count")) == 1 &&
+	    same_picture(SEND(id, unsigned long)(objects, S("objectAtIndex:"), 0)));
+
+	/* only PNG on the board, no TIFF at all */
+	id only_png = SEND(id, id)(board, S("dataForType:"), png_type);
+	clear();
+	SEND(signed char, id, id)(board, S("setData:forType:"), only_png, png_type);
+	id from_png = SEND(id, id)(SEND(id)(C("NSImage"), S("alloc")),
+	    S("initWithPasteboard:"), board);
+	check("only-png-on-the-board-is-read",
+	    !has_type(tiff_type) && from_png != 0 && same_picture(from_png));
+
+	clear();
+	set_string(str("no image here"), text_type);
+	check("text-only-is-not-an-image",
+	    !SEND(signed char, id)(C("NSImage"), S("canInitWithPasteboard:"), board) &&
+	    SEND(id, id)(SEND(id)(C("NSImage"), S("alloc")), S("initWithPasteboard:"), board) == 0);
+
+	clear();
+	SEND(signed char, id)(board, S("writeObjects:"), pair(image, 0));
+	pump(0.5);
+	const char *types = peer_says("types", 0);
+	check("another-client-is-offered-image/png", strstr(types, "image/png\n") != 0);
+	const char *got = peer_says("paste", "image/png");
+	check("another-client-gets-the-png-signature", !memcmp(got, picture_png, 8));
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 2 && !strcmp(argv[1], "peer"))
@@ -664,6 +850,8 @@ int main(int argc, char **argv)
 	clear();
 	check("an-owner-hears-that-it-lost-the-board", lost == 1);
 
+	image_checks();
+	translucent_image_checks();
 	two_programs();
 	another_client();
 

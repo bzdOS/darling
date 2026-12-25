@@ -1,0 +1,199 @@
+--- a/AppKit/NSBitmapImageRep.m
++++ b/AppKit/NSBitmapImageRep.m
+@@ -116,9 +116,15 @@
+     return nil;
+ }
+ 
++/* START_BITMAP_PASTEBOARD_TYPES */
++// PNG first, as in the pasteboard type declarations: both formats are lossless, and PNG
++// is what browsers and other Wayland clients put on the board. Both names of TIFF are
++// accepted, the UTI and the older one (which NSPasteboardTypeTIFF may name here).
+ + (NSArray *) imageUnfilteredPasteboardTypes {
+-    return [NSArray arrayWithObjects: NSTIFFPboardType, nil];
++    return [NSArray arrayWithObjects: NSPasteboardTypePNG, @"public.tiff",
++                                     NSPasteboardTypeTIFF, NSTIFFPboardType, nil];
+ }
++/* END_BITMAP_PASTEBOARD_TYPES */
+ 
+ + (BOOL) canInitWithData: (NSData *) data {
+     CGImageSourceRef imageSource =
+@@ -562,10 +568,39 @@
+     }
+ }
+ 
++/* START_BITMAP_COLOR_AT */
++// Eight-bit interleaved bitmaps, including the ones made from decoded CGImage data.
+ - (NSColor *) colorAtX: (NSInteger) x y: (NSInteger) y {
+-    NSUnimplementedMethod();
+-    return nil;
++    if (x < 0 || x >= [self pixelsWide] || y < 0 || y >= [self pixelsHigh])
++        return nil;
++    [self createBitmapIfNeeded];
++    if (_isPlanar || _bitsPerPixel / _samplesPerPixel != 8 || _samplesPerPixel < 3)
++        return nil;
++
++    unsigned char *bits = _bitmapPlanes[0] + _bytesPerRow * y + (x * _bitsPerPixel) / 8;
++    CGFloat r, g, b, a = 1.0;
++    // the planes of a CGImage rep are red first and alpha last: -createBitmapIfNeeded reorders its data
++    if (_cgImage == NULL && (_bitmapFormat & NSAlphaFirstBitmapFormat)) {
++        a = bits[0] / 255.0;
++        r = bits[1] / 255.0;
++        g = bits[2] / 255.0;
++        b = bits[3] / 255.0;
++    } else {
++        r = bits[0] / 255.0;
++        g = bits[1] / 255.0;
++        b = bits[2] / 255.0;
++        if (_hasAlpha && _samplesPerPixel >= 4)
++            a = bits[3] / 255.0;
++    }
++    // the components of a colour are not premultiplied
++    if (!(_bitmapFormat & NSAlphaNonpremultipliedBitmapFormat) && a > 0 && a < 1) {
++        r = MIN(1.0, r / a);
++        g = MIN(1.0, g / a);
++        b = MIN(1.0, b / a);
++    }
++    return [NSColor colorWithDeviceRed: r green: g blue: b alpha: a];
+ }
++/* END_BITMAP_COLOR_AT */
+ 
+ - (void) setColor: (NSColor *) color atX: (NSInteger) x y: (NSInteger) y {
+     // Convert the color to a compatible format
+--- a/AppKit/NSImage.m
++++ b/AppKit/NSImage.m
+@@ -525,6 +525,12 @@
+     NSString *available =
+             [pasteboard availableTypeFromArray:
+                                 [[self class] imageUnfilteredPasteboardTypes]];
++    /* START_INIT_WITH_PASTEBOARD_NIL_TYPE */
++    if (available == nil) {
++        [self release];
++        return nil;
++    }
++    /* END_INIT_WITH_PASTEBOARD_NIL_TYPE */
+     NSData *data = [pasteboard dataForType: available];
+     if (data == nil) {
+         [self release];
+--- a/AppKit/CMakeLists.txt
++++ b/AppKit/CMakeLists.txt
+@@ -424,6 +424,7 @@
+ 	NSLevelIndicator.m
+ 	NSDraggingManager.m
+ 	NSImage.m
++	NSImagePasteboard.m
+ 
+ 	NSKeyValueBinding/NSObject+BindingSupport.m
+ 	NSKeyValueBinding/NSBinder.m
+--- /dev/null
++++ b/AppKit/NSImagePasteboard.m
+@@ -0,0 +1,110 @@
++/* START_AI_HEADER
++ * MODULE: AppKit/NSImagePasteboard.m
++ * PURPOSE: let NSImage take part in NSPasteboard's object API (readObjectsForClasses: and writeObjects:).
++ * INTENT: an image is written as both TIFF, which macOS writes, and PNG, which other Wayland clients
++ *         can read; an image with no pixel data declares no type and writes nothing.
++ * DEPENDENCIES: AppKit/NSImage.h, NSBitmapImageRep.h, NSPasteboard.h.
++ * PUBLIC_API: NSImage (NSPasteboardSupport)
++ * END_AI_HEADER */
++#import <AppKit/NSImage.h>
++#import <AppKit/NSBitmapImageRep.h>
++#import <AppKit/NSColor.h>
++#import <AppKit/NSPasteboard.h>
++
++@implementation NSImage (NSPasteboardSupport)
++
++/* START_NSIMAGE_PASTEBOARD_DATA */
++/* The PNG encoder takes a bitmap with alpha last and no byte order for blue first, but drawing into a rep leaves such
++ * a bitmap alpha first in memory. The TIFF encoder reads it as it was drawn, and the PNG encoder is right for what the
++ * TIFF decoder gives. */
++static BOOL isDrawnLayout(NSBitmapImageRep *rep)
++{
++	CGImageRef image = [rep CGImage];
++	return CGImageGetBitsPerPixel(image) == 32 && CGImageGetAlphaInfo(image) == kCGImageAlphaPremultipliedLast &&
++	       (CGImageGetBitmapInfo(image) & kCGBitmapByteOrderMask) == kCGBitmapByteOrderDefault;
++}
++
++/* A drawn bitmap goes through TIFF, and so does an image without a bitmap (a vector or cached rep), which
++ * -TIFFRepresentation knows how to draw. */
++- (NSData *) _pasteboardPNGData
++{
++	NSImageRep *best = [self bestRepresentationForDevice: nil];
++	NSBitmapImageRep *bitmap = [best isKindOfClass: [NSBitmapImageRep class]] ? (NSBitmapImageRep *) best : nil;
++
++	if (bitmap == nil || isDrawnLayout(bitmap)) {
++		NSData *tiff = bitmap != nil
++			? [NSBitmapImageRep TIFFRepresentationOfImageRepsInArray: [NSArray arrayWithObject: bitmap]]
++			: [self TIFFRepresentation];
++		bitmap = [tiff length] > 0 ? [NSBitmapImageRep imageRepWithData: tiff] : nil;
++	}
++	return [bitmap representationUsingType: NSPNGFileType properties: nil];
++}
++
++- (NSData *) _pasteboardDataForType: (NSPasteboardType) type
++{
++	NSData *data = nil;
++	/* without a representation there is no picture, and its TIFF would be a bare header */
++	if ([[self representations] count] == 0)
++		return nil;
++	if ([type isEqualToString: NSPasteboardTypePNG]) {
++		data = [self _pasteboardPNGData];
++	} else if ([type isEqualToString: @"public.tiff"] ||
++	           [type isEqualToString: NSPasteboardTypeTIFF] ||
++	           [type isEqualToString: NSTIFFPboardType]) {
++		data = [self TIFFRepresentation];
++	}
++	return [data length] > 0 ? data : nil;
++}
++/* END_NSIMAGE_PASTEBOARD_DATA */
++
++/* START_NSIMAGE_PASTEBOARD_READING */
+++ (NSArray<NSPasteboardType> *) readableTypesForPasteboard:
++        (NSPasteboard *) pasteboard
++{
++	return [NSImage imageUnfilteredPasteboardTypes];
++}
++
+++ (NSPasteboardReadingOptions) readingOptionsForType: (NSPasteboardType) type
++                                          pasteboard:
++                                                  (NSPasteboard *) pasteboard
++{
++	return NSPasteboardReadingAsData;
++}
++
++- (id) initWithPasteboardPropertyList: (id) plist
++                               ofType: (NSPasteboardType) type
++{
++	if (![plist isKindOfClass: [NSData class]]) {
++		[self release];
++		return nil;
++	}
++	return [self initWithData: plist];
++}
++/* END_NSIMAGE_PASTEBOARD_READING */
++
++/* START_NSIMAGE_PASTEBOARD_WRITING */
++- (NSArray<NSPasteboardType> *) writableTypesForPasteboard:
++        (NSPasteboard *) pasteboard
++{
++	NSMutableArray *types = [NSMutableArray array];
++	if ([self _pasteboardDataForType: NSPasteboardTypeTIFF] != nil)
++		[types addObject: NSPasteboardTypeTIFF];
++	if ([self _pasteboardDataForType: NSPasteboardTypePNG] != nil)
++		[types addObject: NSPasteboardTypePNG];
++	return types;
++}
++
++- (NSPasteboardWritingOptions) writingOptionsForType: (NSPasteboardType) type
++                                          pasteboard:
++                                                  (NSPasteboard *) pasteboard
++{
++	return 0;
++}
++
++- (id) pasteboardPropertyListForType: (NSPasteboardType) type
++{
++	return [self _pasteboardDataForType: type];
++}
++/* END_NSIMAGE_PASTEBOARD_WRITING */
++
++@end
