@@ -139,6 +139,7 @@ dns-probe 60 DYLD_INSERT_LIBRARIES=/usr/lib/darling-bootstrap.dylib
 guest-handler-stack-probe 90
 interrupt-jump-probe 60
 pset-members-probe 120
+portset-prepost-probe 90
 waitable-event-probe 60
 open-flags-probe 60
 csops-signature-probe 30
