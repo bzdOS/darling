@@ -1,0 +1,400 @@
+--- a/AppKit/MacWorkspace.m
++++ b/AppKit/MacWorkspace.m
+@@ -1,7 +1,149 @@
+ #import "MacWorkspace.h"
+ #import <AppKit/NSApplication.h>
++#import <AppKit/NSBitmapImageRep.h>
++#import <AppKit/NSGraphics.h>
++#import <AppKit/NSImage.h>
+ #import <AppKit/NSRaise.h>
+ #include <LaunchServices/LaunchServices.h>
++#include <dispatch/dispatch.h>
++
++// START_NSWORKSPACE_ICONS
++// Contract: every file and every type has an icon, a sheet of paper or, for what is a folder, a
++// folder. The pictures are drawn here, so they need neither a resource file nor a display.
++
++// what is asked of a UTType: AppKit does not link UniformTypeIdentifiers
++@protocol MacWorkspaceType
++- (NSString *) identifier;
++- (BOOL) conformsToType: (id) type;
++@end
++
++@protocol MacWorkspaceTypes
++- (id) typeWithIdentifier: (NSString *) identifier;
++@end
++
++static BOOL namesFolder(NSString *type) {
++    // 'fldr' is how NSFileTypeForHFSTypeCode() writes the folder type code
++    if ([type isEqualToString: @"public.folder"] ||
++        [type isEqualToString: @"public.directory"] ||
++        [type isEqualToString: @"'fldr'"])
++        return YES;
++
++    id<MacWorkspaceTypes> types = (id) NSClassFromString(@"UTType");
++    id<MacWorkspaceType> asked = [types typeWithIdentifier: type];
++
++    return [asked conformsToType: [types typeWithIdentifier: @"public.folder"]];
++}
++
++static void paint(unsigned char *pixel, int red, int green, int blue) {
++    pixel[0] = red;
++    pixel[1] = green;
++    pixel[2] = blue;
++    pixel[3] = 255;
++}
++
++static void paintFolder(unsigned char *pixel, int x, int y, int side) {
++    int left = side / 16, right = side * 15 / 16;
++    int top = side * 3 / 16, bottom = side * 13 / 16;
++    int tab = side * 7 / 16, body = side * 5 / 16;
++
++    if (x < left || x >= right || y < top || y >= bottom ||
++        (y < body && x >= tab))
++        return;
++
++    if (y < body)
++        paint(pixel, 64, 140, 207);
++    else
++        paint(pixel, 107, 178, 235);
++}
++
++static void paintDocument(unsigned char *pixel, int x, int y, int side) {
++    int left = side * 3 / 16, right = side * 13 / 16;
++    int top = side / 16, bottom = side * 15 / 16;
++    int fold = side * 3 / 16, line = side < 32 ? 1 : side / 32;
++    // position in the square of the folded corner
++    int dx = x - (right - fold), dy = y - top;
++    BOOL corner = dx >= 0 && dy < fold;
++
++    if (x < left || x >= right || y < top || y >= bottom || (corner && dx > dy))
++        return;
++
++    if (x < left + line || x >= right - line || y < top + line ||
++        y >= bottom - line ||
++        (corner && (dx < line || dy >= fold - line || dy - dx < line)))
++        paint(pixel, 128, 128, 128);
++    else if (corner)
++        paint(pixel, 208, 208, 208);
++    else
++        paint(pixel, 255, 255, 255);
++}
++
++static NSImage *genericIcon(BOOL folder) {
++    static const int sides[] = {16, 32, 64, 128, 256, 512};
++    NSImage *icon = [[[NSImage alloc] initWithSize: NSMakeSize(32, 32)]
++            autorelease];
++
++    for (size_t i = 0; i < sizeof(sides) / sizeof(sides[0]); i++) {
++        int side = sides[i];
++        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
++                initWithBitmapDataPlanes: NULL
++                              pixelsWide: side
++                              pixelsHigh: side
++                           bitsPerSample: 8
++                         samplesPerPixel: 4
++                                hasAlpha: YES
++                                isPlanar: NO
++                          colorSpaceName: NSDeviceRGBColorSpace
++                             bytesPerRow: side * 4
++                            bitsPerPixel: 32];
++        unsigned char *pixel = [rep bitmapData];
++
++        for (int y = 0; y < side; y++) {
++            for (int x = 0; x < side; x++, pixel += 4) {
++                if (folder)
++                    paintFolder(pixel, x, y, side);
++                else
++                    paintDocument(pixel, x, y, side);
++            }
++        }
++        [icon addRepresentation: rep];
++        [rep release];
++    }
++
++    return icon;
++}
++// END_NSWORKSPACE_ICONS
++
++// START_NSWORKSPACE_NO_APPLICATION
++// Contract: there is no application database here. A request to open, or to choose a default,
++// tells its completion handler so on a concurrent queue, as macOS does; it is never dropped.
++static NSError *applicationNotFound(void) {
++    return [NSError errorWithDomain: NSOSStatusErrorDomain
++                               code: kLSApplicationNotFoundErr
++                           userInfo: nil];
++}
++
++static void reportNotOpened(void (^handler)(NSRunningApplication *, NSError *)) {
++    if (handler == nil)
++        return;
++
++    NSError *error = applicationNotFound();
++    dispatch_async(
++            dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
++                handler(nil, error);
++            });
++}
++
++static void reportNotSet(void (^handler)(NSError *)) {
++    if (handler == nil)
++        return;
++
++    NSError *error = applicationNotFound();
++    dispatch_async(
++            dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
++                handler(error);
++            });
++}
++// END_NSWORKSPACE_NO_APPLICATION
+ 
+ @implementation NSWorkspace (macos)
+ 
+@@ -14,20 +156,31 @@
+ @implementation MacWorkspace
+ 
+ - (NSImage *) iconForFile: (NSString *) path {
+-    // TODO: call GetIconRefFromFileInfo()
+-    NSUnimplementedMethod();
+-    return NULL;
++    BOOL isDirectory = NO;
++
++    if (path != nil)
++        [[NSFileManager defaultManager] fileExistsAtPath: path
++                                             isDirectory: &isDirectory];
++
++    return genericIcon(isDirectory && ![self isFilePackageAtPath: path]);
+ }
+ 
+ - (NSImage *) iconForFiles: (NSArray *) array {
+-    NSUnimplementedMethod();
+-    return NULL;
++    if ([array count] == 0)
++        return nil;
++    if ([array count] == 1)
++        return [self iconForFile: [array objectAtIndex: 0]];
++
++    return genericIcon(NO);
+ }
+ 
++// the type is a filename extension, a type identifier or an HFS type code
+ - (NSImage *) iconForFileType: (NSString *) type {
+-    // TODO: call GetIconRefFromTypeInfo()
+-    NSUnimplementedMethod();
+-    return NULL;
++    return genericIcon(namesFolder(type));
++}
++
++- (NSImage *) iconForContentType: (UTType *) type {
++    return genericIcon(namesFolder([(id<MacWorkspaceType>) type identifier]));
+ }
+ 
+ - (NSString *) localizedDescriptionForType: (NSString *) type {
+@@ -100,6 +253,72 @@
+     return NO;
+ }
+ 
++- (void) openURL: (NSURL *) url
++            configuration: (NSWorkspaceOpenConfiguration *) configuration
++        completionHandler: (void (^)(NSRunningApplication *,
++                                     NSError *)) completionHandler
++{
++    reportNotOpened(completionHandler);
++}
++
++- (void) openURLs: (NSArray<NSURL *> *) urls
++        withApplicationAtURL: (NSURL *) applicationURL
++               configuration: (NSWorkspaceOpenConfiguration *) configuration
++           completionHandler: (void (^)(NSRunningApplication *,
++                                        NSError *)) completionHandler
++{
++    reportNotOpened(completionHandler);
++}
++
++- (void) openApplicationAtURL: (NSURL *) applicationURL
++                configuration: (NSWorkspaceOpenConfiguration *) configuration
++            completionHandler: (void (^)(NSRunningApplication *,
++                                         NSError *)) completionHandler
++{
++    reportNotOpened(completionHandler);
++}
++
++- (void) setDefaultApplicationAtURL: (NSURL *) applicationURL
++                  toOpenContentType: (UTType *) type
++                  completionHandler: (void (^)(NSError *)) completionHandler
++{
++    reportNotSet(completionHandler);
++}
++
++- (void) setDefaultApplicationAtURL: (NSURL *) applicationURL
++               toOpenURLsWithScheme: (NSString *) scheme
++                  completionHandler: (void (^)(NSError *)) completionHandler
++{
++    reportNotSet(completionHandler);
++}
++
++- (void) setDefaultApplicationAtURL: (NSURL *) applicationURL
++                    toOpenFileAtURL: (NSURL *) url
++                  completionHandler: (void (^)(NSError *)) completionHandler
++{
++    reportNotSet(completionHandler);
++}
++
++- (NSURL *) URLForApplicationToOpenURL: (NSURL *) url {
++    return nil;
++}
++
++- (NSURL *) URLForApplicationToOpenContentType: (UTType *) type {
++    return nil;
++}
++
++- (NSArray<NSURL *> *) URLsForApplicationsToOpenURL: (NSURL *) url {
++    return @[];
++}
++
++- (NSArray<NSURL *> *) URLsForApplicationsWithBundleIdentifier:
++        (NSString *) bundleIdentifier
++{
++    NSURL *url = [self URLForApplicationWithBundleIdentifier: bundleIdentifier];
++
++    return url != nil ? @[ url ] : @[];
++}
++
+ - (BOOL) selectFile: (NSString *) path
+         inFileViewerRootedAtPath: (NSString *) rootedAtPath
+ {
+@@ -118,6 +337,7 @@
+                           tag: (NSInteger *) tag
+ {
+     NSUnimplementedMethod();
++    return NO;
+ }
+ 
+ - (BOOL) getFileSystemInfoForPath: (NSString *) path
+@@ -194,8 +414,22 @@
+ - (void) noteUserDefaultsChanged {
+ }
+ 
++// a package is a directory which shows as one file
+ - (BOOL) isFilePackageAtPath: (NSString *) path {
+-    NSUnimplementedMethod();
++    NSArray *extensions = @[
++        @"app", @"appex", @"bundle", @"component", @"kext", @"mdimporter",
++        @"mpkg", @"pkg", @"plugin", @"prefpane", @"qlgenerator", @"rtfd",
++        @"saver", @"service", @"wdgt", @"xcodeproj", @"xcworkspace", @"xpc"
++    ];
++    BOOL isDirectory = NO;
++
++    if (path == nil ||
++        ![[NSFileManager defaultManager] fileExistsAtPath: path
++                                              isDirectory: &isDirectory] ||
++        !isDirectory)
++        return NO;
++
++    return [extensions containsObject: [[path pathExtension] lowercaseString]];
+ }
+ 
+ - (NSString *) absolutePathForAppBundleWithIdentifier: (NSString *) identifier {
+--- a/AppKit/NSWorkspace.m
++++ b/AppKit/NSWorkspace.m
+@@ -319,8 +319,48 @@
+ @end
+ 
+ @implementation NSWorkspaceOpenConfiguration
++
+ + (instancetype)configuration {
++    return [[[self alloc] init] autorelease];
++}
++
++// what a new configuration says on macOS; the rest is off
++- init {
++    if ((self = [super init])) {
++        _activates = YES;
++        _addsToRecentItems = YES;
++        _allowsRunningApplicationSubstitution = YES;
++        _promptsUserIfNeeded = YES;
++    }
+     return self;
+ }
+ 
++- (id) copyWithZone: (NSZone *) zone {
++    NSWorkspaceOpenConfiguration *copy =
++            [[[self class] allocWithZone: zone] init];
++
++    copy->_requiresUniversalLinks = _requiresUniversalLinks;
++    copy->_forPrinting = _forPrinting;
++    copy->_activates = _activates;
++    copy->_addsToRecentItems = _addsToRecentItems;
++    copy->_allowsRunningApplicationSubstitution =
++            _allowsRunningApplicationSubstitution;
++    copy->_createsNewApplicationInstance = _createsNewApplicationInstance;
++    copy->_hides = _hides;
++    copy->_hidesOthers = _hidesOthers;
++    copy->_promptsUserIfNeeded = _promptsUserIfNeeded;
++    copy->_appleEvent = [_appleEvent retain];
++    copy->_arguments = [_arguments copy];
++    copy->_environment = [_environment copy];
++    copy->_architecture = _architecture;
++    return copy;
++}
++
++- (void) dealloc {
++    [_appleEvent release];
++    [_arguments release];
++    [_environment release];
++    [super dealloc];
++}
++
+ @end
+\ No newline at end of file
+--- a/AppKit/include/AppKit/NSWorkspace.h
++++ b/AppKit/include/AppKit/NSWorkspace.h
+@@ -20,7 +20,8 @@
+ #import <AppKit/AppKitExport.h>
+ #import <Foundation/Foundation.h>
+ 
+-@class NSImage, NSView;
++@class NSImage, NSView, NSRunningApplication, NSWorkspaceOpenConfiguration,
++        UTType;
+ 
+ APPKIT_EXPORT NSString *const NSWorkspaceApplicationKey;
+ 
+@@ -138,6 +139,38 @@
+         (NSString *) bundleIdentifier;
+ - (NSString *) fullPathForApplication: (NSString *) appName;
+ 
++- (NSImage *) iconForContentType: (UTType *) type;
++
++- (void) openURL: (NSURL *) url
++            configuration: (NSWorkspaceOpenConfiguration *) configuration
++        completionHandler: (void (^)(NSRunningApplication *,
++                                     NSError *)) completionHandler;
++- (void) openURLs: (NSArray<NSURL *> *) urls
++        withApplicationAtURL: (NSURL *) applicationURL
++               configuration: (NSWorkspaceOpenConfiguration *) configuration
++           completionHandler: (void (^)(NSRunningApplication *,
++                                        NSError *)) completionHandler;
++- (void) openApplicationAtURL: (NSURL *) applicationURL
++                configuration: (NSWorkspaceOpenConfiguration *) configuration
++            completionHandler: (void (^)(NSRunningApplication *,
++                                         NSError *)) completionHandler;
++
++- (void) setDefaultApplicationAtURL: (NSURL *) applicationURL
++                  toOpenContentType: (UTType *) type
++                  completionHandler: (void (^)(NSError *)) completionHandler;
++- (void) setDefaultApplicationAtURL: (NSURL *) applicationURL
++               toOpenURLsWithScheme: (NSString *) scheme
++                  completionHandler: (void (^)(NSError *)) completionHandler;
++- (void) setDefaultApplicationAtURL: (NSURL *) applicationURL
++                    toOpenFileAtURL: (NSURL *) url
++                  completionHandler: (void (^)(NSError *)) completionHandler;
++
++- (NSURL *) URLForApplicationToOpenURL: (NSURL *) url;
++- (NSURL *) URLForApplicationToOpenContentType: (UTType *) type;
++- (NSArray<NSURL *> *) URLsForApplicationsToOpenURL: (NSURL *) url;
++- (NSArray<NSURL *> *) URLsForApplicationsWithBundleIdentifier:
++        (NSString *) bundleIdentifier;
++
+ @end
+ 
+ @interface NSWorkspace (CocotronAdditions)

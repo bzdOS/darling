@@ -166,3 +166,4 @@ uttype-probe 60
 silent-success-probe 60
 transparency-layer-probe 60
 pointer-functions-probe 60
+workspace-probe 60

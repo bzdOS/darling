@@ -1206,3 +1206,6 @@ foundation panel-freed-foundation-write.patch
 cocotron cocotron-wayland-keyboardless-activation.patch
 # foundation-pointer-array-count: NSPointerArray setCount releases the removed tail, grows the buffer and marks compaction; initWithCoder decodes exact-width counts and appends without a pre-sized nil half
 foundation foundation-pointer-array-count.patch
+# cocotron-appkit-workspace-answers.patch: NSWorkspace gives an icon for every file and type, calls the completion
+# handlers of requests it cannot serve, and makes real open configurations. Checked by workspace-probe.
+cocotron cocotron-appkit-workspace-answers.patch
