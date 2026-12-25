@@ -74,8 +74,26 @@ elif [ -f "$STAGED_IMAGE" ]; then
 	OLD_IMAGE="$STAGED_IMAGE"
 fi
 if [ -n "$OLD_IMAGE" ]; then
-	llvm-nm -gU "$OLD_IMAGE" | awk '{print $NF}' | sort -u > "$WORK/old.exports"
-	llvm-nm -gU "$WORK/$NAME" | awk '{print $NF}' | sort -u > "$WORK/new.exports"
+	if ! llvm-nm -gU "$OLD_IMAGE" > "$WORK/old.nm" 2>"$WORK/old.nm.err"; then
+		echo "build-source-framework: llvm-nm failed on $OLD_IMAGE" >&2
+		cat "$WORK/old.nm.err" >&2
+		exit 1
+	fi
+	awk '{print $NF}' "$WORK/old.nm" | sort -u > "$WORK/old.exports"
+	if [ ! -s "$WORK/old.exports" ]; then
+		echo "build-source-framework: empty export list from $OLD_IMAGE" >&2
+		exit 1
+	fi
+	if ! llvm-nm -gU "$WORK/$NAME" > "$WORK/new.nm" 2>"$WORK/new.nm.err"; then
+		echo "build-source-framework: llvm-nm failed on $WORK/$NAME" >&2
+		cat "$WORK/new.nm.err" >&2
+		exit 1
+	fi
+	awk '{print $NF}' "$WORK/new.nm" | sort -u > "$WORK/new.exports"
+	if [ ! -s "$WORK/new.exports" ]; then
+		echo "build-source-framework: empty export list from $WORK/$NAME" >&2
+		exit 1
+	fi
 	lost=$(comm -23 "$WORK/old.exports" "$WORK/new.exports")
 	if [ -n "$lost" ]; then
 		echo "lost exported names vs $OLD_IMAGE:" >&2
