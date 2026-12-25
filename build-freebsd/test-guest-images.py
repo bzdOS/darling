@@ -157,11 +157,42 @@ class GuestImages(unittest.TestCase):
         r = subprocess.run(["sh", self.src + "/build-freebsd/" + script, *args], env=env, capture_output=True, text=True)
         return r.returncode, r.stdout, r.stderr
 
+    # START_BUILDER_STAND_INS
+    # Contract: a script of this tree which a row runs, and which the test tree has not, is stood in for by one that
+    # installs every image of the rows running it. A source stand-in would be executed in its place.
+    def builder_stand_ins(self, rows):
+        made = {}
+        for images, _, command in (row.split("|", 2) for row in rows):
+            for word in re.split(r"""[\s"';&()]+""", command):
+                name = re.sub(r"^(\$\{?SRC\}?)?/", "", word)
+                if (name.endswith((".sh", ".py")) and os.path.isfile(os.path.join(os.path.dirname(HERE), name))
+                        and not os.path.exists(os.path.join(self.src, name))):
+                    made.setdefault(name, []).extend(images.split())
+        for name, images in made.items():
+            body = ("""#!/bin/sh
+set -e
+for image in %s; do
+	case $image in
+	build:*) path=$DARLING_BUILD_DIR/${image#build:} ;;
+	src:*) path=$DARLING_SRC_DIR/${image#src:} ;;
+	*) path=$DARLING_OVERLAY/$image ;;
+	esac
+	mkdir -p "$(dirname "$path")"
+	echo "stand-in build of $image" >"$path"
+done
+""" % " ".join(images))
+            if name.endswith(".py"):
+                body = "import subprocess\nsubprocess.run(['sh', '-c', %r], check=True)\n" % body
+            self.put(os.path.join(self.src, name), body, 0o755)
+    # END_BUILDER_STAND_INS
+
     def real_rows(self, prefix):
-        """The rows of guest-image-list.txt of this tree whose image starts so, with stand-ins for their sources."""
+        """The rows of guest-image-list.txt of this tree whose image starts so, with stand-ins for what they run
+        and read."""
         text = self.get(HERE + "/guest-image-list.txt").decode()
         rows = [line + "\n" for line in text.splitlines() if line.startswith(prefix)]
         self.rows(*rows)
+        self.builder_stand_ins(rows)
         for row in (line.split("|") for line in rows):
             for name in row[1].split():
                 if name.startswith("submodule:"):
@@ -464,49 +495,64 @@ class GuestImages(unittest.TestCase):
         self.assertRegex(self.run_guest("--check", rc=1), "framework=mldr installed=[0-9a-f]+ reason=md5-drift")
 
     def tree_of_all_images(self):
-        """The rows of this tree for the loader and every guest image, built. Returns the names of the guest images."""
+        """The rows of this tree for the loader and every guest image, built. Returns the names of the images of the
+        rows that name a submodule: the libraries built from the guest tree."""
         self.mldr_tree()
         self.checked_against("# rules one\n")   # the prebuilt dyld row, against the generator of this tree
         self.real_rows(("usr/", "build:"))
         self.run_guest("--rebuild")
         self.assertEqual(self.stale(), [])
         text = self.get(HERE + "/guest-image-list.txt").decode()
-        return {os.path.basename(image) for line in text.splitlines() if line.startswith("usr/")
-                for image in line.split("|")[0].split()}
+        rows = [line.split("|") for line in text.splitlines() if line.startswith("usr/")]
+        self.own_rows = [(images.split(), sources.split())
+                         for images, sources, _ in rows if "submodule:" not in sources]
+        return {os.path.basename(image) for images, sources, _ in rows if "submodule:" in sources
+                for image in images.split()}
+
+    def naming(self, path):
+        """The images of the rows of no submodule whose sources hold the file."""
+        return {os.path.basename(image) for images, sources in self.own_rows for image in images
+                if any(path == s or s.endswith("/") and path.startswith(s) for s in sources)}
+
+    def change(self, path):
+        self.put(self.src + "/" + path, "two\n")
+        return self.naming(path)
 
     def stale(self):
         out = self.run_guest("--provenance")
         return sorted(re.findall(r"PROVENANCE \w+ image=(\S+) .* state=(?!current)", out))
 
-    # An image of the list that does not follow the source is named here; a new row follows all of them.
+    # A library of the guest tree that does not follow a source is named here; a new row follows all of them. A row
+    # that names no submodule follows the files it names and nothing else.
     def test_change_of_the_loader_leaves_the_guest_images_of_this_tree_current(self):
         images = self.tree_of_all_images()
-        self.put(self.src + "/src/startup/mldr/mldr.c", "mldr two\n")
-        self.assertEqual(self.stale(), ["mldr"])
+        own = self.change("src/startup/mldr/mldr.c")
+        self.assertEqual(self.stale(), sorted(own | {"mldr"}))
         self.run_guest("--rebuild")
         # the other sources of elfcalls/ are the loader's alone, the headers there are compiled by both sides
-        self.put(self.src + "/src/startup/mldr/elfcalls/threads.c", "two\n")
-        self.assertEqual(self.stale(), ["mldr"])
+        own = self.change("src/startup/mldr/elfcalls/threads.c")
+        self.assertEqual(self.stale(), sorted(own | {"mldr"}))
         self.run_guest("--rebuild")
-        self.put(self.src + "/src/startup/mldr/elfcalls/elfcalls.h", "two\n")
-        self.assertEqual(self.stale(), sorted(images - {"dyld", "libsystem_m.dylib"} | {"mldr"}))
+        own = self.change("src/startup/mldr/elfcalls/elfcalls.h")
+        self.assertIn("libdarling_vulkan_icd.dylib", own)   # it is compiled against the header
+        self.assertEqual(self.stale(), sorted(images - {"dyld", "libsystem_m.dylib"} | own | {"mldr"}))
         self.run_guest("--rebuild")
-        self.put(self.src + "/src/external/darlingserver/include/darlingserver/shared.h", "two\n")
-        self.assertEqual(self.stale(), sorted(images - {"dyld"} | {"mldr"}))
+        own = self.change("src/external/darlingserver/include/darlingserver/shared.h")
+        self.assertEqual(self.stale(), sorted(images - {"dyld"} | own | {"mldr"}))
 
     def test_change_of_a_guest_library_of_this_tree_leaves_the_loader_current(self):
         images = self.tree_of_all_images()
-        self.put(self.src + "/src/external/Libinfo/lookup.subproj/two.c", "two\n")
+        own = self.change("src/external/Libinfo/lookup.subproj/two.c")
         self.assertEqual(self.stale(), sorted(images - {"dyld", "libsystem_kernel.dylib", "libsystem_m.dylib",
-                                                        "libsystem_platform.dylib"}))
+                                                        "libsystem_platform.dylib"} | own))
         self.run_guest("--rebuild")
         # the event queue is linked into the C library and the umbrella, the other images compile its headers:
         # rows name whole submodules, so all of them follow it, and the loader does not
-        self.put(self.src + "/src/external/libkqueue/src/linux/kqchan.c", "two\n")
-        self.assertEqual(self.stale(), sorted(images - {"dyld"}))
+        own = self.change("src/external/libkqueue/src/linux/kqchan.c")
+        self.assertEqual(self.stale(), sorted(images - {"dyld"} | own))
         self.run_guest("--rebuild")
-        self.put(self.src + "/src/startup/rtsig.c", "two\n")
-        self.assertEqual(self.stale(), sorted(images - {"dyld", "libsystem_m.dylib"}))
+        own = self.change("src/startup/rtsig.c")
+        self.assertEqual(self.stale(), sorted(images - {"dyld", "libsystem_m.dylib"} | own))
         # a guest build that starts to read the directory of the loader is refused, not left unseen
         header = self.src + "/src/startup/mldr/include/new.h"
         self.put(header, "new\n")

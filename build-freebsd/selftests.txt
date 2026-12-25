@@ -54,4 +54,5 @@ test-image-coverage.py gate 120
 test-submodule-sync.py gate 120
 throw-trace-selftest.sh guest runs an Objective-C++ program in the guest with the throw hook loaded
 tree-owner-test.sh script stage-gate.sh
+vulkan-bridge-test.sh gate 120
 wait-pid-test.sh gate 120

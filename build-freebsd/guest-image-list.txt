@@ -50,4 +50,6 @@ build:dserver/mldr-real/mldr | submodule:cctools-port submodule:xnu src/external
 # is named by its file). guest-images.sh --check builds it again when it is stale, since that takes seconds. This
 # list is one of its sources because the command is written here. The file is replaced by rename.
 build:./launch-dynamic | tests/launch-dynamic-smoke.c build-freebsd/guest-image-list.txt tool:cc src/include/darling/env_switch.h | _new=$(mktemp "$BUILD/launch-dynamic.XXXXXX") && trap 'rm -f "$_new"' EXIT && cc -o "$_new" "$SRC/tests/launch-dynamic-smoke.c" -lpthread && chmod 755 "$_new" && mv -f "$_new" "$BUILD/launch-dynamic"
+# The guest Vulkan ICD forwards Vulkan calls to this host's driver.
+usr/local/lib/darling/libdarling_vulkan_icd.dylib usr/local/share/vulkan/icd.d/darling_vulkan_icd.json | src/native/vulkan/ src/startup/mldr/elfcalls/elfcalls.h build-freebsd/build-vulkan-bridge.sh | sh build-freebsd/build-vulkan-bridge.sh
 # END_GUEST_IMAGE_LIST

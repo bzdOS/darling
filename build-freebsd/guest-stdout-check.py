@@ -42,6 +42,7 @@ SKIP = (
     "src/clt",
     "src/hosttools",
     "src/launchd",
+    "src/native/vulkan/smoke.c",
     "src/libelfloader/wrapgen",
     "src/PlistBuddy",
     "src/shellspawn",

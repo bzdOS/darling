@@ -156,6 +156,7 @@ psynch-timeout-probe 60
 audit-token-probe 30
 file-calls-true-probe 60
 cancel-points-probe 60
+vulkan-bridge-probe 60
 network-state-probe 60
 stub-class-messages-probe 60
 resolver-threads-probe 60
