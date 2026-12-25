@@ -1,0 +1,404 @@
+diff --git a/AppKit/NSMenu.subproj/NSMainMenuView.m b/AppKit/NSMenu.subproj/NSMainMenuView.m
+index 5fa5afc..faa87d5 100644
+--- a/AppKit/NSMenu.subproj/NSMainMenuView.m
++++ b/AppKit/NSMenu.subproj/NSMainMenuView.m
+@@ -24,6 +24,8 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <AppKit/NSMenuWindow.h>
+ #import <AppKit/NSSubmenuView.h>
+ 
++extern const NSNotificationName NSMenuDidChangeItemNotification;
++
+ /*
+    - implement raised border on mouse over
+    - use system menu font
+@@ -54,12 +56,18 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+     _menu = [menu retain];
+     _font = [[[self class] menuFont] retain];
+     _selectedItemIndex = NSNotFound;
++    if (_menu != nil)
++        [[NSNotificationCenter defaultCenter] addObserver: self
++                                                 selector: @selector(_menuDidChangeItem:)
++                                                     name: NSMenuDidChangeItemNotification
++                                                   object: _menu];
+     [self sizeToFit];
+ 
+     return self;
+ }
+ 
+ - (void) dealloc {
++    [[NSNotificationCenter defaultCenter] removeObserver: self];
+     // [_menu release]; NSView does this for us
+     [_font release];
+     [super dealloc];
+@@ -77,16 +85,42 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+     return _menu;
+ }
+ 
++- (void) _menuDidChangeItem: (NSNotification *) note {
++    [self setNeedsDisplay: YES];
++}
++
++/* A main-menu item may carry its label in its submenu's title instead of its
++ * own, as applications that build menus from a submenu do. */
++- (NSString *) _titleForItem: (NSMenuItem *) item {
++    NSString *title = [item title];
++
++    if ([title length] == 0)
++        title = [[item submenu] title];
++    return title != nil ? title : @"";
++}
++
+ - (void) setMenu: (NSMenu *) menu {
++    if (menu != _menu) {
++        if (_menu != nil)
++            [[NSNotificationCenter defaultCenter] removeObserver: self
++                                                            name: NSMenuDidChangeItemNotification
++                                                          object: _menu];
++        if (menu != nil)
++            [[NSNotificationCenter defaultCenter] addObserver: self
++                                                     selector: @selector(_menuDidChangeItem:)
++                                                         name: NSMenuDidChangeItemNotification
++                                                       object: menu];
++    }
+     [super setMenu: menu];
+     [self sizeToFit];
++    [self setNeedsDisplay: YES];
+ }
+ 
+ - (NSRect) titleRectForItem: (NSMenuItem *) item
+          previousBorderRect: (NSRect) previousBorderRect
+ {
+     NSRect result;
+-    NSSize titleSize = [[self graphicsStyle] menuItemTextSize: [item title]];
++    NSSize titleSize = [[self graphicsStyle] menuItemTextSize: [self _titleForItem: item]];
+ 
+     result.origin = NSMakePoint(
+             NSMaxX(previousBorderRect) + 6,
+@@ -177,24 +211,52 @@ static void drawSunkenBorder(NSRect rect) {
+     return rect;
+ }
+ 
++/* One layout pass for the strip: each item gets its border rect, and a hidden
++ * item gets NSZeroRect and takes no space. Drawing, overflow and hit testing
++ * all read these rects so what is painted is what can be clicked. */
++- (NSArray *) itemBorderRects {
++    NSArray *items = [[self menu] itemArray];
++    NSUInteger i, count = [items count];
++    NSMutableArray *rects = [NSMutableArray arrayWithCapacity: count];
++    NSRect previousBorderRect = NSZeroRect;
++
++    for (i = 0; i < count; i++) {
++        NSMenuItem *item = [items objectAtIndex: i];
++        NSRect borderRect = NSZeroRect;
++
++        if (![item isHidden]) {
++            NSRect titleRect = [self titleRectForItem: item
++                                   previousBorderRect: previousBorderRect];
++            borderRect = [self borderRectFromTitleRect: titleRect];
++            previousBorderRect = borderRect;
++        }
++        [rects addObject: [NSValue valueWithRect: borderRect]];
++    }
++
++    return rects;
++}
++
+ - (void) drawRect: (NSRect) rect {
+     NSRect bounds = [self bounds];
+     NSArray *items = [[self menu] itemArray];
++    NSArray *rects = [self itemBorderRects];
+     NSUInteger i, count = [items count];
+-    NSRect previousBorderRect = NSMakeRect(0, 0, 0, 0);
+     BOOL overflow = NO;
+-    NSPoint mouseLoc = [[NSApp currentEvent] locationInWindow];
+-
+-    mouseLoc = [self convertPoint: mouseLoc fromView: nil];
+ 
+     [[self graphicsStyle] drawMenuBarBackgroundInRect: bounds];
+ 
+     for (i = 0; i < count; i++) {
+-        NSMenuItem *item = [items objectAtIndex: i];
+-        NSString *title = [item title];
+-        NSRect titleRect = [self titleRectForItem: item
+-                               previousBorderRect: previousBorderRect];
+-        NSRect borderRect = [self borderRectFromTitleRect: titleRect];
++        NSRect borderRect = [[rects objectAtIndex: i] rectValue];
++        NSRect titleRect;
++        NSString *title;
++
++        if (NSIsEmptyRect(borderRect))
++            continue;
++        title = [self _titleForItem: [items objectAtIndex: i]];
++        titleRect.size = [[self graphicsStyle] menuItemTextSize: title];
++        titleRect.origin = NSMakePoint(
++                borderRect.origin.x + (NSWidth(borderRect) - titleRect.size.width) / 2,
++                borderRect.origin.y + (NSHeight(borderRect) - titleRect.size.height) / 2);
+ 
+         [[self graphicsStyle]
+                 drawMenuBarItemBorderInRect: borderRect
+@@ -202,18 +264,11 @@ static void drawSunkenBorder(NSRect rect) {
+                                               _selectedItemIndex) /*NSPointInRect(mouseLoc,borderRect)*/
+                                    selected: (i == _selectedItemIndex)];
+ 
+-        titleRect.origin.x = borderRect.origin.x +
+-                             (NSWidth(borderRect) - NSWidth(titleRect)) / 2;
+-        titleRect.origin.y = borderRect.origin.y +
+-                             (NSHeight(borderRect) - NSHeight(titleRect)) / 2;
+-
+         [[self graphicsStyle] drawMenuItemText: title
+                                         inRect: titleRect
+                                        enabled: YES
+                                       selected: (i == _selectedItemIndex)];
+ 
+-        previousBorderRect = borderRect;
+-
+         if (NSMaxX(borderRect) > NSMaxX(bounds)) {
+             overflow = YES;
+             break;
+@@ -244,20 +299,16 @@ static void drawSunkenBorder(NSRect rect) {
+ 
+ - (NSUInteger) overflowIndex {
+     NSRect bounds = [self bounds];
+-    NSArray *items = [[self menu] itemArray];
+-    NSUInteger i, count = [items count];
+-    NSRect previousBorderRect = NSMakeRect(0, 0, 0, 0);
++    NSArray *rects = [self itemBorderRects];
++    NSUInteger i, count = [rects count];
+ 
+     for (i = 0; i < count; i++) {
+-        NSMenuItem *item = [items objectAtIndex: i];
+-        NSRect titleRect = [self titleRectForItem: item
+-                               previousBorderRect: previousBorderRect];
+-        NSRect borderRect = [self borderRectFromTitleRect: titleRect];
++        NSRect borderRect = [[rects objectAtIndex: i] rectValue];
+ 
++        if (NSIsEmptyRect(borderRect))
++            continue;
+         if (NSMaxX(borderRect) > NSMaxX(bounds))
+             return i;
+-
+-        previousBorderRect = borderRect;
+     }
+ 
+     return NSNotFound;
+@@ -266,24 +317,20 @@ static void drawSunkenBorder(NSRect rect) {
+ - (NSUInteger) itemIndexAtPoint: (NSPoint) point {
+     NSUInteger result = NSNotFound;
+     NSRect bounds = [self bounds];
+-    NSArray *items = [[self menu] itemArray];
+-    NSUInteger i, count = [items count];
+-    NSRect previousBorderRect = NSMakeRect(0, 0, 0, 0);
++    NSArray *rects = [self itemBorderRects];
++    NSUInteger i, count = [rects count];
+     BOOL overflow = NO;
+ 
+     for (i = 0; i < count; i++) {
+-        NSMenuItem *item = [items objectAtIndex: i];
+-        NSRect titleRect = [self titleRectForItem: item
+-                               previousBorderRect: previousBorderRect];
+-        NSRect borderRect = [self borderRectFromTitleRect: titleRect];
++        NSRect borderRect = [[rects objectAtIndex: i] rectValue];
+ 
++        if (NSIsEmptyRect(borderRect))
++            continue;
+         if (NSMaxX(borderRect) > NSMaxX(bounds))
+             overflow = YES;
+ 
+         if (NSMouseInRect(point, borderRect, [self isFlipped]))
+             result = i;
+-
+-        previousBorderRect = borderRect;
+     }
+ 
+     if (overflow) {
+@@ -297,17 +344,15 @@ static void drawSunkenBorder(NSRect rect) {
+ - (NSUInteger) itemIndexAtPoint: (NSPoint) point rect: (NSRect*) rect {
+     NSUInteger result = NSNotFound;
+     NSRect bounds = [self bounds];
+-    NSArray *items = [[self menu] itemArray];
+-    NSUInteger i, count = [items count];
+-    NSRect previousBorderRect = NSMakeRect(0, 0, 0, 0);
++    NSArray *rects = [self itemBorderRects];
++    NSUInteger i, count = [rects count];
+     BOOL overflow = NO;
+ 
+     for (i = 0; i < count; i++) {
+-        NSMenuItem *item = [items objectAtIndex: i];
+-        NSRect titleRect = [self titleRectForItem: item
+-                               previousBorderRect: previousBorderRect];
+-        NSRect borderRect = [self borderRectFromTitleRect: titleRect];
++        NSRect borderRect = [[rects objectAtIndex: i] rectValue];
+ 
++        if (NSIsEmptyRect(borderRect))
++            continue;
+         if (NSMaxX(borderRect) > NSMaxX(bounds))
+             overflow = YES;
+ 
+@@ -315,8 +360,6 @@ static void drawSunkenBorder(NSRect rect) {
+             *rect = borderRect;
+             result = i;
+         }
+-
+-        previousBorderRect = borderRect;
+     }
+ 
+     if (overflow) {
+@@ -334,9 +377,8 @@ static void drawSunkenBorder(NSRect rect) {
+ {
+     NSRect branchFrame = [branch frame];
+     NSRect screenVisible = [screen visibleFrame];
+-    NSArray *items = [[self menu] itemArray];
+-    NSUInteger i, count = [items count];
+-    NSRect previousBorderRect = NSMakeRect(0, 0, 0, 0);
++    NSArray *rects = [self itemBorderRects];
++    NSUInteger count = [rects count];
+     NSRect itemRect = NSZeroRect;
+     NSPoint topLeft = NSZeroPoint;
+ 
+@@ -344,19 +386,15 @@ static void drawSunkenBorder(NSRect rect) {
+         itemRect = [self overflowRect];
+ 
+         topLeft = NSMakePoint(itemRect.origin.x, NSMaxY(itemRect));
+-    } else {
+-        for (i = 0; i < count; i++) {
+-            NSMenuItem *item = [items objectAtIndex: i];
+-            NSRect titleRect = [self titleRectForItem: item
+-                                   previousBorderRect: previousBorderRect];
+-            itemRect = [self borderRectFromTitleRect: titleRect];
++    } else if (_selectedItemIndex < count) {
++        NSUInteger i;
+ 
+-            if (i == _selectedItemIndex) {
++        for (i = _selectedItemIndex; i < count; i++) {
++            itemRect = [[rects objectAtIndex: i] rectValue];
++            if (!NSIsEmptyRect(itemRect)) {
+                 topLeft = NSMakePoint(itemRect.origin.x, NSMaxY(itemRect));
+                 break;
+             }
+-
+-            previousBorderRect = itemRect;
+         }
+     }
+ 
+diff --git a/AppKit/NSMenu.subproj/NSMenu.m b/AppKit/NSMenu.subproj/NSMenu.m
+index 359144b..cbc6471 100644
+--- a/AppKit/NSMenu.subproj/NSMenu.m
++++ b/AppKit/NSMenu.subproj/NSMenu.m
+@@ -30,6 +30,7 @@ const NSNotificationName NSMenuWillSendActionNotification = @"NSMenuWillSendActi
+ const NSNotificationName NSMenuDidSendActionNotification = @"NSMenuDidSendActionNotification";
+ const NSNotificationName NSMenuDidBeginTrackingNotification = @"NSMenuDidBeginTrackingNotification";
+ const NSNotificationName NSMenuDidEndTrackingNotification = @"NSMenuDidEndTrackingNotification";
++const NSNotificationName NSMenuDidChangeItemNotification = @"NSMenuDidChangeItemNotification";
+ NSString *const _NSFontMenuName = @"Font";
+ NSString *const _NSHelpMenuName = @"Help";
+ NSString *const _NSMainMenuName = @"Application";
+@@ -339,6 +340,7 @@ NSString *const _NSWindowsMenuName = @"Window";
+ - (void) addItem: (NSMenuItem *) item {
+     [item performSelector: @selector(_setMenu:) withObject: self];
+     [_itemArray addObject: item];
++    [self itemChanged: item];
+ }
+ 
+ - (NSMenuItem *) addItemWithTitle: (NSString *) title
+@@ -363,6 +365,7 @@ NSString *const _NSWindowsMenuName = @"Window";
+ - (void) removeItem: (NSMenuItem *) item {
+     [item performSelector: @selector(_setMenu:) withObject: nil];
+     [_itemArray removeObjectIdenticalTo: item];
++    [self itemChanged: item];
+ }
+ 
+ - (void) removeItemAtIndex: (NSInteger) index {
+@@ -372,6 +375,7 @@ NSString *const _NSWindowsMenuName = @"Window";
+ - (void) insertItem: (NSMenuItem *) item atIndex: (NSInteger) index {
+     [item performSelector: @selector(_setMenu:) withObject: self];
+     [_itemArray insertObject: item atIndex: index];
++    [self itemChanged: item];
+ }
+ 
+ - (NSMenuItem *) insertItemWithTitle: (NSString *) title
+@@ -445,6 +449,9 @@ BOOL itemIsEnabled(NSMenuItem *item) {
+ }
+ 
+ - (void) itemChanged: (NSMenuItem *) item {
++    [[NSNotificationCenter defaultCenter]
++            postNotificationName: NSMenuDidChangeItemNotification
++                          object: self];
+ }
+ 
+ - (BOOL) performKeyEquivalent: (NSEvent *) event {
+diff --git a/AppKit/NSMenu.subproj/NSMenuItem.m b/AppKit/NSMenu.subproj/NSMenuItem.m
+index fd48811..c3163fb 100644
+--- a/AppKit/NSMenu.subproj/NSMenuItem.m
++++ b/AppKit/NSMenu.subproj/NSMenuItem.m
+@@ -261,9 +261,12 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ }
+ 
+ - (void) setTitle: (NSString *) title {
++    if (title == _title || [_title isEqual: title])
++        return;
+     title = [title copy];
+     [_title release];
+     _title = title;
++    [[self menu] itemChanged: self];
+ }
+ 
+ - (void) setAttributedTitle: (NSAttributedString *) title {
+@@ -340,10 +343,13 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ }
+ 
+ - (void) setSubmenu: (NSMenu *) submenu {
++    if (submenu == _submenu)
++        return;
+     submenu = [submenu retain];
+     [_submenu release];
+     _submenu = submenu;
+     [submenu setSupermenu: _menu];
++    [[self menu] itemChanged: self];
+ }
+ 
+ - (void) setEnabled: (BOOL) flag {
+@@ -351,7 +357,12 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ }
+ 
+ - (void) setHidden: (BOOL) flag {
+-    _hidden = flag;
++    BOOL hidden = flag ? YES : NO;
++
++    if (_hidden == hidden)
++        return;
++    _hidden = hidden;
++    [[self menu] itemChanged: self];
+ }
+ 
+ + (NSDictionary *) keyNames {
+diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
+index 442b38b..ef3225c 100644
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -276,7 +276,9 @@ static BOOL _allowsAutomaticWindowTabbing;
+ /* This method is Cococtron specific and can be override by subclasses, do not
+  * change method name */
+ + (BOOL) hasMainMenuForStyleMask: (NSWindowStyleMask) styleMask {
+-    return styleMask & NSTitledWindowMask;
++    /* In full screen the menu is hidden and the content takes its place; the
++     * frame and the content rect therefore differ by no strip height. */
++    return (styleMask & NSTitledWindowMask) && !(styleMask & NSWindowStyleMaskFullScreen);
+ }
+ 
+ /* This method is Cococtron specific and can be override by subclasses, do not
+@@ -3226,6 +3228,15 @@ static BOOL _allowsAutomaticWindowTabbing;
+ #endif
+ 
+ - (void) _resizeWithOldMenuViewSize: (NSSize) oldSize {
++    /* The compositor owns the frame of a full screen window (also while the
++     * full screen configure is still in force on the way out), so the strip
++     * gives its place to the content instead of moving the frame. */
++    if ((_styleMask & NSWindowStyleMaskFullScreen) || [_platformWindow isFrameImposed]) {
++        [_backgroundView resizeSubviewsWithOldSize: [_backgroundView bounds].size];
++        [_backgroundView setNeedsDisplay: YES];
++        return;
++    }
++
+     NSSize backSize = [_backgroundView frame].size;
+     NSSize newSize = [_menuView frame].size;
+     if ([_menuView isHidden]) {

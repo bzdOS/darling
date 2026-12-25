@@ -1252,3 +1252,5 @@ Libinfo libinfo-resolver-aaaa-limit.patch
 cocotron cocotron-global-alpha.patch
 # cocotron-picture-fraction.patch: the fraction of a picture multiplies the canvas global alpha
 cocotron cocotron-picture-fraction.patch
+# cocotron-appkit-menu-strip-items.patch: the window menu strip redraws when its menu or items change, and gives its place to the content in full screen
+cocotron cocotron-appkit-menu-strip-items.patch
