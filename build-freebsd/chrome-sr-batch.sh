@@ -5,7 +5,8 @@
 # Env: DARLING_SRC_DIR DARLING_OVERLAY DARLING_BUILD_DIR CHROME_APP. Starts its own sway (private 0700
 # XDG_RUNTIME_DIR, headless, pixman) for the batch and stops it afterwards. Runs without GUEST-EXEC are
 # invalid and repeated (up to 2N attempts). Prints chrome-run-summary.sh lines.
-# Every process of the batch ends with it (run-held.py).
+# Every process of the batch ends with it (run-held.py). With SERIES_ABORT_FILE the batch records there the log of the
+# gate (gate-log=) and the moment the gate ended (gate-ended=), from which the series counts the limit of the runs.
 [ -n "$CHROME_APP" ] || { echo "CHROME_APP unset" >&2; exit 2; }
 # exclusive run lock: one probe/Chrome run at a time; nested calls (DARLING_LOCK_HELD) do not re-lock
 if [ -z "$DARLING_LOCK_HELD" ]; then
@@ -137,6 +138,7 @@ if [ "${CHROME_SERIES_GATE:-0}" = 1 ]; then
 	# Keep a copy of the gate's own lines: failed=<checks> comes from those FAIL lines, not a second list.
 	# A process which the gate leaves behind may hold the pipe, so the end of the gate is a line in it, not its closing.
 	_glog="$RUN/gate.log"; _gpipe="$RUN/gate.pipe.$$"; : > "$_glog"
+	series_abort_record gate-log "$_glog" # the series watches it grow while the gate works
 	mkfifo "$_gpipe" || { series_abort gate-pipe batch-start; exit 1; }
 	tee "$_glog" < "$_gpipe" &
 	{ STAGE_GATE_KEEPONE=1 sh "$DARLING_SRC_DIR/build-freebsd/stage-gate.sh"; echo "GATE-ENDED rc=$?"; } > "$_gpipe" 2>&1
@@ -157,6 +159,7 @@ if [ "${CHROME_SERIES_GATE:-0}" = 1 ]; then
 	}
 	# END_GATE_FAIL_NAMES
 fi
+series_abort_record gate-ended "$(date +%s)"
 # SEAT_INPUT=1: give the series sway a virtual keyboard and pointer (seat capabilities 3 instead of 0)
 # with $SEAT_INPUT_BIN (default $DARLING_BUILD_DIR/conjure-wayland-input, built from conjure-wayland-input.c);
 # the devices live only while that process does, it is stopped with the sway. Default: off.

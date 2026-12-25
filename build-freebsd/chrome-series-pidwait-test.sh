@@ -1,11 +1,14 @@
 #!/bin/sh
-# chrome-series-pidwait-test.sh - fake-command test of chrome-series.sh series_pidwait and its SERIES-EXIT line (no Chrome, no darling).
+# chrome-series-pidwait-test.sh - fake-command test of chrome-series.sh series_pidwait, its SERIES-EXIT line and the two
+# limits of a series, of the gate and of the runs, under the real script with a stand-in batch (no Chrome, no darling).
 # usage: sh chrome-series-pidwait-test.sh        -> CHROME-SERIES-PIDWAIT-TEST pass|fail
 #        CHROME_SERIES_PIDWAIT_NEGCTL=1 sh ...   -> runs the same checks against a copy of the script with the pid wait
 #                                                    disabled; prints CHROME-SERIES-PIDWAIT-TEST negctl pass only if a check fails.
 S=$(cd "$(dirname "$0")" && pwd)/chrome-series.sh
 T=$(mktemp -d "${TMPDIR:-/tmp}/pidwait-test.XXXXXX") || exit 1
-trap 'rm -rf "$T"' EXIT
+# whatever a failing case leaves running has the directory of this test in its command line
+trap 'for p in $(pgrep -f "$T/src/"); do kill -9 "$p" 2>/dev/null; done; rm -rf "$T"' EXIT
+H=$(cd "$(dirname "$0")" && pwd)
 if [ "$CHROME_SERIES_PIDWAIT_NEGCTL" = 1 ]; then
 	sed 's/^\([[:space:]]*\)while kill -0 .*; do$/\1while true; do/' "$S" > "$T/chrome-series.sh"
 	cmp -s "$S" "$T/chrome-series.sh" && { echo "CHROME-SERIES-PIDWAIT-TEST negctl fail (sed changed nothing)"; exit 1; }
@@ -16,14 +19,14 @@ sed -n '/^leftover_report() {/,/^}/p' "$S" > "$T/leftover.sh"
 . "$T/pidwait.sh"
 ok=1; why=""
 chk() { eval "$1" || { ok=0; why="$why [$2]"; }; }
-# check 1: a fake run that exits early ends the wait at once (max 10 s, must return in <= 4 s)
+# check 1: a fake run that exits early ends the wait at once (max 600 s, must return not by the deadline)
 sleep 1 & p=$!
-t0=$(date +%s); series_pidwait "$p" 10; r1=$?; t1=$(date +%s)
-chk '[ "$r1" -eq 0 ] && [ $((t1-t0)) -le 4 ]' early-exit
+series_pidwait "$p" 600; r1=$?
+chk '[ "$r1" -eq 0 ]' early-exit
 # check 2: a fake run that hangs is cut off at the timeout (3 s)
 sleep 60 & p=$!
 t0=$(date +%s); series_pidwait "$p" 3; r2=$?; t1=$(date +%s)
-chk '[ "$r2" -eq 124 ] && [ $((t1-t0)) -ge 3 ] && [ $((t1-t0)) -le 8 ]' timeout-cutoff
+chk '[ "$r2" -eq 124 ] && [ $((t1-t0)) -ge 3 ] && kill -0 "$p" 2>/dev/null' timeout-cutoff
 kill "$p" 2>/dev/null; wait "$p" 2>/dev/null
 # check 3: the exit trap prints SERIES-EXIT rc=<n> pid=<series pid> as the last line (fake ps: no leftover servers)
 out=$( ( ps() { :; }; . "$T/leftover.sh"; (exit 3); leftover_report ) 2>&1 )
@@ -38,10 +41,94 @@ chk '[ -f "$empty/chrome-sr-earlyfail.out" ] && [ -f "$empty/chrome-sr-earlyfail
 chk 'printf "%s\n" "$out4" | grep -q "SERIES-FAIL reason=no-inner-log stage=env-preflight rc=1"' early-no-inner-log-line
 chk 'grep -q "reason=no-inner-log" "$empty/chrome-sr-earlyfail.status"' early-no-inner-log-status
 # the series itself starts the batch in the background and waits by pid
-chk 'grep -q "^BP=\$!" "$S" && grep -q "series_pidwait \"\$BP\"" "$S"' batch-waited-by-pid
+chk 'grep -q "^BP=\$!" "$S" && grep -q "series_batch_wait \"\$BP\"" "$S"' batch-waited-by-pid
+
+# START_LIMIT_CASES
+# the limit of the runs counts from the end of the gate; the gate has limits of its own and a sign that it is at work
+D=$T/src/build-freebsd
+mkdir -p "$D" "$T/bin" "$T/app" "$T/sum"
+cp "$H/series-count.sh" "$D/"
+cp "$H/run-held.py" "$D/" 2>/dev/null
+for f in env-preflight.sh stale-overlay-check.sh guest-images.sh core-wrap.sh keep-one-check.sh tmp-run-sweep.sh nowindow-diag.sh; do
+	printf ':\n' >"$D/$f"
+done
+cat >"$D/chrome-sr-batch.sh" <<'BATCH'
+. "$DARLING_SRC_DIR/build-freebsd/series-count.sh"
+P=$1; GL=$CASES/$P.gate
+gate_begins() { : >"$GL"; series_abort_record gate-log "$GL"; }
+gate_ends() { series_abort_record gate-ended "$(date +%s)"; }
+. "$CASES/$P.case"
+BATCH
+# leftover servers of the machine are not this test's: ps says nothing to the wide listing which looks for them
+printf '#!/bin/sh\ncase " $* " in *" -axww "*) exit 0 ;; esac\nexec /bin/ps "$@"\n' >"$T/bin/ps"
+chmod 755 "$T/bin/ps"
+series() { # name pidwait-max stall gate-max, the body of the batch from stdin
+	cat >"$T/$1.case"
+	BD=$T/bd-$1; mkdir -p "$BD/dserver/mldr-real"; : >"$BD/dserver/mldr-real/mldr"; : >"$BD/dserver/darlingserver"
+	env -i PATH="$T/bin:$PATH" HOME="$T" TMPDIR="$T" CASES="$T" DARLING_LOCK_HELD=1 DARLING_SRC_DIR="$T/src" \
+		DARLING_BUILD_DIR="$BD" DARLING_OVERLAY="$T/app" CHROME_APP="$T/app" SERIES_SUMMARY_DIR="$T/sum" \
+		SERIES_DISK_MAX=101 SERIES_PIDWAIT_MAX="$2" SERIES_GATE_STALL="$3" SERIES_GATE_MAX="$4" SERIES_GATE_CPU=2 \
+		SERIES_GATE_SAMPLE=1 SERIES_STOP_WAIT=10 sh "$S" "$1" 1 5 </dev/null >"$T/$1.out" 2>&1
+	echo $? >"$T/$1.rc"
+}
+said() { grep -q -- "$2" "$T/$1.out"; }
+never_cut() { said "$1" '^BATCH-END' && ! said "$1" 'SERIES-PIDWAIT-TIMEOUT'; }
+cut_as() { # name why stage
+	said "$1" "^SERIES-PIDWAIT-TIMEOUT .* why=$2\$" && said "$1" "^SERIES-FAIL reason=$2 stage=$3 " && [ "$(cat "$T/$1.rc")" = 1 ]
+}
+# 1. a gate longer than the limit of the runs, then a short run: nothing is cut
+series slowgate 8 30 100 <<'CASE' &
+gate_begins
+i=0; while [ $i -lt 12 ]; do echo line >>"$GL"; sleep 1; i=$((i+1)); done
+gate_ends; sleep 2; echo BATCH-END
+CASE
+# 2. a run past its limit is cut, says so in its log and is counted
+series longrun 4 60 100 <<'CASE' &
+gate_begins; gate_ends
+printf 'GUEST-EXEC\n' >"$DARLING_BUILD_DIR/chrome-sr-longrun1.log"
+exec sleep 60
+CASE
+# 3. a gate which only polls writes nothing and uses next to no processor: stalled
+series stalled 30 6 100 <<'CASE' &
+gate_begins
+while :; do sleep 0.3; done
+CASE
+# 4. a silent gate which works is left alone
+series busy 10 6 100 <<'CASE' &
+gate_begins
+python3 -c 'import time; end = time.time() + 14
+while time.time() < end: pass'
+gate_ends; echo BATCH-END
+CASE
+# 5. a gate which goes on writing and never ends
+series endless 30 30 8 <<'CASE' &
+gate_begins
+while :; do echo line >>"$GL"; sleep 1; done
+CASE
+# 6. a series which is told to stop takes its batch with it
+series told 60 30 100 <<'CASE' &
+gate_begins; gate_ends
+echo $$ >"$CASES/told.batch"; echo $PPID >"$CASES/told.series"
+exec sleep 60
+CASE
+_n=0; while [ ! -s "$T/told.series" ] && [ $_n -lt 50 ]; do sleep 0.2; _n=$((_n+1)); done
+kill -TERM "$(cat "$T/told.series")" 2>/dev/null
+wait
+chk 'said told "^SERIES-FAIL reason=series-signal stage=batch-wait " && [ "$(cat "$T/told.rc")" = 143 ]' series-told-to-stop
+chk '! kill -0 "$(cat "$T/told.batch")" 2>/dev/null' series-takes-its-batch
+kill "$(cat "$T/told.batch")" 2>/dev/null
+chk 'never_cut slowgate' gate-time-not-of-the-run
+chk 'cut_as longrun run-timeout batch-wait' run-cut
+chk 'grep -q "^RUN-CUT reason=series-run-timeout\$" "$T/bd-longrun/chrome-sr-longrun1.log"' run-cut-named-in-its-log
+chk 'said longrun "^SERIES-CUT runs=longrun1:series-run-timeout\$" && said longrun "^SERIES longrun N=1 valid=1 "' run-cut-counted
+chk 'grep -q "^run 1 valid rc= dur= cut:series-run-timeout\$" "$T/sum/longrun.txt"' run-cut-in-summary
+chk 'cut_as stalled gate-stalled stage-gate' gate-stalled
+chk 'never_cut busy' silent-gate-at-work
+chk 'cut_as endless gate-timeout stage-gate' gate-endless
+# END_LIMIT_CASES
 if [ "$CHROME_SERIES_PIDWAIT_NEGCTL" = 1 ]; then
 	if [ $ok -eq 0 ]; then echo "CHROME-SERIES-PIDWAIT-TEST negctl pass (checks failed with the pid wait disabled:$why)"; exit 0; fi
 	echo "CHROME-SERIES-PIDWAIT-TEST negctl fail (all checks passed with the pid wait disabled)"; exit 1
 fi
-if [ $ok -eq 1 ]; then echo "CHROME-SERIES-PIDWAIT-TEST pass (early exit r=$r1, hang cut off r=$r2, SERIES-EXIT printed)"; exit 0; fi
+if [ $ok -eq 1 ]; then echo "CHROME-SERIES-PIDWAIT-TEST pass (early exit r=$r1, hang cut off r=$r2, SERIES-EXIT printed, limits of gate and runs apart)"; exit 0; fi
 echo "CHROME-SERIES-PIDWAIT-TEST fail:$why"; exit 1

@@ -41,9 +41,12 @@ checks() { # -> $T/out, stage_fail calls counted in it
 		HERE="$T/h"; SRCD="$T"; TMPDIR="$T/tmp"; export TMPDIR
 		stage_fail() { echo STAGE-FAIL; }
 		# a background process of the gate's own shell: the host checks must not wait for it
-		[ -z "$OTHER" ] || { sleep 30 </dev/null >/dev/null 2>&1 & other=$!; }
+		[ -z "$OTHER" ] || { sleep 600 </dev/null >/dev/null 2>&1 & other=$!; }
 		. "$T/SERVER_HOST_CHECKS.sh"
-		[ -z "$OTHER" ] || kill $other 2>/dev/null
+		if [ -n "$OTHER" ]; then
+			kill -0 "$other" 2>/dev/null || echo waited >"$T/waited"
+			kill "$other" 2>/dev/null
+		fi
 	) >"$T/out" 2>&1
 	rm -rf "$T/how"
 }
@@ -66,8 +69,8 @@ grep -E "^($(echo "$WANTED" | tr ' ' '|')|STAGECHK|STAGE-FAIL|output of)" "$T/ou
 cmp -s "$T/want" "$T/got" || bad "failures: $(tr '\n' '|' <"$T/out")"
 [ -z "$(ls "$T/tmp")" ] || bad "the host checks left files: $(ls "$T/tmp")"
 
-t0=$(date +%s); OTHER=1; checks; OTHER=; t1=$(date +%s)
-[ $((t1 - t0)) -lt 25 ] || bad "waited for a process that is not a host check"
+OTHER=1; checks; OTHER=
+[ ! -e "$T/waited" ] || bad "waited for a process that is not a host check"
 
 # --- 2. one pass against the loops it replaces
 ref_nokill() { # dir -> "nk:names"

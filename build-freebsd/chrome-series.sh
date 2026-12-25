@@ -14,7 +14,11 @@
 # Also written to $SERIES_SUMMARY_DIR/<prefix>.txt (default <parent of the build dir>/series-summaries) with a per-run table; a run whose
 #      sway was not healthy afterwards is RUN-INVALID (not counted, retried). CHROME_APP defaults to the CfT bundle, missing -> SERIES-ABORT reason=chrome-app.
 # Exit 1 if the gate fails or valid=0.
-# The batch runs in the background and is waited for by pid (kill -0, SERIES_PIDWAIT_MAX s, default N*(TIMEOUT+600)+600; then stopped with all it started, SERIES-PIDWAIT-TIMEOUT line).
+# The batch runs in the background and is waited for by pid, with a limit of its own for the gate and for the runs
+#      (series_batch_wait): SERIES_GATE_STALL (900) s without the gate's log growing or its processes using SERIES_GATE_CPU
+#      (30) processor seconds, SERIES_GATE_MAX (14400) s of gate, SERIES_PIDWAIT_MAX s from the end of the gate (default
+#      N*(TIMEOUT+600)+600). A limit which runs out stops the batch and all it started: SERIES-PIDWAIT-TIMEOUT why=... .
+#      A run stopped that way gets RUN-CUT reason=series-<why> in its log, is counted, and is listed by SERIES-CUT; rc 1.
 # Very last line: SERIES-EXIT rc=<n> pid=<series pid> (after LEFTOVER); watchers wait on it instead of pgrep -f.
 #      chrome-series.sh --dump-selftest   (no Chrome: fake launcher + fake dump scripts, checks the rc124 hang dump)
 #      CHROME_SR_SERVER_LOG=debug  server runs with DSERVER_LOG_LEVEL=debug; its log is saved: the last 100 MB as chrome-sr-<run>-dserver.txt, all of it as
@@ -267,6 +271,54 @@ series_pidwait() {
 	done
 	return 0
 }
+# series_alive PID: PID still runs (series_pidwait with no time to wait)
+series_alive() { series_pidwait "$1" 0; [ $? -eq 124 ]; }
+# series_state KEY: the last KEY= line of this run's state file, the one which also carries the abort reason
+series_state() { sed -n "s/^$1=//p" "${SERIES_ABORT_FILE:-/dev/null}" 2>/dev/null | tail -1; }
+# series_tree_cpu PID: whole processor seconds used by PID and everything under it, ended children included (ps -S)
+series_tree_cpu() {
+	ps -axS -o pid= -o ppid= -o time= 2>/dev/null | LC_ALL=C awk -v top="$1" '
+		{ par[$1] = $2; n = split($3, t, ":"); s = 0; for (i = 1; i <= n; i++) s = s * 60 + t[i]; cpu[$1] = s }
+		END {
+			d[top] = 1
+			do { ch = 0; for (p in par) if (!(p in d) && (par[p] in d)) { d[p] = 1; ch = 1 } } while (ch)
+			s = 0; for (p in d) s += cpu[p]; printf "%d\n", s
+		}'
+}
+# START_BATCH_WAIT
+# series_batch_wait PID: wait for the batch, with a limit of its own for the gate and for the runs.
+#   Until the batch records gate-ended: the gate is at work while its log (gate-log) grows or its processes use
+#   SERIES_GATE_CPU more processor seconds; SERIES_GATE_STALL s without either: gate-stalled. A gate which never ends
+#   is stopped after SERIES_GATE_MAX s: gate-timeout.
+#   From gate-ended on: SERIES_PIDWAIT_MAX s: run-timeout.
+# 0 when PID is gone; 124 with SERIES_WAIT_WHY, SERIES_WAIT_STAGE and SERIES_WAIT_AFTER (seconds of the limit) set.
+series_batch_wait() {
+	_bw=$1; _bs=$(date +%s); _moved=$_bs; _size=0; _cpu=0; _tick=0
+	while series_alive "$_bw"; do
+		_now=$(date +%s); _ended=$(series_state gate-ended)
+		if [ -n "$_ended" ]; then
+			SERIES_WAIT_STAGE=batch-wait; SERIES_WAIT_AFTER=$((_now - _ended))
+			[ "$SERIES_WAIT_AFTER" -lt "$SERIES_PIDWAIT_MAX" ] || { SERIES_WAIT_WHY=run-timeout; return 124; }
+		else
+			SERIES_WAIT_STAGE=stage-gate
+			if [ $((_tick % ${SERIES_GATE_SAMPLE:-10})) -eq 0 ]; then
+				_log=$(series_state gate-log); _s=0
+				[ -f "$_log" ] && _s=$(($(wc -c <"$_log")))
+				_c=$(series_tree_cpu "$_bw")
+				if [ "$_s" -gt "$_size" ] || [ "${_c:-0}" -ge $((_cpu + ${SERIES_GATE_CPU:-30})) ]; then
+					_moved=$_now; _size=$_s; _cpu=${_c:-0}
+				fi
+			fi
+			SERIES_WAIT_AFTER=$((_now - _moved))
+			[ "$SERIES_WAIT_AFTER" -lt "${SERIES_GATE_STALL:-900}" ] || { SERIES_WAIT_WHY=gate-stalled; return 124; }
+			SERIES_WAIT_AFTER=$((_now - _bs))
+			[ "$SERIES_WAIT_AFTER" -lt "${SERIES_GATE_MAX:-14400}" ] || { SERIES_WAIT_WHY=gate-timeout; return 124; }
+		fi
+		sleep 1; _tick=$((_tick+1))
+	done
+	return 0
+}
+# END_BATCH_WAIT
 # series_stop_batch PID: PID is the batch under its holder, which ends every process of the batch when told to stop; a
 # batch still there after SERIES_STOP_WAIT (60) s is killed with everything under it
 series_stop_batch() {
@@ -344,7 +396,8 @@ if [ -n "$EXPECT_MLDR_MD5" ] && [ "$EXPECT_MLDR_MD5" != "$M" ]; then
 	series_abort_record reason gate; series_abort_record stage stage-gate
 	exit 1
 fi
-# was a foreground call; now background + wait by pid (the batch's own per-run timeouts still apply, this is the outer bound)
+# the batch runs in the background and is waited for by pid. This is the outer bound of its runs (the per-run timeouts of the
+# batch still apply), counted from the end of the gate, which has limits of its own (series_batch_wait)
 SERIES_PIDWAIT_MAX=${SERIES_PIDWAIT_MAX:-$((N*(T+600)+600))}
 export OBJC_DISABLE_INITIALIZE_FORK_SAFETY=YES
 SERIES_STAGE=batch-launch
@@ -354,15 +407,22 @@ SERIES_STAGE=batch-wait
 _bt=0
 # a series which is told to stop takes its batch with it
 series_stopped() {
-	series_stop_batch "$BP"
+	series_stop_batch "$BP"; series_cut_mark "$DARLING_BUILD_DIR" "$P" "$N" series-signal
 	series_abort series-signal batch-wait
 	exit 143
 }
 trap series_stopped TERM INT HUP
-series_pidwait "$BP" "$SERIES_PIDWAIT_MAX" || { echo "SERIES-PIDWAIT-TIMEOUT pid=$BP after=${SERIES_PIDWAIT_MAX}s"; series_stop_batch "$BP"; _bt=1; }
+if ! series_batch_wait "$BP"; then
+	echo "SERIES-PIDWAIT-TIMEOUT pid=$BP after=${SERIES_WAIT_AFTER}s why=$SERIES_WAIT_WHY"
+	series_stop_batch "$BP"; _bt=1
+fi
 wait "$BP"; _brc=$?
 trap - TERM INT HUP
-if [ "$_bt" -eq 0 ] && [ "$_brc" -gt 128 ] && ! grep -q '^reason=' "$SERIES_ABORT_FILE" 2>/dev/null; then
+if [ "$_bt" -eq 1 ]; then
+	# recorded once the batch has ended: what its own teardown named is not why it stopped
+	series_abort_record reason "$SERIES_WAIT_WHY"; series_abort_record stage "$SERIES_WAIT_STAGE"
+	series_cut_mark "$DARLING_BUILD_DIR" "$P" "$N" "series-$SERIES_WAIT_WHY"
+elif [ "$_brc" -gt 128 ] && ! grep -q '^reason=' "$SERIES_ABORT_FILE" 2>/dev/null; then
 	series_abort batch-signal batch-wait
 fi
 SERIES_STAGE=series-count
@@ -382,4 +442,4 @@ echo "$SERIES_LINE"
 series_summary_write "$DARLING_BUILD_DIR" "$P" "$N" "$SERIES_LINE" || echo "SERIES-SUMMARY-WRITE-FAILED"
 # compress this run's big logs (>10M) after counting; the SERIES line above is unchanged
 if command -v xz >/dev/null 2>&1; then find "$DARLING_BUILD_DIR" -maxdepth 1 -name "chrome-sr-$P*.log" -size +10M -exec xz -f {} + 2>/dev/null; fi
-[ "$valid" -gt 0 ]
+[ "$valid" -gt 0 ] && [ "$_bt" -eq 0 ]
