@@ -1,0 +1,22 @@
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/socket.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/socket.c
+@@ -26,7 +26,7 @@
+ 		case PF_INET6:
+ 			linux_domain = LINUX_PF_INET6; break;
+ 		default:
+-			return -EINVAL;
++			return -EAFNOSUPPORT;
+ 	}
+ 
+ #ifdef __NR_socketcall
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/socketpair.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/network/socketpair.c
+@@ -25,7 +25,7 @@
+ 		case PF_INET6:
+ 			linux_domain = LINUX_PF_INET6; break;
+ 		default:
+-			return -EINVAL;
++			return -EAFNOSUPPORT;
+ 	}
+ 
+ #ifdef __NR_socketcall

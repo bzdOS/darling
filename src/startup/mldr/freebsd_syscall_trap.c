@@ -1273,6 +1273,28 @@ static long mldr_socket_type_linux_to_freebsd(long linux_type)
 }
 /* END_SOCK_DOMAIN_TYPE_TRANSLATE */
 
+/* START_SOCKET_XNU_DEFAULTS */
+/* Contract: create a host socket with XNU's defaults — a new AF_INET6 stream or datagram socket starts dual-stack
+ * (IPV6_V6ONLY=0); if that option is refused, close the socket and return the error, as socreate_internal does. */
+static long mldr_socket_with_xnu_defaults(long domain, long type, long protocol)
+{
+    long fd = freebsd_raw_syscall(SYS_socket, domain, type, protocol, 0, 0, 0);
+    long base = type & LINUX_SOCK_TYPE_MASK;
+
+    if (fd < 0 || domain != AF_INET6 ||
+        (base != SOCK_STREAM && base != SOCK_DGRAM))
+        return fd;
+    int v6only = 0;
+    long r = freebsd_raw_syscall(SYS_setsockopt, fd, IPPROTO_IPV6, IPV6_V6ONLY,
+                                 (long)&v6only, sizeof(v6only), 0);
+    if (r < 0) {
+        freebsd_raw_syscall(SYS_close, fd, 0, 0, 0, 0, 0);
+        return r;
+    }
+    return fd;
+}
+/* END_SOCKET_XNU_DEFAULTS */
+
 /* START_SOCKADDR_LINUX_TO_HOST */
 /* The one way an address of the guest reaches the host: bind(2), connect(2), sendto(2), sendmsg(2). The guest hands
  * over the Linux layout (2-byte family, then the payload); FreeBSD wants a 1-byte length, a 1-byte family and the
@@ -2385,7 +2407,7 @@ dispatch_macos_bsd_syscall_once(unsigned int macos_nr,
 
     /* ── networking ─────────────────────────────────────────────────── */
     case MACOS_SYS_socket:
-        return freebsd_raw_syscall(SYS_socket, a1, a2, a3, 0, 0, 0);
+        return mldr_socket_with_xnu_defaults(a1, a2, a3);
 
     case MACOS_SYS_connect:
         return freebsd_raw_syscall(SYS_connect, a1, a2, a3, 0, 0, 0);
@@ -4477,7 +4499,7 @@ dispatch_linux_syscall_host_errno(unsigned int linux_nr,
         long dom = mldr_socket_domain_linux_to_freebsd(a1);
         long bsd_dom = (dom < 0) ? a1 : dom;
         long bsd_type = mldr_socket_type_linux_to_freebsd(a2);
-        return freebsd_raw_syscall(SYS_socket, bsd_dom, bsd_type, a3, 0, 0, 0);
+        return mldr_socket_with_xnu_defaults(bsd_dom, bsd_type, a3);
         /* END_SOCKET_TRANSLATE */
     }
     case LINUX_SYS_shutdown:

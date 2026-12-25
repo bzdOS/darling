@@ -1224,3 +1224,5 @@ Libinfo libinfo-file-module-lines.patch
 # libresolv-nameserver-zone.patch: a name server address keeps its zone (sin6_scope_id) and, for IPv4 too, its ".port".
 # Checked by resolver-threads-probe.
 libresolv libresolv-nameserver-zone.patch
+# xnu-socket-domain-errors.patch: sys_socket and sys_socketpair answer EAFNOSUPPORT for an unknown domain, as XNU does
+xnu xnu-socket-domain-errors.patch

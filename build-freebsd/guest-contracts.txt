@@ -169,3 +169,4 @@ transparency-layer-probe 60
 pointer-functions-probe 60
 workspace-probe 60
 null-audio-probe 90
+socket-defaults-probe 60
