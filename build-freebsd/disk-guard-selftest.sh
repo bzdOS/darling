@@ -21,5 +21,11 @@ grep -q "^SERIES-STOP reason=disk use=[0-9]*% after=0" "$T" || st="no-stop-line"
 grep -q "^SERIES dgst-b N=1 valid=0" "$T" || st="$st no-series-line"
 ls "$DARLING_BUILD_DIR"/chrome-sr-dgst-b[0-9]*.log >/dev/null 2>&1 && st="$st run-launched"
 rm -f "$T"
-if [ "$ab" = ok ] && [ "$st" = ok ]; then echo "DISK-GUARD-SELFTEST pass abort=$ab stop=$st"; exit 0; fi
-echo "DISK-GUARD-SELFTEST fail abort=$ab stop=$st"; exit 1
+if [ "$ab" = ok ] && [ "$st" = ok ]; then
+	echo "DISK-GUARD-SELFTEST pass abort=$ab stop=$st"
+	echo "DISK-GUARD-VERDICT pass abort=$ab stop=$st"
+	exit 0
+fi
+echo "DISK-GUARD-SELFTEST fail abort=$ab stop=$st"
+echo "DISK-GUARD-VERDICT fail abort=$ab stop=$st"
+exit 1

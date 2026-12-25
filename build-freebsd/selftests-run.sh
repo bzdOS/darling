@@ -5,13 +5,14 @@
 # Usage:
 #   selftests-run.sh [tree-root]            verify, then run every `gate` row in parallel (own TMPDIR, per-row limit);
 #                                           a row its limit stopped on a starved machine runs once more, alone
-#   selftests-run.sh --check [tree-root]    verify only: missing/extra rows, unknown kind, a script caller that does not exec it
-#   selftests-run.sh --selftest             internal cases: red/hung gate, missing/extra/comment-only row, second run
+#   selftests-run.sh --check [tree-root]    verify only: missing/extra rows, unknown kind, a caller that does not exec it
+#   selftests-run.sh --selftest             internal cases: red/hung gate, missing/extra/comment-only row, guest caller, second run
 #
 # Prints SELFTESTS pass|FAIL run=N failed=N seconds=N [retried=N] for a run, SELFTESTS-CHECK pass|FAIL ... for --check,
 # and SELFTESTS-SELFTEST pass|FAIL ... for --selftest. Exit 0 only on green. The node gate runs the fast
-# --check wiring; the full parallel run is what stage-gate.sh host_checks invokes. Guest/build/server rows
-# (`guest`) and already-wired rows (`script`) are documented, not run by this host runner.
+# --check wiring; the full parallel run is what stage-gate.sh host_checks invokes. Built-server/guest rows
+# (`guest`) and already-wired rows (`script`) are not run by this host runner, but both name a caller that must really
+# execute them; `obsolete` names its replacement.
 export LC_ALL=C
 
 D=$(cd "$(dirname "$0")" && pwd)
@@ -32,15 +33,27 @@ actual_list() { # bf: the four selftest file patterns, sorted unique
 }
 
 # caller_runs BF caller name: 0 only when caller has a non-comment, non-`sh -n` line that EXECUTES name
-# (sh/python3/gate_probe with the path, or a host_checks quoted "LABEL path/name" argument). A mention in a
-# comment, an exclusion/scan list or a syntax-check (`sh -n`) does not count.
+# (sh/python3/gate_probe with the path, a host_checks quoted "LABEL path/name" argument, or a TEST_BUILD_SH
+# assignment whose variable that same caller runs with sh). A mention in a comment, an exclusion/scan list or a
+# syntax-check (`sh -n`) does not count.
 caller_runs() {
 	_cf=$1; _caller=$2; _name=$3
 	[ -f "$_cf/$_caller" ] || return 1
 	_ere="(^|[;|&(]|[[:space:]])(sh|bash|python3?|gate_probe)([[:space:]]|$)[^;|&)]*$_name|\"[A-Za-z0-9_-]+[[:space:]]+[^\"]*$_name"
-	sed 's/#.*//' "$_cf/$_caller" 2>/dev/null \
-		| grep -vE '(^|[[:space:]])sh[[:space:]]+-n([[:space:]]|$)' \
-		| grep -qE "$_ere"
+	_body=$(sed 's/#.*//' "$_cf/$_caller" 2>/dev/null \
+		| grep -vE '(^|[[:space:]])sh[[:space:]]+-n([[:space:]]|$)')
+	printf '%s\n' "$_body" | grep -qE "$_ere" && return 0
+	# a probe builder handed over by TEST_BUILD_SH: this caller names it and executes that variable here or in the
+	# launcher it hands the variable to
+	if printf '%s\n' "$_body" | grep -F "TEST_BUILD_SH=" | grep -qF "$_name"; then
+		_next=$(printf '%s\n' "$_body" | sed -nE 's/.*sh "\$\{SCRIPT_DIR\}\/([A-Za-z0-9_.-]+\.sh)".*/\1/p' | head -1)
+		[ -n "$_next" ] || _next=$_caller
+		[ -f "$_cf/$_next" ] || return 1
+		sed 's/#.*//' "$_cf/$_next" 2>/dev/null \
+			| grep -vE '(^|[[:space:]])sh[[:space:]]+-n([[:space:]]|$)' \
+			| grep -qF 'sh "${SCRIPT_DIR}/${TEST_BUILD_SH}"' && return 0
+	fi
+	return 1
 }
 
 # verify BF: print BAD lines and a SELFTESTS-CHECK summary; return 0 when registry matches directory and callers hold.
@@ -79,22 +92,25 @@ BAD registry row for a missing script: $_name"
 			case "$_rest" in ''|*[!0-9]*) _bad="$_bad
 BAD gate row needs a seconds limit: $_name" ;; esac
 			;;
-		script)
+		script|guest)
 			_caller=$_rest
-			if [ -z "$_caller" ]; then
+			case "$_caller" in
+			''|*[!A-Za-z0-9_.-]*)
 				_bad="$_bad
-BAD script row without a caller: $_name"
-			elif [ ! -f "$_bf/$_caller" ]; then
-				_bad="$_bad
+BAD $_kind row without one caller: $_name" ;;
+			*)
+				if [ ! -f "$_bf/$_caller" ]; then
+					_bad="$_bad
 BAD $_name names caller $_caller which does not exist"
-			elif ! caller_runs "$_bf" "$_caller" "$_name"; then
-				_bad="$_bad
+				elif ! caller_runs "$_bf" "$_caller" "$_name"; then
+					_bad="$_bad
 BAD $_caller does not run $_name (comment, syntax check or mention only)"
-			fi
+				fi ;;
+			esac
 			;;
-		guest|obsolete)
+		obsolete)
 			[ -n "$_rest" ] || _bad="$_bad
-BAD $_kind row without a reason/replacement: $_name"
+BAD obsolete row without a replacement: $_name"
 			;;
 		*)
 			_bad="$_bad
@@ -387,6 +403,26 @@ EOT
 	printf '#!/bin/sh\n# sh "$HERE/cmt-test.sh"\n' > "$_root/comment/run-cmt.sh"; chmod +x "$_root/comment/run-cmt.sh"
 	echo "cmt-test.sh script run-cmt.sh" > "$_root/comment/selftests.txt"
 	verify "$_root/comment" 2>&1 | grep -q "does not run cmt-test.sh" && _res="$_res comment=ok" || _res="$_res comment=BAD"
+	# a guest row without a caller is red; with one whose caller executes it it is green; mention only is red again
+	mkdir -p "$_root/guest"
+	: > "$_root/guest/g-test.sh"
+	printf '#!/bin/sh\nsh "$HERE/g-test.sh"\n' > "$_root/guest/run-g.sh"; chmod +x "$_root/guest/run-g.sh"
+	echo "g-test.sh guest" > "$_root/guest/selftests.txt"
+	verify "$_root/guest" 2>&1 | grep -q "BAD guest row without one caller: g-test.sh" && _res="$_res guest-nocaller=ok" || _res="$_res guest-nocaller=BAD"
+	echo "g-test.sh guest run-g.sh" > "$_root/guest/selftests.txt"
+	verify "$_root/guest" 2>&1 | grep -q "SELFTESTS-CHECK pass" && _res="$_res guest-caller=ok" || _res="$_res guest-caller=BAD"
+	printf '#!/bin/sh\n# sh "$HERE/g-test.sh"\n' > "$_root/guest/run-g.sh"
+	verify "$_root/guest" 2>&1 | grep -q "does not run g-test.sh" && _res="$_res guest-mention=ok" || _res="$_res guest-mention=BAD"
+	# a probe builder handed over by TEST_BUILD_SH, directly or through its launcher
+	mkdir -p "$_root/indirect"
+	: > "$_root/indirect/built-test.sh"
+	printf '#!/bin/sh\nTEST_BUILD_SH=built-test.sh\nsh "${SCRIPT_DIR}/launcher.sh"\n' > "$_root/indirect/outer.sh"
+	printf '#!/bin/sh\nsh "${SCRIPT_DIR}/${TEST_BUILD_SH}"\n' > "$_root/indirect/launcher.sh"
+	printf '#!/bin/sh\nTEST_BUILD_SH="${TEST_BUILD_SH:-built-test.sh}"\nsh "${SCRIPT_DIR}/${TEST_BUILD_SH}"\n' > "$_root/indirect/inner.sh"
+	echo "built-test.sh script outer.sh" > "$_root/indirect/selftests.txt"
+	verify "$_root/indirect" 2>&1 | grep -q "SELFTESTS-CHECK pass" && _res="$_res indirect-outer=ok" || _res="$_res indirect-outer=BAD"
+	echo "built-test.sh script inner.sh" > "$_root/indirect/selftests.txt"
+	verify "$_root/indirect" 2>&1 | grep -q "SELFTESTS-CHECK pass" && _res="$_res indirect-inner=ok" || _res="$_res indirect-inner=BAD"
 	# red gate: a failing gate row must be reported FAIL
 	mkdir -p "$_root/red"; printf '#!/bin/sh\nexit 3\n' > "$_root/red/bad-test.sh"; chmod +x "$_root/red/bad-test.sh"
 	echo "bad-test.sh gate 10" > "$_root/red/selftests.txt"

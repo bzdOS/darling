@@ -636,6 +636,21 @@ host_checks "RPC-REPLY rpc-own-reply-check.sh" "SHARED-MEMORY shared-memory-self
 # no guest, no overlay, one line GUEST-COPY-TEST pass|fail; a failure fails the gate.
 [ "${STAGE_GATE_GUEST_COPY_RUN:-1}" = 1 ] && { _gc=$(sh "$HERE/guest-copy-test.sh" 2>&1 | grep -a '^GUEST-COPY-TEST' | tail -1); echo "${_gc:-GUEST-COPY-TEST fail no-verdict}"; case "$_gc" in "GUEST-COPY-TEST pass"*) ;; *) echo "STAGECHK FAIL guest-copy=FAIL"; stage_fail;; esac; }
 # END_GUEST_COPY_CHECK
+# START_POST_BUILD_SELFTESTS
+# Built-tree selftests: after the build the host has DARLING_BUILD_DIR, the overlay, built host tools and
+# darlingserver, so these are no longer "guest" rows nobody calls. gate_probe gives them the same run lock,
+# orphan guard and "<NAME>-VERDICT" convention as the probes above; each script prints its own verdict.
+# Their limits are measured inside the checks, not guessed here: resume-selftest.sh ends its DSERVER_RESUME_SELFTEST
+# bursts under sudo in a private dserver-prefix.sh prefix after 300 s, throw-trace-selftest.sh uses WAIT=150 for its
+# guest launch, and the migcom and disk-guard checks finish in seconds on a built tree. disk-guard-selftest.sh runs
+# chrome-series.sh, whose batch calls this gate again, so the whole section stays out of a series gate.
+if [ "${CHROME_SERIES_GATE:-0}" != 1 ]; then
+	gate_probe RESUME resume-selftest.sh
+	gate_probe DTAPE-MIG dtape-mig-fail-test.sh
+	gate_probe THROW-TRACE throw-trace-selftest.sh
+	gate_probe DISK-GUARD disk-guard-selftest.sh
+fi
+# END_POST_BUILD_SELFTESTS
 # One tree, one final build, nothing grows: keep-one-check.sh --clean-sockets first removes stale mldr sockets (dead pid, unheld, >5 min; line KEEP-ONE sockets ...), the check itself is read-only.
 # keepone is reported as exactly three outcomes (decision 22.11 19:14; the gate never applies, only --clean-sockets):
 #   pass             KEEP-ONE verdict=pass.

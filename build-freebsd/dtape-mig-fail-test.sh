@@ -70,4 +70,5 @@ else
     echo "FAIL descriptors.defs was rejected"; cat "$T/out"; rc=1
 fi
 # END_CASES
+if [ "$rc" = 0 ]; then echo "DTAPE-MIG-VERDICT pass"; else echo "DTAPE-MIG-VERDICT fail"; fi
 exit "$rc"

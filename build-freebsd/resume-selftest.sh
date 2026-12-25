@@ -15,4 +15,7 @@ V=$(grep -a '^RESUME-SELFTEST' "$OUT" | tail -1)
 [ -n "$V" ] || V="RESUME-SELFTEST FAIL: no verdict (rc=$rc), tail: $(tail -c 200 "$OUT" | tr '\n' ' ')"
 echo "$V [binary=$(basename "$BIN") delay_us=$D]"
 rm -f "$OUT"
-case "$V" in *PASS*) exit 0;; *) exit 1;; esac
+case "$V" in
+*PASS*) echo "RESUME-VERDICT pass [binary=$(basename "$BIN") delay_us=$D]"; exit 0;;
+*) echo "RESUME-VERDICT fail [binary=$(basename "$BIN") delay_us=$D]"; exit 1;;
+esac

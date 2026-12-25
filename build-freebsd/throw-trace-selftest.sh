@@ -29,5 +29,7 @@ o=0; c=0
 grep -aq "^THROW-TRACE objc " "$LOG" && o=1
 grep -aq "^THROW-TRACE cxx " "$LOG" && c=1
 grep -aq "^SELFTEST-DONE" "$LOG" || { echo "THROW-TRACE-SELFTEST fail objc=$o cxx=$c bad=[no-done] log=$LOG"; exit 1; }
-[ "$o$c" = 11 ] && { echo "THROW-TRACE-SELFTEST pass objc=$o cxx=$c"; exit 0; }
-echo "THROW-TRACE-SELFTEST fail objc=$o cxx=$c log=$LOG"; exit 1
+[ "$o$c" = 11 ] && { echo "THROW-TRACE-SELFTEST pass objc=$o cxx=$c"; echo "THROW-TRACE-VERDICT pass objc=$o cxx=$c"; exit 0; }
+echo "THROW-TRACE-SELFTEST fail objc=$o cxx=$c log=$LOG"
+echo "THROW-TRACE-VERDICT fail objc=$o cxx=$c"
+exit 1
