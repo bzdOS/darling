@@ -9,7 +9,8 @@
  *     started-task-answers    the caller waits before the address is told and gets it once it is;
  *     ended-task-answers      the task is killed before it told anything: the caller gets an error.
  *   A started task is held between its arrival at the server and the address: it is stopped and goes on for a moment at
- *   a time, until a question to the stopped task finds that it has arrived and has not told yet.
+ *   a time, until a question to the stopped task finds that it has arrived and has not told yet. A task that went from
+ *   its arrival to the address within one step is of no use for this: another one is started in its place.
  * INTERFACE: no arguments (the probe starts itself with the argument "wait").
  *     DYLD-INFO-DEATH <case> ok|FAIL (<detail>)
  *     PROBE-OK dyld-info-death: 3 cases    |    PROBE-FAIL dyld-info-death: F of 3 cases failed; exit 0 / 1
@@ -34,7 +35,7 @@ extern int _NSGetExecutablePath(char *, uint32_t *);
 #define SETTLED_MS 400
 /* the address or the end of a task was made known: the answer is due */
 #define ANSWER_MS 2000
-/* a started task arrives at the server */
+/* one of the started tasks is found between its arrival at the server and the address */
 #define START_MS 20000
 /* the time a stopped task goes on for: a small part of what the loader needs from its arrival to the address */
 #define STEP_MS 2
@@ -156,12 +157,14 @@ static void forked_child(void)
 
 /* START_HELD_TASK */
 /* a question to the started task that is waiting for the address; the task is left stopped. Until it has arrived, its pid
- * still names what the fork left, and that answers at once: the task goes on for a step, and is asked again */
-static struct question *waiting_question(pid_t pid, const char **why, char *detail, size_t size)
+ * still names what the fork left, and that answers at once with the address of this task: the task goes on for a step,
+ * and is asked again. An address of its own means that the wait is over: the task is missed */
+static struct question *waiting_question(pid_t pid, uint64_t own, long end, int *missed, const char **why, char *detail,
+		size_t size)
 {
-	long end = now_ms() + START_MS;
 	int steps;
 
+	*missed = 0;
 	*why = "no question found the task waiting";
 	for (steps = 0; now_ms() < end; steps++) {
 		mach_port_t task = MACH_PORT_NULL;
@@ -180,8 +183,11 @@ static struct question *waiting_question(pid_t pid, const char **why, char *deta
 			}
 			snprintf(detail, size, "last answer kr 0x%x address 0x%llx after %d steps", q->kr,
 					(unsigned long long)q->info.all_image_info_addr, steps);
+			*missed = q->kr == KERN_SUCCESS && q->info.all_image_info_addr != 0 && q->info.all_image_info_addr != own;
 			forget(q);
 			mach_port_deallocate(mach_task_self(), task);
+			if (*missed)
+				return NULL;
 		}
 		kill(pid, SIGCONT);
 		poll(NULL, 0, STEP_MS);
@@ -193,17 +199,29 @@ static void held_task(const char *name, int kill_it)
 {
 	const char *why = NULL;
 	char detail[160] = "";
+	task_dyld_info_data_t own;
+	mach_msg_type_number_t count = TASK_DYLD_INFO_COUNT;
 	struct question *q;
-	long from, took;
-	pid_t pid = fork();
+	long from, took, end = now_ms() + START_MS;
+	int missed, tasks = 0;
+	pid_t pid;
 
-	if (pid == 0) {
-		execl(path, path, "wait", (char *)NULL);
-		_exit(127);
+	if (task_info(mach_task_self(), TASK_DYLD_INFO, (task_info_t)&own, &count) != KERN_SUCCESS)
+		return res(name, "no address of this task", detail);
+	for (;;) {
+		pid = fork();
+		if (pid == 0) {
+			execl(path, path, "wait", (char *)NULL);
+			_exit(127);
+		}
+		if (pid < 0)
+			return res(name, "fork", detail);
+		tasks++;
+		q = waiting_question(pid, own.all_image_info_addr, end, &missed, &why, detail, sizeof detail);
+		if (!missed || now_ms() >= end)
+			break;
+		ended(pid);
 	}
-	if (pid < 0)
-		return res(name, "fork", detail);
-	q = waiting_question(pid, &why, detail, sizeof detail);
 	if (q) {
 		from = now_ms();
 		kill(pid, kill_it ? SIGKILL : SIGCONT);
@@ -215,8 +233,8 @@ static void held_task(const char *name, int kill_it)
 			why = "no address";
 		took = now_ms() - from;
 		if (answered_within(q, 0))
-			snprintf(detail, sizeof detail, "kr 0x%x address 0x%llx after %ld ms", q->kr,
-					(unsigned long long)q->info.all_image_info_addr, took);
+			snprintf(detail, sizeof detail, "kr 0x%x address 0x%llx after %ld ms, started task %d", q->kr,
+					(unsigned long long)q->info.all_image_info_addr, took, tasks);
 	}
 	ended(pid);
 	res(name, why, detail);
