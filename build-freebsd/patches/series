@@ -1238,3 +1238,5 @@ cocotron cocotron-appkit-graphics-state-stack.patch
 cocotron cocotron-appkit-image-representations.patch
 # cocotron-layer-stack-pairing.patch: NSNull sentinel pairs a failed transparency layer begin with its end; gray layer falls back to premultiplied RGB DeviceRGB backing
 cocotron cocotron-layer-stack-pairing.patch
+# cocotron-wayland-window-memory.patch: window buffers live in shared memory, not in a file on the root disk; checked by window-memory-probe
+cocotron cocotron-wayland-window-memory.patch

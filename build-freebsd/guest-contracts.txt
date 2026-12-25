@@ -171,3 +171,4 @@ workspace-probe 60
 null-audio-probe 90
 socket-defaults-probe 60
 image-representation-probe 60
+window-memory-probe 60

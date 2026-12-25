@@ -1,0 +1,66 @@
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index 79bddae..4cb1d65 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -49,39 +49,29 @@ DARLING_ENV_SWITCH_CACHED(frameTraced, "DARLING_FRAME_TRACE")
+ /* ==========================================================================
+  * Shared-memory pool helper
+  *
+- * Same approach as ipa-runtime/UIKit/src/UIWindow.m:106-115
+- * (_create_shm_fd): shm_open + immediate shm_unlink so the fd alone keeps
+- * the mapping alive, no path left behind in /dev/shm. FreeBSD supports
+- * SHM_ANON (no name/unlink dance needed at all) — used when available,
+- * falling back to the named-then-unlinked form for portability with
+- * whatever glibc dev/test host this also gets built on.
++ * The descriptor travels to the compositor and is the only thing that has to
++ * outlive this call: obtain it from POSIX shared memory and unlink the name at
++ * once. A file in the guest root would make ftruncate wait for disk writes on
++ * every resize and dirty file pages on every frame. A leftover object with the
++ * same pid gives EEXIST, so take the next name instead of failing.
+  * ========================================================================== */
+ 
++/* START_WAYLAND_SHM_MEMORY */
+ int _wayland_window_create_shm_fd(size_t size) {
++    static int counter = 0;
+     int fd = -1;
+ 
+-/* START_WAYLAND_SHM_FILE */
+-#ifdef DARLING
+-    /* Only the descriptor goes to the compositor, so a file in the guest root, unlinked at once, serves
+-     * as well as POSIX shared memory and is what the previous build of this backend did. */
+-    static int fileCounter = 0;
+-    char file[64];
+-    snprintf(file, sizeof(file), "/.bsdos-wlshm-%d-%d", (int) getpid(), fileCounter++);
+-    fd = open(file, O_RDWR | O_CREAT | O_EXCL, 0600);
+-    if (fd >= 0)
+-        unlink(file);
+-#elif defined(SHM_ANON)
+-    fd = shm_open(SHM_ANON, O_RDWR | O_CREAT | O_EXCL, 0600);
+-#endif
+-/* END_WAYLAND_SHM_FILE */
+-    if (fd < 0) {
+-        static int counter = 0;
++    for (int attempt = 0; attempt < 64; attempt++) {
+         char path[64];
+-        snprintf(path, sizeof(path), "/bsdos-waylandwindow-%d-%d",
++        snprintf(path, sizeof(path), "/wayland-window-shm-%d-%d",
+                  (int) getpid(), counter++);
+         fd = shm_open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
+-        if (fd >= 0)
++        if (fd >= 0) {
+             shm_unlink(path);
++            break;
++        }
++        if (errno != EEXIST)
++            return -1;
+     }
+     if (fd < 0)
+         return -1;
+@@ -92,6 +82,7 @@ int _wayland_window_create_shm_fd(size_t size) {
+     }
+     return fd;
+ }
++/* END_WAYLAND_SHM_MEMORY */
+ 
+ /* Private helpers, declared up front so the C listener callbacks below
+  * (which run outside the @implementation block and are wired up before
