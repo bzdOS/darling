@@ -1209,3 +1209,6 @@ foundation foundation-pointer-array-count.patch
 # cocotron-appkit-workspace-answers.patch: NSWorkspace gives an icon for every file and type, calls the completion
 # handlers of requests it cannot serve, and makes real open configurations. Checked by workspace-probe.
 cocotron cocotron-appkit-workspace-answers.patch
+# cocotron-appkit-spell-async.patch: the asynchronous spell check and the correction indicator call their handler.
+# Checked by spell-async-probe. Applies after cocotron-appkit-spell-language.patch.
+cocotron cocotron-appkit-spell-async.patch

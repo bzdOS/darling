@@ -1,0 +1,143 @@
+--- a/AppKit/NSSpellChecker.m
++++ b/AppKit/NSSpellChecker.m
+@@ -28,6 +28,7 @@
+ #import <Foundation/NSNumber.h>
+ #import <Foundation/NSOrthography.h>
+ #import <Foundation/NSSpellEngine.h>
++#import <dispatch/dispatch.h>
+ 
+ NSString *const NSSpellCheckerDidChangeAutomaticTextReplacementNotification =
+         @"NSSpellCheckerDidChangeAutomaticTextReplacementNotification";
+@@ -324,6 +325,17 @@
+           NSStringFromRange(range), types, options);
+ #define DEBUG_CHECKSTRING 0
+ #endif
++
++    /* START_APPKIT_SPELL_RANGE */
++    /* The out parameters are answered without an engine too, and a range past the string finds nothing. */
++    if (orthography != NULL)
++        *orthography = [options objectForKey: NSTextCheckingOrthographyKey];
++    if (wordCount != NULL)
++        *wordCount = 0;
++    if (range.location > [string length] || range.length > [string length] - range.location)
++        return [NSArray array];
++    NSInteger uncounted = 0;
++    /* END_APPKIT_SPELL_RANGE */
+ 
+     NSString *substring = [string substringToIndex: NSMaxRange(range)];
+ 
+@@ -333,7 +345,7 @@
+                   types: types
+                 options: options
+             orthography: [options objectForKey: NSTextCheckingOrthographyKey]
+-              wordCount: wordCount];
++              wordCount: wordCount != NULL ? wordCount : &uncounted];
+ 
+ #if DEBUG_CHECKSTRING
+     NSLog(@"    substring: %@", substring);
+@@ -343,10 +355,11 @@
+     }
+ #endif
+ 
+-    return results;
++    return results != nil ? results : [NSArray array];
+ }
+ 
+-#ifdef NS_BLOCKS
++/* START_APPKIT_SPELL_REQUEST */
++/* The handler runs once, on the main queue and after this method has returned, with the number returned here. */
+ - (NSInteger) requestCheckingOfString: (NSString *) stringToCheck
+                                 range: (NSRange) range
+                                 types: (NSTextCheckingTypes) checkingTypes
+@@ -358,10 +371,28 @@
+                                       NSOrthography *orthography,
+                                       NSInteger wordCount)) completionHandler
+ {
+-    NSUnimplementedMethod();
+-    return 0;
++    static NSInteger lastSequence;
++    NSInteger sequence = __sync_add_and_fetch(&lastSequence, 1);
++    NSString *string = [[stringToCheck copy] autorelease];
++    NSDictionary *held = [[options copy] autorelease];
++
++    if (completionHandler != nil) {
++        dispatch_async(dispatch_get_main_queue(), ^{
++          NSOrthography *orthography = nil;
++          NSInteger wordCount = 0;
++          NSArray *results = [self checkString: string
++                                         range: range
++                                         types: checkingTypes
++                                       options: held
++                        inSpellDocumentWithTag: tag
++                                   orthography: &orthography
++                                     wordCount: &wordCount];
++          completionHandler(sequence, results, orthography, wordCount);
++        });
++    }
++    return sequence;
+ }
+-#endif
++/* END_APPKIT_SPELL_REQUEST */
+ 
+ - (NSArray *) guessesForWordRange: (NSRange) range
+                          inString: (NSString *) string
+@@ -516,7 +547,8 @@
+     return 0;
+ }
+ 
+-#ifdef NS_BLOCKS
++/* START_APPKIT_SPELL_CORRECTION */
++/* No indicator is drawn: the handler hears, once and from the main queue, that nothing was accepted. */
+ - (void) showCorrectionIndicatorOfType: (NSCorrectionIndicatorType) type
+                          primaryString: (NSString *) primaryString
+                     alternativeStrings: (NSArray *) alternativeStrings
+@@ -525,9 +557,13 @@
+                      completionHandler: (void (^)(NSString *acceptedString))
+                                                 completionBlock
+ {
+-    NSUnimplementedMethod();
++    if (completionBlock != nil) {
++        dispatch_async(dispatch_get_main_queue(), ^{
++          completionBlock(nil);
++        });
++    }
+ }
+-#endif
++/* END_APPKIT_SPELL_CORRECTION */
+ 
+ - (NSString *) correctionForWordRange: (NSRange) range
+                              inString: (NSString *) string
+--- a/AppKit/include/AppKit/NSSpellChecker.h
++++ b/AppKit/include/AppKit/NSSpellChecker.h
+@@ -124,7 +124,6 @@
+                    orthography: (NSOrthography **) orthography
+                      wordCount: (NSInteger *) wordCount;
+ 
+-#ifdef NS_BLOCKS
+ - (NSInteger) requestCheckingOfString: (NSString *) stringToCheck
+                                 range: (NSRange) range
+                                 types: (NSTextCheckingTypes) checkingTypes
+@@ -135,7 +134,6 @@
+                                       NSArray *results,
+                                       NSOrthography *orthography,
+                                       NSInteger wordCount)) completionHandler;
+-#endif
+ 
+ - (NSArray *) guessesForWordRange: (NSRange) range
+                          inString: (NSString *) string
+@@ -181,7 +179,6 @@
+                inSpellDocumentWithTag: (NSInteger) tag;
+ + (BOOL) isAutomaticSpellingCorrectionEnabled;
+ 
+-#ifdef NS_BLOCKS
+ - (void) showCorrectionIndicatorOfType: (NSCorrectionIndicatorType) type
+                          primaryString: (NSString *) primaryString
+                     alternativeStrings: (NSArray *) alternativeStrings
+@@ -189,7 +186,6 @@
+                                   view: (NSView *) view
+                      completionHandler: (void (^)(NSString *acceptedString))
+                                                 completionBlock;
+-#endif
+ 
+ - (void) dismissCorrectionIndicatorForView: (NSView *) view;
+ - (void) recordResponse: (NSCorrectionResponse) response
