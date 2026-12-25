@@ -1,0 +1,70 @@
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fsync.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fsync.c
+@@ -1,6 +1,10 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/fsync.h>
+ 
+ #include <darling/emulation/common/base.h>
++#include <sys/errno.h>
++#include <sys/fcntl.h>
++
++#include <darling/emulation/conversion/duct_errno.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+@@ -16,8 +20,20 @@
+ 	int ret;
+ 
+ 	ret = LINUX_SYSCALL1(__NR_fsync, fd);
+-	if (ret < 0)
++	if (ret < 0) {
++		/* START_FSYNC_NON_VNODE */
++		// XNU answers EBADF for a closed fd and ENOTSUP for a non-vnode (pipe, socket);
++		// the host reports EINVAL or EBADF for those, so confirm with lseek only on error.
++		if (ret == -LINUX_EINVAL || ret == -LINUX_EBADF) {
++			const long seek = LINUX_SYSCALL3(__NR_lseek, fd, 0, SEEK_CUR);
++			if (seek == -LINUX_ESPIPE)
++				return -ENOTSUP;
++			if (seek == -LINUX_EBADF)
++				return -EBADF;
++		}
++		/* END_FSYNC_NON_VNODE */
+ 		ret = errno_linux_to_bsd(ret);
++	}
+ 
+ 	return ret;
+ }
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fdatasync.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/unistd/fdatasync.c
+@@ -1,6 +1,10 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/unistd/fdatasync.h>
+ 
+ #include <darling/emulation/common/base.h>
++#include <sys/errno.h>
++#include <sys/fcntl.h>
++
++#include <darling/emulation/conversion/duct_errno.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/xnu_syscall/bsd/helper/bsdthread/cancelable.h>
+@@ -11,8 +15,20 @@
+ 
+ 	CANCELATION_POINT();
+ 	ret = LINUX_SYSCALL1(__NR_fdatasync, fd);
+-	if (ret < 0)
++	if (ret < 0) {
++		/* START_FDATASYNC_NON_VNODE */
++		// XNU answers EBADF for a closed fd and ENOTSUP for a non-vnode (pipe, socket);
++		// the host reports EINVAL or EBADF for those, so confirm with lseek only on error.
++		if (ret == -LINUX_EINVAL || ret == -LINUX_EBADF) {
++			const long seek = LINUX_SYSCALL3(__NR_lseek, fd, 0, SEEK_CUR);
++			if (seek == -LINUX_ESPIPE)
++				return -ENOTSUP;
++			if (seek == -LINUX_EBADF)
++				return -EBADF;
++		}
++		/* END_FDATASYNC_NON_VNODE */
+ 		ret = errno_linux_to_bsd(ret);
++	}
+ 
+ 	return ret;
+ }

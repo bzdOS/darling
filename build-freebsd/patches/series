@@ -1236,6 +1236,8 @@ cocotron cocotron-appkit-graphics-state-stack.patch
 # NSImageRep answer CGImageForProposedRect:context:hints:, images with a drawing handler exist. Checked by
 # image-representation-probe.
 cocotron cocotron-appkit-image-representations.patch
+# xnu-fsync-not-a-file.patch: translate host EINVAL/EBADF for non-vnode fsync to XNU ENOTSUP/EBADF
+xnu xnu-fsync-not-a-file.patch
 # cocotron-layer-stack-pairing.patch: NSNull sentinel pairs a failed transparency layer begin with its end; gray layer falls back to premultiplied RGB DeviceRGB backing
 cocotron cocotron-layer-stack-pairing.patch
 # cocotron-wayland-window-memory.patch: window buffers live in shared memory, not in a file on the root disk; checked by window-memory-probe

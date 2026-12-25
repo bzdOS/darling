@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <dlfcn.h>
@@ -200,8 +201,20 @@ int main(void)
 		     detail);
 		errno = 0;
 		int fs_r = fsync(pipefd[1]);
-		snprintf(detail, sizeof(detail), "rc=%d, want -1", fs_r);
-		note("fsync-pipe-fail", fs_r == -1, detail);
+		int fs_e = errno;
+		snprintf(detail, sizeof(detail), "rc=%d errno=%d, want -1 ENOTSUP",
+		         fs_r, fs_e);
+		note("fsync-pipe-fail", (fs_r == -1 && fs_e == ENOTSUP), detail);
+		int sock = socket(AF_UNIX, SOCK_STREAM, 0);
+		if (sock >= 0) {
+			errno = 0;
+			int so_r = fsync(sock);
+			int so_e = errno;
+			snprintf(detail, sizeof(detail), "rc=%d errno=%d, want -1 ENOTSUP",
+			         so_r, so_e);
+			note("fsync-socket-enotsup", (so_r == -1 && so_e == ENOTSUP), detail);
+			close(sock);
+		}
 		close(pipefd[0]);
 		close(pipefd[1]);
 	}
