@@ -133,6 +133,7 @@ set(DS_SRCS
   \${DS}/src/utility.cpp
   \${DS}/src/registry.cpp
   \${DS}/src/darlingserver.cpp
+  \${DS}/src/user-dirs.cpp
   \${DS}/src/message.cpp
   \${DS}/src/server.cpp
   \${DS}/src/process.cpp

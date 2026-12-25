@@ -1,0 +1,235 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -71,7 +71,6 @@
+ add_subdirectory(duct-tape)
+ 
+ set(DARLINGSERVER_INIT_PROCESS "/sbin/launchd" CACHE STRING "The init process darlingserver should execute (default is \"/sbin/launchd\")")
+-set(DARLINGSERVER_XDG_USER_DIR_CMD "xdg-user-dir" CACHE STRING "The xdg-user-dir binary darlingserver should execute (default is \"xdg-user-dir\")")
+ 
+ include_directories(
+ 	include
+@@ -107,6 +106,7 @@
+ 
+ add_executable(darlingserver
+ 	src/darlingserver.cpp
++	src/user-dirs.cpp
+ 	src/server.cpp
+ 	src/message.cpp
+ 	src/call.cpp
+@@ -171,9 +171,3 @@
+ 		DARLINGSERVER_INIT_PROCESS="${DARLINGSERVER_INIT_PROCESS}"
+ 	)
+ endif()
+-
+-if (NOT "${DARLINGSERVER_XDG_USER_DIR_CMD}" STREQUAL "")
+-	target_compile_definitions(darlingserver PRIVATE
+-		DARLINGSERVER_XDG_USER_DIR_CMD="${DARLINGSERVER_XDG_USER_DIR_CMD}"
+-	)
+-endif()
+diff --git a/src/darlingserver.cpp b/src/darlingserver.cpp
+--- a/src/darlingserver.cpp
++++ b/src/darlingserver.cpp
+@@ -34,6 +34,9 @@
+ #include <fcntl.h>
+ #include <sys/resource.h>
+ #include <iostream>
++#include <fstream>
++#include <sstream>
++#include "user-dirs.hpp"
+ #include <linux/sched.h>
+ #include <sys/syscall.h>
+ #include <sys/signal.h>
+@@ -55,10 +58,6 @@
+ 	#define DARLINGSERVER_INIT_PROCESS "/sbin/launchd"
+ #endif
+ 
+-#ifndef DARLINGSERVER_XDG_USER_DIR_CMD
+-	#define DARLINGSERVER_XDG_USER_DIR_CMD "xdg-user-dir"
+-#endif
+-
+ #if DSERVER_ASAN
+ 	#include <sanitizer/lsan_interface.h>
+ #endif
+@@ -98,33 +97,6 @@
+ 	closedir(dir);
+ }
+ 
+-const char* xdgDirectory(const char* name)
+-{
+-	static char dir[4096];
+-	char* cmd = (char*) malloc(sizeof(DARLINGSERVER_XDG_USER_DIR_CMD) + 1 + strlen(name));
+-
+-	sprintf(cmd, DARLINGSERVER_XDG_USER_DIR_CMD " %s", name);
+-
+-	FILE* proc = popen(cmd, "r");
+-
+-	free(cmd);
+-
+-	if (!proc)
+-		return NULL;
+-
+-	fgets(dir, sizeof(dir)-1, proc);
+-
+-	pclose(proc);
+-
+-	size_t len = strlen(dir);
+-	if (len <= 1)
+-		return NULL;
+-
+-	if (dir[len-1] == '\n')
+-		dir[len-1] = '\0';
+-	return dir;
+-}
+-
+ void setupUserHome(const char* prefix, uid_t originalUID)
+ {
+ 	char buf[4096], buf2[4096];
+@@ -186,17 +158,24 @@
+ 		{ "VIDEOS", "Movies" },
+ 	};
+ 
+-	for (int i = 0; i < sizeof(xdgmap) / sizeof(xdgmap[0]); i++)
++	// XDG base directory rules: a relative XDG_CONFIG_HOME counts as unset
++	const char* configHome = getenv("XDG_CONFIG_HOME");
++	std::string configPath = (configHome != NULL && configHome[0] == '/')
++		? std::string(configHome) : std::string(home) + "/.config";
++	std::ifstream configFile(configPath + "/user-dirs.dirs");
++	std::ostringstream config;
++	config << configFile.rdbuf();
++
++	for (size_t i = 0; i < sizeof(xdgmap) / sizeof(xdgmap[0]); i++)
+ 	{
+-		const char* dir = xdgDirectory(xdgmap[i][0]);
+-		if (!dir)
+-			continue;
++		std::string hostDir = xdg_user_dir(config.str(), home, xdgmap[i][0])
++			.value_or(std::string(home) + "/" + xdgmap[i][1]);
+ 
+-		snprintf(buf2, sizeof(buf2), "/Volumes/SystemRoot%s", dir);
+ 		snprintf(buf, sizeof(buf), "%s/Users/%s/%s", prefix, login, xdgmap[i][1]);
+ 
+-		unlink(buf);
+-		symlink(buf2, buf);
++		int error = place_user_dir(buf, hostDir, "/Volumes/SystemRoot" + hostDir);
++		if (error != 0)
++			fprintf(stderr, "Cannot set up %s: %s\n", buf, strerror(error));
+ 	}
+ }
+ 
+diff --git a/src/user-dirs.cpp b/src/user-dirs.cpp
+new file mode 100644
+--- /dev/null
++++ b/src/user-dirs.cpp
+@@ -0,0 +1,95 @@
++#include "user-dirs.hpp"
++
++#include <errno.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++/* START_USER_DIRS
++ * contract: xdg-user-dirs without its program. A line is XDG_<NAME>_DIR="value"; a value which counts begins with
++ * "$HOME/", is "$HOME", or is absolute; a backslash quotes the next character; the last line which counts wins.
++ */
++std::optional<std::string> xdg_user_dir(const std::string& text, const std::string& home, const std::string& name)
++{
++	const std::string key = "XDG_" + name + "_DIR";
++	std::optional<std::string> result;
++
++	for (size_t start = 0, end; start < text.size(); start = end + 1)
++	{
++		end = text.find('\n', start);
++		if (end == std::string::npos)
++			end = text.size();
++
++		const std::string line = text.substr(start, end - start);
++		size_t at = 0;
++		auto blanks = [&]() {
++			while (at < line.size() && (line[at] == ' ' || line[at] == '\t'))
++				at++;
++		};
++		auto take = [&](const std::string& word) {
++			if (line.compare(at, word.size(), word) != 0)
++				return false;
++			at += word.size();
++			return true;
++		};
++
++		blanks();
++		if (!take(key))
++			continue;
++		blanks();
++		if (!take("="))
++			continue;
++		blanks();
++		if (!take("\""))
++			continue;
++
++		// only a leading, unquoted $HOME stands for the home directory
++		std::string value;
++		if (take("$HOME/"))
++			value = home + "/";
++		else if (take("$HOME\""))
++		{
++			result = home;
++			continue;
++		}
++		else if (at >= line.size() || line[at] != '/')
++			continue;
++
++		while (at < line.size() && line[at] != '"')
++		{
++			if (line[at] == '\\' && at + 1 < line.size())
++				at++;
++			value += line[at++];
++		}
++		if (at < line.size())
++			result = value;
++	}
++
++	return result;
++}
++
++int place_user_dir(const std::string& entry, const std::string& hostDir, const std::string& target)
++{
++	struct stat status;
++	const bool hostHasIt = stat(hostDir.c_str(), &status) == 0 && S_ISDIR(status.st_mode);
++
++	if (lstat(entry.c_str(), &status) == 0)
++	{
++		if (S_ISDIR(status.st_mode))
++		{
++			if (!hostHasIt)
++				return 0;
++			// rmdir refuses a directory with anything in it, which then stays
++			if (rmdir(entry.c_str()) != 0)
++				return (errno == ENOTEMPTY || errno == EEXIST) ? 0 : errno;
++		}
++		else if (unlink(entry.c_str()) != 0)
++			return errno;
++	}
++	else if (errno != ENOENT)
++		return errno;
++
++	if (hostHasIt)
++		return symlink(target.c_str(), entry.c_str()) == 0 ? 0 : errno;
++	return mkdir(entry.c_str(), 0700) == 0 ? 0 : errno;
++}
++/* END_USER_DIRS */
+diff --git a/src/user-dirs.hpp b/src/user-dirs.hpp
+new file mode 100644
+--- /dev/null
++++ b/src/user-dirs.hpp
+@@ -0,0 +1,11 @@
++#pragma once
++
++#include <optional>
++#include <string>
++
++// The directory which the text of a user-dirs.dirs file names for XDG_<name>_DIR, or nullopt without a usable line.
++std::optional<std::string> xdg_user_dir(const std::string& text, const std::string& home, const std::string& name);
++
++// Makes the guest's entry for one user directory: a link holding target when hostDir is a directory, else a real
++// directory of its own. A real entry with anything in it is the user's and stays. Returns 0 or an errno value.
++int place_user_dir(const std::string& entry, const std::string& hostDir, const std::string& target);

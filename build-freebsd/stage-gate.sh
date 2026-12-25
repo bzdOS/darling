@@ -588,7 +588,8 @@ python3 "$HERE/linux-syscall-coverage.py" --check --src "$SRCD/src/startup/mldr/
 # START_SERVER_HOST_CHECKS
 # Host checks, no guest: which call a reply of darlingserver belongs to (rpc-own-reply-check.sh), how long the memory
 # of a shared region lives (shared-memory-selftest), what a message with descriptors, a refused one or a full peer does
-# to the send queue (message-selftest), what a kqueue channel client may do to the event loop (monitor-selftest), that
+# to the send queue (message-selftest), what a kqueue channel client may do to the event loop (monitor-selftest), where the
+# guest's Desktop, Downloads and the like lead (user-dirs-selftest), that
 # the build goes red on a failing step and builds an image again when its inputs changed (test-build-inputs.sh), that
 # the CPU time told of tasks and threads never goes back (cpu-times-check.sh), that a build leaves nothing of root's
 # in a tree of its user (tree-owner-test.sh), and that no script writes a fixed name in /tmp (fixed-tmp-names-check.sh).
@@ -616,7 +617,7 @@ host_checks() { # "NAME script" ...
 	[ "$_hcf" = 0 ] || stage_fail
 }
 host_checks "RPC-REPLY rpc-own-reply-check.sh" "SHARED-MEMORY shared-memory-selftest/run.sh" \
-	"SEND-QUEUE message-selftest/run.sh" "EVENT-LOOP monitor-selftest/run.sh" "BUILD-INPUTS test-build-inputs.sh" \
+	"SEND-QUEUE message-selftest/run.sh" "EVENT-LOOP monitor-selftest/run.sh" "USER-DIRS user-dirs-selftest/run.sh" "BUILD-INPUTS test-build-inputs.sh" \
 	"CPU-TIMES cpu-times-check.sh" "TREE-OWNER tree-owner-test.sh" "FIXED-TMP-NAMES fixed-tmp-names-check.sh" \
 	"MEDIA-WORDS media-words-check.sh" "CSOPS-SIGNATURE csops-signature-test.sh" \
 	"QUIET-START ../tests/host/mldr-quiet-start-test.sh" \
