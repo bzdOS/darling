@@ -22,64 +22,231 @@ export PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
 if [ "${1:-}" = "--gate" ]; then
 	GV=WINDOW-GATE-VERDICT
 	GUEST_PROBE="${WINDOW_GATE_GUEST_PROBE:-$SRC/build-freebsd/guest-probe.sh}"
+	# START_WINDOW_GATE_SHARE
+	# Contract: the processor share of a window is that of guest-probe.sh and selftests-run.sh, one file for all three.
+	# A probe that failed while the machine got less than STARVED_SHARE of its processor runs once more, alone, after
+	# the list; its second result is final, and a second starved failure reads "FAIL starved share=NN" with starved=N in
+	# the summary. More than AGAIN_MOST failures in one run retry nobody, and the gate stays red.
+	NAME=window-gate
+	eval "$(sed -n '/^# START_METER$/,/^# END_METER$/p;/^# START_PROCESSOR_SHARE$/,/^# END_PROCESSOR_SHARE$/p' "$SRC/build-freebsd/guest-probe.sh")"
+	METER_LOG="${BD}/${NAME}.meter"
+	METER=${PROBE_METER:-}
+	GATE_METER_BIN=
+	gate_meter_start() {
+		if [ -z "$METER" ] && [ "${WINDOW_GATE_SELFTEST:-}" != 1 ]; then
+			GATE_METER_BIN=$(mktemp "${BD}/wg-meter.XXXXXX") || return 1
+			if "${PROBE_HOST_CC:-cc}" -O2 -o "$GATE_METER_BIN" "$SRC/build-freebsd/host-meter.c" >&2; then
+				METER="$GATE_METER_BIN"
+			else
+				rm -f "$GATE_METER_BIN"; GATE_METER_BIN=
+				echo "$GV DETAIL the processor meter did not build, no probe runs again"
+			fi
+		fi
+		meter_start
+	}
+	gate_meter_stop() {
+		meter_stop
+		[ -z "$GATE_METER_BIN" ] || { rm -f "$GATE_METER_BIN"; GATE_METER_BIN=; }
+	}
+	gate_probe_once() { # probe-name seconds probe-cmd...
+		_p=$1; _sec=$2; shift 2
+		_from=$(date +%s)
+		_out=$("$@" "$_p" "$_sec" 2>&1 </dev/null); _rc=$?
+		_to=$(date +%s)
+		_line=$(printf '%s\n' "$_out" | grep -a '^PROBE-OK\|^PROBE-FAIL\|^PROBE-RAN \|^PROBE-UNTESTED' | tail -1)
+		case "$_line" in
+		PROBE-OK*) _verdict=pass ;;
+		PROBE-FAIL*|PROBE-RAN*|PROBE-UNTESTED*) _verdict=fail ;;
+		*) _verdict=no-verdict ;;
+		esac
+		# rc!=0 is red even if a verdict line says OK
+		if [ "$_rc" -ne 0 ] && [ "$_verdict" = pass ]; then _verdict=fail; fi
+		_got=$(meter_share "$_from" "$_to")
+		_share=${_got%% *}
+		if [ -n "$_share" ]; then
+			echo "WINDOW-GATE-DETAIL ran $_p $_verdict share=$_share"
+		else
+			echo "WINDOW-GATE-DETAIL ran $_p $_verdict"
+		fi
+	}
+	gate_item_line() { # probe-name verdict [share]
+		case "$2" in
+		pass) _ok=$((_ok+1)); echo "$GV item $1 pass" ;;
+		fail) _fail=$((_fail+1)); _bad="$_bad $1:fail"; echo "$GV item $1 FAIL" ;;
+		no-verdict) _fail=$((_fail+1)); _bad="$_bad $1:no-verdict"; echo "$GV item $1 FAIL no-verdict" ;;
+		starved) _fail=$((_fail+1)); _starved=$((_starved+1)); _bad="$_bad $1:starved"; echo "$GV item $1 FAIL starved share=$3" ;;
+		esac
+	}
 	gate_read_list() { # file
 		awk '/^[[:space:]]*(#|$)/{next}{print $1, ($2 ? $2 : 120)}' "$1"
 	}
 	window_gate_run() { # list-file probe-cmd...
 		_list=$1; shift
-		_ok=0; _fail=0; _bad=""
+		_ok=0; _fail=0; _bad=""; _starved=0; _retried=0; _run_fail=0; _prov=""
+		gate_meter_start
 		while read -r _p _sec; do
 			[ -n "$_p" ] || continue
-			_out=$("$@" "$_p" "${_sec:-120}" 2>&1 </dev/null); _rc=$?
-			_line=$(printf '%s\n' "$_out" | grep -a '^PROBE-OK\|^PROBE-FAIL\|^PROBE-RAN \|^PROBE-UNTESTED' | tail -1)
-			case "$_line" in
-			PROBE-OK*) _verdict=pass ;;
-			PROBE-FAIL*|PROBE-RAN*|PROBE-UNTESTED*) _verdict=fail ;;
-			*) _verdict=no-verdict ;;
-			esac
-			# rc!=0 is red even if a verdict line says OK
-			if [ "$_rc" -ne 0 ] && [ "$_verdict" = pass ]; then _verdict=fail; fi
-			case "$_verdict" in
-			pass) _ok=$((_ok+1)); echo "$GV item $_p pass" ;;
-			fail) _fail=$((_fail+1)); _bad="$_bad ${_p}:fail"; echo "$GV item $_p FAIL" ;;
-			*) _fail=$((_fail+1)); _bad="$_bad ${_p}:no-verdict"; echo "$GV item $_p FAIL no-verdict" ;;
-			esac
+			_s=${_sec:-120}
+			gate_probe_once "$_p" "$_s" "$@"
+			_prov="$_prov $_p|$_s|$_verdict|${_share:-}|$_from|$_to"
+			[ "$_verdict" = pass ] || _run_fail=$((_run_fail+1))
 		done < "$_list"
-		if [ "$_fail" -eq 0 ]; then echo "$GV pass ok=$_ok fail=0"; return 0; fi
-		echo "$GV FAIL ok=$_ok fail=$_fail bad=$_bad"; return 1
+		if [ "$_run_fail" -gt "$AGAIN_MOST" ]; then
+			echo "WINDOW-GATE-DETAIL $_run_fail probes failed, more than $AGAIN_MOST: none runs again"
+			for _row in $_prov; do
+				_p=${_row%%|*}; _rest=${_row#*|}; _rest=${_rest#*|}; _verdict=${_rest%%|*}
+				gate_item_line "$_p" "$_verdict"
+			done
+		else
+			for _row in $_prov; do
+				_p=${_row%%|*}; _rest=${_row#*|}; _sec=${_rest%%|*}; _rest=${_rest#*|}
+				_verdict=${_rest%%|*}; _rest=${_rest#*|}; _share=${_rest%%|*}; _rest=${_rest#*|}
+				_from=${_rest%%|*}; _to=${_rest#*|}
+				if [ "$_verdict" != pass ] && [ -n "$_share" ] && [ "$_share" -lt "$STARVED_SHARE" ]; then
+					_retried=$((_retried+1))
+					echo "WINDOW-GATE-DETAIL item $_p failed at share=$_share ($_from..$_to), below $STARVED_SHARE: not measured, running it again alone"
+					gate_probe_once "$_p" "$_sec" "$@"
+					if [ "$_verdict" != pass ] && [ -n "$_share" ] && [ "$_share" -lt "$STARVED_SHARE" ]; then
+						gate_item_line "$_p" starved "$_share"
+					else
+						gate_item_line "$_p" "$_verdict"
+					fi
+				else
+					gate_item_line "$_p" "$_verdict"
+				fi
+			done
+		fi
+		gate_meter_stop
+		if [ "$_fail" -eq 0 ]; then echo "$GV pass ok=$_ok fail=0 retried=$_retried starved=$_starved"; return 0; fi
+		echo "$GV FAIL ok=$_ok fail=$_fail bad=$_bad retried=$_retried starved=$_starved"; return 1
 	}
+	# END_WINDOW_GATE_SHARE
 	# selftest: pure function/flow check, no sway, no slot dirs, before locks
 	if [ "${WINDOW_GATE_SELFTEST:-}" = 1 ]; then
 		_t=$(mktemp -d "${TMPDIR:-/tmp}/wg-selftest.XXXXXX") || { echo "$GV FAIL selftest-mktemp"; exit 1; }
+		cat > "$_t/fake-probe.sh" <<'F'
+#!/bin/sh
+_p=$1
+_n=$(cat "$WG_TEST_DIR/count.$_p" 2>/dev/null); _n=$((_n+1)); echo "$_n" > "$WG_TEST_DIR/count.$_p"
+echo "$_p" >> "$WG_TEST_DIR/calls"
+[ "$WG_CASE" = ran-order ] && echo "WG-SELFTEST-MARK start $_p" >> "$WG_TEST_DIR/trace"
+if [ "$WG_CASE" = sig ] && [ "$_p" = second-probe ]; then
+  kill -TERM "$(cat "$WG_TEST_DIR/gate.pid" 2>/dev/null)" 2>/dev/null
+  sleep 2
+fi
+w=1.000; say="PROBE-OK $_p: ok"; rc=0
+case "$WG_CASE:$_p:$_n" in
+  starved-pass:starved-once:1) w=10.000; say="PROBE-FAIL starved-once: timeout"; rc=1 ;;
+  starved-pass:starved-once:*) ;;
+  starved-twice:starved-twice:*) w=10.000; say="PROBE-FAIL starved-twice: timeout"; rc=1 ;;
+  fed-fail:fed-fail:*) say="PROBE-FAIL fed-fail: wrong"; rc=1 ;;
+  too-many:st-*:*) w=10.000; say="PROBE-FAIL $_p: timeout"; rc=1 ;;
+  ran-order:*:*) ;;
+  sig:*:*) ;;
+  base:good-probe:*) ;;
+  base:bad-probe:*) say="PROBE-FAIL bad-probe: boom"; rc=1 ;;
+  base:empty-probe:*) say="something else" ;;
+  base:rc-probe:*) say="PROBE-OK rc-probe: says ok"; rc=7 ;;
+  *) say="PROBE-FAIL $_p: unknown"; rc=1 ;;
+esac
+awk -v now="$(date +%s)" -v w="$w" 'BEGIN {
+  for (i = 0; i < 100; i++) printf "%.3f 1.000 0.000\n", now
+  for (i = 0; i < 25; i++) printf "%.3f %s 0.000\n", now, w
+}' > "$METER_LOG"
+echo "$say"
+exit $rc
+F
+		chmod +x "$_t/fake-probe.sh"
+		export WG_TEST_DIR="$_t" METER_LOG="$_t/meter"
+		wg_fail() { echo "$GV SELFTEST FAIL $*"; rm -rf "$_t"; exit 1; }
+		wg_case() { # name expected-calls expected-rc check...
+			_case=$1; _calls=$2; _want_rc=$3; shift 3
+			: > "$_t/calls"; rm -f "$_t"/count.*
+			WG_CASE=$_case; export WG_CASE
+			_o=$(window_gate_run "$_t/list.txt" sh "$_t/fake-probe.sh" 2>&1); _rc=$?
+			_got=$(wc -l < "$_t/calls" | tr -d ' ')
+			echo "WG-SELFTEST case=$_case calls=$_got rc=$_rc"
+			printf '%s\n' "$_o"
+			_bad=
+			[ "$_got" = "$_calls" ] && [ "$_rc" = "$_want_rc" ] || _bad=" calls=$_got want=$_calls rc=$_rc want=$_want_rc"
+			for _want in "$@"; do
+				case $_want in
+				\!*) printf '%s\n' "$_o" | grep -qF -- "${_want#\!}" && _bad="$_bad unexpected(${_want#\!})" ;;
+				*) printf '%s\n' "$_o" | grep -qF -- "$_want" || _bad="$_bad missing($_want)" ;;
+				esac
+			done
+			[ -z "$_bad" ] || wg_fail "$_case:$_bad"
+		}
 		cat > "$_t/list.txt" <<'L'
 good-probe 10
 bad-probe 10
 empty-probe 10
 rc-probe 10
 L
-		cat > "$_t/fake-probe.sh" <<'F'
+		wg_case base 4 1 \
+			"WINDOW-GATE-DETAIL ran good-probe pass share=100" \
+			"WINDOW-GATE-DETAIL ran bad-probe fail share=100" \
+			"WINDOW-GATE-DETAIL ran rc-probe fail share=100" \
+			"$GV item good-probe pass" "$GV item bad-probe FAIL" \
+			"$GV item empty-probe FAIL no-verdict" "$GV item rc-probe FAIL" \
+			"$GV FAIL ok=1 fail=3 bad=" "retried=0 starved=0" '!starved share='
+		printf 'starved-once 10\n' > "$_t/list.txt"
+		wg_case starved-pass 2 0 \
+			"WINDOW-GATE-DETAIL ran starved-once fail share=35" \
+			"WINDOW-GATE-DETAIL ran starved-once pass share=100" \
+			"WINDOW-GATE-DETAIL item starved-once failed at share=35 " \
+			"$GV item starved-once pass" \
+			"$GV pass ok=1 fail=0 retried=1 starved=0" '!FAIL starved share='
+		printf 'starved-twice 10\n' > "$_t/list.txt"
+		wg_case starved-twice 2 1 \
+			"WINDOW-GATE-DETAIL ran starved-twice fail share=35" \
+			"$GV item starved-twice FAIL starved share=35" \
+			"$GV FAIL ok=0 fail=1 bad= starved-twice:starved retried=1 starved=1"
+		printf 'fed-fail 10\n' > "$_t/list.txt"
+		wg_case fed-fail 1 1 \
+			"$GV item fed-fail FAIL" \
+			"$GV FAIL ok=0 fail=1 bad= fed-fail:fail retried=0 starved=0" '!starved share='
+		awk -v n="$AGAIN_MOST" 'BEGIN { for (i = 1; i <= n + 1; i++) printf "st-%d 10\n", i }' > "$_t/list.txt"
+		wg_case too-many $((AGAIN_MOST+1)) 1 \
+			"WINDOW-GATE-DETAIL $((AGAIN_MOST+1)) probes failed, more than $AGAIN_MOST: none runs again" \
+			"$GV FAIL ok=0 fail=$((AGAIN_MOST+1)) " "retried=0 starved=0" '!FAIL starved share='
+		# the first "ran" line must be printed before the second probe starts, in the same output
+		printf 'first-probe 10\nsecond-probe 10\n' > "$_t/list.txt"
+		WG_CASE=ran-order; export WG_CASE
+		: > "$_t/calls"; : > "$_t/trace"; rm -f "$_t"/count.*
+		_o=$(window_gate_run "$_t/list.txt" sh "$_t/fake-probe.sh" >> "$_t/trace" 2>&1); _rc=$?
+		_got=$(wc -l < "$_t/calls" | tr -d ' ')
+		_ran=$(grep -nF 'WINDOW-GATE-DETAIL ran first-probe' "$_t/trace" | head -1 | cut -d: -f1)
+		_mark=$(grep -nF 'WG-SELFTEST-MARK start second-probe' "$_t/trace" | head -1 | cut -d: -f1)
+		[ "$_got" = 2 ] && [ "$_rc" = 0 ] || wg_fail "ran-order: calls=$_got rc=$_rc"
+		[ -n "$_ran" ] && [ -n "$_mark" ] && [ "$_ran" -lt "$_mark" ] || wg_fail "ran-order: ran-first=$_ran mark-second=$_mark"
+		echo "WG-SELFTEST case=ran-order calls=$_got rc=$_rc ran-first-line=$_ran mark-second-line=$_mark"
+		sed -n '1,8p' "$_t/trace"
+		# a signal aborts the gate itself: the meter must die on EXIT and the first "ran" line must already be out
+		cat > "$_t/fake-meter.sh" <<'M'
 #!/bin/sh
-case "$1" in
-  good-probe) echo "PROBE-OK good-probe: ok"; exit 0 ;;
-  bad-probe) echo "PROBE-FAIL bad-probe: boom"; exit 1 ;;
-  empty-probe) echo "something else"; exit 0 ;;
-  rc-probe) echo "PROBE-OK rc-probe: says ok"; exit 7 ;;
-  *) echo "PROBE-FAIL $1: unknown"; exit 1 ;;
-esac
-F
-		chmod +x "$_t/fake-probe.sh"
-		_o=$(window_gate_run "$_t/list.txt" sh "$_t/fake-probe.sh" 2>&1); _rc=$?
+echo "$$" > "$WG_TEST_DIR/meter.pid"
+exec sleep 86400
+M
+		chmod +x "$_t/fake-meter.sh"
+		printf 'first-probe 10\nsecond-probe 10\n' > "$_t/sig.list"
+		(
+			WINDOW_GATE_SELFTEST=2 DARLING_LOCK_HELD=1 WG_CASE=sig \
+			WINDOW_GATE_GUEST_PROBE="$_t/fake-probe.sh" PROBE_METER="$_t/fake-meter.sh" \
+			sh "$0" --gate "$_t/sig.list" > "$_t/sig.log" 2>&1
+		) & _gate_pid=$!
+		_i=0; while kill -0 "$_gate_pid" 2>/dev/null && [ "$_i" -lt 20 ]; do sleep 1; _i=$((_i+1)); done
+		if kill -0 "$_gate_pid" 2>/dev/null; then kill -TERM "$_gate_pid" 2>/dev/null; wg_fail "sig: gate did not exit"; fi
+		wait "$_gate_pid"; _sig_rc=$?
+		_meter_pid=$(cat "$_t/meter.pid" 2>/dev/null)
+		[ -n "$_meter_pid" ] || wg_fail "sig: meter never started"
+		! kill -0 "$_meter_pid" 2>/dev/null || wg_fail "sig: meter $_meter_pid still alive after rc=$_sig_rc"
+		[ "$_sig_rc" -ne 0 ] || wg_fail "sig: rc=0 after TERM"
+		grep -qF 'WINDOW-GATE-DETAIL ran first-probe' "$_t/sig.log" || wg_fail "sig: no ran line for first probe"
+		echo "WG-SELFTEST case=sig rc=$_sig_rc meter=$_meter_pid=gone ran-first=yes"
+		sed -n '1,8p' "$_t/sig.log"
 		rm -rf "$_t"
-		echo "$_o" | grep -q "^$GV item good-probe pass$" && \
-		echo "$_o" | grep -q "^$GV item bad-probe FAIL$" && \
-		echo "$_o" | grep -q "^$GV item empty-probe FAIL no-verdict$" && \
-		echo "$_o" | grep -q "^$GV item rc-probe FAIL$" && \
-		echo "$_o" | grep -q "^$GV FAIL ok=1 fail=3 " && [ "$_rc" -ne 0 ] || {
-			echo "$GV SELFTEST FAIL"
-			echo "$_o"
-			exit 1
-		}
-		echo "$GV SELFTEST pass no-verdict=red rc-nonzero=red"
+		echo "$GV SELFTEST pass base=red starved-pass=green starved-twice=red fed-fail=no-retry too-many=$((AGAIN_MOST+1))=no-retry ran-order=streamed sig=meter-stopped"
 		exit 0
 	fi
 	shift
@@ -96,11 +263,17 @@ F
 	XR=$RUN/xdg; mkdir -p "$XR" && chmod 700 "$XR"
 	SWAYPID=
 	cleanup_gate() {
+		gate_meter_stop
 		[ -n "$SWAYPID" ] && kill "$SWAYPID" 2>/dev/null
 		[ -n "$SWAYPID" ] && sleep 1 && kill -9 "$SWAYPID" 2>/dev/null
 		rm -rf "$RUN"; rm -f "$_list"
 	}
-	trap cleanup_gate EXIT INT TERM HUP
+	trap cleanup_gate EXIT
+	trap 'exit 2' INT TERM HUP
+	if [ "${WINDOW_GATE_SELFTEST:-}" = 2 ]; then
+		[ -z "${WG_TEST_DIR:-}" ] || echo "$$" > "$WG_TEST_DIR/gate.pid"
+		WD=fake
+	else
 	# START_WAYLAND_ACTIVATION_GATE
 	# sway only marks urgent by default; own-window activation needs focus_on_window_activation focus.
 	GATE_SWAY_CONF="$RUN/sway-gate.conf"
@@ -126,6 +299,7 @@ F
 	i=0; while [ ! -S "$XR/wayland-1" ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
 	WD=$(ls "$XR" | grep -E "^wayland-[0-9]+$" | head -1)
 	[ -n "$WD" ] || { echo "$GV FAIL sway did not start"; exit 1; }
+	fi
 	# probe runs inherit the compositor socket; guest-probe.sh handles build/launch/verdict/crash/stale images
 	window_gate_run "$_list" env PROBE_ENV="XDG_RUNTIME_DIR=$XR WAYLAND_DISPLAY=$WD DARLING_GUEST_EXPOSE=$XR" sh "$GUEST_PROBE"
 	_rc=$?
