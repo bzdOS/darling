@@ -1,0 +1,268 @@
+diff --git a/AppKit/NSTextView.subproj/NSTextView.m b/AppKit/NSTextView.subproj/NSTextView.m
+--- a/AppKit/NSTextView.subproj/NSTextView.m
++++ b/AppKit/NSTextView.subproj/NSTextView.m
+@@ -96,6 +96,60 @@
+ - (void) _continuousSpellCheck;
+ @end
+ 
++/* START_TEXT_CHARACTER_STEP */
++// Positions count UTF-16 units; a composed character is a surrogate pair or a base with its marks, and the
++// insertion point stands beside it, never inside.
++static NSRange character_at(NSString *s, NSUInteger at) {
++    NSRange range = [s rangeOfComposedCharacterSequenceAtIndex: at];
++
++    if (range.location == NSNotFound || range.location > at || NSMaxRange(range) <= at)
++        range = NSMakeRange(at, 1);
++    return range;
++}
++
++static NSUInteger next_character(NSString *s, NSUInteger at) {
++    NSUInteger length = [s length];
++
++    return at < length ? MIN(NSMaxRange(character_at(s, at)), length) : length;
++}
++
++static NSUInteger previous_character(NSString *s, NSUInteger at) {
++    at = MIN(at, [s length]);
++    return at > 0 ? character_at(s, at - 1).location : 0;
++}
++
++static NSUInteger character_start(NSString *s, NSUInteger at) {
++    NSUInteger length = [s length];
++
++    return at < length ? character_at(s, at).location : length;
++}
++
++// What Backspace removes before at: one mark off a letter, a surrogate pair or an emoji as a whole.
++static NSRange backspace_range(NSString *s, NSUInteger at) {
++    NSUInteger start = previous_character(s, at), end = at;
++    unichar last = [s characterAtIndex: at - 1];
++
++    if ([[NSCharacterSet nonBaseCharacterSet] characterIsMember: last]) {
++        BOOL emoji = NO;
++
++        for (NSUInteger i = start; i < at; i++) {
++            unichar unit = [s characterAtIndex: i];
++
++            if (unit >= 0xFE00 && unit <= 0xFE0F) // a variation selector makes one sign of the whole
++                emoji = YES;
++        }
++        if (!emoji)
++            start = at - 1;
++    } else if (last >= 0xD800 && last <= 0xDBFF && end < [s length]) {
++        unichar low = [s characterAtIndex: end];
++
++        if (low >= 0xDC00 && low <= 0xDFFF) // the insertion point was put between the halves
++            end++;
++    }
++    return NSMakeRange(start, end - start);
++}
++/* END_TEXT_CHARACTER_STEP */
++
+ @implementation NSTextView
+ - (void) configureMenu {
+     static NSMenu *menu = nil;
+@@ -1142,11 +1196,7 @@
+         range.location = NSMaxRange(range);
+         range.length = 0;
+     } else {
+-        NSUInteger length = [[self string] length];
+-
+-        range.location++;
+-        if (range.location > length)
+-            range.location = length;
++        range.location = next_character([self string], range.location);
+     }
+ 
+     [self _setAndScrollToRange: range];
+@@ -1154,17 +1204,19 @@
+ 
+ - (void) moveForwardAndModifySelection: sender {
+     NSString *string = [_textStorage string];
+-    NSUInteger length = [string length];
+     NSRange range = [self selectedRange];
+     BOOL downstream = (range.location >= _selectionOrigin);
+ 
+     if (downstream) {
+-        if (NSMaxRange(range) < length) {
+-            range.length++;
+-        }
++        NSUInteger end = NSMaxRange(range);
++
++        range.length += next_character(string, end) - end;
+     } else {
+-        range.location++;
+-        range.length--;
++        NSUInteger delta = next_character(string, range.location) - range.location;
++
++        delta = MIN(delta, range.length);
++        range.location += delta;
++        range.length -= delta;
+     }
+ 
+     [self _setAndScrollToRange: range upstream: (downstream == NO)];
+@@ -1244,6 +1296,7 @@
+             range.location = nextLine.location + offset;
+             if (range.location > end)
+                 range.location = end;
++            range.location = character_start(string, range.location);
+         }
+ 
+         [self _setAndScrollToRange: range];
+@@ -1274,6 +1327,7 @@
+             delta = nextLine.location + offset;
+             if (delta > end)
+                 delta = end;
++            delta = character_start([_textStorage string], delta);
+         }
+     }
+     delta -= (downstream ? NSMaxRange(range) : range.location);
+@@ -1328,6 +1382,8 @@
+                 else
+                     range.location = NSMaxRange(prevLine) - 1;
+             }
++            range.location =
++                    character_start([_textStorage string], range.location);
+         } else
+             range.location = 0;
+ 
+@@ -1355,6 +1411,7 @@
+             delta = prevLine.location + offset;
+             if (delta >= NSMaxRange(prevLine))
+                 delta = NSMaxRange(prevLine) - 1;
++            delta = character_start([_textStorage string], delta);
+         } else
+             delta = 0;
+     }
+@@ -1437,28 +1494,28 @@
+     if (range.length > 0)
+         range.length = 0;
+     else {
+-        NSUInteger length = [[self string] length];
+-
+-        range.location--;
+-        if (range.location > length)
+-            range.location = 0;
++        range.location = previous_character([self string], range.location);
+     }
+ 
+     [self _setAndScrollToRange: range];
+ }
+ 
+ - (void) moveBackwardAndModifySelection: sender {
++    NSString *string = [_textStorage string];
+     NSRange range = [self selectedRange];
+     BOOL upstream = (NSMaxRange(range) <= _selectionOrigin);
+ 
+     if (upstream) {
+-        if (range.location > 0) {
+-            range.location--;
+-            range.length++;
+-        }
+-    } else
+-        range.length--;
++        NSUInteger previous = previous_character(string, range.location);
++
++        range.length += range.location - previous;
++        range.location = previous;
++    } else {
++        NSUInteger end = NSMaxRange(range);
+ 
++        range.length -= MIN(end - previous_character(string, end), range.length);
++    }
++
+     [self _setAndScrollToRange: range upstream: upstream];
+ }
+ 
+@@ -1557,12 +1614,18 @@
+         [self _replaceCharactersInRange: range withString: @""];
+         [self didChangeText];
+     } else {
+-        range.length = 1;
++        NSString *string = [self string];
+ 
+-        if (![self _delegateChangeTextInRange: range replacementString: @""])
+-            return;
++        if (range.location < [string length]) { // nothing follows the end
++            NSUInteger start = character_start(string, range.location);
+ 
+-        if (NSMaxRange(range) <= [[self string] length]) { // TEST
++            range = NSMakeRange(
++                    start, next_character(string, range.location) - start);
++
++            if (![self _delegateChangeTextInRange: range
++                                replacementString: @""])
++                return;
++
+             [self _replaceCharactersInRange: range
+                                  withString: @""
+                      allowsTypingCoalescing: YES];
+@@ -1584,13 +1647,11 @@
+         [self didChangeText];
+     } else {
+         if (range.location > 0) {
+-            range.location--;
+-            if (![self _delegateChangeTextInRange: NSMakeRange(range.location,
+-                                                               1)
+-                                replacementString: @""])
++            range = backspace_range([self string], range.location);
++            if (![self _delegateChangeTextInRange: range replacementString: @""])
+                 return;
+ 
+-            [self _replaceCharactersInRange: NSMakeRange(range.location, 1)
++            [self _replaceCharactersInRange: range
+                                  withString: @""
+                      allowsTypingCoalescing: YES];
+             [self didChangeText];
+@@ -3149,8 +3210,10 @@
+     if (firstRange.location == NSNotFound)
+         return;
+ 
+-    if (fraction >= 0.5)
+-        firstRange.location++;
++    firstRange.location =
++            fraction >= 0.5
++                    ? next_character([_textStorage string], firstRange.location)
++                    : character_start([_textStorage string], firstRange.location);
+ 
+     if (firstRange.location < [_textStorage length])
+         firstRange = [self selectionRangeForProposedRange: firstRange
+@@ -3183,8 +3246,12 @@
+         if (lastRange.location == NSNotFound)
+             continue;
+ 
+-        if (fraction >= 0.5)
+-            lastRange.location++;
++        lastRange.location =
++                fraction >= 0.5
++                        ? next_character([_textStorage string],
++                                         lastRange.location)
++                        : character_start([_textStorage string],
++                                          lastRange.location);
+ 
+         if (lastRange.location < [_textStorage length])
+             lastRange = [self selectionRangeForProposedRange: lastRange
+@@ -3238,8 +3305,9 @@
+     if (location == NSNotFound)
+         return NO;
+ 
+-    if (fraction >= 0.5)
+-        location++;
++    location = fraction >= 0.5
++                       ? next_character([_textStorage string], location)
++                       : character_start([_textStorage string], location);
+ 
+     [_selectedRanges removeAllObjects];
+     [_selectedRanges
+@@ -3276,8 +3344,9 @@
+     if (location == NSNotFound)
+         return NO;
+ 
+-    if (fraction >= 0.5)
+-        location++;
++    location = fraction >= 0.5
++                       ? next_character([_textStorage string], location)
++                       : character_start([_textStorage string], location);
+ 
+     [self _replaceCharactersInRange: NSMakeRange(location, 0)
+                          withString: string];

@@ -1148,6 +1148,8 @@ cocotron cocotron-appkit-panel-type-names.patch
 cocotron cocotron-appkit-window-fullscreen-mask.patch
 # darlingserver-user-dirs.patch: the server reads user-dirs.dirs instead of running xdg-user-dir
 darlingserver darlingserver-user-dirs.patch
+# cocotron-appkit-character-step.patch: NSTextView moves and deletes over a whole composed character
+cocotron cocotron-appkit-character-step.patch
 # udp-options.patch: UDP options and cmsg types for QUIC
 xnu udp-options.patch
 # xnu-silent-success.patch: calls which answered success and did nothing now do it, or refuse as XNU does
