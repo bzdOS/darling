@@ -1,0 +1,53 @@
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -509,9 +509,21 @@
+ - (void) setStyleMask: (NSWindowStyleMask) mask {
+     NSWindowStyleMask oldMask = _styleMask;
+ 
++    // START_NSWINDOW_STYLE_FULLSCREEN
++    /* The full screen bit is AppKit's: only its own change of full screen moves it. Any other mask keeps the window's
++     * bit, and the window system is told the one it holds, so that nothing is asked of it. */
++    NSWindowStyleMask fullScreen = NSWindowStyleMaskFullScreen;
++    NSWindowStyleMask platformFullScreen = mask & fullScreen;
++    if (!_movingFullScreenBit) {
++        mask = (mask & ~fullScreen) | (_styleMask & fullScreen);
++        platformFullScreen = [_platformWindow styleMask] & fullScreen;
++    }
++    _movingFullScreenBit = NO; // not for a mask set from inside this one
++    // END_NSWINDOW_STYLE_FULLSCREEN
++
+     _styleMask = mask;
+     [self _windowButtonsDidChangeStyleMask: oldMask];
+-    [_platformWindow setStyleMask: _styleMask];
++    [_platformWindow setStyleMask: (mask & ~fullScreen) | platformFullScreen];
+     // The strip first: the limits are those of the frame, and the frame
+     // around the same content depends on the strip.
+     [self _syncMenuViewForStyleMask];
+@@ -3045,11 +3057,16 @@
+     [self postNotificationName: entering ? NSWindowWillEnterFullScreenNotification
+                                          : NSWindowWillExitFullScreenNotification];
+ 
++    // START_NSWINDOW_FULLSCREEN_MASK_WRITE
++    // through the public method, which applications override to follow the state
++    _movingFullScreenBit = YES;
+     if (entering) {
+         [self setStyleMask: _styleMask | NSWindowStyleMaskFullScreen];
+     } else {
+         [self setStyleMask: _styleMask & ~NSWindowStyleMaskFullScreen];
+     }
++    _movingFullScreenBit = NO;
++    // END_NSWINDOW_FULLSCREEN_MASK_WRITE
+     // the end of the change is told from the run loop: an application waits for it after this method returns
+     [self performSelectorOnMainThread: @selector(_fullScreenChangeAsked)
+                            withObject: nil
+--- a/AppKit/include/AppKit/NSWindow.h
++++ b/AppKit/include/AppKit/NSWindow.h
+@@ -188,6 +188,8 @@
+     NSWindowOrderingMode _childOrdering;
+     // what is still to be posted for the change of full screen under way; none once the window is closed
+     NSNotificationName _fullScreenEnd;
++    // set while a change of full screen writes its bit into the style mask
++    BOOL _movingFullScreenBit;
+ 
+     NSString *_representedFilename;
+     NSString *_title;

@@ -62,3 +62,4 @@ spawn-special-port-probe duplicate spawn-port-actions-probe
 function-keys-probe script window-draw-probe.sh
 window-decoration-probe script window-draw-probe.sh
 window-drag-probe script window-draw-probe.sh
+window-fullscreen-probe script window-draw-probe.sh

@@ -5,6 +5,8 @@
  * views ask before they drag; elsewhere the answer is -1. A window movable by its background moves on a press on a view
  * that lets it (-mouseDownCanMoveWindow), and a view with a -mouseDown: of its own keeps the press. Nothing is asked
  * without a held button, and a tiled window, whose compositor ignores the request, gets one mouseUp for its press.
+ * The empty place of a row of title bar accessory views moves a window that its background does not move, and a window
+ * in full screen is moved by neither the window system nor AppKit.
  * Needs a headless wlroots compositor with virtual input that floats windows titled "window-drag-floating" (sway as the
  * window gate configures it). The only link dependency is libSystem; everything else is loaded at run time.
  * Prints "WINDOW-DRAG <case> ok|FAIL (...)" and then "PROBE-OK window-drag: N cases" or
@@ -380,6 +382,32 @@ int main(void)
 	snprintf(detail, sizeof detail, "downs=%d ups-held=%d ups=%d stayed=%d", d.downs, d.ups_held, d.ups, stayed);
 	result("own-mouse-down-keeps-the-press", d.downs == 1 && d.ups_held == 0 && d.ups == 1 && stayed, detail);
 
+	/* the row of a trailing accessory view, 30 points high: empty to the left of the view */
+	SEND(void)(window, S("close"));
+	pump(500);
+	window = open_window(TITLED, 400, 300, "window-drag-floating");
+	Rect tab = { 0, 0, 100, 30 };
+	id tabs = SEND(id, Rect)(SEND(id)(C("NSView"), S("alloc")), S("initWithFrame:"), tab);
+	id accessory = SEND(id)(SEND(id)(C("NSTitlebarAccessoryViewController"), S("alloc")), S("init"));
+	SEND(void, id)(accessory, S("setView:"), tabs);
+	SEND(void, long)(accessory, S("setLayoutAttribute:"), 6);
+	SEND(void, id)(window, S("addTitlebarAccessoryViewController:"), accessory);
+	pump(500);
+	found = locate();
+	/* the row is what lies above the content view */
+	Rect under = rect_of(SEND(id)(window, S("contentView")), "frame"), outer = rect_of(window, "frame");
+	d = drag_from(left + 100, top + (long)(outer.h - under.y - under.h) - 15, 80, 50);
+	moved = is_at(left + 80, top + 50, &seen);
+	if (moved) {
+		left += 80;
+		top += 50;
+	}
+	drag_from(left + 100, top + 150, -80, -50);
+	stayed = is_at(left, top, &seen);
+	snprintf(detail, sizeof detail, "found=%d moved=%d content-press-stayed=%d pressed-after=%lu",
+	    found, moved, stayed, d.after);
+	result("title-bar-strip-moves-the-window", found && moved && stayed && d.after == 0, detail);
+
 	/* a tiled window: the compositor ignores the request, and the release is the only one */
 	SEND(void)(window, S("close"));
 	pump(500);
@@ -391,6 +419,28 @@ int main(void)
 	snprintf(detail, sizeof detail, "downs=%d ups-held=%d ups=%d pressed-after=%lu", d.downs, d.ups_held, d.ups, d.after);
 	result("ignored-request-leaves-one-mouse-up", d.downs == 1 && d.ups_held == 0 && d.ups == 1 && d.after == 0,
 	    detail);
+
+	/* in full screen: a held press asks the window system for nothing, and a press on the background of a window
+	 * movable by it starts no drag of AppKit's own, which would take the event loop until the release */
+	SEND(void, id)(window, S("toggleFullScreen:"), 0);
+	pump(3000);
+	use_content_view("DragProbePressView");
+	point_at(screen_w / 2 + 1, screen_h / 2);
+	point_at(screen_w / 2, screen_h / 2);
+	downs = ups = 0;
+	button(1);
+	unsigned long holding = pressed_buttons();
+	signed char taken = SEND(signed char)(window, S("_beginWindowDrag"));
+	button(0);
+	Rect filled = rect_of(window, "frame");
+	SEND(void, signed char)(window, S("setMovableByWindowBackground:"), 1);
+	use_content_view("NSView");
+	drag_from(screen_w / 2, screen_h / 2, 60, 40);
+	Rect kept = rect_of(window, "frame");
+	snprintf(detail, sizeof detail, "width=%.0f held=%lu taken=%d frame=%.0f,%.0f->%.0f,%.0f",
+	    filled.w, holding, (int)taken, filled.x, filled.y, kept.x, kept.y);
+	result("a-window-in-full-screen-is-not-dragged",
+	    filled.w == screen_w && holding == 1 && taken == 0 && kept.x == filled.x && kept.y == filled.y, detail);
 
 	SEND(void)(window, S("close"));
 	pump(300);

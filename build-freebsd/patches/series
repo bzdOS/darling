@@ -1113,6 +1113,9 @@ cocotron cocotron-appkit-window-decoration.patch
 # cocotron-appkit-window-drag.patch: -performWindowDragWithEvent: and the edges of an undecorated window are
 # xdg_toplevel move and resize. Checked by window-drag-probe.
 cocotron cocotron-appkit-window-drag.patch
+# cocotron-appkit-window-fullscreen.patch: the standard window buttons, title bar accessory views in the window, the
+# title bar properties and layout anchors to the superview. Checked by window-fullscreen-probe.
+cocotron cocotron-appkit-window-fullscreen.patch
 # no-sigpipe.patch: SO_NOSIGPIPE, F_SETNOSIGPIPE and F_GETNOSIGPIPE reach the host socket
 xnu no-sigpipe.patch
 # corefoundation-number-compare.patch: a CF number equals the same number of another class from either side. Checked by constant-literals-probe.
@@ -1129,6 +1132,8 @@ corefoundation corefoundation-boolean-number.patch
 corefoundation corefoundation-array-object-equality.patch
 # cocotron-appkit-bitmap-red-first.patch: 32-bit bitmaps a program fills hold red first, also without alpha. Checked by pasteboard-probe.
 cocotron cocotron-appkit-bitmap-red-first.patch
+# cocotron-appkit-window-fullscreen-mask.patch: a style mask of the application's keeps the full screen as it is
+cocotron cocotron-appkit-window-fullscreen-mask.patch
 # darlingserver-user-dirs.patch: the server reads user-dirs.dirs instead of running xdg-user-dir
 darlingserver darlingserver-user-dirs.patch
 # udp-options.patch: UDP options and cmsg types for QUIC

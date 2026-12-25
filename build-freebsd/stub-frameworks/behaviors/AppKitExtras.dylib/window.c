@@ -4,9 +4,7 @@
  * Added once AppKit is mapped (add-image retry as in screen.c and calayer.c); an existing method of the same name is left alone
  * (class_addMethod does not replace). The classes carry no room for new ivars, so every stored value is an associated object
  * on the receiver.
- *   NSWindow: -setTitlebarAppearsTransparent: -setAnimationBehavior: -addTitlebarAccessoryViewController: (retained, kept in an
- *     array)
- *   NSTitlebarAccessoryViewController: -setFullScreenMinHeight: -setHidden: -setLayoutAttribute: (stored)
+ *   -[NSWindow setAnimationBehavior:] (stored)
  *   +[NSEvent pressedMouseButtons] = 0 (no button held)
  *   -[NSApplication isFullKeyboardAccessEnabled] = NO (on the class, so the Chrome subclass inherits it)
  *   +[NSImage imageWithSystemSymbolName:accessibilityDescription:] = nil (no SF Symbols)
@@ -23,41 +21,15 @@ extern void _dyld_register_func_for_add_image(void (*func)(const struct mach_hea
 
 #define ASSOC_RETAIN 01401
 
-static char key_transparent, key_animation, key_accessories, key_minheight, key_hidden, key_layout;
-static char key_touchtypes;
+static char key_animation, key_touchtypes;
 
-static void keep_bool(id self, const void *key, signed char v)
-{
-    id n = MSG(id, id, SEL, signed char)(objc_getClass("NSNumber"), sel_registerName("numberWithBool:"), v);
-    objc_setAssociatedObject(self, key, n, ASSOC_RETAIN);
-}
 static void keep_long(id self, const void *key, long v)
 {
     id n = MSG(id, id, SEL, long)(objc_getClass("NSNumber"), sel_registerName("numberWithInteger:"), v);
     objc_setAssociatedObject(self, key, n, ASSOC_RETAIN);
 }
-static void keep_double(id self, const void *key, double v)
-{
-    id n = MSG(id, id, SEL, double)(objc_getClass("NSNumber"), sel_registerName("numberWithDouble:"), v);
-    objc_setAssociatedObject(self, key, n, ASSOC_RETAIN);
-}
 
-static void win_set_transparent(id self, SEL cmd, signed char f) { (void)cmd; keep_bool(self, &key_transparent, f); }
 static void win_set_animation(id self, SEL cmd, long v) { (void)cmd; keep_long(self, &key_animation, v); }
-static void win_add_accessory(id self, SEL cmd, id vc)
-{
-    id arr = objc_getAssociatedObject(self, &key_accessories);
-    (void)cmd;
-    if (!arr) {
-        arr = MSG(id, id, SEL)(objc_getClass("NSMutableArray"), sel_registerName("array"));
-        objc_setAssociatedObject(self, &key_accessories, arr, ASSOC_RETAIN);
-    }
-    if (arr && vc)
-        MSG(void, id, SEL, id)(arr, sel_registerName("addObject:"), vc);   /* the array retains the controller */
-}
-static void tb_set_minheight(id self, SEL cmd, double v) { (void)cmd; keep_double(self, &key_minheight, v); }
-static void tb_set_hidden(id self, SEL cmd, signed char f) { (void)cmd; keep_bool(self, &key_hidden, f); }
-static void tb_set_layout(id self, SEL cmd, long v) { (void)cmd; keep_long(self, &key_layout, v); }
 
 /* START_NSVIEW_TOUCH_TYPES
  * Contract: -[NSView allowedTouchTypes] / -setAllowedTouchTypes: round-trip the touch type mask
@@ -98,24 +70,18 @@ static int done;
 
 static void try_add(void)
 {
-    Class win, view, tb, ev, app, img, ax;
+    Class win, view, ev, app, img, ax;
     if (done)
         return;
     win = objc_getClass("NSWindow");
     view = objc_getClass("NSView");
-    tb = objc_getClass("NSTitlebarAccessoryViewController");
     ev = objc_getClass("NSEvent");
     app = objc_getClass("NSApplication");
     img = objc_getClass("NSImage");
     ax = objc_getClass("NSAccessibilityRemoteUIElement");   /* absent: skipped, never created here */
-    if (!win || !view || !tb || !ev || !app || !img)
+    if (!win || !view || !ev || !app || !img)
         return;
-    class_addMethod(win, sel_registerName("setTitlebarAppearsTransparent:"), (IMP)win_set_transparent, "v20@0:8c16");
     class_addMethod(win, sel_registerName("setAnimationBehavior:"), (IMP)win_set_animation, "v24@0:8q16");
-    class_addMethod(win, sel_registerName("addTitlebarAccessoryViewController:"), (IMP)win_add_accessory, "v24@0:8@16");
-    class_addMethod(tb, sel_registerName("setFullScreenMinHeight:"), (IMP)tb_set_minheight, "v24@0:8d16");
-    class_addMethod(tb, sel_registerName("setHidden:"), (IMP)tb_set_hidden, "v20@0:8c16");
-    class_addMethod(tb, sel_registerName("setLayoutAttribute:"), (IMP)tb_set_layout, "v24@0:8q16");
     class_addMethod(object_getClass((id)ev), sel_registerName("pressedMouseButtons"), (IMP)ev_pressed_buttons, "Q16@0:8");
     class_addMethod(app, sel_registerName("isFullKeyboardAccessEnabled"), (IMP)app_full_keyboard, "c16@0:8");
     class_addMethod(object_getClass((id)img), sel_registerName("imageWithSystemSymbolName:accessibilityDescription:"), (IMP)img_symbol, "@32@0:8@16@24");

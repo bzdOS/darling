@@ -1,0 +1,1513 @@
+--- a/AppKit/CMakeLists.txt
++++ b/AppKit/CMakeLists.txt
+@@ -219,6 +219,7 @@
+ 	NSSecureTextFieldCell.m
+ 	NSPathCell.m
+ 	NSWindow.m
++	NSWindowTitlebar.m
+ 	NSAlert.m
+ 	NSCursor.m
+ 	NSFontMetric.m
+--- a/AppKit/NSLayoutConstraint.m
++++ b/AppKit/NSLayoutConstraint.m
+@@ -18,6 +18,323 @@
+ */
+ 
+ #import <AppKit/NSLayoutConstraint.h>
++#import <AppKit/NSRaise.h>
++#import <AppKit/NSView.h>
++#import <Foundation/Foundation.h>
++#import <objc/runtime.h>
+ 
+ const CGFloat NSViewNoInstrinsicMetric = 0xbff0000000000000;
+ const CGFloat NSViewNoIntrinsicMetric = 0xbff0000000000000;
++
++/* START_NSLAYOUTCONSTRAINT
++ * Contract: there is no constraint solver. A constraint takes effect in one form: the width, the height or a center of
++ * a view equals the same of its superview, plus a constant. It holds from -setActive: on and follows the superview,
++ * until the view leaves it. Any other relation is reported and stays inactive.
++ * The constraint and anchor classes are Foundation's. A second definition here would not be the one an application
++ * gets, so AppKit adds categories to them and makes constraints of a subclass of its own. */
++
++// the constraint an anchor makes
++@interface _NSViewConstraint : NSLayoutConstraint {
++    NSView *_firstView;  // not retained
++    NSView *_secondView; // not retained
++    NSLayoutAttribute _firstAttribute;
++    NSLayoutAttribute _secondAttribute;
++    CGFloat _constant;
++    BOOL _active;
++}
++- (instancetype) initWithView: (NSView *) view
++                    attribute: (NSLayoutAttribute) attribute
++                       toView: (NSView *) other
++                    attribute: (NSLayoutAttribute) otherAttribute
++                     constant: (CGFloat) constant;
++- (NSLayoutAttribute) _firstAttribute;
++- (void) _viewDidLeave;
++- (void) _viewIsGone;
++@end
++
++// the active constraints of one view; the view owns it, so it never outlives the view
++@interface _NSViewConstraintList : NSObject {
++    NSView *_view;
++    NSView *_observed;
++    NSMutableArray *_constraints;
++}
++- (instancetype) initWithView: (NSView *) view;
++- (void) addConstraint: (_NSViewConstraint *) constraint;
++- (void) removeConstraint: (_NSViewConstraint *) constraint;
++- (void) removeAllConstraints;
++- (void) apply;
++@end
++
++static char constraintsKey;
++
++@implementation _NSViewConstraintList
++
++- (instancetype) initWithView: (NSView *) view {
++    self = [super init];
++    if (self != nil) {
++        _view = view;
++        _constraints = [NSMutableArray new];
++    }
++    return self;
++}
++
++- (void) dealloc {
++    [[NSNotificationCenter defaultCenter] removeObserver: self];
++    [_constraints makeObjectsPerformSelector: @selector(_viewIsGone)];
++    [_constraints release];
++    [super dealloc];
++}
++
++- (void) addConstraint: (_NSViewConstraint *) constraint {
++    NSView *superview = [_view superview];
++
++    if (_observed != superview) {
++        // what tied the view to the superview it has left goes with that
++        [self removeAllConstraints];
++        _observed = superview;
++        [[NSNotificationCenter defaultCenter]
++                addObserver: self
++                   selector: @selector(superviewFrameDidChange:)
++                       name: NSViewFrameDidChangeNotification
++                     object: _observed];
++    }
++    [_constraints addObject: constraint];
++}
++
++- (void) removeAllConstraints {
++    [[NSNotificationCenter defaultCenter] removeObserver: self];
++    _observed = nil;
++    [_constraints makeObjectsPerformSelector: @selector(_viewDidLeave)];
++    [_constraints removeAllObjects];
++}
++
++- (void) removeConstraint: (_NSViewConstraint *) constraint {
++    [_constraints removeObjectIdenticalTo: constraint];
++}
++
++- (void) superviewFrameDidChange: (NSNotification *) note {
++    if ([_view superview] == _observed)
++        [self apply];
++    else
++        [self removeAllConstraints];
++}
++
++- (void) apply {
++    NSView *superview = [_view superview];
++
++    if (superview != _observed)
++        return;
++
++    NSRect bounds = [superview bounds];
++    NSRect frame = [_view frame];
++
++    // the sizes first: where a center goes depends on them
++    for (_NSViewConstraint *constraint in _constraints) {
++        if ([constraint _firstAttribute] == NSLayoutAttributeWidth)
++            frame.size.width = NSWidth(bounds) + [constraint constant];
++        else if ([constraint _firstAttribute] == NSLayoutAttributeHeight)
++            frame.size.height = NSHeight(bounds) + [constraint constant];
++    }
++    for (_NSViewConstraint *constraint in _constraints) {
++        // a positive constant goes right or down
++        if ([constraint _firstAttribute] == NSLayoutAttributeCenterX)
++            frame.origin.x = NSMidX(bounds) - frame.size.width / 2 +
++                             [constraint constant];
++        else if ([constraint _firstAttribute] == NSLayoutAttributeCenterY)
++            frame.origin.y = NSMidY(bounds) - frame.size.height / 2 +
++                             ([superview isFlipped] ? [constraint constant]
++                                                    : -[constraint constant]);
++    }
++
++    [_view setFrame: frame];
++}
++
++@end
++
++@implementation _NSViewConstraint
++
++- (instancetype) initWithView: (NSView *) view
++                    attribute: (NSLayoutAttribute) attribute
++                       toView: (NSView *) other
++                    attribute: (NSLayoutAttribute) otherAttribute
++                     constant: (CGFloat) constant
++{
++    self = [super init];
++    if (self != nil) {
++        _firstView = view;
++        _firstAttribute = attribute;
++        _secondView = other;
++        _secondAttribute = otherAttribute;
++        _constant = constant;
++    }
++    return self;
++}
++
++- (NSLayoutAttribute) _firstAttribute {
++    return _firstAttribute;
++}
++
++- (void) _viewDidLeave {
++    _active = NO;
++}
++
++// a constraint that outlives its view does nothing any more
++- (void) _viewIsGone {
++    _active = NO;
++    _firstView = nil;
++}
++
++- (BOOL) isActive {
++    return _active;
++}
++
++- (void) setActive: (BOOL) value {
++    if (value == _active)
++        return;
++
++    if (!value) {
++        _NSViewConstraintList *held =
++                objc_getAssociatedObject(_firstView, &constraintsKey);
++
++        _active = NO;
++        [held removeConstraint: self];
++        return;
++    }
++
++    if (_firstView == nil || [_firstView superview] != _secondView ||
++        _firstAttribute != _secondAttribute ||
++        _firstAttribute < NSLayoutAttributeWidth) {
++        NSUnimplementedMethod();
++        return;
++    }
++
++    _NSViewConstraintList *held =
++            objc_getAssociatedObject(_firstView, &constraintsKey);
++
++    if (held == nil) {
++        held = [[[_NSViewConstraintList alloc] initWithView: _firstView]
++                autorelease];
++        objc_setAssociatedObject(_firstView, &constraintsKey, held,
++                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++    }
++    _active = YES;
++    // as in AppKit, the mask says nothing about a view that has constraints of its own
++    if (![_firstView translatesAutoresizingMaskIntoConstraints])
++        [_firstView setAutoresizingMask: NSViewNotSizable];
++    [held addConstraint: self];
++    [held apply];
++}
++
++- (CGFloat) constant {
++    return _constant;
++}
++
++- (void) setConstant: (CGFloat) value {
++    _constant = value;
++    if (_active)
++        [objc_getAssociatedObject(_firstView, &constraintsKey) apply];
++}
++
++@end
++
++@implementation NSLayoutConstraint (NSViewConstraints)
++
+++ (void) activateConstraints: (NSArray *) constraints {
++    for (NSLayoutConstraint *constraint in constraints)
++        [constraint setActive: YES];
++}
++
+++ (void) deactivateConstraints: (NSArray *) constraints {
++    for (NSLayoutConstraint *constraint in constraints)
++        [constraint setActive: NO];
++}
++
++@end
++
++// what an anchor is of: associated, as a category adds no instance variables to Foundation's class
++static char anchorViewKey;
++static char anchorAttributeKey;
++
++@interface NSLayoutAnchor (NSViewAnchor)
++- (instancetype) _initWithView: (NSView *) view
++                     attribute: (NSLayoutAttribute) attribute;
++- (NSView *) _anchorView;
++- (NSLayoutAttribute) _anchorAttribute;
++@end
++
++@implementation NSLayoutAnchor (NSViewConstraints)
++
++- (instancetype) _initWithView: (NSView *) view
++                     attribute: (NSLayoutAttribute) attribute
++{
++    self = [super init];
++    if (self != nil) {
++        // the view is not retained
++        objc_setAssociatedObject(self, &anchorViewKey, view,
++                                 OBJC_ASSOCIATION_ASSIGN);
++        objc_setAssociatedObject(self, &anchorAttributeKey,
++                                 [NSNumber numberWithInteger: attribute],
++                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++    }
++    return self;
++}
++
++- (NSView *) _anchorView {
++    return objc_getAssociatedObject(self, &anchorViewKey);
++}
++
++- (NSLayoutAttribute) _anchorAttribute {
++    return [objc_getAssociatedObject(self, &anchorAttributeKey) integerValue];
++}
++
++- (NSLayoutConstraint *) constraintEqualToAnchor: (NSLayoutAnchor *) anchor {
++    return [self constraintEqualToAnchor: anchor constant: 0];
++}
++
++- (NSLayoutConstraint *) constraintEqualToAnchor: (NSLayoutAnchor *) anchor
++                                        constant: (CGFloat) constant
++{
++    return [[[_NSViewConstraint alloc]
++            initWithView: [self _anchorView]
++               attribute: [self _anchorAttribute]
++                  toView: [anchor _anchorView]
++               attribute: [anchor _anchorAttribute]
++                constant: constant] autorelease];
++}
++
++@end
++
++@implementation NSLayoutXAxisAnchor
++@end
++
++@implementation NSLayoutYAxisAnchor
++@end
++
++@implementation NSView (NSLayoutAnchor)
++
++- (NSLayoutDimension *) widthAnchor {
++    return [[[NSLayoutDimension alloc]
++            _initWithView: self
++                attribute: NSLayoutAttributeWidth] autorelease];
++}
++
++- (NSLayoutDimension *) heightAnchor {
++    return [[[NSLayoutDimension alloc]
++            _initWithView: self
++                attribute: NSLayoutAttributeHeight] autorelease];
++}
++
++- (NSLayoutXAxisAnchor *) centerXAnchor {
++    return [[[NSLayoutXAxisAnchor alloc]
++            _initWithView: self
++                attribute: NSLayoutAttributeCenterX] autorelease];
++}
++
++- (NSLayoutYAxisAnchor *) centerYAnchor {
++    return [[[NSLayoutYAxisAnchor alloc]
++            _initWithView: self
++                attribute: NSLayoutAttributeCenterY] autorelease];
++}
++
++@end
++/* END_NSLAYOUTCONSTRAINT */
+--- a/AppKit/NSMenu.subproj/NSMenu.m
++++ b/AppKit/NSMenu.subproj/NSMenu.m
+@@ -200,7 +200,15 @@
+ 
+ - (NSString *) title {
+     return _title;
++}
++
++// START_NSMENU_MENUBARHEIGHT
++// No menu bar lies along the screen here: a window carries its menu strip itself, and the visible frame of a screen is
++// its whole frame.
++- (CGFloat) menuBarHeight {
++    return 0;
+ }
++// END_NSMENU_MENUBARHEIGHT
+ 
+ - (NSInteger) numberOfItems {
+     return [_itemArray count];
+--- a/AppKit/NSPopover.m
++++ b/AppKit/NSPopover.m
+@@ -1,3 +1,4 @@
++#import <AppKit/NSWindow.h>
+ #import <Foundation/NSObject.h>
+ 
+ NSNotificationName const NSPopoverDidCloseNotification = @"NSPopoverDidCloseNotification";
+@@ -18,3 +19,13 @@
+           NSStringFromSelector([anInvocation selector]), [self class]);
+ }
+ @end
++
++/* START_NSPOPOVERWINDOW
++ * Applications look the class of popover windows up by name, to tell such windows from others. No window is of this
++ * class as long as NSPopover shows none. */
++@interface _NSPopoverWindow : NSWindow
++@end
++
++@implementation _NSPopoverWindow
++@end
++/* END_NSPOPOVERWINDOW */
+--- a/AppKit/NSThemeFrame.m
++++ b/AppKit/NSThemeFrame.m
+@@ -25,6 +25,7 @@
+ #import <AppKit/NSToolbarView.h>
+ #import <AppKit/NSWindow-Private.h>
+ #import <AppKit/NSWindow.h>
++#import "NSWindowTitlebar.h"
+ 
+ @interface NSWindow (private)
+ - (BOOL) hasMainMenu;
+@@ -88,21 +89,10 @@
+     NSRectFill([[[self window] contentView] frame]);
+ }
+ 
+-- (void) resizeSubviewsWithOldSize: (NSSize) oldSize {
+-    NSView *menuView = nil;
+-    NSToolbarView *toolbarView = nil;
+-    NSView *contentView = nil;
+-
+-    // tile the subviews, when/if we add titlebars and such do it here
+-    for (NSView *view in _subviews) {
+-        if ([view isKindOfClass: [NSMenuView class]])
+-            menuView = view;
+-        else if ([view isKindOfClass: [NSToolbarView class]])
+-            toolbarView = (NSToolbarView *) view;
+-        else
+-            contentView = view;
+-    }
+-
++// Places the menu strip and the toolbar, if they are given, and returns what they leave.
++- (NSRect) _layoutMenuView: (NSView *) menuView
++               toolbarView: (NSToolbarView *) toolbarView
++{
+     // subtracts menu height but not toolbar height
+     NSRect contentFrame = [[[self window] class]
+             contentRectForFrameRect: [self bounds]
+@@ -135,12 +125,48 @@
+     [toolbarView layoutViews];
+ 
+     contentFrame.size.height -= toolbarFrame.size.height;
+-    [contentView setFrame: contentFrame];
++    return contentFrame;
+ }
+ 
++- (NSRect) _titlebarAreaRect {
++    NSView *menuView = nil;
++    NSToolbarView *toolbarView = nil;
++    NSView *contentView = [[self window] contentView];
++
++    // the frame view also holds the buttons and the accessory views of the title bar
++    for (NSView *view in _subviews) {
++        if (view == contentView)
++            continue;
++        if ([view isKindOfClass: [NSMenuView class]])
++            menuView = view;
++        else if ([view isKindOfClass: [NSToolbarView class]])
++            toolbarView = (NSToolbarView *) view;
++    }
++
++    return [self _layoutMenuView: menuView toolbarView: toolbarView];
++}
++
++- (void) resizeSubviewsWithOldSize: (NSSize) oldSize {
++    NSRect contentFrame = [self _titlebarAreaRect];
++    [[self window] _layoutTitlebarInRect: contentFrame];
++    // asked after the layout: a resized accessory view may have told its application
++    if (!([[self window] styleMask] & NSWindowStyleMaskFullSizeContentView))
++        contentFrame.size.height = MAX(
++                contentFrame.size.height - [[self window] _titlebarStripHeight],
++                0);
++
++    [[[self window] contentView] setFrame: contentFrame];
++}
++
+ - (void) mouseDown: (NSEvent *) event {
+     // START_NSTHEMEFRAME_PRESS
+-    if (![[self window] isMovableByWindowBackground] || ![[self window] isMovable])
++    NSWindow *window = [self window];
++    // the strip of title bar views moves its window, the rest only one movable by its background
++    BOOL onStrip = [window contentView] != nil && [window _titlebarStripHeight] > 0 &&
++                   [event locationInWindow].y >= NSMaxY([[window contentView] frame]);
++    // and a window in full screen does not move at all
++    if (([window styleMask] & NSWindowStyleMaskFullScreen) || ![window isMovable] ||
++        (!onStrip && ![window isMovableByWindowBackground]))
+         return;
+     // a press passed on by a view that does not let the window move is not a drag
+     NSView *hit = [self hitTest: [event locationInWindow]];
+--- a/AppKit/NSTitlebarAccessoryViewController.m
++++ b/AppKit/NSTitlebarAccessoryViewController.m
+@@ -1,15 +1,178 @@
+ #import <AppKit/NSTitlebarAccessoryViewController.h>
++#import <AppKit/NSView.h>
++#import <AppKit/NSWindow.h>
++#import "NSWindowTitlebar.h"
+ 
++/* START_NSTITLEBARACCESSORYVIEWCONTROLLER
++ * Contract: the view lies in a clip view of the window's frame view, placed by the window (NSWindowTitlebar.m); what
++ * the clip view cuts off is not in -visibleRect. Whatever changes the size or the visibility has the window lay its
++ * title bar out again. */
+ @implementation NSTitlebarAccessoryViewController
+ 
+-- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
+-{
+-    return [NSMethodSignature signatureWithObjCTypes: "v@:"];
++- (instancetype) initWithNibName: (NSString *) name bundle: (NSBundle *) bundle {
++    self = [super initWithNibName: name bundle: bundle];
++    if (self != nil)
++        _layoutAttribute = NSLayoutAttributeBottom;
++    return self;
+ }
+ 
+-- (void)forwardInvocation:(NSInvocation *)anInvocation
+-{
+-    NSLog(@"Stub called: %@ in %@", NSStringFromSelector([anInvocation selector]), [self class]);
++- (instancetype) init {
++    return [self initWithNibName: nil bundle: nil];
+ }
+ 
++- (instancetype) initWithCoder: (NSCoder *) coder {
++    self = [super initWithCoder: coder];
++    if (self != nil)
++        _layoutAttribute = NSLayoutAttributeBottom;
++    return self;
++}
++
++- (void) dealloc {
++    [[NSNotificationCenter defaultCenter] removeObserver: self];
++    [_clipView removeFromSuperview];
++    [_clipView release];
++    [super dealloc];
++}
++
++- (NSLayoutAttribute) layoutAttribute {
++    return _layoutAttribute;
++}
++
++- (void) setLayoutAttribute: (NSLayoutAttribute) value {
++    _layoutAttribute = value;
++    [_window _tileTitlebar];
++}
++
++- (CGFloat) fullScreenMinHeight {
++    return _fullScreenMinHeight;
++}
++
++- (void) setFullScreenMinHeight: (CGFloat) value {
++    _fullScreenMinHeight = value;
++    [_window _tileTitlebar];
++}
++
++- (BOOL) isHidden {
++    return _hidden;
++}
++
++- (BOOL) hidden {
++    return _hidden;
++}
++
++- (void) setHidden: (BOOL) value {
++    _hidden = value;
++    [_window _tileTitlebar];
++}
++
++- (double) revealAmount {
++    return _revealAmount;
++}
++
++- (void) setRevealAmount: (double) value {
++    _revealAmount = value;
++    [_window _tileTitlebar];
++}
++
++- (void) _observeViewFrame {
++    [[NSNotificationCenter defaultCenter]
++            addObserver: self
++               selector: @selector(_viewFrameDidChange:)
++                   name: NSViewFrameDidChangeNotification
++                 object: _view];
++}
++
++- (void) _forgetViewFrame {
++    [[NSNotificationCenter defaultCenter]
++            removeObserver: self
++                      name: NSViewFrameDidChangeNotification
++                    object: _view];
++}
++
++- (void) _viewFrameDidChange: (NSNotification *) note {
++    [_window _tileTitlebar];
++}
++
++- (void) setView: (NSView *) view {
++    if (_window == nil) {
++        [super setView: view];
++        return;
++    }
++
++    NSView *old = [[_view retain] autorelease];
++
++    [self _forgetViewFrame];
++    [old removeFromSuperview];
++    [super setView: view];
++    if (_view != nil) {
++        [_clipView addSubview: _view];
++        [self _observeViewFrame];
++    }
++    [_window _tileTitlebar];
++}
++
++- (void) removeFromParentViewController {
++    NSUInteger index = [[_window titlebarAccessoryViewControllers]
++            indexOfObjectIdenticalTo: self];
++
++    if (_window != nil && index != NSNotFound)
++        [_window removeTitlebarAccessoryViewControllerAtIndex: index];
++}
++
++- (void) _attachToWindow: (NSWindow *) window frameView: (NSView *) frameView {
++    _window = window;
++    _clipView = [[NSView alloc] initWithFrame: NSZeroRect];
++    [_clipView setAutoresizesSubviews: NO];
++    [_clipView setHidden: YES];
++    [frameView addSubview: _clipView];
++    // composited with the layers, so that a layer backed content view does not cover it
++    [_clipView setWantsLayer: YES];
++    [_clipView addSubview: [self view]];
++    [self _observeViewFrame];
++}
++
++- (void) _detachFromWindow {
++    _window = nil;
++    [self _forgetViewFrame];
++    if ([_view superview] == _clipView)
++        [_view removeFromSuperview];
++    [_clipView removeFromSuperview];
++    [_clipView release];
++    _clipView = nil;
++}
++
++- (NSWindow *) _window {
++    return _window;
++}
++
++- (NSView *) _clipView {
++    return _clipView;
++}
++
++- (BOOL) _isInTitleRow {
++    return _layoutAttribute != NSLayoutAttributeBottom;
++}
++
++- (BOOL) _isLeading {
++    return _layoutAttribute == NSLayoutAttributeLeading ||
++           _layoutAttribute == NSLayoutAttributeLeft;
++}
++
++- (CGFloat) _shownHeightInFullScreen: (BOOL) fullScreen {
++    if (_hidden)
++        return 0;
++
++    CGFloat height = NSHeight([_view frame]);
++
++    if (!fullScreen)
++        return height;
++
++    CGFloat least = MIN(MAX(_fullScreenMinHeight, 0), height);
++    CGFloat shown = least + MIN(MAX(_revealAmount, 0), 1) * (height - least);
++
++    // whole points, unless it is the whole view
++    return shown < height ? floor(shown) : height;
++}
++
+ @end
++/* END_NSTITLEBARACCESSORYVIEWCONTROLLER */
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -46,6 +46,7 @@
+ #import <AppKit/NSWindow.h>
+ #import <ApplicationServices/ApplicationServices.h>
+ #import <CoreGraphics/CGWindow.h>
++#import "NSWindowTitlebar.h"
+ 
+ // The frame trace switch is asked while drawing: the environment is read once.
+ DARLING_ENV_SWITCH_CACHED(frameTraced, "DARLING_FRAME_TRACE")
+@@ -331,13 +332,6 @@
+     NSUnimplementedMethod();
+ }
+ 
+-+ (NSButton *) standardWindowButton: (NSWindowButton) button
+-                       forStyleMask: (NSWindowStyleMask) styleMask
+-{
+-    NSUnimplementedMethod();
+-    return nil;
+-}
+-
+ + (void) menuChanged: (NSMenu *) menu {
+     NSUnimplementedMethod();
+ }
+@@ -457,6 +451,7 @@
+     [_title release];
+     [_miniwindowTitle release];
+     [_miniwindowImage release];
++    [self _releaseTitlebar];
+     [_backgroundView _setWindow: nil];
+     [_backgroundView release];
+     [_menu release];
+@@ -510,7 +505,10 @@
+ }
+ 
+ - (void) setStyleMask: (NSWindowStyleMask) mask {
++    NSWindowStyleMask oldMask = _styleMask;
++
+     _styleMask = mask;
++    [self _windowButtonsDidChangeStyleMask: oldMask];
+     [_platformWindow setStyleMask: _styleMask];
+     // The strip first: the limits are those of the frame, and the frame
+     // around the same content depends on the strip.
+@@ -1164,6 +1162,7 @@
+     _contentView = view;
+ 
+     [_backgroundView addSubview: _contentView];
++    [self _tileTitlebar]; // what lies over the content view goes back on top
+ }
+ 
+ - (void) setInitialFirstResponder: (NSView *) view {
+@@ -1221,6 +1220,8 @@
+     [self setFrame: frame display: NO animate: NO];
+ 
+     [[self contentView] setAutoresizingMask: mask];
++    // the title bar row comes and goes with the toolbar
++    [self _tileTitlebar];
+ }
+ 
+ - (void) setToolbar: (NSToolbar *) toolbar {
+@@ -1466,11 +1467,6 @@
+         return _firstResponder;
+ }
+ 
+-- (NSButton *) standardWindowButton: (NSWindowButton) value {
+-    // the compositor draws the title bar, so no button is in the view hierarchy
+-    return nil;
+-}
+-
+ - (NSButtonCell *) defaultButtonCell {
+     return _defaultButtonCell;
+ }
+@@ -1733,6 +1729,9 @@
+     if ([_toolbar _view] != nil && ![[_toolbar _view] isHidden]) {
+         result.size.height += [[_toolbar _view] frame].size.height;
+     }
++
++    if (!([self styleMask] & NSWindowStyleMaskFullSizeContentView))
++        result.size.height += [self _titlebarStripHeight];
+ 
+     return result;
+ }
+@@ -1749,6 +1748,9 @@
+         result.size.height -= [[_toolbar _view] frame].size.height;
+     }
+ 
++    if (!([self styleMask] & NSWindowStyleMaskFullSizeContentView))
++        result.size.height -= [self _titlebarStripHeight];
++
+     return result;
+ }
+ 
+@@ -2903,6 +2905,9 @@
+ }
+ 
+ - (void) zoom: (id) sender {
++    // the frame of a window in full screen is the screen's: there is nothing to zoom
++    if (_styleMask & NSWindowStyleMaskFullScreen)
++        return;
+     NSRect zoomedFrame = [self zoomedFrame];
+     if (NSEqualRects(_frame, zoomedFrame)) {
+         zoomedFrame = _savedFrame;
+@@ -2947,8 +2952,10 @@
+ 
+ // START_NSWINDOW_DRAG
+ /* The window system follows the pointer from here on and keeps the button. NO where it does not move windows itself,
+- * or with no button held. */
++ * with no button held, or in full screen, where a window does not move. */
+ - (BOOL) _beginWindowDrag {
++    if (_styleMask & NSWindowStyleMaskFullScreen)
++        return NO;
+     CGWindow *platform = _platformWindow;
+     return [platform respondsToSelector: @selector(beginMove)] && [platform beginMove];
+ }
+--- /dev/null
++++ b/AppKit/NSWindowTitlebar.h
+@@ -0,0 +1,19 @@
++/* What the window, its frame view and its accessory view controllers ask of each other about the title bar,
++ * NSWindowTitlebar.m. */
++#import <AppKit/NSThemeFrame.h>
++#import <AppKit/NSWindow.h>
++
++@interface NSWindow (NSWindowTitlebarPrivate)
++- (void) _tileTitlebar;
++- (CGFloat) _titlebarStripHeight;
++- (void) _layoutTitlebarInRect: (NSRect) rect;
++- (void) _windowButtonsDidChangeStyleMask: (NSUInteger) oldMask;
++- (void) _releaseTitlebar;
++// in NSWindow.m
++- (void) _updatePlatformWindowSizeLimits;
++@end
++
++@interface NSThemeFrame (NSWindowTitlebar)
++// what the menu strip and the toolbar leave of the frame: the title bar and the content share it
++- (NSRect) _titlebarAreaRect;
++@end
+--- /dev/null
++++ b/AppKit/NSWindowTitlebar.m
+@@ -0,0 +1,466 @@
++/* The title bar of a window: its close, miniaturize and zoom buttons and the views of its accessory view
++ * controllers. The window system draws the title bar of a window that does not fill the screen, so AppKit shows here
++ * what the window system cannot: the accessory views, below that title bar or in a row of their own, and, while the
++ * window fills the screen, the buttons on that row. */
++
++#import <AppKit/NSBezierPath.h>
++#import <AppKit/NSButton.h>
++#import <AppKit/NSButtonCell.h>
++#import <AppKit/NSColor.h>
++#import <AppKit/NSThemeFrame.h>
++#import <AppKit/NSTitlebarAccessoryViewController.h>
++#import <AppKit/NSToolbar.h>
++#import <AppKit/NSWindow.h>
++#import "NSWindowTitlebar.h"
++
++#define TITLEBAR_HEIGHT 28.0
++#define BUTTON_WIDTH 14.0
++#define BUTTON_HEIGHT 16.0
++#define BUTTON_LEFT 7.0
++#define BUTTON_SPACING 20.0
++// where the buttons end and what stands beside them begins
++#define BUTTONS_END (BUTTON_LEFT + 2 * BUTTON_SPACING + BUTTON_WIDTH + 8.0)
++
++@interface NSTitlebarAccessoryViewController (NSWindowTitlebar)
++- (void) _attachToWindow: (NSWindow *) window frameView: (NSView *) frameView;
++- (void) _detachFromWindow;
++- (NSWindow *) _window;
++- (NSView *) _clipView;
++- (BOOL) _isInTitleRow;
++- (BOOL) _isLeading;
++- (CGFloat) _shownHeightInFullScreen: (BOOL) fullScreen;
++@end
++
++/* START_NSTHEMEWIDGET
++ * Contract: the standard window buttons are of the private class _NSThemeWidget, which applications look up by name.
++ * -hidden stays what the owner of the button asked for only while the window shows its title bar row; without that row
++ * the button is hidden, as the window system draws the buttons of a title bar of its own. */
++// the cell draws, so that the control looks the same while it tracks the mouse
++@interface _NSThemeWidgetCell : NSButtonCell
++@end
++
++@interface _NSThemeWidget : NSButton {
++    NSWindowButton _kind;
++    CGFloat _widgetAlpha;
++    BOOL _hiddenByOwner;
++    BOOL _onTitleRow;
++}
++- (instancetype) initWithKind: (NSWindowButton) kind;
++- (NSWindowButton) _kind;
++- (void) _setOnTitleRow: (BOOL) flag;
++@end
++
++@implementation _NSThemeWidgetCell
++
++- (void) drawWithFrame: (NSRect) frame inView: (NSView *) view {
++    static const CGFloat colors[3][3] = {
++            {1.00, 0.37, 0.34}, {1.00, 0.74, 0.18}, {0.16, 0.78, 0.25}};
++    NSColor *color = [NSColor colorWithDeviceWhite: 0.80 alpha: 1.0];
++
++    if ([self isEnabled]) {
++        NSWindowButton kind = [(_NSThemeWidget *) view _kind];
++        CGFloat shade = [self isHighlighted] ? 0.75 : 1.0;
++
++        color = [NSColor colorWithDeviceRed: colors[kind][0] * shade
++                                      green: colors[kind][1] * shade
++                                       blue: colors[kind][2] * shade
++                                      alpha: 1.0];
++    }
++    [color setFill];
++    [[NSBezierPath bezierPathWithOvalInRect: NSMakeRect(
++            NSMinX(frame) + 1, NSMinY(frame) + 2, 12, 12)] fill];
++}
++
++@end
++
++@implementation _NSThemeWidget
++
++- (instancetype) initWithKind: (NSWindowButton) kind {
++    self = [super initWithFrame: NSMakeRect(0, 0, BUTTON_WIDTH, BUTTON_HEIGHT)];
++    if (self != nil) {
++        _kind = kind;
++        _widgetAlpha = 1.0;
++        // a button of no window is on no title bar that could hide it
++        _onTitleRow = YES;
++        [self setCell: [[[_NSThemeWidgetCell alloc] initTextCell: @""]
++                               autorelease]];
++    }
++    return self;
++}
++
++- (void) _showOrHide {
++    [super setHidden: _hiddenByOwner || !_onTitleRow || _widgetAlpha <= 0];
++}
++
++- (void) setHidden: (BOOL) flag {
++    _hiddenByOwner = flag;
++    [self _showOrHide];
++}
++
++- (NSWindowButton) _kind {
++    return _kind;
++}
++
++- (CGFloat) alphaValue {
++    return _widgetAlpha;
++}
++
++// a button is drawn whole or not at all
++- (void) setAlphaValue: (CGFloat) value {
++    _widgetAlpha = value;
++    [self _showOrHide];
++}
++
++- (void) _setOnTitleRow: (BOOL) flag {
++    _onTitleRow = flag;
++    // composited with the layers, so that a layer backed content view does not cover it
++    if (flag && ![self wantsLayer] && [self superview] != nil)
++        [self setWantsLayer: YES];
++    [self _showOrHide];
++}
++
++- (BOOL) isOpaque {
++    return NO;
++}
++
++- (BOOL) acceptsFirstMouse: (NSEvent *) event {
++    return YES;
++}
++
++- (BOOL) acceptsFirstResponder {
++    return NO;
++}
++
++- (BOOL) mouseDownCanMoveWindow {
++    return NO;
++}
++
++// the keyboard presses none of them: a key that types no character would match their empty key equivalent
++- (BOOL) performKeyEquivalent: (NSEvent *) event {
++    return NO;
++}
++
++@end
++/* END_NSTHEMEWIDGET */
++
++// after the views below it, and only if it is not there already: each move marks the window for display
++static NSUInteger raiseAbove(NSView *frameView, NSView *view, NSUInteger below) {
++    NSUInteger index = [[frameView subviews] indexOfObjectIdenticalTo: view];
++
++    if (index != NSNotFound && below != NSNotFound && index < below) {
++        [frameView addSubview: view positioned: NSWindowAbove relativeTo: nil];
++        index = [[frameView subviews] indexOfObjectIdenticalTo: view];
++    }
++    return index;
++}
++
++@implementation NSWindow (NSWindowTitlebar)
++
++/* START_NSWINDOW_TITLEBAR_BUTTONS */
+++ (NSButton *) standardWindowButton: (NSWindowButton) button
++                       forStyleMask: (NSWindowStyleMask) styleMask
++{
++    if (button > NSWindowZoomButton || !(styleMask & NSWindowStyleMaskTitled))
++        return nil;
++
++    _NSThemeWidget *widget = [[[_NSThemeWidget alloc] initWithKind: button]
++            autorelease];
++    const NSWindowStyleMask bits[3] = {NSWindowStyleMaskClosable,
++                                       NSWindowStyleMaskMiniaturizable,
++                                       NSWindowStyleMaskResizable};
++
++    // whoever puts it into a view gives it its target and action
++    [widget setEnabled: (styleMask & bits[button]) != 0];
++    return widget;
++}
++
++// one button of each kind per window, made when first asked for
++- (NSButton *) standardWindowButton: (NSWindowButton) value {
++    if (value > NSWindowZoomButton || !(_styleMask & NSWindowStyleMaskTitled))
++        return nil;
++
++    if (_windowButtons[0] == nil) {
++        for (int i = 0; i < 3; i++) {
++            _windowButtons[i] = [[_NSThemeWidget alloc] initWithKind: i];
++            [_windowButtons[i] setTarget: self];
++        }
++        [_windowButtons[NSWindowCloseButton] setAction: @selector(performClose:)];
++        [_windowButtons[NSWindowMiniaturizeButton]
++                setAction: @selector(performMiniaturize:)];
++        // everything about them follows from the style mask
++        [self _windowButtonsDidChangeStyleMask: ~_styleMask];
++        [self _layoutTitlebarInRect: [_backgroundView _titlebarAreaRect]];
++    }
++
++    return _windowButtons[value];
++}
++
++// only what a changed bit decides is set anew: the application may have disabled a button itself
++- (void) _windowButtonsDidChangeStyleMask: (NSUInteger) oldMask {
++    if (_windowButtons[0] == nil)
++        return;
++
++    NSUInteger changed = oldMask ^ _styleMask;
++    BOOL fullScreen = (_styleMask & NSWindowStyleMaskFullScreen) != 0;
++    NSButton *zoom = _windowButtons[NSWindowZoomButton];
++
++    if (changed & NSWindowStyleMaskClosable)
++        [_windowButtons[NSWindowCloseButton]
++                setEnabled: (_styleMask & NSWindowStyleMaskClosable) != 0];
++    if (changed & NSWindowStyleMaskMiniaturizable)
++        [_windowButtons[NSWindowMiniaturizeButton]
++                setEnabled: (_styleMask & NSWindowStyleMaskMiniaturizable) != 0];
++    // in full screen the zoom button is the way out
++    if (changed & (NSWindowStyleMaskResizable | NSWindowStyleMaskFullScreen))
++        [zoom setEnabled: fullScreen ||
++                          (_styleMask & NSWindowStyleMaskResizable) != 0];
++    [zoom setAction: fullScreen ? @selector(toggleFullScreen:)
++                                : @selector(performZoom:)];
++
++    for (int i = 0; i < 3; i++) {
++        if (!(_styleMask & NSWindowStyleMaskTitled))
++            [_windowButtons[i] removeFromSuperview];
++        else if ([_windowButtons[i] superview] == nil)
++            [_backgroundView addSubview: _windowButtons[i]];
++    }
++}
++/* END_NSWINDOW_TITLEBAR_BUTTONS */
++
++/* START_NSWINDOW_TITLEBAR_LAYOUT
++ * Contract: below the menu strip and the toolbar come the title bar row, with the leading and trailing accessory
++ * views, and then the accessory views of the bottom, one under another. A content view of full size lies under them;
++ * any other is shortened by their height, and -contentRectForFrameRect: says so. The window keeps its frame.
++ * In full screen the title bar row stays only while the window has a visible toolbar. */
++- (CGFloat) _titleRowHeight {
++    BOOL fullScreen = (_styleMask & NSWindowStyleMaskFullScreen) != 0;
++    CGFloat height = 0;
++
++    if (fullScreen && ![_toolbar isVisible])
++        return 0;
++
++    for (NSTitlebarAccessoryViewController *accessory in _titlebarAccessories)
++        if ([accessory _isInTitleRow] && ![accessory isHidden])
++            height = MAX(height, NSHeight([[accessory view] frame]));
++
++    return height > 0 ? MAX(height, TITLEBAR_HEIGHT) : 0;
++}
++
++- (CGFloat) _titlebarStripHeight {
++    if (!(_styleMask & NSWindowStyleMaskTitled) ||
++        [_titlebarAccessories count] == 0)
++        return 0;
++
++    BOOL fullScreen = (_styleMask & NSWindowStyleMaskFullScreen) != 0;
++    CGFloat height = [self _titleRowHeight];
++
++    for (NSTitlebarAccessoryViewController *accessory in _titlebarAccessories)
++        if (![accessory _isInTitleRow])
++            height += [accessory _shownHeightInFullScreen: fullScreen];
++
++    return height;
++}
++
++// places the buttons and the accessory views at the top of rect
++- (void) _layoutTitlebarInRect: (NSRect) rect {
++    if (_titlebarAccessories == nil && _windowButtons[0] == nil)
++        return;
++
++    BOOL titled = (_styleMask & NSWindowStyleMaskTitled) != 0;
++    BOOL fullScreen = (_styleMask & NSWindowStyleMaskFullScreen) != 0;
++    CGFloat top = NSMaxY(rect);
++    CGFloat rowHeight = titled ? [self _titleRowHeight] : 0;
++    BOOL buttonsShown = fullScreen && rowHeight > 0;
++    CGFloat leading = NSMinX(rect) + (buttonsShown ? BUTTONS_END : 0);
++    CGFloat trailing = NSMaxX(rect);
++    CGFloat bottom = top - rowHeight;
++
++    // over a copy: a view that is resized tells its application, which may change the list
++    for (NSTitlebarAccessoryViewController *accessory in
++                 [[_titlebarAccessories copy] autorelease]) {
++        NSView *view = [accessory view];
++        NSView *clip = [accessory _clipView];
++        NSSize size = [view frame].size;
++        NSRect clipFrame = NSZeroRect;
++        NSRect viewFrame = NSMakeRect(0, 0, size.width, size.height);
++        BOOL shown = titled && ![accessory isHidden];
++
++        if ([accessory _isInTitleRow]) {
++            shown = shown && rowHeight > 0;
++            if (shown) {
++                CGFloat x = [accessory _isLeading] ? leading
++                                                   : trailing - size.width;
++                CGFloat left = MAX(x, NSMinX(rect));
++                CGFloat right = MIN(x + size.width, NSMaxX(rect));
++
++                clipFrame = NSMakeRect(left, top - rowHeight,
++                                       MAX(right - left, 0), rowHeight);
++                viewFrame.origin = NSMakePoint(
++                        x - left, floor((rowHeight - size.height) / 2));
++                if ([accessory _isLeading])
++                    leading += size.width;
++                else
++                    trailing -= size.width;
++            }
++        } else {
++            CGFloat height = shown ? [accessory _shownHeightInFullScreen: fullScreen]
++                                   : 0;
++
++            bottom -= height;
++            clipFrame = NSMakeRect(NSMinX(rect), bottom, NSWidth(rect), height);
++            viewFrame.size.width = NSWidth(rect);
++            shown = height > 0;
++        }
++
++        [clip setHidden: !shown];
++        if (shown || ![accessory _isInTitleRow]) {
++            [clip setFrame: clipFrame];
++            [view setFrame: viewFrame];
++        }
++    }
++
++    CGFloat buttonsRow = rowHeight > 0 ? rowHeight : TITLEBAR_HEIGHT;
++    for (int i = 0; i < 3; i++) {
++        _NSThemeWidget *button = (_NSThemeWidget *) _windowButtons[i];
++
++        [button setFrameOrigin: NSMakePoint(
++                NSMinX(rect) + BUTTON_LEFT + i * BUTTON_SPACING,
++                top - buttonsRow + floor((buttonsRow - BUTTON_HEIGHT) / 2))];
++        [button _setOnTitleRow: buttonsShown];
++    }
++
++    // above the content view, and the buttons above what the accessory views paint under them
++    NSUInteger below = _contentView != nil
++            ? [[_backgroundView subviews] indexOfObjectIdenticalTo: _contentView]
++            : NSNotFound;
++
++    for (NSTitlebarAccessoryViewController *accessory in _titlebarAccessories)
++        below = raiseAbove(_backgroundView, [accessory _clipView], below);
++    for (int i = 0; i < 3; i++)
++        if ([_windowButtons[i] superview] != nil)
++            below = raiseAbove(_backgroundView, _windowButtons[i], below);
++}
++
++// after something that changes what the title bar shows
++- (void) _tileTitlebar {
++    // a resized view tells its application, which may change the title bar again; the last word wins
++    if ((_titlebarAccessories == nil && _windowButtons[0] == nil) ||
++        _titlebarTileDepth >= 4)
++        return;
++
++    _titlebarTileDepth++;
++    [self _updatePlatformWindowSizeLimits];
++    [_backgroundView resizeSubviewsWithOldSize: [_backgroundView bounds].size];
++    [_backgroundView setNeedsDisplay: YES];
++    _titlebarTileDepth--;
++}
++
++- (NSRect) contentLayoutRect {
++    NSRect rect = [_contentView frame];
++
++    if (_styleMask & NSWindowStyleMaskFullSizeContentView)
++        rect.size.height = MAX(rect.size.height - [self _titlebarStripHeight], 0);
++
++    return rect;
++}
++/* END_NSWINDOW_TITLEBAR_LAYOUT */
++
++/* START_NSWINDOW_TITLEBAR_ACCESSORIES */
++- (NSArray *) titlebarAccessoryViewControllers {
++    return _titlebarAccessories != nil
++            ? [[_titlebarAccessories copy] autorelease]
++            : [NSArray array];
++}
++
++- (void) setTitlebarAccessoryViewControllers: (NSArray *) controllers {
++    controllers = [[controllers copy] autorelease];
++
++    while ([_titlebarAccessories count] > 0)
++        [self removeTitlebarAccessoryViewControllerAtIndex: 0];
++    for (NSTitlebarAccessoryViewController *controller in controllers)
++        [self addTitlebarAccessoryViewController: controller];
++}
++
++- (void) addTitlebarAccessoryViewController:
++        (NSTitlebarAccessoryViewController *) controller
++{
++    [self insertTitlebarAccessoryViewController: controller
++                                        atIndex: [_titlebarAccessories count]];
++}
++
++- (void) insertTitlebarAccessoryViewController:
++        (NSTitlebarAccessoryViewController *) controller
++                                       atIndex: (NSInteger) index
++{
++    // one window shows a controller at a time, and shows it once
++    if ([controller _window] != nil)
++        return;
++    [controller view]; // loads it
++
++    if (_titlebarAccessories == nil)
++        _titlebarAccessories = [NSMutableArray new];
++    [_titlebarAccessories insertObject: controller atIndex: index];
++    [controller _attachToWindow: self frameView: _backgroundView];
++    [self _tileTitlebar];
++}
++
++- (void) removeTitlebarAccessoryViewControllerAtIndex: (NSInteger) index {
++    NSTitlebarAccessoryViewController *controller = [[[_titlebarAccessories
++            objectAtIndex: index] retain] autorelease];
++
++    [_titlebarAccessories removeObjectAtIndex: index];
++    [controller _detachFromWindow];
++    [self _tileTitlebar];
++}
++
++- (void) _releaseTitlebar {
++    for (NSTitlebarAccessoryViewController *controller in _titlebarAccessories)
++        [controller _detachFromWindow];
++    [_titlebarAccessories release];
++    _titlebarAccessories = nil;
++
++    for (int i = 0; i < 3; i++) {
++        [_windowButtons[i] setTarget: nil];
++        [_windowButtons[i] removeFromSuperview];
++        [_windowButtons[i] release];
++        _windowButtons[i] = nil;
++    }
++}
++/* END_NSWINDOW_TITLEBAR_ACCESSORIES */
++
++/* START_NSWINDOW_TITLEBAR_PROPERTIES
++ * Kept for the application: the title bar these describe is drawn by the window system, or has no separator and no
++ * material of its own here. */
++- (NSWindowTitleVisibility) titleVisibility {
++    return _titleVisibility;
++}
++
++- (void) setTitleVisibility: (NSWindowTitleVisibility) value {
++    _titleVisibility = value;
++}
++
++- (BOOL) titlebarAppearsTransparent {
++    return _titlebarAppearsTransparent;
++}
++
++- (void) setTitlebarAppearsTransparent: (BOOL) value {
++    _titlebarAppearsTransparent = value;
++}
++
++- (NSTitlebarSeparatorStyle) titlebarSeparatorStyle {
++    return _titlebarSeparatorStyle;
++}
++
++- (void) setTitlebarSeparatorStyle: (NSTitlebarSeparatorStyle) value {
++    _titlebarSeparatorStyle = value;
++}
++
++- (NSWindowToolbarStyle) toolbarStyle {
++    return _toolbarStyle;
++}
++
++- (void) setToolbarStyle: (NSWindowToolbarStyle) value {
++    _toolbarStyle = value;
++}
++/* END_NSWINDOW_TITLEBAR_PROPERTIES */
++
++@end
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -348,10 +348,13 @@
+     [self _applySizeLimits];
+ 
+     /* START_WAYLAND_ASSIGNED_FRAME */
+-    /* what the compositor knew and said of the surface went with the unmap */
++    /* what the compositor knew and said of the surface went with the unmap: a maximized window asks to be one again */
++    BOOL maximized = _configure.maximized;
+     _toplevelConfigure = _configure = (WaylandConfigure){0, 0, NO, NO};
+     _sizeAssigned = NO;
+     _fullScreenAsked = NO;
++    if (maximized)
++        [WaylandDecoration setZoomed: YES onToplevel: _xdgToplevel];
+     if (_styleMask & NSWindowStyleMaskFullScreen)
+         [self _askForFullScreen];
+     /* END_WAYLAND_ASSIGNED_FRAME */
+@@ -677,6 +680,9 @@
+         return NO;
+     if (![WaylandDecoration setZoomed: value onToplevel: _xdgToplevel])
+         return NO;
++    // off the screen no configure answers: the next mapping asks for what was said last
++    if (_surfaceState == WaylandSurfaceUnconfigured)
++        _configure.maximized = value;
+     wl_display_flush([_waylandDisplay waylandDisplay]);
+     return YES;
+ }
+--- a/AppKit/include/AppKit/NSLayoutConstraint.h
++++ b/AppKit/include/AppKit/NSLayoutConstraint.h
+@@ -19,6 +19,8 @@
+ 
+ #import <AppKit/AppKitExport.h>
+ #import <CoreGraphics/CoreGraphics.h>
++#import <Foundation/NSLayoutAnchor.h>
++#import <Foundation/NSLayoutConstraint.h>
+ #import <Foundation/NSString.h>
+ 
+ typedef float NSLayoutPriority;
+@@ -28,5 +30,48 @@
+ 	NSLayoutConstraintOrientationVertical = 1,
+ };
+ 
++typedef NS_ENUM(NSInteger, NSLayoutAttribute) {
++	NSLayoutAttributeNotAnAttribute = 0,
++	NSLayoutAttributeLeft = 1,
++	NSLayoutAttributeRight = 2,
++	NSLayoutAttributeTop = 3,
++	NSLayoutAttributeBottom = 4,
++	NSLayoutAttributeLeading = 5,
++	NSLayoutAttributeTrailing = 6,
++	NSLayoutAttributeWidth = 7,
++	NSLayoutAttributeHeight = 8,
++	NSLayoutAttributeCenterX = 9,
++	NSLayoutAttributeCenterY = 10,
++};
++
++@class NSArray;
++
++/* NSLayoutConstraint, NSLayoutAnchor and NSLayoutDimension are Foundation's, which applications import them from:
++ * AppKit adds what they do with views. */
++@interface NSLayoutConstraint (NSViewConstraints)
+++ (void) activateConstraints: (NSArray *) constraints;
+++ (void) deactivateConstraints: (NSArray *) constraints;
++@end
++
++// answered by the constraints that anchors make
++@interface NSLayoutConstraint (NSViewConstraintState)
++- (BOOL) isActive;
++- (void) setActive: (BOOL) value;
++- (CGFloat) constant;
++- (void) setConstant: (CGFloat) value;
++@end
++
++@interface NSLayoutAnchor (NSViewConstraints)
++- (NSLayoutConstraint *) constraintEqualToAnchor: (NSLayoutAnchor *) anchor;
++- (NSLayoutConstraint *) constraintEqualToAnchor: (NSLayoutAnchor *) anchor
++                                        constant: (CGFloat) constant;
++@end
++
++@interface NSLayoutXAxisAnchor : NSLayoutAnchor
++@end
++
++@interface NSLayoutYAxisAnchor : NSLayoutAnchor
++@end
++
+ APPKIT_EXPORT const CGFloat NSViewNoInstrinsicMetric;
+ APPKIT_EXPORT const CGFloat NSViewNoIntrinsicMetric;
+--- a/AppKit/include/AppKit/NSMenu.h
++++ b/AppKit/include/AppKit/NSMenu.h
+@@ -53,6 +53,7 @@
+ 
+ - (NSMenu *) supermenu;
+ - (NSString *) title;
++- (CGFloat) menuBarHeight;
+ - (NSInteger) numberOfItems;
+ - (NSArray *) itemArray;
+ - (BOOL) autoenablesItems;
+--- a/AppKit/include/AppKit/NSTitlebarAccessoryViewController.h
++++ b/AppKit/include/AppKit/NSTitlebarAccessoryViewController.h
+@@ -1,6 +1,32 @@
++#import <AppKit/NSLayoutConstraint.h>
+ #import <AppKit/NSViewController.h>
+ #import <Foundation/Foundation.h>
+ 
+-@interface NSTitlebarAccessoryViewController : NSViewController
++@class NSView, NSWindow;
+ 
++@interface NSTitlebarAccessoryViewController : NSViewController {
++    NSWindow *_window; // the window that shows the view, not retained
++    NSView *_clipView;
++    NSLayoutAttribute _layoutAttribute;
++    CGFloat _fullScreenMinHeight;
++    CGFloat _revealAmount;
++    BOOL _hidden;
++}
++
++- (NSLayoutAttribute) layoutAttribute;
++- (void) setLayoutAttribute: (NSLayoutAttribute) value;
++
++// what is visible of a view below the title bar while the window fills the screen
++- (CGFloat) fullScreenMinHeight;
++- (void) setFullScreenMinHeight: (CGFloat) value;
++
++- (BOOL) isHidden;
++- (void) setHidden: (BOOL) value;
++
++// from 0, fullScreenMinHeight is visible, to 1, the whole view is
++- (double) revealAmount;
++- (void) setRevealAmount: (double) value;
++
++- (void) removeFromParentViewController;
++
+ @end
+--- a/AppKit/include/AppKit/NSView.h
++++ b/AppKit/include/AppKit/NSView.h
+@@ -472,7 +472,15 @@
+ - (NSArray *) _draggedTypes;
+ - (void) _setWindow: (NSWindow *) window;
+ - (void) _collectTrackingAreasForWindowInto: (NSMutableArray *) collector;
++
++@end
+ 
++// what the constraints over these can say is in NSLayoutConstraint.m
++@interface NSView (NSLayoutAnchor)
++- (NSLayoutDimension *) widthAnchor;
++- (NSLayoutDimension *) heightAnchor;
++- (NSLayoutXAxisAnchor *) centerXAnchor;
++- (NSLayoutYAxisAnchor *) centerYAnchor;
+ @end
+ 
+ @interface NSObject (NSView_toolTipOwner)
+--- a/AppKit/include/AppKit/NSWindow.h
++++ b/AppKit/include/AppKit/NSWindow.h
+@@ -31,7 +31,7 @@
+ @class NSView, NSEvent, NSColor, NSColorSpace, NSCursor, NSImage, NSScreen,
+         NSText, NSTextView, CGWindow, NSPasteboard, NSSheetContext,
+         NSUndoManager, NSButton, NSButtonCell, NSDrawer, NSDockTile, NSToolbar,
+-        NSTrackingArea, NSThemeFrame,
++        NSTrackingArea, NSThemeFrame, NSTitlebarAccessoryViewController,
+         NSWindowController, NSMenuItem, CARenderer;
+ @protocol NSWindowDelegate;
+ 
+@@ -75,6 +75,26 @@
+     NSWindowZoomButton,
+     NSWindowToolbarButton,
+     NSWindowDocumentIconButton,
++};
++
++typedef NS_ENUM(NSInteger, NSWindowTitleVisibility) {
++    NSWindowTitleVisible = 0,
++    NSWindowTitleHidden = 1,
++};
++
++typedef NS_ENUM(NSInteger, NSTitlebarSeparatorStyle) {
++    NSTitlebarSeparatorStyleAutomatic = 0,
++    NSTitlebarSeparatorStyleNone = 1,
++    NSTitlebarSeparatorStyleLine = 2,
++    NSTitlebarSeparatorStyleShadow = 3,
++};
++
++typedef NS_ENUM(NSInteger, NSWindowToolbarStyle) {
++    NSWindowToolbarStyleAutomatic = 0,
++    NSWindowToolbarStyleExpanded = 1,
++    NSWindowToolbarStylePreference = 2,
++    NSWindowToolbarStyleUnified = 3,
++    NSWindowToolbarStyleUnifiedCompact = 4,
+ };
+ 
+ typedef NS_OPTIONS(NSUInteger, NSWindowNumberListOptions) {
+@@ -249,6 +269,15 @@
+     NSMutableArray *_drawers;
+     NSToolbar *_toolbar;
+ 
++    // the title bar, see NSWindowTitlebar.m
++    NSButton *_windowButtons[3];
++    NSMutableArray *_titlebarAccessories;
++    NSWindowTitleVisibility _titleVisibility;
++    NSTitlebarSeparatorStyle _titlebarSeparatorStyle;
++    NSWindowToolbarStyle _toolbarStyle;
++    BOOL _titlebarAppearsTransparent;
++    int _titlebarTileDepth;
++
+     NSRect _savedFrame;
+     NSPoint _mouseDownLocationInWindow;
+ 
+@@ -272,8 +301,6 @@
+ + (NSArray *) windowNumbersWithOptions: (NSWindowNumberListOptions) options;
+ + (void) removeFrameUsingName: (NSString *) name;
+ 
+-+ (NSButton *) standardWindowButton: (NSWindowButton) button
+-                       forStyleMask: (NSWindowStyleMask) styleMask;
+ + (void) menuChanged: (NSMenu *) menu;
+ 
+ - (instancetype) initWithContentRect: (NSRect) contentRect
+@@ -430,7 +457,6 @@
+ - (CGFloat) userSpaceScaleFactor;
+ - (NSResponder *) firstResponder;
+ 
+-- (NSButton *) standardWindowButton: (NSWindowButton) value;
+ - (NSButtonCell *) defaultButtonCell;
+ - (NSWindow *) attachedSheet;
+ 
+@@ -605,6 +631,36 @@
+ 
+ @end
+ 
++// NSWindowTitlebar.m
++@interface NSWindow (NSWindowTitlebar)
++
+++ (NSButton *) standardWindowButton: (NSWindowButton) button
++                       forStyleMask: (NSWindowStyleMask) styleMask;
++- (NSButton *) standardWindowButton: (NSWindowButton) value;
++
++- (NSWindowTitleVisibility) titleVisibility;
++- (void) setTitleVisibility: (NSWindowTitleVisibility) value;
++- (BOOL) titlebarAppearsTransparent;
++- (void) setTitlebarAppearsTransparent: (BOOL) value;
++- (NSTitlebarSeparatorStyle) titlebarSeparatorStyle;
++- (void) setTitlebarSeparatorStyle: (NSTitlebarSeparatorStyle) value;
++- (NSWindowToolbarStyle) toolbarStyle;
++- (void) setToolbarStyle: (NSWindowToolbarStyle) value;
++
++// the part of the content view that no part of the title bar covers, in window coordinates
++- (NSRect) contentLayoutRect;
++
++- (NSArray *) titlebarAccessoryViewControllers;
++- (void) setTitlebarAccessoryViewControllers: (NSArray *) controllers;
++- (void) addTitlebarAccessoryViewController:
++        (NSTitlebarAccessoryViewController *) controller;
++- (void) insertTitlebarAccessoryViewController:
++        (NSTitlebarAccessoryViewController *) controller
++                                       atIndex: (NSInteger) index;
++- (void) removeTitlebarAccessoryViewControllerAtIndex: (NSInteger) index;
++
++@end
++
+ @protocol NSWindowDelegate <NSObject>
+ @optional
+ - (void) windowWillBeginSheet: (NSNotification *) note;
