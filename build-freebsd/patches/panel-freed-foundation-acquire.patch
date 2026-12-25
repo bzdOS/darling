@@ -1,0 +1,41 @@
+--- a/src/NSConcreteHashTableInternal.h
++++ b/src/NSConcreteHashTableInternal.h
+@@ -125,22 +125,31 @@
+     }
+ }
+ 
+-/* Acquire the pointer value to store for the specified item.
+- */
++/* START_NSPOINTERFUNCTIONS_ACQUIRE */
++/* Contract: acquire takes the one reference it was asked for, and the slot takes that reference as it is; a strong
++ * write here would retain the item a second time. */
+ static inline void *
+ pointerFunctionsAcquire(PFInfo *PF, void **dst, void *src)
+ {
+   if (PF->acquireFunction != 0)
+     src = (*PF->acquireFunction)(src, PF->sizeFunction,
+     PF->options & NSPointerFunctionsCopyIn ? YES : NO);
+-  // FIXME: This shouldn't be here.  Acquire and assign are separate
+-  // operations.  Acquire is for copy-in operations (i.e. retain / copy),
+-  // assign is for move operations of already-owned pointers.  Combining them
+-  // like this is Just Plain Wrong™
+   *dst = NULL; // prevent weak writes from thinking there's an old value there.
+-  pointerFunctionsAssign(PF, dst, src);
++  if (memoryType(PF->options, NSPointerFunctionsWeakMemory))
++    {
++      ARC_WEAK_WRITE(dst, src);
++    }
++  else if (memoryType(PF->options, NSPointerFunctionsZeroingWeakMemory))
++    {
++      WEAK_WRITE(dst, src);
++    }
++  else
++    {
++      *dst = src;
++    }
+   return src;
+ }
++/* END_NSPOINTERFUNCTIONS_ACQUIRE */
+ 
+ 
+ /**

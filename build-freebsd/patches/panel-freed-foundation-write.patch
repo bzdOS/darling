@@ -1,0 +1,11 @@
+--- a/src/NSConcreteHashTable.m
++++ b/src/NSConcreteHashTable.m
+@@ -101,7 +101,7 @@
+ 	if (M->legacy) \
+ 		*(addr) = x;\
+ 	else\
+-	 pointerFunctionsAssign(&M->cb.pf, (void**)addr, (x).obj);
++	 *(id*)(addr) = (x).obj;
+ #define GSI_MAP_READ_KEY(M,addr) \
+ 	(M->legacy ? *(addr) :\
+ 	 (typeof(*addr))pointerFunctionsRead(&M->cb.pf, (void**)addr))

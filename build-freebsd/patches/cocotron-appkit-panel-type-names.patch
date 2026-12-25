@@ -1,0 +1,55 @@
+--- a/AppKit/NSSavePanel.subproj/NSSavePanel.m
++++ b/AppKit/NSSavePanel.subproj/NSSavePanel.m
+@@ -136,14 +136,19 @@
+ }
+ 
+ /* START_PANEL_TYPE_NAMES */
+-// "*" and a uniform type identifier name no extension: a name cannot be held against them, and they give it none
++// "*" and a uniform type identifier name no extension: a name cannot be held against them, and they give it none. An
++// identifier is told by its first word or by its two dots: extensions have one at most, as tar.gz
+ static BOOL namesNoExtension(NSString *type) {
+     static NSString *const identifiers[] = {@"public.", @"com.", @"org.", @"net.", @"io.", @"dyn."};
+ 
+     for (size_t i = 0; i < sizeof(identifiers) / sizeof(identifiers[0]); i++)
+         if ([type hasPrefix: identifiers[i]])
+             return YES;
+-    return [type isEqualToString: @"*"];
++    return [type isEqualToString: @"*"] || [[type componentsSeparatedByString: @"."] count] > 2;
++}
++
++static BOOL hasExtension(NSString *name, NSString *type) {
++    return [[name lowercaseString] hasSuffix: [@"." stringByAppendingString: [type lowercaseString]]];
+ }
+ /* END_PANEL_TYPE_NAMES */
+ 
+@@ -155,10 +160,8 @@
+     if (_allowsOtherFileTypes || [_allowedFileTypes count] == 0)
+         return YES;
+ 
+-    NSString *lower = [name lowercaseString];
+-
+     for (NSString *type in _allowedFileTypes) {
+-        if (namesNoExtension(type) || [lower hasSuffix: [@"." stringByAppendingString: [type lowercaseString]]])
++        if (namesNoExtension(type) || hasExtension(name, type))
+             return YES;
+     }
+     return NO;
+@@ -205,13 +208,17 @@
+         NSBeep();
+         return NO;
+     }
+-    // a name which is not allowed gets the first allowed type; one without an extension gets the required type too
++    // a name which is not allowed gets the first allowed type; one without an extension gets the required type too, and
++    // so does one with another extension when only that type was named
+     NSString *type = nil;
+ 
+     if (![self _allowsName: name])
+         type = [_allowedFileTypes objectAtIndex: 0];
+     else if ([[name pathExtension] length] == 0)
+         type = [_requiredFileType length] > 0 ? _requiredFileType : [_allowedFileTypes firstObject];
++    else if ([_allowedFileTypes count] == 0 && !_allowsOtherFileTypes && [_requiredFileType length] > 0 &&
++             !hasExtension(name, _requiredFileType))
++        type = _requiredFileType;
+     if (type != nil && !namesNoExtension(type))
+         name = [name stringByAppendingPathExtension: type];
+ 

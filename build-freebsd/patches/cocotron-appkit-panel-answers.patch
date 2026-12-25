@@ -1,0 +1,165 @@
+diff --git a/AppKit/NSSavePanel.subproj/NSOpenPanel.m b/AppKit/NSSavePanel.subproj/NSOpenPanel.m
+--- a/AppKit/NSSavePanel.subproj/NSOpenPanel.m
++++ b/AppKit/NSSavePanel.subproj/NSOpenPanel.m
+@@ -54,6 +54,7 @@
+ }
+ 
+ + (NSSavePanel *) openPanel {
++    _newPanel = nil;
+     if ([[NSDisplay currentDisplay] implementsCustomPanelForClass: self]) {
+         _newPanel = [[self alloc]
+                 initWithContentRect: NSMakeRect(0, 0, 1, 1)
+@@ -63,8 +64,9 @@
+     } else {
+         [NSBundle loadNibNamed: @"NSOpenPanel" owner: self];
+     }
+-    // FIXME: release it?
+-    return [_newPanel resetToDefaultValues];
++    // as in +savePanel: the caller's pool takes the reference of the loader, and closing takes none
++    [_newPanel setReleasedWhenClosed: NO];
++    return [[_newPanel autorelease] resetToDefaultValues];
+ }
+ 
+ - init {
+diff --git a/AppKit/NSSavePanel.subproj/NSSavePanel.m b/AppKit/NSSavePanel.subproj/NSSavePanel.m
+--- a/AppKit/NSSavePanel.subproj/NSSavePanel.m
++++ b/AppKit/NSSavePanel.subproj/NSSavePanel.m
+@@ -56,6 +56,7 @@
+ }
+ 
+ + (NSSavePanel *) savePanel {
++    _newPanel = nil;
+     if ([[NSDisplay currentDisplay] implementsCustomPanelForClass: self]) {
+         _newPanel = [[self alloc]
+                 initWithContentRect: NSMakeRect(0, 0, 1, 1)
+@@ -65,8 +66,10 @@
+     } else {
+         [NSBundle loadNibNamed: @"NSSavePanel" owner: self];
+     }
+-    // FIXME: release it?
+-    return [_newPanel resetToDefaultValues];
++    // The panel comes with one reference of its loader: a nib retains its top level objects, +alloc gives one. The
++    // caller's pool takes it and closing takes none, so the application drops the panel after its last owner.
++    [_newPanel setReleasedWhenClosed: NO];
++    return [[_newPanel autorelease] resetToDefaultValues];
+ }
+ 
+ - init {
+@@ -75,6 +78,10 @@
+ }
+ 
+ - (void) dealloc {
++    // the data source of the nib is a top level object like the panel, and only the outline view of the panel uses it
++    id source = [_outlineView dataSource];
++
++    [_outlineView setDataSource: nil];
+     [_dialogTitle release];
+     [_nameFieldStringValue release];
+     [_filename release];
+@@ -88,6 +95,7 @@
+     [_completionHandler release];
+     [_hostWindow release];
+     [super dealloc];
++    [source release];
+ }
+ 
+ - (void) _setFilename: (NSString *) filename {
+@@ -127,10 +135,22 @@
+     }
+ }
+ 
++/* START_PANEL_TYPE_NAMES */
++// "*" and a uniform type identifier name no extension: a name cannot be held against them, and they give it none
++static BOOL namesNoExtension(NSString *type) {
++    static NSString *const identifiers[] = {@"public.", @"com.", @"org.", @"net.", @"io.", @"dyn."};
++
++    for (size_t i = 0; i < sizeof(identifiers) / sizeof(identifiers[0]); i++)
++        if ([type hasPrefix: identifiers[i]])
++            return YES;
++    return [type isEqualToString: @"*"];
++}
++/* END_PANEL_TYPE_NAMES */
++
+ /* START_PANEL_SELECTION */
+-/* Contract: OK takes what is selected, or for a save panel the directory and the name it was given; it keeps the panel
+- * up for a name or a kind of file the panel does not allow, for what its delegate refuses and for an existing file
+- * that is not to be replaced. */
++/* Contract: OK takes what is selected, or for a save panel the directory and the name it was given, with the extension
++ * of its type when the name has none; it keeps the panel up for a kind of file the panel does not allow, for what its
++ * delegate refuses and for an existing file that is not to be replaced. */
+ - (BOOL) _allowsName: (NSString *) name {
+     if (_allowsOtherFileTypes || [_allowedFileTypes count] == 0)
+         return YES;
+@@ -138,9 +158,7 @@
+     NSString *lower = [name lowercaseString];
+ 
+     for (NSString *type in _allowedFileTypes) {
+-        // a uniform type identifier cannot be judged here
+-        if ([type hasPrefix: @"public."] || [type hasPrefix: @"com."] ||
+-            [lower hasSuffix: [@"." stringByAppendingString: [type lowercaseString]]])
++        if (namesNoExtension(type) || [lower hasSuffix: [@"." stringByAppendingString: [type lowercaseString]]])
+             return YES;
+     }
+     return NO;
+@@ -187,8 +205,15 @@
+         NSBeep();
+         return NO;
+     }
++    // a name which is not allowed gets the first allowed type; one without an extension gets the required type too
++    NSString *type = nil;
++
+     if (![self _allowsName: name])
+-        name = [name stringByAppendingPathExtension: [_allowedFileTypes objectAtIndex: 0]];
++        type = [_allowedFileTypes objectAtIndex: 0];
++    else if ([[name pathExtension] length] == 0)
++        type = [_requiredFileType length] > 0 ? _requiredFileType : [_allowedFileTypes firstObject];
++    if (type != nil && !namesNoExtension(type))
++        name = [name stringByAppendingPathExtension: type];
+ 
+     NSString *path = [directory stringByAppendingPathComponent: name];
+ 
+@@ -207,7 +232,8 @@
+ 
+ /* START_PANEL_PRESENTATION */
+ /* Contract: a panel begun with a handler is not modal and answers that handler exactly once, from a later turn of the
+- * run loop: on its buttons, on -ok: and -cancel:, and when it or the window it was begun for closes. */
++ * run loop: on its buttons, on -ok: and -cancel:, when it or the window it was begun for closes, and when the
++ * application ends its sheet, with the code given there. */
+ - (void) _answer: (NSTimer *) timer {
+     void (^handler)(NSModalResponse) = [[timer userInfo] objectAtIndex: 1];
+ 
+@@ -258,8 +284,8 @@
+     if (window != nil && [window attachedSheet] == nil) {
+         [NSApp beginSheet: self
+                 modalForWindow: window
+-                 modalDelegate: nil
+-                didEndSelector: NULL
++                 modalDelegate: self
++                didEndSelector: @selector(_presentationSheetDidEnd:returnCode:contextInfo:)
+                    contextInfo: NULL];
+     } else {
+         [self makeKeyAndOrderFront: nil];
+@@ -294,6 +320,14 @@
+     [self _endPresentation: NSCancelButton];
+ }
+ 
++// -endSheet: of the application ends the presentation; called from -_endPresentation:, there is nothing left to end
++- (void) _presentationSheetDidEnd: (NSWindow *) sheet
++                       returnCode: (NSModalResponse) response
++                      contextInfo: (void *) contextInfo
++{
++    [self _endPresentation: response];
++}
++
+ - (void) beginWithCompletionHandler: (void (^)(NSModalResponse result)) handler {
+     [self _presentForWindow: nil completionHandler: handler];
+ }
+@@ -306,6 +340,8 @@
+ - (IBAction) _selectFile: (id) sender {
+     BOOL presented = _presented;
+ 
++    // the question it may ask turns the run loop, where a cancelled panel can lose its last other owner
++    [[self retain] autorelease];
+     if (![self _takeSelection])
+         return;
+     // the panel may have been cancelled or closed while it asked: then nothing is left to end

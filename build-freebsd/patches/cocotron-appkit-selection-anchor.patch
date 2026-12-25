@@ -1,0 +1,69 @@
+diff --git a/AppKit/NSTextView.subproj/NSTextView.m b/AppKit/NSTextView.subproj/NSTextView.m
+--- a/AppKit/NSTextView.subproj/NSTextView.m
++++ b/AppKit/NSTextView.subproj/NSTextView.m
+@@ -555,16 +555,6 @@
+         _initialRanges = [[self selectedRanges] copy];
+     }
+ 
+-    /* START_SELECTION_ANCHOR */
+-    // The anchor stays while it is an end of the selection; a selection made elsewhere is anchored at its start.
+-    if (stillSelecting == NO) {
+-        NSRange first = [[ranges objectAtIndex: 0] rangeValue];
+-
+-        if (first.length == 0 || (_selectionOrigin != first.location && _selectionOrigin != NSMaxRange(first)))
+-            _selectionOrigin = first.location;
+-    }
+-    /* END_SELECTION_ANCHOR */
+-
+     NSArray *oldRanges = [[_selectedRanges copy] autorelease];
+ 
+     // Tell the world the selection will change when the selection change is
+@@ -577,6 +567,16 @@
+     }
+     [_selectedRanges setArray: ranges];
+ 
++    /* START_SELECTION_ANCHOR */
++    // The anchor stays while it is an end of the selection; a selection made elsewhere is anchored at its start.
++    if (stillSelecting == NO) {
++        NSRange first = [[ranges objectAtIndex: 0] rangeValue];
++
++        if (first.length == 0 || (_selectionOrigin != first.location && _selectionOrigin != NSMaxRange(first)))
++            _selectionOrigin = first.location;
++    }
++    /* END_SELECTION_ANCHOR */
++
+     _selectionAffinity = affinity;
+     _selectionGranularity = NSSelectByCharacter;
+     _insertionPointOn = [self shouldDrawInsertionPoint];
+@@ -1011,7 +1011,7 @@
+ 
+ - (void) selectAll: sender {
+     [self setSelectedRange: NSMakeRange(0, [[self string] length])];
+-    _selectionOrigin = 0;
++    _selectionOrigin = [self selectedRange].location;
+ }
+ 
+ - (void) _textDidEndWithMovement: (NSInteger) movement {
+@@ -2068,8 +2068,13 @@
+     if (at <= start || at >= contentsEnd)
+         return;
+ 
+-    NSRange left = [string rangeOfComposedCharacterSequenceAtIndex: at - 1];
++    // an insertion point inside a sequence stands before it: left and right are never the same one
+     NSRange right = [string rangeOfComposedCharacterSequenceAtIndex: at];
++
++    if (right.location <= start)
++        return;
++
++    NSRange left = [string rangeOfComposedCharacterSequenceAtIndex: right.location - 1];
+     NSRange both = NSUnionRange(left, right);
+     NSString *transposed =
+             [[string substringWithRange: right] stringByAppendingString: [string substringWithRange: left]];
+@@ -3239,6 +3244,7 @@
+     [_selectedRanges removeAllObjects];
+     [_selectedRanges
+             addObject: [NSValue valueWithRange: NSMakeRange(location, 0)]];
++    _selectionOrigin = location; // this way past the setter moves the anchor too
+     [self setNeedsDisplay: YES];
+ 
+     if ([sender draggingSourceOperationMask] & NSDragOperationGeneric)

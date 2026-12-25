@@ -1116,6 +1116,10 @@ cocotron cocotron-appkit-window-drag.patch
 # cocotron-appkit-window-fullscreen.patch: the standard window buttons, title bar accessory views in the window, the
 # title bar properties and layout anchors to the superview. Checked by window-fullscreen-probe.
 cocotron cocotron-appkit-window-fullscreen.patch
+# cocotron-appkit-text-editing.patch: AppKit lists every resource it asks its bundle for and reads its PDF images, the key
+# table is that of macOS, moves and deletions of NSTextView stay inside the text, and the open and save panels answer
+# their completion handler. Checked by key-bindings-probe.
+cocotron cocotron-appkit-text-editing.patch
 # no-sigpipe.patch: SO_NOSIGPIPE, F_SETNOSIGPIPE and F_GETNOSIGPIPE reach the host socket
 xnu no-sigpipe.patch
 # corefoundation-number-compare.patch: a CF number equals the same number of another class from either side. Checked by constant-literals-probe.
@@ -1126,12 +1130,18 @@ foundation foundation-number-compare.patch
 corefoundation corefoundation-array-equality.patch
 # cocotron-onyx2d-png-opaque.patch: images without alpha, gray and 24-bit ones encode to PNG with their colours, and NSBitmapImageRep reads each 8-bit layout. Checked by pasteboard-probe.
 cocotron cocotron-onyx2d-png-opaque.patch
+# cocotron-appkit-panel-answers.patch: panels allow "*" and identifier types, add the extension, answer -endSheet:, are freed
+cocotron cocotron-appkit-panel-answers.patch
+# cocotron-appkit-selection-anchor.patch: Shift with an arrow cannot wrap the selection; control-t keeps a surrogate pair whole
+cocotron cocotron-appkit-selection-anchor.patch
 # corefoundation-boolean-number.patch: the CFNumber functions take a CFBoolean for the number it converts to. Checked by constant-literals-probe.
 corefoundation corefoundation-boolean-number.patch
 # corefoundation-array-object-equality.patch: arrays made by NSArray compare their elements by isEqual:, also with arrays made by CF. Checked by constant-literals-probe.
 corefoundation corefoundation-array-object-equality.patch
 # cocotron-appkit-bitmap-red-first.patch: 32-bit bitmaps a program fills hold red first, also without alpha. Checked by pasteboard-probe.
 cocotron cocotron-appkit-bitmap-red-first.patch
+# cocotron-appkit-panel-type-names.patch: panels know identifiers by their two dots and append a lone required type. Checked by key-bindings-probe.
+cocotron cocotron-appkit-panel-type-names.patch
 # cocotron-appkit-window-fullscreen-mask.patch: a style mask of the application's keeps the full screen as it is
 cocotron cocotron-appkit-window-fullscreen-mask.patch
 # darlingserver-user-dirs.patch: the server reads user-dirs.dirs instead of running xdg-user-dir
@@ -1164,3 +1174,9 @@ xnu xnu-dserver-rpc-call-without-traps.patch
 # reader and writer of it; the missing readers are there and the PNG encoder reads through them.
 # Checked by bitmap-order-probe and pasteboard-probe.
 cocotron cocotron-onyx2d-bitmap-byte-order.patch
+# panel-freed-foundation-acquire: a strong map or hash table takes one reference to an item, as many as it drops
+foundation panel-freed-foundation-acquire.patch
+# panel-freed-foundation-write: writing a hash table slot does not retain, the acquire that follows does
+foundation panel-freed-foundation-write.patch
+# foundation-pointer-array-count: NSPointerArray setCount releases the removed tail, grows the buffer and marks compaction; initWithCoder decodes exact-width counts and appends without a pre-sized nil half
+foundation foundation-pointer-array-count.patch

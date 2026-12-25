@@ -1,0 +1,77 @@
+--- a/src/NSPointerArray.m
++++ b/src/NSPointerArray.m
+@@ -320,16 +320,21 @@
+     [coder encodeObject:nil];
+ }
+ 
++/* START_NSPOINTERARRAY_CODER */
++/* Contract: "i" decodes a 32-bit int into an exact-width local before widening to NSUInteger; decoding into an
++ * 8-byte -1 local leaves the high bytes set and yields a garbage count. Decoded objects are appended from an empty
++ * array; a pre-setCount: would add nil slots and then double the length with addPointer:. */
+ - (id)initWithCoder:(NSCoder *)decoder
+ {
+-    NSPointerFunctionsOptions opts = -1;
+-    [decoder decodeValueOfObjCType:"i" at:&opts];
++    int decodedOptions = 0;
++    [decoder decodeValueOfObjCType:"i" at:&decodedOptions];
++    NSPointerFunctionsOptions opts = (NSPointerFunctionsOptions)decodedOptions;
+     self = [self initWithOptions:opts];
+     if (self != nil)
+     {
+-        NSUInteger num = -1;
+-        [decoder decodeValueOfObjCType:"i" at:&num];
+-        [self setCount:num];
++        int decodedCount = 0;
++        [decoder decodeValueOfObjCType:"i" at:&decodedCount];
++        NSUInteger num = (NSUInteger)decodedCount;
+ 
+         for (NSUInteger idx = 0; idx < num; idx++)
+         {
+@@ -339,26 +344,40 @@
+     }
+     return self;
+ }
++/* END_NSPOINTERARRAY_CODER */
+ 
++/* START_NSPOINTERARRAY_SETCOUNT */
++/* Contract: shrinking releases the removed tail [num,count); growing nil-initializes the new slots through the
++ * slice, expanding the buffer with the same arrayGrow path addPointer: uses, and marks the empty slots for
++ * compaction. The old grow wrote past the buffer and zeroed a byte count instead of the new pointers. */
+ - (void)setCount:(NSUInteger)num
+ {
+     if (num > capacity)
+     {
+-        NSUInteger oldCount = count;
+-        bzero(&slice.items[oldCount], num - count);
+-        count = num;
+-        needsCompaction = YES;
++        [self arrayGrow:num];
+     }
+-    else
++
++    if (num < count)
+     {
+-        for (NSUInteger index = count; index < num; index++)
++        for (NSUInteger index = num; index < count; index++)
+         {
+             emptyAtIndex(&slice, index);
+         }
+-        count = num;
+     }
++    else if (num > count)
++    {
++        NSUInteger oldCount = count;
++        for (NSUInteger index = oldCount; index < num; index++)
++        {
++            slice.clearAt(slice.items + index);
++        }
++        needsCompaction = YES;
++    }
++
++    count = num;
+     mutations++;
+ }
++/* END_NSPOINTERARRAY_SETCOUNT */
+ 
+ - (NSUInteger)count
+ {
