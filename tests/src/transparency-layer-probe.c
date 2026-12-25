@@ -25,6 +25,7 @@ enum { W = 16, H = 16 };
 static Ref (*pCreate)(void *, size_t, size_t, size_t, size_t, Ref, unsigned);
 static void (*pRelease)(Ref);
 static Ref (*pDeviceRGB)(void);
+static Ref (*pDeviceGray)(void);
 static void (*pSetRGB)(Ref, double, double, double, double);
 static void (*pFill)(Ref, R);
 static void (*pBeginLayer)(Ref, Ref);
@@ -416,6 +417,69 @@ static void caseSkipFirst(void)
     res("skip-first-parent-keeps-background", outsideOk && drewOk && pc != NULL);
 }
 
+/* (k) a gray (DeviceGray, alpha-none) parent layers in premultiplied RGB and
+   composites back through the gray writer: an alpha-0.5 fill through a layer on
+   white matches the same fill drawn directly, and the compared zone holds the
+   blend itself rather than white==white. */
+static void caseGrayLayer(void)
+{
+    unsigned char direct[W * H], layered[W * H];
+    Ref dc = NULL, lc = NULL, gray = NULL;
+    int badPx = 0, fillPx = 0, same = 1, my0, my1, y, x, g;
+
+    gray = pDeviceGray ? pDeviceGray() : NULL;
+    if (gray) {
+        memset(direct, 0, sizeof(direct));
+        memset(layered, 0, sizeof(layered));
+        dc = pCreate(direct, W, H, 8, W, gray, 0);
+        lc = pCreate(layered, W, H, 8, W, gray, 0);
+    }
+
+    if (dc && lc) {
+        whiteBg(dc);
+        pSetAlpha(dc, 0.5);
+        pSetRGB(dc, 1, 0, 0, 1);
+        pFill(dc, (R){3, 3, 8, 8});
+
+        whiteBg(lc);
+        pSetAlpha(lc, 0.5);
+        pBeginLayer(lc, NULL);
+        pSetRGB(lc, 1, 0, 0, 1);
+        pFill(lc, (R){3, 3, 8, 8});
+        pEndLayer(lc);
+    }
+
+    if (dc)
+        pRelease(dc);
+    if (lc)
+        pRelease(lc);
+
+    if (dc && lc) {
+        for (y = 0; y < W * H; y++)
+            if (abs((int)direct[y] - (int)layered[y]) > 10) {
+                same = 0;
+                badPx++;
+            }
+
+        /* fill {3,3,8,8} -> memory rows 5..12, cols 3..10, 64 gray samples */
+        fillMemRows((R){3, 3, 8, 8}, &my0, &my1);
+        for (y = my0; y < my1; y++)
+            for (x = 3; x < 11; x++) {
+                g = layered[y * W + x];
+                /* the alpha blend is mid-gray: not white (255), not opaque dark */
+                if (g < 245 && g >= 80)
+                    fillPx++;
+            }
+
+        if (!same)
+            printf("LAYER   gray-layer-matches-direct badpx=%d\n", badPx);
+        if (fillPx != 64)
+            printf("LAYER   gray-fill-not-blend fill=%d/64\n", fillPx);
+    }
+
+    res("gray-layer-matches-direct", same && fillPx == 64 && dc && lc && gray);
+}
+
 int main(void)
 {
     void *cg = dlopen(CG_PATH, RTLD_NOW);
@@ -432,6 +496,7 @@ int main(void)
     }
 
     LOAD(cg, pDeviceRGB, CGColorSpaceCreateDeviceRGB)
+    LOAD(cg, pDeviceGray, CGColorSpaceCreateDeviceGray)
     LOAD(cg, pCreate, CGBitmapContextCreate)
     LOAD(cg, pRelease, CGContextRelease)
     LOAD(cg, pSetRGB, CGContextSetRGBFillColor)
@@ -459,6 +524,7 @@ int main(void)
     caseCGLayer();
     caseNullLayer();
     caseSkipFirst();
+    caseGrayLayer();
 
     printf("%s transparency-layer fail=%d\n", bad ? "PROBE-FAIL" : "PROBE-OK", bad);
     fflush(stdout);

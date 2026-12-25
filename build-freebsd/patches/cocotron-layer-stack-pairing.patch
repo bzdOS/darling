@@ -1,0 +1,141 @@
+--- a/Onyx2D/O2Context_builtin.m
++++ b/Onyx2D/O2Context_builtin.m
+@@ -48,9 +48,19 @@
+ // START_DEVICE_PIXELS
+ // where drawing goes now: the transparency layer on top, or the surface of the context
+ static O2Surface *targetSurface(O2Context_builtin *self) {
+-    if ([self->_layerStack count] > 0)
+-        return O2LayerGetSurface([self->_layerStack lastObject]);
++    /* START_LAYER_TARGET_REAL_ENTRY */
++    // NSNull marks a begin whose layer creation failed and carries no surface.
++    // Skip sentinels to the topmost real layer; with no live layer, draw to this
++    // context's own surface.
++    NSUInteger entryCount = [self->_layerStack count];
++    for (NSUInteger i = entryCount; i > 0; i--) {
++        id entry = [self->_layerStack objectAtIndex: i - 1];
++        if (entry == (id)[NSNull null])
++            continue;
++        return O2LayerGetSurface((O2LayerRef)entry);
++    }
+     return self->_surface;
++    /* END_LAYER_TARGET_REAL_ENTRY */
+ }
+ 
+ typedef struct {
+@@ -270,15 +280,16 @@
+ - (void) beginTransparencyLayerWithInfo: (NSDictionary *) unused {
+     O2LayerRef layer = O2LayerCreateWithContext(self, [self size], unused);
+ 
+-    /* START_LAYER_BEGIN_NIL_GUARD */
+-    // A failed layer creation returns nil; never insert nil into the stack. The
+-    // gstate is still saved so this begin stays paired with its end; with no layer
+-    // the drawing targets the current surface directly.
+-    if (layer != nil) {
+-        [self->_layerStack addObject: layer];
++    /* START_LAYER_BEGIN_STACK_ENTRY */
++    // Every begin owns exactly one stack entry: the retained layer on success, or
++    // NSNull when creation failed. The sentinel keeps stack depth paired with
++    // endTransparencyLayer, so a failed nested begin cannot make its end pop and
++    // composite the outer layer. The gstate is saved either way and end restores it.
++    id stackEntry = (layer != nil) ? (id)layer : (id)[NSNull null];
++    [self->_layerStack addObject: stackEntry];
++    if (layer != nil)
+         O2LayerRelease(layer);
+-    }
+-    /* END_LAYER_BEGIN_NIL_GUARD */
++    /* END_LAYER_BEGIN_STACK_ENTRY */
+     O2ContextSaveGState(self);
+ 
+     /**
+@@ -295,19 +306,22 @@
+ }
+ 
+ - (void) endTransparencyLayer {
+-    /* START_LAYER_END_PAIRED */
+-    // A begin whose layer creation failed pushed nothing; its end still balances
+-    // the saved gstate, but there is no layer to retain, pop or composite.
+-    BOOL hasLayer = [self->_layerStack count] > 0;
+-    O2LayerRef layer = hasLayer
+-            ? O2LayerRetain([self->_layerStack lastObject])
++    /* START_LAYER_END_STACK_ENTRY */
++    // Pop exactly this end's own begin entry. NSNull is a failed begin: it only
++    // balances the saved gstate, with no real layer to retain, pop-for-composite or
++    // draw. A real top entry is the layer this end composites. RestoreGState stays
++    // unconditional because begin always saved the gstate.
++    id topEntry = [self->_layerStack lastObject];
++    BOOL failedEntry = (topEntry == (id)[NSNull null]);
++    O2LayerRef layer = (!failedEntry && topEntry != nil)
++            ? O2LayerRetain((O2LayerRef)topEntry)
+             : nil;
+ 
+     O2ContextRestoreGState(self);
+ 
+-    if (hasLayer)
++    if (topEntry != nil)
+         [self->_layerStack removeLastObject];
+-    /* END_LAYER_END_PAIRED */
++    /* END_LAYER_END_STACK_ENTRY */
+ 
+     O2Size size = [self size];
+ 
+--- a/Onyx2D/O2BitmapContext.m
++++ b/Onyx2D/O2BitmapContext.m
+@@ -81,7 +81,33 @@
+                  bytesPerRow: 0
+                   colorSpace: O2ImageGetColorSpace(parent)
+                   bitmapInfo: layerInfo];
++
++    /* START_LAYER_GRAY_RGB_FALLBACK */
++    // A Monochrome (gray) parent only supports an 8bpp AlphaNone surface, so the
++    // alpha-capable gray+premultiplied layer request above is refused (nil). A
++    // transparency layer must carry alpha: back it with an 8-bit premultiplied
++    // RGB context in DeviceRGB. End composites it into the gray parent through
++    // the G8 writer, which converts RGB to luminance (lRGBtoL). An opaque
++    // AlphaNone RGB layer is itself refused, hence premultiplied alpha.
++    if (surface == nil &&
++        O2ColorSpaceGetModel(O2ImageGetColorSpace(parent)) == kO2ColorSpaceModelMonochrome) {
++        O2ColorSpaceRef rgbColorSpace = O2ColorSpaceCreateDeviceRGB();
++        O2BitmapInfo rgbBitmapInfo =
++                kO2ImageAlphaPremultipliedFirst | kO2BitmapByteOrder32Little;
++
++        surface = [[[self surfaceClass] alloc]
++                   initWithBytes: NULL
++                           width: width
++                          height: height
++               bitsPerComponent: 8
++                    bytesPerRow: 0
++                      colorSpace: rgbColorSpace
++                      bitmapInfo: rgbBitmapInfo];
+ 
++        [rgbColorSpace release];
++    }
++    /* END_LAYER_GRAY_RGB_FALLBACK */
++
+     // A refused format or failed allocation leaves self uninitialized; release it.
+     if (surface == nil) {
+         [self release];
+--- a/Onyx2D/platform_Windows/O2Context_builtin_gdi.m
++++ b/Onyx2D/platform_Windows/O2Context_builtin_gdi.m
+@@ -484,9 +484,20 @@
+     }
+ #endif
+ #else
+-        // Use the current layer context if any
++        // Use the current layer context if any; NSNull marks a failed begin and is
++        // skipped to the topmost real layer, falling back to this context's surface.
+         O2Context_builtin_gdi *context = self;
+-        O2LayerRef layer = [self->_layerStack lastObject];
++        O2LayerRef layer = nil;
++        /* START_GDI_LAYER_REAL_ENTRY */
++        NSUInteger gdiLayerCount = [self->_layerStack count];
++        for (NSUInteger gdiI = gdiLayerCount; gdiI > 0; gdiI--) {
++            id gdiEntry = [self->_layerStack objectAtIndex: gdiI - 1];
++            if (gdiEntry == (id)[NSNull null])
++                continue;
++            layer = (O2LayerRef)gdiEntry;
++            break;
++        }
++        /* END_GDI_LAYER_REAL_ENTRY */
+         if (layer) {
+             context = (O2Context_builtin_gdi *) O2LayerGetContext(layer);
+         }
