@@ -69,3 +69,4 @@ character-step-probe script window-draw-probe.sh
 toolbar-view-probe script window-draw-probe.sh
 window-closed-early-probe script window-draw-probe.sh
 wayland-drag-probe script window-draw-probe.sh
+window-freed-references-probe script window-draw-probe.sh

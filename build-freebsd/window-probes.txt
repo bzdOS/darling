@@ -27,3 +27,4 @@ character-step-probe 120
 toolbar-view-probe 120
 window-closed-early-probe 120
 wayland-drag-probe 120
+window-freed-references-probe 120
