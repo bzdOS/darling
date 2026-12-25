@@ -557,6 +557,53 @@ mldr_signal_counts(void)
 }
 /* END_MLDR_SIGNAL_COUNTS */
 
+/* START_MLDR_SERVER_CALL_ENTRIES
+ * why: the guest takes these for every server call. As system calls of its own each was a trap, a
+ * signal frame and its return. Raw calls only: nothing to bind on a guest stack, no libc state. */
+MLDR_GUEST_ENTRY int
+mldr_host_getpid(void)
+{
+    return (int)freebsd_raw_syscall(SYS_getpid, 0, 0, 0, 0, 0, 0);
+}
+
+MLDR_GUEST_ENTRY int
+mldr_host_gettid(void)
+{
+    long tid = 0;
+
+    freebsd_raw_syscall(SYS_thr_self, (long)&tid, 0, 0, 0, 0, 0);
+    return (int)tid;
+}
+
+/* The standard signals but those mldr_guest_sigprocmask() never newly blocks for the guest. */
+MLDR_GUEST_ENTRY uint32_t
+mldr_host_hold_signals(void)
+{
+    static const int never[] = { SIGKILL, SIGSTOP, SIGILL, SIGSYS, SIGTRAP, SIGBUS, SIGSEGV };
+    sigset_t set = {{ 0 }}, old = {{ 0 }};
+
+    set.__bits[0] = 0x7fffffff;
+    for (size_t i = 0; i < sizeof(never) / sizeof(never[0]); i++)
+        set.__bits[0] &= ~(UINT32_C(1) << (never[i] - 1));
+    if (freebsd_raw_syscall(SYS_sigprocmask, SIG_BLOCK, (long)&set, (long)&old, 0, 0, 0) < 0)
+        return 0;
+    return set.__bits[0] & ~old.__bits[0];
+}
+
+MLDR_GUEST_ENTRY void
+mldr_host_release_signals(uint32_t held)
+{
+    sigset_t set = {{ 0 }};
+
+    set.__bits[0] = held;
+    freebsd_raw_syscall(SYS_sigprocmask, SIG_UNBLOCK, (long)&set, 0, 0, 0, 0);
+    /* the call may have slept and taken the wake of a cancel, see mldr_wake_self */
+    const struct mldr_sigstk_hdr *h = mldr_cur_hdr();
+    if (h != NULL && h->cancel_armed)
+        mldr_wake_self();
+}
+/* END_MLDR_SERVER_CALL_ENTRIES */
+
 /* START_ALTSTACK_UCTX_CHAIN_FWD */
 /* Contract: declared here because the SIGILL diagnostic below runs before the
  * definition next to crash_debug_handler; same contract as there. */

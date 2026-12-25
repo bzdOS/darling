@@ -1069,3 +1069,6 @@ xnu no-sigpipe.patch
 xnu udp-options.patch
 # xnu-silent-success.patch: calls which answered success and did nothing now do it, or refuse as XNU does
 xnu xnu-silent-success.patch
+# xnu-dserver-rpc-call-without-traps.patch: the ids and the signal hold of a server call come from the loader, no trap.
+# Checked by server-call-signals-probe.
+xnu xnu-dserver-rpc-call-without-traps.patch

@@ -65,6 +65,13 @@ void mldr_count_signal(int from_server);
 /* elfcalls signal_counts: (server requests << 32) | guest signals of the calling thread. */
 MLDR_GUEST_ENTRY uint64_t mldr_signal_counts(void);
 
+/* elfcalls host_getpid, host_gettid, host_hold_signals and host_release_signals: what a server
+ * call of the guest needs from the host, with no trap. Safe in a signal handler. */
+MLDR_GUEST_ENTRY int mldr_host_getpid(void);
+MLDR_GUEST_ENTRY int mldr_host_gettid(void);
+MLDR_GUEST_ENTRY uint32_t mldr_host_hold_signals(void);
+MLDR_GUEST_ENTRY void mldr_host_release_signals(uint32_t held);
+
 /* elfcalls host_clock_gettime: the host clock read in the calling thread. Linux clock id;
  * 0 or -(Linux errno). Safe in a signal handler; timespec must be writable. */
 MLDR_GUEST_ENTRY int mldr_host_clock_gettime(int linux_clockid, void *timespec);

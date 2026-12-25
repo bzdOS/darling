@@ -71,6 +71,7 @@ s2c-signal-probe 60
 shared-unmap-probe 60
 sig-reentry-probe 60
 signal-delivery-cost-probe 60
+server-call-signals-probe 60
 task-policy-probe 60
 task-threads-probe 60
 ulock-spin-probe 60

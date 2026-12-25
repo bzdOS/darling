@@ -1,0 +1,62 @@
+--- a/darling/src/libsystem_kernel/emulation/include/linux_premigration/resources/dserver-rpc-defs.h
++++ b/darling/src/libsystem_kernel/emulation/include/linux_premigration/resources/dserver-rpc-defs.h
+@@ -18,8 +18,11 @@
+ 
+ #include <darlingserver/rpc-supplement.h>
+ 
++#include <elfcalls.h>
+ #include <rtsig.h>
+ 
++extern struct elf_calls* _elfcalls;
++
+ #ifndef DSERVER_RPC_HOOKS_ARCHITECTURE
+ #define DSERVER_RPC_HOOKS_ARCHITECTURE 1
+ enum dserver_rpc_architecture {
+@@ -54,9 +57,21 @@
+ #define DSERVER_RPC_HOOKS_CMSG_DATA(cmsghdr) (&(cmsghdr)->cmsg_data[0])
+ #define DSERVER_RPC_HOOKS_ATTRIBUTE static
+ 
+-#define dserver_rpc_hooks_get_pid() ((int)LINUX_SYSCALL0(__NR_getpid))
+-
+-#define dserver_rpc_hooks_get_tid() ((int)LINUX_SYSCALL(__NR_gettid))
++// A system call of the guest is a trap where the loader offers these: every server call takes both ids
++// and holds the signals, so it asks the loader, and makes its own calls until dyld has the loader's table.
++static inline int dserver_rpc_hooks_get_pid_value(void) {
++	if (_elfcalls != NULL && _elfcalls->host_getpid != NULL)
++		return _elfcalls->host_getpid();
++	return (int)LINUX_SYSCALL0(__NR_getpid);
++}
++#define dserver_rpc_hooks_get_pid() dserver_rpc_hooks_get_pid_value()
++
++static inline int dserver_rpc_hooks_get_tid_value(void) {
++	if (_elfcalls != NULL && _elfcalls->host_gettid != NULL)
++		return _elfcalls->host_gettid();
++	return (int)LINUX_SYSCALL(__NR_gettid);
++}
++#define dserver_rpc_hooks_get_tid() dserver_rpc_hooks_get_tid_value()
+ 
+ #if __x86_64__
+ 	#define dserver_rpc_hooks_get_architecture() dserver_rpc_architecture_x86_64
+@@ -297,13 +312,22 @@
+ 
+ #define dserver_rpc_hooks_atomic_save_t sigset_t
+ 
++// with the loader's hold, atomic_save names the signals this call blocked itself; otherwise the old mask
+ static void dserver_rpc_hooks_atomic_begin(dserver_rpc_hooks_atomic_save_t* atomic_save) {
+ 	// block standard unix signals (not real-time signals, though)
++	if (_elfcalls != NULL && _elfcalls->host_hold_signals != NULL) {
++		*atomic_save = _elfcalls->host_hold_signals();
++		return;
++	}
+ 	sigset_t set = 0x7fffffff;
+ 	sys_sigprocmask(SIG_BLOCK, &set, atomic_save);
+ };
+ 
+ static void dserver_rpc_hooks_atomic_end(dserver_rpc_hooks_atomic_save_t* atomic_save) {
++	if (_elfcalls != NULL && _elfcalls->host_release_signals != NULL) {
++		_elfcalls->host_release_signals(*atomic_save);
++		return;
++	}
+ 	sys_sigprocmask(SIG_SETMASK, atomic_save, NULL);
+ };
+ 

@@ -227,4 +227,18 @@ void elfcalls_make(struct elf_calls* calls)
 	calls->host_clock_gettime = NULL;
 #endif
 	/* END_HOST_CLOCK_ENTRY */
+
+	/* START_SERVER_CALL_ENTRIES */
+#ifdef DARLING_FREEBSD
+	calls->host_getpid = mldr_host_getpid;
+	calls->host_gettid = mldr_host_gettid;
+	calls->host_hold_signals = mldr_host_hold_signals;
+	calls->host_release_signals = mldr_host_release_signals;
+#else
+	calls->host_getpid = NULL;
+	calls->host_gettid = NULL;
+	calls->host_hold_signals = NULL;
+	calls->host_release_signals = NULL;
+#endif
+	/* END_SERVER_CALL_ENTRIES */
 }

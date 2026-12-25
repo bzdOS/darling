@@ -80,6 +80,14 @@ struct elf_calls
 	// 0 or -(Linux errno). NULL where the guest's own system call is as cheap.
 	// appended last, under the same rule
 	int (*host_clock_gettime)(int linux_clockid, void* timespec);
+
+	// what a server call takes from the host, by a direct call: the two ids of its header and the hold of the
+	// standard signals. hold returns those it blocked anew (bit n-1: signal n), release unblocks exactly those.
+	// NULL where the guest's own system calls are as cheap. appended last, under the same rule
+	int (*host_getpid)(void);
+	int (*host_gettid)(void);
+	uint32_t (*host_hold_signals)(void);
+	void (*host_release_signals)(uint32_t held);
 };
 
 /* A call began at signal_counts() == start, was last entered at last and ended early at now.
