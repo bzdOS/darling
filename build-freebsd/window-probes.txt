@@ -24,3 +24,4 @@ window-fullscreen-probe 120
 key-bindings-probe 120
 sheet-end-probe 120
 character-step-probe 120
+toolbar-view-probe 120

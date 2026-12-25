@@ -1,0 +1,390 @@
+--- a/AppKit/NSToolbar.subproj/NSToolbar.m
++++ b/AppKit/NSToolbar.subproj/NSToolbar.m
+@@ -44,6 +44,7 @@
+         @"__NSToolbarChangeAppearanceNotification";
+ 
+ @interface NSWindow (NSToolbarPrivate)
++- (CGFloat) _toolbarRowHeight;
+ - (void) _toolbarSizeDidChangeFromOldHeight: (CGFloat) oldHeight;
+ @end
+ 
+@@ -83,6 +84,10 @@
+     return [self _labelAttributesForSizeMode: _sizeMode];
+ }
+ 
++- init {
++    return [self initWithIdentifier: @""];
++}
++
+ - initWithIdentifier: (NSString *) identifier {
+     _identifier = [identifier copy];
+     _delegate = nil;
+@@ -130,6 +135,8 @@
+     [_selectableItems release];
+     [_identifiedItems release];
+     _window = nil;
++    // the view may live on in its superview
++    [_view setToolbar: nil];
+     [_view release];
+     _palette = nil;
+ 
+@@ -140,12 +147,13 @@
+     return _view;
+ }
+ 
+-- (CGFloat) visibleHeight {
+-    if (!_visible)
+-        return 0;
+-
+-    return [_view frame].size.height;
++// START_NSTOOLBAR_PRIVATE_VIEW
++// Applications ask for the view of the toolbar by this name, to order it among the other views of the title bar. It is
++// the view that draws the items; it has a superview while a window shows the toolbar.
++- (NSView *) _toolbarView {
++    return _view;
+ }
++// END_NSTOOLBAR_PRIVATE_VIEW
+ 
+ - (NSString *) _configurationKey {
+     return [NSString stringWithFormat: @"NSToolbar identifier=%@", _identifier];
+@@ -352,16 +360,22 @@
+ - (void) insertItemWithItemIdentifier: (NSToolbarItemIdentifier) identifier
+                               atIndex: (NSInteger) index
+ {
++    CGFloat oldHeight = [_window _toolbarRowHeight];
+     NSToolbarItem *item = [self _itemForItemIdentifier: identifier
+                              willBeInsertedIntoToolbar: YES];
+     [self _insertItem: item atIndex: index];
++    // the first item gives the toolbar its row
++    [_window _toolbarSizeDidChangeFromOldHeight: oldHeight];
+ 
+     if ([self autosavesConfiguration])
+         [self saveConfiguration];
+ }
+ 
+ - (void) removeItemAtIndex: (NSInteger) index {
++    CGFloat oldHeight = [_window _toolbarRowHeight];
++
+     [self _removeItemAtIndex: index];
++    [_window _toolbarSizeDidChangeFromOldHeight: oldHeight];
+ 
+     if ([self autosavesConfiguration])
+         [self saveConfiguration];
+@@ -416,7 +430,7 @@
+     _sizeMode = [toolbar sizeMode];
+     _displayMode = [toolbar displayMode];
+ 
+-    [_window _toolbarSizeDidChangeFromOldHeight: [self visibleHeight]];
++    [_window _toolbarSizeDidChangeFromOldHeight: [_window _toolbarRowHeight]];
+ }
+ 
+ - (void) layoutFrameSizeWithWidth: (CGFloat) width {
+@@ -425,7 +439,7 @@
+ }
+ 
+ - (void) itemSizeDidChange {
+-    [_window _toolbarSizeDidChangeFromOldHeight: [self visibleHeight]];
++    [_window _toolbarSizeDidChangeFromOldHeight: [_window _toolbarRowHeight]];
+ }
+ 
+ - (void) setDelegate: delegate {
+@@ -457,9 +471,11 @@
+                                                        object: self];
+ 
+     if (isNew) { // allow the new delegate to reset the layout
++        CGFloat oldHeight = [_window _toolbarRowHeight];
++
+         _loadDefaultItems = YES;
+         [self loadDefaultItemsIfNeeded];
+-        [_window _toolbarSizeDidChangeFromOldHeight: [self visibleHeight]];
++        [_window _toolbarSizeDidChangeFromOldHeight: oldHeight];
+     }
+ }
+ 
+@@ -467,7 +483,7 @@
+     if ([self autosavesConfiguration])
+         [self saveConfiguration];
+ 
+-    [_window _toolbarSizeDidChangeFromOldHeight: [self visibleHeight]];
++    [_window _toolbarSizeDidChangeFromOldHeight: [_window _toolbarRowHeight]];
+     if (global)
+         [[NSNotificationCenter defaultCenter]
+                 postNotificationName: NSToolbarChangeAppearanceNotification
+@@ -475,8 +491,17 @@
+ }
+ 
+ - (void) setVisible: (BOOL) flag {
++    flag = flag ? YES : NO;
++    if (flag == _visible)
++        return;
++
++    // the row the toolbar had, asked before it is shown or put away
++    CGFloat oldHeight = [_window _toolbarRowHeight];
++
+     _visible = flag;
+-    [self didChangeAppearanceGlobal: NO];
++    if ([self autosavesConfiguration])
++        [self saveConfiguration];
++    [_window _toolbarSizeDidChangeFromOldHeight: oldHeight];
+ }
+ 
+ - (void) setSizeMode: (NSToolbarSizeMode) mode {
+@@ -507,10 +532,13 @@
+     [self setDisplayMode: displayMode];
+     [self setSizeMode: sizeMode];
+ 
++    // the items and the visibility both move the row: the window hears of them once
++    CGFloat oldHeight = [_window _toolbarRowHeight];
+     _items = [[self _itemsWithIdentifiers: identifiers] mutableCopy];
+ 
+-    [self setVisible: visible];
++    _visible = visible;
+     [self setAutosavesConfiguration: autosavesConfiguration];
++    [_window _toolbarSizeDidChangeFromOldHeight: oldHeight];
+ }
+ 
+ - (void) setAutosavesConfiguration: (BOOL) flag {
+--- a/AppKit/NSToolbar.subproj/NSToolbarView.m
++++ b/AppKit/NSToolbar.subproj/NSToolbarView.m
+@@ -87,6 +87,14 @@
+     return _visibleItems;
+ }
+ 
++// without items the view lies in the title bar row and lets a press through to what else is there
++- (NSView *) hitTest: (NSPoint) point {
++    if ([[_toolbar items] count] == 0 && ![_toolbar customizationPaletteIsRunning])
++        return nil;
++
++    return [super hitTest: point];
++}
++
+ - (NSImage *) overflowImage {
+     return [NSImage imageNamed: @"NSToolbarOverflowArrow"];
+ }
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -157,7 +157,6 @@
+ @interface NSToolbar (NSToolbar_privateForWindow)
+ - (void) _setWindow: (NSWindow *) window;
+ - (NSView *) _view;
+-- (CGFloat) visibleHeight;
+ - (void) layoutFrameSizeWithWidth: (CGFloat) width;
+ @end
+ 
+@@ -181,6 +180,7 @@
+ }
+ 
+ - (NSRect) zoomedFrame;
++- (CGFloat) _toolbarRowHeight;
+ // START_NSWINDOW_DRAG_DECLARATIONS
+ - (BOOL) _beginResizeForEvent: (NSEvent *) event;
+ - (BOOL) _beginWindowDrag;
+@@ -452,6 +452,10 @@
+     [_miniwindowTitle release];
+     [_miniwindowImage release];
+     [self _releaseTitlebar];
++    // a toolbar that outlives its window must not keep a pointer to it
++    [_toolbar _setWindow: nil];
++    [_toolbar release];
++    _toolbar = nil;
+     [_backgroundView _setWindow: nil];
+     [_backgroundView release];
+     [_menu release];
+@@ -1211,31 +1215,42 @@
+     [_platformWindow setAlphaValue: value];
+ }
+ 
++// START_NSWINDOW_TOOLBAR_PLACE
++/* Contract: the view of the toolbar is in the frame view while the toolbar is shown, and in no view otherwise. A
++ * toolbar with items has a row of its own, one without them none. The window grows and shrinks by that row and keeps
++ * the size of its content; a window that fills the screen keeps its frame. */
++- (CGFloat) _toolbarRowHeight {
++    if (![_toolbar isVisible] || [[_toolbar items] count] == 0)
++        return 0;
++
++    return NSHeight([[_toolbar _view] frame]);
++}
++
+ - (void) _toolbarSizeDidChangeFromOldHeight: (CGFloat) oldHeight {
+     NSView *toolbarView = [_toolbar _view];
+     NSAutoresizingMaskOptions mask = [[self contentView] autoresizingMask];
+-    NSRect frame = [self frame];
+ 
+-    [_toolbar
+-            layoutFrameSizeWithWidth: NSWidth([[self _backgroundView] bounds])];
+-    CGFloat newHeight = [_toolbar visibleHeight];
+-    CGFloat contentHeightDelta = newHeight - oldHeight;
+-
+-    frame.size.height += contentHeightDelta;
+-    frame.origin.y -= contentHeightDelta;
+-
+-    NSRect backgroundBounds = [self _backgroundView].bounds;
+-    NSPoint toolbarOrigin;
+-    toolbarOrigin.x = backgroundBounds.origin.x;
+-    toolbarOrigin.y = NSMaxY([[self contentView] frame]) - contentHeightDelta;
+-    [toolbarView setFrameOrigin: toolbarOrigin];
+-
+-    [[self contentView] setAutoresizingMask: NSViewNotSizable];
+-    [self setFrame: frame display: NO animate: NO];
+-
+-    [[self contentView] setAutoresizingMask: mask];
+-    // the title bar row comes and goes with the toolbar
+-    [self _tileTitlebar];
++    if (![_toolbar isVisible])
++        [toolbarView removeFromSuperview];
++    else if ([toolbarView superview] != _backgroundView)
++        [_backgroundView addSubview: toolbarView];
++    [_toolbar layoutFrameSizeWithWidth: NSWidth([_backgroundView bounds])];
++
++    CGFloat delta = [self _toolbarRowHeight] - oldHeight;
++
++    if (delta != 0 && !(_styleMask & NSWindowStyleMaskFullScreen)) {
++        NSRect frame = [self frame];
++
++        frame.size.height += delta;
++        frame.origin.y -= delta;
++        [[self contentView] setAutoresizingMask: NSViewNotSizable];
++        [self setFrame: frame display: NO animate: NO];
++        [[self contentView] setAutoresizingMask: mask];
++    }
++    // the menu strip, the toolbar, the title bar row and the content share the frame anew, whether or not it changed
++    [self _updatePlatformWindowSizeLimits];
++    [_backgroundView resizeSubviewsWithOldSize: [_backgroundView bounds].size];
++    [_backgroundView setNeedsDisplay: YES];
+ }
+ 
+ - (void) setToolbar: (NSToolbar *) toolbar {
+@@ -1244,23 +1259,16 @@
+     }
+     toolbar = [toolbar retain];
+ 
+-    CGFloat oldHeight = [_toolbar visibleHeight];
++    CGFloat oldHeight = [self _toolbarRowHeight];
+     [_toolbar _setWindow: nil];
+     [[_toolbar _view] removeFromSuperview];
+     [_toolbar release];
+-    if (_toolbar != nil) {
+-        [[self _backgroundView] setNeedsDisplay: YES];
+-    }
+ 
+     _toolbar = toolbar;
+-
+-    if (_toolbar != nil) {
+-        [_toolbar _setWindow: self];
+-        [[self _backgroundView] addSubview: [_toolbar _view]];
+-        [[self _backgroundView] setNeedsDisplay: YES];
+-    }
++    [_toolbar _setWindow: self];
+     [self _toolbarSizeDidChangeFromOldHeight: oldHeight];
+ }
++// END_NSWINDOW_TOOLBAR_PLACE
+ 
+ - (void) setDefaultButtonCell: (NSButtonCell *) buttonCell {
+     [_defaultButtonCell autorelease];
+@@ -1537,7 +1545,7 @@
+ }
+ 
+ - (BOOL) isOnActiveSpace {
+-    NSUnimplementedMethod();
++    // the window system has no spaces: every window is on the one there is
+     return YES;
+ }
+ 
+@@ -1740,9 +1748,7 @@
+         result.size.height += [NSMainMenuView menuHeight];
+     }
+ 
+-    if ([_toolbar _view] != nil && ![[_toolbar _view] isHidden]) {
+-        result.size.height += [[_toolbar _view] frame].size.height;
+-    }
++    result.size.height += [self _toolbarRowHeight];
+ 
+     if (!([self styleMask] & NSWindowStyleMaskFullSizeContentView))
+         result.size.height += [self _titlebarStripHeight];
+@@ -1758,9 +1764,7 @@
+         result.size.height -= [NSMainMenuView menuHeight];
+     }
+ 
+-    if ([_toolbar _view] != nil && ![[_toolbar _view] isHidden]) {
+-        result.size.height -= [[_toolbar _view] frame].size.height;
+-    }
++    result.size.height -= [self _toolbarRowHeight];
+ 
+     if (!([self styleMask] & NSWindowStyleMaskFullSizeContentView))
+         result.size.height -= [self _titlebarStripHeight];
+@@ -1794,7 +1798,8 @@
+ }
+ 
+ - (NSArray *) childWindows {
+-    return _childWindows;
++    // a copy: a caller adds and removes children while it walks the list
++    return [[_childWindows copy] autorelease];
+ }
+ 
+ - (void) addChildWindow: (NSWindow *) child
+@@ -3350,7 +3355,7 @@
+         if (_menuView != nil)
+             origin.y -= [_menuView frame].size.height;
+ 
+-        origin.y -= [[[self toolbar] _view] frame].size.height;
++        origin.y -= [self _toolbarRowHeight];
+ 
+         // Depending on the final border types used on the toolbar and the
+         // sheets, the sheet placement sometimes looks better with a little
+--- a/AppKit/NSThemeFrame.m
++++ b/AppKit/NSThemeFrame.m
+@@ -143,7 +143,18 @@
+             toolbarView = (NSToolbarView *) view;
+     }
+ 
+-    return [self _layoutMenuView: menuView toolbarView: toolbarView];
++    // a toolbar without items has no row of its own: its view lies in the title bar row
++    NSToolbarView *ownRow =
++            [[[toolbarView toolbar] items] count] > 0 ? toolbarView : nil;
++    NSRect area = [self _layoutMenuView: menuView toolbarView: ownRow];
++
++    if (toolbarView != nil && ownRow == nil) {
++        CGFloat row = [[self window] _titleRowHeight];
++
++        [toolbarView setFrame: NSMakeRect(NSMinX(area), NSMaxY(area) - row,
++                                          NSWidth(area), row)];
++    }
++    return area;
+ }
+ 
+ - (void) resizeSubviewsWithOldSize: (NSSize) oldSize {
+--- a/AppKit/NSWindowTitlebar.h
++++ b/AppKit/NSWindowTitlebar.h
+@@ -5,6 +5,7 @@
+ 
+ @interface NSWindow (NSWindowTitlebarPrivate)
+ - (void) _tileTitlebar;
++- (CGFloat) _titleRowHeight;
+ - (CGFloat) _titlebarStripHeight;
+ - (void) _layoutTitlebarInRect: (NSRect) rect;
+ - (void) _windowButtonsDidChangeStyleMask: (NSUInteger) oldMask;
+--- a/AppKit/NSScreen.m
++++ b/AppKit/NSScreen.m
+@@ -64,6 +64,11 @@
+     return _visibleFrame;
+ }
+ 
++// no screen here has a part of it covered by a camera housing
++- (NSEdgeInsets) safeAreaInsets {
++    return NSEdgeInsetsMake(0, 0, 0, 0);
++}
++
+ - (CGFloat) userSpaceScaleFactor {
+     return 1.0;
+ }
+--- a/AppKit/include/AppKit/NSScreen.h
++++ b/AppKit/include/AppKit/NSScreen.h
+@@ -45,6 +45,8 @@
+ 
+ - (NSRect) visibleFrame;
+ 
++@property(readonly) NSEdgeInsets safeAreaInsets;
++
+ - (CGFloat) userSpaceScaleFactor;
+ 
+ @property(readonly) CGFloat backingScaleFactor;

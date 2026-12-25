@@ -1,0 +1,49 @@
+--- a/AppKit/NSToolbar.subproj/NSToolbar.m
++++ b/AppKit/NSToolbar.subproj/NSToolbar.m
+@@ -127,6 +127,7 @@
+ 
+ - (void) dealloc {
+     [[NSNotificationCenter defaultCenter] removeObserver: self];
++    [self _letGoOfDelegateAndItems];
+ 
+     [_identifier release];
+     [_items release];
+@@ -143,6 +144,25 @@
+     [super dealloc];
+ }
+ 
++// START_NSTOOLBAR_LET_GO
++// A window frees its toolbar with itself, while the application may keep the delegate and some of the items: the
++// delegate stops being told about this object, and no item keeps a pointer to it.
++- (void) _letGoOfDelegateAndItems {
++    if (_delegate != nil) {
++        NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
++
++        [center removeObserver: _delegate name: NSToolbarWillAddItemNotification object: self];
++        [center removeObserver: _delegate name: NSToolbarDidRemoveItemNotification object: self];
++    }
++    for (NSToolbarItem *item in [_identifiedItems allValues])
++        if ([item toolbar] == self)
++            [item _setToolbar: nil];
++    for (NSToolbarItem *item in _items)
++        if ([item toolbar] == self)
++            [item _setToolbar: nil];
++}
++// END_NSTOOLBAR_LET_GO
++
+ - (NSToolbarView *) _view {
+     return _view;
+ }
+@@ -383,8 +403,12 @@
+ 
+ // called from drag&drop
+ - (void) _setItemsWithIdentifiersFromArray: (NSArray *) identifiers {
++    CGFloat oldHeight = [_window _toolbarRowHeight];
++
+     [_items removeAllObjects];
+     [_items addObjectsFromArray: [self _itemsWithIdentifiers: identifiers]];
++    // the items decide whether the toolbar has a row
++    [_window _toolbarSizeDidChangeFromOldHeight: oldHeight];
+ 
+     if ([self autosavesConfiguration])
+         [self saveConfiguration];
