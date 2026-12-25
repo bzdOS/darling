@@ -1,0 +1,132 @@
+--- a/AppKit/NSApplication.m
++++ b/AppKit/NSApplication.m
+@@ -1147,7 +1147,7 @@
+                 boolForKey: @"NSRunAllSheetsAsModalPanel"]) {
+         NSSheetContext *context = [sheet _sheetContext];
+         NSModalSession session = [context modalSession];
+-        [session stopModalWithCode: NSRunStoppedResponse];
++        [session stopModalWithCode: returnCode];
+ 
+         IMP function = [[context modalDelegate]
+                 methodForSelector: [context didEndSelector]];
+@@ -1157,18 +1157,12 @@
+         }
+         [sheet _setSheetContext: nil];
+     } else {
+-        NSUInteger count = [_windows count];
+-
+-        while (--count >= 0) {
+-            NSWindow *check = _windows[count];
+-            NSSheetContext *context = [check _sheetContext];
++        for (NSWindow *check in _windows) {
++            NSSheetContext *context =
++                    [[check _detachSheetContextForSheet: sheet] autorelease];
+             IMP function;
+ 
+-            if ([context sheet] == sheet) {
+-                [[context retain] autorelease];
+-
+-                [check _detachSheetContextAnimateAndOrderOut];
+-
++            if (context != nil) {
+                 function = [[context modalDelegate]
+                         methodForSelector: [context didEndSelector]];
+                 if (function != NULL)
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -462,6 +462,8 @@
+     [_draggedTypes release];
+     [_trackingAreas release];
+     [_autosaveFrameName release];
++    [_sheetContext release];
++    [_sheetContextQueue release];
+     [_platformWindow invalidate];
+     [_platformWindow release];
+     _platformWindow = nil;
+@@ -3353,6 +3355,16 @@
+         (NSSheetContext *) sheetContext
+ {
+     NSWindow *sheet = [sheetContext sheet];
++
++    // START_NSWINDOW_SHEET_QUEUE
++    // A window already presenting a sheet queues the new one.
++    if (_sheetContext != nil) {
++        if (_sheetContextQueue == nil)
++            _sheetContextQueue = [NSMutableArray new];
++        [_sheetContextQueue addObject: sheetContext];
++        return;
++    }
++    // END_NSWINDOW_SHEET_QUEUE
+ 
+     if ([sheet styleMask] != NSDocModalWindowMask)
+         [sheet setStyleMask: NSDocModalWindowMask];
+@@ -3373,10 +3385,13 @@
+     // START_NSWINDOW_OCCLUSION
+     [sheet _occlusionStateMayHaveChanged];
+     // END_NSWINDOW_OCCLUSION
+-    [self makeKeyWindow];
++    if ([sheet canBecomeKeyWindow])
++        [sheet makeKeyWindow];
++    else
++        [self makeKeyWindow];
+ }
+ 
+-- (void) _setSheetContext: (NSSheetContext *) sheetContext {
++- (void) _setSheetContext: (NSSheetContext *) sheetContext {
+     [sheetContext retain];
+     [_sheetContext release];
+     _sheetContext = sheetContext;
+@@ -3388,6 +3403,7 @@
+ 
+ - (void) _detachSheetContextAnimateAndOrderOut {
+     NSWindow *sheet = [_sheetContext sheet];
++    BOOL sheetWasKey = [sheet isKeyWindow];
+     NSRect sheetFrame = [sheet frame];
+     sheetFrame.origin.y = NSMaxY(sheetFrame);
+     sheetFrame.size.height = 0;
+@@ -3400,8 +3416,35 @@
+ 
+     [_sheetContext release];
+     _sheetContext = nil;
++
++    if (_sheetContextQueue != nil && [_sheetContextQueue count] > 0) {
++        NSSheetContext *next = [_sheetContextQueue objectAtIndex: 0];
++        [[next retain] autorelease];
++        [_sheetContextQueue removeObjectAtIndex: 0];
++        [self _attachSheetContextOrderFrontAndAnimate: next];
++    } else if (sheetWasKey && [self canBecomeKeyWindow]) {
++        [self makeKeyWindow];
++    }
+ }
+ 
++- (NSSheetContext *) _detachSheetContextForSheet: (NSWindow *) sheet {
++    if (_sheetContext != nil && [_sheetContext sheet] == sheet) {
++        NSSheetContext *context = [_sheetContext retain];
++        [self _detachSheetContextAnimateAndOrderOut];
++        return context;
++    }
++    NSUInteger i;
++    for (i = 0; i < [_sheetContextQueue count]; i++) {
++        NSSheetContext *context = [_sheetContextQueue objectAtIndex: i];
++        if ([context sheet] == sheet) {
++            NSSheetContext *ret = [context retain];
++            [_sheetContextQueue removeObjectAtIndex: i];
++            return ret;
++        }
++    }
++    return nil;
++}
++
+ - (void) _flashWindow {
+     if ([self _isApplicationWindow])
+         [[self platformWindow] flashWindow];
+--- a/AppKit/include/AppKit/NSWindow.h
++++ b/AppKit/include/AppKit/NSWindow.h
+@@ -211,6 +211,7 @@
+     NSMutableArray *_trackingAreas;
+ 
+     NSSheetContext *_sheetContext;
++    NSMutableArray *_sheetContextQueue;
+ 
+     NSSize _resizeInfo;
+ 

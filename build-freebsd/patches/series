@@ -1151,6 +1151,8 @@ cocotron cocotron-appkit-hidden-window-shortcuts.patch
 cocotron cocotron-appkit-bitmap-red-first.patch
 # cocotron-appkit-panel-type-names.patch: panels know identifiers by their two dots and append a lone required type. Checked by key-bindings-probe.
 cocotron cocotron-appkit-panel-type-names.patch
+# cocotron-appkit-sheet-end.patch: sheets close like macOS
+cocotron cocotron-appkit-sheet-end.patch
 # cocotron-appkit-window-fullscreen-mask.patch: a style mask of the application's keeps the full screen as it is
 cocotron cocotron-appkit-window-fullscreen-mask.patch
 # darlingserver-user-dirs.patch: the server reads user-dirs.dirs instead of running xdg-user-dir
@@ -1185,9 +1187,13 @@ xnu xnu-dserver-rpc-call-without-traps.patch
 # reader and writer of it; the missing readers are there and the PNG encoder reads through them.
 # Checked by bitmap-order-probe and pasteboard-probe.
 cocotron cocotron-onyx2d-bitmap-byte-order.patch
+# cocotron-appkit-sheet-key-window: a sheet can become the key window, so its fields take input
+cocotron cocotron-appkit-sheet-key-window.patch
 # panel-freed-foundation-acquire: a strong map or hash table takes one reference to an item, as many as it drops
 foundation panel-freed-foundation-acquire.patch
 # panel-freed-foundation-write: writing a hash table slot does not retain, the acquire that follows does
 foundation panel-freed-foundation-write.patch
+# cocotron-wayland-keyboardless-activation: key window from the compositor ACTIVATED configure when the seat has no keyboard
+cocotron cocotron-wayland-keyboardless-activation.patch
 # foundation-pointer-array-count: NSPointerArray setCount releases the removed tail, grows the buffer and marks compaction; initWithCoder decodes exact-width counts and appends without a pre-sized nil half
 foundation foundation-pointer-array-count.patch

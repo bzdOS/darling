@@ -1,0 +1,83 @@
+diff --git a/AppKit/Wayland.backend/WaylandDisplay.m b/AppKit/Wayland.backend/WaylandDisplay.m
+index 8b6dd9c..7fcb97e 100644
+--- a/AppKit/Wayland.backend/WaylandDisplay.m
++++ b/AppKit/Wayland.backend/WaylandDisplay.m
+@@ -1327,14 +1327,33 @@ static void _wayland_before_waiting(CFRunLoopObserverRef observer,
+     /* END_WAYLAND_RUNLOOP */
+ }
+ 
++/* START_WAYLAND_ACTIVE_WINDOW_SOURCE */
++/* The one answer to "which window is active". With a keyboard on the seat it is the window that has
++ * keyboard focus, as wl_keyboard.enter/leave recorded it. A seat without a keyboard never sends enter: the
++ * compositor still activates toplevels and says so in xdg_toplevel.configure with ACTIVATED, which
++ * -_setActivated: records on the window. A window that left the screen keeps the ACTIVATED state it had
++ * while mapped (an unmap sends no deactivate configure), so an ordered-out window is skipped. Listeners
++ * only record both states; the event loop reads them here. */
++- (WaylandWindow *) _compositorActiveWindow {
++    if (_keyboard != NULL) {
++        return _keyboardFocusSurface != NULL ? [self windowForSurface: _keyboardFocusSurface] : nil;
++    }
++    WaylandWindow *activated = nil;
++    for (WaylandWindow *window in [_windowsBySurface allValues]) {
++        if (![window isOrderedOut] && [window isCompositorActivated])
++            activated = window;
++    }
++    return activated;
++}
++/* END_WAYLAND_ACTIVE_WINDOW_SOURCE */
++
+ /* START_WAYLAND_FOCUS */
+-/* Tells AppKit what the listeners recorded: which window has the keyboard, then where the pointer is, then which window
++/* Tells AppKit what the listeners recorded: which window is active, then where the pointer is, then which window
+  * it is asked to close. From the event loop only, because this runs application code. YES if a window was told
+  * anything. */
+ - (BOOL) _deliverWindowState {
+     BOOL delivered = NO;
+-    WaylandWindow *focused = _keyboardFocusSurface != NULL
+-            ? [self windowForSurface: _keyboardFocusSurface] : nil;
++    WaylandWindow *focused = [self _compositorActiveWindow];
+ 
+     if (focused != _activeWindow) {
+         WaylandWindow *previous = [[_activeWindow retain] autorelease];
+diff --git a/AppKit/Wayland.backend/WaylandWindow.h b/AppKit/Wayland.backend/WaylandWindow.h
+index 6f89add..c03679d 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.h
++++ b/AppKit/Wayland.backend/WaylandWindow.h
+@@ -170,6 +170,8 @@ typedef struct {
+ /* START_WAYLAND_DEMINIATURIZE */
+ /* Activation, focus or input reached the window: it is not minimized, whatever was asked. */
+ - (void) compositorShowsWindow;
++/* The last xdg_toplevel.configure said the compositor has this toplevel active. */
++- (BOOL) isCompositorActivated;
+ /* END_WAYLAND_DEMINIATURIZE */
+ 
+ /* START_WAYLAND_CLOSE */
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index 40beab2..79bddae 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -1363,8 +1363,11 @@ static int32_t _wayland_size_limit(CGFloat value) {
+     if (!_mapped || _surface == NULL || _waylandDisplay == nil)
+         return; /* unmapped/new window: the compositor gives a fresh map focus itself */
+     struct wl_surface *focus = [_waylandDisplay keyboardFocusSurface];
+-    /* No keyboard focus: another client is active, do not steal. Focus already on this
+-       surface: makeKey is the becomeKey result of the enter just sent, no request loop. */
++    /* No keyboard focus: another client is active, or the seat has no keyboard at all. In both cases an
++       activation token needs a focus surface and an input serial we do not hold, and without a keyboard the
++       compositor activates the toplevel itself (xdg_toplevel.configure ACTIVATED); there is no request to make
++       and no focus to steal. Focus already on this surface: makeKey is the becomeKey result of the enter just
++       sent, so no request loop. */
+     if (focus == NULL || focus == _surface)
+         return;
+     [_waylandDisplay requestActivationForWindowSurface: _surface];
+@@ -1476,6 +1479,10 @@ static int32_t _wayland_size_limit(CGFloat value) {
+     _activated = activated;
+ }
+ 
++- (BOOL) isCompositorActivated {
++    return _activated;
++}
++
+ /* Such a compositor also keeps it on screen, so AppKit must go on drawing it. */
+ - (BOOL) drawsWhileMiniaturized {
+     return YES;

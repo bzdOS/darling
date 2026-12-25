@@ -64,4 +64,5 @@ window-decoration-probe script window-draw-probe.sh
 window-drag-probe script window-draw-probe.sh
 window-fullscreen-probe script window-draw-probe.sh
 key-bindings-probe script window-draw-probe.sh
+sheet-end-probe script window-draw-probe.sh
 character-step-probe script window-draw-probe.sh

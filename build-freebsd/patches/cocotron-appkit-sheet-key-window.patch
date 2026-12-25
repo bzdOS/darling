@@ -1,0 +1,17 @@
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -1631,11 +1631,13 @@
+     return _isInLiveResize;
+ }
+ 
++// START_NSWINDOW_CAN_BECOME_KEY
+ - (BOOL) canBecomeKeyWindow {
+     // The NSWindow implementation returns YES if the window has a title bar or
+     // a resize bar, or NO otherwise
+-    return (_styleMask & (NSTitledWindowMask | NSResizableWindowMask)) != 0;
++    return (_styleMask & (NSTitledWindowMask | NSResizableWindowMask | NSDocModalWindowMask)) != 0;
+ }
++// END_NSWINDOW_CAN_BECOME_KEY
+ 
+ - (BOOL) canBecomeMainWindow {
+     // The NSWindow implementation returns YES if the window is visible and has
