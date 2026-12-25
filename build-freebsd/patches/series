@@ -1070,6 +1070,9 @@ foundation foundation-system-uptime.patch
 # cocotron-appkit-event-timestamp.patch: events are stamped with the time since the startup. Applies after
 # foundation-system-uptime.patch. Checked by key-repeat-probe.
 cocotron cocotron-appkit-event-timestamp.patch
+# cocotron-wayland-keys.patch: key repeat, dead keys, the code of an unnamed key, what a lost keyboard focus leaves
+# behind. Applies after cocotron-wayland-connection-lost.patch. Checked by key-repeat-probe.
+cocotron cocotron-wayland-keys.patch
 # corefoundation-constant-literals.patch: NSConstantArray, NSConstantDictionary and the empty literals, and the
 # dictionary questions CF asks an Objective-C object. Checked by constant-literals-probe.
 corefoundation corefoundation-constant-literals.patch

@@ -39,6 +39,7 @@ unwind-probe script build-unwind-probe.sh
 animation-delegate-probe script window-draw-probe.sh
 display-mode-probe script window-draw-probe.sh
 frame-pacing-probe script window-draw-probe.sh
+key-repeat-probe script window-draw-probe.sh
 tracking-area-probe script window-draw-probe.sh
 wayland-connection-lost-probe script window-draw-probe.sh
 wayland-event-wake-probe script window-draw-probe.sh

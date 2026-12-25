@@ -1,0 +1,869 @@
+--- a/AppKit/Wayland.backend/WaylandDisplay.m
++++ b/AppKit/Wayland.backend/WaylandDisplay.m
+@@ -111,13 +111,12 @@
+                 registry, name, &wl_output_interface, 2);
+     } else if (strcmp(interface, wl_seat_interface.name) == 0 &&
+                self->_seat == NULL) {
+-        /* Bind at version 1 deliberately (see the ivar doc comment in
+-         * WaylandDisplay.h) — the wl_keyboard/wl_pointer objects handed
+-         * out by wl_seat_get_keyboard/get_pointer inherit this version,
+-         * and WaylandInput's listener trampolines below only implement
+-         * the version-1 callback set. */
++        /* START_WAYLAND_SEAT_VERSION */
++        // Version 4 has the compositor say how a held key repeats. Not 5: it adds wl_pointer.frame and
++        // the axis events around it, which have no listener. wl_keyboard and wl_pointer inherit it.
+         self->_seat = (struct wl_seat *) wl_registry_bind(
+-                registry, name, &wl_seat_interface, 1);
++                registry, name, &wl_seat_interface, version < 4 ? version : 4);
++        /* END_WAYLAND_SEAT_VERSION */
+     } else if (strcmp(interface, wp_cursor_shape_manager_v1_interface.name) == 0 &&
+                self->_cursorShapeManager == NULL) {
+         self->_cursorShapeManager = (struct wp_cursor_shape_manager_v1 *) wl_registry_bind(
+@@ -265,15 +264,9 @@
+  *          keymap fd to WaylandInput, then close it.
+  * input: standard wl_keyboard_listener callback signature.
+  * output: none.
+- * sideEffects: calls -waylandKeyboardKeymapFd:format:size: (which mmaps
+- *              the fd internally, per WaylandInput.h:160-178); closes fd
+- *              afterward — WaylandInput.h explicitly documents that it
+- *              does NOT close the fd itself ("TODO confirm close-
+- *              ownership contract", WaylandInput.h:165-166), and the
+- *              wayland-book convention is that the fd is owned by the
+- *              client once handed over in this event, so closing it
+- *              here (after the mmap WaylandInput already performed) is
+- *              the correct place to discharge that ownership.
++ * sideEffects: calls -waylandKeyboardKeymapFd:format:size:, which maps the
++ *              fd and leaves it open; the fd is the client's once the event
++ *              has handed it over, so it is closed here, loaded or not.
+  */
+ static void _wayland_keyboard_keymap(void *data, struct wl_keyboard *keyboard,
+                                       uint32_t format, int32_t fd,
+@@ -311,6 +304,10 @@
+     if (self->_keyboardFocusSurface == surface) {
+         self->_keyboardFocusSurface = NULL;
+     }
++    /* START_WAYLAND_KEY_REPEAT */
++    // whatever the surface, which is NULL if it is destroyed: the keys held on it send no release here
++    [self->_input waylandKeyboardFocusLost];
++    /* END_WAYLAND_KEY_REPEAT */
+ }
+ 
+ static void _wayland_keyboard_key(void *data, struct wl_keyboard *keyboard,
+@@ -339,12 +336,21 @@
+                                                group: group];
+ }
+ 
++/* START_WAYLAND_KEY_REPEAT */
++static void _wayland_keyboard_repeat_info(void *data, struct wl_keyboard *keyboard,
++                                           int32_t rate, int32_t delay) {
++    (void) keyboard;
++    [((WaylandDisplay *) data)->_input waylandKeyboardRepeatRate: rate delay: delay];
++}
++/* END_WAYLAND_KEY_REPEAT */
++
+ static const struct wl_keyboard_listener _wayland_keyboard_listener = {
+     .keymap = _wayland_keyboard_keymap,
+     .enter = _wayland_keyboard_enter,
+     .leave = _wayland_keyboard_leave,
+     .key = _wayland_keyboard_key,
+     .modifiers = _wayland_keyboard_modifiers,
++    .repeat_info = _wayland_keyboard_repeat_info,
+ };
+ 
+ static void _wayland_pointer_enter(void *data, struct wl_pointer *pointer,
+@@ -477,9 +483,16 @@
+         self->_keyboard = wl_seat_get_keyboard(seat);
+         wl_keyboard_add_listener(self->_keyboard, &_wayland_keyboard_listener, self);
+     } else if (!hasKeyboard && self->_keyboard != NULL) {
+-        wl_keyboard_destroy(self->_keyboard);
++        /* START_WAYLAND_SEAT_VERSION */
++        // from version 3 on the compositor is told, too
++        if (wl_keyboard_get_version(self->_keyboard) >= WL_KEYBOARD_RELEASE_SINCE_VERSION)
++            wl_keyboard_release(self->_keyboard);
++        else
++            wl_keyboard_destroy(self->_keyboard);
++        /* END_WAYLAND_SEAT_VERSION */
+         self->_keyboard = NULL;
+         self->_keyboardFocusSurface = NULL;
++        [self->_input waylandKeyboardFocusLost];
+     }
+ 
+     BOOL hasPointer = (capabilities & WL_SEAT_CAPABILITY_POINTER) != 0;
+@@ -491,7 +504,12 @@
+             wp_cursor_shape_device_v1_destroy(self->_cursorShapeDevice);
+             self->_cursorShapeDevice = NULL;
+         }
+-        wl_pointer_destroy(self->_pointer);
++        /* START_WAYLAND_SEAT_VERSION */
++        if (wl_pointer_get_version(self->_pointer) >= WL_POINTER_RELEASE_SINCE_VERSION)
++            wl_pointer_release(self->_pointer);
++        else
++            wl_pointer_destroy(self->_pointer);
++        /* END_WAYLAND_SEAT_VERSION */
+         self->_pointer = NULL;
+         self->_pointerButtonMask = 0;
+         self->_pointerOnSurface = NO;
+--- a/AppKit/Wayland.backend/WaylandInput.h
++++ b/AppKit/Wayland.backend/WaylandInput.h
+@@ -5,60 +5,8 @@
+  *
+  * SCOPE: this file only does raw-input -> NSEvent conversion and posting.
+  * It does NOT touch wl_display/wl_registry setup, does NOT implement
+- * NSDisplay or CGWindow. That is the sibling WaylandDisplay/WaylandWindow
+- * work (WaylandDisplay.h/.m, WaylandWindow.h - see
+- * docs/SPEC-appkit-display-backend.md §2-3), done by a parallel agent.
+- * This class is meant to be driven directly from wl_keyboard_listener /
+- * wl_pointer_listener trampolines, the same way X11Display's
+- * -postXEvent: is driven directly from its own XNextEvent() loop
+- * (X11Display.m:1424-1425, -postXEvent: at :1013).
+- *
+- * ---------------------------------------------------------------------
+- * INTEGRATION STATE AS OF THIS WRITING (read WaylandDisplay.h/.m and
+- * WaylandWindow.h before touching this - they exist already, written by
+- * the parallel display/window agent working concurrently with this
+- * task):
+- * ---------------------------------------------------------------------
+- *   - WaylandDisplay already provides exactly the surface-lookup seam
+- *     this file needs: `-windowForSurface:` (WaylandDisplay.h:138),
+- *     returning a `WaylandWindow *`, backed by `_windowsBySurface`
+- *     (WaylandDisplay.h:79-85) - so no custom protocol is declared here
+- *     for that; WaylandInput takes a `WaylandDisplay *` directly (not
+- *     retained - WaylandInput.h is stored as a component owned BY the
+- *     display, mirroring how X11Display owns and drives its own event
+- *     loop rather than being handed a lookup callback from outside).
+- *   - WaylandWindow already declares `-transformPoint:`
+- *     (WaylandWindow.h:97) with the exact X11Window-parity signature
+- *     (`X11Window.h`/`.m:721-723`) - used directly below instead of a
+- *     custom `bsdWaylandTransformSurfacePoint:` selector.
+- *   - WaylandWindow's `-delegate` (the target NSWindow) and
+- *     `-windowNumber` are NOT declared in WaylandWindow.h itself, but
+- *     WaylandWindow is a `CGWindow` subclass
+- *     (`CoreGraphics/CGWindow.h:70-71,102`: `-delegate`/`-setDelegate:`/
+- *     `-windowNumber` are base-class methods) - so both Just Work on any
+- *     `WaylandWindow *` without WaylandWindow needing to redeclare them.
+- *     Verified by reading CGWindow.h directly, not assumed.
+- *   - WHAT IS STILL MISSING (not this file's job, flagged for whoever
+- *     wires the run loop / registry - see WaylandDisplay.m's own
+- *     "input agent's job" TODOs at wl_pointer.motion/wl_keyboard.
+- *     modifiers/pointer-grab call sites): WaylandDisplay does not yet
+- *     bind `wl_seat` at all (no `wl_seat_listener`, no
+- *     `wl_seat_get_keyboard`/`wl_seat_get_pointer` calls exist in
+- *     WaylandDisplay.m as of this writing - grepped for
+- *     "seat|keyboard|pointer" in that file and found only forward-
+- *     looking TODO comments, no actual binding code). This file's
+- *     methods (-waylandKeyboardKey:..., -waylandPointerMotion:...,
+- *     etc.) are the translation half; SOMETHING still needs to: (a) add
+- *     `wl_seat` to the bound-globals set in WaylandDisplay's registry
+- *     handler, (b) install a `wl_seat_listener` and, on
+- *     WL_SEAT_CAPABILITY_KEYBOARD/POINTER, call
+- *     `wl_seat_get_keyboard`/`_get_pointer`, and (c) install
+- *     `wl_keyboard_listener`/`wl_pointer_listener` C trampolines whose
+- *     bodies are one-line calls into the `WaylandInput` methods
+- *     declared below. That wiring is out of scope for this pass (it's
+- *     WaylandDisplay.m surface, owned by the other agent) - flagging it
+- *     explicitly rather than leaving it to be discovered by silent
+- *     absence.
++ * NSDisplay or CGWindow: WaylandDisplay binds wl_seat and calls in here from
++ * its wl_keyboard_listener / wl_pointer_listener trampolines.
+  *
+  * purpose: declare the input-translation object.
+  * input: n/a (header)
+@@ -74,6 +22,7 @@
+ 
+ #include <stdint.h>
+ #include <xkbcommon/xkbcommon.h>
++#include <xkbcommon/xkbcommon-compose.h>
+ 
+ struct wl_surface;
+ @class NSWindow, WaylandDisplay, WaylandWindow;
+@@ -89,28 +38,33 @@
+  * sideEffects: calls [[NSDisplay currentDisplay] postEvent:atStart:NO]
+  *              once per translated input event, exactly like
+  *              X11Display::-postXEvent: does at X11Display.m:1074/1117/
+- *              1155/1214. Also owns an xkbcommon xkb_state, which is
+- *              mutated by every keyboard event.
++ *              1155/1214. Also owns the xkbcommon keyboard and compose
++ *              states, and the timer which repeats a held key.
+  */
+ @interface WaylandInput : NSObject {
+     struct xkb_context *_xkbContext;
+     struct xkb_keymap *_xkbKeymap;
+     struct xkb_state *_xkbState;
+ 
+-    /* Tracks the last physical key pressed, to compute isARepeat the
+-     * same way X11Display does with _lastKeySym (X11Display.m:1056-1059)
+-     * - except Wayland gives us no separate "this is an auto-repeat"
+-     * signal in the key event itself (X11 doesn't either, actually;
+-     * X11Display infers it from "same keysym pressed again without an
+-     * intervening release", which is itself an approximation - see the
+-     * TODO in WaylandInput.m). */
+-    uint32_t _lastKeyPressed; /* evdev keycode, or 0 if none currently down */
++    /* START_WAYLAND_COMPOSE */
++    /* dead keys and compose sequences; NULL if there is no compose table */
++    struct xkb_compose_state *_composeState;
++    /* END_WAYLAND_COMPOSE */
++
++    /* START_WAYLAND_KEY_REPEAT */
++    /* wl_keyboard.repeat_info: keys a second (0 is no repeat) and milliseconds before the first one */
++    int32_t _repeatRate;
++    int32_t _repeatDelay;
++    /* the key which repeats while it is held and the window it went to; no timer while none does */
++    CFRunLoopTimerRef _repeatTimer;
++    uint32_t _repeatKey;
++    struct wl_surface *_repeatSurface;
++    WaylandWindow *_repeatTarget;
++    /* END_WAYLAND_KEY_REPEAT */
+ 
+     /* Double-click detection state, mirroring X11Display's
+      * lastClickTimeStamp/clickCount ivars (X11Display.m, used at
+-     * :1080-1087). Uses wall-clock time exactly like X11Display does -
+-     * NOT the Wayland event's millisecond timestamp; see rationale in
+-     * WaylandInput.m. */
++     * :1080-1087), on the clock of the events' timestamps. */
+     NSTimeInterval _lastClickTimeStamp;
+     NSInteger _clickCount;
+ 
+@@ -166,19 +120,14 @@
+ 
+ /* purpose: load/replace the active keymap from the compositor-provided
+  *          fd (wl_keyboard.keymap event).
+- * input: fd - memory-mappable fd owning the keymap description (caller
+- *        retains ownership/closes it per Wayland semantics - this
+- *        method mmaps it read-only and does not close it, matching
+- *        libxkbcommon examples; TODO confirm close-ownership contract
+- *        once WaylandDisplay's actual call site exists).
++ * input: fd - memory-mappable fd owning the keymap description. It is
++ *        mapped here and closed by the caller.
+  *        format - keymap format enum (WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1
+  *        expected; anything else is rejected).
+  *        size - mmap length in bytes, as given by the event.
+  * output: none.
+- * sideEffects: replaces _xkbKeymap/_xkbState. Any in-flight modifier
+- *              state is lost (matches real keyboard-layout-switch
+- *              behavior - X11 has the analogous XkbNewKeyboardNotify
+- *              path, not shown in the excerpt reviewed for this task).
++ * sideEffects: replaces _xkbKeymap/_xkbState, ends a key repeat and a
++ *              half typed compose sequence.
+  */
+ - (void) waylandKeyboardKeymapFd: (int) fd
+                            format: (uint32_t) format
+@@ -190,16 +139,16 @@
+  *        wl_keyboard.enter; WaylandDisplay must track and pass this
+  *        through, X11 doesn't need this param because XEvent carries
+  *        its own window).
+- *        timeMs - wl_keyboard.key's `time` arg (ms, undefined base;
+- *        NOT used for NSEvent's timestamp - see .m for why).
++ *        timeMs - wl_keyboard.key's `time` arg (ms, undefined base,
++ *        so not used).
+  *        evdevKeyCode - wl_keyboard.key's `key` arg, raw evdev/
+  *        linux-input-event-code.
+  *        pressed - YES for WL_KEYBOARD_KEY_STATE_PRESSED, NO for
+  *        _RELEASED.
+  * output: none.
+  * sideEffects: posts one NSEvent via
+- *              [[NSDisplay currentDisplay] postEvent:atStart:NO],
+- *              mutates _lastKeyPressed.
++ *              [[NSDisplay currentDisplay] postEvent:atStart:NO], advances
++ *              the compose state, starts or ends the key repeat.
+  */
+ - (void) waylandKeyboardKey: (struct wl_surface *) surface
+                       timeMs: (uint32_t) timeMs
+@@ -212,27 +161,23 @@
+  * input: raw depressed/latched/locked modifier masks and the active
+  *        layout group, exactly as delivered by the event.
+  * output: none.
+- * sideEffects: calls xkb_state_update_mask(); does NOT itself post an
+- *              NSFlagsChanged event - TODO: real AppKit apps expect
+- *              NSFlagsChanged for bare modifier presses (e.g. tapping
+- *              Shift alone). X11Display gets this "for free" because
+- *              raw KeyPress/KeyRelease events for modifier keys still
+- *              flow through -postXEvent:'s KeyPress/KeyRelease case and
+- *              produce NSKeyDown/NSKeyUp with keyCode kVK_Shift etc
+- *              (not NSFlagsChanged - worth noting X11Display.m doesn't
+- *              synthesize NSFlagsChanged either, as read; it relies on
+- *              plain key events for modifier keys too). This method
+- *              mirrors that: it updates state for character
+- *              computation, and the modifier key's own
+- *              wl_keyboard.key(pressed/released) event goes through
+- *              -waylandKeyboardKey:... like any other key, matching
+- *              observed X11Display behavior.
++ * sideEffects: calls xkb_state_update_mask(); a change of the layout ends
++ *              the key repeat. Posts no NSFlagsChanged event: like
++ *              X11Display, this backend sends a modifier key as an ordinary
++ *              key down and up.
+  */
+ - (void) waylandKeyboardModifiersDepressed: (uint32_t) depressed
+                                     latched: (uint32_t) latched
+                                      locked: (uint32_t) locked
+                                       group: (uint32_t) group;
+ 
++/* START_WAYLAND_KEY_REPEAT */
++/* wl_keyboard.repeat_info: the client repeats a held key itself */
++- (void) waylandKeyboardRepeatRate: (int32_t) rate delay: (int32_t) delay;
++/* the keyboard left our surface, or is gone: nothing counts as held any more */
++- (void) waylandKeyboardFocusLost;
++/* END_WAYLAND_KEY_REPEAT */
++
+ /* --- wl_pointer_listener bridge --- */
+ 
+ /* purpose: record which target now owns pointer focus (wl_pointer.enter).
+@@ -323,7 +268,7 @@
+ /* END_WAYLAND_POINTER_DELIVERY */
+ 
+ /* START_WAYLAND_FORGET_WINDOW */
+-/* purpose: drop the plain pointers to a window that is going away. */
++/* purpose: drop the plain pointers to a window that is going away, and the key repeat aimed at it. */
+ - (void) waylandForgetWindow: (WaylandWindow *) window;
+ /* END_WAYLAND_FORGET_WINDOW */
+ 
+--- a/AppKit/Wayland.backend/WaylandInput.m
++++ b/AppKit/Wayland.backend/WaylandInput.m
+@@ -6,10 +6,6 @@
+  * reviewed line-by-line as the reference for what fields NSEvent needs
+  * filled in and how (keyboard: X11Display.m:1020-1077; mouse buttons:
+  * :1079-1156; motion: :1158-1220; modifiers: :981-999).
+- *
+- * NOT COMPILED/LINKED YET: this file is not added to any CMakeLists.txt
+- * (see report). It has not been run through a compiler as part of this
+- * task - read it with that in mind.
+  */
+ 
+ #import "WaylandInput.h"
+@@ -20,17 +16,10 @@
+ #import <AppKit/NSDisplay.h>
+ #import <AppKit/NSWindow.h>
+ #import <Foundation/NSDebug.h>
++#import <Foundation/NSProcessInfo.h>
+ 
+ /* NSEvent_mouse gives us -_setButtonNumber:, exactly like X11Display.m
+- * uses it (X11Display.m:1116/1154). Not in AppKit's public
+- * include/AppKit headers - it's a private class internal to the AppKit
+- * source tree, imported by relative path the same way X11Display.m does
+- * (`#import "NSEvent_mouse.h"`, X11Display.m:22). Wayland.backend is a
+- * sibling directory of X11.backend under AppKit/, at the same depth, so
+- * the same relative import + the same AppKit-internal header search
+- * path (set up in AppKit/CMakeLists.txt for X11.backend/*.m today) is
+- * expected to resolve this once Wayland.backend/*.m is added there too
+- * - see report for the CMakeLists.txt change this still needs. */
++ * uses it (X11Display.m:1116/1154): a private class of AppKit. */
+ #import "../NSEvent_mouse.h"
+ 
+ #include <sys/mman.h>
+@@ -55,6 +44,38 @@
+ #define BSD_WL_BTN_RIGHT  0x111
+ #define BSD_WL_BTN_MIDDLE 0x112
+ 
++/* START_WAYLAND_EVENT_TIME */
++/* Input events are timed from the startup, as on macOS. The protocol's `time` cannot serve: its base is undefined. */
++static NSTimeInterval _wayland_event_time(void) {
++    return [[NSProcessInfo processInfo] systemUptime];
++}
++/* END_WAYLAND_EVENT_TIME */
++
++/* START_WAYLAND_COMPOSE */
++/* the locale as setlocale() would choose it for the character type */
++static const char *_wayland_compose_locale(void) {
++    static const char *const names[] = { "LC_ALL", "LC_CTYPE", "LANG" };
++
++    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
++        const char *value = getenv(names[i]);
++        if (value != NULL && value[0] != '\0')
++            return value;
++    }
++    return "C";
++}
++/* END_WAYLAND_COMPOSE */
++
++/* START_WAYLAND_KEY_REPEAT */
++@interface WaylandInput ()
++- (void) _repeatKeyFiredBy: (CFRunLoopTimerRef) timer;
++- (void) _stopKeyRepeat;
++@end
++
++static void _wayland_key_repeat_fired(CFRunLoopTimerRef timer, void *info) {
++    [(WaylandInput *) info _repeatKeyFiredBy: timer];
++}
++/* END_WAYLAND_KEY_REPEAT */
++
+ @implementation WaylandInput
+ 
+ - (instancetype) initWithDisplay: (WaylandDisplay *) display {
+@@ -68,8 +89,20 @@
+         return nil;
+     }
+ 
++    /* START_WAYLAND_COMPOSE */
++    struct xkb_compose_table *table = xkb_compose_table_new_from_locale(
++            _xkbContext, _wayland_compose_locale(), XKB_COMPOSE_COMPILE_NO_FLAGS);
++    if (table == NULL)
++        table = xkb_compose_table_new_from_locale(_xkbContext, "C", XKB_COMPOSE_COMPILE_NO_FLAGS);
++    if (table != NULL) {
++        _composeState = xkb_compose_state_new(table, XKB_COMPOSE_STATE_NO_FLAGS);
++        xkb_compose_table_unref(table); // the state holds its own reference
++    }
++    if (_composeState == NULL)
++        NSLog(@"WaylandInput: no compose table, dead keys type nothing");
++    /* END_WAYLAND_COMPOSE */
++
+     _display = display;
+-    _lastKeyPressed = 0;
+     _lastClickTimeStamp = 0.0;
+     _clickCount = 0;
+     _lastMotionPos = NSZeroPoint;
+@@ -80,6 +113,9 @@
+ }
+ 
+ - (void) dealloc {
++    [self _stopKeyRepeat];
++    if (_composeState != NULL)
++        xkb_compose_state_unref(_composeState);
+     if (_xkbState != NULL)
+         xkb_state_unref(_xkbState);
+     if (_xkbKeymap != NULL)
+@@ -103,24 +139,22 @@
+         return;
+     }
+ 
+-    // Per wl_keyboard.keymap docs: the fd is mmap-able MAP_PRIVATE
+-    // (required from protocol version 7 on; MAP_SHARED may fail, so we
+-    // always use MAP_PRIVATE, matching the documented-safe choice for
+-    // all versions).
++    // from version 7 of wl_seat on the descriptor may only be mapped privately
+     void *mapped = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+     if (mapped == MAP_FAILED) {
+         NSLog(@"WaylandInput: mmap of keymap fd failed: %s", strerror(errno));
+         return;
+     }
+ 
+-    struct xkb_keymap *newKeymap = xkb_keymap_new_from_string(
+-            _xkbContext, (const char *) mapped, XKB_KEYMAP_FORMAT_TEXT_V1,
+-            XKB_KEYMAP_COMPILE_NO_FLAGS);
++    // the text ends with a NUL within `size`; if it does not, nothing is read past the mapping
++    struct xkb_keymap *newKeymap = xkb_keymap_new_from_buffer(
++            _xkbContext, (const char *) mapped, strnlen((const char *) mapped, size),
++            XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+ 
+     munmap(mapped, size);
+ 
+     if (newKeymap == NULL) {
+-        NSLog(@"WaylandInput: xkb_keymap_new_from_string failed");
++        NSLog(@"WaylandInput: xkb_keymap_new_from_buffer failed");
+         return;
+     }
+ 
+@@ -138,6 +172,11 @@
+ 
+     _xkbKeymap = newKeymap;
+     _xkbState = newState;
++
++    /* the held key may be another letter in the new keymap */
++    [self _stopKeyRepeat];
++    if (_composeState != NULL)
++        xkb_compose_state_reset(_composeState);
+ }
+ 
+ - (void) waylandKeyboardModifiersDepressed: (uint32_t) depressed
+@@ -149,10 +188,16 @@
+                 // compositor if this happens before wl_keyboard.keymap,
+                 // but don't crash over it.
+ 
++    xkb_layout_index_t layout = xkb_state_serialize_layout(_xkbState, XKB_STATE_LAYOUT_EFFECTIVE);
+     xkb_state_update_mask(_xkbState, depressed, latched, locked,
+                            /* depressed_layout */ 0,
+                            /* latched_layout   */ 0,
+                            /* locked_layout    */ group);
++    /* START_WAYLAND_KEY_REPEAT */
++    // a key held over a switch of the layout would go on as another letter
++    if (xkb_state_serialize_layout(_xkbState, XKB_STATE_LAYOUT_EFFECTIVE) != layout)
++        [self _stopKeyRepeat];
++    /* END_WAYLAND_KEY_REPEAT */
+ }
+ 
+ - (NSEventModifierFlags) currentModifierFlags {
+@@ -198,21 +243,38 @@
+     return ret;
+ }
+ 
+-- (void) waylandKeyboardKey: (struct wl_surface *) surface
+-                      timeMs: (uint32_t) timeMs
+-                evdevKeyCode: (uint32_t) evdevKeyCode
+-                     pressed: (BOOL) pressed {
+-    if (_xkbState == NULL || _xkbKeymap == NULL) {
+-        NSLog(@"WaylandInput: key event before keymap loaded, dropping");
+-        return;
+-    }
++/* START_WAYLAND_COMPOSE */
++/* nil: the key types what it would type alone, which includes the key that cancels a sequence. An empty string: a dead
++ * key or the middle of a sequence. Otherwise the text of the finished sequence. Modifier keys do not enter it. */
++- (NSString *) _composeKey: (xkb_keycode_t) xkbKeycode {
++    if (_composeState == NULL)
++        return nil;
+ 
+-    WaylandWindow *target = [_display windowForSurface: surface];
+-    if (target == nil)
+-        return; // no window owns this surface (yet/anymore) - matches
+-                // X11Display silently no-op'ing when -windowForID:
+-                // can't resolve the event's window.
++    xkb_keysym_t sym = xkb_state_key_get_one_sym(_xkbState, xkbKeycode);
++    if (sym == XKB_KEY_NoSymbol ||
++        xkb_compose_state_feed(_composeState, sym) != XKB_COMPOSE_FEED_ACCEPTED)
++        return nil;
++
++    switch (xkb_compose_state_get_status(_composeState)) {
++    case XKB_COMPOSE_COMPOSING:
++        return @"";
++    case XKB_COMPOSE_COMPOSED: {
++        char text[256] = {0};
++        xkb_compose_state_get_utf8(_composeState, text, sizeof(text));
++        return [NSString stringWithUTF8String: text];
++    }
++    default:
++        return nil;
++    }
++}
++/* END_WAYLAND_COMPOSE */
+ 
++/* One key event, pressed, released or repeated. composed replaces what the key types alone, unless it is nil. */
++- (void) _postKey: (uint32_t) evdevKeyCode
++         toWindow: (WaylandWindow *) target
++             type: (NSEventType) type
++         composed: (NSString *) composed
++        isARepeat: (BOOL) isARepeat {
+     NSWindow *window = [target delegate]; // CGWindow.h:71
+ 
+     // xkbcommon keycodes are evdev + 8 (see WaylandKeyCodes.h header
+@@ -224,145 +286,36 @@
+     // is still very likely to be a valid key in most layouts.
+     xkb_keycode_t xkbKeycode = (xkb_keycode_t) evdevKeyCode + 8;
+ 
+-    NSEventModifierFlags modifierFlags = [self currentModifierFlags];
+-
+-    // --- characters / charactersIgnoringModifiers ---
+-    //
+-    // X11Display gets these from Xutf8LookupString() (press) /
+-    // XLookupString() (release) plus XIM composition
+-    // (X11Display.m:1029-1042; XFilterEvent() at :1029 lets an input
+-    // method consume the event before it becomes an NSEvent at all -
+-    // dead-key/compose sequences never reach here on the X11 path,
+-    // they're absorbed by XIM upstream).
+-    //
+-    // xkbcommon's direct equivalent of Xutf8LookupString() is
+-    // xkb_state_key_get_utf8(), used below. It DOES handle dead keys
+-    // and basic composition *if* the keymap itself encodes them via
+-    // XKB's compose-adjacent "dead key" key types (common for European
+-    // layouts) - xkb_state correctly tracks a pending dead-key and
+-    // returns "" for the dead key press itself, then the composed
+-    // character on the next base-key press, same observable behavior
+-    // as XIM for that subset of cases.
+-    //
+-    // TODO (honest gap, not papered over): full IME behavior - CJK
+-    // input methods, user-configurable compose sequences (~/.XCompose
+-    // equivalent), multi-keystroke compose beyond what's baked into the
+-    // keymap itself - requires libxkbcommon's separate *compose* API
+-    // (xkb_compose_table_new_from_locale +
+-    // xkb_compose_state_feed/get_status/get_utf8, a distinct object
+-    // from xkb_state used here) layered on top of this. That is not
+-    // wired up in this pass; it needs its own xkb_compose_state fed
+-    // from xkb_state_key_get_one_sym()'s result before falling back to
+-    // this method's plain xkb_state_key_get_utf8(). Flagging rather
+-    // than guessing at compose-table wiring I have not verified against
+-    // any real xkbcommon call site in this tree.
+-    char utf8Buf[32] = {0};
+-    if (pressed) {
+-        xkb_state_key_get_utf8(_xkbState, xkbKeycode, utf8Buf, sizeof(utf8Buf));
+-    }
+-    // KeyRelease: X11Display still calls XLookupString() for the
+-    // release event (X11Display.m:1037) to get `characters` for the
+-    // NSKeyUp event. xkb_state_key_get_utf8() works identically for
+-    // both press and release (unlike Xutf8LookupString(), which X11's
+-    // own comment says "may not be used with KeyRelease",
+-    // X11Display.m:1036) - so unlike X11Display we don't need a
+-    // press/release branch for the lookup call itself, only for whether
+-    // we bother computing it (a release of a key that produces no
+-    // visible char is fine to just report "").
+-    else {
+-        xkb_state_key_get_utf8(_xkbState, xkbKeycode, utf8Buf, sizeof(utf8Buf));
+-    }
+-
+-    NSString *characters = [[NSString alloc] initWithUTF8String: utf8Buf];
+-
+-    // charactersIgnoringModifiers: X11Display computes this via
+-    // X11KeySymToUCS() on the raw KeySym looked up ignoring the
+-    // Xutf8LookupString() modifier-aware path (X11Display.m:1046-1047).
+-    // xkbcommon's equivalent "ignore modifiers, just resolve the plain
+-    // symbol for this key in the active layout" call is
+-    // xkb_state_key_get_one_sym(), which respects Shift/Level but not
+-    // Control (matches AppKit's own documented semantics for
+-    // charactersIgnoringModifiers: "as if only the Shift key had been
+-    // used" - Control's effect specifically should NOT show up here,
+-    // and xkb_state_key_get_one_sym() with the current *unmodified-by-
+-    // Control* xkb_state naturally matches that since Control doesn't
+-    // usually change level selection in typical keymaps).
+-    //
+-    // xkb_keysym_to_utf32() turns the resulting keysym into a Unicode
+-    // codepoint, the moral equivalent of X11KeySymToUCS() - the actual
+-    // conversion table lives inside xkbcommon itself here rather than
+-    // in a hand-rolled table like X11.backend/X11KeySymToUCS.m (1600+
+-    // lines - that whole file becomes unnecessary with xkbcommon).
+-    xkb_keysym_t sym = xkb_state_key_get_one_sym(_xkbState, xkbKeycode);
+-    uint32_t ucs32 = xkb_keysym_to_utf32(sym);
+-    NSString *charactersIgnoringModifiers;
+-    if (ucs32 != 0 && ucs32 <= 0xFFFF) {
+-        // NSString stringWithCharacters:length: takes UTF-16 code
+-        // units; codepoints above the BMP (>0xFFFF) would need a
+-        // surrogate pair, which this single-unichar path doesn't build
+-        // (same 16-bit assumption X11Display.m:1046 makes explicitly in
+-        // its comment - kept for parity, not because it's ideal).
+-        unichar u16 = (unichar) ucs32;
+-        charactersIgnoringModifiers = [NSString stringWithCharacters: &u16 length: 1];
+-    } else {
+-        charactersIgnoringModifiers = @"";
++    NSString *characters = composed;
++    if (characters == nil) {
++        char text[64] = {0};
++        xkb_state_key_get_utf8(_xkbState, xkbKeycode, text, sizeof(text));
++        characters = [NSString stringWithUTF8String: text];
+     }
+ 
++    // charactersIgnoringModifiers: the plain symbol of the key, which
++    // respects Shift and the level but not Control. It is taken as UTF-8,
++    // so a code point above U+FFFF becomes both halves of a surrogate pair.
++    char plain[8] = {0};
++    xkb_keysym_to_utf8(xkb_state_key_get_one_sym(_xkbState, xkbKeycode), plain, sizeof(plain));
++    NSString *charactersIgnoringModifiers = [NSString stringWithUTF8String: plain];
++
+     // Carbon virtual keycode, for apps that check kVK_* constants
+     // directly (same rationale as X11Display.m:1049-1051). See
+     // WaylandKeyCodes.h for how this table was derived from
+     // CarbonKeys.h's x11ToCarbon[].
+-    //
+-    // TODO: unmapped evdev codes fall back to array-default 0
+-    // (== kVK_ANSI_A) rather than a documented "unknown" sentinel,
+-    // because kVK_ANSI_A == 0 numerically in HIToolbox/Events.h and C
+-    // static-init zero-fills unlisted indices - this is the exact same
+-    // ambiguity X11.backend's table has (x11ToCarbon[unmapped] is also
+-    // 0), not something introduced here. A caller that cares about
+-    // "no known Carbon keycode" needs its own explicit table of mapped
+-    // evdev codes to disambiguate from a real A-key press; not solved
+-    // in this pass.
+-    unsigned short carbonKeyCode = 0;
++    unsigned short carbonKeyCode = WaylandNoKeyCode;
+     if (evdevKeyCode < 256)
+         carbonKeyCode = waylandEvdevToCarbon[evdevKeyCode];
+ 
+-    // isARepeat: same approximation X11Display uses (X11Display.m:1053-
+-    // 1060) - "is this key-press the same key as the last one we saw,
+-    // without a release in between" rather than a real repeat signal.
+-    // Unlike X11Display (which compares X11 KeySym, i.e.
+-    // post-layout symbol), we compare the raw evdev keycode - a more
+-    // robust choice since it can't be confused by a layout where two
+-    // different physical keys momentarily produce the same symbol.
+-    // wl_keyboard actually has NO repeat-flag on the key event either
+-    // (repeat is client-synthesized based on the separate
+-    // wl_keyboard.repeat_info rate/delay - see WaylandInput.h's
+-    // -repeat_info TODO below); this method still doesn't synthesize
+-    // real key-repeat NSKeyDown events at all. TODO: real repeat
+-    // requires WaylandDisplay to run a timer per the repeat_info event
+-    // and call this method again itself - out of scope here, flagging
+-    // as a functional gap, not silently ignoring it.
+-    BOOL isARepeat = NO;
+-    if (pressed) {
+-        isARepeat = (_lastKeyPressed == evdevKeyCode);
+-        _lastKeyPressed = evdevKeyCode;
+-    } else if (_lastKeyPressed == evdevKeyCode) {
+-        _lastKeyPressed = 0;
+-    }
+-
+-    // location: X11Display transforms ev->xkey.x/y (X11Display.m:1043-
+-    // 1044) - but those are root-relative-ish "where the pointer was
+-    // when the key event happened", not really meaningful for a
+-    // keyboard event's own geometry. wl_keyboard.key carries no
+-    // position at all (there is no "where was the keyboard" concept in
+-    // Wayland). We pass the last known pointer location for this
+-    // target if we have one, else origin - matching the spirit (an
+-    // approximate/don't-care value) of what X11Display does here.
++    // wl_keyboard.key carries no position: the last known pointer
++    // location for this window if there is one, else the origin.
+     NSPoint pos = ([target isEqual: _lastMotionTarget]) ? _lastMotionPos : NSZeroPoint;
+ 
+-    NSEvent *event = [NSEvent keyEventWithType: pressed ? NSKeyDown : NSKeyUp
++    NSEvent *event = [NSEvent keyEventWithType: type
+                                        location: pos
+-                                  modifierFlags: modifierFlags
+-                                      timestamp: 0.0 // matches X11Display.m:1066 (also hardcodes 0.0 - not this file's regression)
++                                  modifierFlags: [self currentModifierFlags]
++                                      timestamp: _wayland_event_time()
+                                    windowNumber: [window windowNumber]
+                                         context: nil
+                                      characters: characters
+@@ -371,9 +324,109 @@
+                                         keyCode: carbonKeyCode];
+ 
+     [[NSDisplay currentDisplay] postEvent: event atStart: NO];
++}
++
++/* START_WAYLAND_KEY_REPEAT */
++- (void) _stopKeyRepeat {
++    if (_repeatTimer != NULL) {
++        CFRunLoopTimerInvalidate(_repeatTimer);
++        CFRelease(_repeatTimer);
++        _repeatTimer = NULL;
++    }
++    _repeatTarget = nil;
++}
++
++- (void) _startKeyRepeat: (uint32_t) evdevKeyCode
++               onSurface: (struct wl_surface *) surface
++                  window: (WaylandWindow *) target {
++    [self _stopKeyRepeat];
++    if (_repeatRate <= 0)
++        return;
++
++    CFRunLoopTimerContext context = {0, self, NULL, NULL, NULL};
++    _repeatTimer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + _repeatDelay / 1000.0,
++                                        1.0 / _repeatRate, 0, 0, _wayland_key_repeat_fired, &context);
++    if (_repeatTimer == NULL)
++        return;
++    _repeatKey = evdevKeyCode;
++    _repeatSurface = surface;
++    _repeatTarget = target;
++    /* AppKit's modal and event tracking modes are common modes too */
++    CFRunLoopAddTimer(CFRunLoopGetMain(), _repeatTimer, kCFRunLoopCommonModes);
++}
++
++/* One event a call: a loop which comes late fires the timer once and skips to its next date. */
++- (void) _repeatKeyFiredBy: (CFRunLoopTimerRef) timer {
++    /* a release which has arrived meanwhile ends the repeat before it makes another event */
++    [_display _dispatchPendingWaylandEvents];
++    if (timer != _repeatTimer)
++        return;
++    if ([_display windowForSurface: _repeatSurface] != _repeatTarget || [_repeatTarget delegate] == nil) {
++        [self _stopKeyRepeat];
++        return;
++    }
++    /* not through the compose state: a held key types itself */
++    [self _postKey: _repeatKey toWindow: _repeatTarget type: NSKeyDown composed: nil isARepeat: YES];
++}
++
++- (void) waylandKeyboardRepeatRate: (int32_t) rate delay: (int32_t) delay {
++    _repeatRate = rate;
++    _repeatDelay = delay;
++    if (rate <= 0)
++        [self _stopKeyRepeat];
++}
++
++/* A surface the keyboard has left gets no releases: nothing stays held and no sequence stays half typed. The protocol
++ * resets the modifiers and the layout too; wl_keyboard.modifiers follows the next enter. */
++- (void) waylandKeyboardFocusLost {
++    [self _stopKeyRepeat];
++    if (_composeState != NULL)
++        xkb_compose_state_reset(_composeState);
++    if (_xkbState != NULL)
++        xkb_state_update_mask(_xkbState, 0, 0, 0, 0, 0, 0);
++}
++/* END_WAYLAND_KEY_REPEAT */
+ 
+-    [characters release];
+-    (void) timeMs; // see class comment: NSEvent timestamp intentionally not derived from this
++- (void) waylandKeyboardKey: (struct wl_surface *) surface
++                      timeMs: (uint32_t) timeMs
++                evdevKeyCode: (uint32_t) evdevKeyCode
++                     pressed: (BOOL) pressed {
++    if (_xkbState == NULL || _xkbKeymap == NULL) {
++        NSLog(@"WaylandInput: key event before keymap loaded, dropping");
++        return;
++    }
++
++    /* START_WAYLAND_KEY_REPEAT */
++    // whatever has become of its window, a released key stops repeating
++    if (!pressed && evdevKeyCode == _repeatKey)
++        [self _stopKeyRepeat];
++    /* END_WAYLAND_KEY_REPEAT */
++
++    WaylandWindow *target = [_display windowForSurface: surface];
++    if (target == nil)
++        return; // no window owns this surface (yet/anymore) - matches
++                // X11Display silently no-op'ing when -windowForID:
++                // can't resolve the event's window.
++
++    xkb_keycode_t xkbKeycode = (xkb_keycode_t) evdevKeyCode + 8;
++    NSString *composed = pressed ? [self _composeKey: xkbKeycode] : nil;
++
++    [self _postKey: evdevKeyCode
++          toWindow: target
++              type: pressed ? NSKeyDown : NSKeyUp
++          composed: composed
++         isARepeat: NO];
++
++    /* START_WAYLAND_KEY_REPEAT */
++    if (!pressed)
++        return;
++    // a key which types nothing yet takes over from the one that repeats and does not repeat itself;
++    // one which never repeats, such as a modifier, leaves the repeat running
++    if (composed != nil && [composed length] == 0)
++        [self _stopKeyRepeat];
++    else if (xkb_keymap_key_repeats(_xkbKeymap, xkbKeycode))
++        [self _startKeyRepeat: evdevKeyCode onSurface: surface window: target];
++    /* END_WAYLAND_KEY_REPEAT */
+ }
+ 
+ #pragma mark - pointer
+@@ -387,6 +440,8 @@
+         _lastMotionTarget = nil;
+     if (_trackedWindow == window)
+         _trackedWindow = nil;
++    if (_repeatTarget == window)
++        [self _stopKeyRepeat];
+ }
+ /* END_WAYLAND_FORGET_WINDOW */
+ 
+@@ -548,9 +603,7 @@
+     NSWindow *window = [_currentPointerTarget delegate];
+ 
+     // Double-click detection: same approach as X11Display
+-    // (X11Display.m:1080-1087) - real wall-clock time via NSDate, not
+-    // the Wayland event's millisecond timestamp (which has an
+-    // "undefined base" per the protocol doc, wayland.xml:2443-2444).
++    // (X11Display.m:1080-1087), on the clock of the events' timestamps.
+     //
+     // X11Display compares against `[self doubleClickInterval]`
+     // (X11Display.m:1082) - but that method is declared on X11Display
+@@ -569,7 +622,7 @@
+     // hardcoded stub).
+     const NSTimeInterval kDoubleClickIntervalSeconds = 1.0;
+     if (pressed) {
+-        NSTimeInterval now = [[NSDate date] timeIntervalSinceReferenceDate];
++        NSTimeInterval now = _wayland_event_time();
+         if (now - _lastClickTimeStamp < kDoubleClickIntervalSeconds) {
+             _clickCount++;
+         } else {
+--- a/AppKit/Wayland.backend/WaylandKeyCodes.h
++++ b/AppKit/Wayland.backend/WaylandKeyCodes.h
+@@ -46,9 +46,7 @@
+  *
+  * MISSING vs. X11 table (same gaps as CarbonKeys.h - see its comment
+  * block): kVK_ANSI_KeypadEquals, kVK_Function, kVK_F16..kVK_F20, kVK_Help.
+- * Unmapped evdev codes fall back to 0 (kVK_ANSI_A). Callers MUST NOT
+- * treat 0 as "this is actually the A key" - see WaylandInput.m TODO on
+- * keyCode reliability for unmapped keys.
++ * Unmapped evdev codes read as WaylandNoKeyCode.
+  */
+ 
+ #ifndef _WAYLANDKEYCODES_H
+@@ -57,12 +55,16 @@
+ #include <HIToolbox/Events.h>
+ #include <stdint.h>
+ 
++/* The key code of a key the table does not name. Not 0, which is kVK_ANSI_A: a media key would read as "A". */
++enum { WaylandNoKeyCode = 0xFF };
++
+ /* Indexed by evdev scancode (linux/input-event-codes.h KEY_*).
+  * evdev codes for standard keyboard keys are < 256, matching the X11
+  * table's [256] size (X11 keycode = evdev + 8, and X11 keycodes are
+  * conventionally clamped to a byte too, so the usable range is actually
+  * evdev < 248). */
+ static const uint8_t waylandEvdevToCarbon[256] = {
++    [0 ... 255] = WaylandNoKeyCode,
+     [30] = kVK_ANSI_A, /* == x11ToCarbon[38] */
+     [31] = kVK_ANSI_S, /* == x11ToCarbon[39] */
+     [32] = kVK_ANSI_D, /* == x11ToCarbon[40] */
