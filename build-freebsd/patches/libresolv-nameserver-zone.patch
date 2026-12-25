@@ -1,0 +1,134 @@
+--- a/res_init.c
++++ b/res_init.c
+@@ -83,6 +83,7 @@
+ #include <sys/time.h>
+ 
+ #include <netinet/in.h>
++#include <net/if.h>
+ #include <arpa/inet.h>
+ #include <arpa/nameser.h>
+ 
+@@ -260,10 +261,50 @@
+ 	return s;
+ }
+ 
++/* START_RES_CUT_ZONE */
++// A zone is an interface, by name or index
++static uint32_t
++res_zone_index(const char *zone)
++{
++	char *end;
++	unsigned long n = if_nametoindex(zone);
++
++	if (n != 0) return n;
++	n = strtoul(zone, &end, 10);
++	return (*zone >= '0' && *zone <= '9' && *end == '\0') ? n : 0;
++}
++
++// Cuts "%zone" out of "address%zone[.port]", leaving "address[.port]". An interface name may hold a dot (a VLAN), so
++// the whole zone is tried before a port is taken from it. Returns 0 for a zone which names no interface.
++static int
++res_cut_zone(char *address, uint32_t *scope)
++{
++	char *zone, *port;
++
++	*scope = 0;
++	zone = strchr(address, '%');
++	if (zone == NULL) return 1;
++	*zone = '\0';
++
++	*scope = res_zone_index(zone + 1);
++	if (*scope != 0) return 1;
++
++	port = strrchr(zone + 1, '.');
++	if (port == NULL) return 0;
++	*port = '\0';
++	*scope = res_zone_index(zone + 1);
++	if (*scope == 0) return 0;
++	*port = '.';
++	memmove(zone, port, strlen(port) + 1);
++	return 1;
++}
++/* END_RES_CUT_ZONE */
++
+ __attribute__((__visibility__("hidden")))
+ int
+ res_build(res_state res, uint16_t port, uint32_t *nsrch, char *key, char *val)
+ {
++	uint32_t scope;
+ 	int32_t dotcount, semicount, status;
+ 	int32_t ival, len;
+ 	char *p, *lastdot;
+@@ -313,6 +354,7 @@
+ 		semicount = 0;
+ 		lastdot = NULL;
+ 		aport = port;
++		if (!res_cut_zone(val, &scope)) return 0;
+ 		
+ 		for (p = val; *p != '\0'; p++)
+ 		{
+@@ -343,6 +385,7 @@
+ 			sin6.sin6_addr = addr6;
+ 			sin6.sin6_family = AF_INET6;
+ 			sin6.sin6_port = htons(aport);
++			sin6.sin6_scope_id = scope;
+ 			sin6.sin6_len = sizeof(struct sockaddr_in6);
+ 			if (res->_u._ext.ext != NULL)
+ 			{
+@@ -354,7 +397,7 @@
+ 		else
+ 		{
+ 			status = inet_pton(AF_INET, val, &addr4);
+-			if (status == 1)
++			if (status == 1 && scope == 0)
+ 			{
+ 				sin4.sin_addr = addr4;
+ 				sin4.sin_family = AF_INET;
+@@ -761,6 +804,7 @@
+ 				unsigned short aport; /* HOST BYTE ORDER */
+ 				char *lastdot, *checkp;
+ 			    char sbuf[NI_MAXSERV];
++				uint32_t scope;
+ #ifndef __APPLE__
+ 			    const size_t minsiz = sizeof(statp->_u._ext.ext->nsaddrs[0]);
+ #endif
+@@ -768,6 +812,7 @@
+ 			    cp = buf + sizeof("nameserver") - 1;
+ 			    while ((*cp == ' ') || (*cp == '\t')) cp++;
+ 			    cp[strcspn(cp, ";# \t\n")] = '\0';
++			    if (!res_cut_zone(cp, &scope)) continue;
+ 			    if ((*cp != '\0') && (*cp != '\n'))
+ 				{
+ #ifndef __APPLE__
+@@ -813,6 +858,7 @@
+ 						sin6.sin6_addr = addr6;
+ 						sin6.sin6_family = AF_INET6;
+ 						sin6.sin6_port = htons(aport);
++						sin6.sin6_scope_id = scope;
+ 						sin6.sin6_len = sizeof(struct sockaddr_in6);
+ 						if (statp->_u._ext.ext != NULL)
+ 						{
+@@ -824,11 +870,11 @@
+ 					else
+ 					{
+ 						status = inet_pton(AF_INET, cp, &addr4);
+-						if (status == 1)
++						if (status == 1 && scope == 0)
+ 						{
+ 							sin4.sin_addr = addr4;
+ 							sin4.sin_family = AF_INET;
+-							sin4.sin_port = htons(port);
++							sin4.sin_port = htons(aport);
+ 							sin4.sin_len = sizeof(struct sockaddr_in);
+ 							if (statp->_u._ext.ext != NULL)
+ 							{
+@@ -1190,6 +1236,9 @@
+ 		{
+ 			memset(val, 0, sizeof(val));
+ 			inet_ntop(AF_INET6, (char *)(sc_res->nameserver[i]) + INET_NTOP_AF_INET6_OFFSET, val, sizeof(val));
++			// the text of an address has no zone
++			n = ((struct sockaddr_in6 *)(sc_res->nameserver[i]))->sin6_scope_id;
++			if (n != 0) snprintf(val + strlen(val), sizeof(val) - strlen(val), "%%%d", n);
+ 			res_build(statp, port, &nsearch, "nameserver", val);
+ 		}
+ 	}

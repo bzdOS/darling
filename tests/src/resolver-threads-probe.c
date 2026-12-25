@@ -4,17 +4,22 @@
  * at once and one that never comes does not hold the other back, the reverse lookup and the search list work, a name in
  * the hosts file never reaches the server, and no descriptor stays behind. The canonical name is the end of a chain of
  * CNAMEs, a success leaves no status of a failure behind, a temporary failure is TRY_AGAIN, and AI_V4MAPPED maps an
- * IPv4 line of the hosts file without losing an IPv6 address. Needs no network: the fopen() slots of libresolv and
+ * IPv4 line of the hosts file without losing an IPv6 address. A comment of the hosts file and its last line without a
+ * newline are read as such, and a name server of resolv.conf keeps its zone and port. Needs no network: the fopen() slots of libresolv and
  * libsystem_info point at a function that hands this process a resolv.conf and a hosts file of the probe's own.
- * Prints PROBE-OK or one PROBE-FAIL line a failed check. */
+ * Prints PROBE-OK or one PROBE-FAIL line a failed check.
+ * PROBE-LINK: usr/lib/libresolv.9.dylib */
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
+#include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <resolv.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -906,6 +911,71 @@ static void check_mapped(void)
 		fail("AI_V4MAPPED: the name server was asked for a name with both lines");
 }
 
+static int server_is(const union res_sockaddr_union *s, const char *address, unsigned scope, int port)
+{
+	unsigned char want[16];
+
+	if (strchr(address, ':'))
+		return inet_pton(AF_INET6, address, want) == 1 && s->sin6.sin6_family == AF_INET6
+		    && memcmp(&s->sin6.sin6_addr, want, 16) == 0 && s->sin6.sin6_scope_id == scope
+		    && ntohs(s->sin6.sin6_port) == port;
+	return inet_pton(AF_INET, address, want) == 1 && s->sin.sin_family == AF_INET
+	    && memcmp(&s->sin.sin_addr, want, 4) == 0 && ntohs(s->sin.sin_port) == port;
+}
+
+/* what the resolver library reads from resolv.conf; nothing is sent to these servers */
+static void check_zones(void)
+{
+	union res_sockaddr_union set[MAXNS];
+	struct __res_state state;
+	struct ifaddrs *list = 0, *it;
+	char loopback[IF_NAMESIZE] = "", path[64], four[16];
+	unsigned scope;
+	int n, i;
+	FILE *f;
+
+	if (getifaddrs(&list) == 0) {
+		for (it = list; it && !loopback[0]; it = it->ifa_next)
+			if (it->ifa_flags & IFF_LOOPBACK)
+				snprintf(loopback, sizeof(loopback), "%s", it->ifa_name);
+		freeifaddrs(list);
+	}
+	scope = loopback[0] ? if_nametoindex(loopback) : 0;
+	if (!scope) {
+		fail("zone: no loopback interface with an index");
+		return;
+	}
+	strcpy(path, conf_path);
+	snprintf(conf_path, sizeof(conf_path), "/tmp/" NAME ".zone.%d", (int)getpid());
+	f = fopen(conf_path, "w");
+	if (f) {
+		/* a zone which names no interface gives no server; the zone may be an index, and a port may follow it */
+		fprintf(f, "nameserver fe80::1%%nosuchif\nnameserver fe80::2%%%s\nnameserver fe80::3%%%u.5353\n",
+		    loopback, scope);
+		snprintf(four, sizeof(four), "%d.%d.%d.%d", 127, 0, 0, 2);
+		fprintf(f, "nameserver %s.5454\n", four);
+		fclose(f);
+		memset(&state, 0, sizeof(state));
+		if (res_ninit(&state) == 0) {
+			n = res_getservers(&state, set, MAXNS);
+			if (n != 3 || !server_is(&set[0], "fe80::2", scope, 53) || !server_is(&set[1], "fe80::3", scope, 5353)
+			    || !server_is(&set[2], four, 0, 5454)) {
+				printf(NAME " zone: interface=%s index=%u servers=%d\n", loopback, scope, n);
+				for (i = 0; i < n && i < MAXNS; i++)
+					printf(NAME " zone: server %d family=%d port=%d scope=%u\n", i, set[i].sin.sin_family,
+					    ntohs(set[i].sin.sin_port),
+					    set[i].sin.sin_family == AF_INET6 ? set[i].sin6.sin6_scope_id : 0);
+				fail("zone: not the name servers of the file");
+			}
+			res_ndestroy(&state);
+		} else
+			fail("zone: res_ninit failed");
+		unlink(conf_path);
+	} else
+		fail("zone: no file for the configuration");
+	strcpy(conf_path, path);
+}
+
 static void *cancelled_thread(void *arg)
 {
 	struct addrinfo *res;
@@ -1007,6 +1077,7 @@ int main(void)
 	bounded("names", check_names, 20);
 	bounded("status", check_status, 20);
 	bounded("mapped", check_mapped, 20);
+	bounded("zones", check_zones, 10);
 	bounded("cancel", check_cancel, 20);
 	unlink(conf_path);
 	unlink(hosts_path);

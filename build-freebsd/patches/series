@@ -1221,3 +1221,6 @@ Libinfo libinfo-ipnode-byname-status.patch
 # libinfo-file-module-lines.patch: a last line without a newline keeps its last character, and '#' starts a comment
 # anywhere in a line of the hosts file. Checked by resolver-threads-probe.
 Libinfo libinfo-file-module-lines.patch
+# libresolv-nameserver-zone.patch: a name server address keeps its zone (sin6_scope_id) and, for IPv4 too, its ".port".
+# Checked by resolver-threads-probe.
+libresolv libresolv-nameserver-zone.patch
