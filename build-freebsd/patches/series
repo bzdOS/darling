@@ -1256,3 +1256,5 @@ cocotron cocotron-picture-fraction.patch
 cocotron cocotron-appkit-menu-strip-items.patch
 # cocotron-appkit-menu-strip-abandoned.patch: a menu strip toggled by the full screen bit never moves the frame, including an unanswered change taken back
 cocotron cocotron-appkit-menu-strip-abandoned.patch
+# cocotron-appkit-panel-listing.patch: one sorted snapshot per directory instead of a directory read per row; checked by key-bindings-probe.
+cocotron cocotron-appkit-panel-listing.patch

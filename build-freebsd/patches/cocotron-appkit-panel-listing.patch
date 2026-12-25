@@ -1,0 +1,231 @@
+diff --git a/AppKit/NSSavePanel.subproj/NSOpenPanel.m b/AppKit/NSSavePanel.subproj/NSOpenPanel.m
+--- a/AppKit/NSSavePanel.subproj/NSOpenPanel.m
++++ b/AppKit/NSSavePanel.subproj/NSOpenPanel.m
+@@ -141,6 +141,7 @@
+ }
+ 
+ - (void) _prepareToRun {
++    [super _prepareToRun];
+     [_outlineView setAllowsMultipleSelection: _allowsMultipleSelection];
+ }
+ /* END_PANEL_OPEN_SELECTION */
+diff --git a/AppKit/NSSavePanel.subproj/NSSavePanel.m b/AppKit/NSSavePanel.subproj/NSSavePanel.m
+index c23ba9c..50d136c 100644
+--- a/AppKit/NSSavePanel.subproj/NSSavePanel.m
++++ b/AppKit/NSSavePanel.subproj/NSSavePanel.m
+@@ -28,7 +28,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ 
+ @implementation NSSavePanel
+ 
+-@synthesize showsHiddenFiles=_showsHiddenFiles;
++@dynamic showsHiddenFiles;
+ @synthesize extensionHidden = _extensionHidden;
+ @synthesize canSelectHiddenExtension = _canSelectHiddenExtension;
+ @synthesize showsTagField = _showsTagField;
+@@ -44,7 +44,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+     _requiredFileType = @"";
+     _treatsFilePackagesAsDirectories = NO;
+     _accessoryView = nil;
+-    _showsHiddenFiles = false;
++    [self setShowsHiddenFiles: NO];
+     _canCreateDirectories = YES;
+     return self;
+ }
+@@ -232,8 +232,19 @@ static BOOL hasExtension(NSString *name, NSString *type) {
+     return YES;
+ }
+ 
++- (void) _syncDataSource {
++    id source = [_outlineView dataSource];
++    if (source == nil)
++        return;
++    NSString *directory = [self directory];
++    [source setDirectoryURL: directory != nil ? [NSURL fileURLWithPath: directory] : nil];
++    [source setShowsHiddenFiles: _showsHiddenFiles];
++    [_outlineView reloadData];
++}
++
+ - (void) _prepareToRun {
+     [_outlineView setAllowsMultipleSelection: NO];
++    [self _syncDataSource];
+ }
+ /* END_PANEL_SELECTION */
+ 
+@@ -426,6 +437,16 @@ static BOOL hasExtension(NSString *name, NSString *type) {
+     directory = [directory copy];
+     [_directory release];
+     _directory = directory;
++    [self _syncDataSource];
++}
++
++- (BOOL) showsHiddenFiles {
++    return _showsHiddenFiles;
++}
++
++- (void) setShowsHiddenFiles: (BOOL) flag {
++    _showsHiddenFiles = flag;
++    [self _syncDataSource];
+ }
+ 
+ - (void) setDirectoryURL: (NSURL *) url {
+diff --git a/AppKit/NSSavePanel.subproj/_NSFileSystemDataSource.h b/AppKit/NSSavePanel.subproj/_NSFileSystemDataSource.h
+index 5bc3354..d01ab37 100644
+--- a/AppKit/NSSavePanel.subproj/_NSFileSystemDataSource.h
++++ b/AppKit/NSSavePanel.subproj/_NSFileSystemDataSource.h
+@@ -2,7 +2,12 @@
+ 
+ @interface _NSFileSystemDataSource : NSObject {
+     NSMutableSet *_cachedPaths;
++    NSMutableDictionary *_snapshots;
+     NSFileManager *_fileManager;
++    NSURL *_directoryURL;
++    BOOL _showsHiddenFiles;
+ }
+-
++- (void) setDirectoryURL: (NSURL *) url;
++- (void) setShowsHiddenFiles: (BOOL) flag;
++- (void) invalidateSnapshots;
+ @end
+diff --git a/AppKit/NSSavePanel.subproj/_NSFileSystemDataSource.m b/AppKit/NSSavePanel.subproj/_NSFileSystemDataSource.m
+index 5a5fe09..5e8cb09 100644
+--- a/AppKit/NSSavePanel.subproj/_NSFileSystemDataSource.m
++++ b/AppKit/NSSavePanel.subproj/_NSFileSystemDataSource.m
+@@ -1,60 +1,105 @@
+ #import "_NSFileSystemDataSource.h"
+ #import <AppKit/NSOutlineView.h>
+ 
++/* START_PANEL_LISTING_SNAPSHOT */
++/* Contract: the children of one directory are read once into a sorted snapshot (with the directory flag
++ * cached on each URL), and every row of that directory comes from the snapshot by index. A snapshot is
++ * dropped when the panel gets a new directory, a new presentation, or a hidden-files change; the NSURL
++ * items already handed to the outline view stay alive in _cachedPaths until the data source is freed. */
+ @implementation _NSFileSystemDataSource
+ 
+ - (id) init {
+     self = [super init];
+     _cachedPaths = [[NSMutableSet alloc] init];
++    _snapshots = [[NSMutableDictionary alloc] init];
+     _fileManager = [[NSFileManager defaultManager] retain];
+     return self;
+ }
+ 
+ - (void) dealloc {
+     [_cachedPaths release];
++    [_snapshots release];
++    [_directoryURL release];
+     [_fileManager release];
+     [super dealloc];
+ }
+ 
++- (void) setDirectoryURL: (NSURL *) url {
++    if (url == _directoryURL)
++        return;
++    [url retain];
++    [_directoryURL release];
++    _directoryURL = url;
++    [self invalidateSnapshots];
++}
++
++- (void) setShowsHiddenFiles: (BOOL) flag {
++    if (_showsHiddenFiles == flag)
++        return;
++    _showsHiddenFiles = flag;
++    [self invalidateSnapshots];
++}
++
++- (void) invalidateSnapshots {
++    [_snapshots removeAllObjects];
++}
++
++- (NSURL *) _directoryURLForRoot {
++    if (_directoryURL != nil)
++        return _directoryURL;
++    return [NSURL fileURLWithPath: NSHomeDirectory()];
++}
++
++- (NSArray *) _snapshotForItem: (NSURL *) url {
++    NSString *key = url != nil ? [url path] : @"";
++    if (key == nil)
++        key = @"";
++    NSArray *cached = [_snapshots objectForKey: key];
++    if (cached != nil)
++        return cached;
++
++    NSURL *directory = url != nil ? url : [self _directoryURLForRoot];
++    NSArray *keys = [NSArray arrayWithObject: NSURLIsDirectoryKey];
++    NSArray *items = [_fileManager contentsOfDirectoryAtURL: directory
++                                 includingPropertiesForKeys: keys
++                                                    options: (_showsHiddenFiles ? 0 : NSDirectoryEnumerationSkipsHiddenFiles)
++                                                      error: nil];
++    items = [(items ?: [NSArray array]) sortedArrayUsingComparator: ^NSComparisonResult(NSURL *left, NSURL *right) {
++        return [[left lastPathComponent] localizedStandardCompare: [right lastPathComponent]];
++    }];
++    [_snapshots setObject: items forKey: key];
++    return items;
++}
++
+ - (NSInteger) outlineView: (NSOutlineView *) outlineView
+         numberOfChildrenOfItem: (NSURL *) url
+ {
+-
+-    if (url == nil) {
+-        url = [NSURL URLWithString: @"/"];
+-    }
+-    return [[_fileManager contentsOfDirectoryAtURL: url
+-                        includingPropertiesForKeys: nil
+-                                           options: 0
+-                                             error: nil] count];
++    return [[self _snapshotForItem: url] count];
+ }
+ 
+ - (BOOL) outlineView: (NSOutlineView *) outlineView
+         isItemExpandable: (NSURL *) url
+ {
+-
+-    if (url == nil) {
++    if (url == nil)
+         return YES;
+-    }
+ 
+-    BOOL isDirectory;
+-    [_fileManager fileExistsAtPath: [url path] isDirectory: &isDirectory];
+-    return isDirectory;
++    NSNumber *isDirectory = nil;
++    if ([url getResourceValue: &isDirectory forKey: NSURLIsDirectoryKey error: NULL] && isDirectory != nil)
++        return [isDirectory boolValue];
++
++    BOOL isDirectoryFlag = NO;
++    if (![_fileManager fileExistsAtPath: [url path] isDirectory: &isDirectoryFlag])
++        return NO;
++    return isDirectoryFlag;
+ }
+ 
+ - (NSURL *) outlineView: (NSOutlineView *) outlineView
+                   child: (NSInteger) index
+                  ofItem: (NSURL *) url
+ {
+-
+-    if (url == nil) {
+-        url = [NSURL URLWithString: @"/"];
+-    }
+-    NSArray *items = [_fileManager contentsOfDirectoryAtURL: url
+-                                 includingPropertiesForKeys: nil
+-                                                    options: 0
+-                                                      error: nil];
+-    // TODO: sort
++    NSArray *items = [self _snapshotForItem: url];
++    if (index < 0 || index >= [items count])
++        return nil;
+     NSURL *preRes = [items objectAtIndex: index];
+     NSURL *res = [_cachedPaths member: preRes];
+     if (res == nil) {
+@@ -69,7 +114,8 @@
+         objectValueForTableColumn: (NSTableColumn *) tableColumn
+                            byItem: (NSURL *) url
+ {
+-    return [[url pathComponents] lastObject];
++    return url != nil ? [[url pathComponents] lastObject] : @"";
+ }
+ 
+ @end
++/* END_PANEL_LISTING_SNAPSHOT */

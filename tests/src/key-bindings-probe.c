@@ -11,6 +11,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
 
 #define FW "/System/Library/Frameworks/"
 
@@ -30,6 +33,27 @@ static SEL (*selector)(const char *);
 
 static int failed, total;
 static id window, field, view;
+static char probe_dir[128] = "/tmp/key-bindings-probe.XXXXXX";
+static char path_old[256], path_new[256], path_named[256], path_spare[256], path_pick[256];
+
+static double now_seconds(void)
+{
+	struct timeval tv;
+	gettimeofday(&tv, NULL);
+	return (double) tv.tv_sec + (double) tv.tv_usec / 1000000.0;
+}
+
+static char *at(char *buf, size_t size, const char *name)
+{
+	snprintf(buf, size, "%s/%s", probe_dir, name);
+	return buf;
+}
+
+static void rm_probe(const char *name)
+{
+	char path[256];
+	remove(at(path, sizeof(path), name));
+}
 static void *(*push_pool)(void);
 static void (*pop_pool)(void *);
 
@@ -414,7 +438,8 @@ static void panels(void)
 		"tagNames", "ok:", "cancel:" };
 	static const char *const open_only[] = { "setAllowsMultipleSelection:", "setCanChooseFiles:",
 		"setCanChooseDirectories:", "canChooseFiles", "canChooseDirectories", "URLs" };
-	const char *old = "/tmp/key-bindings-probe.old", *fresh = "/tmp/key-bindings-probe.new";
+	const char *old = at(path_old, sizeof(path_old), "key-bindings-probe.old"),
+	           *fresh = at(path_new, sizeof(path_new), "key-bindings-probe.new");
 
 	id save = panel("save"), open = panel("open");
 	res("open-and-save-panels-are-made", save && open);
@@ -460,7 +485,7 @@ static void panels(void)
 	remove(fresh);
 	answers = 0;
 	id named = panel("save");
-	SEND(void, id)(named, S("setDirectoryURL:"), file_url("/tmp"));
+	SEND(void, id)(named, S("setDirectoryURL:"), file_url(probe_dir));
 	SEND(void, id)(named, S("setNameFieldStringValue:"), string("key-bindings-probe.new"));
 	SEND(void, void (^)(long))(named, S("beginWithCompletionHandler:"), handler);
 	SEND(void, id)(named, S("ok:"), 0);
@@ -479,7 +504,7 @@ static void panels(void)
 		fclose(file);
 	answers = 0;
 	id again = panel("save");
-	SEND(void, id)(again, S("setDirectoryURL:"), file_url("/tmp"));
+	SEND(void, id)(again, S("setDirectoryURL:"), file_url(probe_dir));
 	SEND(void, id)(again, S("setNameFieldStringValue:"), string("key-bindings-probe.old"));
 	SEND(void, void (^)(long))(again, S("beginWithCompletionHandler:"), handler);
 	send_in_modal_loop("abortModal", 0.5);
@@ -497,7 +522,7 @@ static void panels(void)
 	refusals = 0;
 	id guarded = panel("save");
 	SEND(void, id)(guarded, S("setDelegate:"), delegate);
-	SEND(void, id)(guarded, S("setDirectoryURL:"), file_url("/tmp"));
+	SEND(void, id)(guarded, S("setDirectoryURL:"), file_url(probe_dir));
 	SEND(void, id)(guarded, S("setNameFieldStringValue:"), string("key-bindings-probe.new"));
 	SEND(void, void (^)(long))(guarded, S("beginWithCompletionHandler:"), handler);
 	SEND(void, id)(guarded, S("ok:"), 0);
@@ -509,7 +534,16 @@ static void panels(void)
 	SEND(void, id)(guarded, S("setDelegate:"), 0);
 
 	answers = 0;
+	char choose_dir[256];
+	snprintf(choose_dir, sizeof(choose_dir), "%s/choose", probe_dir);
+	if (mkdir(choose_dir, 0700))
+		die("mkdir choose");
+	FILE *pick = fopen(at(path_pick, sizeof(path_pick), "choose/pick.txt"), "w");
+	if (!pick)
+		die("fopen choose/pick.txt");
+	fclose(pick);
 	id choose = panel("open");
+	SEND(void, id)(choose, S("setDirectoryURL:"), file_url(choose_dir));
 	SEND(void, signed char)(choose, S("setCanChooseDirectories:"), 1);
 	SEND(void, void (^)(long))(choose, S("beginWithCompletionHandler:"), handler);
 	SEND(void, id)(choose, S("ok:"), 0);
@@ -533,6 +567,9 @@ static void panels(void)
 	ok = ok && answered("selection", 1, 1) && SEND(unsigned long)(SEND(id)(choose, S("URLs")), S("count")) == 1;
 	res("ok-takes-what-is-selected-to-open", ok);
 	SEND(void, id)(choose, S("cancel:"), 0);
+	spin();
+	rm_probe("choose/pick.txt");
+	rmdir(choose_dir);
 
 	/* the calls a browser makes to add a format list to its save dialog */
 	id label = SEND(id, id)(C("NSTextField"), S("labelWithString:"), string("Format:"));
@@ -570,7 +607,7 @@ static int saves(const char *name, const char *allowed, const char *required, in
 {
 	id save = panel("save");
 
-	SEND(void, id)(save, S("setDirectoryURL:"), file_url("/tmp"));
+	SEND(void, id)(save, S("setDirectoryURL:"), file_url(probe_dir));
 	SEND(void, id)(save, S("setNameFieldStringValue:"), string(name));
 	if (allowed)
 		SEND(void, id)(save, S("setAllowedFileTypes:"), array_of(allowed));
@@ -596,7 +633,7 @@ static int saves(const char *name, const char *allowed, const char *required, in
 static int allows(id open, const char *type)
 {
 	SEND(void, id)(open, S("setAllowedFileTypes:"), array_of(type));
-	return SEND(signed char, id)(open, S("_allowsName:"), string("/tmp/key-bindings-probe.new"));
+	return SEND(signed char, id)(open, S("_allowsName:"), string(at(path_new, sizeof(path_new), "key-bindings-probe.new")));
 }
 
 static int listed(id app, id wanted)
@@ -640,7 +677,8 @@ static int freed(id app, const char *kind)
 
 static void panel_types_and_ends(void)
 {
-	const char *fresh = "/tmp/key-bindings-probe.new", *bare = "/tmp/key-bindings-probe-name";
+	const char *fresh = at(path_new, sizeof(path_new), "key-bindings-probe.new"),
+	           *bare = at(path_named, sizeof(path_named), "key-bindings-probe-name");
 	id app = SEND(id)(C("NSApplication"), S("sharedApplication"));
 
 	int all = saves("key-bindings-probe.new", "*", NULL, 0, fresh);
@@ -652,19 +690,19 @@ static void panel_types_and_ends(void)
 	res("the-open-panel-allows-what-a-star-allows",
 	    allows(any, "*") && allows(any, "org.example.kind") && !allows(any, "md"));
 
-	all = saves("key-bindings-probe-name", NULL, "txt", 0, "/tmp/key-bindings-probe-name.txt");
-	all &= saves("key-bindings-probe-name", "md", NULL, 1, "/tmp/key-bindings-probe-name.md");
+	all = saves("key-bindings-probe-name", NULL, "txt", 0, at(path_spare, sizeof(path_spare), "key-bindings-probe-name.txt"));
+	all &= saves("key-bindings-probe-name", "md", NULL, 1, at(path_spare, sizeof(path_spare), "key-bindings-probe-name.md"));
 	res("a-name-without-an-extension-gets-the-type", all);
 
 	/* only the required type is named: a name with another extension gets it too, unless other types are allowed */
-	all = saves("key-bindings-probe.new", NULL, "txt", 0, "/tmp/key-bindings-probe.new.txt");
+	all = saves("key-bindings-probe.new", NULL, "txt", 0, at(path_spare, sizeof(path_spare), "key-bindings-probe.new.txt"));
 	all &= saves("key-bindings-probe.new", NULL, "txt", 1, fresh);
 	res("a-name-with-another-extension-gets-the-required-type", all);
 
 	/* an identifier of any root is told by its two dots; an extension has one at most */
 	all = saves("key-bindings-probe-name", "jp.co.example.kind", NULL, 0, bare);
 	all &= allows(any, "jp.co.example.kind");
-	all &= saves("key-bindings-probe-name", "tar.gz", NULL, 0, "/tmp/key-bindings-probe-name.tar.gz");
+	all &= saves("key-bindings-probe-name", "tar.gz", NULL, 0, at(path_spare, sizeof(path_spare), "key-bindings-probe-name.tar.gz"));
 	res("an-identifier-of-any-root-is-no-extension", all);
 
 	id host = new_window();
@@ -783,6 +821,116 @@ static void moved_selections(void)
 	res("shift-arrows-after-a-drag-passed-over", ok);
 }
 
+/* A directory is read once per snapshot: 2000 files, a hidden file, a deletion between the row count and
+ * the rows, a new directoryURL, and a missing or unreadable directory must leave the outline view
+ * ordered, bounded, fast and free of exceptions. */
+static void panel_listing(void)
+{
+	char list[256], second[256], locked[256], path[256];
+	snprintf(list, sizeof(list), "%s/listing.XXXXXX", probe_dir);
+	if (!mkdtemp(list))
+		die("mkdtemp listing");
+	snprintf(second, sizeof(second), "%s/second.XXXXXX", probe_dir);
+	if (!mkdtemp(second))
+		die("mkdtemp second");
+	for (int i = 0; i < 2000; i++) {
+		snprintf(path, sizeof(path), "%s/f%04d", list, i);
+		FILE *f = fopen(path, "w");
+		if (!f)
+			die("fopen list file");
+		fclose(f);
+	}
+	snprintf(path, sizeof(path), "%s/.hidden", list);
+	FILE *hidden = fopen(path, "w");
+	if (!hidden)
+		die("fopen .hidden");
+	fclose(hidden);
+	snprintf(path, sizeof(path), "%s/sub", list);
+	if (mkdir(path, 0700))
+		die("mkdir sub");
+	for (int i = 0; i < 3; i++) {
+		snprintf(path, sizeof(path), "%s/s%d", second, i);
+		FILE *f = fopen(path, "w");
+		if (!f)
+			die("fopen second file");
+		fclose(f);
+	}
+
+	answers = 0;
+	id p = panel("save");
+	SEND(void, id)(p, S("setDirectoryURL:"), file_url(list));
+	double t0 = now_seconds();
+	SEND(void, void (^)(long))(p, S("beginWithCompletionHandler:"), handler);
+	double shown = now_seconds() - t0;
+	id outline = SEND(id, id)(p, S("valueForKey:"), string("_outlineView"));
+	long rows = outline ? SEND(long)(outline, S("numberOfRows")) : 0;
+	printf("KEY-BINDINGS panel-listing: %ld rows shown in %.3f s\n", rows, shown);
+	res("panel-listing-2000-files-under-2s", shown < 2.0 && rows == 2001);
+
+	SEND(void, signed char)(p, S("setShowsHiddenFiles:"), 1);
+	long with_hidden = outline ? SEND(long)(outline, S("numberOfRows")) : 0;
+	SEND(void, signed char)(p, S("setShowsHiddenFiles:"), 0);
+	long without_hidden = outline ? SEND(long)(outline, S("numberOfRows")) : 0;
+	res("panel-listing-hidden-files-follow-the-flag", with_hidden == 2002 && without_hidden == 2001);
+
+	snprintf(path, sizeof(path), "%s/f1000", list);
+	remove(path);
+	int ordered = rows == 2001;
+	for (long i = 0; i < rows && ordered; i++) {
+		id item = SEND(id, long)(outline, S("itemAtRow:"), i);
+		const char *name = item ? SEND(const char *)(SEND(id)(item, S("lastPathComponent")), S("UTF8String")) : NULL;
+		char want[32];
+		if (i < 2000)
+			snprintf(want, sizeof(want), "f%04ld", i);
+		else
+			snprintf(want, sizeof(want), "sub");
+		if (!name || strcmp(name, want)) {
+			printf("KEY-BINDINGS panel-listing row %ld: %s, expected %s\n", i, name ? name : "(none)", want);
+			ordered = 0;
+		}
+	}
+	res("panel-listing-2000-rows-in-order-after-delete", ordered);
+
+	SEND(void, id)(p, S("setDirectoryURL:"), file_url(second));
+	long second_rows = outline ? SEND(long)(outline, S("numberOfRows")) : 0;
+	res("panel-listing-directory-url-reloads", second_rows == 3);
+
+	snprintf(path, sizeof(path), "%s/gone", probe_dir);
+	SEND(void, id)(p, S("setDirectoryURL:"), file_url(path));
+	long gone_rows = outline ? SEND(long)(outline, S("numberOfRows")) : 0;
+	snprintf(locked, sizeof(locked), "%s/locked.XXXXXX", probe_dir);
+	if (!mkdtemp(locked))
+		die("mkdtemp locked");
+	if (chmod(locked, 0000))
+		die("chmod locked");
+	SEND(void, id)(p, S("setDirectoryURL:"), file_url(locked));
+	long locked_rows = outline ? SEND(long)(outline, S("numberOfRows")) : 0;
+	res("panel-listing-unreadable-directory-stays-empty", gone_rows == 0 && locked_rows == 0);
+	if (chmod(locked, 0700))
+		die("chmod locked back");
+	SEND(void, id)(p, S("setDirectoryURL:"), file_url(list));
+	long again_rows = outline ? SEND(long)(outline, S("numberOfRows")) : 0;
+	res("panel-listing-first-directory-comes-back", again_rows == 2000);
+	SEND(void, id)(p, S("cancel:"), 0);
+	spin();
+
+	for (int i = 0; i < 2000; i++) {
+		snprintf(path, sizeof(path), "%s/f%04d", list, i);
+		remove(path);
+	}
+	snprintf(path, sizeof(path), "%s/.hidden", list);
+	remove(path);
+	snprintf(path, sizeof(path), "%s/sub", list);
+	rmdir(path);
+	rmdir(list);
+	rmdir(locked);
+	for (int i = 0; i < 3; i++) {
+		snprintf(path, sizeof(path), "%s/s%d", second, i);
+		remove(path);
+	}
+	rmdir(second);
+}
+
 int main(void)
 {
 	void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOW | RTLD_GLOBAL);
@@ -800,6 +948,8 @@ int main(void)
 	push_pool = need(objc, "objc_autoreleasePoolPush");
 	pop_pool = need(objc, "objc_autoreleasePoolPop");
 	push_pool();
+	if (!mkdtemp(probe_dir))
+		die("mkdtemp probe_dir");
 
 	SEND(id)(C("NSApplication"), S("sharedApplication"));
 	Rect frame = { { 100, 100 }, { 420, 260 } };
@@ -830,6 +980,16 @@ int main(void)
 	panel_types_and_ends();
 	hidden_window();
 	moved_selections();
+	panel_listing();
+	rm_probe("key-bindings-probe.old");
+	rm_probe("key-bindings-probe.new");
+	rm_probe("key-bindings-probe-name");
+	rm_probe("key-bindings-probe-name.txt");
+	rm_probe("key-bindings-probe-name.md");
+	rm_probe("key-bindings-probe-name.tar.gz");
+	rm_probe("key-bindings-probe.new.txt");
+	rm_probe("key-bindings-probe.new.md");
+	rmdir(probe_dir);
 
 	if (failed)
 		printf("PROBE-FAIL key-bindings: %d of %d cases failed\n", failed, total);
