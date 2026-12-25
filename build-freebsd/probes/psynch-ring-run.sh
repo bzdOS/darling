@@ -16,31 +16,23 @@ PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
 . "$(dirname "$0")/../series-guard.sh"; series_guard || exit 2
 . "$(dirname "$0")/../probe-launch.sh"
 LOG="${BD}/psynch-ring-probe.log"; DUMP="${BD}/psynch-ring-probe.dump"
-before=$(pgrep -x darlingserver | tr "\n" " ")
-: > "${LOG}"
-( sudo timeout -k 5 $((WAIT+30)) env DSERVER_PSYNCH_RING=1 DSERVER_PSYNCH_RING_SIZE=16384 "DSERVER_PSYNCH_RING_CLASSES=${PSYNCH_RING_CLASSES:-7}" "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
-    "DARLING_TEST_BINARY=psynch-ring-probe-macho" $([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) "${BD}/launch-dynamic" >>"${LOG}" 2>&1 & )
-i=0
-while [ "$i" -lt "$WAIT" ]; do
-    grep -qa "^RWLABEL-WAIT\|PROBE-FAIL\|GUEST-EXIT pid=" "${LOG}" 2>/dev/null && break
-    sleep 1; i=$((i+1))
-done
-sleep 1
-for p in $(pgrep -x darlingserver); do
-    case " $before " in *" $p "*) continue ;; esac
+rm -f "${DUMP}"
+probe_launch "${LOG}" "${WAIT}" "^RWLABEL-WAIT\|PROBE-FAIL\|GUEST-EXIT pid=" \
+    sudo timeout -k 5 "$(probe_outer_limit "$WAIT")" env DSERVER_PSYNCH_RING=1 DSERVER_PSYNCH_RING_SIZE=16384 "DSERVER_PSYNCH_RING_CLASSES=${PSYNCH_RING_CLASSES:-7}" "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
+    "DARLING_TEST_BINARY=psynch-ring-probe-macho" $([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) "${BD}/launch-dynamic"
+# only the server named by this run's launcher is dumped (never a foreign server)
+DS_PID=$(grep -a -m1 -F '[launch] DSERVER pid=' "${LOG}" 2>/dev/null | sed 's/.*DSERVER pid=\([0-9]*\).*/\1/')
+if [ -n "$DS_PID" ] && ps -p "$DS_PID" >/dev/null 2>&1; then
     # the attach can fail on a loaded machine (lldb: "Cannot get process architecture"): up to 3 tries, 3 s apart
     for try in 1 2 3; do
-        sudo sh "${SRC}/build-freebsd/ds-microthreads-dump.sh" "$p" >"${DUMP}.$p" 2>&1
-        grep -qa "^psynch ring:" "${DUMP}.$p" && break
-        grep -qa "attach failed" "${DUMP}.$p" && ATTACH_FAILED=1
+        sudo sh "${SRC}/build-freebsd/ds-microthreads-dump.sh" "$DS_PID" >"${DUMP}.$DS_PID" 2>&1
+        grep -qa "^psynch ring:" "${DUMP}.$DS_PID" && break
+        grep -qa "attach failed" "${DUMP}.$DS_PID" && ATTACH_FAILED=1
         sleep 3
     done
-    if grep -qa "^psynch ring:" "${DUMP}.$p"; then ATTACH_FAILED=; mv "${DUMP}.$p" "${DUMP}"; break; fi
-done
-for p in $(pgrep -x darlingserver); do
-    case " $before " in *" $p "*) ;; *) probe_server_end "$p" ;; esac
-done
-for g in $(pgrep -f "mldr-real/mldr .*psynch-ring-probe-macho"); do sudo kill -9 "$g" 2>/dev/null; done
+    if grep -qa "^psynch ring:" "${DUMP}.$DS_PID"; then ATTACH_FAILED=; mv "${DUMP}.$DS_PID" "${DUMP}"; fi
+fi
+probe_owned_kill
 if _cr=$(probe_server_crash "$LOG"); then echo "PSYNCH-RING fail server crashed: $_cr log=$LOG"; echo "RWLABEL fail server crashed"; exit 1; fi
 echo "log=$LOG dump=$DUMP" >&2
 rc=0

@@ -12,20 +12,10 @@ PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
 . "$(dirname "$0")/../series-guard.sh"; series_guard || exit 2
 . "$(dirname "$0")/../probe-launch.sh"
 LOG="${BD}/catx-kvc-probe.log"
-before=$(pgrep -x darlingserver | tr "\n" " ")
-: > "${LOG}"
-( sudo timeout -k 5 $((WAIT+30)) env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
-    "DARLING_TEST_BINARY=catx-kvc-probe-macho" $([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks:private/etc "${BD}/launch-dynamic" >>"${LOG}" 2>&1 & )
-i=0
-while [ "$i" -lt "$WAIT" ]; do
-    grep -qa "CATX-KVC-PROOF\|PROBE-OK\|PROBE-FAIL\|GUEST-EXIT pid=" "${LOG}" 2>/dev/null && break
-    sleep 1; i=$((i+1))
-done
-sleep 1
-for p in $(pgrep -x darlingserver); do
-    case " $before " in *" $p "*) ;; *) probe_server_end "$p" ;; esac
-done
-for g in $(pgrep -f "mldr-real/mldr .*catx-kvc-probe-macho"); do sudo kill -9 "$g" 2>/dev/null; done
+probe_launch "${LOG}" "${WAIT}" "CATX-KVC-PROOF\|PROBE-OK\|PROBE-FAIL\|GUEST-EXIT pid=" \
+    sudo timeout -k 5 "$(probe_outer_limit "$WAIT")" env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
+    "DARLING_TEST_BINARY=catx-kvc-probe-macho" $([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks:private/etc "${BD}/launch-dynamic"
+probe_owned_kill
 probe_server_gate "$LOG" "CATX-KVC-PROOF fail"
 echo "log=$LOG" >&2
 grep -a "^CATX-DETAIL\|^kCAT\|^valueForKey\|^dlopen" "${LOG}" | head -40

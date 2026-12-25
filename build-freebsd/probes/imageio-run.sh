@@ -41,15 +41,13 @@ ld64.lld -arch x86_64 -platform_version macos 10.12 10.12 -syslibroot "$OD" -Z -
 	"$OD/usr/lib/libicucore.A.dylib" "$OD/usr/lib/libSystem.B.dylib" 2>"$W/link.err" \
 	|| { echo "$F1 [build: $(tail -1 "$W/link.err")]"; echo "$F2 [build]"; exit 1; }
 LOG="$BD/imageio-probe.log"
+probe_launch "$LOG" "$WAIT" "IMAGEIO-PROBE-DONE\|GUEST-EXIT pid=" \
+	sudo timeout -k 5 "$(probe_outer_limit "$WAIT")" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
+	$([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks:private/etc "$BD/launch-dynamic"
+probe_owned_kill
 {	echo "PROVENANCE git_head=$(cd "$SRC" 2>/dev/null && git rev-parse HEAD 2>/dev/null || echo unknown) onyx2d_overlay=$(md5 -q "$OD/System/Library/PrivateFrameworks/Onyx2D.framework/Versions/A/Onyx2D" 2>/dev/null || echo unknown)"
 	[ -n "$PNGGOUT" ] && echo "$PNGGOUT" | sed 's/^/PROVENANCE /'
-} > "$LOG"
-PRE=" $(pgrep -x darlingserver | tr '\n' ' ') "
-( sudo timeout -k 5 "$WAIT" env "DARLING_SRC_DIR=$SRC" "DARLING_OVERLAY=$OD" "DARLING_BUILD_DIR=$BD" "DARLING_TEST_BINARY=$T" \
-	$([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) DARLING_STAGING_TREES=usr/lib:System/Library/Frameworks:System/Library/PrivateFrameworks:private/etc "$BD/launch-dynamic" >> "$LOG" 2>&1 & )
-i=0; while [ $i -lt "$WAIT" ]; do grep -qa "IMAGEIO-PROBE-DONE\|GUEST-EXIT pid=" "$LOG" 2>/dev/null && break; grep -qa "IMGREP-BEGIN" "$LOG" 2>/dev/null && [ $i -gt 20 ] && break; sleep 1; i=$((i+1)); done
-sleep 2
-for p in $(pgrep -x darlingserver); do case "$PRE" in *" $p "*) ;; *) probe_server_end "$p";; esac; done
+} >> "$LOG"
 # START_PAK_VERDICT
 if _cr=$(probe_server_crash "$LOG"); then echo "$F1 server crashed: $_cr log=$LOG"; echo "$F2 server crashed"; exit 1; fi
 RP=0

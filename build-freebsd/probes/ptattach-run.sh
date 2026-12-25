@@ -18,21 +18,11 @@ _LOADED_DYLIB_LINE=$(check_loaded_dylib) || { echo "$_LOADED_DYLIB_LINE" >&2; ex
 echo "$_LOADED_DYLIB_LINE"
 # END_LOADED_DYLIB_GUARD
 LOG="${BD}/ptattach-probe.log"
-before=$(pgrep -x darlingserver | tr "\n" " ")
-: > "${LOG}"
+probe_launch "${LOG}" "${WAIT}" "PROBE-OK\|PROBE-FAIL\|GUEST-EXIT pid=" \
+    sudo timeout -k 5 "$(probe_outer_limit "$WAIT")" env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
+    "DARLING_TEST_BINARY=ptattach-probe-macho" $([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) "${BD}/launch-dynamic"
 printf '%s\n' "$_LOADED_DYLIB_LINE" >> "${LOG}"
-( sudo timeout -k 5 $((WAIT+30)) env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" \
-    "DARLING_TEST_BINARY=ptattach-probe-macho" $([ "${STAGE_GATE_KEEP_STAGED:-}" = 1 ] && echo DARLING_KEEP_LOCAL=1 || echo DARLING_SMOKE_REFRESH=1) "${BD}/launch-dynamic" >>"${LOG}" 2>&1 & )
-i=0
-while [ "$i" -lt "$WAIT" ]; do
-    grep -qa "PROBE-OK\|PROBE-FAIL\|GUEST-EXIT pid=" "${LOG}" 2>/dev/null && break
-    sleep 1; i=$((i+1))
-done
-sleep 1
-for p in $(pgrep -x darlingserver); do
-    case " $before " in *" $p "*) ;; *) probe_server_end "$p" ;; esac
-done
-for g in $(pgrep -f "mldr-real/mldr .*ptattach-probe-macho"); do sudo kill -9 "$g" 2>/dev/null; done
+probe_owned_kill
 probe_server_gate "$LOG" "PTATTACH fail"
 echo "log=$LOG" >&2
 L=$(grep -a "^PTATTACH" "$LOG" | head -1)

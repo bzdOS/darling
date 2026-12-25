@@ -101,6 +101,86 @@ ln -s "$T/nowhere" "$T/k/empty/gone.sh"
 case "$(nokill "$T/k/empty")" in FAIL:*) ;; *) bad "a script that cannot be read passes nokill";; esac
 [ "$(nokill "$D")" = "ok:" ] || bad "a script stops processes by name: $(nokill "$D")"
 
+# --- 3. kill loops over pgrep -x / pgrep -f without an own-parent, group or prefix binding
+_NK=NAMEKILL; sed -n "/^# START_$_NK\$/,/^# END_$_NK\$/p" "$0" >"$T/NAMEKILL.sh"
+namekill() { ( NAMEKILL_DIR="$1"; . "$T/NAMEKILL.sh"; echo "$nk:$nkf" ) 2>/dev/null; }
+ref_namekill() { # dir -> "nk:names"
+	nk=ok; nkf=""
+	for f in "$1"/*.sh "$1"/probes/*.sh; do
+		case "$(basename "$f")" in stage-gate.sh | gate-host-side-test.sh) continue ;; esac
+		[ -f "$f" ] || continue
+		v=$(sed 's/#.*//' "$f" | sed -E -n 's/.*for[[:space:]]+([A-Za-z_][A-Za-z0-9_]*)[[:space:]]+in.*/\1/p' | head -1)
+		if [ -n "$v" ] && sed 's/#.*//' "$f" | grep -Eq 'for[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]+in[[:space:]]+\$\(pgrep[[:space:]]+-[xf]' &&
+			! sed 's/#.*//' "$f" | grep -q '\$T/' &&
+			sed 's/#.*//' "$f" | grep -E '(^|[^[:alnum:]_-])(kill|probe_server_end|probe_owned_kill)([^[:alnum:]_-]|$)' | grep -Fq "\"\$$v\""; then
+			nk=FAIL; nkf="$nkf $(basename "$f")"; fi
+	done
+	echo "$nk:$nkf"
+}
+mkdir -p "$T/n/name-bad/probes" "$T/n/name-clean/probes" "$T/n/name-empty"
+cat >"$T/n/name-clean/a.sh" <<'EOF'
+trap 'for p in $(pgrep -f "$T/src/"); do kill -9 "$p" 2>/dev/null; done' EXIT
+EOF
+cat >"$T/n/name-clean/b.sh" <<'EOF'
+for gp in $(pgrep -f "$PB"); do ps -p "$gp"; done
+kill "$own_pid"
+# for p in $(pgrep -x darlingserver); do kill -9 "$p"; done
+EOF
+cp "$T/n/name-clean"/*.sh "$T/n/name-bad/"
+PG_X='pgrep -x darlingserver'
+PG_F='pgrep -f "mldr-real/mldr .*probe-macho"'
+END='probe_server_end'
+printf 'for p in $(%s); do kill -9 "$p"; done\n' "$PG_X" >"$T/n/name-bad/d.sh"
+printf 'before=$(%s | tr "\\n" " ")\nfor p in $(%s); do\n    case " $before " in *" $p "*) ;; *) %s "$p" ;; esac\ndone\n' \
+	"$PG_X" "$PG_X" "$END" >"$T/n/name-bad/e.sh"
+printf 'for g in $(%s); do sudo kill -9 "$g"; done\n' "$PG_F" >"$T/n/name-bad/probes/f.sh"
+printf 'for p in $(%s); do %s "$p"; done\n' "$PG_X" 'probe_owned_kill' >"$T/n/name-bad/g.sh"
+for d in name-bad name-clean; do
+	[ "$(namekill "$T/n/$d")" = "$(ref_namekill "$T/n/$d")" ] || bad "namekill $d: $(namekill "$T/n/$d") != $(ref_namekill "$T/n/$d")"
+done
+[ "$(ref_namekill "$T/n/name-bad")" = "FAIL: d.sh e.sh g.sh f.sh" ] || bad "namekill reference: $(ref_namekill "$T/n/name-bad")"
+ln -s "$T/nowhere" "$T/n/name-empty/gone.sh"
+case "$(namekill "$T/n/name-empty")" in FAIL:*) ;; *) bad "a script that cannot be read passes namekill";; esac
+[ "$(namekill "$D")" = "ok:" ] || bad "a script kills processes from a name-based pgrep loop: $(namekill "$D")"
+
+# START_NAMEKILL
+# Contract: nk=FAIL and nkf = the names of the scripts of the directory and of its probes/
+# that run a kill or call probe_server_end/probe_owned_kill over a loop whose pids come from pgrep -x / pgrep -f
+# without an own-parent (-P), own-group (-g) or own-prefix binding; a script that cannot
+# be read is nk=FAIL too. Comments are ignored; this file and stage-gate.sh are skipped.
+nk=ok; nkf=""
+for _nkk_f in "$NAMEKILL_DIR"/*.sh $(ls "$NAMEKILL_DIR"/probes/*.sh 2>/dev/null); do
+	_nkc=$(basename "$_nkk_f")
+	case "$_nkc" in stage-gate.sh | gate-host-side-test.sh | '*.sh') continue ;; esac
+	_nkl=$(LC_ALL=C awk -v name="$_nkc" '
+		{ sub(/#.*/, "") }
+		/^[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=.*pgrep[[:space:]]+-[xf]/ {
+			v = $0; sub(/[[:space:]]*=.*/, "", v); gsub(/[[:space:]]/, "", v); pv[v] = 1
+		}
+		/for[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]+in[[:space:]]+/ {
+			s = $0; sub(/^.*for[[:space:]]+/, "", s)
+			lv = s; sub(/[[:space:]].*/, "", lv)
+			w = s; sub(/^[^[:space:]]+[[:space:]]+in[[:space:]]+/, "", w)
+			sub(/[[:space:]]*;.*/, "", w); sub(/[[:space:]]*done.*/, "", w)
+			src = (w ~ /pgrep[[:space:]]+-[xf]/) ? w : ""
+			if (src == "") { for (k in pv) if (index(w, "$" k) > 0 || index(w, "${" k "}") > 0) { src = "var:" k; break } }
+			if (src != "") {
+				own = (w ~ /\$\$|\$T\/|\$TMP|\$PREFIX|\$DARLING_PREFIX|\$_pl_prefix|-P[[:space:]]|-g[[:space:]]/) ? 1 : 0
+				killre = "(^|[^[:alnum:]_-])(kill|probe_server_end|probe_owned_kill)([^[:alnum:]_-]|$)"
+				hit = ($0 ~ killre && (index($0, "$" lv) > 0 || index($0, "${" lv "}") > 0))
+				while ((getline ln) > 0) {
+					if (ln ~ /(^|[[:space:];])done([[:space:];]|$)/) break
+					sub(/#.*/, "", ln)
+					if (ln ~ killre && (index(ln, "$" lv) > 0 || index(ln, "${" lv "}") > 0)) hit = 1
+				}
+				if (!own && hit) { print " " name; exit }
+			}
+		}
+		' "$_nkk_f") || { nk=FAIL; nkf="$nkf (unreadable script)"; continue; }
+	[ -z "$_nkl" ] || { nk=FAIL; nkf="$nkf$_nkl"; }
+done
+# END_NAMEKILL
+
 ref_drift() { # dir -> "n:names"
 	sd=0; sdf=""
 	for f in "$1"/build-*.sh; do

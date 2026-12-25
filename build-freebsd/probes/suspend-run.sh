@@ -59,30 +59,22 @@ SWAYPID=$!
 WD=""; i=0
 while [ -z "$WD" ] && [ "$i" -lt 30 ]; do WD=$(ls "$XR" 2>/dev/null | grep -E "^wayland-[0-9]+$" | head -1); [ -n "$WD" ] || { sleep 1; i=$((i+1)); }; done
 if [ -z "$WD" ] || [ ! -S "$XR/$WD" ]; then echo "RUN-INVALID sway-did-not-start"; ps -o pid,ppid,lstart,args -p "$SWAYPID" >&2; kill "$SWAYPID"; exit 4; fi
-before=$(pgrep -x darlingserver | tr "\n" " ")
-: > "${LOG}"
-( sudo timeout -k 5 $((WAIT+60)) env DSERVER_PSYNCH_RING=1 "DSERVER_PSYNCH_RING_SIZE=${PSYNCH_RING_SIZE:-262144}" "DSERVER_PSYNCH_RING_CLASSES=${PSYNCH_RING_CLASSES:-7}" \
+rm -f "${DUMP}"
+probe_launch "${LOG}" "${WAIT}" "^SUSPEND-SUMMARY\|PROBE-FAIL\|GUEST-EXIT pid=" \
+    sudo timeout -k 5 "$(probe_outer_limit "$WAIT")" env DSERVER_PSYNCH_RING=1 "DSERVER_PSYNCH_RING_SIZE=${PSYNCH_RING_SIZE:-262144}" "DSERVER_PSYNCH_RING_CLASSES=${PSYNCH_RING_CLASSES:-7}" \
     "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" "DARLING_BUILD_DIR=${BD}" "DARLING_TEST_BINARY=${BIN}" DARLING_SMOKE_REFRESH=1 \
     XDG_RUNTIME_DIR="$XR" WAYLAND_DISPLAY="$WD" DARLING_GUEST_EXPOSE="$XR" \
     ${SR_SECS:+SR_SECS=$SR_SECS} ${SR_HANG_S:+SR_HANG_S=$SR_HANG_S} ${SR_SUSP_US:+SR_SUSP_US=$SR_SUSP_US} ${SR_GAP_US:+SR_GAP_US=$SR_GAP_US} \
-    "${BD}/launch-dynamic" >>"${LOG}" 2>&1 & )
-i=0
-while [ "$i" -lt "$WAIT" ]; do
-    grep -qa "^SUSPEND-SUMMARY\|PROBE-FAIL\|GUEST-EXIT pid=" "${LOG}" 2>/dev/null && break
-    sleep 1; i=$((i+1))
-done
-sleep 1
-for p in $(pgrep -x darlingserver); do
-    case " $before " in *" $p "*) continue ;; esac
-    sudo sh "${SRC}/build-freebsd/ds-microthreads-dump.sh" "$p" >"${DUMP}.$p" 2>&1
-    if grep -qa "^psynch ring:" "${DUMP}.$p"; then mv "${DUMP}.$p" "${DUMP}"; break; fi
-done
+    "${BD}/launch-dynamic"
+# only the server named by this run's launcher is dumped (never a foreign server)
+DS_PID=$(grep -a -m1 -F '[launch] DSERVER pid=' "${LOG}" 2>/dev/null | sed 's/.*DSERVER pid=\([0-9]*\).*/\1/')
+if [ -n "$DS_PID" ] && ps -p "$DS_PID" >/dev/null 2>&1; then
+    sudo sh "${SRC}/build-freebsd/ds-microthreads-dump.sh" "$DS_PID" >"${DUMP}.$DS_PID" 2>&1
+    if grep -qa "^psynch ring:" "${DUMP}.$DS_PID"; then mv "${DUMP}.$DS_PID" "${DUMP}"; fi
+fi
 SWAYOK=n
 kill -0 "$SWAYPID" 2>/dev/null && [ -S "$XR/$WD" ] && SWAYOK=y
-for p in $(pgrep -x darlingserver); do
-    case " $before " in *" $p "*) ;; *) ps -o pid,ppid,lstart,args -p "$p" >&2; probe_server_end "$p" ;; esac
-done
-for g in $(pgrep -f "mldr-real/mldr .*${BIN}"); do ps -o pid,ppid,lstart,args -p "$g" >&2; sudo kill -9 "$g"; done
+probe_owned_kill
 ps -o pid,ppid,lstart,args -p "$SWAYPID" >&2; kill "$SWAYPID"
 sleep 1; kill -0 "$SWAYPID" 2>/dev/null && kill -9 "$SWAYPID"
 ls -ld "$XR" >&2; rm -rf "$XR"

@@ -1,8 +1,8 @@
 #!/bin/sh
 # run-smoke.sh -- one-shot smoke test runner for the dyld dynamic-launch path.
 #
-# Wraps build/launch-dynamic with the standard environment, kills stale
-# darlingserver instances, uses a timestamped log per run, prints the filtered
+# Wraps build/launch-dynamic with the standard environment, stops only the
+# process tree it launched, uses a timestamped log per run, prints the filtered
 # result, and decodes any crash automatically (decode-crash.py).
 #
 # Usage:
@@ -32,16 +32,14 @@ TEST="${1:-load-wayland-backend-macho}"
 WAIT_SECS="${WAIT_SECS:-14}"
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
 export PATH DARLING_SRC_DIR DARLING_OVERLAY DARLING_BUILD_DIR
-. "$(dirname "$0")/probe-launch.sh" # probe_server_end
+. "$(dirname "$0")/probe-launch.sh" # probe_launch, probe_owned_kill, probe_server_crash
 
 [ -f "${DARLING_BUILD_DIR}/launch-dynamic" ] || { echo "FATAL: ${DARLING_BUILD_DIR}/launch-dynamic missing" >&2; exit 1; }
 [ -f "${SRC}/tests/${TEST}" ] || { echo "FATAL: test binary ${SRC}/tests/${TEST} missing" >&2; exit 1; }
 
 LOG="${DARLING_BUILD_DIR}/smoke-${TEST}.log"
 
-# Only processes this script starts are stopped (by pid); pre-existing servers are left alone.
-DS_BEFORE=$(pgrep -x darlingserver | tr "\n" " ")
-sleep 1
+# probe_launch / probe_owned_kill stop only this run's process tree.
 sudo rm -rf /tmp/darling-dynamic-smoke /tmp/darling-local-overlay
 
 # Env forwarded into the sudo child (guest sees these via mldr).
@@ -69,12 +67,14 @@ if [ -n "${DYLD_DEBUG}" ]; then
     SUDO_ENV="${SUDO_ENV} ${DYLD_DEBUG}"
 fi
 
-: > "${LOG}"
-( sudo ${SUDO_ENV} "${DARLING_BUILD_DIR}/launch-dynamic" >> "${LOG}" 2>&1 & )
-sleep "${WAIT_SECS}"
-for p in $(pgrep -x darlingserver); do
-  case " $DS_BEFORE " in *" $p "*) ;; *) probe_server_end "$p" ;; esac
-done
+probe_launch "$LOG" "${WAIT_SECS}" "GUEST-EXIT pid=" \
+    sudo ${SUDO_ENV} "${DARLING_BUILD_DIR}/launch-dynamic" >/dev/null
+probe_owned_kill
+if _cr=$(probe_server_crash "$LOG"); then
+    echo "$_cr"
+    echo "BUILD-FAIL run-smoke: server crashed, log=${LOG}"
+    exit 1
+fi
 [ -z "${KEEP}" ] || echo "overlay kept at /tmp/darling-local-overlay"
 
 echo "=== ${TEST} ($(basename "${LOG}")) ==="

@@ -41,17 +41,14 @@ echo "LOG=$LOG"
 
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
 export PATH DARLING_SRC_DIR DARLING_OVERLAY DARLING_BUILD_DIR
-. "$(dirname "$0")/probe-launch.sh" # probe_server_end
+. "$(dirname "$0")/probe-launch.sh" # probe_launch, probe_owned_kill
 
 [ -f "$LD" ] || { echo "FATAL: $LD missing" >&2; exit 1; }
 [ -d "$CHROME_APP" ] || { echo "FATAL: $CHROME_APP missing" >&2; exit 1; }
 [ -f "$CHROME_APP/Contents/MacOS/Google Chrome for Testing" ] || {
   echo "FATAL: Chrome launcher binary missing" >&2; exit 1; }
 
-# Only processes this script starts are stopped (by pid); pre-existing servers are left alone.
-DS_BEFORE=$(pgrep -x darlingserver | tr "\n" " ")
-sleep 1
-
+# probe_launch / probe_owned_kill stop only this run's process tree.
 # Source tree layout launch-dynamic expects: $DARLING_SRC_DIR/tests/<binary>.
 TMP_SRC="$(mktemp -d /tmp/darling-chrome-src.XXXXXX)"
 sudo mkdir -p "$TMP_SRC/tests"
@@ -68,9 +65,8 @@ GUEST_XDG="${XDG_RUNTIME_DIR#/tmp/darling-local-overlay}"
 # NOTE: every env value is passed as ONE quoted word — CHROME_APP contains
 # spaces ("Google Chrome for Testing.app"), so a flat ${SUDO_ENV} expansion
 # would word-split it.
-echo "Running: $LD (DARLING_TEST_BINARY=$TEST_BIN, CHROME_APP=$CHROME_APP)" | tee -a "$LOG"
-: > "$LOG"
-( sudo env \
+echo "Running: $LD (DARLING_TEST_BINARY=$TEST_BIN, CHROME_APP=$CHROME_APP)"
+probe_launch "$LOG" "$WAIT_SECS" "GUEST-EXIT pid=\|PROBE DONE\|visible=" sudo env \
     "DARLING_SRC_DIR=$TMP_SRC" \
     "DARLING_OVERLAY=$OD" \
     "DARLING_BUILD_DIR=$BD" \
@@ -86,24 +82,12 @@ echo "Running: $LD (DARLING_TEST_BINARY=$TEST_BIN, CHROME_APP=$CHROME_APP)" | te
 	${DYLD_PRINT_TO_FILE:+"DYLD_PRINT_TO_FILE=$DYLD_PRINT_TO_FILE"} \
     ${DARLING_PROBE_PATH:+"DARLING_PROBE_PATH=$DARLING_PROBE_PATH"} \
     ${DARLING_SMOKE_REFRESH:+"DARLING_SMOKE_REFRESH=$DARLING_SMOKE_REFRESH"} \
-    "$LD" >>"$LOG" 2>&1 & )
+    "$LD"
+probe_rc=$?
+probe_owned_kill
+_crash=$(probe_server_crash "$LOG")
 
-# Wait with EARLY EXIT: poll the log for terminal markers instead of sleeping
-# the full WAIT_SECS (a fast crash should not cost a minute).
-i=0
-while [ "$i" -lt "$WAIT_SECS" ]; do
-  if grep -qE "GUEST-EXIT pid=|PROBE DONE|visible=" "$LOG" 2>/dev/null; then
-    break
-  fi
-  sleep 1
-  i=$((i+1))
-done
-sleep 1   # let trailing output flush
-for p in $(pgrep -x darlingserver); do
-  case " $DS_BEFORE " in *" $p "*) ;; *) probe_server_end "$p" ;; esac
-done
-
-echo "=== chrome launch result ($(basename "$LOG"), waited ${i}s) ==="
+echo "=== chrome launch result ($(basename "$LOG"), probe-rc=$probe_rc${_crash:+ server-crash=$_crash}) ==="
 # Quiet summary: drop per-image dyld noise; show lifecycle + errors only.
 LINES_ALL=$(wc -l < "$LOG")
 IMAGES=$(grep -c "dyld: loaded:" "$LOG")
