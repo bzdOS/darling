@@ -1083,6 +1083,10 @@ Libinfo libinfo-resolver-per-call-state.patch
 libresolv libresolv-tcp-reply-time-limit.patch
 # no-sigpipe.patch: SO_NOSIGPIPE, F_SETNOSIGPIPE and F_GETNOSIGPIPE reach the host socket
 xnu no-sigpipe.patch
+# corefoundation-number-compare.patch: a CF number equals the same number of another class from either side. Checked by constant-literals-probe.
+corefoundation corefoundation-number-compare.patch
+# foundation-number-compare.patch: an NSNumber equals the same number of another class from either side. Checked by constant-literals-probe.
+foundation foundation-number-compare.patch
 # darlingserver-user-dirs.patch: the server reads user-dirs.dirs instead of running xdg-user-dir
 darlingserver darlingserver-user-dirs.patch
 # udp-options.patch: UDP options and cmsg types for QUIC

@@ -255,6 +255,32 @@ static void numbers(void)
 	check("number-boolean", CFNumberCompare(&rom.one, &rom.negative, 0) == 1 &&
 		YES_OF(&rom.one, "isEqual:", kCFBooleanTrue) && YES_OF(kCFBooleanTrue, "isEqual:", &rom.one));
 }
+/* cross-compare between a plain CF number and a constant literal number: the reverse path must mirror the direct one */
+static void cross_numbers(void)
+{
+	int one = 1, two = 2;
+	Ref plain_one = CFNumberCreate(0, SINT32, &one);
+	Ref plain_two = CFNumberCreate(0, SINT32, &two);
+	double d = 1.0;
+	Ref plain_double = CFNumberCreate(0, FLOAT64, &d);
+
+	check("cross-equal", CFEqual(plain_one, &rom.one) && CFEqual(&rom.one, plain_one) &&
+		YES_OF(plain_one, "isEqual:", &rom.one) && YES_OF(&rom.one, "isEqual:", plain_one));
+	check("cross-compare", CFNumberCompare(plain_one, &rom.one, 0) == 0 && CFNumberCompare(&rom.one, plain_one, 0) == 0 &&
+		SEND1(long, plain_one, "compare:", &rom.one) == 0 && SEND1(long, &rom.one, "compare:", plain_one) == 0);
+	check("cross-order", CFNumberCompare(plain_one, plain_two, 0) == -1 && CFNumberCompare(plain_two, plain_one, 0) == 1 &&
+		CFNumberCompare(plain_one, &rom.one, 0) == 0);
+	check("cross-int-float", CFEqual(plain_one, plain_double) && CFEqual(plain_double, plain_one) &&
+		CFNumberCompare(plain_one, plain_double, 0) == 0);
+	const void *keys[1] = { plain_one }, *vals[1] = { STR("v") };
+	Ref dict = CFDictionaryCreate(0, keys, vals, 1, kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks);
+	check("cross-dict-key", CFDictionaryGetValue(dict, &rom.one) == STR("v") && CFDictionaryContainsKey(dict, &rom.one));
+	CFRelease(plain_one);
+	CFRelease(plain_two);
+	CFRelease(plain_double);
+	CFRelease(dict);
+}
+
 /* END_NUMBER_CASES */
 
 /* START_KEY_CASES */
@@ -569,6 +595,7 @@ int main(void)
 	check("records-read-only", mprotect(&rom, sizeof rom, PROT_READ) == 0);
 	stand_ins();
 	numbers();
+	cross_numbers();
 	number_keys();
 	number_key_set();
 	arrays();

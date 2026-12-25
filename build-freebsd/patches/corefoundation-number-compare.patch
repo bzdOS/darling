@@ -1,0 +1,22 @@
+--- a/NSNumber.m
++++ b/NSNumber.m
+@@ -51,7 +51,9 @@
+         case kCFCompareGreaterThan:
+             return NSOrderedAscending;
+         case kCFCompareEqualTo:
+-            return NSOrderedDescending;
++            return NSOrderedSame;
++        default:
++            return NSOrderedSame;
+     }
+ }
+ 
+@@ -398,6 +400,8 @@
+             case kCFCompareGreaterThan:
+                 return NSOrderedAscending;
+             case kCFCompareEqualTo:
++                return NSOrderedSame;
++            default:
+                 return NSOrderedSame;
+         }
+     }

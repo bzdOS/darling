@@ -1,0 +1,13 @@
+--- a/src/NSNumber.m
++++ b/src/NSNumber.m
+@@ -638,7 +638,9 @@
+         case kCFCompareGreaterThan:
+             return NSOrderedAscending;
+         case kCFCompareEqualTo:
+-            return NSOrderedDescending;
++            return NSOrderedSame;
++        default:
++            return NSOrderedSame;
+     }
+ }
+ 
