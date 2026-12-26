@@ -1,0 +1,433 @@
+diff --git a/AppKit/NSAttributedString.m b/AppKit/NSAttributedString.m
+--- a/AppKit/NSAttributedString.m
++++ b/AppKit/NSAttributedString.m
+@@ -456,7 +456,31 @@ NSUInteger NSUnderlineByWordMask = 0x8000;
+ - (NSData *) RTFDFromRange: (NSRange) range
+         documentAttributes: (NSDictionary *) attributes
+ {
++    // START_NSATTRIBUTEDSTRING_RTFD_WRITER
++    // An RTFD document is a file wrapper whose rich-text stream references
++    // attachment data. This port has no RTFD wrapper serializer, so a range
++    // that carries attachments is refused instead of silently written as plain
++    // RTF; without attachments the RTFD stream comes from this separate path.
++    NSUInteger location = range.location;
++    NSUInteger limit = NSMaxRange(range);
++
++    while (location < limit) {
++        NSRange effectiveRange;
++        NSDictionary *attrs = [self attributesAtIndex: location
++                                       effectiveRange: &effectiveRange];
++
++        if ([attrs objectForKey: NSAttachmentAttributeName] != nil)
++            return nil;
++
++        NSUInteger next = NSMaxRange(effectiveRange);
++
++        if (next <= location)
++            next = location + 1;
++        location = next;
++    }
++
+     return [NSRichTextWriter dataWithAttributedString: self range: range];
++    // END_NSATTRIBUTEDSTRING_RTFD_WRITER
+ }
+ 
+ - (NSData *) RTFFromRange: (NSRange) range
+@@ -469,8 +493,52 @@ NSUInteger NSUnderlineByWordMask = 0x8000;
+         documentAttributes: (NSDictionary *) attributes
+                      error: (NSError **) error
+ {
+-    NSUnimplementedMethod();
+-    return 0;
++    // START_NSATTRIBUTEDSTRING_DATA_FROM_RANGE
++    // Dispatch on the requested document type. RTF and RTFD have separate
++    // writers; a missing type keeps the historical RTF default, while any
++    // other type is unsupported: return nil and report the failure instead of
++    // silently substituting RTF.
++    NSString *docType =
++            [attributes objectForKey: NSDocumentTypeDocumentAttribute];
++
++    if (docType == nil)
++        docType = NSRTFTextDocumentType;
++
++    if ([docType isEqualToString: NSRTFTextDocumentType])
++        return [self RTFFromRange: range documentAttributes: attributes];
++
++    if ([docType isEqualToString: NSRTFDTextDocumentType]) {
++        NSData *data = [self RTFDFromRange: range documentAttributes: attributes];
++
++        if (data == nil && error != NULL) {
++            NSString *description =
++                    [NSString stringWithFormat: @"Cannot write %@ document",
++                                              docType];
++            *error = [NSError errorWithDomain: NSCocoaErrorDomain
++                                         code: NSFeatureUnsupportedError
++                                     userInfo: [NSDictionary
++                                                       dictionaryWithObject:
++                                                               description
++                                                                     forKey:
++                                                               NSLocalizedDescriptionKey]];
++        }
++        return data;
++    }
++
++    if (error != NULL) {
++        NSString *description =
++                [NSString stringWithFormat: @"Unsupported document type %@",
++                                          docType];
++        *error = [NSError errorWithDomain: NSCocoaErrorDomain
++                                     code: NSFeatureUnsupportedError
++                                 userInfo: [NSDictionary
++                                                   dictionaryWithObject:
++                                                           description
++                                                                 forKey:
++                                                           NSLocalizedDescriptionKey]];
++    }
++    return nil;
++    // END_NSATTRIBUTEDSTRING_DATA_FROM_RANGE
+ }
+ 
+ - (NSData *) docFormatFromRange: (NSRange) range
+
+diff --git a/AppKit/NSBox.m b/AppKit/NSBox.m
+--- a/AppKit/NSBox.m
++++ b/AppKit/NSBox.m
+@@ -308,7 +308,14 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ }
+ 
+ - (void) sizeToFit {
+-    NSUnimplementedMethod();
++    // START_NSBOX_SIZETOFIT
++    // Documented fallback, not a fitting-size implementation: the content view
++    // is created to fill the whole box with an autoresizing mask and there is
++    // no fitting-size engine in this port, so reading its frame to shrink-wrap
++    // would see the already-filled box and grow the box on every call. The
++    // frame is left as set; the trap only logged. A real shrink-wrap needs the
++    // title/border insets and a content fitting size.
++    // END_NSBOX_SIZETOFIT
+ }
+ 
+ - (void) drawRect: (NSRect) rect {
+
+diff --git a/AppKit/NSBrowser.m b/AppKit/NSBrowser.m
+--- a/AppKit/NSBrowser.m
++++ b/AppKit/NSBrowser.m
+@@ -518,7 +518,97 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ }
+ 
+ - (void) setPath: (NSString *) path {
+-    NSUnimplementedMethod();
++    // START_NSBROWSER_SET_PATH
++    // A path is "/column0/column1/...". A leading separator makes it absolute
++    // and starts at column zero; otherwise it extends the current path from
++    // the next column. Components may escape '/' and '\\' with a backslash.
++    // A nil or empty path resets the browser to column zero.
++    if ([_scrollViews count] == 0)
++        [self tile];
++
++    if (path == nil || [path length] == 0) {
++        [self loadColumnZero];
++        _selectedColumn = -1;
++        return;
++    }
++
++    NSMutableArray *titles = [NSMutableArray array];
++    NSMutableString *component = [NSMutableString string];
++    NSUInteger i, length = [path length];
++
++    for (i = 0; i < length; i++) {
++        unichar c = [path characterAtIndex: i];
++
++        if (c == '\\' && i + 1 < length) {
++            [component appendString: [path substringWithRange: NSMakeRange(i + 1, 1)]];
++            i++;
++        } else if (c == '/') {
++            if ([component length] > 0) {
++                [titles addObject: [[component copy] autorelease]];
++                [component setString: @""];
++            }
++        } else {
++            [component appendString: [path substringWithRange: NSMakeRange(i, 1)]];
++        }
++    }
++    if ([component length] > 0)
++        [titles addObject: [[component copy] autorelease]];
++
++    NSInteger column = 0;
++
++    if ([path characterAtIndex: 0] == '/') {
++        [self loadColumnZero];
++        _selectedColumn = -1;
++    } else {
++        column = [self selectedColumn] + 1;
++        if (column < 0)
++            column = 0;
++        if (column >= [_matrices count])
++            [self reloadColumn: column];
++    }
++
++    for (NSString *title in titles) {
++        if (column >= [_matrices count])
++            break;
++
++        NSMatrix *matrix = [self matrixInColumn: column];
++        NSInteger rows = [matrix numberOfRows];
++        NSInteger found = -1;
++
++        for (NSInteger row = 0; row < rows; row++) {
++            id cell = [matrix cellAtRow: row column: 0];
++            NSString *stringTitle = [cell stringValue];
++            NSAttributedString *attributed = nil;
++            NSString *attributedTitle = nil;
++
++            if ([cell respondsToSelector: @selector(attributedStringValue)])
++                attributed = [cell attributedStringValue];
++            if (attributed != nil)
++                attributedTitle = [attributed string];
++
++            if ((stringTitle != nil &&
++                 [stringTitle isEqualToString: title]) ||
++                (attributedTitle != nil &&
++                 [attributedTitle isEqualToString: title])) {
++                found = row;
++                break;
++            }
++        }
++
++        if (found < 0 && rows > 0) {
++            NSString *columnTitle = [self titleOfColumn: column];
++
++            if (columnTitle != nil && [columnTitle isEqualToString: title])
++                found = 0;
++        }
++
++        if (found < 0)
++            break;
++
++        [self selectRow: found inColumn: column];
++        column++;
++    }
++    // END_NSBROWSER_SET_PATH
+ }
+ 
+ - (BOOL) sendAction {
+
+diff --git a/AppKit/NSBrowserCell.m b/AppKit/NSBrowserCell.m
+--- a/AppKit/NSBrowserCell.m
++++ b/AppKit/NSBrowserCell.m
+@@ -74,7 +74,12 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ }
+ 
+ - (void) setImage: (NSImage *) value {
+-    NSUnimplementedMethod();
++    // START_NSBROWSERCELL_SET_IMAGE
++    // The main image is owned by NSCell, which has the matching getter, ivar and
++    // retain/release. The NSBrowserCell image getter is commented out and falls
++    // through to NSCell, so forward the setter to super instead of trapping.
++    [super setImage: value];
++    // END_NSBROWSERCELL_SET_IMAGE
+ }
+ 
+ - (void) setAlternateImage: (NSImage *) value {
+
+diff --git a/AppKit/NSEPSImageRep.m b/AppKit/NSEPSImageRep.m
+--- a/AppKit/NSEPSImageRep.m
++++ b/AppKit/NSEPSImageRep.m
+@@ -20,6 +20,75 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <AppKit/NSRaise.h>
+ #import <Foundation/NSArray.h>
+ #import <Foundation/NSData.h>
++#include <string.h>
++
++static const unsigned char *_EPSNextMarker(const unsigned char *bytes,
++                                           const unsigned char *end,
++                                           const char *marker)
++{
++    size_t markerLength = strlen(marker);
++    const unsigned char *line = bytes;
++
++    while (line < end) {
++        const unsigned char *lineEnd = line;
++
++        while (lineEnd < end && *lineEnd != '\n' && *lineEnd != '\r')
++            lineEnd++;
++
++        if ((size_t)(lineEnd - line) >= markerLength &&
++            memcmp(line, marker, markerLength) == 0)
++            return line + markerLength;
++
++        line = lineEnd;
++        if (line < end && *line == '\r')
++            line++;
++        if (line < end && *line == '\n')
++            line++;
++    }
++    return NULL;
++}
++
++static BOOL _EPSParseNumber(const unsigned char **cursor,
++                            const unsigned char *end, double *value)
++{
++    const unsigned char *p = *cursor;
++    BOOL negative = NO, any = NO, fractional = NO;
++    double result = 0.0, scale = 1.0;
++
++    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r'))
++        p++;
++
++    if (p < end && (*p == '+' || *p == '-')) {
++        negative = (*p == '-');
++        p++;
++    }
++
++    while (p < end) {
++        if (*p >= '0' && *p <= '9') {
++            any = YES;
++            if (fractional) {
++                scale /= 10.0;
++                result += (*p - '0') * scale;
++            } else {
++                result = result * 10.0 + (*p - '0');
++            }
++            p++;
++        } else if (*p == '.' && !fractional) {
++            any = YES;
++            fractional = YES;
++            p++;
++        } else {
++            break;
++        }
++    }
++
++    if (!any)
++        return NO;
++
++    *value = negative ? -result : result;
++    *cursor = p;
++    return YES;
++}
+ 
+ @implementation NSEPSImageRep
+ 
+@@ -51,7 +120,61 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ }
+ 
+ - (NSRect) boundingBox {
+-    NSUnimplementedMethod();
++    // START_NSEPSIMAGEREP_BOUNDINGBOX
++    // The EPS DSC header carries the box as "%%BoundingBox: llx lly urx ury".
++    // Read the comment straight from the retained bytes instead of decoding
++    // the whole payload into a new string on every call. A header value of
++    // "(atend)" leaves the box in the trailer after "%%Trailer".
++    if (_data == nil || [_data length] == 0)
++        return NSMakeRect(0, 0, 0, 0);
++
++    const unsigned char *bytes = [_data bytes];
++    const unsigned char *end = bytes + [_data length];
++    const unsigned char *trailer =
++            _EPSNextMarker(bytes, end, "%%Trailer");
++    const unsigned char *box = _EPSNextMarker(bytes, end, "%%BoundingBox:");
++    double llx, lly, urx, ury;
++    BOOL haveBox = NO;
++
++    if (bytes != NULL && box != NULL) {
++        const unsigned char *cursor = box;
++
++        while (cursor < end && (*cursor == ' ' || *cursor == '\t'))
++            cursor++;
++
++        if ((size_t)(end - cursor) >= 7 &&
++            memcmp(cursor, "(atend)", 7) == 0) {
++            box = trailer != NULL
++                          ? _EPSNextMarker(trailer, end, "%%BoundingBox:")
++                          : NULL;
++            cursor = box;
++        }
++
++        if (cursor != NULL && cursor < end &&
++            _EPSParseNumber(&cursor, end, &llx) &&
++            _EPSParseNumber(&cursor, end, &lly) &&
++            _EPSParseNumber(&cursor, end, &urx) &&
++            _EPSParseNumber(&cursor, end, &ury))
++            haveBox = YES;
++    }
++
++    if (!haveBox && trailer != NULL) {
++        const unsigned char *trailerBox =
++                _EPSNextMarker(trailer, end, "%%BoundingBox:");
++        const unsigned char *cursor = trailerBox;
++
++        if (cursor != NULL &&
++            _EPSParseNumber(&cursor, end, &llx) &&
++            _EPSParseNumber(&cursor, end, &lly) &&
++            _EPSParseNumber(&cursor, end, &urx) &&
++            _EPSParseNumber(&cursor, end, &ury))
++            haveBox = YES;
++    }
++
++    if (haveBox)
++        return NSMakeRect(llx, lly, urx - llx, ury - lly);
++    // END_NSEPSIMAGEREP_BOUNDINGBOX
++
+     return NSMakeRect(0, 0, 0, 0);
+ }
+ 
+
+diff --git a/AppKit/NSFontManager.m b/AppKit/NSFontManager.m
+--- a/AppKit/NSFontManager.m
++++ b/AppKit/NSFontManager.m
+@@ -319,8 +319,12 @@ static Class _fontPanelFactory;
+ }
+ 
+ - (BOOL) isEnabled {
+-    NSUnimplementedMethod();
+-    return 0;
++    // START_NSFONTMANAGER_ENABLED
++    // The font manager keeps no disabled state in this tree; there is no setter
++    // or ivar for it, and AppKit enables the font panel and font-change actions
++    // by default.
++    return YES;
++    // END_NSFONTMANAGER_ENABLED
+ }
+ 
+ - (BOOL) isMultiple {
+
+diff --git a/AppKit/NSImage.m b/AppKit/NSImage.m
+--- a/AppKit/NSImage.m
++++ b/AppKit/NSImage.m
+@@ -741,8 +741,11 @@ NSImageName const NSImageNameTouchBarVolumeUpTemplate =
+ }
+ 
+ - (BOOL) isValid {
+-    NSUnimplementedMethod();
+-    return 0;
++    // START_NSIMAGE_ISVALID
++    // A decoded image keeps the representations it was created with; with no
++    // representation there is nothing to draw and the image is invalid.
++    return [_representations count] > 0;
++    // END_NSIMAGE_ISVALID
+ }
+ 
+ - (NSArray *) representations {
+
+diff --git a/AppKit/NSLayoutConstraint.m b/AppKit/NSLayoutConstraint.m
+--- a/AppKit/NSLayoutConstraint.m
++++ b/AppKit/NSLayoutConstraint.m
+@@ -204,7 +204,16 @@ static char constraintsKey;
+     if (_firstView == nil || [_firstView superview] != _secondView ||
+         _firstAttribute != _secondAttribute ||
+         _firstAttribute < NSLayoutAttributeWidth || _firstAttribute > NSLayoutAttributeCenterY) {
+-        NSUnimplementedMethod();
++        // START_NSLAYOUTCONSTRAINT_UNSUPPORTED
++        // The no-solver engine handles only width, height and center
++        // constraints of a view to its superview. Any other relation is
++        // reported and stays inactive, as the class contract states, instead
++        // of using the unimplemented-method trap.
++        NSLog(@"_NSViewConstraint: unsupported relation (first %@ second %@, "
++              @"attributes %ld/%ld); constraint stays inactive",
++              _firstView, _secondView, (long) _firstAttribute,
++              (long) _secondAttribute);
++        // END_NSLAYOUTCONSTRAINT_UNSUPPORTED
+         return;
+     }
+ 

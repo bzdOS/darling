@@ -1318,6 +1318,8 @@ xnu xnu-emulation-kqueue-stat-weak.patch
 # and NSDraggingDestination.draggingEnded: is sent once at the end of every incoming drag. Checked by wayland-drag-probe.
 cocotron cocotron-drag-picture.patch
 cocotron cocotron-spellchecker-panels-2.patch
+# misc-stubs-1.patch: eight remaining AppKit misc stubs; getPixel already replaced at runtime by AppKitExtras
+cocotron misc-stubs-1.patch
 cocotron cocotron-onyx2d-clip-path-3.patch
 # fstat on a kqueue matches XNU kqueue_stat exactly
 libkqueue libkqueue-kqueue-stat-exact.patch
