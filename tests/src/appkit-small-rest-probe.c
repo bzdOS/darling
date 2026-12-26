@@ -345,7 +345,7 @@ int main(void)
 	void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOW | RTLD_GLOBAL);
 	void *foundation = dlopen(FW "Foundation.framework/Versions/C/Foundation", RTLD_NOW | RTLD_GLOBAL);
 	void *appkit = dlopen(FW "AppKit.framework/Versions/C/AppKit", RTLD_NOW | RTLD_GLOBAL);
-	void *cg = dlopen(FW "CoreGraphics.framework/Versions/C/CoreGraphics", RTLD_NOW | RTLD_GLOBAL);
+	void *cg = dlopen(FW "CoreGraphics.framework/Versions/A/CoreGraphics", RTLD_NOW | RTLD_GLOBAL);
 	id view_class, image_class, window_class;
 	void *pool;
 
