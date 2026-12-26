@@ -510,6 +510,11 @@ if [ "${STAGE_GATE_WINDOW_GATE_RUN:-0}" = 1 ]; then
 	wgv=$(DARLING_SRC_DIR="$SRCD" sh "$HERE/window-draw-probe.sh" --gate 2>&1 | grep -a "^WINDOW-GATE-VERDICT"); echo "$wgv"
 	echo "$wgv" | grep -q "^WINDOW-GATE-VERDICT pass " || { echo "STAGECHK FAIL window-gate=FAIL"; stage_fail; }
 fi
+# AUDIO-OUT: the null output device reaches a host fake sndiod (AUDIO-OUT-PROBE-VERDICT); audio-out-probe.sh raises
+# the fake itself in its own work directory, stops it by pid, and guest-probe.sh runs audio-out-probe alone.
+# STAGE_GATE_AUDIOOUT_RUN=0 turns it off.
+if [ "${STAGE_GATE_AUDIOOUT_RUN:-1}" = 1 ]; then gate_probe AUDIO-OUT-PROBE audio-out-probe.sh
+elif [ "${STAGE_GATE_RUN_ALL:-0}" = 1 ]; then echo "AUDIO-OUT-PROBE-VERDICT skipped (RUN=0)"; fi
 # LAYER-DRAW: layer output as a browser's software path uses it, in an own headless sway (LAYER-DRAW-VERDICT, about
 # 20 s): the pixels of the drawn layer tree and, inside the guest, the CA names taken from QuartzCoreExtras, layer
 # context detaching, transaction groups and the IOSurface use count.
