@@ -1309,9 +1309,12 @@ cocotron cocotron-appkit-sheet-selection.patch
 cocotron cocotron-quartzcore-corner-radius.patch
 # cocotron-onyx2d-clip-mask.patch: CGContextClipToMask applies its mask in the builtin rasterizer
 cocotron cocotron-onyx2d-clip-mask.patch
+# cocotron-onyx2d-clip-path.patch: non-rectangular clip paths add antialiased coverage to the clip mask; checked by clip-path-probe.
+cocotron cocotron-onyx2d-clip-path.patch
 # kqueue_stat_info follows the same weak interposition as kqueue_impl
 xnu xnu-emulation-kqueue-stat-weak.patch
 cocotron cocotron-spellchecker-panels-2.patch
+cocotron cocotron-onyx2d-clip-path-3.patch
 # fstat on a kqueue matches XNU kqueue_stat exactly
 libkqueue libkqueue-kqueue-stat-exact.patch
 # kqueue stat follows XNU's ABI branches and fstatat rules

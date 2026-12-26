@@ -1,0 +1,803 @@
+diff --git a/Onyx2D/O2Context.m b/Onyx2D/O2Context.m
+index 33d1742..982eb2d 100644
+--- a/Onyx2D/O2Context.m
++++ b/Onyx2D/O2Context.m
+@@ -640,16 +640,17 @@ void O2ContextClip(O2ContextRef self) {
+     if (self == nil)
+         return;
+ 
+-    if (O2PathIsEmpty(self->_path))
+-        return;
+-
+     O2GState *gState = O2ContextCurrentGState(self);
+ 
+     O2PathApplyTransform(self->_path,
+                          O2AffineTransformInvert(gState->_userSpaceTransform));
+     O2PathApplyTransform(self->_path, gState->_deviceSpaceTransform);
+ 
++    /* START_CLIP_EMPTY_PATH */
++    // An empty path still adds its clip phase: it intersects the clip with nothing
++    // until RestoreGState brings back an earlier state.
+     O2GStateAddClipToPath(gState, self->_path);
++    /* END_CLIP_EMPTY_PATH */
+ 
+     O2PathReset(self->_path);
+ 
+@@ -660,16 +661,17 @@ void O2ContextEOClip(O2ContextRef self) {
+     if (self == nil)
+         return;
+ 
+-    if (O2PathIsEmpty(self->_path))
+-        return;
+-
+     O2GState *gState = O2ContextCurrentGState(self);
+ 
+     O2PathApplyTransform(self->_path,
+                          O2AffineTransformInvert(gState->_userSpaceTransform));
+     O2PathApplyTransform(self->_path, gState->_deviceSpaceTransform);
+ 
++    /* START_CLIP_EMPTY_PATH_EO */
++    // An empty path still adds its even-odd clip phase: it intersects the clip with
++    // nothing until RestoreGState brings back an earlier state.
+     O2GStateAddEvenOddClipToPath(gState, self->_path);
++    /* END_CLIP_EMPTY_PATH_EO */
+ 
+     O2PathReset(self->_path);
+ 
+diff --git a/Onyx2D/O2Context_builtin.m b/Onyx2D/O2Context_builtin.m
+index a8d65e9..b6245c7 100644
+--- a/Onyx2D/O2Context_builtin.m
++++ b/Onyx2D/O2Context_builtin.m
+@@ -231,8 +231,17 @@ static DevicePixels devicePixels(O2Rect rect, O2AffineTransform toDevice) {
+         [self->_clipMask release];
+         self->_clipMask = nil;
+         self->_clipMaskActive = NO;
++        self->_clipMaskMinX = self->_clipMaskMinY = 0;
++        self->_clipMaskMaxX = self->_clipMaskMaxY = 0;
+     }
+     /* END_CLIP_MASK_SPAN_ALLOCATION */
++    /* START_CLIP_STATE_INVALIDATE */
++    // A changed surface size invalidates the applied clip viewport and mask, so the
++    // next clipToState rebuilds from the saved state instead of appending to it.
++    [_clipAppliedState release];
++    _clipAppliedState = nil;
++    _clipAppliedCount = 0;
++    /* END_CLIP_STATE_INVALIDATE */
+ }
+ 
+ - initWithSurface: (O2Surface *) surface flipped: (BOOL) flipped {
+@@ -271,6 +280,8 @@ static DevicePixels devicePixels(O2Rect rect, O2AffineTransform toDevice) {
+ - (void) dealloc {
+     [_clipContext release];
+     [_clipMask release];
++    [_clipAppliedState release];
++    free(_clipPathCoverage);
+     free(_layerMaskPhaseStack);
+     free(_spanDst8);
+     free(_spanSrc8);
+@@ -332,19 +343,23 @@ static DevicePixels devicePixels(O2Rect rect, O2AffineTransform toDevice) {
+ /* START_CLIP_MASK_LAYER_DEFER */
+ // A transparency layer is a group: masks already in the state when it begins
+ // apply only when the layer is composited back, not while its content is drawn.
+-// The count of clip phases at each begin is kept parallel to the layer stack,
+-// including a failed layer whose NSNull entry still pairs begin and end.
+-ONYX2D_STATIC void O2PushLayerMaskPhaseCount(O2Context_builtin *self,
++// The count of clip phases at each begin is kept parallel to the real layers on
++// the stack; a failed begin has no entry and end does not pop one for it.
++ONYX2D_STATIC BOOL O2PushLayerMaskPhaseCount(O2Context_builtin *self,
+                                              size_t count) {
+     if (self->_layerMaskPhaseCount == self->_layerMaskPhaseCapacity) {
+         size_t capacity = self->_layerMaskPhaseCapacity
+                                   ? self->_layerMaskPhaseCapacity * 2
+                                   : 8;
+-        self->_layerMaskPhaseStack =
++        size_t *grown =
+                 realloc(self->_layerMaskPhaseStack, capacity * sizeof(size_t));
++        if (grown == NULL)
++            return NO;
++        self->_layerMaskPhaseStack = grown;
+         self->_layerMaskPhaseCapacity = capacity;
+     }
+     self->_layerMaskPhaseStack[self->_layerMaskPhaseCount++] = count;
++    return YES;
+ }
+ /* END_CLIP_MASK_LAYER_DEFER */
+ 
+@@ -353,6 +368,13 @@ ONYX2D_STATIC void O2PushLayerMaskPhaseCount(O2Context_builtin *self,
+     size_t maskPhases = [[O2GStateClipState(gState) clipPhases] count];
+     O2LayerRef layer = O2LayerCreateWithContext(self, [self size], unused);
+ 
++    if (layer != nil && !O2PushLayerMaskPhaseCount(self, maskPhases)) {
++        // Without the deferral entry the layer cannot composite with its begin's
++        // clip count; fail it like a refused creation so begin and end still pair.
++        O2LayerRelease(layer);
++        layer = nil;
++    }
++
+     /* START_LAYER_BEGIN_STACK_ENTRY */
+     // Every begin owns exactly one stack entry: the retained layer on success, or
+     // NSNull when creation failed. The sentinel keeps stack depth paired with
+@@ -364,7 +386,6 @@ ONYX2D_STATIC void O2PushLayerMaskPhaseCount(O2Context_builtin *self,
+         O2LayerRelease(layer);
+     /* END_LAYER_BEGIN_STACK_ENTRY */
+     O2ContextSaveGState(self);
+-    O2PushLayerMaskPhaseCount(self, maskPhases);
+     [self clipToState: O2GStateClipState(O2ContextCurrentGState(self))];
+ 
+     /**
+@@ -380,6 +401,87 @@ ONYX2D_STATIC void O2PushLayerMaskPhaseCount(O2Context_builtin *self,
+     O2GStateSetAlpha(O2ContextCurrentGState(self), 1.);
+ }
+ 
++/* START_CLIP_LAYER_SHADOW_SOURCE */
++// Contract: a transparency layer shadow is cast by the layer content after the
++// clip in effect at its composite. Return a copy of the layer surface with the
++// current viewport and composed clip mask applied to its premultiplied pixels, or
++// NULL when no clip is active so the blur reads the layer surface directly.
++ONYX2D_STATIC O2Surface *O2ClipLayerShadowSource(O2Context_builtin *self,
++                                                 O2Surface *layerSurface) {
++    size_t width = O2ImageGetWidth(layerSurface);
++    size_t height = O2ImageGetHeight(layerSurface);
++    BOOL viewportClipped = (self->_vpx != 0 || self->_vpy != 0 ||
++                            self->_vpwidth != (int) width ||
++                            self->_vpheight != (int) height);
++    if (!viewportClipped && !self->_clipMaskActive)
++        return NULL;
++
++    O2Surface *masked = [[O2Surface alloc]
++               initWithBytes: NULL
++                       width: width
++                      height: height
++            bitsPerComponent: O2ImageGetBitsPerComponent(layerSurface)
++                 bytesPerRow: 0
++                  colorSpace: O2ImageGetColorSpace(layerSurface)
++                  bitmapInfo: O2ImageGetBitmapInfo(layerSurface)];
++    if (masked == nil)
++        return NULL;
++
++    const uint8_t *source =
++            (const uint8_t *) O2SurfaceGetPixelBytes(layerSurface);
++    uint8_t *target = (uint8_t *) O2SurfaceGetPixelBytes(masked);
++    size_t sourceRow = O2ImageGetBytesPerRow(layerSurface);
++    size_t targetRow = O2ImageGetBytesPerRow(masked);
++    size_t pixelBytes = O2ImageGetBitsPerPixel(layerSurface) / 8;
++    if (source == NULL || target == NULL || pixelBytes == 0) {
++        [masked release];
++        return NULL;
++    }
++
++    const uint8_t *maskBytes = NULL;
++    size_t maskRow = 0;
++    if (self->_clipMaskActive && self->_clipMask != NULL) {
++        maskBytes = (const uint8_t *) O2SurfaceGetPixelBytes(self->_clipMask);
++        maskRow = O2ImageGetBytesPerRow(self->_clipMask);
++    }
++
++    for (size_t y = 0; y < height; y++) {
++        const uint8_t *sourceRowBytes = source + y * sourceRow;
++        uint8_t *targetRowBytes = target + y * targetRow;
++        for (size_t x = 0; x < width; x++) {
++            unsigned coverage = 255;
++            if ((int) y < self->_vpy ||
++                (int) y >= self->_vpy + self->_vpheight ||
++                (int) x < self->_vpx ||
++                (int) x >= self->_vpx + self->_vpwidth)
++                coverage = 0;
++            else if (self->_clipMaskActive) {
++                if (maskBytes == NULL || (int) y < self->_clipMaskMinY ||
++                    (int) y >= self->_clipMaskMaxY ||
++                    (int) x < self->_clipMaskMinX ||
++                    (int) x >= self->_clipMaskMaxX)
++                    coverage = 0;
++                else
++                    coverage = maskBytes[y * maskRow + x];
++            }
++
++            const uint8_t *from = sourceRowBytes + x * pixelBytes;
++            uint8_t *to = targetRowBytes + x * pixelBytes;
++            if (coverage == 255) {
++                memcpy(to, from, pixelBytes);
++            } else if (coverage == 0) {
++                memset(to, 0, pixelBytes);
++            } else {
++                for (size_t b = 0; b < pixelBytes; b++)
++                    to[b] = (uint8_t)
++                            (((unsigned) from[b] * coverage + 127) / 255);
++            }
++        }
++    }
++    return masked;
++}
++/* END_CLIP_LAYER_SHADOW_SOURCE */
++
+ - (void) endTransparencyLayer {
+     /* START_LAYER_END_STACK_ENTRY */
+     // Pop exactly this end's own begin entry. NSNull is a failed begin: it only
+@@ -392,7 +494,7 @@ ONYX2D_STATIC void O2PushLayerMaskPhaseCount(O2Context_builtin *self,
+             ? O2LayerRetain((O2LayerRef)topEntry)
+             : nil;
+ 
+-    if (self->_layerMaskPhaseCount > 0)
++    if (!failedEntry && self->_layerMaskPhaseCount > 0)
+         self->_layerMaskPhaseCount--;
+     O2ContextRestoreGState(self);
+ 
+@@ -417,9 +519,16 @@ ONYX2D_STATIC void O2PushLayerMaskPhaseCount(O2Context_builtin *self,
+             O2Surface *shadow =
+                     [self createSurfaceWithWidth: O2ImageGetWidth(_surface)
+                                           height: O2ImageGetHeight(_surface)];
++            O2Surface *layerSurface = O2LayerGetSurface(layer);
++            O2Surface *shadowSource =
++                    O2ClipLayerShadowSource(self, layerSurface);
+ 
+-            O2SurfaceGaussianBlur(shadow, O2LayerGetSurface(layer),
++            O2SurfaceGaussianBlur(shadow,
++                                  shadowSource != NULL ? shadowSource
++                                                       : layerSurface,
+                                   gState->_shadowKernel, gState->_shadowColor);
++            if (shadowSource != NULL)
++                [shadowSource release];
+             O2ContextDrawImage(
+                     self,
+                     O2RectMake(gState->_shadowOffset.width,
+@@ -509,6 +618,11 @@ void O2ContextDeviceClipToEvenOddPath_builtin(O2Context_builtin *self,
+ // A mask phase contributes a DeviceGray coverage image in device pixels. A CGImageMask
+ // is inverted (sample 0 paints, 255 does not); a gray image's brightness is the
+ // coverage. Several mask phases multiply and anything outside their rectangle is 0.
++ONYX2D_STATIC void O2ClipMaskBoundsReset(O2Context_builtin *self) {
++    self->_clipMaskMinX = self->_clipMaskMinY = 0;
++    self->_clipMaskMaxX = self->_clipMaskMaxY = 0;
++}
++
+ ONYX2D_STATIC void O2ClipMaskPrepare(O2Context_builtin *self) {
+     size_t width = O2ImageGetWidth(self->_surface);
+     size_t height = O2ImageGetHeight(self->_surface);
+@@ -562,6 +676,9 @@ ONYX2D_STATIC O2Float O2ClipMaskImageSample(O2Image *image, O2Float u,
+            255.0f;
+ }
+ 
++/* START_CLIP_MASK_BOUNDED_APPLY */
++// Contract: only the mask rectangle intersected with the viewport is sampled or
++// multiplied; pixels outside it are zero coverage and are never cleared one by one.
+ ONYX2D_STATIC void O2ClipMaskApplyPhase(O2Context_builtin *self,
+                                         O2ClipPhase *phase, BOOL firstMask) {
+     O2Image *image = (O2Image *) O2ClipPhaseObject(phase);
+@@ -580,11 +697,6 @@ ONYX2D_STATIC void O2ClipMaskApplyPhase(O2Context_builtin *self,
+     if (bytes == NULL)
+         return;
+ 
+-    if (firstMask) {
+-        for (size_t y = 0; y < height; y++)
+-            memset(bytes + y * stride, 0, width);
+-    }
+-
+     BOOL empty = (image == NULL || rect.size.width == 0.0f ||
+                   rect.size.height == 0.0f || O2ImageGetWidth(image) == 0 ||
+                   O2ImageGetHeight(image) == 0);
+@@ -619,6 +731,12 @@ ONYX2D_STATIC void O2ClipMaskApplyPhase(O2Context_builtin *self,
+         x1 = MAX(0, MIN(x1, (int) width));
+         y0 = MAX(0, MIN(y0, (int) height));
+         y1 = MAX(0, MIN(y1, (int) height));
++        // Nothing outside the current viewport can be drawn, so the mask need not
++        // hold coverage there either.
++        x0 = MAX(x0, self->_vpx);
++        y0 = MAX(y0, self->_vpy);
++        x1 = MIN(x1, self->_vpx + self->_vpwidth);
++        y1 = MIN(y1, self->_vpy + self->_vpheight);
+         if (x0 >= x1 || y0 >= y1)
+             empty = YES;
+         else {
+@@ -633,23 +751,32 @@ ONYX2D_STATIC void O2ClipMaskApplyPhase(O2Context_builtin *self,
+     }
+ 
+     if (empty) {
+-        for (size_t y = 0; y < height; y++)
+-            memset(bytes + y * stride, 0, width);
++        O2ClipMaskBoundsReset(self);
+         return;
+     }
+ 
+-    if (!firstMask) {
+-        for (size_t y = 0; y < height; y++) {
+-            uint8_t *row = bytes + y * stride;
+-            if (y < (size_t) y0 || y >= (size_t) y1) {
+-                memset(row, 0, width);
+-                continue;
+-            }
+-            if (x0 > 0)
+-                memset(row, 0, x0);
+-            if (x1 < (int) width)
+-                memset(row + x1, 0, width - x1);
++    if (firstMask) {
++        self->_clipMaskMinX = x0;
++        self->_clipMaskMinY = y0;
++        self->_clipMaskMaxX = x1;
++        self->_clipMaskMaxY = y1;
++    } else {
++        int nx0 = MAX(self->_clipMaskMinX, x0);
++        int ny0 = MAX(self->_clipMaskMinY, y0);
++        int nx1 = MIN(self->_clipMaskMaxX, x1);
++        int ny1 = MIN(self->_clipMaskMaxY, y1);
++        if (nx0 >= nx1 || ny0 >= ny1) {
++            O2ClipMaskBoundsReset(self);
++            return;
+         }
++        self->_clipMaskMinX = nx0;
++        self->_clipMaskMinY = ny0;
++        self->_clipMaskMaxX = nx1;
++        self->_clipMaskMaxY = ny1;
++        x0 = nx0;
++        y0 = ny0;
++        x1 = nx1;
++        y1 = ny1;
+     }
+ 
+     O2AffineTransform deviceToImage =
+@@ -680,6 +807,7 @@ ONYX2D_STATIC void O2ClipMaskApplyPhase(O2Context_builtin *self,
+         }
+     }
+ }
++/* END_CLIP_MASK_BOUNDED_APPLY */
+ /* END_CLIP_MASK_COMPOSITION */
+ 
+ /* START_CLIP_PATH_WRITER */
+@@ -695,14 +823,12 @@ ONYX2D_STATIC void O2ClipPathWriteCoverage(O2Context_builtin *self,
+     (void) paint;
+     (void) blendFunction;
+ 
+-    size_t width = O2ImageGetWidth(self->_surface);
+-    size_t height = O2ImageGetHeight(self->_surface);
+-    if (self->_clipPathCoverage == NULL || width == 0 || y < 0 ||
+-        (size_t) y >= height)
++    if (self->_clipPathCoverage == NULL || y < self->_clipPathMinY ||
++        y >= self->_clipPathMaxY)
+         return;
+ 
+-    int x0 = MAX(x, 0);
+-    int x1 = MIN(x + length, (int) width);
++    int x0 = MAX(x, self->_clipPathMinX);
++    int x1 = MIN(x + length, self->_clipPathMaxX);
+     if (x0 >= x1)
+         return;
+ 
+@@ -712,35 +838,57 @@ ONYX2D_STATIC void O2ClipPathWriteCoverage(O2Context_builtin *self,
+     if (value > 255)
+         value = 255;
+ 
+-    uint8_t *row = self->_clipPathCoverage + (size_t) y * width;
++    size_t width = (size_t) (self->_clipPathMaxX - self->_clipPathMinX);
++    uint8_t *row = self->_clipPathCoverage +
++                   (size_t) (y - self->_clipPathMinY) * width;
+     for (int i = x0; i < x1; i++)
+-        row[i] = (uint8_t) value;
++        row[i - self->_clipPathMinX] = (uint8_t) value;
+ }
+ /* END_CLIP_PATH_WRITER */
+ 
+ /* START_CLIP_PATH_COVERAGE_APPLY */
+-// Contract: rasterize the path into scratch coverage with the context rasterizer, then
+-// replace the clip mask on the first contribution or multiply it into the existing mask.
++// Contract: rasterize the path into scratch coverage inside the viewport, then
++// replace the clip mask on the first contribution or multiply the intersection.
+ ONYX2D_STATIC void O2ClipPathApplyPhase(O2Context_builtin *self, O2Path *path,
+                                         int fillRuleMask, BOOL firstMask) {
+-    size_t width = O2ImageGetWidth(self->_surface);
+-    size_t height = O2ImageGetHeight(self->_surface);
+-
+     O2ClipMaskPrepare(self);
+-    if (self->_clipMask == nil || width == 0 || height == 0)
++    if (self->_clipMask == nil)
+         return;
+ 
+-    uint8_t *coverage = calloc(width * height, 1);
+-    if (coverage == NULL) {
+-        uint8_t *bytes = (uint8_t *) O2SurfaceGetPixelBytes(self->_clipMask);
+-        size_t stride = O2ImageGetBytesPerRow(self->_clipMask);
+-        if (bytes != NULL)
+-            for (size_t y = 0; y < height; y++)
+-                memset(bytes + y * stride, 0, width);
++    // The viewport already is the previous viewport intersected with the path
++    // bounding box; pixels outside it can never be drawn.
++    int bx0 = MAX(self->_vpx, 0);
++    int by0 = MAX(self->_vpy, 0);
++    int bx1 = MIN(self->_vpx + self->_vpwidth,
++                  (int) O2ImageGetWidth(self->_surface));
++    int by1 = MIN(self->_vpy + self->_vpheight,
++                  (int) O2ImageGetHeight(self->_surface));
++    if (bx0 >= bx1 || by0 >= by1) {
++        O2ClipMaskBoundsReset(self);
+         return;
+     }
+ 
+-    self->_clipPathCoverage = coverage;
++    int bw = bx1 - bx0;
++    int bh = by1 - by0;
++    size_t need = (size_t) bw * (size_t) bh;
++
++    // The scratch buffer belongs to the context and is only grown to the clip
++    // rectangle, never allocated whole-surface on each clip.
++    if (self->_clipPathCoverageCapacity < need) {
++        uint8_t *grown = realloc(self->_clipPathCoverage, need);
++        if (grown == NULL) {
++            O2ClipMaskBoundsReset(self);
++            return;
++        }
++        self->_clipPathCoverage = grown;
++        self->_clipPathCoverageCapacity = need;
++    }
++    memset(self->_clipPathCoverage, 0, need);
++    self->_clipPathMinX = bx0;
++    self->_clipPathMinY = by0;
++    self->_clipPathMaxX = bx1;
++    self->_clipPathMaxY = by1;
++
+     void (*savedWrite)() = self->_writeCoverageFunction;
+     self->_writeCoverageFunction = (void (*)()) O2ClipPathWriteCoverage;
+ 
+@@ -755,40 +903,73 @@ ONYX2D_STATIC void O2ClipPathApplyPhase(O2Context_builtin *self, O2Path *path,
+     O2RasterizerClear(self);
+ 
+     self->_writeCoverageFunction = savedWrite;
+-    self->_clipPathCoverage = NULL;
+ 
+     uint8_t *bytes = (uint8_t *) O2SurfaceGetPixelBytes(self->_clipMask);
+     size_t stride = O2ImageGetBytesPerRow(self->_clipMask);
+-    if (bytes != NULL) {
+-        for (size_t y = 0; y < height; y++) {
+-            uint8_t *row = bytes + y * stride;
+-            const uint8_t *cov = coverage + y * width;
+-            if (firstMask) {
+-                memcpy(row, cov, width);
+-            } else {
+-                for (size_t x = 0; x < width; x++)
+-                    row[x] = (uint8_t) (((unsigned) row[x] * cov[x] + 127) /
+-                                        255);
+-            }
++    if (bytes == NULL) {
++        O2ClipMaskBoundsReset(self);
++        return;
++    }
++
++    if (firstMask) {
++        self->_clipMaskMinX = bx0;
++        self->_clipMaskMinY = by0;
++        self->_clipMaskMaxX = bx1;
++        self->_clipMaskMaxY = by1;
++    } else {
++        int nx0 = MAX(self->_clipMaskMinX, bx0);
++        int ny0 = MAX(self->_clipMaskMinY, by0);
++        int nx1 = MIN(self->_clipMaskMaxX, bx1);
++        int ny1 = MIN(self->_clipMaskMaxY, by1);
++        if (nx0 >= nx1 || ny0 >= ny1) {
++            O2ClipMaskBoundsReset(self);
++            return;
++        }
++        self->_clipMaskMinX = nx0;
++        self->_clipMaskMinY = ny0;
++        self->_clipMaskMaxX = nx1;
++        self->_clipMaskMaxY = ny1;
++    }
++
++    for (int y = self->_clipMaskMinY; y < self->_clipMaskMaxY; y++) {
++        uint8_t *row = bytes + (size_t) y * stride;
++        const uint8_t *cov =
++                self->_clipPathCoverage + (size_t) (y - by0) * bw;
++        if (firstMask) {
++            memcpy(row + bx0, cov, (size_t) bw);
++        } else {
++            for (int x = self->_clipMaskMinX; x < self->_clipMaskMaxX; x++)
++                row[x] = (uint8_t) (((unsigned) row[x] * cov[x - bx0] + 127) /
++                                    255);
+         }
+     }
+-    free(coverage);
+ }
+ /* END_CLIP_PATH_COVERAGE_APPLY */
+ 
+ - (void) clipToState: (O2ClipState *) clipState {
+-    O2GState *gState = O2ContextCurrentGState(self);
+-    NSArray *phases = [O2GStateClipState(gState) clipPhases];
+-    int i, count = [phases count];
++    NSArray *phases = [clipState clipPhases];
++    int i, count = (int)[phases count];
+     size_t deferredMaskPhases =
+             self->_layerMaskPhaseCount > 0
+                     ? self->_layerMaskPhaseStack[self->_layerMaskPhaseCount - 1]
+                     : 0;
+ 
+-    O2ContextDeviceClipReset_builtin(self);
+-    self->_clipMaskActive = NO;
++    /* START_CLIP_STATE_INCREMENTAL */
++    // Appending clip phases to the same state applies only the new phases; a restored,
++    // reset or replaced state rebuilds the viewport and mask from every phase.
++    BOOL incremental = (clipState == self->_clipAppliedState &&
++                        (size_t) count >= self->_clipAppliedCount &&
++                        self->_clipAppliedCount >= deferredMaskPhases);
++    int first = incremental ? (int) self->_clipAppliedCount : 0;
++
++    if (!incremental) {
++        O2ContextDeviceClipReset_builtin(self);
++        self->_clipMaskActive = NO;
++        O2ClipMaskBoundsReset(self);
++    }
++    /* END_CLIP_STATE_INCREMENTAL */
+ 
+-    for (i = 0; i < count; i++) {
++    for (i = first; i < count; i++) {
+         O2ClipPhase *phase = [phases objectAtIndex: i];
+         O2Path *path;
+ 
+@@ -797,10 +978,10 @@ ONYX2D_STATIC void O2ClipPathApplyPhase(O2Context_builtin *self, O2Path *path,
+         case O2ClipPhaseNonZeroPath:;
+             path = O2ClipPhaseObject(phase);
+             /* START_CLIP_PATH_LAYER_DEFER */
+-            // A non-rectangular path clip present before the open layer began is
+-            // deferred to the layer composite like a mask; a rectangle stays a viewport.
+-            if ((size_t) i < deferredMaskPhases &&
+-                !O2ContextClipPathIsRect(path))
++            // A path clip present before the open layer began is deferred to the
++            // layer composite like a mask, whether its contour is a rectangle or not;
++            // a path added inside the layer applies now.
++            if ((size_t) i < deferredMaskPhases)
+                 break;
+             /* END_CLIP_PATH_LAYER_DEFER */
+             O2ContextDeviceClipToNonZeroPath_builtin(self, path);
+@@ -808,9 +989,12 @@ ONYX2D_STATIC void O2ClipPathApplyPhase(O2Context_builtin *self, O2Path *path,
+ 
+         case O2ClipPhaseEOPath:;
+             path = O2ClipPhaseObject(phase);
+-            if ((size_t) i < deferredMaskPhases &&
+-                !O2ContextClipPathIsRect(path))
++            /* START_CLIP_PATH_LAYER_DEFER_EO */
++            // The even-odd contour follows the same deferral as the non-zero one and
++            // as a rectangle, so every clip before the layer applies once at its composite.
++            if ((size_t) i < deferredMaskPhases)
+                 break;
++            /* END_CLIP_PATH_LAYER_DEFER_EO */
+             O2ContextDeviceClipToEvenOddPath_builtin(self, path);
+             break;
+ 
+@@ -824,6 +1008,17 @@ ONYX2D_STATIC void O2ClipPathApplyPhase(O2Context_builtin *self, O2Path *path,
+             break;
+         }
+     }
++
++    /* START_CLIP_STATE_APPLIED */
++    // Remember the state this context now reflects, so the next clip appended to it
++    // starts at its first new phase instead of replaying the whole list.
++    if (self->_clipAppliedState != clipState) {
++        [clipState retain];
++        [self->_clipAppliedState release];
++        self->_clipAppliedState = clipState;
++    }
++    self->_clipAppliedCount = (size_t) count;
++    /* END_CLIP_STATE_APPLIED */
+ }
+ 
+ ONYX2D_STATIC O2Paint *paintFromColor(O2Context_builtin *self, O2ColorRef color,
+@@ -1253,8 +1448,11 @@ ONYX2D_STATIC void O2ApplyCoverageAndMaskToSpan_largb32f_PRE(O2argb32f *dst,
+ 
+ /* START_CLIP_MASK_SPAN_READ */
+ // The composed clip mask is one DeviceGray byte per pixel, 255 paints and 0 does not.
+-static inline const uint8_t *O2ClipMaskSpan(O2Surface *mask, int x, int y,
+-                                            int length) {
++// A span is limited to the mask bounds; pixels outside them cover nothing.
++static inline const uint8_t *O2ClipMaskSpan(O2Context_builtin *self,
++                                            O2Surface *mask, int x, int y,
++                                            int length, int *start,
++                                            int *count) {
+     if (mask == NULL)
+         return NULL;
+ 
+@@ -1263,11 +1461,18 @@ static inline const uint8_t *O2ClipMaskSpan(O2Surface *mask, int x, int y,
+     if (x < 0 || y < 0 || y >= height || x + length > width)
+         return NULL;
+ 
++    int minX = MAX(x, self->_clipMaskMinX);
++    int maxX = MIN(x + length, self->_clipMaskMaxX);
++    if (y < self->_clipMaskMinY || y >= self->_clipMaskMaxY || minX >= maxX)
++        return NULL;
++
+     const uint8_t *bytes = (const uint8_t *) O2SurfaceGetPixelBytes(mask);
+     if (bytes == NULL)
+         return NULL;
+ 
+-    return bytes + (size_t) y * O2ImageGetBytesPerRow(mask) + x;
++    *start = minX - x;
++    *count = maxX - minX;
++    return bytes + (size_t) y * O2ImageGetBytesPerRow(mask) + minX;
+ }
+ /* END_CLIP_MASK_SPAN_READ */
+ 
+@@ -1315,16 +1520,16 @@ ONYX2D_STATIC_INLINE void O2RasterizeWriteCoverageSpan8888_Normal(
+             if (mask == NULL) {
+                 O2argb8u_sover_by_coverage(src, dst, coverage, chunk);
+             } else {
+-                const uint8_t *maskRow = O2ClipMaskSpan(mask, x, y, chunk);
++                int m0 = 0, mcount = 0;
++                const uint8_t *maskRow =
++                        O2ClipMaskSpan(self, mask, x, y, chunk, &m0, &mcount);
+ 
+-                for (int i = 0; i < chunk; i++) {
+-                    unsigned cov = 0;
+-
+-                    if (maskRow != NULL)
+-                        cov = O2Image_16u_mul_8u_div_255(
+-                                (uint16_t) coverage, maskRow[i]);
++                for (int i = 0; maskRow != NULL && i < mcount; i++) {
++                    unsigned cov = O2Image_16u_mul_8u_div_255(
++                            (uint16_t) coverage, maskRow[i]);
+                     if (cov > 0)
+-                        O2argb8u_sover_by_coverage(src + i, dst + i, cov, 1);
++                        O2argb8u_sover_by_coverage(
++                                src + m0 + i, dst + m0 + i, cov, 1);
+                 }
+             }
+ 
+@@ -1365,16 +1570,16 @@ ONYX2D_STATIC_INLINE void O2RasterizeWriteCoverageSpan8888_Copy(
+             if (mask == NULL) {
+                 O2argb8u_copy_by_coverage(src, dst, coverage, chunk);
+             } else {
+-                const uint8_t *maskRow = O2ClipMaskSpan(mask, x, y, chunk);
+-
+-                for (int i = 0; i < chunk; i++) {
+-                    unsigned cov = 0;
++                int m0 = 0, mcount = 0;
++                const uint8_t *maskRow =
++                        O2ClipMaskSpan(self, mask, x, y, chunk, &m0, &mcount);
+ 
+-                    if (maskRow != NULL)
+-                        cov = O2Image_16u_mul_8u_div_255(
+-                                (uint16_t) coverage, maskRow[i]);
++                for (int i = 0; maskRow != NULL && i < mcount; i++) {
++                    unsigned cov = O2Image_16u_mul_8u_div_255(
++                            (uint16_t) coverage, maskRow[i]);
+                     if (cov > 0)
+-                        O2argb8u_copy_by_coverage(src + i, dst + i, cov, 1);
++                        O2argb8u_copy_by_coverage(
++                                src + m0 + i, dst + m0 + i, cov, 1);
+                 }
+             }
+ 
+@@ -1419,12 +1624,15 @@ O2RasterizeWriteCoverageSpan8888(O2Context_builtin *self, O2Surface *surface,
+                 blendFunction(src, dst, chunk);
+                 O2ApplyCoverageToSpan_largb8u_PRE(dst, coverage, src, chunk);
+             } else {
+-                const uint8_t *maskRow = O2ClipMaskSpan(mask, x, y, chunk);
++                int m0 = 0, mcount = 0;
++                const uint8_t *maskRow =
++                        O2ClipMaskSpan(self, mask, x, y, chunk, &m0, &mcount);
+ 
+                 if (maskRow != NULL) {
+-                    blendFunction(src, dst, chunk);
++                    blendFunction(src + m0, dst + m0, mcount);
+                     O2ApplyCoverageAndMaskToSpan_largb8u_PRE(
+-                            dst, coverage, (uint8_t *) maskRow, src, chunk);
++                            dst + m0, coverage, (uint8_t *) maskRow,
++                            src + m0, mcount);
+                 }
+             }
+ 
+@@ -1469,12 +1677,14 @@ O2RasterizeWriteCoverageSpanffff(O2Context_builtin *self, O2Surface *surface,
+                 blendFunction(src, dst, chunk);
+                 O2ApplyCoverageToSpan_largb32f_PRE(dst, coverage, src, chunk);
+             } else {
+-                const uint8_t *maskRow = O2ClipMaskSpan(mask, x, y, chunk);
++                int m0 = 0, mcount = 0;
++                const uint8_t *maskRow =
++                        O2ClipMaskSpan(self, mask, x, y, chunk, &m0, &mcount);
+ 
+                 if (maskRow != NULL) {
+-                    blendFunction(src, dst, chunk);
++                    blendFunction(src + m0, dst + m0, mcount);
+                     O2ApplyCoverageAndMaskToSpan_largb32f_PRE(
+-                            dst, coverage, maskRow, src, chunk);
++                            dst + m0, coverage, maskRow, src + m0, mcount);
+                 }
+             }
+ 
+diff --git a/Onyx2D/O2Context_builtin_FT.m b/Onyx2D/O2Context_builtin_FT.m
+index ffcd007..7e6b3ce 100644
+--- a/Onyx2D/O2Context_builtin_FT.m
++++ b/Onyx2D/O2Context_builtin_FT.m
+@@ -72,9 +72,10 @@ static O2Paint *paintFromColor(O2ColorRef color) {
+ }
+ 
+ /* START_TEXT_CLIP_MASK */
+-// Glyph coverage meets the same composed clip mask as filled paths.
++// Glyph coverage meets the same composed clip mask as filled paths, limited to the
++// mask bounds; pixels outside them cover nothing.
+ static const uint8_t *clipMaskRow(O2Context_builtin_FT *self, int x, int y,
+-                                  int length) {
++                                  int length, int *start, int *count) {
+     O2Surface *mask = self->_clipMask;
+     if (mask == nil)
+         return NULL;
+@@ -84,11 +85,18 @@ static const uint8_t *clipMaskRow(O2Context_builtin_FT *self, int x, int y,
+     if (x < 0 || y < 0 || y >= height || x + length > width)
+         return NULL;
+ 
++    int minX = MAX(x, self->_clipMaskMinX);
++    int maxX = MIN(x + length, self->_clipMaskMaxX);
++    if (y < self->_clipMaskMinY || y >= self->_clipMaskMaxY || minX >= maxX)
++        return NULL;
++
+     const uint8_t *bytes = (const uint8_t *) O2SurfaceGetPixelBytes(mask);
+     if (bytes == NULL)
+         return NULL;
+ 
+-    return bytes + (size_t) y * O2ImageGetBytesPerRow(mask) + x;
++    *start = minX - x;
++    *count = maxX - minX;
++    return bytes + (size_t) y * O2ImageGetBytesPerRow(mask) + minX;
+ }
+ /* END_TEXT_CLIP_MASK */
+ 
+@@ -172,13 +180,22 @@ static void renderFreeTypeBitmap(O2Context_builtin_FT *self, O2Surface *surface,
+                 chunk = -chunk;
+                 // Skip this much pixels.
+             } else {
+-                self->_blend_argb8u_PRE(src, dst, chunk);
+-
+-                const uint8_t *maskRow = maskActive
+-                        ? clipMaskRow(self, (int) curX, (int) curY, chunk)
+-                        : NULL;
+-                applyCoverageToSpan_lRGBA8888_PRE(dst, coverage, maskActive,
+-                                                  maskRow, src, chunk);
++                if (maskActive) {
++                    int m0 = 0, mcount = 0;
++                    const uint8_t *maskRow = clipMaskRow(
++                            self, (int) curX, (int) curY, chunk, &m0, &mcount);
++
++                    if (maskRow != NULL) {
++                        self->_blend_argb8u_PRE(src + m0, dst + m0, mcount);
++                        applyCoverageToSpan_lRGBA8888_PRE(
++                                dst + m0, coverage + m0, YES, maskRow,
++                                src + m0, mcount);
++                    }
++                } else {
++                    self->_blend_argb8u_PRE(src, dst, chunk);
++                    applyCoverageToSpan_lRGBA8888_PRE(dst, coverage, NO, NULL,
++                                                      src, chunk);
++                }
+ 
+                 if (direct == NULL) {
+                     // When direct is NULL, dst is a temporary buffer, not the
+diff --git a/Onyx2D/include/Onyx2D/O2Context_builtin.h b/Onyx2D/include/Onyx2D/O2Context_builtin.h
+index 76898a8..f2abb78 100644
+--- a/Onyx2D/include/Onyx2D/O2Context_builtin.h
++++ b/Onyx2D/include/Onyx2D/O2Context_builtin.h
+@@ -35,7 +35,7 @@
+ extern "C" {
+ #endif
+ 
+-@class O2Paint, O2Surface, O2Context_builtin;
++@class O2ClipState, O2Paint, O2Surface, O2Context_builtin;
+ 
+ typedef enum {
+     // These are winding masks, do not change value
+@@ -82,10 +82,23 @@ typedef void (*O2WriteCoverage_argb8u)(O2Context_builtin *self,
+ 
+     O2Surface *_clipMask;
+     BOOL _clipMaskActive;
++    /* START_CLIP_MASK_BOUNDS */
++    // Device pixels where the composed clip mask may be nonzero; everything else covers nothing.
++    int _clipMaskMinX, _clipMaskMinY, _clipMaskMaxX, _clipMaskMaxY;
++    /* END_CLIP_MASK_BOUNDS */
+     /* START_CLIP_PATH_COVERAGE_BUFFER */
+-    // Scratch coverage written by the path rasterizer before it merges into _clipMask.
++    // Scratch coverage written by the path rasterizer before it merges into _clipMask,
++    // and the bounding rectangle of the path clip that filled it.
+     uint8_t *_clipPathCoverage;
++    size_t _clipPathCoverageCapacity;
++    int _clipPathMinX, _clipPathMinY, _clipPathMaxX, _clipPathMaxY;
+     /* END_CLIP_PATH_COVERAGE_BUFFER */
++    /* START_CLIP_STATE_INCREMENTAL */
++    // The clip state and phase count last applied to the viewport and mask; a later
++    // clip on the same state applies only the phases appended after that count.
++    O2ClipState *_clipAppliedState;
++    size_t _clipAppliedCount;
++    /* END_CLIP_STATE_INCREMENTAL */
+     size_t *_layerMaskPhaseStack;
+     size_t _layerMaskPhaseCount;
+     size_t _layerMaskPhaseCapacity;

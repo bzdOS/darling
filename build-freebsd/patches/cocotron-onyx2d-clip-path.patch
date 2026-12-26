@@ -1,0 +1,223 @@
+diff --git a/Onyx2D/O2Context_builtin.m b/Onyx2D/O2Context_builtin.m
+index 8247de6..357a621 100644
+--- a/Onyx2D/O2Context_builtin.m
++++ b/Onyx2D/O2Context_builtin.m
+@@ -43,6 +43,16 @@
+ #define MAX_SAMPLES COVERAGE_MULTIPLIER
+ 
+ void O2DContextClipAndFillEdges(O2Context_builtin *self, int fillRuleMask);
++void O2DContextFillEdgesOnSurface(O2Context_builtin *self, O2Surface *surface,
++                                  O2Image *mask, O2Paint *paint,
++                                  int fillRuleMask);
++
++/* START_CLIP_PATH_DECLARATION */
++// Contract: a non-rectangular clip path adds its antialiased coverage to the context
++// mask; firstMask replaces the mask, a later phase multiplies into it.
++ONYX2D_STATIC void O2ClipPathApplyPhase(O2Context_builtin *self, O2Path *path,
++                                        int fillRuleMask, BOOL firstMask);
++/* END_CLIP_PATH_DECLARATION */
+ 
+ static inline O2AffineTransform
+ createImageToSurfaceTransform(O2ImageRef image, O2Rect rect,
+@@ -458,17 +468,42 @@ ONYX2D_STATIC void O2ContextClipViewportToPath(O2Context_builtin *self,
+     self->_vpheight = viewport.size.height;
+ }
+ 
++/* START_CLIP_PATH_RECT_TEST */
++// Contract: only a single axis-aligned closed four-edge path takes the viewport path.
++ONYX2D_STATIC BOOL O2ContextClipPathIsRect(O2Path *path) {
++    O2Rect rect;
++    return O2PathIsRect(path, &rect);
++}
++/* END_CLIP_PATH_RECT_TEST */
++
++/* START_CLIP_PATH_DISPATCH */
++// An axis-aligned rectangle keeps the viewport-only path; any other contour narrows
++// the viewport and multiplies its antialiased coverage into the context clip mask.
++ONYX2D_STATIC void O2ContextDeviceClipPath_builtin(O2Context_builtin *self,
++                                                   O2Path *path,
++                                                   int fillRuleMask) {
++    BOOL isRect = O2ContextClipPathIsRect(path);
++
++    O2ContextClipViewportToPath(self, path);
++    if (isRect)
++        return;
++
++    O2ClipPathApplyPhase(self, path, fillRuleMask, !self->_clipMaskActive);
++    self->_clipMaskActive = (self->_clipMask != nil);
++}
++
+ void O2ContextDeviceClipToNonZeroPath_builtin(O2Context_builtin *self,
+                                               O2Path *path)
+ {
+-    O2ContextClipViewportToPath(self, path);
++    O2ContextDeviceClipPath_builtin(self, path, VG_NON_ZERO);
+ }
+ 
+ void O2ContextDeviceClipToEvenOddPath_builtin(O2Context_builtin *self,
+                                               O2Path *path)
+ {
+-    O2ContextClipViewportToPath(self, path);
++    O2ContextDeviceClipPath_builtin(self, path, VG_EVEN_ODD);
+ }
++/* END_CLIP_PATH_DISPATCH */
+ 
+ /* START_CLIP_MASK_COMPOSITION */
+ // A mask phase contributes a DeviceGray coverage image in device pixels. A CGImageMask
+@@ -639,11 +674,104 @@ ONYX2D_STATIC void O2ClipMaskApplyPhase(O2Context_builtin *self,
+ }
+ /* END_CLIP_MASK_COMPOSITION */
+ 
++/* START_CLIP_PATH_WRITER */
++// Contract: a non-rectangular path contributes antialiased coverage in device pixels to
++// the context mask, on a scratch buffer so the drawing surface is never touched.
++ONYX2D_STATIC void O2ClipPathWriteCoverage(O2Context_builtin *self,
++                                           O2Surface *surface, O2Surface *mask,
++                                           O2Paint *paint, int x, int y,
++                                           int coverage, int length,
++                                           O2BlendSpan_argb8u blendFunction) {
++    (void) surface;
++    (void) mask;
++    (void) paint;
++    (void) blendFunction;
++
++    size_t width = O2ImageGetWidth(self->_surface);
++    size_t height = O2ImageGetHeight(self->_surface);
++    if (self->_clipPathCoverage == NULL || width == 0 || y < 0 ||
++        (size_t) y >= height)
++        return;
++
++    int x0 = MAX(x, 0);
++    int x1 = MIN(x + length, (int) width);
++    if (x0 >= x1)
++        return;
++
++    int value = (coverage * 255 + 128) / 256;
++    if (value <= 0)
++        return;
++    if (value > 255)
++        value = 255;
++
++    uint8_t *row = self->_clipPathCoverage + (size_t) y * width;
++    for (int i = x0; i < x1; i++)
++        row[i] = (uint8_t) value;
++}
++/* END_CLIP_PATH_WRITER */
++
++/* START_CLIP_PATH_COVERAGE_APPLY */
++// Contract: rasterize the path into scratch coverage with the context rasterizer, then
++// replace the clip mask on the first contribution or multiply it into the existing mask.
++ONYX2D_STATIC void O2ClipPathApplyPhase(O2Context_builtin *self, O2Path *path,
++                                        int fillRuleMask, BOOL firstMask) {
++    size_t width = O2ImageGetWidth(self->_surface);
++    size_t height = O2ImageGetHeight(self->_surface);
++
++    O2ClipMaskPrepare(self);
++    if (self->_clipMask == nil || width == 0 || height == 0)
++        return;
++
++    uint8_t *coverage = calloc(width * height, 1);
++    if (coverage == NULL) {
++        uint8_t *bytes = (uint8_t *) O2SurfaceGetPixelBytes(self->_clipMask);
++        size_t stride = O2ImageGetBytesPerRow(self->_clipMask);
++        if (bytes != NULL)
++            for (size_t y = 0; y < height; y++)
++                memset(bytes + y * stride, 0, width);
++        return;
++    }
++
++    self->_clipPathCoverage = coverage;
++    void (*savedWrite)() = self->_writeCoverageFunction;
++    self->_writeCoverageFunction = (void (*)()) O2ClipPathWriteCoverage;
++
++    O2GState *gState = O2ContextCurrentGState(self);
++    O2RasterizerSetShouldAntialias(self, gState->_shouldAntialias,
++                                   gState->_antialiasingQuality);
++
++    VGPath *vgPath = [[VGPath alloc] initWithKGPath: path];
++    VGPathFill(vgPath, O2AffineTransformIdentity, self);
++    [vgPath release];
++    O2DContextFillEdgesOnSurface(self, self->_surface, nil, nil, fillRuleMask);
++    O2RasterizerClear(self);
++
++    self->_writeCoverageFunction = savedWrite;
++    self->_clipPathCoverage = NULL;
++
++    uint8_t *bytes = (uint8_t *) O2SurfaceGetPixelBytes(self->_clipMask);
++    size_t stride = O2ImageGetBytesPerRow(self->_clipMask);
++    if (bytes != NULL) {
++        for (size_t y = 0; y < height; y++) {
++            uint8_t *row = bytes + y * stride;
++            const uint8_t *cov = coverage + y * width;
++            if (firstMask) {
++                memcpy(row, cov, width);
++            } else {
++                for (size_t x = 0; x < width; x++)
++                    row[x] = (uint8_t) (((unsigned) row[x] * cov[x] + 127) /
++                                        255);
++            }
++        }
++    }
++    free(coverage);
++}
++/* END_CLIP_PATH_COVERAGE_APPLY */
++
+ - (void) clipToState: (O2ClipState *) clipState {
+     O2GState *gState = O2ContextCurrentGState(self);
+     NSArray *phases = [O2GStateClipState(gState) clipPhases];
+     int i, count = [phases count];
+-    BOOL firstMask = YES;
+     size_t deferredMaskPhases =
+             self->_layerMaskPhaseCount > 0
+                     ? self->_layerMaskPhaseStack[self->_layerMaskPhaseCount - 1]
+@@ -660,11 +788,21 @@ ONYX2D_STATIC void O2ClipMaskApplyPhase(O2Context_builtin *self,
+ 
+         case O2ClipPhaseNonZeroPath:;
+             path = O2ClipPhaseObject(phase);
++            /* START_CLIP_PATH_LAYER_DEFER */
++            // A non-rectangular path clip present before the open layer began is
++            // deferred to the layer composite like a mask; a rectangle stays a viewport.
++            if ((size_t) i < deferredMaskPhases &&
++                !O2ContextClipPathIsRect(path))
++                break;
++            /* END_CLIP_PATH_LAYER_DEFER */
+             O2ContextDeviceClipToNonZeroPath_builtin(self, path);
+             break;
+ 
+         case O2ClipPhaseEOPath:;
+             path = O2ClipPhaseObject(phase);
++            if ((size_t) i < deferredMaskPhases &&
++                !O2ContextClipPathIsRect(path))
++                break;
+             O2ContextDeviceClipToEvenOddPath_builtin(self, path);
+             break;
+ 
+@@ -673,11 +811,8 @@ ONYX2D_STATIC void O2ClipMaskApplyPhase(O2Context_builtin *self,
+             // layer composite; a mask added inside the layer applies now.
+             if ((size_t) i < deferredMaskPhases)
+                 break;
+-            O2ClipMaskApplyPhase(self, phase, firstMask);
+-            if (firstMask) {
+-                self->_clipMaskActive = (self->_clipMask != nil);
+-                firstMask = NO;
+-            }
++            O2ClipMaskApplyPhase(self, phase, !self->_clipMaskActive);
++            self->_clipMaskActive = (self->_clipMask != nil);
+             break;
+         }
+     }
+diff --git a/Onyx2D/include/Onyx2D/O2Context_builtin.h b/Onyx2D/include/Onyx2D/O2Context_builtin.h
+index d375e2f..76898a8 100644
+--- a/Onyx2D/include/Onyx2D/O2Context_builtin.h
++++ b/Onyx2D/include/Onyx2D/O2Context_builtin.h
+@@ -82,6 +82,10 @@ typedef void (*O2WriteCoverage_argb8u)(O2Context_builtin *self,
+ 
+     O2Surface *_clipMask;
+     BOOL _clipMaskActive;
++    /* START_CLIP_PATH_COVERAGE_BUFFER */
++    // Scratch coverage written by the path rasterizer before it merges into _clipMask.
++    uint8_t *_clipPathCoverage;
++    /* END_CLIP_PATH_COVERAGE_BUFFER */
+     size_t *_layerMaskPhaseStack;
+     size_t _layerMaskPhaseCount;
+     size_t _layerMaskPhaseCapacity;
