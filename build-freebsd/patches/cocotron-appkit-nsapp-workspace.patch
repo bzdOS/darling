@@ -1,0 +1,96 @@
+diff --git a/AppKit/MacWorkspace.m b/AppKit/MacWorkspace.m
+--- a/AppKit/MacWorkspace.m
++++ b/AppKit/MacWorkspace.m
+@@ -407,8 +407,9 @@
+ }
+ 
+ - (void) noteFileSystemChanged: (NSString *) path {
+-    // TODO: call FNNotifyByPath()
+-    NSUnimplementedMethod();
++    // FNNotifyByPath() is a deprecated macOS notification with no Darling/Linux backend; the
++    // host observes file system changes itself, so this legacy hint is accepted and ignored.
++    (void) path;
+ }
+ 
+ - (void) noteUserDefaultsChanged {
+@@ -451,7 +452,8 @@
+ }
+ 
+ - (NSArray *) runningApplications {
+-    NSUnimplementedMethod();
++    // LaunchServices running-application enumeration is unavailable (_LSCopyRunningApplicationArray
++    // is a TODO, as in launchedApplications); answer an empty list instead of an unimplemented stop.
+     return @[];
+ }
+ 
+@@ -491,8 +493,8 @@
+     // "Icon\r" with icon data. For files, we would call
+     // FSCreateResFile/FSOpenResFile, FSSetCatalogInfo and other historical
+     // functions. But none of these would have effect when viewed from Linux
+-    // desktop environments...
+-    NSUnimplementedMethod();
++    // desktop environments... The request is a no-op on this platform: report that no icon was set.
++    (void) image; (void) fullPath; (void) options;
+     return NO;
+ }
+ 
+@@ -501,7 +503,9 @@
+     // standardUserDefaults] stringForKey: @"NSFileViewer"] Get its path via
+     // [[NSWorkspace sharedWorkspace] URLForApplicationWithBundleIdentifier]
+     // Call [self openFile:withApplication:]
+-    NSUnimplementedMethod();
++    // No Finder/file viewer is available on Darling and LS open is itself unimplemented, so the
++    // reveal-selection request is accepted as a no-op rather than stopping on the stub.
++    (void) fileURLs;
+ }
+ 
+ - (NSURL *) URLForApplicationWithBundleIdentifier: (NSString *) bundleIdentifier
+diff --git a/AppKit/NSApplication.m b/AppKit/NSApplication.m
+--- a/AppKit/NSApplication.m
++++ b/AppKit/NSApplication.m
+@@ -1242,7 +1242,11 @@
+ }
+ 
+ - (void) cancelUserAttentionRequest: (int) requestNumber {
+-    NSUnimplementedMethod();
++    // requestUserAttention: starts a repeating window-flash timer; cancel stops it, mirroring the
++    // invalidate/nil done on teardown. The token is the one returned by requestUserAttention: (0).
++    (void) requestNumber;
++    [_attentionTimer invalidate];
++    _attentionTimer = nil;
+ }
+ 
+ - (void) runPageLayout: sender {
+@@ -1275,7 +1279,10 @@
+ }
+ 
+ - (void) hideOtherApplications: sender {
+-    NSUnimplementedMethod();
++    // Darling runs one guest AppKit app per server; there are no other AppKit applications to hide
++    // and host windows are not ours to hide. This must NOT hide self (that is -hide:). It also ends
++    // the -[NSWorkspace hideOtherApplications] -> [NSApp hideOtherApplications:] stub loop.
++    (void) sender;
+ }
+ 
+ - (void) unhide: sender {
+@@ -1295,7 +1302,8 @@
+ }
+ 
+ - (void) unhideAllApplications: sender {
+-    NSUnimplementedMethod();
++    // Inverse of hideOtherApplications:, which never hid anything; there is nothing to unhide.
++    (void) sender;
+ }
+ 
+ - (void) unhideWithoutActivation {
+@@ -1360,7 +1368,9 @@
+ }
+ 
+ - (void) replyToOpenOrPrint: (NSApplicationDelegateReply) reply {
+-    NSUnimplementedMethod();
++    // The open/print AppleEvent reply this would send is not wired in this server; Chromium reaches
++    // the delegate reply on paths with no pending event, so accept it without the unimplemented stop.
++    (void) reply;
+ }
+ 
+ - (void) arrangeInFront: sender {
