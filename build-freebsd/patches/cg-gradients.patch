@@ -1,0 +1,368 @@
+diff --git a/CoreGraphics/CGContext.m b/CoreGraphics/CGContext.m
+index 18cf9ca..8ffa0b7 100644
+--- a/CoreGraphics/CGContext.m
++++ b/CoreGraphics/CGContext.m
+@@ -21,7 +21,10 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <CoreGraphics/CGContext.h>
+ #import <Onyx2D/O2Context.h>
+ #import <Onyx2D/O2MutablePath.h>
++#import <Onyx2D/O2Shading.h>
++#include <stdlib.h>
+ #include <stdio.h>
++#import "CGGradient+internal.h"
+ 
+ CGContextRef CGContextRetain(CGContextRef context) {
+     return O2ContextRetain(context);
+@@ -599,24 +602,158 @@ void CGContextSetShouldSubpixelPositionFonts(CGContextRef context,
+                                             shouldSubpixelPositionFonts);
+ }
+ 
++/* START_CG_CONTEXT_GRADIENT_FUNCTION */
++/* CONTRACT: turns a CGGradient's stops into an O2Function over [0,1] with
++ *   componentCount+1 outputs (color plus alpha), linearly interpolating each
++ *   segment and clamping to the endpoint stops. The function retains the
++ *   gradient as info so it outlives the caller's CGGradientRelease. */
++static void _CGGradientEvaluate(void *info, const O2Float *in, O2Float *out)
++{
++    CGGradientRef gradient = (CGGradientRef) info;
++    size_t count = gradient->_stopCount;
++    size_t componentCount = gradient->_componentCount;
++    O2Float t = in[0];
++    size_t i = 0;
++
++    while (i + 1 < count && t > gradient->_locations[i + 1])
++        i++;
++
++    if (i + 1 >= count) {
++        for (size_t j = 0; j < componentCount; j++)
++            out[j] = gradient->_components[(count - 1) * componentCount + j];
++        return;
++    }
++
++    O2Float start = gradient->_locations[i];
++    O2Float end = gradient->_locations[i + 1];
++    O2Float fraction = (end > start) ? (t - start) / (end - start) : 0.0;
++
++    if (fraction < 0.0)
++        fraction = 0.0;
++    if (fraction > 1.0)
++        fraction = 1.0;
++
++    for (size_t j = 0; j < componentCount; j++) {
++        O2Float low = gradient->_components[i * componentCount + j];
++        O2Float high = gradient->_components[(i + 1) * componentCount + j];
++
++        out[j] = low + fraction * (high - low);
++    }
++}
++
++static void _CGGradientReleaseInfo(void *info) {
++    CGGradientRelease((CGGradientRef) info);
++}
++
++static O2FunctionRef _CGContextGradientFunction(CGGradientRef gradient)
++{
++    O2FunctionCallbacks callbacks = {0, _CGGradientEvaluate, _CGGradientReleaseInfo};
++
++    return O2FunctionCreate(CGGradientRetain(gradient), 1, NULL,
++                            gradient->_componentCount, NULL, &callbacks);
++}
++/* END_CG_CONTEXT_GRADIENT_FUNCTION */
++
++/* START_CG_CONTEXT_DRAW_LINEAR_GRADIENT */
++/* CONTRACT: draws an axial O2Shading from startPoint to endPoint using the
++ *   gradient's stops, with options controlling extension before start and
++ *   after end; existing clip and mask state is honored by O2ContextDrawShading. */
+ void CGContextDrawLinearGradient(CGContextRef c,
+                                  CGGradientRef gradient, CGPoint startPoint, CGPoint endPoint,
+                                  CGGradientDrawingOptions options)
+ {
+-    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
++    if (c == NULL || gradient == NULL)
++        return;
++
++    O2FunctionRef function = _CGContextGradientFunction(gradient);
++    O2ShadingRef shading = O2ShadingCreateAxial(
++            (O2ColorSpaceRef) gradient->_colorSpace,
++            O2PointMake(startPoint.x, startPoint.y),
++            O2PointMake(endPoint.x, endPoint.y), function,
++            (options & kCGGradientDrawsBeforeStartLocation) != 0,
++            (options & kCGGradientDrawsAfterEndLocation) != 0);
++
++    O2ContextDrawShading((O2ContextRef) c, shading);
++    O2ShadingRelease(shading);
++    O2FunctionRelease(function);
+ }
++/* END_CG_CONTEXT_DRAW_LINEAR_GRADIENT */
+ 
++/* START_CG_CONTEXT_DRAW_RADIAL_GRADIENT */
++/* CONTRACT: draws a radial O2Shading between the two centers and radii using
++ *   the gradient's stops and the same extension options as the axial case. */
+ void CGContextDrawRadialGradient(CGContextRef c,
+                                  CGGradientRef gradient, CGPoint startCenter, CGFloat startRadius,
+                                  CGPoint endCenter, CGFloat endRadius, CGGradientDrawingOptions options)
+ {
+-    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
++    if (c == NULL || gradient == NULL)
++        return;
++
++    O2FunctionRef function = _CGContextGradientFunction(gradient);
++    O2ShadingRef shading = O2ShadingCreateRadial(
++            (O2ColorSpaceRef) gradient->_colorSpace,
++            O2PointMake(startCenter.x, startCenter.y), startRadius,
++            O2PointMake(endCenter.x, endCenter.y), endRadius, function,
++            (options & kCGGradientDrawsBeforeStartLocation) != 0,
++            (options & kCGGradientDrawsAfterEndLocation) != 0);
++
++    O2ContextDrawShading((O2ContextRef) c, shading);
++    O2ShadingRelease(shading);
++    O2FunctionRelease(function);
+ }
++/* END_CG_CONTEXT_DRAW_RADIAL_GRADIENT */
+ 
++/* START_CG_CONTEXT_DRAW_TILED_IMAGE */
++/* CONTRACT: clips to rect in user space and draws full-size copies of image
++ *   whose top-left corners lie on rect.origin + (i*width, j*height); the
++ *   intersection with the existing clip/mask determines the visible pixels. */
+ void CGContextDrawTiledImage(CGContextRef c, CGRect rect, CGImageRef image)
+ {
+-    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
++    if (c == NULL || image == NULL)
++        return;
++
++    CGFloat tileWidth = (CGFloat) CGImageGetWidth(image);
++    CGFloat tileHeight = (CGFloat) CGImageGetHeight(image);
++
++    if (tileWidth <= 0.0 || tileHeight <= 0.0 ||
++        rect.size.width <= 0.0 || rect.size.height <= 0.0)
++        return;
++
++    CGFloat minX = CGRectGetMinX(rect);
++    CGFloat minY = CGRectGetMinY(rect);
++    CGFloat maxX = CGRectGetMaxX(rect);
++    CGFloat maxY = CGRectGetMaxY(rect);
++
++    CGContextSaveGState(c);
++    CGContextClipToRect(c, rect);
++
++    if (tileWidth == 1.0 && tileHeight == 1.0) {
++        /* a single pixel tiled is a solid fill; scaling it once avoids width*height draws */
++        CGContextDrawImage(c, rect, image);
++        CGContextRestoreGState(c);
++
++        return;
++    }
++
++    for (long j = 0; ; j++) {
++        CGFloat y = minY + (CGFloat) j * tileHeight;
++
++        if (y >= maxY)
++            break;
++
++        for (long i = 0; ; i++) {
++            CGFloat x = minX + (CGFloat) i * tileWidth;
++
++            if (x >= maxX)
++                break;
++
++            CGContextDrawImage(c, CGRectMake(x, y, tileWidth, tileHeight), image);
++        }
++    }
++
++    CGContextRestoreGState(c);
+ }
++/* END_CG_CONTEXT_DRAW_TILED_IMAGE */
+ 
+ void CGContextShowGlyphsAtPositions(CGContextRef c,
+                                     const CGGlyph * glyphs, const CGPoint * Lpositions,
+diff --git a/CoreGraphics/CGGradient+internal.h b/CoreGraphics/CGGradient+internal.h
+new file mode 100644
+index 0000000..a6f71be
+--- /dev/null
++++ b/CoreGraphics/CGGradient+internal.h
+@@ -0,0 +1,19 @@
++/* Internal representation of CGGradient for the CoreGraphics gradient drawers.
++ * START_CG_GRADIENT_INTERNAL
++ * CONTRACT: a CGGradient is a reference-counted struct holding a retained
++ *   color space and count color stops, each with _componentCount components
++ *   (color components followed by alpha), and a monotonically nondecreasing location in
++ *   [0,1]. CGContext.m reads these fields to build the O2Function passed to
++ *   O2ShadingCreateAxial/Radial.
++ * END_CG_GRADIENT_INTERNAL */
++#import <CoreGraphics/CGColorSpace.h>
++#import <CoreGraphics/CGGradient.h>
++
++struct CGGradient {
++    CFIndex _retainCount;
++    CGColorSpaceRef _colorSpace;
++    size_t _stopCount;
++    size_t _componentCount;
++    CGFloat *_components;
++    CGFloat *_locations;
++};
+diff --git a/CoreGraphics/CGGradient.m b/CoreGraphics/CGGradient.m
+index 60af5a4..2efe4e5 100644
+--- a/CoreGraphics/CGGradient.m
++++ b/CoreGraphics/CGGradient.m
+@@ -1,56 +1,137 @@
+ #import <CoreGraphics/CGColor.h>
++#import <CoreGraphics/CGColorSpace.h>
+ #import <CoreGraphics/CGGradient.h>
+ #import <Foundation/NSString.h>
++#include <stdlib.h>
++#include <string.h>
++#import "CGGradient+internal.h"
+ 
++/* START_CG_GRADIENT_CREATE_WITH_COLOR_COMPONENTS
++ * CONTRACT: returns a reference-counted gradient of count stops built from
++ *   colorSpace's components plus alpha; locations may be NULL for uniform
++ *   spacing. Returns NULL for invalid inputs so CGContextDraw*Gradient can
++ *   reject it safely.
++ * END_CG_GRADIENT_CREATE_WITH_COLOR_COMPONENTS */
+ CGGradientRef CGGradientCreateWithColorComponents(CGColorSpaceRef colorSpace,
+                                                   const CGFloat components[],
+                                                   const CGFloat locations[],
+                                                   size_t count)
+ {
+-    return NULL;
++    if (colorSpace == NULL || components == NULL || count == 0)
++        return NULL;
++
++    size_t componentCount = CGColorSpaceGetNumberOfComponents(colorSpace) + 1;
++    CGGradientRef result = calloc(1, sizeof(struct CGGradient));
++
++    if (result == NULL)
++        return NULL;
++
++    result->_retainCount = 1;
++    result->_colorSpace = CGColorSpaceRetain(colorSpace);
++    result->_stopCount = count;
++    result->_componentCount = componentCount;
++    result->_components = malloc(count * componentCount * sizeof(CGFloat));
++    result->_locations = malloc(count * sizeof(CGFloat));
++
++    if (result->_components == NULL || result->_locations == NULL) {
++        CGGradientRelease(result);
++        return NULL;
++    }
++
++    memcpy(result->_components, components,
++           count * componentCount * sizeof(CGFloat));
++
++    if (locations == NULL) {
++        for (size_t i = 0; i < count; i++)
++            result->_locations[i] = (count == 1) ? 0.0 : (CGFloat) i / (CGFloat)(count - 1);
++    } else {
++        CGFloat previous = 0.0;
++
++        for (size_t i = 0; i < count; i++) {
++            CGFloat location = locations[i];
++
++            if (location < 0.0)
++                location = 0.0;
++            if (location > 1.0)
++                location = 1.0;
++            if (location < previous)
++                location = previous;
++            result->_locations[i] = location;
++            previous = location;
++        }
++    }
++
++    return result;
+ }
+ 
++/* START_CG_GRADIENT_CREATE_WITH_COLORS
++ * CONTRACT: converts an array of CGColorRef in the same color space into
++ *   component arrays and delegates to CGGradientCreateWithColorComponents.
++ *   A color whose component count differs is rejected instead of filling with zeros.
++ * END_CG_GRADIENT_CREATE_WITH_COLORS */
+ CGGradientRef CGGradientCreateWithColors(CGColorSpaceRef colorSpace,
+                                          CFArrayRef colors,
+                                          const CGFloat locations[])
+ {
+-    CFIndex i, count = CFArrayGetCount(colors);
+-    size_t numberOfComponents =
+-            CGColorSpaceGetNumberOfComponents(colorSpace) + 1;
+-    CGFloat components[count * numberOfComponents];
++    if (colorSpace == NULL || colors == NULL)
++        return NULL;
+ 
+-    for (i = 0; i < count; i++) {
++    CFIndex count = CFArrayGetCount(colors);
++
++    if (count <= 0)
++        return NULL;
++
++    size_t componentCount = CGColorSpaceGetNumberOfComponents(colorSpace) + 1;
++    CGFloat *components = malloc((size_t) count * componentCount * sizeof(CGFloat));
++
++    if (components == NULL)
++        return NULL;
++
++    for (CFIndex i = 0; i < count; i++) {
+         CGColorRef color = (CGColorRef) CFArrayGetValueAtIndex(colors, i);
+-        size_t checkNumberOfComponents = CGColorGetNumberOfComponents(color);
+-        size_t j;
+-
+-        if (checkNumberOfComponents == numberOfComponents) {
+-            const CGFloat *copy = CGColorGetComponents(color);
+-
+-            for (j = 0; j < numberOfComponents; j++)
+-                components[i * numberOfComponents + j] = components[j];
+-        } else {
+-            NSLog(@"CGGradientCreateWithColors, color spaces don't match, "
+-                  @"conversion not implemented");
+-            for (j = 0; j < numberOfComponents; j++)
+-                components[i * numberOfComponents + j] = 0;
++
++        if (color == NULL || CGColorGetNumberOfComponents(color) != componentCount) {
++            free(components);
++            return NULL;
+         }
++
++        const CGFloat *copy = CGColorGetComponents(color);
++
++        for (size_t j = 0; j < componentCount; j++)
++            components[(size_t) i * componentCount + j] = copy[j];
+     }
+ 
+-    return CGGradientCreateWithColorComponents(colorSpace, components,
+-                                               locations, count);
++    CGGradientRef result = CGGradientCreateWithColorComponents(colorSpace,
++            components, locations, (size_t) count);
++
++    free(components);
++    return result;
+ }
+ 
++/* START_CG_GRADIENT_RELEASE
++ * CONTRACT: drops one reference and frees the color space, stop arrays and
++ *   the struct when the last reference goes away.
++ * END_CG_GRADIENT_RELEASE */
+ void CGGradientRelease(CGGradientRef self) {
+-    if (self == NULL)
++    if (self == NULL || __sync_sub_and_fetch(&self->_retainCount, 1) > 0)
+         return;
+ 
+-    CFRelease(self);
++    if (self->_colorSpace != NULL)
++        CGColorSpaceRelease(self->_colorSpace);
++    if (self->_components != NULL)
++        free(self->_components);
++    if (self->_locations != NULL)
++        free(self->_locations);
++    free(self);
+ }
+ 
++/* START_CG_GRADIENT_RETAIN
++ * CONTRACT: adds one reference to a live gradient, balanced by CGGradientRelease.
++ * END_CG_GRADIENT_RETAIN */
+ CGGradientRef CGGradientRetain(CGGradientRef self) {
+     if (self == NULL)
+         return NULL;
+ 
+-    return (CGGradientRef) CFRetain(self);
++    __sync_add_and_fetch(&self->_retainCount, 1);
++    return self;
+ }

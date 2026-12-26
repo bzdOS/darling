@@ -1330,5 +1330,6 @@ cocotron cocotron-appkit-child-window-roles.patch
 libkqueue libkqueue-kqueue-stat-exact.patch
 # kqueue stat follows XNU's ABI branches and fstatat rules
 xnu xnu-emulation-kqueue-stat-xnu.patch
+cocotron cg-gradients.patch
 # cocotron-layer-border-ring.patch: draw CALayer border as an even-odd ring between the outer cornerRadius contour and the inset contour; checked by layer-corner-probe.
 cocotron cocotron-layer-border-ring.patch
