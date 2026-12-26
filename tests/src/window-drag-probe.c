@@ -49,6 +49,26 @@ static long screen_w, screen_h;
 static long left, top;
 static int downs, ups;
 
+/* A wait whose condition never becomes true fails the case that reports next: the
+ * red line carries what was awaited and the state that took its place. */
+static int wait_failures;
+static char wait_failed[512];
+
+static int await_event(const char *what, int (*ready)(void *), void (*describe)(void *, char *, size_t),
+		void *ctx, int milliseconds)
+{
+	if (probe_await(what, ready, describe, ctx, milliseconds))
+		return 1;
+	if (wait_failures == 0) {
+		char got[200] = "state unknown";
+		if (describe)
+			describe(ctx, got, sizeof got);
+		snprintf(wait_failed, sizeof wait_failed, "%s: %s", what, got);
+	}
+	wait_failures++;
+	return 0;
+}
+
 static void die(const char *what)
 {
 	const char *why = dlerror();
@@ -76,6 +96,7 @@ struct wait_state {
 	Point want;
 	Point alt;
 	int has_alt;
+	int want_ups;
 	long want_shape;
 	double want_width;
 	unsigned long buttons;
@@ -176,15 +197,16 @@ static void describe_pointer_at(void *ctx, char *buf, size_t n)
 
 static int ready_released(void *ctx)
 {
-	(void)ctx;
-	return ups >= 1 && pressed_buttons() == 0;
+	struct wait_state *w = ctx;
+	return (!w->want_ups || ups >= 1) && pressed_buttons() == 0;
 }
 
 static void describe_released(void *ctx, char *buf, size_t n)
 {
-	(void)ctx;
-	snprintf(buf, n, "ups=%d pressedMouseButtons=%lu _pointerButtonMask=%ld (wanted ups>=1 and no buttons)",
-		ups, pressed_buttons(), ivar_signed(display, "WaylandDisplay", "_pointerButtonMask", 4));
+	struct wait_state *w = ctx;
+	snprintf(buf, n, "ups=%d pressedMouseButtons=%lu _pointerButtonMask=%ld (wanted %s)",
+		ups, pressed_buttons(), ivar_signed(display, "WaylandDisplay", "_pointerButtonMask", 4),
+		w->want_ups ? "ups>=1 and no buttons" : "no buttons held");
 }
 
 struct locate_state {
@@ -366,7 +388,7 @@ static void point_at(long x, long y, long at_left, long at_top, long alt_left, l
 	if (!pos_known(at_left, at_top)) {
 		w.before = pointer_in_window();
 		send_point(x, y);
-		probe_await("wl_pointer.enter/motion", ready_pointer_moved, describe_pointer_moved, &w, 300);
+		await_event("wl_pointer.enter/motion", ready_pointer_moved, describe_pointer_moved, &w, 300);
 		return;
 	}
 	w.want = local_of(x, y, at_left, at_top);
@@ -374,7 +396,7 @@ static void point_at(long x, long y, long at_left, long at_top, long alt_left, l
 	if (w.has_alt)
 		w.alt = local_of(x, y, alt_left, alt_top);
 	send_point(x, y);
-	probe_await("wl_pointer.enter/motion", ready_pointer_at, describe_pointer_at, &w, 300);
+	await_event("wl_pointer.enter/motion", ready_pointer_at, describe_pointer_at, &w, 300);
 }
 
 /* a point outside the window (an edge, full screen, a closed window) gives no enter */
@@ -391,7 +413,7 @@ static void button(int down)
 	w.acts = downs + ups;
 	w.wl_buttons = ivar_signed(display, "WaylandDisplay", "_pointerButtonMask", 4);
 	send_button(down);
-	probe_await(down ? "wl_pointer.button press" : "wl_pointer.button release",
+	await_event(down ? "wl_pointer.button press" : "wl_pointer.button release",
 		ready_button, describe_button, &w, 500);
 }
 
@@ -406,10 +428,14 @@ static long direction(id asked, double x, double y)
 
 static void result(const char *name, int ok, const char *detail)
 {
-	printf("WINDOW-DRAG %s %s (%s)\n", name, ok ? "ok" : "FAIL", detail);
+	int passed = ok && wait_failures == 0;
+	printf("WINDOW-DRAG %s %s (%s%s%s)\n", name, passed ? "ok" : "FAIL", detail,
+		wait_failures ? "; waited " : "", wait_failures ? wait_failed : "");
 	fflush(stdout);
 	total++;
-	failed += !ok;
+	failed += !passed;
+	wait_failures = 0;
+	wait_failed[0] = '\0';
 }
 
 static id string(const char *text)
@@ -426,7 +452,7 @@ static id open_window(unsigned long style, double w, double h, const char *title
 	SEND(void, id)(made, S("setTitle:"), string(title));
 	SEND(void, id)(made, S("orderFront:"), 0);
 	struct wait_state wait = { made, SEND(id)(made, S("platformWindow")) };
-	probe_await("xdg_toplevel.configure", ready_configured, describe_configured, &wait, 1200);
+	await_event("xdg_toplevel.configure", ready_configured, describe_configured, &wait, 1200);
 	return made;
 }
 
@@ -530,6 +556,7 @@ static int is_at(long at_left, long at_top, long alt_left, long alt_top, Point *
 /* press in the middle of the window, drag by (dx, dy) on the output, release */
 enum drag_expect {
 	DRAG_TAKEN,
+	DRAG_TAKEN_SYSTEM,
 	DRAG_EDGE,
 	DRAG_KEPT
 };
@@ -551,11 +578,12 @@ static struct drag drag_from(long x, long y, long dx, long dy, enum drag_expect 
 	button(1);
 	struct wait_state w;
 	w.window = window;
-	if (expect == DRAG_TAKEN) {
-		probe_await("wl_pointer.leave gives the view its mouseUp", ready_released, describe_released, 0, 800);
+	if (expect == DRAG_TAKEN || expect == DRAG_TAKEN_SYSTEM) {
+		w.want_ups = expect == DRAG_TAKEN;
+		await_event("wl_pointer.leave gives the view its mouseUp", ready_released, describe_released, &w, 800);
 	} else if (expect == DRAG_EDGE) {
 		w.want_shape = 0;
-		probe_await("wl_pointer.leave clears the resize cursor after the edge press",
+		await_event("wl_pointer.leave clears the resize cursor after the edge press",
 			ready_shape, describe_shape, &w, 800);
 	} else {
 		probe_drain();
@@ -644,17 +672,17 @@ int main(void)
 	struct wait_state w = { 0, SEND(id)(fixed, S("platformWindow")) };
 	SEND(void)(fixed, S("close"));
 	SEND(void)(titled, S("close"));
-	probe_await("_orderedOut after closing fixed and titled", ready_ordered_out, describe_ordered_out, &w, 800);
+	await_event("_orderedOut after closing fixed and titled", ready_ordered_out, describe_ordered_out, &w, 800);
 	found = locate();
 
 	display = SEND(id)(C("NSDisplay"), S("currentDisplay"));
 	point_outside(left + 398, top + 150);
 	w.want_shape = SHAPE_E_RESIZE;
-	probe_await("wl_pointer.motion sets the resize cursor", ready_shape, describe_shape, &w, 300);
+	await_event("wl_pointer.motion sets the resize cursor", ready_shape, describe_shape, &w, 300);
 	long at_edge = ivar_signed(display, "WaylandDisplay", "_resizeShape", 4);
 	point_at(left + 200, top + 150, left, top, POS_UNKNOWN, POS_UNKNOWN);
 	w.want_shape = 0;
-	probe_await("wl_pointer.motion clears the resize cursor", ready_shape, describe_shape, &w, 300);
+	await_event("wl_pointer.motion clears the resize cursor", ready_shape, describe_shape, &w, 300);
 	long in_middle = ivar_signed(display, "WaylandDisplay", "_resizeShape", 4);
 	snprintf(detail, sizeof detail, "edge=%ld middle=%ld", at_edge, in_middle);
 	result("edge-shows-resize-cursor", found && at_edge == SHAPE_E_RESIZE && in_middle == 0, detail);
@@ -686,7 +714,7 @@ int main(void)
 		POS_UNKNOWN, POS_UNKNOWN);
 	w.window = window;
 	w.want_width = frame.w + 78;
-	probe_await("xdg_toplevel.configure after the edge resize", ready_width, describe_width, &w, 700);
+	await_event("xdg_toplevel.configure after the edge resize", ready_width, describe_width, &w, 700);
 	Rect grown = rect_of(window, "frame");
 	snprintf(detail, sizeof detail, "width=%.0f->%.0f downs=%d ups=%d pressed-after=%lu",
 	    frame.w, grown.w, d.downs, d.ups, d.after);
@@ -696,10 +724,13 @@ int main(void)
 	/* movable by the background: a view that lets the press move the window */
 	SEND(void, signed char)(window, S("setMovableByWindowBackground:"), 1);
 	use_content_view("NSView");
-	d = drag_window(-100, -60, DRAG_TAKEN);
+	d = drag_window(-100, -60, DRAG_TAKEN_SYSTEM);
 	moved = is_at(left - 100, top - 60, POS_UNKNOWN, POS_UNKNOWN, &seen);
-	snprintf(detail, sizeof detail, "moved=%d read=%.0f,%.0f pressed-after=%lu", moved, seen.x, seen.y, d.after);
-	result("background-press-moves-the-window", moved && d.after == 0, detail);
+	snprintf(detail, sizeof detail,
+	    "moved=%d read=%.0f,%.0f downs=%d ups-held=%d ups=%d held=%lu pressed-after=%lu",
+	    moved, seen.x, seen.y, d.downs, d.ups_held, d.ups, d.held, d.after);
+	result("background-press-moves-the-window",
+	    moved && d.downs == 0 && d.ups_held == 0 && d.ups == 0 && d.held == 0 && d.after == 0, detail);
 	if (moved) {
 		left -= 100;
 		top -= 60;
@@ -715,7 +746,7 @@ int main(void)
 	/* the row of a trailing accessory view, 30 points high: empty to the left of the view */
 	w.platform = SEND(id)(window, S("platformWindow"));
 	SEND(void)(window, S("close"));
-	probe_await("_orderedOut after closing the undecorated window", ready_ordered_out, describe_ordered_out, &w, 500);
+	await_event("_orderedOut after closing the undecorated window", ready_ordered_out, describe_ordered_out, &w, 500);
 	window = open_window(TITLED, 400, 300, "window-drag-floating");
 	Rect tab = { 0, 0, 100, 30 };
 	id tabs = SEND(id, Rect)(SEND(id)(C("NSView"), S("alloc")), S("initWithFrame:"), tab);
@@ -723,29 +754,39 @@ int main(void)
 	SEND(void, id)(accessory, S("setView:"), tabs);
 	SEND(void, long)(accessory, S("setLayoutAttribute:"), 6);
 	SEND(void, id)(window, S("addTitlebarAccessoryViewController:"), accessory);
-	probe_await("title-bar strip layout", ready_strip, describe_strip, 0, 500);
+	await_event("title-bar strip layout", ready_strip, describe_strip, 0, 500);
 	found = locate();
 	/* the row is what lies above the content view */
 	Rect under = rect_of(SEND(id)(window, S("contentView")), "frame"), outer = rect_of(window, "frame");
-	d = drag_from(left + 100, top + (long)(outer.h - under.y - under.h) - 15, 80, 50, DRAG_TAKEN,
-		left, top);
+	struct drag d_taken = drag_from(left + 100, top + (long)(outer.h - under.y - under.h) - 15, 80, 50,
+		DRAG_TAKEN_SYSTEM, left, top);
 	moved = is_at(left + 80, top + 50, POS_UNKNOWN, POS_UNKNOWN, &seen);
 	if (moved) {
 		left += 80;
 		top += 50;
 	}
-	drag_from(left + 100, top + 150, -80, -50, DRAG_KEPT, left, top);
+	struct drag d_kept = drag_from(left + 100, top + 150, -80, -50, DRAG_KEPT, left, top);
 	stayed = is_at(left, top, left - 80, top - 50, &seen);
-	snprintf(detail, sizeof detail, "found=%d moved=%d content-press-stayed=%d pressed-after=%lu",
-	    found, moved, stayed, d.after);
-	result("title-bar-strip-moves-the-window", found && moved && stayed && d.after == 0, detail);
+	snprintf(detail, sizeof detail,
+	    "found=%d moved=%d content-press-stayed=%d"
+	    " taken downs=%d ups-held=%d ups=%d held=%lu after=%lu"
+	    " kept downs=%d ups-held=%d ups=%d held=%lu after=%lu",
+	    found, moved, stayed,
+	    d_taken.downs, d_taken.ups_held, d_taken.ups, d_taken.held, d_taken.after,
+	    d_kept.downs, d_kept.ups_held, d_kept.ups, d_kept.held, d_kept.after);
+	result("title-bar-strip-moves-the-window",
+	    found && moved && stayed &&
+	    d_taken.downs == 0 && d_taken.ups_held == 0 && d_taken.ups == 0 &&
+	    d_taken.held == 0 && d_taken.after == 0 &&
+	    d_kept.downs == 0 && d_kept.ups_held == 0 && d_kept.ups == 0 &&
+	    d_kept.held == 1 && d_kept.after == 0, detail);
 
 	/* a tiled window: the compositor ignores the request, and the release is the only one */
 	w.platform = SEND(id)(window, S("platformWindow"));
 	SEND(void)(window, S("close"));
-	probe_await("_orderedOut after closing the titled window", ready_ordered_out, describe_ordered_out, &w, 500);
+	await_event("_orderedOut after closing the titled window", ready_ordered_out, describe_ordered_out, &w, 500);
 	window = open_window(RESIZABLE, 400, 300, "window-drag-tiled");
-	probe_await("compositor tile of the new window", ready_tiled, describe_tiled, 0, 800);
+	await_event("compositor tile of the new window", ready_tiled, describe_tiled, 0, 800);
 	use_content_view("DragProbeDragView");
 	point_outside(screen_w / 2 + 1, screen_h / 2);
 	d = drag_from(screen_w / 2, screen_h / 2, 60, 40, DRAG_KEPT, POS_UNKNOWN, POS_UNKNOWN);
@@ -756,7 +797,7 @@ int main(void)
 	/* in full screen: a held press asks the window system for nothing, and a press on the background of a window
 	 * movable by it starts no drag of AppKit's own, which would take the event loop until the release */
 	SEND(void, id)(window, S("toggleFullScreen:"), 0);
-	probe_await("xdg_toplevel.configure full screen", ready_fullscreen, describe_fullscreen, 0, 3000);
+	await_event("xdg_toplevel.configure full screen", ready_fullscreen, describe_fullscreen, 0, 3000);
 	use_content_view("DragProbePressView");
 	point_outside(screen_w / 2 + 1, screen_h / 2);
 	point_outside(screen_w / 2, screen_h / 2);
@@ -768,16 +809,20 @@ int main(void)
 	Rect filled = rect_of(window, "frame");
 	SEND(void, signed char)(window, S("setMovableByWindowBackground:"), 1);
 	use_content_view("NSView");
-	drag_from(screen_w / 2, screen_h / 2, 60, 40, DRAG_KEPT, POS_UNKNOWN, POS_UNKNOWN);
+	struct drag d_full = drag_from(screen_w / 2, screen_h / 2, 60, 40, DRAG_KEPT, POS_UNKNOWN, POS_UNKNOWN);
 	Rect kept = rect_of(window, "frame");
-	snprintf(detail, sizeof detail, "width=%.0f held=%lu taken=%d frame=%.0f,%.0f->%.0f,%.0f",
-	    filled.w, holding, (int)taken, filled.x, filled.y, kept.x, kept.y);
-	result("a-window-in-full-screen-is-not-dragged",
-	    filled.w == screen_w && holding == 1 && taken == 0 && kept.x == filled.x && kept.y == filled.y, detail);
-
 	w.platform = SEND(id)(window, S("platformWindow"));
 	SEND(void)(window, S("close"));
-	probe_await("_orderedOut after the last close", ready_ordered_out, describe_ordered_out, &w, 300);
+	int closed = await_event("_orderedOut after the last close", ready_ordered_out, describe_ordered_out, &w, 300);
+	snprintf(detail, sizeof detail,
+	    "width=%.0f held=%lu taken=%d frame=%.0f,%.0f->%.0f,%.0f"
+	    " closed=%d downs=%d ups-held=%d ups=%d pressed-held=%lu pressed-after=%lu",
+	    filled.w, holding, (int)taken, filled.x, filled.y, kept.x, kept.y,
+	    closed, d_full.downs, d_full.ups_held, d_full.ups, d_full.held, d_full.after);
+	result("a-window-in-full-screen-is-not-dragged",
+	    filled.w == screen_w && holding == 1 && taken == 0 && kept.x == filled.x && kept.y == filled.y &&
+	    closed && d_full.downs == 0 && d_full.ups_held == 0 && d_full.ups == 0 &&
+	    d_full.held == 1 && d_full.after == 0, detail);
 
 	if (failed)
 		printf("PROBE-FAIL window-drag: %d of %d cases failed\n", failed, total);
