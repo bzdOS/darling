@@ -1,0 +1,109 @@
+diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
+index fdc21a6..2e4b189 100644
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -459,9 +459,10 @@ static BOOL _allowsAutomaticWindowTabbing;
+     /* END_NSWINDOW_UNREGISTER */
+     [[NSNotificationCenter defaultCenter] removeObserver: self];
+     /* START_NSWINDOW_CHILD_ORDER */
+-    // a child that outlives its parent must not keep a pointer to it
+-    [_childWindows makeObjectsPerformSelector: @selector(setParentWindow:)
+-                                   withObject: nil];
++    // a child that outlives its parent must not keep a pointer to it; the copy survives the detach removing it
++    [[[_childWindows copy] autorelease]
++            makeObjectsPerformSelector: @selector(setParentWindow:)
++                            withObject: nil];
+     /* END_NSWINDOW_CHILD_ORDER */
+     [_childWindows release];
+     /* START_NSWINDOW_CHILD_LIST_GONE */
+@@ -1382,11 +1383,30 @@ static BOOL _allowsAutomaticWindowTabbing;
+ }
+ 
+ - (void) setParentWindow: (NSWindow *) value {
+-    _parentWindow = value;
+     /* START_NSWINDOW_CHILD_SETPARENT */
++    /* One place moves the child between the two parents' child lists: addChildWindow:,
++     * removeChildWindow:, a direct setParentWindow: and a dying parent all come here. */
++    if (value == _parentWindow) {
++        if ([_platformWindow respondsToSelector: @selector(setParentPlatformWindow:)])
++            [_platformWindow setParentPlatformWindow: [value platformWindow]];
++        return;
++    }
++    NSWindow *oldParent = _parentWindow;
++    /* The old parent's list may hold the last reference to this window. */
++    [self retain];
++    _parentWindow = value;
++    if (oldParent != nil)
++        [oldParent->_childWindows removeObjectIdenticalTo: self];
++    if (value != nil) {
++        if (value->_childWindows == nil)
++            value->_childWindows = [NSMutableArray new];
++        if ([value->_childWindows indexOfObjectIdenticalTo: self] == NSNotFound)
++            [value->_childWindows addObject: self];
++    }
+     /* A shown window gets a fresh surface when its role changes; the backend decides. */
+     if ([_platformWindow respondsToSelector: @selector(setParentPlatformWindow:)])
+         [_platformWindow setParentPlatformWindow: [value platformWindow]];
++    [self release];
+     /* END_NSWINDOW_CHILD_SETPARENT */
+ }
+ 
+@@ -3535,6 +3555,10 @@ static BOOL _allowsAutomaticWindowTabbing;
+ // that could outlive the end of the sheet.
+ - (NSWindow *) sheetParent {
+     for (NSWindow *candidate in [NSApp windows]) {
++        /* In NSRunAllSheetsAsModalPanel mode the modal sheet carries the context itself:
++         * it must never answer that it is its own parent. */
++        if (candidate == self)
++            continue;
+         if ([[candidate _sheetContext] sheet] == self)
+             return candidate;
+ 
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index e940f2b..c0370c3 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -555,13 +555,12 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+             [self _presentFrame];
+         [self _commitParentSurface];
+     } else if (_xdgToplevel != NULL) {
++        /* START_WAYLAND_CHILD_ROLE_NONBLOCKING */
++        /* Ask for a configure and let the display's event loop bring it. A blocking dispatch
++         * here runs every listener inside an AppKit setter and never ends if no configure comes. */
+         [self _requestConfigure];
+-        struct wl_display *wlDisplay = [_waylandDisplay waylandDisplay];
+-        while (_surfaceState == WaylandSurfaceAwaitingConfigure && !_configureHeld) {
+-            if (wl_display_dispatch(wlDisplay) < 0)
+-                break;
+-        }
+         [_waylandDisplay wakeEventLoop];
++        /* END_WAYLAND_CHILD_ROLE_NONBLOCKING */
+     }
+     [self _syncDescendantRoles];
+ }
+@@ -982,12 +981,22 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+ }
+ 
+ - (void) setStyleMask: (NSUInteger) mask {
++    /* START_WAYLAND_CHILD_STYLE_ROLE */
++    /* A child with no title is a subsurface; a titled one is a toplevel. Keep the surface role
++     * in step with the style this window is shown with. */
++    BOOL wasSubsurface = [self _wantsSubsurface];
++    /* END_WAYLAND_CHILD_STYLE_ROLE */
+     /* START_WAYLAND_ASSIGNED_FRAME */
+     BOOL changesFullScreen = ((mask ^ _styleMask) & NSWindowStyleMaskFullScreen) != 0;
+     _styleMask = mask;
+-    /* START_WAYLAND_DECORATION_MODE */
+-    [_decoration setModeForStyleMask: mask];
+-    /* END_WAYLAND_DECORATION_MODE */
++    BOOL isSubsurface = [self _wantsSubsurface];
++    if (wasSubsurface != isSubsurface) {
++        [self _syncSurfaceRole];
++    } else {
++        /* START_WAYLAND_DECORATION_MODE */
++        [_decoration setModeForStyleMask: mask];
++        /* END_WAYLAND_DECORATION_MODE */
++    }
+     [self _applySizeLimits];
+     /* a surface without a configure is told when it asks for one */
+     if (changesFullScreen && _xdgToplevel != NULL && _surfaceState != WaylandSurfaceUnconfigured) {

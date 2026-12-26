@@ -1324,6 +1324,8 @@ cocotron cocotron-appkit-behavior-view-stubs.patch
 # cocotron-view-animation-stubs.patch: view alpha accessors, layer alpha propagation and threaded NSAnimation timer
 cocotron cocotron-view-animation-stubs.patch
 cocotron cocotron-onyx2d-clip-path-3.patch
+# cocotron-appkit-child-window-roles.patch: keep child roles in step with parent and style mask
+cocotron cocotron-appkit-child-window-roles.patch
 # fstat on a kqueue matches XNU kqueue_stat exactly
 libkqueue libkqueue-kqueue-stat-exact.patch
 # kqueue stat follows XNU's ABI branches and fstatat rules
