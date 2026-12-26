@@ -85,7 +85,7 @@ static float fit_float(id self, SEL sel, float v) { return v * 2.0f; }
 
 static struct { const char *name, *types; } table[] = {
 	{ "noteObject:", "v@:@" },
-	{ "sum8:::::::", "q@:qqqqqqqq" },
+	{ "sum8::::::::", "q@:qqqqqqqq" },
 	{ "scale:with:", "d@:dd" },
 	{ "inset:by:", "{NSRect={NSPoint=dd}{NSSize=dd}}@:{NSRect={NSPoint=dd}{NSSize=dd}}d" },
 	{ "echo:", "@@:@" },
@@ -95,8 +95,9 @@ static struct { const char *name, *types; } table[] = {
 	{ "twice:", "f@:f" },
 };
 
-static id fip_signature(id self, SEL sel)
+static id fip_signature(id self, SEL _cmd, SEL sel)
 {
+	(void)_cmd;
 	const char *name = sel_getName(sel);
 	unsigned i;
 	for (i = 0; i < sizeof table / sizeof table[0]; i++)
@@ -120,7 +121,7 @@ int main(void)
 	Class objc_object = objc_getClass("NSObject");
 	Class target_cls = objc_allocateClassPair(objc_object, "FITarget", 0);
 	class_addMethod(target_cls, S("noteObject:"), (void *)fit_note, "v@:@");
-	class_addMethod(target_cls, S("sum8:::::::"), (void *)fit_sum8, "q@:qqqqqqqq");
+	class_addMethod(target_cls, S("sum8::::::::"), (void *)fit_sum8, "q@:qqqqqqqq");
 	class_addMethod(target_cls, S("scale:with:"), (void *)fit_scale, "d@:dd");
 	class_addMethod(target_cls, S("inset:by:"), (void *)fit_inset,
 		"{NSRect={NSPoint=dd}{NSSize=dd}}@:{NSRect={NSPoint=dd}{NSSize=dd}}d");
@@ -153,7 +154,7 @@ int main(void)
 	MSG(void)(proxy, S("noteObject:"), token);
 	res("void-object", got_object == token);
 
-	long sum = MSG(long)(proxy, S("sum8:::::::"),
+	long sum = MSG(long)(proxy, S("sum8::::::::"),
 		1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L);
 	res("int-six-regs-two-stack", sum == 36 && got_eights[5] == 6 && got_eights[6] == 7 && got_eights[7] == 8);
 
@@ -173,7 +174,7 @@ int main(void)
 	NSPoint pt = { 3.5, -1.25 }, shifted = MSG(NSPoint)(proxy, S("shift:by:"), pt, 2.0);
 	res("NSPoint-arg-and-return", shifted.x == 5.5 && shifted.y == -3.25);
 
-	float fl = MSG(float)(proxy, S("twice:"), 18.125f);
+	float fl = ((float (*)(id, SEL, float))objc_msgSend)(proxy, S("twice:"), 18.125f);
 	res("return-float", fl == 36.25f);
 
 	objc_release(target);
