@@ -1,0 +1,960 @@
+diff --git a/AppKit/NSDraggingItem.m b/AppKit/NSDraggingItem.m
+index 9461efe..a3498e1 100644
+--- a/AppKit/NSDraggingItem.m
++++ b/AppKit/NSDraggingItem.m
+@@ -22,16 +22,34 @@
+ NSDraggingImageComponentKey const NSDraggingImageComponentIconKey = @"icon";
+ NSDraggingImageComponentKey const NSDraggingImageComponentLabelKey = @"label";
+ 
++/* Apple keeps -contents of a component in a private header; the backend needs it. */
++@interface NSDraggingImageComponent ()
++@property (retain) id contents;
++@end
++
+ @implementation NSDraggingImageComponent
+ 
+-- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
++@synthesize key = _key;
++@synthesize contents = _contents;
++@synthesize frame = _frame;
++
+++ (instancetype) draggingImageComponentWithKey: (NSDraggingImageComponentKey) key
+ {
+-    return [NSMethodSignature signatureWithObjCTypes: "v@:"];
++    return [[[self alloc] initWithKey: key] autorelease];
+ }
+ 
+-- (void)forwardInvocation:(NSInvocation *)anInvocation
++- (instancetype) initWithKey: (NSDraggingImageComponentKey) key
+ {
+-    NSLog(@"Stub called: %@ in %@", NSStringFromSelector([anInvocation selector]), [self class]);
++    self = [super init];
++    if (self != nil)
++        _key = [key copy];
++    return self;
++}
++
++- (void) dealloc {
++    [_key release];
++    [_contents release];
++    [super dealloc];
+ }
+ 
+ @end
+@@ -40,6 +58,8 @@ NSDraggingImageComponentKey const NSDraggingImageComponentLabelKey = @"label";
+ 
+ @synthesize item = _item;
+ @synthesize draggingFrame = _draggingFrame;
++@synthesize contents = _contents;
++@synthesize imageComponentsProvider = _imageComponentsProvider;
+ 
+ - (instancetype) initWithPasteboardWriter: (id<NSPasteboardWriting>) pasteboardWriter
+ {
+@@ -51,21 +71,41 @@ NSDraggingImageComponentKey const NSDraggingImageComponentLabelKey = @"label";
+ 
+ - (void) dealloc {
+     [_item release];
++    [_contents release];
++    [_imageComponents release];
++    [_imageComponentsProvider release];
+     [super dealloc];
+ }
+ 
+ - (void) setDraggingFrame: (NSRect) frame contents: (id) contents {
+     _draggingFrame = frame;
++    [_contents release];
++    _contents = [contents retain];
++    [_imageComponentsProvider release];
++    _imageComponentsProvider = nil;
++    [_imageComponents release];
++    _imageComponents = nil;
++    if (contents != nil) {
++        NSDraggingImageComponent *component =
++                [NSDraggingImageComponent draggingImageComponentWithKey:
++                        NSDraggingImageComponentIconKey];
++        component.frame = NSMakeRect(0, 0, frame.size.width, frame.size.height);
++        [component setContents: contents];
++        _imageComponents = [[NSArray alloc] initWithObjects: component, nil];
++    }
+ }
+ 
+-- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
+-{
+-    return [NSMethodSignature signatureWithObjCTypes: "v@:"];
+-}
+-
+-- (void)forwardInvocation:(NSInvocation *)anInvocation
+-{
+-    NSLog(@"Stub called: %@ in %@", NSStringFromSelector([anInvocation selector]), [self class]);
++- (NSArray<NSDraggingImageComponent *> *) imageComponents {
++    if (_imageComponentsProvider != nil) {
++        NSArray<NSDraggingImageComponent *> *(^provider)(void) =
++                [_imageComponentsProvider copy];
++        [_imageComponentsProvider release];
++        _imageComponentsProvider = nil;
++        [_imageComponents release];
++        _imageComponents = [provider() copy];
++        [provider release];
++    }
++    return _imageComponents;
+ }
+ 
+ @end
+diff --git a/AppKit/Wayland.backend/WaylandDragging.h b/AppKit/Wayland.backend/WaylandDragging.h
+index c81dc59..888f703 100644
+--- a/AppKit/Wayland.backend/WaylandDragging.h
++++ b/AppKit/Wayland.backend/WaylandDragging.h
+@@ -16,6 +16,7 @@
+     WaylandOutgoingDrag *_outgoing; // of ours, under way
+     NSMutableArray *_reports;       // of ours, whose source is to hear the end
+     WaylandOutgoingDrag *_unfinished; // reported, its source object still needed
++    NSMutableArray *_icons;         // drag icons waiting for wl_buffer.release
+     NSTimer *_periodic;
+     BOOL _delivering;
+ }
+diff --git a/AppKit/Wayland.backend/WaylandDragging.m b/AppKit/Wayland.backend/WaylandDragging.m
+index 967da3f..228e0cb 100644
+--- a/AppKit/Wayland.backend/WaylandDragging.m
++++ b/AppKit/Wayland.backend/WaylandDragging.m
+@@ -3,8 +3,11 @@
+ #import "WaylandInput.h"
+ #import "WaylandWindow.h"
+ 
++#import <AppKit/NSApplication.h>
+ #import <AppKit/NSDraggingItem.h>
+ #import <AppKit/NSDraggingSession.h>
++#import <AppKit/NSGraphicsContext.h>
++#import <AppKit/NSImage.h>
+ #import <AppKit/NSEvent.h>
+ #import <AppKit/NSPasteboard.h>
+ #import <AppKit/NSView.h>
+@@ -14,11 +17,26 @@
+ #import <Foundation/NSTimer.h>
+ #import <Foundation/NSURL.h>
+ 
++#import <math.h>
++#import <sys/mman.h>
++#import <unistd.h>
++
+ /* of NSWindow-Drag.m, whose header brings all of AppKit */
+ @interface NSWindow (WaylandDraggingReceiver)
+ - (id) _receiverForDragSession: (id<NSDraggingInfo>) session;
+ @end
+ 
++/* NSDraggingDestination declares -draggingEnded: in newer SDKs than the one
++ * bundled here; the selector is sent to any destination that implements it. */
++@interface NSObject (WaylandDragEnded)
++- (void) draggingEnded: (id) sender;
++@end
++
++@class WaylandDragIcon;
++@interface WaylandDragging (WaylandDragIcons)
++- (void) _iconReleased: (WaylandDragIcon *) icon;
++@end
++
+ /* AppKit's period of -draggingUpdated: while the pointer rests */
+ #define DRAG_PERIOD 0.05
+ 
+@@ -204,6 +222,263 @@ static NSDragOperation operationOfAction(uint32_t action, NSDragOperation mask)
+ 
+ @end
+ 
++/* ==========================================================================
++ * The icon under the pointer: a wl_surface with the drag_icon role
++ * ========================================================================== */
++
++/* wl_data_device.start_drag gives its icon surface the drag_icon role. The
++ * surface is destroyed when the drag ends, the wl_buffer only after release. */
++#define DRAG_ICON_MAX 1024
++
++@interface NSDraggingImageComponent (WaylandDragContents)
++- (id) contents;
++@end
++
++@interface WaylandIconPiece : NSObject {
++@public
++    id _contents;
++    NSRect _frame; // window coordinates, bottom-left origin, in points
++}
++@end
++
++@implementation WaylandIconPiece
++
++- (void) dealloc {
++    [_contents release];
++    [super dealloc];
++}
++
++@end
++
++@interface WaylandDragIcon : NSObject {
++@public
++    struct wl_surface *_surface;
++    struct wl_buffer *_buffer;
++    void *_pixels;
++    size_t _length;
++    int _fd;
++    int32_t _width;
++    int32_t _height;
++    int32_t _surfaceWidth;
++    int32_t _surfaceHeight;
++    int32_t _dx;
++    int32_t _dy;
++    BOOL _busy;
++    WaylandDragging *_owner; // not retained, the list that holds the icon
++}
++- (id) initWithDisplay: (WaylandDisplay *) display
++            components: (NSArray *) components
++                 frame: (NSRect) frame
++                 scale: (int32_t) scale
++                   fit: (CGFloat) fit;
++- (void) setOffsetX: (int32_t) dx y: (int32_t) dy;
++- (void) attach;
++- (void) end;
++- (void) disconnect;
++- (BOOL) done;
++@end
++
++static void iconReleased(void *data, struct wl_buffer *buffer) {
++    WaylandDragIcon *icon = data;
++    WaylandDragging *owner = icon->_owner;
++    icon->_busy = NO;
++    wl_buffer_destroy(buffer);
++    icon->_buffer = NULL;
++    if (owner != nil)
++        [owner _iconReleased: icon];
++}
++
++static const struct wl_buffer_listener iconBufferListener = {
++    .release = iconReleased,
++};
++
++@implementation WaylandDragIcon
++
++/* CGImageRef is another valid drag contents; this build's CoreGraphics has
++ * no CGImageGetTypeID, and CFGetTypeID would message an NSImage with
++ * -_cfTypeID, so the ObjC class is checked instead. */
++static BOOL isDragPicture(id contents) {
++    Class cgImageClass = NSClassFromString(@"O2Image");
++    return cgImageClass != Nil && [contents isKindOfClass: cgImageClass];
++}
++
++/* r is in AppKit points from the bottom-left of the icon frame, already
++ * relative to it. A bitmap context starts at the bottom left, and its first
++ * memory row is the top of the surface, so no y flip is needed. */
++- (void) _draw: (id) contents
++        inRect: (NSRect) r
++         scale: (CGFloat) scale
++        context: (CGContextRef) context
++{
++    NSRect dest = NSMakeRect(r.origin.x * scale, r.origin.y * scale,
++                             r.size.width * scale, r.size.height * scale);
++    if (isDragPicture(contents)) {
++        CGContextDrawImage(context,
++                           CGRectMake(dest.origin.x, dest.origin.y,
++                                      dest.size.width, dest.size.height),
++                           (CGImageRef) contents);
++    } else if ([contents isKindOfClass: [NSImage class]]) {
++        [(NSImage *) contents drawInRect: dest
++                   fromRect: NSZeroRect
++                  operation: NSCompositeSourceOver
++                   fraction: 1.0
++             respectFlipped: NO
++                      hints: nil];
++    }
++}
++
++- (id) initWithDisplay: (WaylandDisplay *) display
++            components: (NSArray *) components
++                 frame: (NSRect) frame
++                 scale: (int32_t) scale
++                   fit: (CGFloat) fit
++{
++    self = [super init];
++    if (self == nil)
++        return nil;
++    _fd = -1;
++
++    NSSize logical = frame.size;
++    if ([display compositor] == NULL || [display shm] == NULL ||
++        logical.width <= 0 || logical.height <= 0 || scale < 1 ||
++        fit <= 0.0 || fit > 1.0 || [components count] == 0) {
++        [self release];
++        return nil;
++    }
++    int32_t surfaceWidth = (int32_t) ceil(ceil(logical.width) * fit);
++    int32_t surfaceHeight = (int32_t) ceil(ceil(logical.height) * fit);
++    int32_t width = surfaceWidth * scale;
++    int32_t height = surfaceHeight * scale;
++    if (surfaceWidth < 1 || surfaceHeight < 1 ||
++        width < 1 || height < 1) {
++        [self release];
++        return nil;
++    }
++    CGFloat pixelScale = (CGFloat) scale * fit;
++    _width = width;
++    _height = height;
++    _surfaceWidth = surfaceWidth;
++    _surfaceHeight = surfaceHeight;
++
++    _surface = wl_compositor_create_surface([display compositor]);
++    if (_surface == NULL) {
++        [self release];
++        return nil;
++    }
++    if (wl_proxy_get_version((struct wl_proxy *) _surface) >= 3)
++        wl_surface_set_buffer_scale(_surface, scale);
++
++    int32_t stride = width * 4;
++    _length = (size_t) stride * (size_t) height;
++    _fd = _wayland_window_create_shm_fd(_length);
++    if (_fd < 0) {
++        [self release];
++        return nil;
++    }
++    _pixels = mmap(NULL, _length, PROT_READ | PROT_WRITE, MAP_SHARED, _fd, 0);
++    if (_pixels == MAP_FAILED) {
++        _pixels = NULL;
++        [self release];
++        return nil;
++    }
++
++    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
++    CGContextRef context = CGBitmapContextCreate(_pixels, width, height, 8,
++            stride, space,
++            kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Host);
++    CGColorSpaceRelease(space);
++    if (context == NULL) {
++        [self release];
++        return nil;
++    }
++    CGContextClearRect(context, CGRectMake(0, 0, width, height));
++    [NSGraphicsContext saveGraphicsState];
++    [NSGraphicsContext setCurrentContext:
++            [NSGraphicsContext graphicsContextWithGraphicsPort: context
++                                                      flipped: NO]];
++    for (WaylandIconPiece *piece in components) {
++        NSRect r = piece->_frame;
++        r.origin.x -= frame.origin.x;
++        r.origin.y -= frame.origin.y;
++        [self _draw: piece->_contents
++             inRect: r
++              scale: pixelScale
++             context: context];
++    }
++    [NSGraphicsContext restoreGraphicsState];
++    CGContextRelease(context);
++
++    struct wl_shm_pool *pool = wl_shm_create_pool([display shm], _fd,
++                                                  (int32_t) _length);
++    _buffer = wl_shm_pool_create_buffer(pool, 0, width, height, stride,
++                                        WL_SHM_FORMAT_ARGB8888);
++    wl_shm_pool_destroy(pool);
++    munmap(_pixels, _length);
++    _pixels = NULL;
++    close(_fd);
++    _fd = -1;
++    if (_buffer == NULL) {
++        [self release];
++        return nil;
++    }
++    [display queueReleasesOfBuffer: _buffer];
++    wl_buffer_add_listener(_buffer, &iconBufferListener, self);
++    _busy = YES;
++    return self;
++}
++
++- (void) setOffsetX: (int32_t) dx y: (int32_t) dy {
++    _dx = dx;
++    _dy = dy;
++}
++
++/* Once start_drag has given the surface the drag_icon role, the compositor
++ * applies the attach offset to the icon's position at this commit.
++ * wl_compositor is bound at version 4, so the surface is version 4 and the
++ * offset travels in wl_surface.attach, not in wl_surface.offset (version 5). */
++- (void) attach {
++    if (_surface == NULL || _buffer == NULL)
++        return;
++    wl_surface_attach(_surface, _buffer, _dx, _dy);
++    wl_surface_damage(_surface, 0, 0, _surfaceWidth, _surfaceHeight);
++    wl_surface_commit(_surface);
++}
++
++- (void) end {
++    if (_surface != NULL) {
++        wl_surface_destroy(_surface);
++        _surface = NULL;
++    }
++}
++
++- (void) disconnect {
++    [self end];
++    if (_buffer != NULL) {
++        wl_buffer_destroy(_buffer);
++        _buffer = NULL;
++    }
++    if (_pixels != NULL) {
++        munmap(_pixels, _length);
++        _pixels = NULL;
++    }
++    if (_fd >= 0) {
++        close(_fd);
++        _fd = -1;
++    }
++    _busy = NO;
++}
++
++- (BOOL) done {
++    return _surface == NULL && _buffer == NULL;
++}
++
++- (void) dealloc {
++    [self disconnect];
++    [super dealloc];
++}
++
++@end
++
+ /* ==========================================================================
+  * A drag of this program
+  * ========================================================================== */
+@@ -213,6 +488,7 @@ static NSDragOperation operationOfAction(uint32_t action, NSDragOperation mask)
+     WaylandDragging *_owner;
+     WaylandClipboard *_clipboard;
+     NSDraggingSession *_session;
++    WaylandDragIcon *_icon;
+     NSDictionary *_extra; // MIME type -> data the board does not give
+     NSDragOperation _within;
+     NSDragOperation _outside;
+@@ -228,6 +504,9 @@ static NSDragOperation operationOfAction(uint32_t action, NSDragOperation mask)
+     BOOL _confirmed; // the compositor runs the drag
+     BOOL _dropped;
+     BOOL _over;      // the compositor has no more use for the source object
++    BOOL _endedSent; // the last destination of ours heard -draggingEnded:
++    id _lastTarget;  // last destination of ours under the pointer
++    WaylandIncomingDrag *_lastIncoming;
+ }
+ @end
+ 
+@@ -251,8 +530,12 @@ static NSDragOperation operationOfAction(uint32_t action, NSDragOperation mask)
+ 
+ - (void) dealloc {
+     [self destroySource];
++    [_icon end];
++    [_icon release];
+     [_session release];
+     [_extra release];
++    [_lastTarget release];
++    [_lastIncoming release];
+     [super dealloc];
+ }
+ 
+@@ -446,6 +729,10 @@ static const struct wl_callback_listener dragStartedListener = {
+     return dragging != nil ? dragging : [super draggingManager];
+ }
+ 
++- (int32_t) outputScale {
++    return _outputScale;
++}
++
+ /* the surface that has the press: the pointer does not leave it while held */
+ - (struct wl_surface *) _draggingOrigin {
+     return _pointerSurface;
+@@ -487,6 +774,7 @@ static const struct wl_callback_listener dragStartedListener = {
+         _clipboard = clipboard;
+         _ended = [[NSMutableArray alloc] init];
+         _reports = [[NSMutableArray alloc] init];
++        _icons = [[NSMutableArray alloc] init];
+     }
+     return self;
+ }
+@@ -506,21 +794,46 @@ static const struct wl_callback_listener dragStartedListener = {
+     for (WaylandIncomingDrag *drag in _ended)
+         [drag->_offer end];
+     [_ended removeAllObjects];
+-    for (WaylandOutgoingDrag *drag in _reports)
++    /* a held destination must not keep an outgoing drag alive through _own */
++    for (WaylandOutgoingDrag *drag in _reports) {
++        [drag->_lastIncoming release];
++        drag->_lastIncoming = nil;
+         [drag destroySource];
++    }
+     [_reports removeAllObjects];
++    if (_outgoing != nil) {
++        [_outgoing->_lastIncoming release];
++        _outgoing->_lastIncoming = nil;
++    }
+     [_outgoing destroySource];
+     [_outgoing release];
+     _outgoing = nil;
++    if (_unfinished != nil) {
++        [_unfinished->_lastIncoming release];
++        _unfinished->_lastIncoming = nil;
++    }
+     [_unfinished destroySource];
+     [_unfinished release];
+     _unfinished = nil;
++    for (WaylandDragIcon *icon in _icons) {
++        icon->_owner = nil;
++        [icon disconnect];
++    }
++    [_icons removeAllObjects];
++}
++
++/* wl_buffer.release is the end of a drag icon: remove it here so the list
++ * does not need another -deliver to let it go. */
++- (void) _iconReleased: (WaylandDragIcon *) icon {
++    if (icon->_surface == NULL && icon->_buffer == NULL)
++        [_icons removeObjectIdenticalTo: icon];
+ }
+ 
+ - (void) dealloc {
+     [self disconnect];
+     [_ended release];
+     [_reports release];
++    [_icons release];
+     [super dealloc];
+ }
+ 
+@@ -552,8 +865,118 @@ static const struct wl_callback_listener dragStartedListener = {
+             dataUsingEncoding: NSUTF8StringEncoding];
+ }
+ 
++/* The components of the dragging items, or the image of -dragImage:...,
++ * become one wl_surface. A component's frame is relative to the origin of its
++ * item's draggingFrame, so both go through -convertRect:toView: to keep the
++ * geometry of flipped views and multiple items. */
++- (WaylandDragIcon *) _iconForItems: (NSArray *) items
++                                view: (NSView *) view
++                        legacyImage: (NSImage *) legacy
++                                  at: (NSPoint) location
++                              offset: (NSSize) offset
++                               scale: (int32_t) scale
++{
++    NSMutableArray *pieces = [NSMutableArray array];
++    NSRect frame = NSZeroRect;
++    BOOL haveFrame = NO;
++    NSWindow *window = nil;
++
++    if (view != nil) {
++        window = [view window];
++    } else {
++        WaylandWindow *platform =
++                [_display windowForSurface: [_display _draggingOrigin]];
++        window = [platform delegate];
++    }
++
++    /* -dragImage:at:offset:... ignores offset in AppKit; location is already
++     * in window coordinates (NSView converts its argument before forwarding). */
++    (void) offset;
++    if (legacy != nil) {
++        NSRect r = NSMakeRect(location.x, location.y,
++                              [legacy size].width, [legacy size].height);
++        WaylandIconPiece *piece = [[[WaylandIconPiece alloc] init] autorelease];
++        piece->_contents = [legacy retain];
++        piece->_frame = r;
++        [pieces addObject: piece];
++        frame = r;
++        haveFrame = YES;
++    } else {
++        for (NSDraggingItem *item in items) {
++            NSRect itemWin = view != nil
++                    ? [view convertRect: [item draggingFrame] toView: nil]
++                    : [item draggingFrame];
++            NSArray *parts = [item imageComponents];
++            if ([parts count] > 0) {
++                for (NSDraggingImageComponent *part in parts) {
++                    NSRect r = [part frame];
++                    r.origin.x += itemWin.origin.x;
++                    r.origin.y += itemWin.origin.y;
++                    WaylandIconPiece *piece =
++                            [[[WaylandIconPiece alloc] init] autorelease];
++                    piece->_contents = [[part contents] retain];
++                    piece->_frame = r;
++                    [pieces addObject: piece];
++                    frame = haveFrame ? NSUnionRect(frame, r) : r;
++                    haveFrame = YES;
++                }
++            } else {
++                id contents = [item contents];
++                if (NSIsEmptyRect(itemWin) ||
++                    (![contents isKindOfClass: [NSImage class]] &&
++                     !isDragPicture(contents)))
++                    continue;
++                WaylandIconPiece *piece =
++                        [[[WaylandIconPiece alloc] init] autorelease];
++                piece->_contents = [contents retain];
++                piece->_frame = itemWin;
++                [pieces addObject: piece];
++                frame = haveFrame ? NSUnionRect(frame, itemWin) : itemWin;
++                haveFrame = YES;
++            }
++        }
++    }
++    if (!haveFrame || NSIsEmptyRect(frame))
++        return nil;
++
++    CGFloat widest = ceil(frame.size.width);
++    CGFloat tallest = ceil(frame.size.height);
++    CGFloat fit = widest > tallest ? (CGFloat) DRAG_ICON_MAX / widest
++                                   : (CGFloat) DRAG_ICON_MAX / tallest;
++    if (fit > 1.0)
++        fit = 1.0;
++
++    /* attach/offset are in surface coordinates, already after buffer_scale,
++     * so the press offset has no scale factor, only the shrink fit. */
++    NSPoint press = [NSEvent mouseLocation];
++    NSPoint origin = window != nil ? [window convertBaseToScreen: frame.origin]
++                                   : frame.origin;
++    int32_t dx = (int32_t) round((origin.x - press.x) * fit);
++    int32_t dy = (int32_t) round((press.y - origin.y - frame.size.height) *
++                                 fit);
++
++    WaylandDragIcon *icon =
++            [[[WaylandDragIcon alloc] initWithDisplay: _display
++                                           components: pieces
++                                                frame: frame
++                                                scale: scale
++                                                  fit: fit] autorelease];
++    if (icon == nil)
++        return nil;
++    icon->_owner = self;
++    [icon setOffsetX: dx y: dy];
++    [_icons addObject: icon];
++    return icon;
++}
++
+ /* wl_data_device.start_drag with the serial of the press that is held */
+-- (BOOL) _startSource: (WaylandOutgoingDrag *) drag {
++- (BOOL) _startSource: (WaylandOutgoingDrag *) drag
++                 view: (NSView *) view
++         legacyImage: (NSImage *) legacy
++                   at: (NSPoint) location
++               offset: (NSSize) offset
++                scale: (int32_t) scale
++{
+     struct wl_data_device *device = [_clipboard device];
+     uint32_t serial = 0;
+     struct wl_seat *seat = [_display seatOfHeldPressWithSerial: &serial];
+@@ -583,6 +1006,12 @@ static const struct wl_callback_listener dragStartedListener = {
+     /* names the offer as this program's when it comes back to it */
+     [mimes addObject: [_clipboard _ownMark]];
+     drag->_extra = [extra copy];
++    drag->_icon = [[self _iconForItems: [drag->_session _items]
++                                  view: view
++                          legacyImage: legacy
++                                    at: location
++                                offset: offset
++                                 scale: scale] retain];
+ 
+     drag->_source =
+             wl_data_device_manager_create_data_source([_clipboard manager]);
+@@ -594,7 +1023,11 @@ static const struct wl_callback_listener dragStartedListener = {
+         wl_data_source_set_actions(
+                 drag->_source,
+                 actionsOfOperation(drag->_outside | drag->_within));
+-    wl_data_device_start_drag(device, drag->_source, origin, NULL, serial);
++    wl_data_device_start_drag(device, drag->_source, origin,
++                              drag->_icon != nil ? drag->_icon->_surface : NULL,
++                              serial);
++    /* the offset is part of the icon's first commit, after the role is set */
++    [drag->_icon attach];
+     /* a serial the compositor does not take is refused without a word */
+     drag->_sync = wl_display_sync([_clipboard connection]);
+     wl_callback_add_listener(drag->_sync, &dragStartedListener, drag);
+@@ -602,8 +1035,14 @@ static const struct wl_callback_listener dragStartedListener = {
+     return YES;
+ }
+ 
+-- (void) _start: (NSDraggingSession *) session {
++- (void) _start: (NSDraggingSession *) session
++            view: (NSView *) view
++    legacyImage: (NSImage *) legacy
++              at: (NSPoint) location
++          offset: (NSSize) offset
++{
+     WaylandOutgoingDrag *drag = [[WaylandOutgoingDrag alloc] init];
++    int32_t scale = [_display outputScale];
+ 
+     if (_outgoing != nil)
+         [self _end: _outgoing];
+@@ -614,7 +1053,12 @@ static const struct wl_callback_listener dragStartedListener = {
+             _operationMaskForContext: NSDraggingContextWithinApplication];
+     drag->_outside = [session
+             _operationMaskForContext: NSDraggingContextOutsideApplication];
+-    if ([self _startSource: drag])
++    if ([self _startSource: drag
++                      view: view
++              legacyImage: legacy
++                        at: location
++                    offset: offset
++                     scale: scale < 1 ? 1 : scale])
+         _outgoing = drag;
+     else {
+         /* no press is held: the drag is over, and says so from -deliver */
+@@ -642,7 +1086,11 @@ static const struct wl_callback_listener dragStartedListener = {
+     [[session draggingPasteboard] clearContents];
+     if ([writers count] > 0)
+         [[session draggingPasteboard] writeObjects: writers];
+-    [self _start: session];
++    [self _start: session
++            view: view
++    legacyImage: nil
++              at: NSZeroPoint
++          offset: NSZeroSize];
+     return session;
+ }
+ 
+@@ -658,7 +1106,11 @@ static const struct wl_callback_listener dragStartedListener = {
+     [self _start: [[[NSDraggingSession alloc] _initWithImage: image
+                                                  pasteboard: pasteboard
+                                                      source: source]
+-                          autorelease]];
++                          autorelease]
++            view: nil
++    legacyImage: image
++              at: location
++          offset: offset];
+ }
+ 
+ /* the compositor has the drag: the release of the press will not come */
+@@ -692,6 +1144,8 @@ static const struct wl_callback_listener dragStartedListener = {
+         [_outgoing release];
+         _outgoing = nil;
+     }
++    if (drag->_over)
++        [drag->_icon end];
+     [_clipboard _schedule];
+ }
+ 
+@@ -738,17 +1192,53 @@ static const struct wl_callback_listener dragStartedListener = {
+ 
+     if (_outgoing != nil)
+         [self _confirm: _outgoing];
+-    if (_current != nil) {
+-        _current->_left = YES;
+-        [self _retire];
+-    }
+     /* none is a drag without a source, which only its own client sees */
+-    if (offer == NULL)
+-        return;
+-    BOOL own = [offer->mimes containsObject: [_clipboard _ownMark]];
++    BOOL own = offer != NULL &&
++               [offer->mimes containsObject: [_clipboard _ownMark]];
+     /* reading our own source through a pipe would be waiting for ourselves */
+-    if (own && _outgoing == nil) {
++    if (offer != NULL && own && _outgoing == nil) {
+         WaylandPasteboardDestroyOffer(&offer);
++        offer = NULL;
++        own = NO;
++    }
++    if (offer == NULL) {
++        if (_current != nil) {
++            _current->_left = YES;
++            [self _retire];
++        }
++        return;
++    }
++    /* A leave only takes the pointer off our surfaces: the compositor sends a
++     * new enter, with its own serial and offer, when the drag comes back. Keep
++     * the session across it so -draggingEnded: is sent once. An enter of the
++     * same serial continues the drag even without a leave; another drag that
++     * arrives while this one is still here (other serial, not left) ends it. */
++    if (_current != nil && !_current->_left &&
++        _current->_serial != serial) {
++        _current->_left = YES;
++        [self _retire];
++    }
++    if (_current != nil) {
++        [_current->_offer end];
++        [_current->_offer release];
++        _current->_offer =
++                [[WaylandDragOffer alloc] initWithOffer: offer
++                                              clipboard: _clipboard];
++        [_current->_own release];
++        _current->_own = own ? [_outgoing retain] : nil;
++        _current->_serial = serial;
++        _current->_surface = surface;
++        _current->_point = point;
++        _current->_answered = NO;
++        _current->_actions = 0;
++        [_current->_accepted release];
++        _current->_accepted = nil;
++        _current->_left = NO;
++        _current->_moved = YES;
++        if (_current->_own == nil && _current->_placed)
++            [(WaylandPasteboard *) [_current draggingPasteboard]
++                    _becomeForeignWithReader: _current->_offer];
++        [_clipboard _schedule];
+         return;
+     }
+     _current = [[WaylandIncomingDrag alloc] init];
+@@ -771,12 +1261,17 @@ static const struct wl_callback_listener dragStartedListener = {
+     [_clipboard _schedule];
+ }
+ 
+-/* a leave that follows the drop finds no current drag */
++/* The pointer left our surfaces, not necessarily the drag: a drop follows the
++ * re-enter, and -draggingEnded: waits for it. A leave that follows the drop
++ * finds no current drag. */
+ - (void) leave {
+     if (_current == nil)
+         return;
+     _current->_left = YES;
+-    [self _retire];
++    [_current->_offer end];
++    _current->_surface = NULL;
++    _current->_moved = YES;
++    [_clipboard _schedule];
+ }
+ 
+ - (void) drop {
+@@ -808,8 +1303,18 @@ static const struct wl_callback_listener dragStartedListener = {
+            own != [NSWindow instanceMethodForSelector: updated];
+ }
+ 
++- (void) _rememberTarget: (id) target of: (WaylandIncomingDrag *) drag {
++    if (target == nil || drag->_own == nil)
++        return;
++    [drag->_own->_lastTarget release];
++    drag->_own->_lastTarget = [target retain];
++    [drag->_own->_lastIncoming release];
++    drag->_own->_lastIncoming = [drag retain];
++}
++
+ - (void) _exit: (WaylandIncomingDrag *) drag {
+     id target = [[drag->_target retain] autorelease];
++    [self _rememberTarget: target of: drag];
+     [drag->_target release];
+     drag->_target = nil;
+     drag->_operation = NSDragOperationNone;
+@@ -855,6 +1360,7 @@ static const struct wl_callback_listener dragStartedListener = {
+     } else if (target != nil && [self _asksForUpdates: target]) {
+         drag->_operation = [target draggingUpdated: drag];
+     }
++    [self _rememberTarget: target of: drag];
+ }
+ 
+ - (NSString *) _mimeToAccept: (WaylandIncomingDrag *) drag {
+@@ -934,6 +1440,39 @@ static const struct wl_callback_listener dragStartedListener = {
+     }
+ }
+ 
++/* A drop ends a foreign drag; for our own drag the last destination hears
++ * -draggingEnded: once when the source hears of the end. A leave keeps the
++ * drag alive for its return, and a drag of the same serial as the one now
++ * current is that returned drag, not an end. */
++- (void) _finish: (WaylandIncomingDrag *) drag {
++    id target = [[drag->_target retain] autorelease];
++    if (drag->_dropped)
++        [self _drop: drag];
++    else if (target != nil)
++        [self _exit: drag];
++    if (drag->_own == nil && target != nil &&
++        !(_current != nil && _current != drag &&
++          _current->_serial == drag->_serial) &&
++        [target respondsToSelector: @selector(draggingEnded:)])
++        [target draggingEnded: drag];
++}
++
++/* AppKit sends -draggingEnded: once when the drag is over, after -draggingExited:
++ * or -concludeDragOperation:, including when -prepareForDragOperation: or
++ * -performDragOperation: refused. The destination clears its highlight there. */
++- (void) _notifyOwnDragEnd: (WaylandOutgoingDrag *) drag {
++    id target = drag->_lastTarget;
++    if (target == nil || drag->_endedSent)
++        return;
++    drag->_endedSent = YES;
++    if ([target respondsToSelector: @selector(draggingEnded:)])
++        [target draggingEnded: drag->_lastIncoming];
++    [drag->_lastTarget release];
++    drag->_lastTarget = nil;
++    [drag->_lastIncoming release];
++    drag->_lastIncoming = nil;
++}
++
+ /* AppKit calls -draggingUpdated: while the pointer rests, and a destination
+  * that answers late depends on it. */
+ - (void) _keepPeriod {
+@@ -980,7 +1519,9 @@ static const struct wl_callback_listener dragStartedListener = {
+             [drag->_session _willBeginAtPoint: [NSEvent mouseLocation]];
+         }
+         if (drag->_over) {
++            [self _notifyOwnDragEnd: drag];
+             [drag destroySource];
++            [drag->_icon end];
+         } else {
+             [_unfinished destroySource];
+             [_unfinished release];
+@@ -994,6 +1535,7 @@ static const struct wl_callback_listener dragStartedListener = {
+         ran = YES;
+     }
+     if (_unfinished != nil && _unfinished->_over) {
++        [self _notifyOwnDragEnd: _unfinished];
+         [_unfinished destroySource];
+         [_unfinished release];
+         _unfinished = nil;
+@@ -1013,10 +1555,7 @@ static const struct wl_callback_listener dragStartedListener = {
+             WaylandIncomingDrag *drag =
+                     [[[_ended objectAtIndex: 0] retain] autorelease];
+             [_ended removeObjectAtIndex: 0];
+-            if (drag->_dropped)
+-                [self _drop: drag];
+-            else if (drag->_target != nil)
+-                [self _exit: drag];
++            [self _finish: drag];
+             [drag->_offer end];
+             ran = YES;
+         }
+@@ -1031,6 +1570,14 @@ static const struct wl_callback_listener dragStartedListener = {
+         [self _keepPeriod];
+         if ([self _deliverEnds])
+             ran = YES;
++        if ([_icons count] > 0) {
++            [_display takeBufferReleases];
++            NSMutableArray *done = [NSMutableArray array];
++            for (WaylandDragIcon *icon in _icons)
++                if ([icon done])
++                    [done addObject: icon];
++            [_icons removeObjectsInArray: done];
++        }
+     } @finally {
+         _delivering = NO;
+     }
+diff --git a/AppKit/include/AppKit/NSDraggingItem.h b/AppKit/include/AppKit/NSDraggingItem.h
+index c0af280..efd2d24 100644
+--- a/AppKit/include/AppKit/NSDraggingItem.h
++++ b/AppKit/include/AppKit/NSDraggingItem.h
+@@ -28,16 +28,29 @@ typedef NSString *NSDraggingImageComponentKey;
+ APPKIT_EXPORT NSDraggingImageComponentKey const NSDraggingImageComponentIconKey;
+ APPKIT_EXPORT NSDraggingImageComponentKey const NSDraggingImageComponentLabelKey;
+ 
+-@interface NSDraggingImageComponent : NSObject
++@interface NSDraggingImageComponent : NSObject {
++    NSDraggingImageComponentKey _key;
++    id _contents;
++    NSRect _frame;
++}
+++ (instancetype) draggingImageComponentWithKey: (NSDraggingImageComponentKey) key;
++- (instancetype) initWithKey: (NSDraggingImageComponentKey) key;
++@property (readonly, copy) NSDraggingImageComponentKey key;
++@property NSRect frame;
+ @end
+ 
+ @interface NSDraggingItem : NSObject {
+     id _item;
+     NSRect _draggingFrame;
++    id _contents;
++    NSArray *_imageComponents;
++    NSArray<NSDraggingImageComponent *> *(^_imageComponentsProvider)(void);
+ }
+ - (instancetype) initWithPasteboardWriter: (id<NSPasteboardWriting>) pasteboardWriter;
+ @property (readonly) id item;
+ @property NSRect draggingFrame;
+-/* the image is not drawn */
++@property (readonly) id contents;
++@property (readonly, copy) NSArray<NSDraggingImageComponent *> *imageComponents;
++@property (nullable, copy) NSArray<NSDraggingImageComponent *> *(^imageComponentsProvider)(void);
+ - (void) setDraggingFrame: (NSRect) frame contents: (id) contents;
+ @end

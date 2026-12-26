@@ -62,13 +62,13 @@ spawn-special-port-probe duplicate spawn-port-actions-probe
 function-keys-probe script window-draw-probe.sh
 window-decoration-probe script window-draw-probe.sh
 window-drag-probe script window-draw-probe.sh
+wayland-drag-probe script window-draw-probe.sh
 window-fullscreen-probe script window-draw-probe.sh
 key-bindings-probe script window-draw-probe.sh
 sheet-end-probe script window-draw-probe.sh
 character-step-probe script window-draw-probe.sh
 toolbar-view-probe script window-draw-probe.sh
 window-closed-early-probe script window-draw-probe.sh
-wayland-drag-probe script window-draw-probe.sh
 window-freed-references-probe script window-draw-probe.sh
 main-menu-strip-probe script window-draw-probe.sh
 child-window-probe script window-draw-probe.sh

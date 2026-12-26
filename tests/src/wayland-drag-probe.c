@@ -33,6 +33,7 @@ typedef void *id;
 typedef void *SEL;
 typedef struct { double x, y, w, h; } Rect;
 typedef struct { double x, y; } Point;
+typedef struct { double w, h; } Size;
 
 static void *msg, *msg_stret;
 static id (*getClass)(const char *);
@@ -61,8 +62,10 @@ static void *need(void *lib, const char *name)
 	return symbol;
 }
 
+#define PROBE_NEED_OUTPUT_SIZE 1
 #include "virtual-input.h"
 #include "drag-peer.h"
+#include "probe-await.h"
 
 static void result(const char *name, int ok, const char *detail)
 {
@@ -85,13 +88,15 @@ static const char *utf(id string)
 
 /* ---- what the views heard ---- */
 
-static char heard[256]; /* E entered, U updated, X exited, P prepare, D perform, C conclude */
+static char heard[256]; /* E entered, U updated, X exited, P prepare, D perform, C conclude, n draggingEnded */
 static char dropped_text[256], dropped_path[512];
+static char icon_colors[8][32], icon_error[256];
+static int icon_requests;
 static unsigned long dropped_mask;
 static int dropped_inside;
-static int takes;          /* 0 nothing, 1 copy, 2 copy from the fifth update on */
-static int updates;
-static int downs, ups, begun, in_begin, ends, ended_in_begin, armed;
+static int takes;          /* 0 none, 1 copy, 2 late copy, 3 refuse perform, 4 refuse prepare */
+static int updates, icon_case; /* icon_case: 0 none, 1 four quarters, 2 two items with components */
+static int downs, ups, begun, in_begin, ends, ended_in_begin, armed, drag_ended, drag_ended_early;
 static unsigned long ended_operation;
 
 static void hear(char what)
@@ -105,6 +110,8 @@ static void hear(char what)
 
 static unsigned long answer(void)
 {
+	if (takes == 3 || takes == 4)
+		return COPY;
 	return takes == 1 || (takes == 2 && updates >= 5) ? COPY : 0;
 }
 
@@ -133,13 +140,15 @@ static signed char view_prepare(id self, SEL cmd, id info)
 {
 	(void)self; (void)cmd; (void)info;
 	hear('P');
-	return 1;
+	return takes != 4;
 }
 
 static signed char view_perform(id self, SEL cmd, id info)
 {
 	(void)cmd;
 	hear('D');
+	if (takes == 3)
+		return 0;
 	id board = SEND(id)(info, S("draggingPasteboard"));
 	snprintf(dropped_text, sizeof dropped_text, "%s", utf(SEND(id, id)(board, S("stringForType:"), text_type)));
 	id files = SEND(id, id)(board, S("propertyListForType:"), files_type);
@@ -160,6 +169,15 @@ static void view_conclude(id self, SEL cmd, id info)
 	hear('C');
 }
 
+static void view_ended(id self, SEL cmd, id info)
+{
+	(void)self; (void)cmd; (void)info;
+	if (!strchr(heard, 'D'))
+		drag_ended_early = 1;
+	drag_ended++;
+	hear('n');
+}
+
 static void view_down(id self, SEL cmd, id event)
 {
 	(void)self; (void)cmd; (void)event;
@@ -172,13 +190,242 @@ static void view_up(id self, SEL cmd, id event)
 	ups++;
 }
 
+/* Images and components for the drag-icon cases, built through NSBitmapImageRep
+ * the same way bitmap-draw-probe paints one. */
+static void paint_rect(Rect r, double red, double green, double blue)
+{
+	id color = ((id (*)(id, SEL, double, double, double, double))msg)(
+		C("NSColor"), S("colorWithCalibratedRed:green:blue:alpha:"), red, green, blue, 1.0);
+	SEND(void)(color, S("set"));
+	((void (*)(id, SEL, Rect))msg)(C("NSBezierPath"), S("fillRect:"), r);
+}
+
+static id paint_image(int w, int h, int quarters, double red, double green, double blue)
+{
+	id space = *(id *)dlsym(RTLD_DEFAULT, "NSDeviceRGBColorSpace");
+	if (!space)
+		space = str("NSDeviceRGBColorSpace");
+	id rep = ((id (*)(id, SEL, void **, int, int, int, int, signed char, signed char,
+			id, unsigned long, int, int))msg)(
+		SEND(id)(C("NSBitmapImageRep"), S("alloc")),
+		S("initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bitmapFormat:bytesPerRow:bitsPerPixel:"),
+		0, w, h, 8, 4, 1, 0, space, 0, 0, 32);
+	if (!rep)
+		return 0;
+	Size size = { w, h };
+	id image = SEND(id, Size)(SEND(id)(C("NSImage"), S("alloc")), S("initWithSize:"), size);
+	SEND(void, id)(image, S("addRepresentation:"), rep);
+	SEND(void, id)(image, S("lockFocusOnRepresentation:"), rep);
+	if (quarters == 1) {
+		Rect r = { 0, 0, w / 2.0, h / 2.0 };
+		paint_rect(r, 0.0, 0.0, 1.0);
+		r.x = w / 2.0;
+		paint_rect(r, 1.0, 1.0, 0.0);
+		r.x = 0; r.y = h / 2.0;
+		paint_rect(r, 1.0, 0.0, 0.0);
+		r.x = w / 2.0;
+		paint_rect(r, 0.0, 1.0, 0.0);
+	} else if (quarters == 2) {
+		Rect r = { 0, 0, w / 2.0, h };
+		paint_rect(r, 1.0, 0.0, 0.0);
+		r.x = w / 2.0;
+		paint_rect(r, 0.0, 1.0, 0.0);
+	} else {
+		Rect r = { 0, 0, w, h };
+		paint_rect(r, red, green, blue);
+	}
+	SEND(void)(image, S("unlockFocus"));
+	SEND(void)(rep, S("release"));
+	return image;
+}
+
+/* the same quarters as paint_image, handed over as CGImageRef (O2Image) */
+static id paint_cgimage(int w, int h, int quarters)
+{
+	id space = *(id *)dlsym(RTLD_DEFAULT, "NSDeviceRGBColorSpace");
+	if (!space)
+		space = str("NSDeviceRGBColorSpace");
+	id rep = ((id (*)(id, SEL, void **, int, int, int, int, signed char, signed char,
+			id, unsigned long, int, int))msg)(
+		SEND(id)(C("NSBitmapImageRep"), S("alloc")),
+		S("initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bitmapFormat:bytesPerRow:bitsPerPixel:"),
+		0, w, h, 8, 4, 1, 0, space, 0, 0, 32);
+	if (!rep)
+		return 0;
+	Size size = { w, h };
+	id image = SEND(id, Size)(SEND(id)(C("NSImage"), S("alloc")), S("initWithSize:"), size);
+	SEND(void, id)(image, S("addRepresentation:"), rep);
+	SEND(void, id)(image, S("lockFocusOnRepresentation:"), rep);
+	if (quarters == 1) {
+		Rect r = { 0, 0, w / 2.0, h / 2.0 };
+		paint_rect(r, 0.0, 0.0, 1.0);
+		r.x = w / 2.0;
+		paint_rect(r, 1.0, 1.0, 0.0);
+		r.x = 0; r.y = h / 2.0;
+		paint_rect(r, 1.0, 0.0, 0.0);
+		r.x = w / 2.0;
+		paint_rect(r, 0.0, 1.0, 0.0);
+	} else {
+		Rect r = { 0, 0, w, h };
+		paint_rect(r, 1.0, 0.0, 0.0);
+	}
+	SEND(void)(image, S("unlockFocus"));
+	id cg = ((id (*)(id, SEL))msg)(rep, S("CGImage"));
+	if (cg)
+		SEND(id)(cg, S("retain"));
+	SEND(void)(rep, S("release"));
+	SEND(void)(image, S("release"));
+	return cg;
+}
+
+static id make_component(id key, id contents, Rect frame)
+{
+	id c = ((id (*)(id, SEL, id))msg)(
+		C("NSDraggingImageComponent"), S("draggingImageComponentWithKey:"), key);
+	if (!c)
+		return 0;
+	((void (*)(id, SEL, id))msg)(c, S("setContents:"), contents);
+	((void (*)(id, SEL, Rect))msg)(c, S("setFrame:"), frame);
+	return c;
+}
+
+/* setDraggingFrame:contents: makes one image component for the item, in the
+ * item's frame, so a drag of it also uses the components path. */
+static void check_item_components(void)
+{
+	id writer = SEND(id)(SEND(id)(C("NSPasteboardItem"), S("alloc")), S("init"));
+	id dragged = SEND(id, id)(SEND(id)(C("NSDraggingItem"), S("alloc")),
+		S("initWithPasteboardWriter:"), writer);
+	Rect frame = { 17, 23, 40, 30 };
+	id image = paint_image(40, 30, 0, 1.0, 0.0, 0.0);
+	SEND(void, Rect, id)(dragged, S("setDraggingFrame:contents:"), frame, image);
+	id parts = SEND(id)(dragged, S("imageComponents"));
+	unsigned long count = parts ? SEND(unsigned long)(parts, S("count")) : 0;
+	id part = count == 1 ? SEND(id, unsigned long)(parts, S("objectAtIndex:"), 0) : 0;
+	id key = part ? SEND(id)(part, S("key")) : 0;
+	id part_contents = part ? SEND(id)(part, S("contents")) : 0;
+	Rect component = { -1, -1, -1, -1 };
+	if (part)
+		((void (*)(Rect *, id, SEL))msg_stret)(&component, part, S("frame"));
+	int ok = count == 1 && key && !strcmp(utf(key), "icon") &&
+	         part_contents == image && component.x == 0 && component.y == 0 &&
+	         component.w == frame.w && component.h == frame.h;
+	char detail[256];
+	snprintf(detail, sizeof detail,
+	    "count=%lu key=%s contents=%d frame=%.0f,%.0f,%.0f,%.0f",
+	    count, utf(key), part_contents == image,
+	    component.x, component.y, component.w, component.h);
+	result("dragged-item-components-filled", ok, detail);
+	SEND(void)(dragged, S("release"));
+	SEND(void)(image, S("release"));
+	SEND(void)(writer, S("release"));
+}
+
+static id provider_lower, provider_upper, provider_key;
+
+typedef id (^components_provider)(void);
+
+static components_provider parts_provider(void)
+{
+	return ^{
+		Rect lower = { 0, 0, 40, 20 }, upper = { 0, 20, 40, 20 };
+		const id parts[] = {
+			make_component(provider_key, provider_lower, lower),
+			make_component(provider_key, provider_upper, upper),
+		};
+		return SEND(id, const id *, unsigned long)(C("NSArray"), S("arrayWithObjects:count:"), parts, 2);
+	};
+}
+
 static void begin_drag(id self, id event)
 {
 	id item = SEND(id)(SEND(id)(C("NSPasteboardItem"), S("alloc")), S("init"));
 	SEND(signed char, id, id)(item, S("setString:forType:"), str("from-appkit"), text_type);
 	id dragged = SEND(id, id)(SEND(id)(C("NSDraggingItem"), S("alloc")), S("initWithPasteboardWriter:"), item);
 	Rect frame = { 0, 0, 16, 16 };
-	SEND(void, Rect, id)(dragged, S("setDraggingFrame:contents:"), frame, 0);
+	id contents = 0;
+	if (icon_case && event) {
+		Point where = ((Point (*)(id, SEL))msg)(event, S("locationInWindow"));
+		Point local = ((Point (*)(id, SEL, Point, id))msg)(
+			self, S("convertPoint:fromView:"), where, 0);
+		frame.x = local.x - 20;
+		frame.y = local.y - 20;
+		frame.w = frame.h = 40;
+	}
+	if (icon_case == 1) {
+		contents = paint_image(40, 40, 1, 0, 0, 0);
+		SEND(void, Rect, id)(dragged, S("setDraggingFrame:contents:"), frame, contents);
+		SEND(void)(contents, S("release"));
+		id items = SEND(id, id)(C("NSArray"), S("arrayWithObject:"), dragged);
+		in_begin = 1;
+		id session = SEND(id, id, id, id)(self, S("beginDraggingSessionWithItems:event:source:"), items, event, self);
+		in_begin = 0;
+		begun += session != 0;
+		return;
+	}
+	if (icon_case == 2) {
+		SEND(void, Rect, id)(dragged, S("setDraggingFrame:contents:"), frame, 0);
+		if (!provider_key)
+			provider_key = str("icon");
+		if (!provider_lower)
+			provider_lower = paint_image(40, 20, 0, 0.0, 0.0, 1.0);
+		if (!provider_upper)
+			provider_upper = paint_image(40, 20, 0, 1.0, 0.0, 0.0);
+		((void (*)(id, SEL, components_provider))msg)(
+			dragged, S("setImageComponentsProvider:"), parts_provider());
+		id second = SEND(id, id)(SEND(id)(C("NSDraggingItem"), S("alloc")),
+			S("initWithPasteboardWriter:"), item);
+		Rect second_frame = { frame.x + 60, frame.y, 40, 40 };
+		id green = paint_image(40, 40, 0, 0.0, 1.0, 0.0);
+		SEND(void, Rect, id)(second, S("setDraggingFrame:contents:"), second_frame, green);
+		SEND(void)(green, S("release"));
+		const id both[] = { dragged, second };
+		id items = SEND(id, const id *, unsigned long)(C("NSArray"), S("arrayWithObjects:count:"), both, 2);
+		in_begin = 1;
+		id session = SEND(id, id, id, id)(self, S("beginDraggingSessionWithItems:event:source:"), items, event, self);
+		in_begin = 0;
+		begun += session != 0;
+		return;
+	}
+	if (icon_case == 3) {
+		Point at = { frame.x, frame.y };
+		Size offset = { 13, -7 }; /* -dragImage: ignores offset in AppKit */
+		id img = paint_image(40, 40, 1, 0, 0, 0);
+		id board = SEND(id, id)(C("NSPasteboard"), S("pasteboardWithName:"), str("NSDragPboard"));
+		((void (*)(id, SEL, id, Point, Size, id, id, id, signed char))msg)(
+			self, S("dragImage:at:offset:event:pasteboard:source:slideBack:"),
+			img, at, offset, event, board, self, 0);
+		SEND(void)(img, S("release"));
+		begun = 1;
+		return;
+	}
+	if (icon_case == 4) {
+		Point where = ((Point (*)(id, SEL))msg)(event, S("locationInWindow"));
+		Point local = ((Point (*)(id, SEL, Point, id))msg)(
+			self, S("convertPoint:fromView:"), where, 0);
+		Rect wide = { local.x - 550, local.y - 20, 1100, 40 };
+		id img = paint_image(1100, 40, 2, 0, 0, 0);
+		SEND(void, Rect, id)(dragged, S("setDraggingFrame:contents:"), wide, img);
+		SEND(void)(img, S("release"));
+		id items = SEND(id, id)(C("NSArray"), S("arrayWithObject:"), dragged);
+		in_begin = 1;
+		id session = SEND(id, id, id, id)(self, S("beginDraggingSessionWithItems:event:source:"), items, event, self);
+		in_begin = 0;
+		begun += session != 0;
+		return;
+	}
+	if (icon_case == 5) {
+		contents = paint_cgimage(40, 40, 1);
+		SEND(void, Rect, id)(dragged, S("setDraggingFrame:contents:"), frame, contents);
+		SEND(void)(contents, S("release"));
+		id items = SEND(id, id)(C("NSArray"), S("arrayWithObject:"), dragged);
+		in_begin = 1;
+		id session = SEND(id, id, id, id)(self, S("beginDraggingSessionWithItems:event:source:"), items, event, self);
+		in_begin = 0;
+		begun += session != 0;
+		return;
+	}
+	SEND(void, Rect, id)(dragged, S("setDraggingFrame:contents:"), frame, contents);
 	id items = SEND(id, id)(C("NSArray"), S("arrayWithObject:"), dragged);
 	in_begin = 1;
 	id session = SEND(id, id, id, id)(self, S("beginDraggingSessionWithItems:event:source:"), items, event, self);
@@ -214,8 +461,19 @@ static void forget(void)
 	heard[0] = dropped_text[0] = dropped_path[0] = 0;
 	dropped_mask = 0;
 	dropped_inside = 0;
-	updates = downs = ups = begun = ends = ended_in_begin = armed = 0;
+	updates = downs = ups = begun = ends = ended_in_begin = armed = drag_ended = drag_ended_early = 0;
+	for (int i = 0; i < 8; i++)
+		icon_colors[i][0] = 0;
+	icon_error[0] = 0;
 	ended_operation = 99;
+}
+
+static int hear_count(char what)
+{
+	int n = 0;
+	for (const char *p = heard; *p; p++)
+		n += *p == what;
+	return n;
 }
 
 /* E, any number of U, then the tail */
@@ -272,6 +530,64 @@ static int peer_said(const char *line)
 {
 	listen_to_peer();
 	return strstr(peer_text, line) != 0;
+}
+
+/* the host gate answers a request file with one RGB triple per point */
+static int icon_sample(int x, int y, const int offsets[][2], int count)
+{
+	const char *xdg = getenv("XDG_RUNTIME_DIR");
+	if (!xdg || count > 8) {
+		snprintf(icon_error, sizeof icon_error, "no XDG_RUNTIME_DIR or too many points");
+		return 0;
+	}
+	char req[1024], resp[1024], tmp[1024];
+	int n = ++icon_requests;
+	snprintf(req, sizeof req, "/Volumes/SystemRoot%s/drag-icon-req-%d", xdg, n);
+	snprintf(resp, sizeof resp, "/Volumes/SystemRoot%s/drag-icon-resp-%d", xdg, n);
+	snprintf(tmp, sizeof tmp, "/Volumes/SystemRoot%s/.drag-icon-req-%d.tmp", xdg, n);
+	FILE *f = fopen(tmp, "w");
+	if (!f) {
+		snprintf(icon_error, sizeof icon_error, "cannot write %s", tmp);
+		return 0;
+	}
+	fprintf(f, "%d %d", x, y);
+	for (int i = 0; i < count; i++)
+		fprintf(f, " %d %d", offsets[i][0], offsets[i][1]);
+	fputs("\n", f);
+	if (fclose(f) || rename(tmp, req)) {
+		snprintf(icon_error, sizeof icon_error, "cannot publish %s", req);
+		unlink(tmp);
+		return 0;
+	}
+	for (double end = seconds() + 25; seconds() < end; pump(0.1)) {
+		f = fopen(resp, "r");
+		if (f)
+			break;
+	}
+	if (!f) {
+		snprintf(icon_error, sizeof icon_error, "no answer to request %d", n);
+		return 0;
+	}
+	for (int i = 0; i < count; i++) {
+		icon_colors[i][0] = 0;
+		if (!fgets(icon_colors[i], sizeof icon_colors[i], f))
+			break;
+		size_t len = strlen(icon_colors[i]);
+		while (len && (icon_colors[i][len - 1] == '\n' || icon_colors[i][len - 1] == '\r'))
+			icon_colors[i][--len] = 0;
+	}
+	fclose(f);
+	if (!strncmp(icon_colors[0], "ERROR", 5)) {
+		snprintf(icon_error, sizeof icon_error, "host: %s", icon_colors[0]);
+		return 0;
+	}
+	return icon_colors[0][0] != 0;
+}
+
+static int is_quarter_color(const char *s)
+{
+	return !strcmp(s, "255,0,0") || !strcmp(s, "0,255,0") ||
+	       !strcmp(s, "0,0,255") || !strcmp(s, "255,255,0");
 }
 
 /* thousandths of the output */
@@ -401,6 +717,7 @@ static void open_app(void)
 	add(target, S("prepareForDragOperation:"), (void *)view_prepare, "c24@0:8@16");
 	add(target, S("performDragOperation:"), (void *)view_perform, "c24@0:8@16");
 	add(target, S("concludeDragOperation:"), (void *)view_conclude, "v24@0:8@16");
+	add(target, S("draggingEnded:"), (void *)view_ended, "v24@0:8@16");
 	enter(target);
 	id source = allocate(C("NSView"), "DragProbeSource", 0);
 	add(source, S("mouseDown:"), (void *)view_down, "v24@0:8@16");
@@ -408,6 +725,7 @@ static void open_app(void)
 	add(source, S("mouseUp:"), (void *)view_up, "v24@0:8@16");
 	add(source, S("draggingSession:sourceOperationMaskForDraggingContext:"), (void *)source_mask, "Q32@0:8@16q24");
 	add(source, S("draggingSession:endedAtPoint:operation:"), (void *)source_ended, "v48@0:8@16{CGPoint=dd}24Q40");
+	add(source, S("draggedImage:endedAt:operation:"), (void *)source_ended, "v48@0:8@16{CGPoint=dd}24Q40");
 	enter(source);
 }
 
@@ -447,6 +765,22 @@ static void peer_drags(const char *mime, const char *data, int accepts, int leav
 	pump(1.0);
 }
 
+/* the peer drags over the view, leaves back to its own window, returns and drops there */
+static void peer_drags_back(const char *mime, const char *data)
+{
+	forget();
+	takes = 1;
+	start_peer("source", mime, data);
+	point_at(PEER_X + 5, 500);
+	point_at(PEER_X, 500);
+	button(1);
+	glide(PEER_X, TARGET_X);
+	glide(TARGET_X, PEER_X);
+	glide(PEER_X, TARGET_X);
+	button(0);
+	pump(1.0);
+}
+
 /* the view starts a drag and lets go at x */
 static void view_drags(int from, int to)
 {
@@ -462,6 +796,97 @@ static void view_drags(int from, int to)
 	pump(1.0);
 }
 
+static int ready_icon_end(void *ctx)
+{
+	(void)ctx;
+	return drag_ended > 0 && ends > 0;
+}
+
+static void describe_icon_end(void *ctx, char *buf, size_t size)
+{
+	(void)ctx;
+	snprintf(buf, size, "heard=%s ends=%d drag_ended=%d operation=%lu",
+		heard, ends, drag_ended, ended_operation);
+}
+
+/* the destination gets -draggingEnded: and the source gets -endedAtPoint: only after the button is up */
+static int finish_icon_drag(void)
+{
+	button(0);
+	return probe_await("drag-icon drop, -draggingEnded: and source end",
+		ready_icon_end, describe_icon_end, 0, 3000);
+}
+
+/* a drag with a picture under the pointer; the host samples several points
+ * around it and answers by a request/response file pair; no peer means the
+ * window spans the output, so source and target are at twice the peer layout */
+static void icon_drags(int mode)
+{
+	char detail[512];
+	forget();
+	takes = 1;
+	icon_case = mode;
+	point_at(SOURCE_X * 2 + 5, 500);
+	point_at(SOURCE_X * 2, 500);
+	armed = 1;
+	button(1);
+	point_at(SOURCE_X * 2 + 15, 500);
+	point_at(TARGET_X * 2, 500);
+	int dx = output_width ? 1000 * 10 / output_width : 8;
+	int dy = output_height ? 1000 * 10 / output_height : 14;
+	int far = output_width ? 1000 * 30 / output_width : 23;
+	int other = output_width ? 1000 * 60 / output_width : 47;
+	int ok, waited;
+	if (mode == 1 || mode == 3 || mode == 5) {
+		const int offsets[][2] = { { 0, 0 }, { -dx, -dy }, { dx, -dy },
+			{ -dx, dy }, { dx, dy }, { far, 0 } };
+		ok = icon_sample(TARGET_X * 2, 500, offsets, 6);
+		waited = finish_icon_drag();
+		snprintf(detail, sizeof detail,
+			"heard=%s colors=%s %s %s %s %s %s ends=%d error=%s",
+			heard, icon_colors[0], icon_colors[1], icon_colors[2],
+			icon_colors[3], icon_colors[4], icon_colors[5], ends, icon_error);
+		result(mode == 1 ? "drag-icon-four-quarters" :
+			mode == 3 ? "drag-icon-legacy-offset-ignored" :
+			"drag-icon-cgimage-contents", ok && waited &&
+			is_quarter_color(icon_colors[0]) &&
+			!strcmp(icon_colors[1], "255,0,0") &&
+			!strcmp(icon_colors[2], "0,255,0") &&
+			!strcmp(icon_colors[3], "0,0,255") &&
+			!strcmp(icon_colors[4], "255,255,0") &&
+			!is_quarter_color(icon_colors[5]) && drag_ended == 1 &&
+			ended_operation == COPY, detail);
+	} else if (mode == 4) {
+		const int offsets[][2] = { { 0, 0 }, { -dx, 0 }, { dx, 0 }, { 0, far } };
+		ok = icon_sample(TARGET_X * 2, 500, offsets, 4);
+		waited = finish_icon_drag();
+		snprintf(detail, sizeof detail,
+			"heard=%s colors=%s %s %s %s ends=%d error=%s",
+			heard, icon_colors[0], icon_colors[1], icon_colors[2],
+			icon_colors[3], ends, icon_error);
+		result("drag-icon-shrunk-to-limit", ok && waited &&
+			!strcmp(icon_colors[1], "255,0,0") &&
+			!strcmp(icon_colors[2], "0,255,0") &&
+			strcmp(icon_colors[3], "255,0,0") &&
+			strcmp(icon_colors[3], "0,255,0") && drag_ended == 1, detail);
+	} else {
+		const int offsets[][2] = { { 0, 0 }, { -dx, -dy }, { -dx, dy },
+			{ other, 0 }, { far, 0 } };
+		ok = icon_sample(TARGET_X * 2, 500, offsets, 5);
+		waited = finish_icon_drag();
+		snprintf(detail, sizeof detail,
+			"heard=%s colors=%s %s %s %s %s ends=%d error=%s",
+			heard, icon_colors[0], icon_colors[1], icon_colors[2],
+			icon_colors[3], icon_colors[4], ends, icon_error);
+		result("drag-icon-component-frames", ok && waited &&
+			!strcmp(icon_colors[1], "255,0,0") &&
+			!strcmp(icon_colors[2], "0,0,255") &&
+			!strcmp(icon_colors[3], "0,255,0") &&
+			strcmp(icon_colors[4], "0,255,0") && drag_ended == 1, detail);
+	}
+	icon_case = 0;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 2 && !strcmp(argv[1], "peer"))
@@ -471,11 +896,12 @@ int main(int argc, char **argv)
 	open_app();
 	make_input_devices();
 	open_window();
+	check_item_components();
 
 	peer_drags("text/plain;charset=utf-8", "from-the-peer", 1, 0);
-	snprintf(detail, sizeof detail, "heard=%s text=%s mask=%lu inside=%d", heard, dropped_text, dropped_mask,
-	    dropped_inside);
-	result("foreign-drop-delivered", heard_is("PDC"), detail);
+	snprintf(detail, sizeof detail, "heard=%s text=%s mask=%lu inside=%d ended=%d", heard, dropped_text,
+	    dropped_mask, dropped_inside, drag_ended);
+	result("foreign-drop-delivered", heard_is("PDCn") && drag_ended == 1, detail);
 	result("foreign-drop-text", !strcmp(dropped_text, "from-the-peer"), detail);
 	result("foreign-drop-mask-and-location", (dropped_mask & COPY) && dropped_inside, detail);
 	snprintf(detail, sizeof detail, "dragging=%d performed=%d finished=%d", peer_said("PEER dragging"),
@@ -484,13 +910,48 @@ int main(int argc, char **argv)
 	stop_peer();
 
 	peer_drags("text/plain;charset=utf-8", "refused", 0, 0);
-	snprintf(detail, sizeof detail, "heard=%s cancelled=%d", heard, peer_said("PEER cancelled"));
-	result("refused-drop-not-performed", heard_is("X") && peer_said("PEER cancelled"), detail);
+	/* the refused target sends only leave, as in leave-without-drop:
+	   no drop is performed and -draggingEnded: is not sent to the source */
+	snprintf(detail, sizeof detail, "heard=%s ended=%d cancelled=%d", heard, drag_ended,
+	    peer_said("PEER cancelled"));
+	result("refused-drop-not-performed", heard_is("X") && drag_ended == 0 &&
+	    peer_said("PEER cancelled"), detail);
+	stop_peer();
+
+	/* the destination refuses in -prepareForDragOperation:, once, and can drag again */
+	peer_drags("text/plain;charset=utf-8", "prepare-refused", 4, 0);
+	snprintf(detail, sizeof detail, "heard=%s ended=%d cancelled=%d", heard, drag_ended,
+	    peer_said("PEER cancelled"));
+	result("prepare-refused-sends-dragging-ended", heard_is("Pn") && drag_ended == 1, detail);
+	stop_peer();
+
+	/* the destination refuses in -performDragOperation:, once, and can drag again */
+	peer_drags("text/plain;charset=utf-8", "perform-refused", 3, 0);
+	snprintf(detail, sizeof detail, "heard=%s ended=%d cancelled=%d", heard, drag_ended,
+	    peer_said("PEER cancelled"));
+	result("perform-refused-sends-dragging-ended", heard_is("PDn") && drag_ended == 1, detail);
+	stop_peer();
+
+	peer_drags("text/plain;charset=utf-8", "after-refusal", 1, 0);
+	snprintf(detail, sizeof detail, "heard=%s text=%s ended=%d", heard, dropped_text, drag_ended);
+	result("repeated-drag-after-refusal", heard_is("PDCn") && drag_ended == 1 &&
+	    !strcmp(dropped_text, "after-refusal"), detail);
 	stop_peer();
 
 	peer_drags("text/plain;charset=utf-8", "left", 1, 1);
-	snprintf(detail, sizeof detail, "heard=%s cancelled=%d", heard, peer_said("PEER cancelled"));
-	result("leave-without-drop", heard_is("X"), detail);
+	snprintf(detail, sizeof detail, "heard=%s ended=%d cancelled=%d", heard, drag_ended,
+	    peer_said("PEER cancelled"));
+	result("leave-without-drop", heard_is("X") && drag_ended == 0 && drag_ended_early == 0, detail);
+	stop_peer();
+
+	/* the pointer leaves our view to the peer and returns within the same drag:
+	   -draggingEnded: comes once, after the drop, not on the leave */
+	peer_drags_back("text/plain;charset=utf-8", "back-again");
+	snprintf(detail, sizeof detail, "heard=%s text=%s ended=%d early=%d", heard, dropped_text,
+	    drag_ended, drag_ended_early);
+	result("leave-and-return-ends-once", drag_ended == 1 && drag_ended_early == 0 &&
+	    !strcmp(dropped_text, "back-again") && hear_count('E') == 2 &&
+	    hear_count('X') == 1 && hear_count('n') == 1, detail);
 	stop_peer();
 
 	forget();
@@ -534,7 +995,7 @@ int main(int argc, char **argv)
 	snprintf(detail, sizeof detail, "heard=%.60s text=%s ends=%d operation=%lu ups=%d", heard, dropped_text, ends,
 	    ended_operation, ups);
 	result("drag-within-the-program",
-	    heard_is("PDC") && !strcmp(dropped_text, "from-appkit") && ends == 1 && ended_operation == COPY && ups == 0,
+	    heard_is("PDCn") && !strcmp(dropped_text, "from-appkit") && ends == 1 && ended_operation == COPY && ups == 0,
 	    detail);
 
 	forget();
@@ -543,6 +1004,27 @@ int main(int argc, char **argv)
 	pump(0.5);
 	snprintf(detail, sizeof detail, "begun=%d inside=%d ends=%d operation=%lu", begun, inside, ends, ended_operation);
 	result("drag-without-a-press-ends-at-once", begun == 1 && inside == 0 && ends == 1 && ended_operation == 0, detail);
+
+	icon_drags(1);
+	icon_drags(5);
+	icon_drags(2);
+	icon_drags(4);
+	/* a legacy drag after the oversized one: the compositor connection is still alive */
+	icon_drags(3);
+
+	forget();
+	takes = 1;
+	point_at(SOURCE_X + 5, 500);
+	point_at(SOURCE_X, 500);
+	armed = 1;
+	button(1);
+	point_at(SOURCE_X + 15, 500);
+	press_escape();
+	pump(1.0);
+	button(0);
+	pump(0.5);
+	snprintf(detail, sizeof detail, "begun=%d ends=%d operation=%lu", begun, ends, ended_operation);
+	result("escape-cancels-with-none", begun == 1 && ends == 1 && ended_operation == 0, detail);
 
 	if (failed)
 		printf("PROBE-FAIL wayland-drag: %d of %d cases failed\n", failed, total);

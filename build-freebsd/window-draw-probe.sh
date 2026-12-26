@@ -262,7 +262,12 @@ M
 	RUN=$(mktemp -d /tmp/wg-probe-run.XXXXXX) || { rm -f "$_list"; echo "$GV FAIL mktemp rundir"; exit 1; }
 	XR=$RUN/xdg; mkdir -p "$XR" && chmod 700 "$XR"
 	SWAYPID=
+	ICON_WATCH_PID=
 	cleanup_gate() {
+		if [ -n "$ICON_WATCH_PID" ]; then
+			kill "$ICON_WATCH_PID" 2>/dev/null
+			wait "$ICON_WATCH_PID" 2>/dev/null
+		fi
 		gate_meter_stop
 		[ -n "$SWAYPID" ] && kill "$SWAYPID" 2>/dev/null
 		[ -n "$SWAYPID" ] && sleep 1 && kill -9 "$SWAYPID" 2>/dev/null
@@ -301,6 +306,82 @@ M
 	i=0; while [ ! -S "$XR/wayland-1" ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
 	WD=$(ls "$XR" | grep -E "^wayland-[0-9]+$" | head -1)
 	[ -n "$WD" ] || { echo "$GV FAIL sway did not start"; exit 1; }
+	fi
+	# the drag-icon case asks for grim samples of the headless sway frame through $XR;
+	# the watcher lives until the gate ends, and every grim/python error is written into the answer
+	if [ "$WD" != fake ] && grep -q '^wayland-drag-probe' "$_list"; then
+		icon_answer() { # request response number
+			_tmp="$2.tmp"
+			_coords=$(cat "$1" 2>&1) || _coords="ERROR reading request: $_coords"
+			case "$_coords" in
+			ERROR*) printf 'ERROR %s\n' "$_coords" > "$_tmp"; mv -f "$_tmp" "$2"; return ;;
+			esac
+			_png="$RUN/icon-$3.png"; _err="$RUN/icon-$3.err"; _out="$RUN/icon-$3.out"
+			XDG_RUNTIME_DIR=$XR WAYLAND_DISPLAY=$WD grim "$_png" > "$_out" 2> "$_err" &
+			_child=$!
+			wait "$_child"; _grc=$?; _child=
+			if [ "$_grc" -ne 0 ]; then
+				{ printf 'ERROR grim rc=%d\n' "$_grc"; cat "$_out" "$_err"; } > "$_tmp"
+				mv -f "$_tmp" "$2"
+				return
+			fi
+			python3 - "$_png" "$_coords" > "$_out" 2> "$_err" <<'PY' &
+import sys, zlib, struct
+d = open(sys.argv[1], 'rb').read()
+pos = 8; idat = b''
+while pos < len(d):
+    n, t = struct.unpack('>I4s', d[pos:pos+8]); body = d[pos+8:pos+8+n]
+    if t == b'IHDR': w, h, bd, ct = struct.unpack('>IIBB', body[:10])
+    if t == b'IDAT': idat += body
+    pos += 12 + n
+bpp = {2: 3, 6: 4}[ct]
+nums = [int(v) for v in sys.argv[2].split()]
+ax, ay = nums[0], nums[1]
+pts = [(ax + nums[i], ay + nums[i + 1]) for i in range(2, len(nums), 2)]
+raw = zlib.decompress(idat); st = w * bpp + 1; prev = bytes(w * bpp)
+rows = {}
+for y in range(h):
+    f = raw[y*st]; line = bytearray(raw[y*st+1:(y+1)*st])
+    for i in range(len(line)):
+        a = line[i-bpp] if i >= bpp else 0; b = prev[i]; c = prev[i-bpp] if i >= bpp else 0
+        if f == 1: line[i] = (line[i] + a) & 255
+        elif f == 2: line[i] = (line[i] + b) & 255
+        elif f == 3: line[i] = (line[i] + ((a + b) >> 1)) & 255
+        elif f == 4:
+            p = a + b - c; pa, pb, pc = abs(p-a), abs(p-b), abs(p-c)
+            line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+    prev = bytes(line)
+    for j, (px, py) in enumerate(pts):
+        if y == min(h - 1, max(0, h * py // 1000)): rows[j] = prev
+for j, (px, py) in enumerate(pts):
+    if j not in rows: raise ValueError('no row for sample %d' % j)
+    x = min(w - 1, max(0, w * px // 1000))
+    print('%d,%d,%d' % tuple(rows[j][x*bpp:x*bpp+3]))
+PY
+			_child=$!
+			wait "$_child"; _prc=$?; _child=
+			if [ "$_prc" -ne 0 ]; then
+				{ printf 'ERROR python rc=%d\n' "$_prc"; cat "$_out" "$_err"; } > "$_tmp"
+				mv -f "$_tmp" "$2"
+				return
+			fi
+			mv -f "$_out" "$2"
+		}
+		(
+			_child=
+			trap 'kill "$_child" 2>/dev/null; exit 0' TERM INT
+			while kill -0 "$SWAYPID" 2>/dev/null; do
+				for _req in "$XR"/drag-icon-req-*; do
+					[ -f "$_req" ] || continue
+					_n=${_req##*-}
+					_resp="$XR/drag-icon-resp-$_n"
+					[ -f "$_resp" ] && continue
+					icon_answer "$_req" "$_resp" "$_n"
+				done
+				sleep 0.2
+			done
+		) &
+		ICON_WATCH_PID=$!
 	fi
 	# probe runs inherit the compositor socket; guest-probe.sh handles build/launch/verdict/crash/stale images
 	window_gate_run "$_list" env PROBE_ENV="XDG_RUNTIME_DIR=$XR WAYLAND_DISPLAY=$WD DARLING_GUEST_EXPOSE=$XR" sh "$GUEST_PROBE"
