@@ -1,0 +1,55 @@
+diff --git a/AppKit/NSSound.m b/AppKit/NSSound.m
+index cbabe76..89c939a 100644
+--- a/AppKit/NSSound.m
++++ b/AppKit/NSSound.m
+@@ -99,8 +99,12 @@ static NSMutableDictionary *sSounds = nil;
+ }
+ 
+ - (BOOL) resume {
+-    NSUnimplementedMethod();
++    // START_NSSOUND_RESUME_NO_BACKEND
++    // This port has no playback backend for NSSound; sound playback goes
++    // through the CoreAudio null device, which keeps its clock and IOProc
++    // contract untouched. There is nothing to resume, so answer NO.
+     return NO;
++    // END_NSSOUND_RESUME_NO_BACKEND
+ }
+ 
+ - (BOOL) stop {
+diff --git a/AppKit/NSView.m b/AppKit/NSView.m
+index 836659d..fd8c3ed 100644
+--- a/AppKit/NSView.m
++++ b/AppKit/NSView.m
+@@ -3760,7 +3760,13 @@ static NSView *viewBeingPrinted = nil;
+ - (void) showDefinitionForAttributedString: (NSAttributedString *) string
+                                    atPoint: (NSPoint) origin
+ {
+-    NSUnimplementedMethod();
++    // START_NSVIEW_SHOW_DEFINITION_NOOP
++    // No dictionary panel is available in this port, so accepting the request
++    // as a no-op is the documented fallback instead of a trap. The arguments
++    // are ignored on purpose: lookup is not part of the ported UI yet.
++    (void) string;
++    (void) origin;
++    // END_NSVIEW_SHOW_DEFINITION_NOOP
+ }
+ 
+ + defaultAnimationForKey: (NSString *) key {
+diff --git a/AppKit/nib.subproj/NSWindowTemplate.m b/AppKit/nib.subproj/NSWindowTemplate.m
+index 73fe4f5..e610bdf 100644
+--- a/AppKit/nib.subproj/NSWindowTemplate.m
++++ b/AppKit/nib.subproj/NSWindowTemplate.m
+@@ -304,8 +304,12 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ }
+ 
+ - (id) appearance {
+-    NSUnimplementedMethod();
++    // START_NSWINDOWTEMPLATE_APPEARANCE_NIL
++    // An appearance stored in a nib archive is not carried onto the window
++    // yet; the unset default is nil, and the window inherits its appearance
++    // from the nearest ancestor (effectiveAppearance reports Aqua).
+     return nil;
++    // END_NSWINDOWTEMPLATE_APPEARANCE_NIL
+ }
+ 
+ - (BOOL) isOneShot {

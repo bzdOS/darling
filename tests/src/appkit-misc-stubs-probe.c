@@ -3,9 +3,12 @@
  * with nil and an NSError; NSBrowser setPath: resets on nil/empty paths and
  * selects rows by attributed titles, escaped slashes and delegate column
  * titles; NSEPSImageRep boundingBox reads the header box and the trailer box
- * when the header says (atend). Only libSystem is linked; libobjc, Foundation
- * and AppKit are loaded at run time. Prints "APPKIT-MISC-STUBS <case> ok|FAIL"
- * then "PROBE-OK ..." or "PROBE-FAIL ..."; exit code 0 / 1. */
+ * when the header says (atend); NSView showDefinitionForAttributedString:
+ * atPoint:, NSSound resume and NSWindowTemplate appearance answer their
+ * documented fallback without logging an unimplemented method. Only libSystem
+ * is linked; libobjc, Foundation and AppKit are loaded at run time. Prints
+ * "APPKIT-MISC-STUBS <case> ok|FAIL" then "PROBE-OK ..." or "PROBE-FAIL ...";
+ * exit code 0 / 1. */
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +20,7 @@
 typedef void *id;
 typedef void *SEL;
 typedef struct { double a, b, c, d; } R;
+typedef struct { double a, b; } P;
 typedef struct { unsigned long a, b; } NR;
 
 static void *msg;
@@ -68,6 +72,30 @@ static void res(const char *name, int ok)
 	total++;
 	if (!ok)
 		failed++;
+}
+
+static int call_without_unimplemented_log(void (*fn)(void *), void *ctx)
+{
+	FILE *capture = tmpfile();
+	int saved = dup(2);
+	char buf[4096];
+	size_t n;
+	int clean;
+
+	if (!capture || saved < 0)
+		die("cannot capture stderr");
+	fflush(stderr);
+	dup2(fileno(capture), 2);
+	fn(ctx);
+	fflush(stderr);
+	dup2(saved, 2);
+	close(saved);
+	rewind(capture);
+	n = fread(buf, 1, sizeof(buf) - 1, capture);
+	buf[n] = 0;
+	fclose(capture);
+	clean = strstr(buf, "unimplemented") == NULL;
+	return clean;
 }
 
 static void release(id obj)
@@ -212,6 +240,69 @@ static int eps_box(const char *body, double a, double b, double c, double d)
 	return ok;
 }
 
+static void show_definition_call(void *ctx)
+{
+	id view = SEND(id)(C("NSView"), S("alloc"));
+	id text = SEND(id)(C("NSAttributedString"), S("alloc"));
+
+	if (view)
+		view = SEND(id, R)(view, S("initWithFrame:"), (R){0, 0, 8, 8});
+	if (text)
+		text = SEND(id, id)(text, S("initWithString:"), title_alpha);
+	*(int *)ctx = view != (id)0 && text != (id)0;
+	if (*(int *)ctx)
+		SEND(void, id, P)(view,
+		    S("showDefinitionForAttributedString:atPoint:"), text, (P){4, 4});
+	release(text);
+	release(view);
+}
+
+static int show_definition_no_unimplemented_log(void)
+{
+	int called = 0;
+	int clean = call_without_unimplemented_log(show_definition_call, &called);
+	return clean && called;
+}
+
+static void sound_resume_call(void *ctx)
+{
+	id sound = SEND(id)(C("NSSound"), S("alloc"));
+
+	if (sound)
+		sound = SEND(id, id, signed char)(sound,
+		    S("initWithContentsOfFile:byReference:"), empty_string, 0);
+	if (sound)
+		*(int *)ctx = SEND(signed char)(sound, S("resume")) == 0;
+	release(sound);
+}
+
+static int sound_resume_no_unimplemented_log(void)
+{
+	int answered_no = 0;
+	int clean = call_without_unimplemented_log(sound_resume_call, &answered_no);
+	return clean && answered_no;
+}
+
+static void window_template_call(void *ctx)
+{
+	id tmpl = SEND(id)(C("NSWindowTemplate"), S("alloc"));
+
+	if (tmpl)
+		tmpl = SEND(id)(tmpl, S("init"));
+	if (tmpl) {
+		id appearance = SEND(id)(tmpl, S("appearance"));
+		*(int *)ctx = appearance == (id)0;
+	}
+	release(tmpl);
+}
+
+static int window_template_appearance_no_unimplemented_log(void)
+{
+	int nil_answer = 0;
+	int clean = call_without_unimplemented_log(window_template_call, &nil_answer);
+	return clean && nil_answer;
+}
+
 int main(void)
 {
 	void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOW | RTLD_GLOBAL);
@@ -278,6 +369,12 @@ int main(void)
 	    "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: (atend)\n% body\n"
 	    "%%Trailer\n%%BoundingBox: 10 20 110 220\n%%EOF\n",
 	    10, 20, 100, 200));
+	res("showdefinition-no-unimplemented-log",
+	    show_definition_no_unimplemented_log());
+	res("sound-resume-no-unimplemented-log",
+	    sound_resume_no_unimplemented_log());
+	res("windowtemplate-appearance-no-unimplemented-log",
+	    window_template_appearance_no_unimplemented_log());
 
 	pool_pop(pool);
 	if (failed)
