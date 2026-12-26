@@ -1,0 +1,292 @@
+diff --git a/CFForwardingPrep.S b/CFForwardingPrep.S
+index a399c43..4f3b358 100644
+--- a/CFForwardingPrep.S
++++ b/CFForwardingPrep.S
+@@ -201,12 +201,90 @@ __CF_forwarding_prep_b:
+ 
+ #elif __x86_64__
+ 
++/* START_X86_64_FORWARDING_FRAME
++ * Frame contract: the argument block (marg_list) begins 0xd0 below the saved frame
++ * pointer, so margs+0xe0 is the caller's first stack argument; register slots match
++ * NSMethodSignature's offsets (GP 0x00..0x28, XMM 0x30..0xa0, RAX 0xb0). A separate
++ * 0x30-byte return area below the argument block holds RAX/RDX/XMM0/XMM1 without
++ * touching the saved rbp, return address or stack arguments. */
+ .section __TEXT,__text,regular,pure_instructions
+ .globl __CF_forwarding_prep_0
+ .globl __CF_forwarding_prep_1
+ .align 4, 0x90
+ 
+ __CF_forwarding_prep_0:
++    .cfi_startproc
++    .cfi_personality 155, ___objc_personality_v0
++    push %rbp
++    .cfi_def_cfa_offset 16
++    .cfi_offset %rbp, -16
++    movq %rsp, %rbp
++    .cfi_def_cfa_register rbp
++
++    subq   $0x110, %rsp
++    movq   %rax, 0xf0(%rsp)
++    movapd %xmm7, 0xe0(%rsp)
++    movapd %xmm6, 0xd0(%rsp)
++    movapd %xmm5, 0xc0(%rsp)
++    movapd %xmm4, 0xb0(%rsp)
++    movapd %xmm3, 0xa0(%rsp)
++    movapd %xmm2, 0x90(%rsp)
++    movapd %xmm1, 0x80(%rsp)
++    movapd %xmm0, 0x70(%rsp)
++    movq   %r9, 0x68(%rsp)
++    movq   %r8, 0x60(%rsp)
++    movq   %rcx, 0x58(%rsp)
++    movq   %rdx, 0x50(%rsp)
++    movq   %rsi, 0x48(%rsp)
++    movq   %rdi, 0x40(%rsp)
++
++    pxor   %xmm0, %xmm0
++    movapd %xmm0, 0(%rsp)
++    movapd %xmm0, 16(%rsp)
++    movapd %xmm0, 32(%rsp)
++
++    leaq   0x40(%rsp), %rdi
++    movq   %rsp, %rsi
++    xorl   %edx, %edx
++    call   ____forwarding___
++
++    cmpq   $0, %rax
++    jne    Lfail
++
++    movq   0(%rsp), %rax
++    movq   8(%rsp), %rdx
++    movapd 16(%rsp), %xmm0
++    movapd 32(%rsp), %xmm1
++
++    movq   %rbp, %rsp
++    pop    %rbp
++    ret
++
++Lfail:
++    movq   %rax, %r11
++    movq   0xf0(%rsp), %rax
++    movapd 0xe0(%rsp), %xmm7
++    movapd 0xd0(%rsp), %xmm6
++    movapd 0xc0(%rsp), %xmm5
++    movapd 0xb0(%rsp), %xmm4
++    movapd 0xa0(%rsp), %xmm3
++    movapd 0x90(%rsp), %xmm2
++    movapd 0x80(%rsp), %xmm1
++    movapd 0x70(%rsp), %xmm0
++    movq   0x68(%rsp), %r9
++    movq   0x60(%rsp), %r8
++    movq   0x58(%rsp), %rcx
++    movq   0x50(%rsp), %rdx
++    movq   0x48(%rsp), %rsi
++    movq   %r11, %rdi
++
++    movq   %rbp, %rsp
++    pop    %rbp
++    jmp    _objc_msgSend
++
++    .cfi_endproc
++
++.align 4, 0x90
+ __CF_forwarding_prep_1:
+     .cfi_startproc
+     .cfi_personality 155, ___objc_personality_v0
+@@ -216,7 +294,6 @@ __CF_forwarding_prep_1:
+     movq %rsp, %rbp
+     .cfi_def_cfa_register rbp
+ 
+-    // Copy args from regs into a stack var
+     subq   $0xd0, %rsp
+     movq   %rax, 0xb0(%rsp)
+     movapd %xmm7, 0xa0(%rsp)
+@@ -235,31 +312,21 @@ __CF_forwarding_prep_1:
+     movq   %rdi, (%rsp)
+ 
+     movq   %rsp, %rdi
+-    leaq   0xc0(%rsp), %rsi
+-    call   ____forwarding___ // call through
+-
+-    cmpq   $0, %rax          // check for forwarding completion
+-    jne    Lfail
++    movq   (%rsp), %rsi
++    movl   $1, %edx
++    call   ____forwarding___
+ 
+-    // if it's nil, we're done
+-    // now, load the return value from the on-stack storage
+-    // and jump back to our caller
+-
+-    // here's how we get the return values (see NSInvoke-x86.S)
+-    movq   0xc0(%rsp), %rax
+-    movq   0xc8(%rsp), %rdx
+-    movapd 0xd0(%rsp), %xmm0
+-    movapd 0xe0(%rsp), %xmm1
++    cmpq   $0, %rax
++    jne    Lstret_fail
+ 
++    movq   (%rsp), %rax
+     movq   %rbp, %rsp
+     pop    %rbp
+-    // .cfi_def_cfa rsp, 8
+     ret
+ 
+-Lfail:
+-    // if we got a non-nil value, it's our forwarding target
+-    movq   %rax, %rdi
+-    movq   0x80(%rsp), %rax
++Lstret_fail:
++    movq   %rax, %r11
++    movq   0xb0(%rsp), %rax
+     movapd 0xa0(%rsp), %xmm7
+     movapd 0x90(%rsp), %xmm6
+     movapd 0x80(%rsp), %xmm5
+@@ -272,16 +339,15 @@ Lfail:
+     movq   0x20(%rsp), %r8
+     movq   0x18(%rsp), %rcx
+     movq   0x10(%rsp), %rdx
+-    movq   8(%rsp), %rsi
+-    // movq   (%rsp), %rdi // self overwritten
++    movq   (%rsp), %rdi
++    movq   %r11, %rsi
+ 
+     movq   %rbp, %rsp
+     pop    %rbp
+-    // .cfi_def_cfa rsp, 8
+-
+-    jmp    _objc_msgSend // restart message send
++    jmp    _objc_msgSend_stret
+ 
+     .cfi_endproc
++/* END_X86_64_FORWARDING_FRAME */
+ 
+ .globl __CF_forwarding_prep_b
+ .align 4, 0x90
+diff --git a/NSForwarding.m b/NSForwarding.m
+index 31a3673..79c70c9 100644
+--- a/NSForwarding.m
++++ b/NSForwarding.m
+@@ -48,10 +48,13 @@ struct objc_sendv_margs {
+     uintptr_t stackArgs[];
+ };
+ 
+-id ___forwarding___(struct objc_sendv_margs *args, void *returnStorage)
++/* START_STRET_FORWARDING
++ * stret=1 when the message arrived through objc_msgSend_stret: arg slot 0 holds the
++ * result buffer, so self and _cmd sit one slot later and returnStorage is that buffer. */
++id ___forwarding___(struct objc_sendv_margs *args, void *returnStorage, int stret)
+ {
+-    id self = (id)args->a[0];
+-    SEL _cmd = (SEL)args->a[1];
++    id self = (id)args->a[stret ? 1 : 0];
++    SEL _cmd = (SEL)args->a[stret ? 2 : 1];
+     Class class = object_getClass(self);
+ 
+     const char *className = class_getName(class);
+@@ -135,6 +138,7 @@ id ___forwarding___(struct objc_sendv_margs *args, void *returnStorage)
+     [inv getReturnValue:returnStorage];
+     return nil;
+ }
++/* END_STRET_FORWARDING */
+ 
+ void __block_forwarding__(void* frame) {
+     id block = *(id*)frame;
+diff --git a/NSInvoke-x86.S b/NSInvoke-x86.S
+index ec9e63c..e231b61 100644
+--- a/NSInvoke-x86.S
++++ b/NSInvoke-x86.S
+@@ -96,39 +96,42 @@ Ldone:
+   .cfi_offset %rsi, -32
+   push %r8
+   .cfi_offset %r8, -40
++  push %rbx
++  .cfi_offset %rbx, -48
+   movq %rdx, %rsi
+ 
+   subq %rcx, %rsp # Push the stack down
+   andq $-16, %rsp  #and align
++  movq %rsp, %rbx  # aligned frame base; stack arguments begin at 0xe0
+ 
+   # Shift stack contents (frame_length/8) times,
+   # 8 bytes at a time
+   # TODO: More efficient than the Lpush loop
+   # in i386 assembly above
+-  movq %rsp, %rdi
++  movq %rbx, %rdi
+   shrq $3, %rcx # frame_length /= 8
+   cld
+   rep movsq
+ 
+   # Copy args into registers
+-  movq 0xb0(%rsp), %rax
+-  movapd 0xa0(%rsp), %xmm7
+-  movapd 0x90(%rsp), %xmm6
+-  movapd 0x80(%rsp), %xmm5
+-  movapd 0x70(%rsp), %xmm4
+-  movapd 0x60(%rsp), %xmm3
+-  movapd 0x50(%rsp), %xmm2
+-  movapd 0x40(%rsp), %xmm1
+-  movapd 0x30(%rsp), %xmm0
+-
+-  movq 0x28(%rsp), %r9
+-  movq 0x20(%rsp), %r8
+-  movq 0x18(%rsp), %rcx
+-  movq 0x10(%rsp), %rdx
+-  movq 8(%rsp), %rsi
+-  movq (%rsp), %rdi
+-
+-  addq $224, %rsp
++  movq 0xb0(%rbx), %rax
++  movapd 0xa0(%rbx), %xmm7
++  movapd 0x90(%rbx), %xmm6
++  movapd 0x80(%rbx), %xmm5
++  movapd 0x70(%rbx), %xmm4
++  movapd 0x60(%rbx), %xmm3
++  movapd 0x50(%rbx), %xmm2
++  movapd 0x40(%rbx), %xmm1
++  movapd 0x30(%rbx), %xmm0
++
++  movq 0x28(%rbx), %r9
++  movq 0x20(%rbx), %r8
++  movq 0x18(%rbx), %rcx
++  movq 0x10(%rbx), %rdx
++  movq 8(%rbx), %rsi
++  movq (%rbx), %rdi
++
++  leaq 0xe0(%rbx), %rsp
+   movq -8(%rbp), %r10 # call objc_msgSend
+   callq *%r10
+ 
+@@ -149,9 +152,10 @@ Ldone:
+ Llongdoubleret:
+   fstpt (%rsi)
+ Ldone:
++  movq -32(%rbp), %rbx # restore callee-saved rbx from its slot below rbp
+   movq %rbp, %rsp # Epilogue
+   pop %rbp
+-  // .cfi_def_cfa rsp, 8
++  .cfi_def_cfa rsp, 8
+   ret
+   .cfi_endproc
+ #endif
+diff --git a/NSMethodSignature.m b/NSMethodSignature.m
+index 51254ef..a76620c 100644
+--- a/NSMethodSignature.m
++++ b/NSMethodSignature.m
+@@ -132,11 +132,14 @@ extern void __CFStringAppendBytes(CFMutableStringRef, const char *, CFIndex, CFS
+                 {
+                     if (frameSize > sizeof(int))
+                     {
++#if !__LP64__
+                         // Account for the stret return pointer.
+                         _frameLength += sizeof(void *);
++#endif
+                         _stret = YES;
+ #if __LP64__
+-                        // on x86_64, the first GP register (rdi) is used to pass the stret pointer
++                        // on x86_64, rdi holds the stret pointer and the argument block
++                        // still starts its stack arguments at 0xe0 (see CFForwardingPrep.S)
+                         ++usedGPRegisters;
+ #endif
+                     }

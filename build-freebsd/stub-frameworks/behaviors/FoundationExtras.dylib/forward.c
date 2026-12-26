@@ -1,27 +1,25 @@
-/* FoundationExtras behaviour: a forward handler that gives a message to an unknown selector a defined result.
+/* FoundationExtras behaviour: a forward handler that keeps a defined result for unknown selectors
+ * and lets objects with a method signature forward through forwardInvocation:.
  *
- * CoreFoundation installs _CF_forwarding_prep_0 as the forward handler. In this tree that function is
- * `push %rbp; mov %rsp,%rbp; pop %rbp; ret`: it neither forwards nor raises, so a message to a selector the
- * receiver does not implement returns whatever happens to be in RAX. Measured: Chromium's
- * [NSApp effectiveAppearance] (no such method in this AppKit) came back as a heap pointer, objc_retain'ed
- * and then used as a receiver: "Attempt to use unknown class 0x...", abort. Every missing API is such a
- * time bomb, so the class of fault is closed here, once, instead of one selector at a time.
- *
- * The handler installed here, for the normal (register return) path:
+ * CoreFoundation's x86_64 path (__CF_forwarding_prep_0/1, ___forwarding___, __invoke__) is in the image
+ * and builds an NSInvocation from methodSignatureForSelector:, then calls forwardInvocation: with the
+ * real arguments (integer, double, on-stack structs, returns in RAX/XMM0 or through memory).
+ * This handler is installed with objc_setForwardHandler from a constructor, after CoreFoundation's own
+ * initialiser (this image depends on it), and is the single entry point and single argument dispatch:
  *   1. asks the receiver for forwardingTargetForSelector: when its class implements it, and if that gives
  *      another object, re-sends the message to it with the original arguments (tail jump);
- *   2. otherwise returns 0 in RAX/RDX/XMM0/XMM1, i.e. nil / NO / 0 / 0.0, the answer of a message to nil;
- *      the first time a (class, selector) pair is seen one line "OBJC-FWD-MISS -[Class sel]" goes to
- *      stderr, so the list of missing API is read from a run's log. With OBJC_FWD_FATAL=1 in the
- *      environment it calls doesNotRecognizeSelector: instead (the stock behaviour).
- * forwardInvocation: is not run (no NSInvocation here); a class that relies on it gets the nil answer, as
- * it got garbage before. The struct-return handler (objc_msgSend_stret) re-sends to a forwarding target in the same
- * way. Without one it zero fills the caller's buffer and hands it back (RAX = RDI), the size coming from the selector
- * table below. For an unlisted selector nothing in the call says how long the buffer is (a C++ value with a destructor
- * comes back through memory even at one byte), so nothing is written: the miss line names the selector and the
- * receiver gets doesNotRecognizeSelector:, which is how the stock runtime ends such a message.
- * It is installed from a constructor, after CoreFoundation's own initialiser (this image depends on it),
- * with objc_setForwardHandler. */
+ *   2. otherwise asks methodSignatureForSelector:; with a non-nil signature it hands the untouched
+ *      register/stack frame to __CF_forwarding_prep_0 (or _1 for objc_msgSend_stret), so the
+ *      signature's NSInvocation and forwardInvocation: run once;
+ *   3. with no signature it returns 0 in RAX/RDX/XMM0/XMM1, i.e. nil / NO / 0 / 0.0, the answer of a
+ *      message to nil; the first time a (class, selector) pair is seen one line "OBJC-FWD-MISS -[Class
+ *      sel]" goes to stderr, so the list of missing API is read from a run's log. With OBJC_FWD_FATAL=1
+ *      in the environment it calls doesNotRecognizeSelector: instead (the stock behaviour).
+ * The struct-return handler (objc_msgSend_stret) uses the same decision, and on a missing signature zero
+ * fills the caller's buffer and hands it back (RAX = RDI), the size coming from the selector table below.
+ * For an unlisted selector nothing in the call says how long the buffer is (a C++ value with a destructor
+ * comes back through memory even at one byte), so nothing is written: the miss line names the selector
+ * and the receiver gets doesNotRecognizeSelector:, which is how the stock runtime ends such a message. */
 #include "../objc-proto.h"
 extern Class object_getClass(id obj);
 extern const char *class_getName(Class c);
@@ -29,6 +27,8 @@ extern unsigned char class_isMetaClass(Class c);
 extern unsigned char class_respondsToSelector(Class c, SEL s);
 extern const char *sel_getName(SEL s);
 extern void objc_setForwardHandler(void *fwd, void *fwd_stret);
+extern void _CF_forwarding_prep_0(void);
+extern void _CF_forwarding_prep_1(void);
 extern char *getenv(const char *);
 extern int snprintf(char *, unsigned long, const char *, ...);
 extern long write(int, const void *, unsigned long);
@@ -76,6 +76,10 @@ extern char ext_fwd_handler_stret[] __asm__("_ext_fwd_handler_stret");
     "    movdqu 96(%rsp), %xmm6\n" \
     "    movdqu 112(%rsp), %xmm7\n"
 
+/* START_SIGNATURE_DISPATCH
+ * The resolver returns a forwarding target, zero for a miss, or -1 when the receiver
+ * has a method signature; -1 restores the original frame and enters CoreFoundation's
+ * __CF_forwarding_prep_0/1 without rebuilding any argument list here. */
 __asm__(
     ".text\n"
     ".p2align 4\n"
@@ -86,6 +90,8 @@ __asm__(
     FWD_RESTORE
     "    testq %r11, %r11\n"
     "    jz 1f\n"
+    "    cmpq $-1, %r11\n"
+    "    je 2f\n"
     "    movq 176(%rsp), %rax\n"
     "    movq %r11, %rdi\n"
     "    leave\n"
@@ -96,6 +102,9 @@ __asm__(
     "    xorps %xmm1, %xmm1\n"
     "    leave\n"
     "    ret\n"
+    "2:  movq 176(%rsp), %rax\n"
+    "    leave\n"
+    "    jmp __CF_forwarding_prep_0\n"
     ".p2align 4\n"
     "_ext_fwd_handler_stret:\n"
     FWD_SAVE
@@ -104,13 +113,19 @@ __asm__(
     FWD_RESTORE
     "    testq %r11, %r11\n"
     "    jz 1f\n"
+    "    cmpq $-1, %r11\n"
+    "    je 2f\n"
     "    movq 176(%rsp), %rax\n"
     "    movq %r11, %rsi\n"
     "    leave\n"
     "    jmp _objc_msgSend_stret\n"
     "1:  movq %rdi, %rax\n"
     "    leave\n"
-    "    ret\n");
+    "    ret\n"
+    "2:  movq 176(%rsp), %rax\n"
+    "    leave\n"
+    "    jmp __CF_forwarding_prep_1\n");
+/* END_SIGNATURE_DISPATCH */
 
 /* START_STRET_SIZES */
 /* system selectors that answer a struct longer than 16 bytes, with its size: CGRect and NSEdgeInsets 32, CMTime and
@@ -181,7 +196,18 @@ static id forwarding_target(id self, SEL sel)
     return 0;
 }
 
-/* returns who takes the message instead, or zero fills the result when nobody does */
+/* START_HAS_SIGNATURE */
+/* a non-nil signature means CoreFoundation's forwarding path takes the frame */
+static int has_signature(id self, SEL sel)
+{
+    SEL msfs = sel_registerName("methodSignatureForSelector:");
+    if (class_respondsToSelector(object_getClass(self), msfs))
+        return objc_msgSend(self, msfs, sel) != 0;
+    return 0;
+}
+/* END_HAS_SIGNATURE */
+
+/* returns who takes the message instead, a signature marker, or zero fills the result when nobody does */
 __attribute__((visibility("hidden"), used)) id ext_fwd_zero_stret(void *out, id self, SEL sel)
 {
     const char *name = sel_getName(sel);
@@ -189,6 +215,8 @@ __attribute__((visibility("hidden"), used)) id ext_fwd_zero_stret(void *out, id 
     id t = forwarding_target(self, sel);
     if (t)
         return t;
+    if (has_signature(self, sel))
+        return (id)-1;
     for (i = 0; i < sizeof stret_sizes / sizeof stret_sizes[0] && !size; i++)
         if (!strcmp(name, stret_sizes[i].sel))
             size = stret_sizes[i].size;
@@ -207,9 +235,12 @@ __attribute__((visibility("hidden"), used)) id ext_fwd_zero_stret(void *out, id 
 __attribute__((visibility("hidden"), used)) id ext_fwd_resolve(id self, SEL sel)
 {
     id t = forwarding_target(self, sel);
-    if (!t)
-        report_miss(self, object_getClass(self), sel, "");
-    return t;
+    if (t)
+        return t;
+    if (has_signature(self, sel))
+        return (id)-1;
+    report_miss(self, object_getClass(self), sel, "");
+    return 0;
 }
 /* END_FORWARD_ANSWER */
 

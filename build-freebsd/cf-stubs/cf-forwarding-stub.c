@@ -1,17 +1,6 @@
-/* Stubs for symbols normally provided by the skipped NSInvoke-x86.S /
- * CFForwardingPrep.S asm, plus a runtime helper absent from this tree.
- * NSInvocation forwarding is not needed for bundle loading, so these are
- * inert placeholders that satisfy the linker. */
-
-/* Forwarding trampoline placeholders. */
-void _CF_forwarding_prep_0(void) {}
-void _CF_forwarding_prep_1(void) {}
-void _CF_forwarding_prep_b(void) {}
-
-/* ___invoke__ is referenced by NSInvocation with exactly three underscores
- * (asm-style symbol), so force the name with an asm label. */
-void _invoke__(void) __asm("___invoke__");
-void _invoke__(void) {}
+/* Helpers absent from the CoreFoundation sources, plus runtime-gated diagnostics.
+ * The forwarding trampolines and ___invoke__ come from the compiled x86_64 asm
+ * (CFForwardingPrep.S and NSInvoke-x86.S), not from placeholders here. */
 
 /* ___CFConstantStringClassReference is provided as a real alias (same address
  * as the NSCFConstantString class) via cf-conststr-alias.s, so it is not

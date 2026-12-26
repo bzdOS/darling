@@ -81,16 +81,19 @@ cf_compile() {
 }
 while IFS= read -r rel; do
     [ -z "${rel}" ] && continue
-    case "${rel}" in
-        *.S) echo "SKIP asm: ${rel}"; continue ;;
-    esac
     obj=${rel}   # the path with _ for /, without two processes a source
     while case ${obj} in */*) : ;; *) false ;; esac; do obj=${obj%%/*}_${obj#*/}; done
+    case "${rel}" in
+        *.S)
+            clang -target x86_64-apple-macos10.12 -c "${CF}/${rel}" -o "${BUILD}/cf-build/${obj}.o"
+            cf_objs="${cf_objs} ${BUILD}/cf-build/${obj}.o"
+            continue ;;
+    esac
     cf_compile "${BUILD}/cf-build/${obj}.o" "${CF}/${rel}"
 done < "${BUILD}/cf_sources.txt"
 # GC no-op stub (objc_isAuto is absent from this runtime).
 cf_compile "${BUILD}/cf-build/cf-gc-stub.o" "${SRC}/build-freebsd/cf-stubs/cf-gc-stub.c"
-# Forwarding trampoline stubs (replaces skipped .S files).
+# Helpers absent from CoreFoundation; the real trampolines are CFForwardingPrep.S and NSInvoke-x86.S above.
 cf_compile "${BUILD}/cf-build/cf-forwarding-stub.o" "${SRC}/build-freebsd/cf-stubs/cf-forwarding-stub.c"
 CC_FLAGS="${CF_FLAGS}"
 parallel_compile "${jobs}"

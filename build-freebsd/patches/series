@@ -1274,4 +1274,8 @@ cocotron layout-selected-color.patch
 cocotron cocotron-appkit-small-rest.patch
 # foundation-appkit-small-rest.patch: missing keyed geometry keys and nil geometry strings give zero geometry without passing nil to NSScanner
 foundation foundation-appkit-small-rest.patch
+# corefoundation-forwarding.patch: real x86_64 forwarding trampolines, stret-aware ___forwarding___ and __invoke__ frame
+corefoundation corefoundation-forwarding.patch
+# abi-classification.patch: one System V AMD64 classifier, stret RDI reservation and deferred refusal
+corefoundation abi-classification.patch
 cocotron cocotron-appkit-fallback-nsfont.patch

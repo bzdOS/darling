@@ -1,0 +1,1204 @@
+diff --git a/CFForwardingPrep.S b/CFForwardingPrep.S
+index 4f3b358..ba781c8 100644
+--- a/CFForwardingPrep.S
++++ b/CFForwardingPrep.S
+@@ -242,6 +242,7 @@ __CF_forwarding_prep_0:
+     movapd %xmm0, 0(%rsp)
+     movapd %xmm0, 16(%rsp)
+     movapd %xmm0, 32(%rsp)
++    movapd %xmm0, 48(%rsp)
+ 
+     leaq   0x40(%rsp), %rdi
+     movq   %rsp, %rsi
+@@ -255,6 +256,10 @@ __CF_forwarding_prep_0:
+     movq   8(%rsp), %rdx
+     movapd 16(%rsp), %xmm0
+     movapd 32(%rsp), %xmm1
++    cmpb   $0, 58(%rsp)
++    je     Lno_st0
++    fldt   48(%rsp)
++Lno_st0:
+ 
+     movq   %rbp, %rsp
+     pop    %rbp
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9a837b2..97414b2 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -113,6 +113,7 @@ set(cf_c_sources
+ 	CFXMLTree.c
+ 	CFURLEnumerator.c
+ 	CFXPCBridge.c
++	NSInvocationABI.c
+ )
+ 
+ set(cf_sources
+diff --git a/NSForwarding.m b/NSForwarding.m
+index 79c70c9..bf42160 100644
+--- a/NSForwarding.m
++++ b/NSForwarding.m
+@@ -24,9 +24,11 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
+ //
+ 
+ #import <CoreFoundation/CFLogUtilities.h>
++#import <Foundation/NSException.h>
+ #import <Foundation/NSInvocation.h>
+ #import <Foundation/NSMethodSignature.h>
+ 
++#import "NSInvocationABI.h"
+ #import "NSObjCRuntimeInternal.h"
+ #import "NSZombie.h"
+ 
+@@ -107,11 +109,31 @@ id ___forwarding___(struct objc_sendv_margs *args, void *returnStorage, int stre
+         return target;
+     }
+ 
+-    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:signature];
+     const char *returnType = [signature methodReturnType];
++    const char *selName = sel_getName(_cmd);
++    NSUInteger signatureArgumentCount = [signature numberOfArguments];
++    const char *abiTypes[NSINV_ABI_MAX_ARGS + 1];
++    abiTypes[0] = returnType;
++    NSUInteger abiCount = signatureArgumentCount;
++    if (abiCount <= NSINV_ABI_MAX_ARGS)
++    {
++        for (NSUInteger i = 0; i < abiCount; i++)
++            abiTypes[i + 1] = [signature getArgumentTypeAtIndex:i];
++    }
++    NSInvABILayout abiLayout;
++    char abiErr[160];
++    if (abiCount > NSINV_ABI_MAX_ARGS ||
++        NSInvocationABILayoutArgs(abiTypes, abiCount, &abiLayout, abiErr, sizeof(abiErr)) != 0)
++    {
++        [NSException raise:NSInvalidArgumentException
++                    format:@"unsupported Objective-C type %s in -[%s %s]",
++                           abiCount > NSINV_ABI_MAX_ARGS ? "too many arguments" : abiErr,
++                           className, selName];
++    }
++
++    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:signature];
+ 
+     NSUInteger signatureVerification = 2;
+-    const char *selName = sel_getName(_cmd);
+     for (int i = 0; i < strlen(selName); i++)
+     {
+         if (selName[i] == ':')
+@@ -120,7 +142,6 @@ id ___forwarding___(struct objc_sendv_margs *args, void *returnStorage, int stre
+         }
+     }
+ 
+-    NSUInteger signatureArgumentCount = [signature numberOfArguments];
+     if (signatureVerification != signatureArgumentCount)
+     {
+         fprintf(stderr, "NSForwardSignatureError: invoked with %d args, but %d expected. Selector %s, class %s\n", signatureVerification, signatureArgumentCount, selName, className);
+@@ -128,14 +149,30 @@ id ___forwarding___(struct objc_sendv_margs *args, void *returnStorage, int stre
+         // __NSForwardSignatureError();
+     }
+ 
+-    for (NSUInteger i = 0; i < MIN(signatureVerification, signatureArgumentCount); i++)
++    for (NSUInteger i = 0; i < MIN(signatureVerification, abiCount); i++)
+     {
+-        void *arg = ((const unsigned char *) args->a) + [signature _argInfo: i + 1]->offset;
+-        [inv setArgument: arg atIndex: i];
++        size_t sz = abiLayout.args[i].size ? abiLayout.args[i].size : 1;
++        void *value = malloc(sz);
++        NSInvocationABICopyFromFrame(&abiLayout.args[i], value, (const void *)args->a);
++        [inv setArgument:value atIndex:i];
++        free(value);
+     }
+ 
+     [target forwardInvocation:inv];
++#if defined(__x86_64__) && !defined(NSINV_ABI_FORCE_STACK_LAYOUT)
++    if (abiLayout.stret)
++    {
++        [inv getReturnValue:returnStorage];
++    }
++    else
++    {
++        unsigned char retbuf[16];
++        [inv getReturnValue:retbuf];
++        NSInvocationABIUnpackReturn(returnType, retbuf, returnStorage);
++    }
++#else
+     [inv getReturnValue:returnStorage];
++#endif
+     return nil;
+ }
+ /* END_STRET_FORWARDING */
+diff --git a/NSInvocation.m b/NSInvocation.m
+index 3babab8..214d122 100644
+--- a/NSInvocation.m
++++ b/NSInvocation.m
+@@ -12,6 +12,7 @@
+ #import <Foundation/NSMethodSignature.h>
+ 
+ #import "Block_private.h"
++#import "NSInvocationABI.h"
+ #import "NSInvocationInternal.h"
+ #import "NSObjCRuntimeInternal.h"
+ 
+@@ -20,6 +21,34 @@
+ #import <dispatch/dispatch.h>
+ 
+ 
++static void NSInvocationGetABI(NSMethodSignature *sig, NSInvABILayout *layout, void *frame)
++{
++    NSUInteger n = [sig numberOfArguments];
++    const char *types[NSINV_ABI_MAX_ARGS + 1];
++    types[0] = [sig methodReturnType];
++    if (n <= NSINV_ABI_MAX_ARGS)
++    {
++        for (NSUInteger i = 0; i < n; i++)
++            types[i + 1] = [sig getArgumentTypeAtIndex:i];
++    }
++    char err[160];
++    if (n > NSINV_ABI_MAX_ARGS ||
++        NSInvocationABILayoutArgs(types, n, layout, err, sizeof(err)) != 0)
++    {
++        const char *selName = "unknown";
++        if (frame)
++        {
++            SEL cmd = ((SEL *)frame)[[sig _stret] ? 2 : 1];
++            if (cmd)
++                selName = sel_getName(cmd);
++        }
++        [NSException raise:NSInvalidArgumentException
++                    format:@"unsupported Objective-C type %s in selector %s",
++                           n > NSINV_ABI_MAX_ARGS ? "too many arguments" : err,
++                           selName];
++    }
++}
++
+ @implementation NSInvocation
+ 
+ + (void)load
+@@ -98,8 +127,11 @@
+     {
+         _signature = [sig retain];
+ 
++        NSInvABIType retType;
++        char abiErr[128];
+         NSUInteger retSize = 0;
+-        NSGetSizeAndAlignment([_signature methodReturnType], &retSize, NULL);
++        if (NSInvocationABIClassify([_signature methodReturnType], &retType, abiErr, sizeof(abiErr)) == 0)
++            retSize = retType.size;
+         retSize = MAX(retSize, RET_SIZE_ARGS);
+         _retdata = calloc(retSize + [_signature frameLength], 1);
+         _frame = _retdata + retSize;
+@@ -228,10 +260,17 @@
+         @throw [NSException exceptionWithName:NSInvalidArgumentException reason:nil userInfo:nil];
+     }
+ 
+-    NSMethodType *argInfo = [_signature _argInfo:idx];
+-    void **arg = [self _idxToArg:idx];
++    NSInvABILayout layout;
++    NSInvocationGetABI(_signature, &layout, _frame);
+ 
+-    memcpy(argumentLocation, arg, argInfo->size);
++    if (idx == 0)
++    {
++        memcpy(argumentLocation, _retdata, layout.ret.size);
++    }
++    else
++    {
++        NSInvocationABICopyFromFrame(&layout.args[idx - 1], argumentLocation, _frame);
++    }
+ }
+ 
+ - (void)setArgument:(void *)argumentLocation atIndex:(NSInteger)idx
+@@ -249,10 +288,17 @@
+         @throw [NSException exceptionWithName:NSInvalidArgumentException reason:nil userInfo:nil];
+     }
+ 
+-    NSMethodType *argInfo = [_signature _argInfo:idx];
+-    void **arg = [self _idxToArg:idx];
++    NSInvABILayout layout;
++    NSInvocationGetABI(_signature, &layout, _frame);
+ 
+-    memcpy(arg, argumentLocation, argInfo->size);
++    if (idx == 0)
++    {
++        memcpy(_retdata, argumentLocation, layout.ret.size);
++    }
++    else
++    {
++        NSInvocationABICopyToFrame(&layout.args[idx - 1], _frame, argumentLocation);
++    }
+ 
+     if (_retainedArgs)
+     {
+@@ -291,7 +337,13 @@ static BOOL isBlock(id object)
+         return;
+     }
+ 
+-    char rettype = [_signature methodReturnType][0];
++    NSInvABILayout layout;
++    NSInvocationGetABI(_signature, &layout, frame);
++
++    const char *rettype = [_signature methodReturnType];
++#if defined(__x86_64__) && !defined(NSINV_ABI_FORCE_STACK_LAYOUT)
++    ((unsigned char *)frame)[NSINV_ABI_AL_OFFSET] = 8;
++#endif
+ 
+     if ([_signature _stret])
+     {
+diff --git a/NSInvocationABI.c b/NSInvocationABI.c
+new file mode 100644
+index 0000000..8ec584e
+--- /dev/null
++++ b/NSInvocationABI.c
+@@ -0,0 +1,622 @@
++/* START_NSINVOCATION_ABI
++ * Contract: classify an Objective-C type encoding into at most two eightbyte
++ * classes (INTEGER, SSE, X87, MEMORY) following System V AMD64, place each
++ * argument in the marg_list frame, and convert between register return blocks
++ * and contiguous memory values. Unsupported encodings fail with the type name. */
++#include "NSInvocationABI.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define NSINV_GP_BASE 0x00
++#define NSINV_SSE_BASE 0x30
++#define NSINV_GP_MAX 6
++#define NSINV_SSE_MAX 8
++
++typedef struct {
++    NSInvABIClass cls[2];
++    size_t size;
++    size_t alignment;
++    int ok;
++    const char *bad;
++} AbiState;
++
++static size_t abi_align(size_t v, size_t a)
++{
++    return a ? (v + a - 1) & ~(a - 1) : v;
++}
++
++static const char *abi_skip_qualifiers(const char *p)
++{
++    while (*p && strchr("rnNoORV", *p))
++        p++;
++    return p;
++}
++
++static NSInvABIClass abi_merge(NSInvABIClass a, NSInvABIClass b)
++{
++    if (a == b)
++        return a;
++    if (a == NSINV_NO_CLASS)
++        return b;
++    if (b == NSINV_NO_CLASS)
++        return a;
++    if (a == NSINV_MEMORY || b == NSINV_MEMORY)
++        return NSINV_MEMORY;
++    if (a == NSINV_INTEGER || b == NSINV_INTEGER)
++        return NSINV_INTEGER;
++    if (a == NSINV_X87 || a == NSINV_X87UP || a == NSINV_COMPLEX_X87 ||
++        b == NSINV_X87 || b == NSINV_X87UP || b == NSINV_COMPLEX_X87)
++        return NSINV_MEMORY;
++    return NSINV_SSE;
++}
++
++static void abi_fail(AbiState *c, const char *bad)
++{
++    if (!c->ok)
++        return;
++    c->ok = 0;
++    c->bad = bad;
++}
++
++static void abi_scalar(AbiState *c, size_t base, size_t size, size_t align, NSInvABIClass cls)
++{
++    if (align > c->alignment)
++        c->alignment = align;
++    if (size == 0)
++        return;
++    if (base + size > c->size)
++        c->size = base + size;
++    if (cls == NSINV_X87)
++    {
++        if (base != 0 || size != 16)
++        {
++            c->cls[0] = c->cls[1] = NSINV_MEMORY;
++            return;
++        }
++        c->cls[0] = abi_merge(c->cls[0], NSINV_X87);
++        c->cls[1] = abi_merge(c->cls[1], NSINV_X87UP);
++        return;
++    }
++    if (base % 8 + size > 8 || base / 8 >= 2)
++    {
++        c->cls[0] = c->cls[1] = NSINV_MEMORY;
++        return;
++    }
++    size_t idx = base / 8;
++    c->cls[idx] = abi_merge(c->cls[idx], cls);
++}
++
++static const char *abi_parse(const char *p, size_t base, AbiState *c);
++
++static const char *abi_skip_one(const char *p)
++{
++    AbiState tmp = { { NSINV_NO_CLASS, NSINV_NO_CLASS }, 0, 1, 1, NULL };
++    return abi_parse(p, 0, &tmp);
++}
++
++static const char *abi_parse(const char *p, size_t base, AbiState *c)
++{
++    p = abi_skip_qualifiers(p);
++    const char *start = p;
++
++    switch (*p)
++    {
++        case 'c': case 'C': case 'B':
++            abi_scalar(c, base, 1, 1, NSINV_INTEGER);
++            return p + 1;
++        case 's': case 'S':
++            abi_scalar(c, base, 2, 2, NSINV_INTEGER);
++            return p + 1;
++        case 'i': case 'I':
++            abi_scalar(c, base, sizeof(int), __alignof(int), NSINV_INTEGER);
++            return p + 1;
++        case 'l': case 'L':
++            abi_scalar(c, base, sizeof(long), __alignof(long), NSINV_INTEGER);
++            return p + 1;
++        case 'q': case 'Q':
++            abi_scalar(c, base, sizeof(long long), __alignof(long long), NSINV_INTEGER);
++            return p + 1;
++        case 'f':
++            abi_scalar(c, base, sizeof(float), __alignof(float), NSINV_SSE);
++            return p + 1;
++        case 'd':
++            abi_scalar(c, base, sizeof(double), __alignof(double), NSINV_SSE);
++            return p + 1;
++        case 'D':
++            abi_scalar(c, base, sizeof(long double), __alignof(long double), NSINV_X87);
++            return p + 1;
++        case 'v':
++            return p + 1;
++        case '#': case ':': case '*': case '?':
++            abi_scalar(c, base, sizeof(void *), __alignof(void *), NSINV_INTEGER);
++            return p + 1;
++        case '@':
++            p++;
++            if (*p == '?')
++                p++;
++            else if (*p == '"' || *p == '<')
++            {
++                char close = (*p == '"') ? '"' : '>';
++                p++;
++                while (*p && *p != close)
++                    p++;
++                if (*p == close)
++                    p++;
++            }
++            abi_scalar(c, base, sizeof(void *), __alignof(void *), NSINV_INTEGER);
++            return p;
++        case '^':
++            p++;
++            if (*p == '?')
++                p++;
++            else if (*p)
++                p = abi_skip_one(p);
++            abi_scalar(c, base, sizeof(void *), __alignof(void *), NSINV_INTEGER);
++            return p;
++        case 'b':
++            p++;
++            {
++                char *end = NULL;
++                unsigned long bits = strtoul(p, &end, 10);
++                if (end == p || bits == 0)
++                {
++                    abi_fail(c, start);
++                    return p;
++                }
++                abi_scalar(c, base, (bits + 7) / 8, 1, NSINV_INTEGER);
++                return end;
++            }
++        case '[':
++            p++;
++            {
++                char *end = NULL;
++                unsigned long count = strtoul(p, &end, 10);
++                if (end == p)
++                {
++                    abi_fail(c, start);
++                    return p;
++                }
++                p = end;
++                AbiState elem = { { NSINV_NO_CLASS, NSINV_NO_CLASS }, 0, 1, 1, NULL };
++                const char *q = abi_parse(p, 0, &elem);
++                if (!elem.ok)
++                {
++                    abi_fail(c, elem.bad);
++                    return q;
++                }
++                if (elem.alignment > c->alignment)
++                    c->alignment = elem.alignment;
++                if (count && elem.size == 0)
++                {
++                    abi_fail(c, start);
++                    return q;
++                }
++                size_t total = elem.size * count;
++                if (base + total > c->size)
++                    c->size = base + total;
++                if (total > 16)
++                {
++                    c->cls[0] = c->cls[1] = NSINV_MEMORY;
++                }
++                else
++                {
++                    for (unsigned long i = 0; i < count; i++)
++                    {
++                        AbiState one = { { NSINV_NO_CLASS, NSINV_NO_CLASS }, 0, 1, 1, NULL };
++                        abi_parse(p, base + i * elem.size, &one);
++                        c->cls[0] = abi_merge(c->cls[0], one.cls[0]);
++                        c->cls[1] = abi_merge(c->cls[1], one.cls[1]);
++                    }
++                }
++                if (*q == ']')
++                    q++;
++                return q;
++            }
++        case '{':
++        case '(':
++            {
++                int is_struct = (*p == '{');
++                char close = is_struct ? '}' : ')';
++                p++;
++                while (*p && *p != '=' && *p != close)
++                    p++;
++                if (*p != '=')
++                {
++                    abi_fail(c, start);
++                    return *p ? p + 1 : p;
++                }
++                p++;
++                size_t off = 0;
++                size_t max_size = 0;
++                size_t agg_align = 1;
++                size_t bit_off = 0;
++                while (*p && *p != close)
++                {
++                    if (*p == 'b')
++                    {
++                        const char *bp = p + 1;
++                        char *end = NULL;
++                        unsigned long bits = strtoul(bp, &end, 10);
++                        if (end == bp || bits == 0)
++                        {
++                            abi_fail(c, start);
++                            return p;
++                        }
++                        size_t start_byte = bit_off / 8;
++                        bit_off += bits;
++                        size_t end_byte = (bit_off + 7) / 8;
++                        size_t bytes = end_byte - start_byte;
++                        if (bytes)
++                        {
++                            AbiState f1 = { { NSINV_NO_CLASS, NSINV_NO_CLASS }, 0, 1, 1, NULL };
++                            abi_scalar(&f1, off + start_byte, bytes, 1, NSINV_INTEGER);
++                            c->cls[0] = abi_merge(c->cls[0], f1.cls[0]);
++                            c->cls[1] = abi_merge(c->cls[1], f1.cls[1]);
++                            if (end_byte > max_size)
++                                max_size = end_byte;
++                        }
++                        p = end;
++                        continue;
++                    }
++                    if (bit_off)
++                    {
++                        size_t run = (bit_off + 7) / 8;
++                        if (is_struct)
++                            off += run;
++                        else if (run > max_size)
++                            max_size = run;
++                        bit_off = 0;
++                    }
++                    AbiState f0 = { { NSINV_NO_CLASS, NSINV_NO_CLASS }, 0, 1, 1, NULL };
++                    const char *q = abi_parse(p, 0, &f0);
++                    if (!f0.ok)
++                    {
++                        abi_fail(c, f0.bad);
++                        return q;
++                    }
++                    if (f0.size > 0)
++                    {
++                        if (is_struct)
++                            off = abi_align(off, f0.alignment);
++                        AbiState f1 = { { NSINV_NO_CLASS, NSINV_NO_CLASS }, 0, 1, 1, NULL };
++                        abi_parse(p, base + off, &f1);
++                        c->cls[0] = abi_merge(c->cls[0], f1.cls[0]);
++                        c->cls[1] = abi_merge(c->cls[1], f1.cls[1]);
++                        if (f0.alignment > agg_align)
++                            agg_align = f0.alignment;
++                        if (is_struct)
++                            off += f0.size;
++                        else if (f0.size > max_size)
++                            max_size = f0.size;
++                    }
++                    p = q;
++                }
++                if (bit_off)
++                {
++                    size_t run = (bit_off + 7) / 8;
++                    if (is_struct)
++                        off += run;
++                    else if (run > max_size)
++                        max_size = run;
++                }
++                if (*p != close)
++                {
++                    abi_fail(c, start);
++                    return p;
++                }
++                size_t total = abi_align(is_struct ? off : max_size, agg_align);
++                if (agg_align > c->alignment)
++                    c->alignment = agg_align;
++                if (base + total > c->size)
++                    c->size = base + total;
++                if (total > 16)
++                    c->cls[0] = c->cls[1] = NSINV_MEMORY;
++                return p + 1;
++            }
++        default:
++            abi_fail(c, start);
++            return *p ? p + 1 : p;
++    }
++}
++
++const char *NSInvocationABISkipType(const char *type)
++{
++    AbiState c = { { NSINV_NO_CLASS, NSINV_NO_CLASS }, 0, 1, 1, NULL };
++    const char *p = abi_parse(type ? type : "", 0, &c);
++    return p > type ? p : (type ? type + 1 : type);
++}
++
++int NSInvocationABIReturnUsesX87(const char *type)
++{
++    NSInvABIType info;
++    char err[128];
++    if (NSInvocationABIClassify(type, &info, err, sizeof(err)) != 0)
++        return 0;
++    return info.x87;
++}
++
++/* START_ABI_CLASSIFY
++ * Contract: return 0 and the eightbyte classes of one encoding, or -1 with the
++ * offending type name in err. */
++int NSInvocationABIClassify(const char *type, NSInvABIType *out, char *err, size_t errlen)
++{
++    AbiState c = { { NSINV_NO_CLASS, NSINV_NO_CLASS }, 0, 1, 1, NULL };
++    abi_parse(type ? type : "", 0, &c);
++    if (!c.ok)
++    {
++        if (err && errlen)
++            snprintf(err, errlen, "%.64s", c.bad ? c.bad : (type ? type : "(null)"));
++        return -1;
++    }
++    memset(out, 0, sizeof(*out));
++    out->size = c.size;
++    out->alignment = c.alignment;
++    out->classes[0] = c.cls[0];
++    out->classes[1] = c.cls[1];
++    out->eightbytes = (int)((c.size + 7) / 8);
++    if (out->classes[0] == NSINV_X87UP || out->classes[1] == NSINV_COMPLEX_X87 ||
++        (out->classes[1] == NSINV_X87UP && out->classes[0] != NSINV_X87) ||
++        out->eightbytes > 2)
++        out->classes[0] = out->classes[1] = NSINV_MEMORY;
++    if (out->classes[0] == NSINV_MEMORY || out->classes[1] == NSINV_MEMORY)
++        out->classes[0] = out->classes[1] = NSINV_MEMORY;
++    if (out->classes[0] == NSINV_X87 && out->classes[1] == NSINV_X87UP)
++        out->x87 = 1;
++    return 0;
++}
++/* END_ABI_CLASSIFY */
++
++typedef struct {
++    int gp;
++    int sse;
++    size_t frameLength;
++} AbiAlloc;
++
++static void abi_put_on_stack(NSInvABIType *info, AbiAlloc *a)
++{
++    size_t align = info->alignment < 8 ? 8 : info->alignment;
++    size_t off = abi_align(a->frameLength, align);
++    size_t sz = (info->size + 7) & ~(size_t)7;
++    info->onStack = 1;
++    info->stackOffset = off;
++    info->offset = off;
++    info->partCount = 1;
++    info->parts[0].frame_offset = off;
++    info->parts[0].value_offset = 0;
++    info->parts[0].size = info->size;
++    info->parts[0].cls = NSINV_MEMORY;
++    a->frameLength = off + sz;
++}
++
++static void abi_place(NSInvABIType *info, AbiAlloc *a)
++{
++    info->partCount = 0;
++    info->onStack = 0;
++    info->stackOffset = 0;
++    info->offset = 0;
++    if (info->size == 0)
++        return;
++    if (info->eightbytes > 2 || info->classes[0] == NSINV_MEMORY ||
++        info->classes[1] == NSINV_MEMORY || info->x87)
++    {
++        abi_put_on_stack(info, a);
++        return;
++    }
++    int gp = a->gp;
++    int sse = a->sse;
++    for (int i = 0; i < info->eightbytes; i++)
++    {
++        if (info->classes[i] == NSINV_INTEGER)
++        {
++            if (gp >= NSINV_GP_MAX)
++            {
++                abi_put_on_stack(info, a);
++                return;
++            }
++            gp++;
++        }
++        else if (info->classes[i] == NSINV_SSE || info->classes[i] == NSINV_SSEUP)
++        {
++            if (sse >= NSINV_SSE_MAX)
++            {
++                abi_put_on_stack(info, a);
++                return;
++            }
++            sse++;
++        }
++        else
++        {
++            abi_put_on_stack(info, a);
++            return;
++        }
++    }
++    for (int i = 0; i < info->eightbytes; i++)
++    {
++        NSInvABIPart *part = &info->parts[info->partCount++];
++        part->value_offset = (size_t)8 * i;
++        size_t rem = info->size - part->value_offset;
++        part->size = rem < 8 ? rem : 8;
++        if (info->classes[i] == NSINV_INTEGER)
++            part->frame_offset = NSINV_GP_BASE + 8 * (a->gp++);
++        else
++            part->frame_offset = NSINV_SSE_BASE + 16 * (a->sse++);
++        part->cls = info->classes[i];
++        if (info->offset == 0)
++            info->offset = part->frame_offset;
++    }
++}
++
++/* START_ABI_LAYOUT
++ * Contract: types[0] is the return type, types[1..count] are the argument
++ * types; place every argument in the frame and report the final frameLength. */
++int NSInvocationABIStackLayoutArgs(const char *const *types, size_t count,
++                                   NSInvABILayout *out, char *err, size_t errlen)
++{
++    memset(out, 0, sizeof(*out));
++    if (count > NSINV_ABI_MAX_ARGS)
++    {
++        if (err && errlen)
++            snprintf(err, errlen, "too many arguments: %zu", count);
++        return -1;
++    }
++    if (NSInvocationABIClassify(types[0], &out->ret, err, errlen) != 0)
++        return -1;
++    size_t retAlign = out->ret.alignment < sizeof(int) ? sizeof(int) : out->ret.alignment;
++    size_t retFrameSize = abi_align(out->ret.size, retAlign);
++    const char *retType = abi_skip_qualifiers(types[0]);
++    out->stret = (*retType == '{' && retFrameSize > sizeof(int)) ? 1 : 0;
++    size_t frameLength = out->stret ? sizeof(void *) : 0;
++    for (size_t i = 0; i < count; i++)
++    {
++        const char *argType = abi_skip_qualifiers(types[i + 1]);
++        if (*argType == '[')
++            argType = "^v";
++        if (NSInvocationABIClassify(argType, &out->args[i], err, errlen) != 0)
++            return -1;
++        size_t align = out->args[i].alignment < sizeof(int) ? sizeof(int) : out->args[i].alignment;
++        frameLength = abi_align(frameLength, align);
++        out->args[i].offset = frameLength;
++        out->args[i].onStack = 1;
++        out->args[i].stackOffset = frameLength;
++        out->args[i].partCount = 1;
++        out->args[i].parts[0].frame_offset = frameLength;
++        out->args[i].parts[0].value_offset = 0;
++        out->args[i].parts[0].size = out->args[i].size;
++        out->args[i].parts[0].cls = NSINV_MEMORY;
++        frameLength += abi_align(out->args[i].size, align);
++    }
++    out->count = count;
++    out->frameLength = frameLength;
++    out->varargsSSE = 0;
++    return 0;
++}
++
++int NSInvocationABILayoutArgs(const char *const *types, size_t count,
++                              NSInvABILayout *out, char *err, size_t errlen)
++{
++#if !defined(__x86_64__) || defined(NSINV_ABI_FORCE_STACK_LAYOUT)
++    return NSInvocationABIStackLayoutArgs(types, count, out, err, errlen);
++#else
++    memset(out, 0, sizeof(*out));
++    if (count > NSINV_ABI_MAX_ARGS)
++    {
++        if (err && errlen)
++            snprintf(err, errlen, "too many arguments: %zu", count);
++        return -1;
++    }
++    if (NSInvocationABIClassify(types[0], &out->ret, err, errlen) != 0)
++        return -1;
++    out->stret = (out->ret.classes[0] == NSINV_MEMORY);
++    AbiAlloc a = { 0, 0, NSINV_ABI_FRAME_BASE };
++    if (out->stret)
++        a.gp = 1;
++    for (size_t i = 0; i < count; i++)
++    {
++        const char *argType = abi_skip_qualifiers(types[i + 1]);
++        if (*argType == '[')
++            argType = "^v";
++        if (NSInvocationABIClassify(argType, &out->args[i], err, errlen) != 0)
++            return -1;
++        abi_place(&out->args[i], &a);
++    }
++    out->count = count;
++    out->frameLength = a.frameLength;
++    out->varargsSSE = 8;
++    return 0;
++#endif
++}
++/* END_ABI_LAYOUT */
++
++void NSInvocationABICopyFromFrame(const NSInvABIType *info, void *value, const void *frame)
++{
++    if (info->size)
++        memset(value, 0, info->size);
++    for (int i = 0; i < info->partCount; i++)
++    {
++        const NSInvABIPart *p = &info->parts[i];
++        memcpy((char *)value + p->value_offset, (const char *)frame + p->frame_offset, p->size);
++    }
++}
++
++void NSInvocationABICopyToFrame(const NSInvABIType *info, void *frame, const void *value)
++{
++    for (int i = 0; i < info->partCount; i++)
++    {
++        const NSInvABIPart *p = &info->parts[i];
++        memcpy((char *)frame + p->frame_offset, (const char *)value + p->value_offset, p->size);
++    }
++}
++
++/* START_ABI_RETURN
++ * Contract: PackReturn converts the uniform register block into contiguous
++ * memory form in _retdata; UnpackReturn does the reverse for prep_0. */
++void NSInvocationABIPackReturn(const char *type, const void *block, void *retdata)
++{
++    NSInvABIType info;
++    char err[128];
++    if (NSInvocationABIClassify(type, &info, err, sizeof(err)) != 0)
++        return;
++    info.stret = (info.classes[0] == NSINV_MEMORY);
++    if (info.stret)
++        return;
++    if (info.size)
++        memset(retdata, 0, info.size);
++    int gp = 0, sse = 0;
++    for (int i = 0; i < info.eightbytes; i++)
++    {
++        size_t rem = info.size - (size_t)8 * i;
++        size_t n = rem < 8 ? rem : 8;
++        if (info.classes[i] == NSINV_INTEGER)
++            memcpy((char *)retdata + 8 * i, (const char *)block + 8 * (gp++), n);
++        else if (info.classes[i] == NSINV_SSE)
++            memcpy((char *)retdata + 8 * i, (const char *)block + 16 + 16 * (sse++), n);
++        else if (info.classes[i] == NSINV_X87)
++        {
++            if (((const unsigned char *)block)[NSINV_ABI_RET_ST0_FLAG])
++            {
++                size_t m = info.size < 10 ? info.size : 10;
++                memcpy((char *)retdata + 8 * i, (const char *)block + NSINV_ABI_RET_ST0, m);
++            }
++        }
++        else
++            break;
++    }
++}
++
++void NSInvocationABIUnpackReturn(const char *type, const void *retdata, void *block)
++{
++    NSInvABIType info;
++    char err[128];
++    if (NSInvocationABIClassify(type, &info, err, sizeof(err)) != 0)
++        return;
++    info.stret = (info.classes[0] == NSINV_MEMORY);
++    if (info.stret)
++    {
++        if (info.size)
++            memcpy(block, retdata, info.size);
++        return;
++    }
++    memset(block, 0, 64);
++    int gp = 0, sse = 0;
++    for (int i = 0; i < info.eightbytes; i++)
++    {
++        size_t rem = info.size - (size_t)8 * i;
++        size_t n = rem < 8 ? rem : 8;
++        if (info.classes[i] == NSINV_INTEGER)
++            memcpy((char *)block + 8 * (gp++), (const char *)retdata + 8 * i, n);
++        else if (info.classes[i] == NSINV_SSE)
++            memcpy((char *)block + 16 + 16 * (sse++), (const char *)retdata + 8 * i, n);
++        else if (info.classes[i] == NSINV_X87)
++        {
++            size_t m = info.size < 10 ? info.size : 10;
++            memcpy((char *)block + NSINV_ABI_RET_ST0, (const char *)retdata + 8 * i, m);
++            ((unsigned char *)block)[NSINV_ABI_RET_ST0_FLAG] = 1;
++        }
++        else
++            break;
++    }
++}
++/* END_ABI_RETURN */
++/* END_NSINVOCATION_ABI */
+diff --git a/NSInvocationABI.h b/NSInvocationABI.h
+new file mode 100644
+index 0000000..1bbc297
+--- /dev/null
++++ b/NSInvocationABI.h
+@@ -0,0 +1,73 @@
++/* START_NSINVOCATION_ABI
++ * Contract: pure-C System V AMD64 classification of Objective-C type encodings
++ * for the fixed 0xe0-based marg_list frame (GP 0x00..0x28, XMM 0x30..0xa0,
++ * al 0xb0, stack from 0xe0) and the uniform return block
++ * (rax +0, rdx +8, xmm0 +16, xmm1 +32, st0 +48, st0 flag +58).
++ * _retdata always holds the value in memory form. */
++#ifndef NSINVOCATION_ABI_H
++#define NSINVOCATION_ABI_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#define NSINV_ABI_MAX_ARGS 64
++#define NSINV_ABI_FRAME_BASE 0xe0
++#define NSINV_ABI_AL_OFFSET 0xb0
++#define NSINV_ABI_RET_ST0 48
++#define NSINV_ABI_RET_ST0_FLAG 58
++
++typedef enum {
++    NSINV_NO_CLASS = 0,
++    NSINV_INTEGER,
++    NSINV_SSE,
++    NSINV_SSEUP,
++    NSINV_X87,
++    NSINV_X87UP,
++    NSINV_COMPLEX_X87,
++    NSINV_MEMORY
++} NSInvABIClass;
++
++typedef struct {
++    size_t frame_offset;
++    size_t value_offset;
++    size_t size;
++    NSInvABIClass cls;
++} NSInvABIPart;
++
++typedef struct {
++    size_t size;
++    size_t alignment;
++    NSInvABIClass classes[2];
++    int eightbytes;
++    int stret;
++    int x87;
++    int onStack;
++    size_t stackOffset;
++    size_t offset;
++    int partCount;
++    NSInvABIPart parts[2];
++} NSInvABIType;
++
++typedef struct {
++    NSInvABIType ret;
++    NSInvABIType args[NSINV_ABI_MAX_ARGS];
++    size_t count;
++    size_t frameLength;
++    int stret;
++    int varargsSSE;
++} NSInvABILayout;
++
++const char *NSInvocationABISkipType(const char *type);
++int NSInvocationABIReturnUsesX87(const char *type);
++int NSInvocationABIClassify(const char *type, NSInvABIType *out, char *err, size_t errlen);
++int NSInvocationABILayoutArgs(const char *const *types, size_t count,
++                              NSInvABILayout *out, char *err, size_t errlen);
++int NSInvocationABIStackLayoutArgs(const char *const *types, size_t count,
++                                   NSInvABILayout *out, char *err, size_t errlen);
++void NSInvocationABICopyFromFrame(const NSInvABIType *info, void *value, const void *frame);
++void NSInvocationABICopyToFrame(const NSInvABIType *info, void *frame, const void *value);
++void NSInvocationABIPackReturn(const char *type, const void *block, void *retdata);
++void NSInvocationABIUnpackReturn(const char *type, const void *retdata, void *block);
++
++#endif
++/* END_NSINVOCATION_ABI */
+diff --git a/NSInvoke-x86.S b/NSInvoke-x86.S
+index e231b61..48cb76f 100644
+--- a/NSInvoke-x86.S
++++ b/NSInvoke-x86.S
+@@ -98,6 +98,7 @@ Ldone:
+   .cfi_offset %r8, -40
+   push %rbx
+   .cfi_offset %rbx, -48
++  subq $8, %rsp # slot for the x87 return flag at -40(%rbp)
+   movq %rdx, %rsi
+ 
+   subq %rcx, %rsp # Push the stack down
+@@ -113,6 +114,11 @@ Ldone:
+   cld
+   rep movsq
+ 
++  movq -24(%rbp), %rdi # returnType
++  andq $-16, %rsp
++  callq _NSInvocationABIReturnUsesX87
++  movb %al, -40(%rbp) # st0 flag computed before the call; x87 stack must be empty
++
+   # Copy args into registers
+   movq 0xb0(%rbx), %rax
+   movapd 0xa0(%rbx), %xmm7
+@@ -135,22 +141,24 @@ Ldone:
+   movq -8(%rbp), %r10 # call objc_msgSend
+   callq *%r10
+ 
+-  movq -16(%rbp), %rsi # return value
+-  movq -24(%rbp), %rcx
+-  cmpb $0x44, %cl # if (returnType[0] == 'D') // long double
+-  je Llongdoubleret
+-
+-  # double
+-  movapd %xmm1, 32(%rsi)
+-  movapd %xmm0, 16(%rsi)
+-
+-  # int128
+-  movq %rdx, 8(%rsi)
+-  movq %rax, (%rsi)
+-
+-  jmp Ldone
+-Llongdoubleret:
+-  fstpt (%rsi)
++  subq $0x40, %rsp # uniform register return block: rax +0, rdx +8, xmm0 +16, xmm1 +32, st0 +48, flag +58
++  movq %rax, 0(%rsp)
++  movq %rdx, 8(%rsp)
++  movapd %xmm0, 16(%rsp)
++  movapd %xmm1, 32(%rsp)
++  pxor %xmm2, %xmm2
++  movapd %xmm2, 48(%rsp)
++  cmpb $0, -40(%rbp) # x87 flag computed before the method call
++  je Lpack
++  fstpt 48(%rsp)
++  movb $1, 58(%rsp)
++Lpack:
++  movq -24(%rbp), %rcx # returnType
++  movq %rcx, %rdi # returnType
++  movq %rsp, %rsi # block
++  movq -16(%rbp), %rdx # retdata
++  callq _NSInvocationABIPackReturn
++  addq $0x40, %rsp
+ Ldone:
+   movq -32(%rbp), %rbx # restore callee-saved rbx from its slot below rbp
+   movq %rbp, %rsp # Epilogue
+diff --git a/NSMethodSignature.m b/NSMethodSignature.m
+index a76620c..65c24cc 100644
+--- a/NSMethodSignature.m
++++ b/NSMethodSignature.m
+@@ -5,7 +5,9 @@
+ //  Copyright (c) 2014 Apportable. All rights reserved.
+ //
+ 
++#import <Foundation/NSException.h>
+ #import <Foundation/NSMethodSignature.h>
++#import "NSInvocationABI.h"
+ #import "NSObjCRuntimeInternal.h"
+ #import "NSObjectInternal.h"
+ 
+@@ -43,17 +45,6 @@ extern void __CFStringAppendBytes(CFMutableStringRef, const char *, CFIndex, CFS
+     const char *currentType = types;
+     const char *nextType = types;
+ 
+-#ifdef __LP64__
+-    // On x86-64, the first few arguments are passed in registers as long as
+-    // they satisfy certain conditions. __CF_forwarding_prep and __invoke__
+-    // pack and unpack all register values into a 0xe0-sized block preceeding
+-    // the actual stack frame contents. This means frameLength always starts
+-    // at 0xe0 and grows from there if there are any on-stack arguments.
+-    unsigned short usedGPRegisters = 0;
+-    unsigned short usedSSERegisters = 0;
+-    _frameLength = 0xe0;
+-#endif
+-
+     while (nextType[0])
+     {
+         NSMethodType *ms = &_types[_count];
+@@ -65,7 +56,13 @@ extern void __CFStringAppendBytes(CFMutableStringRef, const char *, CFIndex, CFS
+         }
+ 
+         currentType = nextType;
+-        nextType = NSGetSizeAndAlignment(currentType, &ms->size, &ms->alignment);
++        @try {
++            nextType = NSGetSizeAndAlignment(currentType, &ms->size, &ms->alignment);
++        } @catch (NSException *e) {
++            nextType = NSInvocationABISkipType(currentType);
++            ms->size = 0;
++            ms->alignment = 1;
++        }
+ 
+         // append the type info WITHOUT the extended type info
+         __CFStringAppendBytes(_typeString, currentType, nextType - currentType, kCFStringEncodingUTF8);
+@@ -119,71 +116,6 @@ extern void __CFStringAppendBytes(CFMutableStringRef, const char *, CFIndex, CFS
+             __CFStringAppendBytes(_typeString, sizeStart, nextType - sizeStart, kCFStringEncodingUTF8);
+         }
+ 
+-        NSUInteger frameAlignment = MAX(ms->alignment, sizeof(int));
+-        NSUInteger frameSize = ALIGN_TO(ms->size, frameAlignment);
+-
+-        if (_count == 0)
+-        {
+-            // Determine whether the method is stret, based on the
+-            // type of the return value.
+-            switch (*stripQualifiersAndComments(_types[0].type))
+-            {
+-                case _C_STRUCT_B:
+-                {
+-                    if (frameSize > sizeof(int))
+-                    {
+-#if !__LP64__
+-                        // Account for the stret return pointer.
+-                        _frameLength += sizeof(void *);
+-#endif
+-                        _stret = YES;
+-#if __LP64__
+-                        // on x86_64, rdi holds the stret pointer and the argument block
+-                        // still starts its stack arguments at 0xe0 (see CFForwardingPrep.S)
+-                        ++usedGPRegisters;
+-#endif
+-                    }
+-                    break;
+-                }
+-
+-                default:
+-                    // All other cases are non-stret.
+-                    break;
+-            }
+-        }
+-        else
+-        {
+-#if __arm__
+-            _frameLength = ALIGN_TO(_frameLength, frameAlignment);
+-#elif __LP64__
+-            // FIXME: This is far from being a complete implementation of
+-            // the x86-64 calling convention.
+-            BOOL isFP = currentType[0] == _C_FLT || currentType[0] == _C_DBL;
+-            if (isFP) {
+-                unsigned short registersNeeded = ALIGN_TO(frameSize, 16) / 16;
+-                if (usedSSERegisters + registersNeeded > 8) {
+-                    _types[_count].offset = _frameLength;
+-                    _frameLength += frameSize;
+-                } else {
+-                    _types[_count].offset = 0x30 + usedSSERegisters * 16;
+-                    usedSSERegisters += registersNeeded;
+-                }
+-            } else {
+-                unsigned short registersNeeded = ALIGN_TO(frameSize, 8) / 8;
+-                if (usedGPRegisters + registersNeeded > 6 || frameSize > 16) {
+-                    _types[_count].offset = _frameLength;
+-                    _frameLength += frameSize;
+-                } else {
+-                    _types[_count].offset = usedGPRegisters * 8;
+-                    usedGPRegisters += registersNeeded;
+-                }
+-            }
+-#else
+-            _types[_count].offset = _frameLength;
+-            _frameLength += frameSize;
+-#endif
+-        }
+-
+         _count++;
+     }
+ 
+@@ -199,6 +131,55 @@ extern void __CFStringAppendBytes(CFMutableStringRef, const char *, CFIndex, CFS
+         cur++;
+     }
+ 
++#if defined(__x86_64__) && !defined(NSINV_ABI_FORCE_STACK_LAYOUT)
++    NSUInteger argc = _count - 1;
++    _frameLength = NSINV_ABI_FRAME_BASE;
++    _stret = NO;
++    _types[0].offset = NSINV_ABI_AL_OFFSET;
++
++    if (argc <= NSINV_ABI_MAX_ARGS)
++    {
++        const char *abiTypes[NSINV_ABI_MAX_ARGS + 1];
++        abiTypes[0] = _types[0].type;
++        for (NSUInteger i = 0; i < argc; i++)
++            abiTypes[i + 1] = _types[i + 1].type;
++
++        NSInvABILayout layout;
++        char err[160];
++        if (NSInvocationABILayoutArgs(abiTypes, argc, &layout, err, sizeof(err)) == 0)
++        {
++            _frameLength = layout.frameLength;
++            _stret = layout.stret ? YES : NO;
++            _types[0].size = layout.ret.size;
++            _types[0].alignment = layout.ret.alignment;
++            for (NSUInteger i = 0; i < argc; i++)
++            {
++                _types[i + 1].size = layout.args[i].size;
++                _types[i + 1].alignment = layout.args[i].alignment;
++                _types[i + 1].offset = layout.args[i].offset;
++            }
++        }
++    }
++#else
++    NSUInteger frameAlignment = MAX(_types[0].alignment, sizeof(int));
++    NSUInteger frameSize = ALIGN_TO(_types[0].size, frameAlignment);
++    _frameLength = 0;
++    _stret = NO;
++    if (_types[0].type[0] == '{' && frameSize > sizeof(int))
++    {
++        _frameLength += sizeof(void *);
++        _stret = YES;
++    }
++    for (NSUInteger i = 1; i < _count; i++)
++    {
++        frameAlignment = MAX(_types[i].alignment, sizeof(int));
++        frameSize = ALIGN_TO(_types[i].size, frameAlignment);
++        _frameLength = ALIGN_TO(_frameLength, frameAlignment);
++        _types[i].offset = _frameLength;
++        _frameLength += frameSize;
++    }
++#endif
++
+     return self;
+ }
+ 
+diff --git a/include/CoreFoundation/NSInvocationInternal.h b/include/CoreFoundation/NSInvocationInternal.h
+index 0db45eb..22ff30b 100644
+--- a/include/CoreFoundation/NSInvocationInternal.h
++++ b/include/CoreFoundation/NSInvocationInternal.h
+@@ -11,7 +11,7 @@
+ // So, max(16, 16 + 16, 80)
+ #define RET_SIZE_ARGS 80
+ 
+-void __invoke__(void *send, void *retdata, marg_list args, size_t len, char rettype);
++void __invoke__(void *send, void *retdata, marg_list args, size_t len, const char *rettype);
+ 
+ extern void _CF_forwarding_prep_0();
+ extern void _CF_forwarding_prep_1();
