@@ -23,11 +23,17 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t returned = PTHREAD_COND_INITIALIZER; /* an IOProc call ended */
 static struct io_proc *io_procs;
 static u32 buffer_frames = NULL_FRAMES_DEFAULT;
-static int clock_alive;
+static int clock_alive, clock_exiting;
 static pthread_t clock_thread;
 static u64 epoch;       /* host time of sample 0 */
 static u64 next_sample; /* where the previous clock thread stopped */
 static u64 cycles;
+static void *sndio_image;
+static struct sndio_api sndio;
+static struct sio_hdl *sink;
+static struct sio_par sink_par;
+static u64 sink_k, sink_last_end;
+static int sink_warned, sink_ready, sink_tried;
 
 static u64 frames_of_ticks(u64 ticks)
 {
@@ -59,6 +65,326 @@ static void release(struct io_proc *p)
         free(p);
 }
 
+/* START_NULL_AUDIO_SINK
+ * Contract: the clock thread alone owns the sndio handle. It is opened lazily at the first start, negotiated once
+ * before sio_start, driven from the same device buffer as the IOProcs and closed on stop or sio_eof. A failed open,
+ * a failed negotiation or an eof logs one line and leaves the clock running on its own time. */
+#define SINK_LIB "/usr/lib/native/libsndio.dylib"
+#define SINK_OP_TIMEOUT_MS 2000
+
+/* START_NULL_AUDIO_SINK_OPS
+ * Contract: sio_open and sio_close can block on a hung receiver, so each runs on a detached worker thread and the
+ * clock thread waits at most SINK_OP_TIMEOUT_MS for it. A timed-out open leaves no handle; a timed-out close holds
+ * sink_closing until its worker really returns, and no new open is attempted meanwhile. An abandoned worker owns
+ * the op: it closes its handle and frees the op, while the waiter has returned 0 without touching it again. */
+struct sink_op {
+    pthread_mutex_t m;
+    int done, abandoned, ok;
+    const char *why;
+    struct sio_hdl *h;
+    struct sio_hdl *arg_h;
+    struct sio_par par;
+};
+
+static volatile int sink_closing;
+
+static void sink_note(const char *why)
+{
+    if (!sink_warned) {
+        sink_warned = 1;
+        dprintf(2, "null-audio: host output unavailable (%s), clock only\n", why);
+    }
+}
+
+static void sink_op_done(struct sink_op *o, int ok, struct sio_hdl *h, const struct sio_par *par, const char *why)
+{
+    pthread_mutex_lock(&o->m);
+    if (o->abandoned) {
+        pthread_mutex_unlock(&o->m);
+        if (h)
+            sndio.close(h); /* the worker owns the abandoned handle and may block here, not the clock thread */
+        free(o); /* the waiter already returned 0 and never touches the op again */
+        return;
+    }
+    o->ok = ok;
+    o->h = h;
+    if (par)
+        o->par = *par;
+    o->why = why;
+    o->done = 1;
+    pthread_mutex_unlock(&o->m);
+}
+
+static void *sink_open_thread(void *arg)
+{
+    struct sink_op *o = arg;
+    struct sio_hdl *h = sndio.open(SIO_DEVANY, SIO_PLAY, 1);
+    if (!h) {
+        sink_op_done(o, 0, NULL, NULL, "sio_open");
+        return NULL;
+    }
+    struct sio_par par;
+    sndio.initpar(&par);
+    par.bits = 32;
+    par.bps = 4;
+    par.sig = 1;
+    par.le = 1;
+    par.msb = 0;
+    par.rchan = 0;
+    par.pchan = NULL_CHANNELS;
+    par.rate = NULL_RATE;
+    par.xrun = 1;
+    par.appbufsz = NULL_FRAMES_DEFAULT * 2;
+    if (!sndio.setpar(h, &par) || !sndio.getpar(h, &par) || !sndio.start(h)) {
+        sndio.close(h);
+        sink_op_done(o, 0, NULL, NULL, "negotiation");
+        return NULL;
+    }
+    if (par.rate < 1 || par.rate > 768000 || par.pchan < 1 || par.pchan > 2
+        || par.bits < 8 || par.bits > 32 || par.bps < 1 || par.bps > 4) {
+        sndio.close(h);
+        sink_op_done(o, 0, NULL, NULL, "format");
+        return NULL;
+    }
+    sink_op_done(o, 1, h, &par, "");
+    return NULL;
+}
+
+static void *sink_close_thread(void *arg)
+{
+    struct sink_op *o = arg;
+    if (o->arg_h)
+        sndio.close(o->arg_h);
+    sink_closing = 0;
+    sink_op_done(o, 1, NULL, NULL, "");
+    return NULL;
+}
+
+/* 1: the worker finished within the timeout; 0: abandoned, the worker cleans up and owns the op */
+static int sink_op_wait(struct sink_op *o)
+{
+    for (int waited = 0; ; waited++) {
+        pthread_mutex_lock(&o->m);
+        if (o->done) {
+            pthread_mutex_unlock(&o->m);
+            return 1;
+        }
+        if (waited >= SINK_OP_TIMEOUT_MS) {
+            o->abandoned = 1;
+            pthread_mutex_unlock(&o->m);
+            return 0;
+        }
+        pthread_mutex_unlock(&o->m);
+        usleep(1000);
+    }
+}
+
+static struct sink_op *sink_op_new(void)
+{
+    struct sink_op *o = calloc(1, sizeof(*o));
+    if (o)
+        o->m = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+    return o;
+}
+
+static int sink_op_start(struct sink_op *o, void *(*fn)(void *))
+{
+    pthread_attr_t attr;
+    pthread_t thread;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int failed = pthread_create(&thread, &attr, fn, o);
+    pthread_attr_destroy(&attr);
+    return failed;
+}
+/* END_NULL_AUDIO_SINK_OPS */
+
+static int sink_load(void)
+{
+    if (sink_ready)
+        return 1;
+    if (sink_tried)
+        return 0;
+    sink_tried = 1;
+    sndio_image = dlopen(SINK_LIB, RTLD_LAZY);
+    if (!sndio_image)
+        return 0;
+    sndio.initpar = dlsym(sndio_image, "sio_initpar");
+    sndio.open = dlsym(sndio_image, "sio_open");
+    sndio.close = dlsym(sndio_image, "sio_close");
+    sndio.setpar = dlsym(sndio_image, "sio_setpar");
+    sndio.getpar = dlsym(sndio_image, "sio_getpar");
+    sndio.start = dlsym(sndio_image, "sio_start");
+    sndio.write = dlsym(sndio_image, "sio_write");
+    sndio.eof = dlsym(sndio_image, "sio_eof");
+    sndio.pollfd = dlsym(sndio_image, "sio_pollfd");
+    sndio.revents = dlsym(sndio_image, "sio_revents");
+    if (!(sndio.initpar && sndio.open && sndio.close && sndio.setpar && sndio.getpar
+          && sndio.start && sndio.write && sndio.eof && sndio.pollfd && sndio.revents))
+        return 0;
+    sink_ready = 1;
+    return 1;
+}
+
+/* every clock thread writes to the host socket with plain write(): block SIGPIPE on each of them */
+static int sink_block_sigpipe(void)
+{
+    u32 set[4] = { 0 };
+    set[0] = 1u << 12; /* FreeBSD SIGPIPE = 13, bit 12 (sigmask(13)) */
+    return pthread_sigmask(1, set, NULL) == 0; /* SIG_BLOCK */
+}
+
+/* clock_main only: no lock held */
+static void sink_open(u64 sample)
+{
+    if (!sink_load()) {
+        sink_note("libsndio absent");
+        return;
+    }
+    if (!sink_block_sigpipe()) {
+        sink_note("sigpipe");
+        return;
+    }
+    if (sink_closing) {
+        sink_note("sio_close busy");
+        return;
+    }
+    struct sink_op *o = sink_op_new();
+    if (!o) {
+        sink_note("sink op");
+        return;
+    }
+    if (sink_op_start(o, sink_open_thread)) {
+        free(o);
+        sink_note("sio_open thread");
+        return;
+    }
+    if (!sink_op_wait(o)) {
+        sink_note("sio_open timeout");
+        return;
+    }
+    pthread_mutex_lock(&o->m);
+    int ok = o->ok;
+    struct sio_hdl *h = o->h;
+    struct sio_par par = o->par;
+    const char *why = o->why ? o->why : "sio_open";
+    pthread_mutex_unlock(&o->m);
+    free(o);
+    if (!ok) {
+        sink_note(why);
+        return;
+    }
+    sink = h;
+    sink_par = par;
+    sink_k = (sample * (u64)par.rate + NULL_RATE - 1) / NULL_RATE;
+    sink_last_end = sample;
+    sink_warned = 0;
+}
+
+static void sink_close(void)
+{
+    if (!sink)
+        return;
+    struct sio_hdl *h = sink;
+    sink = NULL;
+    struct sink_op *o = sink_op_new();
+    if (!o) {
+        sndio.close(h);
+        return;
+    }
+    o->arg_h = h;
+    sink_closing = 1;
+    if (sink_op_start(o, sink_close_thread)) {
+        sink_closing = 0;
+        free(o);
+        sndio.close(h);
+        return;
+    }
+    if (!sink_op_wait(o)) {
+        sink_note("sio_close timeout");
+        return;
+    }
+    free(o);
+}
+
+/* clock_main only: send one bounded chunk with flow control; returns 0 if the sink died or lagged */
+static int sink_send(const unsigned char *at, usize left)
+{
+    for (int tries = 0; left && tries < 4; tries++) {
+        /* read pending flow control and see the peer's EOF before writing, so a closed receiver never raises SIGPIPE */
+        struct sndio_pollfd pre;
+        int pre_nfds = sndio.pollfd(sink, &pre, 1 | 4); /* POLLIN | POLLOUT */
+        if (pre_nfds > 0 && poll(&pre, (u32)pre_nfds, 0) > 0) {
+            sndio.revents(sink, &pre);
+            if (sndio.eof(sink)) {
+                sink_close();
+                sink_note("sio_eof");
+                return 0;
+            }
+        }
+        usize n = sndio.write(sink, at, left);
+        at += n;
+        left -= n;
+        if (!left)
+            return 1;
+        if (sndio.eof(sink)) {
+            sink_close();
+            sink_note("sio_eof");
+            return 0;
+        }
+        struct sndio_pollfd pfd;
+        int nfds = sndio.pollfd(sink, &pfd, 1 | 4); /* POLLIN | POLLOUT */
+        if (nfds <= 0 || poll(&pfd, (u32)nfds, 1) <= 0)
+            break;
+        sndio.revents(sink, &pfd);
+    }
+    return left == 0;
+}
+
+/* clock_main only: `buf` holds `frames` frames of 48000 Hz, stereo float32 LE from sample */
+static void sink_write(u64 sample, u32 frames, const float *buf)
+{
+    if (!sink)
+        return;
+    if (sndio.eof(sink)) {
+        sink_close();
+        sink_note("sio_eof");
+        return;
+    }
+    u32 rate = sink_par.rate, pchan = sink_par.pchan, bps = sink_par.bps;
+    u64 end = sample + frames;
+    if (sample > sink_last_end)
+        sink_k += (sample - sink_last_end) * (u64)rate / NULL_RATE;
+    sink_last_end = end;
+    u64 kmin = (sample * (u64)rate + NULL_RATE - 1) / NULL_RATE;
+    if (sink_k < kmin)
+        sink_k = kmin;
+    /* bounded chunks: wire size does not depend on frames or rate, so rate > 48000 cannot overflow it */
+    unsigned char wire[4096];
+    usize used = 0;
+    for (;;) {
+        u64 dev = sink_k * NULL_RATE / rate;
+        if (dev >= end)
+            break;
+        if (used + pchan * bps > sizeof(wire)) {
+            if (!sink_send(wire, used))
+                return;
+            used = 0;
+            continue;
+        }
+        const float *pair = buf + (dev - sample) * NULL_CHANNELS;
+        if (pchan == 1)
+            used += encode_pcm((pair[0] + pair[1]) * 0.5f, &sink_par, wire + used);
+        else
+            for (u32 c = 0; c < pchan; c++)
+                used += encode_pcm(pair[c], &sink_par, wire + used);
+        sink_k++;
+    }
+    if (used)
+        sink_send(wire, used);
+}
+/* END_NULL_AUDIO_SINK */
+
 /* lock held, dropped around every call */
 static void call_io_procs(u64 sample, u64 host, u32 frames)
 {
@@ -85,6 +411,7 @@ static void call_io_procs(u64 sample, u64 host, u32 frames)
         AudioBufferList out = { 1, { { NULL_CHANNELS, frames * NULL_CHANNELS * (u32)sizeof(float), output } } };
         memset(output, 0, out.mBuffers[0].mDataByteSize);
         p->proc(NULL_DEVICE, &stamp, &input, &stamp, &out, &stamp, p->client);
+        sink_write(sample, frames, output);
         pthread_mutex_lock(&lock);
         p->busy = 0;
         pthread_cond_broadcast(&returned);
@@ -98,33 +425,53 @@ static void *clock_main(void *unused)
     u64 sample = frames_of_ticks(mach_absolute_time() - epoch);
     if (sample < next_sample)
         sample = next_sample;
-    while (any_running()) {
-        u32 frames = buffer_frames;
-        u64 due = epoch + ticks_of_frames(sample, NULL_RATE);
-        pthread_mutex_unlock(&lock);
-        while (mach_absolute_time() < due)
-            if (mach_wait_until(due) != 0)
-                usleep(1000);
-        pthread_mutex_lock(&lock);
-        u64 now = frames_of_ticks(mach_absolute_time() - epoch);
-        if (now > sample + 2 * frames) {
-            sample += (now - sample) / frames * frames;
-            due = epoch + ticks_of_frames(sample, NULL_RATE);
-        }
-        call_io_procs(sample, due, frames);
-        sample += frames;
-    }
-    next_sample = sample;
-    clock_alive = 0;
     pthread_mutex_unlock(&lock);
+    for (;;) {
+        /* sio_open performs a blocking handshake on the host socket: never under the CoreAudio lock */
+        sink_open(sample);
+        pthread_mutex_lock(&lock);
+        while (any_running()) {
+            u32 frames = buffer_frames;
+            u64 due = epoch + ticks_of_frames(sample, NULL_RATE);
+            pthread_mutex_unlock(&lock);
+            while (mach_absolute_time() < due)
+                if (mach_wait_until(due) != 0)
+                    usleep(1000);
+            pthread_mutex_lock(&lock);
+            u64 now = frames_of_ticks(mach_absolute_time() - epoch);
+            if (now > sample + 2 * frames) {
+                sample += (now - sample) / frames * frames;
+                due = epoch + ticks_of_frames(sample, NULL_RATE);
+            }
+            call_io_procs(sample, due, frames);
+            pthread_mutex_unlock(&lock);
+            sample += frames;
+            pthread_mutex_lock(&lock);
+        }
+        /* clock_exiting covers sink_close: a Start here keeps clock_alive set and the loop reopens */
+        clock_exiting = 1;
+        pthread_mutex_unlock(&lock);
+        sink_close();
+        pthread_mutex_lock(&lock);
+        clock_exiting = 0;
+        if (!any_running()) {
+            next_sample = sample;
+            clock_alive = 0;
+            pthread_mutex_unlock(&lock);
+            break;
+        }
+        pthread_mutex_unlock(&lock);
+    }
     return unused;
 }
 
 /* lock held */
 static OSStatus start_clock(void)
 {
-    if (clock_alive)
+    if (clock_alive) {
+        (void)clock_exiting; /* a thread leaving sink_close re-checks any_running() and reopens the sink */
         return 0;
+    }
     if (!epoch)
         epoch = mach_absolute_time();
     pthread_attr_t attr;

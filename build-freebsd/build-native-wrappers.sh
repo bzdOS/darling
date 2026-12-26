@@ -183,7 +183,7 @@ clang++ -O2 -std=c++14 -w -o "${BUILD}/wrapgen" "${WRAPGEN_SRC}" -ldl \
 # separate libdl to link against, hence the -ldl-less fallback above.)
 
 # name        host ELF soname (bare -- wrapgen resolves it via dlopen/dlinfo)
-WRAP_NAMES="FreeType jpeg png tiff fontconfig gif GL wayland-client xkbcommon"
+WRAP_NAMES="FreeType jpeg png tiff fontconfig gif GL wayland-client xkbcommon sndio"
 soname_for() {
 	case "$1" in
 		FreeType)   echo "libfreetype.so" ;;
@@ -205,6 +205,7 @@ soname_for() {
 		# image/font libraries.
 		wayland-client) echo "libwayland-client.so" ;;
 		xkbcommon)      echo "libxkbcommon.so" ;;
+		sndio)          echo "libsndio.so" ;;
 		*) echo "FATAL: no soname mapping for '$1'" >&2; exit 1 ;;
 	esac
 }

@@ -23,6 +23,9 @@ struct unit {
     void *io_proc;
     int based;
     u64 base; /* device sample of the first cycle since the start */
+    pthread_mutex_t switch_lock; /* serializes Start/Stop of this unit only */
+    int in_render;               /* the clock thread is inside this unit's callback */
+    pthread_t render_tid;
     __attribute__((aligned(16))) float samples[SLICE_FRAMES_MAX * UNIT_CHANNELS_MAX];
 };
 
@@ -158,6 +161,8 @@ static OSStatus render(AudioObjectID device, const AudioTimeStamp *now, const Au
 
     int planar = (format.mFormatFlags & kFormatFlagIsNonInterleaved) != 0;
     u32 channels = format.mChannelsPerFrame;
+    u64 rel0 = device_sample - u->base;
+    float *dst = output->mBuffers[0].mData;
     for (u64 at = first; at < end && callback.inputProc;) {
         u32 frames = end - at > slice ? slice : (u32)(end - at);
         /* every channel buffer is 16 byte aligned, as the HAL's are: a consumer may refuse any other */
@@ -175,7 +180,43 @@ static OSStatus render(AudioObjectID device, const AudioTimeStamp *now, const Au
         stamp.mSampleTime = (double)at;
         stamp.mHostTime += ticks_of_frames(at - first, rate);
         u32 flags = 0;
+        pthread_mutex_lock(&unit_lock);
+        u->in_render = 1;
+        u->render_tid = pthread_self();
+        pthread_mutex_unlock(&unit_lock);
         callback.inputProc(callback.inputProcRefCon, &flags, &stamp, 0, frames, (AudioBufferList *)&list);
+        pthread_mutex_lock(&unit_lock);
+        u->in_render = 0;
+        pthread_mutex_unlock(&unit_lock);
+        u64 d0 = (at * NULL_RATE + rate - 1) / rate;
+        u64 d1 = ((at + frames) * NULL_RATE + rate - 1) / rate;
+        if (d0 <= rel0)
+            d0 = 0;
+        else
+            d0 -= rel0;
+        if (d1 <= rel0)
+            d1 = 0;
+        else
+            d1 -= rel0;
+        if (d1 > device_frames)
+            d1 = device_frames;
+        if (d0 < d1) {
+            /* client format -> the device's 48000 Hz stereo float, with amplitude clamped */
+            for (u64 d = d0; d < d1; d++) {
+                usize si = (usize)(unit_frames(rel0 + d, rate) - at);
+                float l, r;
+                if (planar) {
+                    l = ((const float *)list.mBuffers[0].mData)[si];
+                    r = channels > 1 ? ((const float *)list.mBuffers[1].mData)[si] : l;
+                } else {
+                    const float *p = (const float *)list.mBuffers[0].mData;
+                    l = p[si * channels];
+                    r = channels > 1 ? p[si * channels + 1] : l;
+                }
+                dst[d * NULL_CHANNELS] = clamp_float(l);
+                dst[d * NULL_CHANNELS + 1] = clamp_float(r);
+            }
+        }
         at += frames;
         pthread_mutex_lock(&unit_lock);
         int running = u->running;
@@ -199,6 +240,7 @@ OSStatus AudioComponentInstanceNew(const void *component, struct unit **instance
     struct unit *u = calloc(1, sizeof(*u));
     if (!u)
         return kUnitFailedInitialization;
+    u->switch_lock = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
     u->magic = UNIT_MAGIC;
     u->refs = 1;
     u->output_enabled = 1;
@@ -213,36 +255,62 @@ OSStatus AudioComponentInstanceNew(const void *component, struct unit **instance
     return 0;
 }
 
+/* START_NULL_AUDIO_UNIT_SWITCH
+ * Contract: unit_lock guards state and is never held across hal.start/hal.stop. Each unit has its own
+ * switch_lock, so Start/Stop of another unit from a render callback cannot wait on a lock held by a thread
+ * stuck in hal.stop for that callback. A call on the clock thread from inside the unit's own render callback
+ * skips its own switch_lock too: that lock may be held by the outer Stop waiting in hal.stop for this very
+ * callback to return. */
+static int in_own_callback(struct unit *u)
+{
+    pthread_mutex_lock(&unit_lock);
+    int yes = u->in_render && pthread_equal(pthread_self(), u->render_tid);
+    pthread_mutex_unlock(&unit_lock);
+    return yes;
+}
+
 OSStatus AudioOutputUnitStop(struct unit *u)
 {
     if (!is_unit(u))
         return kParamError;
+    int reentrant = in_own_callback(u);
+    if (!reentrant)
+        pthread_mutex_lock(&u->switch_lock);
     pthread_mutex_lock(&unit_lock);
     u->running = 0;
     pthread_mutex_unlock(&unit_lock);
-    return hal.stop(NULL_DEVICE, u->io_proc); /* returns when no render is running */
+    OSStatus status = hal.stop(NULL_DEVICE, u->io_proc); /* returns when no render is running */
+    if (!reentrant)
+        pthread_mutex_unlock(&u->switch_lock);
+    return status;
 }
 
 OSStatus AudioOutputUnitStart(struct unit *u)
 {
     if (!is_unit(u))
         return kParamError;
+    int reentrant = in_own_callback(u);
+    if (!reentrant)
+        pthread_mutex_lock(&u->switch_lock);
     pthread_mutex_lock(&unit_lock);
-    OSStatus status = kUnitUninitialized;
-    if (u->initialized) {
-        if (!u->running) {
-            u->running = 1;
-            u->based = 0;
-        }
-        /* also when running already: a Stop racing with a Start may have left the IOProc stopped.
-         * Safe under unit_lock, CoreAudio never calls out while it holds its own. */
-        status = hal.start(NULL_DEVICE, u->io_proc);
-        if (status)
-            u->running = 0;
+    int initialized = u->initialized;
+    if (initialized && !u->running) {
+        u->running = 1;
+        u->based = 0;
     }
     pthread_mutex_unlock(&unit_lock);
+    /* also when running already: a Stop racing with a Start may have left the IOProc stopped */
+    OSStatus status = initialized ? hal.start(NULL_DEVICE, u->io_proc) : kUnitUninitialized;
+    if (status) {
+        pthread_mutex_lock(&unit_lock);
+        u->running = 0;
+        pthread_mutex_unlock(&unit_lock);
+    }
+    if (!reentrant)
+        pthread_mutex_unlock(&u->switch_lock);
     return status;
 }
+/* END_NULL_AUDIO_UNIT_SWITCH */
 
 OSStatus AudioComponentInstanceDispose(struct unit *u)
 {
