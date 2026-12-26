@@ -29,3 +29,4 @@ window-closed-early-probe 120
 wayland-drag-probe 120
 window-freed-references-probe 120
 main-menu-strip-probe 120
+child-window-probe 120

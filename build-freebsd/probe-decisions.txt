@@ -71,3 +71,4 @@ window-closed-early-probe script window-draw-probe.sh
 wayland-drag-probe script window-draw-probe.sh
 window-freed-references-probe script window-draw-probe.sh
 main-menu-strip-probe script window-draw-probe.sh
+child-window-probe script window-draw-probe.sh
