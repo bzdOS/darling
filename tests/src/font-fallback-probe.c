@@ -94,6 +94,121 @@ static int load_symbols(void)
 }
 /* END_SYMBOLS */
 
+/* START_APPKIT_LOAD */
+typedef struct { double x, y; } FPoint;
+typedef struct { double w, h; } FSize;
+typedef struct { FPoint at; FSize size; } FRect;
+typedef struct { double x, y, w, h; } FBox;
+
+static void *(*objc_msg)(void *, void *, ...);
+static void *(*objc_getclass)(const char *);
+static void *(*sel_reg)(const char *);
+static unsigned char (*objc_class_responds)(void *, void *);
+static Ref font_key;
+#define S(x) sel_reg(x)
+#define C(x) objc_getclass(x)
+
+/* AppKit is loaded only by the AppKit case: the CoreText cases above must stay in a process without it. */
+static int load_appkit(void)
+{
+	static const char *const images[] = {
+		"/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
+		"/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",
+	};
+	unsigned i;
+	void *objc;
+	Ref *key;
+
+	for (i = 0; i < sizeof images / sizeof images[0]; i++) {
+		if (!dlopen(images[i], RTLD_NOW | RTLD_GLOBAL)) {
+			printf("PROBE-FAIL font-fallback-probe: %s\n", dlerror());
+			return 0;
+		}
+	}
+	objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOW | RTLD_GLOBAL);
+	if (!objc) {
+		printf("PROBE-FAIL font-fallback-probe: %s\n", dlerror());
+		return 0;
+	}
+	objc_msg = dlsym(objc, "objc_msgSend");
+	objc_getclass = dlsym(objc, "objc_getClass");
+	sel_reg = dlsym(objc, "sel_registerName");
+	objc_class_responds = dlsym(objc, "class_respondsToSelector");
+	key = dlsym(RTLD_DEFAULT, "NSFontAttributeName");
+	font_key = key ? *key : 0;
+	return objc_msg && objc_getclass && sel_reg && objc_class_responds && font_key;
+}
+/* END_APPKIT_LOAD */
+
+/* START_APPKIT_DRAW */
+#define FBW 96
+#define FBH 32
+static unsigned char fb_bitmap[FBW * FBH * 4];
+
+static Ref fb_str_chars(const uint16_t *chars, long len)
+{
+	return ((Ref (*)(Ref, void *, const uint16_t *, long))objc_msg)(C("NSString"),
+	    S("stringWithCharacters:length:"), chars, len);
+}
+
+static Ref fb_str_utf8(const char *s)
+{
+	return ((Ref (*)(Ref, void *, const char *))objc_msg)(C("NSString"), S("stringWithUTF8String:"), s);
+}
+
+/* draw one string into a white bitmap through AppKit and return its ink statistics */
+static int fb_draw_mask(const uint16_t *chars, long len, Ref font, unsigned char *mask, int *bbox_area)
+{
+	Ref cs = fb_str_utf8("NSDeviceRGBColorSpace");
+	void *planes[1] = { fb_bitmap };
+	Ref rep = ((Ref (*)(Ref, void *, void **, long, long, long, long, long, long,
+	            Ref, long, long))objc_msg)(
+	    ((Ref (*)(Ref, void *))objc_msg)(C("NSBitmapImageRep"), S("alloc")),
+	    S("initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:"),
+	    planes, (long)FBW, (long)FBH, 8L, 4L, 1L, 0L, cs, (long)(FBW * 4), 32L);
+	Ref ctx, drawer, s, attrs, color;
+	FBox rect = { 0, 0, FBW, FBH };
+	int x, y, ink = 0, minx = FBW, maxx = -1, miny = FBH, maxy = -1;
+
+	memset(mask, 0, FBW * FBH);
+	if (!rep)
+		return -1;
+	memset(fb_bitmap, 0xFF, sizeof fb_bitmap);
+	ctx = ((Ref (*)(Ref, void *, Ref))objc_msg)(C("NSGraphicsContext"),
+	    S("graphicsContextWithBitmapImageRep:"), rep);
+	if (!ctx)
+		return -1;
+	((void (*)(Ref, void *))objc_msg)(C("NSGraphicsContext"), S("saveGraphicsState"));
+	((void (*)(Ref, void *, Ref))objc_msg)(C("NSGraphicsContext"), S("setCurrentContext:"), ctx);
+	color = ((Ref (*)(Ref, void *, double, double, double, double))objc_msg)(
+	    C("NSColor"), S("colorWithCalibratedRed:green:blue:alpha:"), 0., 0., 0., 1.);
+	((void (*)(Ref, void *))objc_msg)(color, S("set"));
+	s = fb_str_chars(chars, len);
+	attrs = ((Ref (*)(Ref, void *, Ref, Ref))objc_msg)(C("NSDictionary"),
+	    S("dictionaryWithObject:forKey:"), font, font_key);
+	drawer = ((Ref (*)(Ref, void *))objc_msg)(C("NSStringDrawer"), S("sharedStringDrawer"));
+	((void (*)(Ref, void *, Ref, Ref, FBox))objc_msg)(drawer,
+	    S("drawString:withAttributes:inRect:"), s, attrs, rect);
+	((void (*)(Ref, void *))objc_msg)(C("NSGraphicsContext"), S("restoreGraphicsState"));
+	for (y = 0; y < FBH; y++) {
+		for (x = 0; x < FBW; x++) {
+			const unsigned char *p = fb_bitmap + 4 * (y * FBW + x);
+
+			if (p[0] < 128 && p[1] < 128 && p[2] < 128) {
+				mask[y * FBW + x] = 1;
+				ink++;
+				if (x < minx) minx = x;
+				if (x > maxx) maxx = x;
+				if (y < miny) miny = y;
+				if (y > maxy) maxy = y;
+			}
+		}
+	}
+	*bbox_area = (maxx >= minx && maxy >= miny) ? (maxx - minx + 1) * (maxy - miny + 1) : 0;
+	return ink;
+}
+/* END_APPKIT_DRAW */
+
 /* the texts: Cyrillic, Greek, Latin, a mathematical letter of the second plane and a code point of private use */
 static const uint16_t cyrillic[] = { 0x41C, 0x43E, 0x441, 0x43A, 0x432, 0x430 };
 static const uint16_t greek[] = { 0x3A9, 0x3B1 };
@@ -461,6 +576,53 @@ static void threads(Ref font)
 }
 /* END_THREADS */
 
+/* START_APPKIT_CASE */
+/* A program that loaded AppKit but not AppKitExtras draws Cyrillic with a Latin-only font: the fallback
+ * face has to be an NSFont AppKit can ask for glyphs and draw, not the CoreText dictionary. */
+static void appkit_draw_without_extras(void)
+{
+	static const uint16_t ha[] = { 0x0425 }, ob[] = { 0x041E };
+	static const uint16_t word[] = { 0x0425, 0x0440, 0x043E, 0x043C, 0x0438, 0x0439 };
+	static const char *const base_names[] = {
+		"AnthropicSansVariable-TextRegular", "AnthropicSansVariable-DisplayRegular",
+		"AnthropicSansVariable-TextLight", "sans",
+	};
+	static unsigned char mask_x[FBW * FBH], mask_o[FBW * FBH], mask_w[FBW * FBH];
+	char detail[256], name[96] = "(none)";
+	Ref nf = C("NSFont"), font = 0, named;
+	int extras, box_x = 0, box_o = 0, box_w = 0, ink_x = -1, ink_o = -1, ink_w = -1;
+	int i, covers = 1;
+
+	extras = objc_class_responds(nf, S("_ctFontBridge")) ? 1 : 0;
+	for (i = 0; i < (int)(sizeof base_names / sizeof base_names[0]); i++) {
+		Ref f = ((Ref (*)(Ref, void *, Ref, double))objc_msg)(nf, S("fontWithName:size:"),
+		    fb_str_utf8(base_names[i]), 20.0);
+
+		if (f && !has_glyphs(f, ha, 1)) {
+			font = f;
+			covers = 0;
+			break;
+		}
+	}
+	if (font != 0) {
+		named = ((Ref (*)(Ref, void *))objc_msg)(font, S("fontName"));
+		if (named && !CFStringGetCString(named, name, sizeof name, UTF8))
+			strcpy(name, "(name)");
+		ink_x = fb_draw_mask(ha, 1, font, mask_x, &box_x);
+		ink_o = fb_draw_mask(ob, 1, font, mask_o, &box_o);
+		ink_w = fb_draw_mask(word, COUNT(word), font, mask_w, &box_w);
+	}
+	snprintf(detail, sizeof detail, "extras=%d font=%s covers=%d X=%d/%d O=%d/%d word=%d/%d",
+	    extras, name, covers, ink_x, box_x, ink_o, box_o, ink_w, box_w);
+	check("appkit-cyrillic-without-extras",
+	    !extras && font != 0 && !covers &&
+	    ink_x > 5 && ink_o > 5 && ink_w > 20 &&
+	    box_x > 0 && box_o > 0 &&
+	    ink_x < box_x * 4 / 5 && ink_o < box_o * 4 / 5 &&
+	    memcmp(mask_x, mask_o, FBW * FBH) != 0, detail);
+}
+/* END_APPKIT_CASE */
+
 int main(void)
 {
 	struct installed have = { 0, 0, 0, 0, 0 };
@@ -488,6 +650,12 @@ int main(void)
 		}
 		cascade(font, &have);
 		threads(font);
+		if (have.cyrillic) {
+			if (load_appkit())
+				appkit_draw_without_extras();
+			else
+				check("appkit-cyrillic-without-extras", 0, "AppKit symbols not loaded");
+		}
 	}
 	if (!have.faces)
 		printf("PROBE-FAIL font-fallback-probe: stand: no font file read under %s:%s\n", HOST_FONTS, failed);
