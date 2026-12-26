@@ -1,0 +1,69 @@
+diff --git a/AppKit/Wayland.backend/WaylandWindow.h b/AppKit/Wayland.backend/WaylandWindow.h
+index 4ed9d1f..e2ecf62 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.h
++++ b/AppKit/Wayland.backend/WaylandWindow.h
+@@ -162,6 +162,9 @@
+     NSInteger _childOrdering;                      // NSWindowAbove / NSWindowBelow
+     BOOL _ignoresMouseEvents;                      // from the delegate; empty input region
+     BOOL _subsurfaceNeedsParentCommit;             // first frame after creating the subsurface
++    /* START_WAYLAND_CHILD_KEY_GUARD */
++    BOOL _keyActivationPending;                    // inside -makeKey's own activation notification
++    /* END_WAYLAND_CHILD_KEY_GUARD */
+     /* END_WAYLAND_CHILD_WINDOW_IVARS */
+ }
+
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index 27db883..d48a1b2 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -23,6 +23,7 @@
+ #import "WaylandDisplay.h"
+ #import "WaylandWindow.h"
+ 
++#import <AppKit/NSApplication.h>
+ #import <AppKit/NSDisplay.h>
+ #import <AppKit/NSPanel.h>
+ #import <AppKit/NSRaise.h>
+@@ -1685,14 +1716,40 @@
+     if (!_mapped || _surface == NULL || _waylandDisplay == nil)
+         return; /* unmapped/new window: the compositor gives a fresh map focus itself */
+     struct wl_surface *focus = [_waylandDisplay keyboardFocusSurface];
++    WaylandWindow *activation = [self activationWindow];
++    struct wl_surface *activationSurface = [activation surface];
++    /* START_WAYLAND_CHILD_KEY_FOCUS */
++    /* A child surface has no xdg_toplevel of its own: its activation group is the toplevel that holds
++     * compositor focus. When that group already has focus, AppKit alone moves the key window inside it;
++     * the pending guard stops the re-entrant -makeKey from -becomeKeyWindow. */
++    WaylandWindow *focusWindow = focus != NULL ? [_waylandDisplay windowForSurface: focus] : nil;
++    if (focusWindow != nil && [[focusWindow activationWindow] isEqual: activation]) {
++        /* Compositor focus sits on the activation toplevel even while a subsurface child holds the
++         * key: allow the focus window itself to take the key back when the key window is in this
++         * activation group. A delegate that is already key must not be activated a second time. */
++        CGWindow *keyPlatform = [[NSApp keyWindow] platformWindow];
++        BOOL keyInGroup = [keyPlatform isKindOfClass: [WaylandWindow class]] &&
++                          [[(WaylandWindow *) keyPlatform activationWindow] isEqual: activation];
++        if (!_keyActivationPending && (focusWindow != self || keyInGroup) &&
++            [NSApp keyWindow] != _delegate && _delegate != nil) {
++            NSWindow *delegate = [[_delegate retain] autorelease];
++            /* Application code in -platformWindowActivated may close this window. */
++            [[self retain] autorelease];
++            _keyActivationPending = YES;
++            [delegate platformWindowActivated: self displayIfNeeded: NO];
++            _keyActivationPending = NO;
++        }
++        return;
++    }
++    /* END_WAYLAND_CHILD_KEY_FOCUS */
+     /* No keyboard focus: another client is active, or the seat has no keyboard at all. In both cases an
+        activation token needs a focus surface and an input serial we do not hold, and without a keyboard the
+        compositor activates the toplevel itself (xdg_toplevel.configure ACTIVATED); there is no request to make
+        and no focus to steal. Focus already on this surface: makeKey is the becomeKey result of the enter just
+        sent, so no request loop. */
+-    if (focus == NULL || focus == _surface)
++    if (focus == NULL || focus == activationSurface)
+         return;
+-    [_waylandDisplay requestActivationForWindowSurface: _surface];
++    [_waylandDisplay requestActivationForWindowSurface: activationSurface];
+     /* END_WAYLAND_XDG_ACTIVATION */
+ }
+ 
