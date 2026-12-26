@@ -15,7 +15,14 @@ PID="${1:?usage: guest-threads-snapshot.sh PID LOG}"; LOG="${2:?}"
 # Contract: outside CORE mode the snapshot attaches only to a LIVE pid. A pid kill -0 cannot
 # reach (or a zombie) is refused with one line and exit 1: lldb on a dead pid only answers
 # "Cannot get process architecture", which reads like a tool failure instead of a dead pid.
-if [ -z "${CORE:-}" ] && { ! kill -0 "$PID" 2>/dev/null || [ "$(ps -o stat= -p "$PID" 2>/dev/null | cut -c1)" = Z ]; }; then
+# EPERM from kill -0 means a live foreign-owned (root) pid; ps -p settles liveness otherwise.
+snapshot_pid_alive() { # $1 = pid; EPERM and ps -p mean alive, a zombie is not alive
+	_k0=$(kill -0 "$1" 2>&1)
+	case "$_k0" in *"Operation not permitted"*|*"EPERM"*) return 0;; esac
+	_st=$(ps -o stat= -p "$1" 2>/dev/null | cut -c1)
+	[ -n "$_st" ] && [ "$_st" != Z ]
+}
+if [ -z "${CORE:-}" ] && ! snapshot_pid_alive "$PID"; then
 	echo "SNAPSHOT pid=$PID not alive (attach skipped)"
 	exit 1
 fi
