@@ -37,6 +37,7 @@ keep-one-small-test.sh gate 120
 keep-one-suffix-test.sh gate 120
 libsystem-pair-test.sh gate 120
 mldr-socket-leak-test.sh script stage-gate.sh
+nsinvoke-args-test.sh gate 60
 probe-log-race-test.sh gate 120
 probe-log-sync-test.sh gate 120
 rebuild-stub-data-test.sh gate 120
