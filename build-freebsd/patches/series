@@ -1279,3 +1279,4 @@ corefoundation corefoundation-forwarding.patch
 # abi-classification.patch: one System V AMD64 classifier, stret RDI reservation and deferred refusal
 corefoundation abi-classification.patch
 cocotron cocotron-appkit-fallback-nsfont.patch
+cocotron cocotron-appkit-window-lookup-lifetime.patch

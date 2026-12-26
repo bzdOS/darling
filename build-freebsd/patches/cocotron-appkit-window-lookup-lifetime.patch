@@ -1,0 +1,328 @@
+--- a/AppKit/NSApplication.m
++++ b/AppKit/NSApplication.m
+@@ -103,8 +103,10 @@ - initWithOwner: owner;
+ 
+ /* START_NSAPPLICATION_WINDOW_OWNERSHIP */
+ /* The window list holds pointers only. A window unregisters itself as the first
+- * action of its dealloc, and every walk uses an owning snapshot so callbacks can
+- * close and free any window without leaving a dangling pointer in the walk. */
++ * action of its dealloc. A walk that runs code of the application uses an owning
++ * snapshot, so callbacks can close and free any window, and drains it before it
++ * returns: left in the caller's pool it would keep every closed window alive. A
++ * walk that only reads takes one window at a time. */
+ extern id objc_initWeakOrNil(id *location, id newObj);
+ extern id objc_loadWeakRetained(id *location);
+ extern void objc_destroyWeak(id *location);
+@@ -117,18 +119,25 @@ static const CFArrayCallBacks NSApplicationWindowCallb
+ /* A subclass -dealloc runs before NSWindow removes itself from the list, so a
+  * plain retain in the snapshot would keep a deallocating window alive. Probe the
+  * weak reference and skip a window whose deallocation has already started. */
++static NSWindow *NSApplicationCopyWindow(CFArrayRef windows, CFIndex index)
++{
++    id weakRef = nil;
++    id window;
++
++    objc_initWeakOrNil(&weakRef, (id)CFArrayGetValueAtIndex(windows, index));
++    window = objc_loadWeakRetained(&weakRef);
++    objc_destroyWeak(&weakRef);
++    return window;
++}
++
+ static NSArray *NSApplicationWindowSnapshot(CFArrayRef windows)
+ {
+     CFIndex count = CFArrayGetCount(windows);
+     NSMutableArray *snapshot = [NSMutableArray arrayWithCapacity: count];
+ 
+     for (CFIndex i = 0; i < count; i++) {
+-        id weakRef = nil;
+-        id window;
++        NSWindow *window = NSApplicationCopyWindow(windows, i);
+ 
+-        objc_initWeakOrNil(&weakRef, (id)CFArrayGetValueAtIndex(windows, i));
+-        window = objc_loadWeakRetained(&weakRef);
+-        objc_destroyWeak(&weakRef);
+         if (window != nil) {
+             [snapshot addObject: window];
+             [window release];
+@@ -197,15 +206,17 @@ - (void) _closeSplashImage {
+ }
+ 
+ - (void) _closeSplashImage {
+-    for (NSWindow *window in [self windows]) {
+-        NSView *contentView = [window contentView];
++    @autoreleasepool {
++        for (NSWindow *window in [self windows]) {
++            NSView *contentView = [window contentView];
+ 
+-        if ([contentView isKindOfClass: [NSImageView class]])
+-            if ([[[(NSImageView *) contentView image] name]
+-                        isEqual: @"splash"]) {
+-                [window close];
+-                return;
+-            }
++            if ([contentView isKindOfClass: [NSImageView class]])
++                if ([[[(NSImageView *) contentView image] name]
++                            isEqual: @"splash"]) {
++                    [window close];
++                    return;
++                }
++        }
+     }
+ }
+ 
+@@ -248,16 +259,27 @@ - (NSArray *) windows {
+ 
+ - (NSArray *) windows {
+     return NSApplicationWindowSnapshot(_windows);
++}
++
++/* START_NSAPPLICATION_WINDOW_LOOKUP */
++- (void) _makeWindowsPerformSelector: (SEL) selector {
++    @autoreleasepool {
++        [[self windows] makeObjectsPerformSelector: selector];
++    }
+ }
+ 
+ - (NSWindow *) windowWithWindowNumber: (NSInteger) number {
+-    for (NSWindow *window in [self windows]) {
+-        if ([window windowNumber] == number) {
++    for (CFIndex i = 0; i < CFArrayGetCount(_windows); i++) {
++        NSWindow *window = NSApplicationCopyWindow(_windows, i);
++        BOOL found = window != nil && [window windowNumber] == number;
++
++        [window release];
++        if (found)
+             return window;
+-        }
+     }
+     return nil;
+ }
++/* END_NSAPPLICATION_WINDOW_LOOKUP */
+ 
+ - (NSMenu *) mainMenu {
+     return _mainMenu;
+@@ -299,16 +321,12 @@ - (BOOL) isActiveExcludingWindow: (NSWindow *) exclude
+ }
+ 
+ - (BOOL) isActiveExcludingWindow: (NSWindow *) exclude {
+-    NSArray *snapshot = [self windows];
+-    int count = [snapshot count];
++    for (CFIndex i = CFArrayGetCount(_windows); --i >= 0;) {
++        NSWindow *check = NSApplicationCopyWindow(_windows, i);
++        BOOL active = check != exclude && [check _isActive];
+ 
+-    while (--count >= 0) {
+-        NSWindow *check = [snapshot objectAtIndex: count];
+-
+-        if (check == exclude)
+-            continue;
+-
+-        if ([check _isActive])
++        [check release];
++        if (active)
+             return YES;
+     }
+ 
+@@ -333,11 +351,10 @@ - (void) miniaturizeAll: sender {
+ }
+ 
+ - (void) miniaturizeAll: sender {
+-    NSArray *snapshot = [self windows];
+-    int count = [snapshot count];
+-
+-    while (--count >= 0)
+-        [[snapshot objectAtIndex: count] miniaturize: sender];
++    @autoreleasepool {
++        for (NSWindow *window in [[self windows] reverseObjectEnumerator])
++            [window miniaturize: sender];
++    }
+ }
+ 
+ - (NSArray *) orderedDocuments {
+@@ -445,17 +462,14 @@ - (void) setMainMenu: (NSMenu *) menu {
+ }
+ 
+ - (void) setMainMenu: (NSMenu *) menu {
+-    NSArray *snapshot = [self windows];
+-    int i, count = [snapshot count];
+-
+     [_mainMenu autorelease];
+     _mainMenu = [menu retain];
+ 
+-    for (i = 0; i < count; i++) {
+-        NSWindow *window = [snapshot objectAtIndex: i];
+-
+-        if (![window isKindOfClass: [NSPanel class]])
+-            [window setMenu: _mainMenu];
++    @autoreleasepool {
++        for (NSWindow *window in [self windows]) {
++            if (![window isKindOfClass: [NSPanel class]])
++                [window setMenu: _mainMenu];
++        }
+     }
+ }
+ 
+@@ -677,14 +691,10 @@ - (void) _checkForTerminate {
+ }
+ 
+ - (void) _checkForTerminate {
+-    NSArray *snapshot = [self windows];
+-    int count = [snapshot count];
+-
+-    while (--count >= 0) {
+-        NSWindow *check = [snapshot objectAtIndex: count];
+-
+-        if (![check isKindOfClass: [NSPanel class]] && [check isVisible]) {
+-            return;
++    @autoreleasepool {
++        for (NSWindow *check in [self windows]) {
++            if (![check isKindOfClass: [NSPanel class]] && [check isVisible])
++                return;
+         }
+     }
+ 
+@@ -693,12 +703,10 @@ - (void) _checkForAppActivation {
+ 
+ - (void) _checkForAppActivation {
+ #if 1
+-    NSArray *snapshot = [self windows];
+     if ([self isActive])
+-        [snapshot makeObjectsPerformSelector: @selector(_showForActivation)];
+-    else {
+-        [snapshot makeObjectsPerformSelector: @selector(_hideForDeactivation)];
+-    }
++        [self _makeWindowsPerformSelector: @selector(_showForActivation)];
++    else
++        [self _makeWindowsPerformSelector: @selector(_hideForDeactivation)];
+ #endif
+ }
+ 
+@@ -768,13 +776,20 @@ - (void) sendEvent: (NSEvent *) event {
+                 return;
+     }
+ 
+-    [[event window] sendEvent: event];
++    // the event may close the window and drop its last reference
++    NSWindow *window = [[event window] retain];
++
++    @try {
++        [window sendEvent: event];
++    } @finally {
++        [window release];
++    }
+ }
+ 
+ // This method is used by NSWindow
+ - (void) _displayAllWindowsIfNeeded {
+     // each window at most once per frame the window system takes
+-    [[NSApp windows] makeObjectsPerformSelector: @selector(_displayIfFrameReady)];
++    [self _makeWindowsPerformSelector: @selector(_displayIfFrameReady)];
+ }
+ 
+ - (NSEvent *) nextEventMatchingMask: (NSEventMask) mask
+@@ -968,7 +983,7 @@ - (void) updateWindows {
+ }
+ 
+ - (void) updateWindows {
+-    [[self windows] makeObjectsPerformSelector: @selector(update)];
++    [self _makeWindowsPerformSelector: @selector(update)];
+ }
+ 
+ - (void) activateIgnoringOtherApps: (BOOL) flag {
+@@ -1180,19 +1195,23 @@ - (void) endSheet: (NSWindow *) sheet returnCode: (NSM
+         }
+         [sheet _setSheetContext: nil];
+     } else {
+-        for (NSWindow *check in [self windows]) {
+-            NSSheetContext *context =
+-                    [[check _detachSheetContextForSheet: sheet] autorelease];
+-            IMP function;
++        // the caller goes on with the sheet, which the delegate may give up
++        [[sheet retain] autorelease];
++        @autoreleasepool {
++            for (NSWindow *check in [self windows]) {
++                NSSheetContext *context =
++                        [[check _detachSheetContextForSheet: sheet] autorelease];
++                IMP function;
+ 
+-            if (context != nil) {
+-                function = [[context modalDelegate]
+-                        methodForSelector: [context didEndSelector]];
+-                if (function != NULL)
+-                    ((void(*)(id, SEL, id, NSModalResponse, void *))function)([context modalDelegate], [context didEndSelector],
+-                             sheet, returnCode, [context contextInfo]);
++                if (context != nil) {
++                    function = [[context modalDelegate]
++                            methodForSelector: [context didEndSelector]];
++                    if (function != NULL)
++                        ((void(*)(id, SEL, id, NSModalResponse, void *))function)([context modalDelegate], [context didEndSelector],
++                                 sheet, returnCode, [context contextInfo]);
+ 
+-                return;
++                    return;
++                }
+             }
+         }
+     }
+@@ -1207,7 +1226,7 @@ - (void) _attentionTimer: (NSTimer *) timer {
+ }
+ 
+ - (void) _attentionTimer: (NSTimer *) timer {
+-    [[self windows] makeObjectsPerformSelector: @selector(_flashWindow)];
++    [self _makeWindowsPerformSelector: @selector(_flashWindow)];
+ }
+ 
+ - (int) requestUserAttention: (NSRequestUserAttentionType) attentionType {
+@@ -1248,8 +1267,7 @@ - (void) hide: (id) sender {
+                           object: self];
+     // Do no use orderOut here ist causes the application to quit if no window
+     // is visible.
+-    [[self windows]
+-            makeObjectsPerformSelector: @selector(_forcedHideForDeactivation)];
++    [self _makeWindowsPerformSelector: @selector(_forcedHideForDeactivation)];
+     [[NSNotificationCenter defaultCenter]
+             postNotificationName: NSApplicationDidHideNotification
+                           object: self];
+@@ -1266,8 +1284,8 @@ - (void) unhide: sender {
+         [[NSNotificationCenter defaultCenter]
+                 postNotificationName: NSApplicationWillUnhideNotification
+                               object: self];
+-        [[self windows] makeObjectsPerformSelector: @selector
+-                  (_showForActivation)]; // only shows previously hidden windows
++        // only shows previously hidden windows
++        [self _makeWindowsPerformSelector: @selector(_showForActivation)];
+         [[NSNotificationCenter defaultCenter]
+                 postNotificationName: NSApplicationDidUnhideNotification
+                               object: self];
+@@ -1286,8 +1304,8 @@ - (void) unhideWithoutActivation {
+         [[NSNotificationCenter defaultCenter]
+                 postNotificationName: NSApplicationWillUnhideNotification
+                               object: self];
+-        [[self windows] makeObjectsPerformSelector: @selector
+-                  (_showForActivation)]; // only shows previously hidden windows
++        // only shows previously hidden windows
++        [self _makeWindowsPerformSelector: @selector(_showForActivation)];
+         [[NSNotificationCenter defaultCenter]
+                 postNotificationName: NSApplicationDidUnhideNotification
+                               object: self];
+--- a/AppKit/Wayland.backend/WaylandDisplay.m
++++ b/AppKit/Wayland.backend/WaylandDisplay.m
+@@ -258,11 +258,13 @@ static void _wayland_output_done(void *data, struct wl
+     if (!resized)
+         return;
+     /* the screen the windows are on has another frame; told from the run loop, as this runs application code */
+-    for (NSWindow *window in [NSApp windows]) {
+-        if ([window isVisible])
+-            [window performSelectorOnMainThread: @selector(_postScreenChange)
+-                                     withObject: nil
+-                                  waitUntilDone: NO];
++    @autoreleasepool {
++        for (NSWindow *window in [NSApp windows]) {
++            if ([window isVisible])
++                [window performSelectorOnMainThread: @selector(_postScreenChange)
++                                         withObject: nil
++                                      waitUntilDone: NO];
++        }
+     }
+     /* END_WAYLAND_SCREEN_CHANGE */
+ }
