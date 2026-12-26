@@ -1286,3 +1286,4 @@ cocotron cocotron-appkit-fallback-nsfont.patch
 cocotron cocotron-appkit-window-lookup-lifetime.patch
 # cocotron-appkit-child-window-red.patch: flush child input region and subsurface parent commits before a press
 cocotron cocotron-appkit-child-window-red.patch
+cocotron cocotron-appkit-child-windows-nil.patch

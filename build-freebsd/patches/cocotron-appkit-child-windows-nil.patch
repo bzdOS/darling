@@ -1,0 +1,13 @@
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -463,6 +463,10 @@
+                                    withObject: nil];
+     /* END_NSWINDOW_CHILD_ORDER */
+     [_childWindows release];
++    /* START_NSWINDOW_CHILD_LIST_GONE */
++    // the platform window still asks its delegate for children while it is being invalidated below
++    _childWindows = nil;
++    /* END_NSWINDOW_CHILD_LIST_GONE */
+     [_title release];
+     [_miniwindowTitle release];
+     [_miniwindowImage release];

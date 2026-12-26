@@ -71,10 +71,15 @@ static int bad_first_responder_calls, bad_owner_calls;
 static int did_end_calls;
 static int trace_retains;
 static id extra_addr, enum_a_addr, enum_b_addr, enum_c_addr;
+static id wayland_addr;
 static id enum_b_obj, enum_c_obj;
 static int enum_will_close_calls, enum_did_hide_calls;
+static int delegate_notes, outline_deallocs;
 static id freed[FREED_MAX];
 static int freed_n;
+static void *(*runtime_object_getClass)(void *);
+static void *(*runtime_class_getInstanceVariable)(void *, const char *);
+static long (*runtime_ivar_getOffset)(void *);
 
 static void forget_freed(id addr)
 {
@@ -100,6 +105,68 @@ static int was_freed(id addr)
 		if (freed[i] == addr)
 			return 1;
 	return 0;
+}
+
+static void **slot_in(void *cls, id obj, const char *name)
+{
+	void *ivar;
+	if (!cls || !obj || !runtime_class_getInstanceVariable || !runtime_ivar_getOffset)
+		return 0;
+	ivar = runtime_class_getInstanceVariable(cls, name);
+	if (!ivar)
+		return 0;
+	return (void **)((char *)obj + runtime_ivar_getOffset(ivar));
+}
+
+static id observer_record_for(id nc, id object_addr)
+{
+	void **observers_slot = slot_in(C("NSNotificationCenter"), nc, "_observers");
+	id observers = observers_slot ? *observers_slot : 0;
+	if (!observers)
+		return 0;
+	unsigned long count = (unsigned long)SEND(unsigned long)(observers, S("count"));
+	for (unsigned long i = 0; i < count; i++) {
+		id record = SEND(id, unsigned long)(observers, S("objectAtIndex:"), i);
+		if (!record)
+			continue;
+		void *cls = runtime_object_getClass ? runtime_object_getClass(record) : 0;
+		void **object_slot = slot_in(cls, record, "_object");
+		if (object_slot && *object_slot == object_addr)
+			return record;
+	}
+	return 0;
+}
+
+static int observer_records_for(id nc, id object_addr)
+{
+	void **observers_slot = slot_in(C("NSNotificationCenter"), nc, "_observers");
+	id observers = observers_slot ? *observers_slot : 0;
+	if (!observers)
+		return -1;
+	unsigned long count = (unsigned long)SEND(unsigned long)(observers, S("count"));
+	int found = 0;
+	for (unsigned long i = 0; i < count; i++) {
+		id record = SEND(id, unsigned long)(observers, S("objectAtIndex:"), i);
+		if (!record)
+			continue;
+		void *cls = runtime_object_getClass ? runtime_object_getClass(record) : 0;
+		void **object_slot = slot_in(cls, record, "_object");
+		if (object_slot && *object_slot == object_addr)
+			found++;
+	}
+	return found;
+}
+
+static int observer_delegate_dead(id nc, id object_addr)
+{
+	id record = observer_record_for(nc, object_addr);
+	if (!record)
+		return 0;
+	void *cls = runtime_object_getClass ? runtime_object_getClass(record) : 0;
+	void **weak_slot = slot_in(cls, record, "_weakObserver");
+	void **uses_slot = slot_in(cls, record, "_usesWeakReference");
+	return uses_slot && *(signed char *)uses_slot != 0 &&
+	    weak_slot && *weak_slot == 0;
 }
 
 static int window_list_contains(id addr)
@@ -148,6 +215,7 @@ static void trace_call(const char *op, id self, unsigned long count, void *calle
 static void (*orig_window_dealloc)(id, SEL);
 static void (*orig_responder_dealloc)(id, SEL);
 static void (*orig_owner_dealloc)(id, SEL);
+static void (*orig_outline_dealloc)(id, SEL);
 static id (*orig_retain)(id, SEL);
 static void (*orig_release)(id, SEL);
 static id (*orig_autorelease)(id, SEL);
@@ -179,6 +247,12 @@ static void on_owner_dealloc(id self, SEL cmd)
 	forget_freed(self);
 	remember_freed(self);
 	orig_owner_dealloc(self, cmd);
+}
+
+static void on_outline_dealloc(id self, SEL cmd)
+{
+	outline_deallocs++;
+	orig_outline_dealloc(self, cmd);
 }
 
 static id on_retain(id self, SEL cmd)
@@ -225,6 +299,12 @@ static void on_owner_event(id self, SEL cmd, id event)
 	owner_events++;
 	if (was_freed(self))
 		bad_owner_calls++;
+}
+
+static void on_delegate_note(id self, SEL cmd, id note)
+{
+	(void)self; (void)cmd; (void)note;
+	delegate_notes++;
 }
 
 static void on_sheet_did_end(id self, SEL cmd, id sheet, long code, void *ctx)
@@ -354,6 +434,9 @@ int main(void)
 	void *(*method_impl)(id, SEL) = need(objc, "class_getMethodImplementation");
 	void *(*pool_push)(void) = need(objc, "objc_autoreleasePoolPush");
 	void (*pool_pop)(void *) = need(objc, "objc_autoreleasePoolPop");
+	runtime_object_getClass = need(objc, "object_getClass");
+	runtime_class_getInstanceVariable = need(objc, "class_getInstanceVariable");
+	runtime_ivar_getOffset = need(objc, "ivar_getOffset");
 	void *pool = pool_push();
 
 	make_input_devices();
@@ -369,16 +452,20 @@ int main(void)
 	id trigger_class = allocate_class(C("NSObject"), "FreedReferencesTrigger", 0);
 	id enum_delegate_class = allocate_class(C("NSObject"), "FreedReferencesEnumDelegate", 0);
 	id hide_delegate_class = allocate_class(C("NSObject"), "FreedReferencesHideDelegate", 0);
+	id delegate_class = allocate_class(C("NSObject"), "FreedReferencesDelegate", 0);
+	id outline_class = allocate_class(C("NSOutlineView"), "FreedReferencesOutlineView", 0);
 	orig_window_dealloc = (void (*)(id, SEL))method_impl(C("NSWindow"), S("dealloc"));
 	orig_responder_dealloc = (void (*)(id, SEL))method_impl(C("NSView"), S("dealloc"));
 	orig_owner_dealloc = (void (*)(id, SEL))method_impl(C("NSObject"), S("dealloc"));
+	orig_outline_dealloc = (void (*)(id, SEL))method_impl(C("NSOutlineView"), S("dealloc"));
 	orig_retain = (id (*)(id, SEL))method_impl(C("NSWindow"), S("retain"));
 	orig_release = (void (*)(id, SEL))method_impl(C("NSWindow"), S("release"));
 	orig_autorelease = (id (*)(id, SEL))method_impl(C("NSWindow"), S("autorelease"));
 	if (!window_class || !responder_class || !owner_class ||
 	    !sheet_delegate_class || !trigger_class ||
-	    !enum_delegate_class || !hide_delegate_class ||
+	    !enum_delegate_class || !hide_delegate_class || !delegate_class || !outline_class ||
 	    !orig_window_dealloc || !orig_responder_dealloc || !orig_owner_dealloc ||
+	    !orig_outline_dealloc ||
 	    (trace_retains && (!orig_retain || !orig_release || !orig_autorelease)))
 		die("no runtime classes");
 
@@ -398,6 +485,8 @@ int main(void)
 	add_method(sheet_delegate_class, S("sheetDidEnd:returnCode:contextInfo:"),
 	    (void *)on_sheet_did_end, "v@:@l^v");
 	add_method(trigger_class, S("fire:"), (void *)on_fire, "v24@0:8@16");
+	add_method(delegate_class, S("outlineViewSelectionDidChange:"), (void *)on_delegate_note, "v24@0:8@16");
+	add_method(outline_class, S("dealloc"), (void *)on_outline_dealloc, "v16@0:8");
 	add_method(enum_delegate_class, S("windowWillClose:"),
 	    (void *)on_enum_will_close, "v24@0:8@16");
 	add_method(hide_delegate_class, S("applicationDidHide:"),
@@ -407,6 +496,8 @@ int main(void)
 	register_class(owner_class);
 	register_class(sheet_delegate_class);
 	register_class(trigger_class);
+	register_class(delegate_class);
+	register_class(outline_class);
 	register_class(enum_delegate_class);
 	register_class(hide_delegate_class);
 
@@ -539,6 +630,86 @@ int main(void)
 	    window_list_contains(enum_a_addr), window_list_contains(enum_b_addr),
 	    window_list_contains(enum_c_addr), (void *)key_enum, (void *)main_enum);
 	res("close-from-enumeration", enum_clean, detail);
+
+	/* wayland-targets-forgotten: ВЕРСИЯ 2 таблицы — forget-путь surface-destroy ->
+	 * waylandForgetWindow (WaylandWindow.m:457-461, WaylandDisplay.m:929-945,
+	 * WaylandInput.m:713-722) уже закрывает цель; случай — страж этого пути.
+	 * Ставим цели ввода/фокуса на окно, закрываем и отпускаем его и проверяем,
+	 * что _currentPointerTarget, _lastMotionTarget, _trackedWindow, _repeatTarget
+	 * и _keyboardFocusSurface обнулились. Ключ/главное здесь не дублируются. */
+	id wayland_obj = new_window((id)window_class, 1100, 15UL, &wayland_addr);
+	SEND(void, id)(wayland_obj, S("makeKeyAndOrderFront:"), 0);
+	void **pw_slot = slot_in(C("NSWindow"), wayland_obj, "_platformWindow");
+	for (int i = 0; i < 20 && (!pw_slot || !*pw_slot); i++)
+		turn();
+	id wl_display = SEND(id)(C("NSDisplay"), S("currentDisplay"));
+	id pw = pw_slot ? *pw_slot : 0;
+	void **surface_slot = slot_in(C("WaylandWindow"), pw, "_surface");
+	void *surface = surface_slot ? *surface_slot : 0;
+	void **input_slot = slot_in(C("WaylandDisplay"), wl_display, "_input");
+	id wl_input = input_slot ? *input_slot : 0;
+	void **ptr_slot = slot_in(C("WaylandInput"), wl_input, "_currentPointerTarget");
+	void **repeat_slot = slot_in(C("WaylandInput"), wl_input, "_repeatTarget");
+	void **last_slot = slot_in(C("WaylandInput"), wl_input, "_lastMotionTarget");
+	void **tracked_slot = slot_in(C("WaylandInput"), wl_input, "_trackedWindow");
+	void **focus_slot = slot_in(C("WaylandDisplay"), wl_display, "_keyboardFocusSurface");
+	int wl_primed = pw && wl_input && surface && ptr_slot && repeat_slot &&
+	    last_slot && tracked_slot && focus_slot;
+	if (wl_primed) {
+		*ptr_slot = pw;
+		*last_slot = pw;
+		*tracked_slot = pw;
+		*repeat_slot = pw;
+		*focus_slot = surface;
+	}
+	SEND(void)(wayland_obj, S("close"));
+	SEND(void)(wayland_obj, S("release"));
+	wayland_obj = 0;
+	for (int i = 0; i < 40 && !was_freed(wayland_addr); i++)
+		turn();
+	int wl_clean = wl_primed &&
+	    ptr_slot && *ptr_slot == 0 && repeat_slot && *repeat_slot == 0 &&
+	    focus_slot && *focus_slot == 0 &&
+	    last_slot && *last_slot == 0 && tracked_slot && *tracked_slot == 0 &&
+	    was_freed(wayland_addr);
+	snprintf(detail, sizeof detail,
+	    "primed=%d ptr=%d repeat=%d focus=%d last=%d tracked=%d freed=%d",
+	    wl_primed, ptr_slot && *ptr_slot == 0, repeat_slot && *repeat_slot == 0,
+	    focus_slot && *focus_slot == 0, last_slot && *last_slot == 0,
+	    tracked_slot && *tracked_slot == 0, was_freed(wayland_addr));
+	res("wayland-targets-forgotten", wl_clean, detail);
+
+	/* delegate-observer-dangling: ВЕРСИЯ 3 — обычный NSObject-делегат без перехвата
+	 * release/dealloc и без allowsWeakReference умирает по-настоящему; сайт NSOutlineView
+	 * отпускается до post, и его dealloc обязан снять регистрацию наблюдателя из центра.
+	 * На неисправленном дереве запись наблюдателя остаётся (сырой/мёртвый указатель), на
+	 * исправленном её нет; post идёт уже после смерти делегата и сайта. */
+	id outline_addr = SEND(id, Rect)(SEND(id)(C("FreedReferencesOutlineView"), S("alloc")),
+	    S("initWithFrame:"), (Rect){ 0, 0, 200, 120 });
+	id outline = outline_addr;
+	id delegate_obj = SEND(id)(SEND(id)(delegate_class, S("alloc")), S("init"));
+	nc = SEND(id)(C("NSNotificationCenter"), S("defaultCenter"));
+	int records_before = observer_records_for(nc, outline_addr);
+	SEND(void, id)(outline, S("setDelegate:"), delegate_obj);
+	int records_registered = observer_records_for(nc, outline_addr);
+	SEND(void)(delegate_obj, S("release"));
+	delegate_obj = 0;
+	int delegate_dead = observer_delegate_dead(nc, outline_addr);
+	SEND(void)(outline, S("release"));
+	outline = 0;
+	int records_after_site = observer_records_for(nc, outline_addr);
+	id note_name = SEND(id, const char *)(C("NSString"), S("stringWithUTF8String:"),
+	    "NSOutlineViewSelectionDidChangeNotification");
+	SEND(void, id, id)(nc, S("postNotificationName:object:"), note_name, 0);
+	int records_after_post = observer_records_for(nc, outline_addr);
+	int del_clean = records_before == 0 && records_registered == 1 &&
+	    delegate_dead && outline_deallocs == 1 &&
+	    records_after_site == 0 && delegate_notes == 0 && records_after_post == 0;
+	snprintf(detail, sizeof detail,
+	    "site=NSOutlineView registered=%d dead=%d site-dealloc=%d left=%d notes=%d post=%d",
+	    records_registered, delegate_dead, outline_deallocs,
+	    records_after_site, delegate_notes, records_after_post);
+	res("delegate-observer-dangling", del_clean, detail);
 
 	report_live();
 
