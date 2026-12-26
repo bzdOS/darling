@@ -36,6 +36,13 @@ static id app, run_mode, parent;
 /* what the delegate heard about miniaturizing, key and main, a letter each, while it is recorded */
 static char heard[32];
 static int recording;
+static void *(*method_impl)(id, SEL);
+static void *(*pool_push)(void);
+static void (*pool_pop)(void *);
+static void (*orig_window_dealloc)(id, SEL);
+static void *dealloc_window_addr;
+static int dealloc_snapshot_seen;
+static int dealloc_snapshot_has_self;
 
 static void die(const char *what)
 {
@@ -148,6 +155,47 @@ static void post(id window, void *appkit, const char *name)
 	SEND(void, id, id)(center, S("postNotificationName:object:"), *(id *)need(appkit, name), window);
 }
 
+static void on_window_dealloc(id self, SEL cmd)
+{
+	if (self == dealloc_window_addr) {
+		id app = SEND(id)(C("NSApplication"), S("sharedApplication"));
+		id snap = app ? SEND(id)(app, S("windows")) : (id)0;
+		dealloc_snapshot_seen = 1;
+		dealloc_snapshot_has_self = snap ?
+		    (int)SEND(signed char, id)(snap, S("containsObject:"), self) : -1;
+	}
+	orig_window_dealloc(self, cmd);
+}
+
+static int window_dealloc_not_retained_in_snapshot(void)
+{
+	id app = SEND(id)(C("NSApplication"), S("sharedApplication"));
+	id window;
+	void *pool;
+	int ok = 0;
+
+	if (!app)
+		return 0;
+	pool = pool_push();
+	window = SEND(id, Rect, unsigned long, unsigned long, signed char)(
+	    SEND(id)(C("ProbeDeallocWindow"), S("alloc")),
+	    S("initWithContentRect:styleMask:backing:defer:"),
+	    (Rect){10, 10, 40, 30}, 0, 2UL, 0);
+	if (!window) {
+		pool_pop(pool);
+		return 0;
+	}
+	SEND(void, signed char)(window, S("setReleasedWhenClosed:"), 0);
+	dealloc_window_addr = window;
+	dealloc_snapshot_seen = 0;
+	dealloc_snapshot_has_self = -1;
+	ok = (int)SEND(signed char, id)(SEND(id)(app, S("windows")),
+	    S("containsObject:"), window) == 1;
+	pool_pop(pool);
+	SEND(void)(window, S("release"));
+	return ok && dealloc_snapshot_seen == 1 && dealloc_snapshot_has_self == 0;
+}
+
 int main(void)
 {
 	void *objc = dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOW | RTLD_GLOBAL);
@@ -158,10 +206,12 @@ int main(void)
 	msg = need(objc, "objc_msgSend");
 	getClass = need(objc, "objc_getClass");
 	selector = need(objc, "sel_registerName");
+	method_impl = need(objc, "class_getMethodImplementation");
 	id (*allocate_class)(id, const char *, size_t) = need(objc, "objc_allocateClassPair");
 	signed char (*add_method)(id, SEL, void *, const char *) = need(objc, "class_addMethod");
 	void (*register_class)(id) = need(objc, "objc_registerClassPair");
-	void *(*pool_push)(void) = need(objc, "objc_autoreleasePoolPush");
+	pool_push = need(objc, "objc_autoreleasePoolPush");
+	pool_pop = need(objc, "objc_autoreleasePoolPop");
 	pool_push();
 
 	SEND(id)(C("NSObject"), S("class"));
@@ -180,6 +230,15 @@ int main(void)
 	add_method(delegate_class, S("windowDidBecomeKey:"), (void *)on_become_key, "v24@0:8@16");
 	add_method(delegate_class, S("windowDidBecomeMain:"), (void *)on_become_main, "v24@0:8@16");
 	register_class(delegate_class);
+
+	id window_class = allocate_class(C("NSWindow"), "ProbeDeallocWindow", 0);
+	if (!window_class)
+		die("cannot allocate the window subclass");
+	orig_window_dealloc = (void (*)(id, SEL))method_impl(C("NSWindow"), S("dealloc"));
+	if (!orig_window_dealloc ||
+	    !add_method(window_class, S("dealloc"), (void *)on_window_dealloc, "v16@0:8"))
+		die("cannot add the window dealloc hook");
+	register_class(window_class);
 
 	make_input_devices();
 	app = SEND(id)(C("NSApplication"), S("sharedApplication"));
@@ -284,6 +343,7 @@ int main(void)
 	SEND(void)(parent, S("close"));
 	pump(20, 0);
 	res("a-closed-window-is-not-told-that-full-screen-was-entered", did_enter == told);
+	res("window-dealloc-not-retained-in-snapshot", window_dealloc_not_retained_in_snapshot());
 
 	if (failed)
 		printf("PROBE-FAIL window-notes: %d of %d cases failed\n", failed, total);
