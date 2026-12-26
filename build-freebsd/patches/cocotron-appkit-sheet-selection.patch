@@ -1,0 +1,139 @@
+diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
+index 442b38b..6e5c517 100644
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -386,6 +386,7 @@ static BOOL _allowsAutomaticWindowTabbing;
+     _miniwindowTitle = @"";
+     _backgroundColor = [[NSColor windowBackgroundColor] copy];
+     _firstResponder = self;
++    _keyViewSelectionDirection = NSDirectSelection;
+     _makeSureIsOnAScreen = YES;
+     _releaseWhenClosed = YES;
+     _viewsNeedDisplay = YES;
+@@ -1990,31 +1991,48 @@ static BOOL _allowsAutomaticWindowTabbing;
+ }
+ // END_NSWINDOW_ANIMATED_FRAME
+ 
++// START_NSWINDOW_SELECTION_DIRECTION
++// The direction covers makeFirstResponder: called from a key-view selection, including
++// delegate or responder code that inspects it; nested selections restore the outer one.
++- (void) _selectKeyViews: (NSSelectionDirection) direction
++               following: (BOOL) following
++                    view: (NSView *) view
++{
++    NSSelectionDirection previous = _keyViewSelectionDirection;
++    _keyViewSelectionDirection = direction;
++    @try {
++        NSView *next = following ? [view nextValidKeyView]
++                                 : [view previousValidKeyView];
++        [self makeFirstResponder: next];
++    } @finally {
++        _keyViewSelectionDirection = previous;
++    }
++}
++
+ - (void) selectNextKeyView: sender {
+     if ([_firstResponder isKindOfClass: [NSView class]]) {
+-        NSView *view = (NSView *) _firstResponder;
+-
+-        [self selectKeyViewFollowingView: view];
++        [self _selectKeyViews: NSSelectingNext
++                   following: YES
++                       view: (NSView *) _firstResponder];
+     }
+ }
+ 
+ - (void) selectPreviousKeyView: sender {
+     if ([_firstResponder isKindOfClass: [NSView class]]) {
+-        NSView *view = (NSView *) _firstResponder;
+-
+-        [self selectKeyViewPrecedingView: view];
++        [self _selectKeyViews: NSSelectingPrevious
++                   following: NO
++                       view: (NSView *) _firstResponder];
+     }
+ }
+ 
+ - (void) selectKeyViewFollowingView: (NSView *) view {
+-    NSView *next = [view nextValidKeyView];
+-    [self makeFirstResponder: next];
++    [self _selectKeyViews: NSSelectingNext following: YES view: view];
+ }
+ 
+ - (void) selectKeyViewPrecedingView: (NSView *) view {
+-    NSView *next = [view previousValidKeyView];
+-    [self makeFirstResponder: next];
++    [self _selectKeyViews: NSSelectingPrevious following: NO view: view];
+ }
++// END_NSWINDOW_SELECTION_DIRECTION
+ 
+ - (void) recalculateKeyViewLoopIfNeeded {
+     // _needsKeyViewLoop = NO;
+@@ -2039,8 +2057,7 @@ static BOOL _allowsAutomaticWindowTabbing;
+ }
+ 
+ - (NSSelectionDirection) keyViewSelectionDirection {
+-    NSUnimplementedMethod();
+-    return 0;
++    return _keyViewSelectionDirection;
+ }
+ 
+ - (void) disableKeyEquivalentForDefaultButtonCell {
+@@ -3427,6 +3444,24 @@ static BOOL _allowsAutomaticWindowTabbing;
+     return _sheetContext;
+ }
+ 
++// START_NSWINDOW_SHEET_PARENT
++// The parent's sheet context and its queue are the only record of an attachment:
++// a sheet asks the windows of the application rather than holding a second pointer
++// that could outlive the end of the sheet.
++- (NSWindow *) sheetParent {
++    for (NSWindow *candidate in [NSApp windows]) {
++        if ([[candidate _sheetContext] sheet] == self)
++            return candidate;
++
++        for (NSSheetContext *context in candidate->_sheetContextQueue) {
++            if ([context sheet] == self)
++                return candidate;
++        }
++    }
++    return nil;
++}
++// END_NSWINDOW_SHEET_PARENT
++
+ - (void) _detachSheetContextAnimateAndOrderOut {
+     NSWindow *sheet = [_sheetContext sheet];
+     BOOL sheetWasKey = [sheet isKeyWindow];
+diff --git a/AppKit/include/AppKit/NSWindow.h b/AppKit/include/AppKit/NSWindow.h
+index 022c445..ad24866 100644
+--- a/AppKit/include/AppKit/NSWindow.h
++++ b/AppKit/include/AppKit/NSWindow.h
+@@ -144,6 +144,12 @@ typedef NS_ENUM(NSUInteger, NSWindowSharingType) {
+ 
+ typedef int NSSelectionDirection;
+ 
++enum {
++    NSDirectSelection = 0,
++    NSSelectingNext = 1,
++    NSSelectingPrevious = 2
++};
++
+ APPKIT_EXPORT const NSNotificationName NSWindowDidBecomeKeyNotification;
+ APPKIT_EXPORT const NSNotificationName NSWindowDidResignKeyNotification;
+ APPKIT_EXPORT const NSNotificationName NSWindowDidBecomeMainNotification;
+@@ -214,6 +220,7 @@ APPKIT_EXPORT const NSNotificationName NSWindowDidExposeNotification;
+ 
+     NSSheetContext *_sheetContext;
+     NSMutableArray *_sheetContextQueue;
++    NSSelectionDirection _keyViewSelectionDirection;
+ 
+     NSSize _resizeInfo;
+ 
+@@ -537,6 +544,7 @@ APPKIT_EXPORT const NSNotificationName NSWindowDidExposeNotification;
+ - (void) selectKeyViewPrecedingView: (NSView *) view;
+ - (void) recalculateKeyViewLoop;
+ - (NSSelectionDirection) keyViewSelectionDirection;
++- (NSWindow *) sheetParent;
+ 
+ - (void) disableKeyEquivalentForDefaultButtonCell;
+ - (void) enableKeyEquivalentForDefaultButtonCell;

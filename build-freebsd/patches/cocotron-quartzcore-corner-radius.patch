@@ -1,0 +1,428 @@
+diff --git a/QuartzCore/CALayer.m b/QuartzCore/CALayer.m
+index 88c17d9..cc8f0c2 100644
+--- a/QuartzCore/CALayer.m
++++ b/QuartzCore/CALayer.m
+@@ -7,2 +7,3 @@
+ #include <math.h>
++#include <pthread.h>
+ #include <stdlib.h>
+@@ -44,2 +45,79 @@ NSString *const kCAContentsFormatGray8Uint = @"Gray8";
+ 
++// START_CALAYER_CORNER_RADIUS
++// Contract: corner mask bits name layer bounds coordinates (MinX/MaxX, MinY/MaxY), not screen up/down;
++// one geometry helper serves the background fill, the contents mask and the border stroke.
++static CGFloat cornerRadiusInRect(CGRect bounds, CGFloat radius)
++{
++    CGFloat limit = MIN(bounds.size.width, bounds.size.height) / 2;
++    return MIN(MAX(radius, 0), limit);
++}
++
++static void addRoundedRectPath(CGContextRef context, CGRect rect, CGFloat radius,
++                               CACornerMask corners)
++{
++    CGFloat minX = rect.origin.x;
++    CGFloat minY = rect.origin.y;
++    CGFloat maxX = minX + rect.size.width;
++    CGFloat maxY = minY + rect.size.height;
++    BOOL minXminY = (corners & kCALayerMinXMinYCorner) != 0;
++    BOOL maxXminY = (corners & kCALayerMaxXMinYCorner) != 0;
++    BOOL minXmaxY = (corners & kCALayerMinXMaxYCorner) != 0;
++    BOOL maxXmaxY = (corners & kCALayerMaxXMaxYCorner) != 0;
++
++    CGContextBeginPath(context);
++    CGContextMoveToPoint(context, minX + (minXminY ? radius : 0), minY);
++    if (maxXminY)
++        CGContextAddArcToPoint(context, maxX, minY, maxX, minY + radius, radius);
++    else
++        CGContextAddLineToPoint(context, maxX, minY);
++    if (maxXmaxY)
++        CGContextAddArcToPoint(context, maxX, maxY, maxX - radius, maxY, radius);
++    else
++        CGContextAddLineToPoint(context, maxX, maxY);
++    if (minXmaxY)
++        CGContextAddArcToPoint(context, minX, maxY, minX, maxY - radius, radius);
++    else
++        CGContextAddLineToPoint(context, minX, maxY);
++    if (minXminY)
++        CGContextAddArcToPoint(context, minX, minY, minX + radius, minY, radius);
++    else
++        CGContextAddLineToPoint(context, minX, minY);
++    CGContextClosePath(context);
++}
++
++static CGColorRef defaultLayerColor(void)
++{
++    static CGColorRef color = NULL;
++    if (color == NULL) {
++        CGFloat components[4] = {0, 0, 0, 1};
++        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
++        color = CGColorCreate(space, components);
++        CGColorSpaceRelease(space);
++    }
++    return color;
++}
++
++static id defaultStoredProperty(NSString *name)
++{
++    if ([name isEqualToString: @"shadowOffset"])
++        return [NSValue valueWithSize: CGSizeMake(0, -3)];
++    if ([name isEqualToString: @"allowsGroupOpacity"])
++        return [NSNumber numberWithBool: YES];
++    if ([name isEqualToString: @"rasterizationScale"])
++        return [NSNumber numberWithDouble: 1.0];
++    return nil;
++}
++
++static BOOL logsWithoutDrawing(NSString *name)
++{
++    return [name isEqualToString: @"shadowColor"] ||
++           [name isEqualToString: @"shadowOffset"] ||
++           [name isEqualToString: @"shouldRasterize"] ||
++           [name isEqualToString: @"rasterizationScale"];
++}
++
++static pthread_mutex_t kStoredPropertyLogLock = PTHREAD_MUTEX_INITIALIZER;
++static NSMutableSet *kStoredPropertyLogged = nil;
++// END_CALAYER_CORNER_RADIUS
++
+ @interface NSObject (CALayerDisplayObserver)
+@@ -803,2 +881,175 @@ static void autoresizeSpan(CGFloat *origin, CGFloat *size, CGFloat delta,
+ 
++// START_CALAYER_CORNER_RADIUS_ACCESSORS
++// Contract: a stored property keeps a value different from its Apple default; only shadows and
++// rasterization log that they store without drawing. A dictionary keeps its own reference to a CF
++// color, and NSNull records a color explicitly set to NULL so the getter can answer NULL.
++- (void) _storeNonDrawingProperty: (NSString *) name value: (id) value
++{
++    id fallback = defaultStoredProperty(name);
++    if (value == nil || (fallback != nil && [value isEqual: fallback])) {
++        [_storedProperties removeObjectForKey: name];
++        return;
++    }
++    if (_storedProperties == nil)
++        _storedProperties = [[NSMutableDictionary alloc] init];
++    [_storedProperties setObject: value forKey: name];
++
++    if (logsWithoutDrawing(name)) {
++        pthread_mutex_lock(&kStoredPropertyLogLock);
++        if (kStoredPropertyLogged == nil)
++            kStoredPropertyLogged = [[NSMutableSet alloc] init];
++        if (![kStoredPropertyLogged containsObject: name]) {
++            [kStoredPropertyLogged addObject: name];
++            NSLog(@"CALayer: property %@ stores its value without drawing", name);
++        }
++        pthread_mutex_unlock(&kStoredPropertyLogLock);
++    }
++}
++
++- (void) _storeColorProperty: (NSString *) name value: (CGColorRef) value
++{
++    if (_storedProperties == nil)
++        _storedProperties = [[NSMutableDictionary alloc] init];
++    [_storedProperties setObject: (value == NULL ? (id) [NSNull null] : (id) value)
++                          forKey: name];
++}
++
++- (CGFloat) cornerRadius {
++    return _cornerRadius;
++}
++
++- (void) setCornerRadius: (CGFloat) value {
++    if ([self animationForKey: @"cornerRadius"] == nil &&
++        ![CATransaction disableActions]) {
++        id action = [self actionForKey: @"cornerRadius"];
++
++        if (action != nil)
++            [self addAnimation: action forKey: @"cornerRadius"];
++    }
++    if (_cornerRadius == value)
++        return;
++
++    _cornerRadius = value;
++    [self _didChange];
++}
++
++- (CACornerMask) maskedCorners {
++    return _maskedCorners;
++}
++
++- (void) setMaskedCorners: (CACornerMask) value {
++    if (_maskedCorners == value)
++        return;
++
++    _maskedCorners = value;
++    [self _didChange];
++}
++
++- (CGFloat) borderWidth {
++    return [[_storedProperties objectForKey: @"borderWidth"] doubleValue];
++}
++
++- (void) setBorderWidth: (CGFloat) value {
++    if ([self borderWidth] == value)
++        return;
++    [self _storeNonDrawingProperty: @"borderWidth"
++                             value: [NSNumber numberWithDouble: value]];
++    [self _didChange];
++}
++
++- (CGColorRef) borderColor {
++    id stored = [_storedProperties objectForKey: @"borderColor"];
++    if (stored == nil)
++        return defaultLayerColor();
++    return stored == [NSNull null] ? NULL : (CGColorRef) stored;
++}
++
++- (void) setBorderColor: (CGColorRef) value {
++    CGColorRef current = [self borderColor];
++    if (value == NULL ? current == NULL
++                      : (current != NULL && CGColorEqualToColor(value, current)))
++        return;
++    [self _storeColorProperty: @"borderColor" value: value];
++    [self _didChange];
++}
++
++- (CGColorRef) shadowColor {
++    id stored = [_storedProperties objectForKey: @"shadowColor"];
++    if (stored == nil)
++        return defaultLayerColor();
++    return stored == [NSNull null] ? NULL : (CGColorRef) stored;
++}
++
++- (void) setShadowColor: (CGColorRef) value {
++    CGColorRef current = [self shadowColor];
++    if (value == NULL ? current == NULL
++                      : (current != NULL && CGColorEqualToColor(value, current)))
++        return;
++    [self _storeColorProperty: @"shadowColor" value: value];
++    [self _didChange];
++}
++
++- (CGSize) shadowOffset {
++    NSValue *boxed = [_storedProperties objectForKey: @"shadowOffset"];
++    return boxed == nil ? CGSizeMake(0, -3) : [boxed sizeValue];
++}
++
++- (void) setShadowOffset: (CGSize) value {
++    CGSize current = [self shadowOffset];
++    if (current.width == value.width && current.height == value.height)
++        return;
++    [self _storeNonDrawingProperty: @"shadowOffset"
++                             value: [NSValue valueWithSize: value]];
++    [self _didChange];
++}
++
++- (BOOL) allowsEdgeAntialiasing {
++    return [[_storedProperties objectForKey: @"allowsEdgeAntialiasing"] boolValue];
++}
++
++- (void) setAllowsEdgeAntialiasing: (BOOL) value {
++    if ([self allowsEdgeAntialiasing] == value)
++        return;
++    [self _storeNonDrawingProperty: @"allowsEdgeAntialiasing"
++                             value: [NSNumber numberWithBool: value]];
++}
++
++- (BOOL) allowsGroupOpacity {
++    NSNumber *boxed = [_storedProperties objectForKey: @"allowsGroupOpacity"];
++    return boxed == nil ? YES : [boxed boolValue];
++}
++
++- (void) setAllowsGroupOpacity: (BOOL) value {
++    if ([self allowsGroupOpacity] == value)
++        return;
++    [self _storeNonDrawingProperty: @"allowsGroupOpacity"
++                             value: [NSNumber numberWithBool: value]];
++}
++
++- (BOOL) shouldRasterize {
++    return [[_storedProperties objectForKey: @"shouldRasterize"] boolValue];
++}
++
++- (void) setShouldRasterize: (BOOL) value {
++    if ([self shouldRasterize] == value)
++        return;
++    [self _storeNonDrawingProperty: @"shouldRasterize"
++                             value: [NSNumber numberWithBool: value]];
++    [self _didChange];
++}
++
++- (CGFloat) rasterizationScale {
++    NSNumber *boxed = [_storedProperties objectForKey: @"rasterizationScale"];
++    return boxed == nil ? 1.0 : [boxed doubleValue];
++}
++
++- (void) setRasterizationScale: (CGFloat) value {
++    if ([self rasterizationScale] == value)
++        return;
++    [self _storeNonDrawingProperty: @"rasterizationScale"
++                             value: [NSNumber numberWithDouble: value]];
++    [self _didChange];
++}
++// END_CALAYER_CORNER_RADIUS_ACCESSORS
++
+ - (BOOL) isOpaque {
+@@ -864,4 +1115,47 @@ static void autoresizeSpan(CGFloat *origin, CGFloat *size, CGFloat delta,
+     _contentsScale = 1.0;
++    _cornerRadius = 0;
++    _maskedCorners = kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner |
++                     kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
++    _storedProperties = nil;
++    return self;
++}
++
++// START_CALAYER_INIT_WITH_LAYER
++// Contract: a shadow copy made by -initWithLayer: carries visual state through the same setters
++// as any other layer, so surface contents get their use count incremented once.
++- (id) initWithLayer: (CALayer *) layer
++{
++    if ((self = [self init]) != nil) {
++        _anchorPoint = layer->_anchorPoint;
++        _position = layer->_position;
++        _bounds = layer->_bounds;
++        _opacity = layer->_opacity;
++        _opaque = layer->_opaque;
++        _transform = layer->_transform;
++        _sublayerTransform = layer->_sublayerTransform;
++        id minFilter = [layer->_minificationFilter copy];
++        id magFilter = [layer->_magnificationFilter copy];
++        [_minificationFilter release];
++        [_magnificationFilter release];
++        _minificationFilter = minFilter;
++        _magnificationFilter = magFilter;
++        [self setContentsGravity: layer->_contentsGravity];
++        _contentsRect = layer->_contentsRect;
++        _contentsScale = layer->_contentsScale;
++        _autoresizingMask = layer->_autoresizingMask;
++        _edgeAntialiasingMask = layer->_edgeAntialiasingMask;
++        _hidden = layer->_hidden;
++        _masksToBounds = layer->_masksToBounds;
++        _geometryFlipped = layer->_geometryFlipped;
++        [self setBackgroundColor: layer->_backgroundColor];
++        [self setName: layer->_name];
++        _cornerRadius = layer->_cornerRadius;
++        _maskedCorners = layer->_maskedCorners;
++        if (layer->_storedProperties != nil)
++            _storedProperties = [layer->_storedProperties mutableCopy];
++        [self setContents: layer->_contents];
++    }
+     return self;
+ }
++// END_CALAYER_INIT_WITH_LAYER
+ 
+@@ -874,2 +1168,3 @@ static void autoresizeSpan(CGFloat *origin, CGFloat *size, CGFloat delta,
+     CGColorRelease(_backgroundColor);
++    [_storedProperties release];
+     [_contentsGravity release];
+@@ -1103,4 +1398,12 @@ static void autoresizeSpan(CGFloat *origin, CGFloat *size, CGFloat delta,
+     CGContextSaveGState(context);
+-    if (_masksToBounds)
+-        CGContextClipToRect(context, _bounds);
++    // START_CALAYER_CORNER_RADIUS_DRAW
++    CGFloat radius = cornerRadiusInRect(_bounds, _cornerRadius);
++    if (_masksToBounds) {
++        if (radius > 0) {
++            addRoundedRectPath(context, _bounds, radius, _maskedCorners);
++            CGContextClip(context);
++        }
++        else
++            CGContextClipToRect(context, _bounds);
++    }
+ 
+@@ -1108,2 +1411,6 @@ static void autoresizeSpan(CGFloat *origin, CGFloat *size, CGFloat delta,
+         CGContextSaveGState(context);
++        if (radius > 0 && !_masksToBounds) {
++            addRoundedRectPath(context, _bounds, radius, _maskedCorners);
++            CGContextClip(context);
++        }
+         CGContextSetFillColorWithColor(context, _backgroundColor);
+@@ -1114,2 +1421,3 @@ static void autoresizeSpan(CGFloat *origin, CGFloat *size, CGFloat delta,
+     }
++    // END_CALAYER_CORNER_RADIUS_DRAW
+ 
+@@ -1157,2 +1465,25 @@ static void autoresizeSpan(CGFloat *origin, CGFloat *size, CGFloat delta,
+ 
++    // START_CALAYER_BORDER_DRAW
++    // Contract: one stroke over contents and sublayers on the rounded path, inset so it stays inside bounds.
++    CGFloat borderWidth = [self borderWidth];
++    if (borderWidth > 0) {
++        CGColorRef border = [self borderColor];
++        if (border != NULL) {
++            CGContextSaveGState(context);
++            CGContextSetStrokeColorWithColor(context, border);
++            CGContextSetAlpha(context, alpha);
++            CGContextSetLineWidth(context, borderWidth);
++            CGRect inset = CGRectInset(_bounds, borderWidth / 2, borderWidth / 2);
++            if (inset.size.width > 0 && inset.size.height > 0) {
++                CGFloat borderRadius = cornerRadiusInRect(inset, radius - borderWidth / 2);
++                addRoundedRectPath(context, inset, borderRadius, _maskedCorners);
++            }
++            else
++                CGContextAddRect(context, _bounds);
++            CGContextStrokePath(context);
++            CGContextRestoreGState(context);
++        }
++    }
++    // END_CALAYER_BORDER_DRAW
++
+     CGContextRestoreGState(context);
+@@ -1251,2 +1582,6 @@ static void autoresizeSpan(CGFloat *origin, CGFloat *size, CGFloat delta,
+         return [NSValue valueWithPoint: _anchorPoint];
++    if ([key isEqualToString: @"cornerRadius"])
++        return [NSNumber numberWithDouble: _cornerRadius];
++    if ([key isEqualToString: @"maskedCorners"])
++        return [NSNumber numberWithUnsignedInt: _maskedCorners];
+ 
+@@ -1255,2 +1590,14 @@ static void autoresizeSpan(CGFloat *origin, CGFloat *size, CGFloat delta,
+ 
++- (void) setValue: (id) value forKey: (NSString *) key {
++    if ([key isEqualToString: @"cornerRadius"]) {
++        [self setCornerRadius: [value doubleValue]];
++        return;
++    }
++    if ([key isEqualToString: @"maskedCorners"]) {
++        [self setMaskedCorners: (CACornerMask) [value unsignedIntValue]];
++        return;
++    }
++    [super setValue: value forKey: key];
++}
++
+ - (id<CAAction>) actionForKey: (NSString *) key {
+diff --git a/QuartzCore/include/QuartzCore/CALayer.h b/QuartzCore/include/QuartzCore/CALayer.h
+index 61846c2..f0ef601 100644
+--- a/QuartzCore/include/QuartzCore/CALayer.h
++++ b/QuartzCore/include/QuartzCore/CALayer.h
+@@ -44,2 +44,10 @@ CA_EXPORT NSString *const kCAContentsFormatGray8Uint;
+ 
++typedef unsigned int CACornerMask;
++enum {
++    kCALayerMinXMinYCorner = 1U << 0,
++    kCALayerMaxXMinYCorner = 1U << 1,
++    kCALayerMinXMaxYCorner = 1U << 2,
++    kCALayerMaxXMaxYCorner = 1U << 3
++};
++
+ @protocol CALayerDelegate <NSObject>
+@@ -96,2 +104,5 @@ CA_EXPORT NSString *const kCAContentsFormatGray8Uint;
+     id _displayObserver;
++    CGFloat _cornerRadius;
++    CACornerMask _maskedCorners;
++    NSMutableDictionary *_storedProperties;
+     // END_CALAYER_DRAWING_STATE
+@@ -128,2 +139,12 @@ CA_EXPORT NSString *const kCAContentsFormatGray8Uint;
+ @property unsigned int edgeAntialiasingMask;
++@property CGFloat cornerRadius;
++@property CACornerMask maskedCorners;
++@property CGFloat borderWidth;
++@property CGColorRef borderColor;
++@property CGColorRef shadowColor;
++@property CGSize shadowOffset;
++@property BOOL allowsEdgeAntialiasing;
++@property BOOL allowsGroupOpacity;
++@property BOOL shouldRasterize;
++@property CGFloat rasterizationScale;
+ 
+@@ -136,2 +157,3 @@ CA_EXPORT NSString *const kCAContentsFormatGray8Uint;
+ - init;
++- (id) initWithLayer: (CALayer *) layer;
+ 

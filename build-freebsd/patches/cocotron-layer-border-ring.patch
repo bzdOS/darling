@@ -1,0 +1,78 @@
+diff --git a/QuartzCore/CALayer.m b/QuartzCore/CALayer.m
+--- a/QuartzCore/CALayer.m
++++ b/QuartzCore/CALayer.m
+@@ -1631,26 +1631,65 @@
+     }
+ 
+     // START_CALAYER_BORDER_DRAW
+-    // Contract: one stroke over contents and sublayers on the rounded path, inset so it stays inside bounds.
++    // START_CALAYER_BORDER_RING
++    // Contract: border is the even-odd ring between the bounds contour of radius
++    // cornerRadius and the inset contour of radius max(0, cornerRadius - borderWidth),
++    // identical for both masksToBounds; a centred stroke clamps its radius to 0 when
++    // borderWidth > 2*cornerRadius and paints the transparent outer corners.
+     CGFloat borderWidth = [self borderWidth];
+     if (borderWidth > 0) {
+         CGColorRef border = [self borderColor];
+         if (border != NULL) {
+             CGContextSaveGState(context);
+-            CGContextSetStrokeColorWithColor(context, border);
++            CGContextSetFillColorWithColor(context, border);
+             CGContextSetAlpha(context, alpha);
+-            CGContextSetLineWidth(context, borderWidth);
+-            CGRect inset = CGRectInset(_bounds, borderWidth / 2, borderWidth / 2);
+-            if (inset.size.width > 0 && inset.size.height > 0) {
+-                CGFloat borderRadius = cornerRadiusInRect(inset, radius - borderWidth / 2);
+-                addRoundedRectPath(context, inset, borderRadius, _maskedCorners);
++            CGRect inner = CGRectInset(_bounds, borderWidth, borderWidth);
++            if (inner.size.width > 0 && inner.size.height > 0) {
++                CGMutablePathRef ring = CGPathCreateMutable();
++                for (int pass = 0; pass < 2; pass++) {
++                    CGRect rect = pass == 0 ? _bounds : inner;
++                    CGFloat r = pass == 0 ? radius :
++                                cornerRadiusInRect(inner, radius - borderWidth);
++                    CGFloat minX = rect.origin.x, minY = rect.origin.y;
++                    CGFloat maxX = minX + rect.size.width, maxY = minY + rect.size.height;
++                    BOOL minXminY = (_maskedCorners & kCALayerMinXMinYCorner) != 0;
++                    BOOL maxXminY = (_maskedCorners & kCALayerMaxXMinYCorner) != 0;
++                    BOOL minXmaxY = (_maskedCorners & kCALayerMinXMaxYCorner) != 0;
++                    BOOL maxXmaxY = (_maskedCorners & kCALayerMaxXMaxYCorner) != 0;
++                    CGPathMoveToPoint(ring, NULL, minX + (minXminY ? r : 0), minY);
++                    if (maxXminY)
++                        CGPathAddArcToPoint(ring, NULL, maxX, minY, maxX, minY + r, r);
++                    else
++                        CGPathAddLineToPoint(ring, NULL, maxX, minY);
++                    if (maxXmaxY)
++                        CGPathAddArcToPoint(ring, NULL, maxX, maxY, maxX - r, maxY, r);
++                    else
++                        CGPathAddLineToPoint(ring, NULL, maxX, maxY);
++                    if (minXmaxY)
++                        CGPathAddArcToPoint(ring, NULL, minX, maxY, minX, maxY - r, r);
++                    else
++                        CGPathAddLineToPoint(ring, NULL, minX, maxY);
++                    if (minXminY)
++                        CGPathAddArcToPoint(ring, NULL, minX, minY, minX + r, minY, r);
++                    else
++                        CGPathAddLineToPoint(ring, NULL, minX, minY);
++                    CGPathCloseSubpath(ring);
++                }
++                CGContextBeginPath(context);
++                CGContextAddPath(context, ring);
++                CGContextEOFillPath(context);
++                CGPathRelease(ring);
+             }
++            else if (radius > 0) {
++                addRoundedRectPath(context, _bounds, radius, _maskedCorners);
++                CGContextFillPath(context);
++            }
+             else
+-                CGContextAddRect(context, _bounds);
+-            CGContextStrokePath(context);
++                CGContextFillRect(context, _bounds);
+             CGContextRestoreGState(context);
+         }
+     }
++    // END_CALAYER_BORDER_RING
+     // END_CALAYER_BORDER_DRAW
+ 
+     CGContextRestoreGState(context);

@@ -1303,6 +1303,10 @@ cocotron cocotron-appkit-menu-lifetime.patch
 # closeSpellDocumentWithTag: removes the tag's data; setAccessoryView: keeps the existing retain/store setter;
 # unlearnWord: removes from the learned set; the NSColorPanel accessory pair is accept/ignore + nil (no container).
 cocotron cocotron-spellchecker-panels.patch
+# cocotron-appkit-sheet-selection.patch: NSWindow answers sheetParent from the parent's sheet context and queue, and reports NSSelectingNext/NSSelectingPrevious around key view selection with nested and exception-safe restoration; checked by sheet-parent-probe.
+cocotron cocotron-appkit-sheet-selection.patch
+# cocotron-quartzcore-corner-radius.patch: CALayer draws rounded corners and borders with one alpha, stores other properties with Apple defaults, and copies via initWithLayer:; checked by layer-corner-probe.
+cocotron cocotron-quartzcore-corner-radius.patch
 # kqueue_stat_info follows the same weak interposition as kqueue_impl
 xnu xnu-emulation-kqueue-stat-weak.patch
 cocotron cocotron-spellchecker-panels-2.patch
@@ -1310,3 +1314,5 @@ cocotron cocotron-spellchecker-panels-2.patch
 libkqueue libkqueue-kqueue-stat-exact.patch
 # kqueue stat follows XNU's ABI branches and fstatat rules
 xnu xnu-emulation-kqueue-stat-xnu.patch
+# cocotron-layer-border-ring.patch: draw CALayer border as an even-odd ring between the outer cornerRadius contour and the inset contour; checked by layer-corner-probe.
+cocotron cocotron-layer-border-ring.patch
