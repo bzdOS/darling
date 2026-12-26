@@ -1,0 +1,60 @@
+diff --git a/AppKit/NSMutableAttributedString.m b/AppKit/NSMutableAttributedString.m
+index d6e0989..8fdbce0 100644
+--- a/AppKit/NSMutableAttributedString.m
++++ b/AppKit/NSMutableAttributedString.m
+@@ -95,6 +95,24 @@ static NSString *FTFallbackKey(NSFont *font, const unichar *chars, NSUInteger le
+     return key;
+ }
+ 
++static NSFont *FTFallbackNSFont(CTFontRef chosen)
++{
++    NSFont *candidate;
++    NSString *name;
++    CGFloat size;
++
++    if (chosen == NULL)
++        return nil;
++    if ([(id) chosen isKindOfClass: [NSFont class]])
++        return [(NSFont *) chosen retain];
++    name = (NSString *) CTFontCopyPostScriptName(chosen);
++    size = CTFontGetSize(chosen);
++    candidate = name != nil ? [NSFont fontWithName: name size: size > 0 ? size : 12.0f] : nil;
++    if (name != nil)
++        CFRelease(name);
++    return [candidate retain];
++}
++
+ static NSFont *FTFallbackForRun(NSString *string, NSRange runRange, NSFont *font)
+ {
+     unichar *chars = malloc(sizeof(unichar) * runRange.length);
+@@ -120,17 +138,20 @@ static NSFont *FTFallbackForRun(NSString *string, NSRange runRange, NSFont *font
+                                                        CFRangeMake(runRange.location, runRange.length),
+                                                        NULL);
+             if (chosen != NULL) {
+-                NSFont *candidate = (NSFont *) chosen;
+-
+-                if (FTFontsShareFace(font, candidate)) {
+-                    [sFallbackCache setObject: [NSNull null] forKey: key];
+-                } else if (FTFontCoversCharacters(candidate, chars, runRange.length)) {
+-                    if ([sFallbackCache count] >= 512)
+-                        [sFallbackCache removeAllObjects];
+-                    [sFallbackCache setObject: candidate forKey: key];
+-                    result = [[candidate retain] autorelease];
++                NSFont *candidate = FTFallbackNSFont(chosen);
++
++                CFRelease(chosen);
++                if (candidate != nil) {
++                    if (FTFontsShareFace(font, candidate)) {
++                        [sFallbackCache setObject: [NSNull null] forKey: key];
++                    } else if (FTFontCoversCharacters(candidate, chars, runRange.length)) {
++                        if ([sFallbackCache count] >= 512)
++                            [sFallbackCache removeAllObjects];
++                        [sFallbackCache setObject: candidate forKey: key];
++                        result = [[candidate retain] autorelease];
++                    }
++                    [candidate release];
+                 }
+-                [candidate release];
+             }
+         }
+     }

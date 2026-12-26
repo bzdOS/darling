@@ -1,0 +1,113 @@
+diff --git a/src/NSCoder.m b/src/NSCoder.m
+index 6525581..e8fa789 100644
+--- a/src/NSCoder.m
++++ b/src/NSCoder.m
+@@ -488,20 +488,33 @@ static inline const char *nextType(const char *type)
+ 
+ @implementation NSCoder (NSKeyedGeometryCoding)
+ 
++/* START_CODER_KEYED_GEOMETRY_MISSING_KEY */
++/* A missing key decodes as nil; NS*FromString would hand nil to NSScanner and
++   print a warning for every optional geometry key in a nib archive. */
+ - (CGRect)decodeRectForKey:(NSString *)key
+ {
+-    return NSRectToCGRect(NSRectFromString([self decodeObjectForKey:key]));
++    id value = [self decodeObjectForKey:key];
++    if (![value isKindOfClass:[NSString class]])
++        return CGRectMake(0, 0, 0, 0);
++    return NSRectToCGRect(NSRectFromString(value));
+ }
+ 
+ - (CGSize)decodeSizeForKey:(NSString *)key
+ {
+-    return NSSizeToCGSize(NSSizeFromString([self decodeObjectForKey:key]));
++    id value = [self decodeObjectForKey:key];
++    if (![value isKindOfClass:[NSString class]])
++        return CGSizeMake(0, 0);
++    return NSSizeToCGSize(NSSizeFromString(value));
+ }
+ 
+ - (CGPoint)decodePointForKey:(NSString *)key
+ {
+-    return NSPointToCGPoint(NSPointFromString([self decodeObjectForKey:key]));
++    id value = [self decodeObjectForKey:key];
++    if (![value isKindOfClass:[NSString class]])
++        return NSPointToCGPoint(NSMakePoint(0, 0));
++    return NSPointToCGPoint(NSPointFromString(value));
+ }
++/* END_CODER_KEYED_GEOMETRY_MISSING_KEY */
+ 
+ - (void)encodeRect:(CGRect)r forKey:(NSString *)key
+ {
+diff --git a/src/NSGeometry.m b/src/NSGeometry.m
+index c8e58b0..407d45d 100644
+--- a/src/NSGeometry.m
++++ b/src/NSGeometry.m
+@@ -503,11 +503,16 @@ NSString* NSStringFromSize(NSSize aSize)
+ 	//			@"{width = %g; height = %g}", aSize.width, aSize.height];
+ }
+ 
++/* START_GEOMETRY_FROM_NIL_STRING */
++/* A nil geometry string is zero geometry, not a nil argument to NSScanner. */
+ NSPoint NSPointFromString(NSString* string)
+ {
+ 	NSScanner	*scanner;
+ 	NSPoint		point;
+ 
++	if (string == nil)
++		return NSMakePoint(0, 0);
++
+ 	setupCache();
+ 	scanner = (*scannerImp)(NSScannerClass, scannerSel, string);
+ 	if ((*scanStringImp)(scanner, scanStringSel, @"{", NULL)
+@@ -544,6 +549,9 @@ NSSize NSSizeFromString(NSString* string)
+ 	NSScanner	*scanner;
+ 	NSSize		size;
+ 
++	if (string == nil)
++		return NSMakeSize(0, 0);
++
+ 	setupCache();
+ 	scanner = (*scannerImp)(NSScannerClass, scannerSel, string);
+ 	if ((*scanStringImp)(scanner, scanStringSel, @"{", NULL)
+@@ -579,6 +587,9 @@ NSRect NSRectFromString(NSString* string)
+ 	NSScanner	*scanner;
+ 	NSRect		rect;
+ 
++	if (string == nil)
++		return NSMakeRect(0, 0, 0, 0);
++
+ 	setupCache();
+ 	scanner = (*scannerImp)(NSScannerClass, scannerSel, string);
+ 	if ((*scanStringImp)(scanner, scanStringSel, @"{", NULL)
+@@ -630,4 +641,5 @@ NSRect NSRectFromString(NSString* string)
+ 	
+ 	return NSMakeRect(0, 0, 0, 0);
+ }
++/* END_GEOMETRY_FROM_NIL_STRING */
+ 
+diff --git a/src/NSRange.m b/src/NSRange.m
+index 75cd2b8..5acfb7d 100644
+--- a/src/NSRange.m
++++ b/src/NSRange.m
+@@ -23,8 +23,12 @@ NSRange NSUnionRange(NSRange range1, NSRange range2)
+     return NSMakeRange(loc, max - loc);
+ }
+ 
++/* START_RANGE_FROM_NIL_STRING */
++/* A nil string is an empty range, not a nil argument to NSScanner. */
+ NSRange NSRangeFromString(NSString *str)
+ {
++    if (str == nil)
++        return NSMakeRange(0, 0);
+     NSScanner *scanner = [NSScanner scannerWithString:str];
+     scanner.charactersToBeSkipped = [[NSCharacterSet decimalDigitCharacterSet] invertedSet];
+     long long loc = 0;
+@@ -33,6 +37,7 @@ NSRange NSRangeFromString(NSString *str)
+     [scanner scanLongLong:&len];
+     return NSMakeRange(MAX(loc, 0), MAX(len, 0));
+ }
++/* END_RANGE_FROM_NIL_STRING */
+ 
+ NSRange NSIntersectionRange(NSRange range1, NSRange range2)
+ {

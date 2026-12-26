@@ -1,0 +1,287 @@
+--- a/AppKit/NSApplication.m	2026-12-26 00:38:43.089409000 +0000
++++ b/AppKit/NSApplication.m	2026-12-26 00:38:48.738732000 +0000
+@@ -105,19 +105,38 @@
+ /* The window list holds pointers only. A window unregisters itself as the first
+  * action of its dealloc, and every walk uses an owning snapshot so callbacks can
+  * close and free any window without leaving a dangling pointer in the walk. */
++extern id objc_initWeakOrNil(id *location, id newObj);
++extern id objc_loadWeakRetained(id *location);
++extern void objc_destroyWeak(id *location);
++
+ static const CFArrayCallBacks NSApplicationWindowCallbacks = {
+     0, NULL, NULL, NULL, NULL
+ };
+ 
++/* START_NSAPPLICATION_WINDOW_SNAPSHOT_WEAK */
++/* A subclass -dealloc runs before NSWindow removes itself from the list, so a
++ * plain retain in the snapshot would keep a deallocating window alive. Probe the
++ * weak reference and skip a window whose deallocation has already started. */
+ static NSArray *NSApplicationWindowSnapshot(CFArrayRef windows)
+ {
+     CFIndex count = CFArrayGetCount(windows);
+     NSMutableArray *snapshot = [NSMutableArray arrayWithCapacity: count];
+ 
+-    for (CFIndex i = 0; i < count; i++)
+-        [snapshot addObject: (id)CFArrayGetValueAtIndex(windows, i)];
++    for (CFIndex i = 0; i < count; i++) {
++        id weakRef = nil;
++        id window;
++
++        objc_initWeakOrNil(&weakRef, (id)CFArrayGetValueAtIndex(windows, i));
++        window = objc_loadWeakRetained(&weakRef);
++        objc_destroyWeak(&weakRef);
++        if (window != nil) {
++            [snapshot addObject: window];
++            [window release];
++        }
++    }
+     return snapshot;
+ }
++/* END_NSAPPLICATION_WINDOW_SNAPSHOT_WEAK */
+ /* END_NSAPPLICATION_WINDOW_OWNERSHIP */
+ 
+ @implementation NSApplication
+--- a/AppKit/include/AppKit/NSView.h	2026-12-26 00:38:43.121654000 +0000
++++ b/AppKit/include/AppKit/NSView.h	2026-12-26 00:38:48.739007000 +0000
+@@ -140,6 +140,9 @@
+     NSLayoutPriority _verticalContentCompressionResistancePriority;
+ 
+     NSAppearance *_appearance;
++/* START_NSVIEW_CONCURRENT_DRAW */
++    BOOL _canDrawConcurrently;
++/* END_NSVIEW_CONCURRENT_DRAW */
+ }
+ 
+ @property(class, readonly) BOOL requiresConstraintBasedLayout;
+--- a/AppKit/NSView.m	2026-12-26 00:38:43.151816000 +0000
++++ b/AppKit/NSView.m	2026-12-26 00:38:48.742302000 +0000
+@@ -284,8 +284,8 @@
+         //[coder encodeObject: _backgroundFilters
+         //             forKey: @"NSViewBackgroundFilters"];
+         [coder encodeObject: _animations forKey: @"NSViewAnimations"];
+-        //[coder encodeBool: _canDrawConcurrently
+-        //           forKey: @"NSViewCanDrawConcurrently"];
++        [coder encodeBool: _canDrawConcurrently
++                   forKey: @"NSViewCanDrawConcurrently"];
+         [coder encodeBool: _wantsLayer forKey: @"NSViewIsLayerTreeHost"];
+         [coder encodeInteger: _layerContentsRedrawPolicy
+                       forKey: @"NSViewLayerContentsRedrawPolicy"];
+@@ -2833,9 +2833,9 @@
+            (_window != nil && ![self isHiddenOrHasHiddenAncestor]);
+ }
+ 
++/* START_NSVIEW_CONCURRENT_DRAW */
+ - (BOOL) canDrawConcurrently {
+-    NSUnimplementedMethod();
+-    return NO;
++    return _canDrawConcurrently;
+ }
+ 
+ - (void) viewWillDraw {
+@@ -2843,8 +2843,9 @@
+ }
+ 
+ - (void) setCanDrawConcurrently: (BOOL) canDraw {
+-    NSUnimplementedMethod();
++    _canDrawConcurrently = canDraw;
+ }
++/* END_NSVIEW_CONCURRENT_DRAW */
+ 
+ - (void) _lockFocusInContext: (NSGraphicsContext *) context {
+     NSGraphicsContext *windowContext = [_window graphicsContext];
+--- a/AppKit/NSImage.m	2026-12-26 00:38:43.180678000 +0000
++++ b/AppKit/NSImage.m	2026-12-26 00:38:48.742617000 +0000
+@@ -1178,6 +1178,7 @@
+     [self compositeToPoint: point operation: operation fraction: 1.0];
+ }
+ 
++/* START_NSIMAGE_COMPOSITE_FRACTION */
+ - (void) compositeToPoint: (NSPoint) point
+                 operation: (NSCompositingOperation) operation
+                  fraction: (CGFloat) fraction
+@@ -1185,8 +1186,9 @@
+     [self compositeToPoint: point
+                   fromRect: NSZeroRect
+                  operation: operation
+-                  fraction: 1.0];
++                  fraction: fraction];
+ }
++/* END_NSIMAGE_COMPOSITE_FRACTION */
+ 
+ - (void) dissolveToPoint: (NSPoint) point fraction: (CGFloat) fraction {
+     NSUnimplementedMethod();
+--- a/CoreGraphics/CGBitmapContext.m	2026-12-26 00:38:43.205076000 +0000
++++ b/CoreGraphics/CGBitmapContext.m	2026-12-26 00:38:48.742785000 +0000
+@@ -36,8 +36,13 @@
+                                            CGBitmapContextReleaseDataCallback releaseCallback,
+                                            void *releaseInfo)
+ {
+-    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
+-    return nil;
++/* START_BITMAP_CONTEXT_CREATE_WITH_DATA */
++    return O2BitmapContextCreateWithData(data, width, height, bitsPerComponent,
++                                         bytesPerRow, (O2ColorSpaceRef) space,
++                                         (O2BitmapInfo) bitmapInfo,
++                                         (O2BitmapContextReleaseDataCallback) releaseCallback,
++                                         releaseInfo);
++/* END_BITMAP_CONTEXT_CREATE_WITH_DATA */
+ }
+ 
+ void *CGBitmapContextGetData(CGContextRef self) {
+--- a/Onyx2D/O2BitmapContext.m	2026-12-26 00:38:43.227431000 +0000
++++ b/Onyx2D/O2BitmapContext.m	2026-12-26 00:38:48.742989000 +0000
+@@ -134,6 +134,7 @@
+          releaseCallback: (O2BitmapContextReleaseDataCallback) releaseCallback
+              releaseInfo: (void *) releaseInfo
+ {
++/* START_BITMAP_CONTEXT_RELEASE_CALLBACK */
+     O2Surface *surface =
+             [[[self surfaceClass] alloc] initWithBytes: bytes
+                                                  width: width
+@@ -141,7 +142,10 @@
+                                       bitsPerComponent: bitsPerComponent
+                                            bytesPerRow: bytesPerRow
+                                             colorSpace: colorSpace
+-                                            bitmapInfo: bitmapInfo];
++                                            bitmapInfo: bitmapInfo
++                                       releaseCallback: (O2SurfaceReleaseDataCallback) releaseCallback
++                                           releaseInfo: releaseInfo];
++/* END_BITMAP_CONTEXT_RELEASE_CALLBACK */
+ 
+     /* START_BITMAP_CONTEXT_NO_SURFACE */
+     /* a refused format gives no context at all, not one without pixels */
+--- a/Onyx2D/include/Onyx2D/O2Surface.h	2026-12-26 00:38:43.251943000 +0000
++++ b/Onyx2D/include/Onyx2D/O2Surface.h	2026-12-26 00:38:48.743154000 +0000
+@@ -58,6 +58,10 @@
+ 
+ @class O2Surface;
+ 
++/* START_SURFACE_RELEASE_CALLBACK_TYPEDEF */
++typedef void (*O2SurfaceReleaseDataCallback)(void *userInfo, void *data);
++/* END_SURFACE_RELEASE_CALLBACK_TYPEDEF */
++
+ typedef void (*O2SurfaceWriteSpan_argb8u)(O2Surface *self, int x, int y,
+                                           O2argb8u *span, int length);
+ typedef void (*O2SurfaceWriteSpan_argb32f)(O2Surface *self, int x, int y,
+@@ -70,15 +74,31 @@
+ 
+     BOOL m_ownsData;
+     pthread_mutex_t _lock;
++/* START_SURFACE_RELEASE_CALLBACK_IVARS */
++    O2SurfaceReleaseDataCallback _releaseCallback;
++    void *_releaseInfo;
++    void *_releaseData;
++/* END_SURFACE_RELEASE_CALLBACK_IVARS */
+ }
+ 
+ - initWithBytes: (void *) bytes
+-                   width: (size_t) width
+-                  height: (size_t) height
+-        bitsPerComponent: (size_t) bitsPerComponent
+-             bytesPerRow: (size_t) bytesPerRow
+-              colorSpace: (O2ColorSpaceRef) colorSpace
+-              bitmapInfo: (O2BitmapInfo) bitmapInfo;
++                    width: (size_t) width
++                   height: (size_t) height
++         bitsPerComponent: (size_t) bitsPerComponent
++              bytesPerRow: (size_t) bytesPerRow
++               colorSpace: (O2ColorSpaceRef) colorSpace
++               bitmapInfo: (O2BitmapInfo) bitmapInfo;
++/* START_SURFACE_RELEASE_CALLBACK_METHOD */
++- initWithBytes: (void *) bytes
++                    width: (size_t) width
++                   height: (size_t) height
++         bitsPerComponent: (size_t) bitsPerComponent
++              bytesPerRow: (size_t) bytesPerRow
++               colorSpace: (O2ColorSpaceRef) colorSpace
++               bitmapInfo: (O2BitmapInfo) bitmapInfo
++          releaseCallback: (O2SurfaceReleaseDataCallback) releaseCallback
++              releaseInfo: (void *) releaseInfo;
++/* END_SURFACE_RELEASE_CALLBACK_METHOD */
+ 
+ - (void *) pixelBytes;
+ 
+--- a/Onyx2D/O2Surface.m	2026-12-26 00:38:43.277519000 +0000
++++ b/Onyx2D/O2Surface.m	2026-12-26 00:38:48.743455000 +0000
+@@ -640,17 +640,44 @@
+ }
+ 
+ - initWithBytes: (void *) bytes
+-                   width: (size_t) width
+-                  height: (size_t) height
+-        bitsPerComponent: (size_t) bitsPerComponent
+-             bytesPerRow: (size_t) bytesPerRow
+-              colorSpace: (O2ColorSpaceRef) colorSpace
+-              bitmapInfo: (O2BitmapInfo) bitmapInfo
++                    width: (size_t) width
++                   height: (size_t) height
++         bitsPerComponent: (size_t) bitsPerComponent
++              bytesPerRow: (size_t) bytesPerRow
++               colorSpace: (O2ColorSpaceRef) colorSpace
++               bitmapInfo: (O2BitmapInfo) bitmapInfo
+ {
++    return [self initWithBytes: bytes
++                         width: width
++                        height: height
++              bitsPerComponent: bitsPerComponent
++                   bytesPerRow: bytesPerRow
++                    colorSpace: colorSpace
++                    bitmapInfo: bitmapInfo
++               releaseCallback: NULL
++                   releaseInfo: NULL];
++}
++
++/* START_SURFACE_RELEASE_CALLBACK_INIT */
++- initWithBytes: (void *) bytes
++                    width: (size_t) width
++                   height: (size_t) height
++         bitsPerComponent: (size_t) bitsPerComponent
++              bytesPerRow: (size_t) bytesPerRow
++               colorSpace: (O2ColorSpaceRef) colorSpace
++               bitmapInfo: (O2BitmapInfo) bitmapInfo
++          releaseCallback: (O2SurfaceReleaseDataCallback) releaseCallback
++              releaseInfo: (void *) releaseInfo
++{
+     O2DataProvider *provider;
+ 
+     /* first, because every way out of here goes through dealloc */
+     pthread_mutex_init(&_lock, NULL);
++/* START_SURFACE_RELEASE_CALLBACK_CLEAR */
++    _releaseCallback = NULL;
++    _releaseInfo = NULL;
++    _releaseData = NULL;
++/* END_SURFACE_RELEASE_CALLBACK_CLEAR */
+ 
+     /* START_SURFACE_REFUSE_FORMAT */
+     size_t bitsPerPixel = bitsPerPixelForParameters(bitsPerComponent,
+@@ -728,14 +755,30 @@
+     /* END_SURFACE_REFUSE_WRITER */
+ 
+     _clampExternalPixels = NO; // only set to yes if premultiplied
++    _releaseCallback = releaseCallback;
++    _releaseInfo = releaseInfo;
++    _releaseData = bytes;
+     return self;
+ }
++/* END_SURFACE_RELEASE_CALLBACK_INIT */
+ 
+ - (void) dealloc {
+     _pixelBytes =
+             NULL; // if we own it, it's in the provider, if not, no release
+     pthread_mutex_destroy(&_lock);
+ 
++/* START_SURFACE_RELEASE_CALLBACK_FIRE */
++    if (_releaseCallback != NULL) {
++        O2SurfaceReleaseDataCallback callback = _releaseCallback;
++        void *info = _releaseInfo;
++        void *data = _releaseData;
++
++        _releaseCallback = NULL;
++        _releaseInfo = NULL;
++        _releaseData = NULL;
++        callback(info, data);
++    }
++/* END_SURFACE_RELEASE_CALLBACK_FIRE */
+     [super dealloc];
+ }
+ 

@@ -1270,3 +1270,8 @@ cocotron cocotron-text-width.patch
 cocotron cocotron-quartzcore-layer-background-alpha.patch
 # layout-selected-color.patch: compute selectedColor only inside a non-empty selection
 cocotron layout-selected-color.patch
+# cocotron-appkit-small-rest.patch: store concurrent drawing, pass fraction through, release bitmap data, weak window snapshot
+cocotron cocotron-appkit-small-rest.patch
+# foundation-appkit-small-rest.patch: missing keyed geometry keys and nil geometry strings give zero geometry without passing nil to NSScanner
+foundation foundation-appkit-small-rest.patch
+cocotron cocotron-appkit-fallback-nsfont.patch

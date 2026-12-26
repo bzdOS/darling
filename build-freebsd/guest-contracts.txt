@@ -174,3 +174,4 @@ image-representation-probe 60
 window-memory-probe 60
 notification-center-probe 60
 text-width-probe 60
+appkit-small-rest-probe 60
