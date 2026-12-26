@@ -85,7 +85,9 @@ while IFS= read -r rel; do
     while case ${obj} in */*) : ;; *) false ;; esac; do obj=${obj%%/*}_${obj#*/}; done
     case "${rel}" in
         *.S)
-            clang -target x86_64-apple-macos10.12 -c "${CF}/${rel}" -o "${BUILD}/cf-build/${obj}.o"
+            # preprocessed assembly names its inputs too: the coverage check below reads a depfile per object
+            clang -target x86_64-apple-macos10.12 -MD -MF "${BUILD}/cf-build/${obj}.o.d" \
+                -c "${CF}/${rel}" -o "${BUILD}/cf-build/${obj}.o"
             cf_objs="${cf_objs} ${BUILD}/cf-build/${obj}.o"
             continue ;;
     esac
