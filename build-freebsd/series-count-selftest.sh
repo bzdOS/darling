@@ -5,6 +5,7 @@
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/series-count.sh"
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+. "$HERE/keep-one-sandbox.sh"; keepone_sandbox "$T"
 for f in fix3 fix31 fix32 fix33 fix34 fix35 fix36 fix37 fix38 fix39 fix310; do
 	printf 'GUEST-EXEC\nWRAPPER_RC=139\nWRAPPER_DURATION=5\n' > "$T/chrome-sr-$f.log"
 done

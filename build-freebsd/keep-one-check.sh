@@ -69,19 +69,31 @@ if [ $MODE = apply ] && [ -z "$KEEPONE_LOCKED" ]; then
 	case $_rc in 73|75) echo "KEEP-ONE apply skipped: $B/.darling-run.lock is held (a series is running)"; exit 3;; esac
 	exit $_rc
 fi
-# stale mldr RPC sockets: /tmp/darling-mldr-<pid>-<fd> (KEEPONE_SOCKETS names another directory), a socket, pid dead, nobody holds it (fstat on the path lists no process),
+# stale mldr RPC sockets: /tmp/darling-mldr-<pid>-<fd> (KEEPONE_SOCKETS names another directory), a socket, pid dead, nobody holds it,
 # older than 5 min (every condition re-checked per entry)
 SOCKETS="${KEEPONE_SOCKETS:-/tmp}"
+# START_STALE_SOCK
+# Contract: stale_sock answers 0 only for a socket whose named pid is dead, whose path is held by no live process and which
+# is older than 5 min. kill -0 gives EPERM for a live foreign-owned (root) pid, so EPERM and ps -p both mean "alive";
+# fstat on a socket path never lists the process holding it, so the holder is looked up in procstat -f -a; an
+# unreadable process table counts as held (never delete what cannot be inspected).
 stale_sock() { # $1 = path
 	[ -S "$1" ] || return 1
 	_b=${1##*/}; _x=${_b#darling-mldr-}; _pid=${_x%%-*}
 	case "$_pid" in ''|*[!0-9]*) return 1;; esac
-	kill -0 "$_pid" 2>/dev/null && return 1
+	_k0=$(kill -0 "$_pid" 2>&1)
+	case "$_k0" in *"Operation not permitted"*|*"EPERM"*) return 1;; esac
+	ps -p "$_pid" >/dev/null 2>&1 && return 1
 	[ -n "$(find "$1" -mmin +5 2>/dev/null)" ] || return 1
-	# held by a live process (a running darlingserver, a guest of another pid): not stale; fstat failing counts as held
-	_h=$(sudo -n fstat "$1" 2>/dev/null) || return 1
-	[ -z "$(printf '%s\n' "$_h" | sed 1d)" ]
+	# holders of a bound unix socket appear in procstat -f -a (root needs sudo -n), never in fstat on its path
+	if [ "$(id -u)" = 0 ]; then
+		_h=$(procstat -f -a 2>/dev/null) || return 1
+	else
+		_h=$(sudo -n procstat -f -a 2>/dev/null) || return 1
+	fi
+	! printf '%s\n' "$_h" | awk -v s="$1" 'NR>1 && $NF == s { found = 1 } END { exit !found }'
 }
+# END_STALE_SOCK
 if [ $CLEAN = 1 ]; then
 	rm_n=0; live=0
 	for _f in "$SOCKETS"/darling-mldr-[0-9]*-[0-9]*; do

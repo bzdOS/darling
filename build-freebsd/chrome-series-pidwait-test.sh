@@ -9,6 +9,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/pidwait-test.XXXXXX") || exit 1
 # whatever a failing case leaves running has the directory of this test in its command line
 trap 'for p in $(pgrep -f "$T/src/"); do kill -9 "$p" 2>/dev/null; done; rm -rf "$T"' EXIT
 H=$(cd "$(dirname "$0")" && pwd)
+. "$H/keep-one-sandbox.sh"; keepone_sandbox "$T"
 if [ "$CHROME_SERIES_PIDWAIT_NEGCTL" = 1 ]; then
 	sed 's/^\([[:space:]]*\)while kill -0 .*; do$/\1while true; do/' "$S" > "$T/chrome-series.sh"
 	cmp -s "$S" "$T/chrome-series.sh" && { echo "CHROME-SERIES-PIDWAIT-TEST negctl fail (sed changed nothing)"; exit 1; }
@@ -85,6 +86,8 @@ series() { # name pidwait-max stall gate-max, the body of the batch from stdin
 	BD=$T/bd-$1; mkdir -p "$BD/dserver/mldr-real"; : >"$BD/dserver/mldr-real/mldr"; : >"$BD/dserver/darlingserver"
 	env -i PATH="$T/bin:$PATH" HOME="$T" TMPDIR="$T" CASES="$T" DARLING_LOCK_HELD=1 DARLING_SRC_DIR="$T/src" \
 		DARLING_BUILD_DIR="$BD" DARLING_OVERLAY="$T/app" CHROME_APP="$T/app" SERIES_SUMMARY_DIR="$T/sum" \
+		KEEPONE_SOCKETS="$KEEPONE_SOCKETS" KEEPONE_STRAY_BUILD="$KEEPONE_STRAY_BUILD" \
+		KEEPONE_SCRATCH_TMP="$KEEPONE_SCRATCH_TMP" KEEPONE_LIVE_PROCS="$KEEPONE_LIVE_PROCS" \
 		SERIES_DISK_MAX=101 SERIES_PIDWAIT_MAX="$2" SERIES_GATE_STALL="$3" SERIES_GATE_MAX="$4" SERIES_GATE_CPU=2 \
 		SERIES_GATE_SAMPLE=1 SERIES_STOP_WAIT=10 ${SERIES_EXTRA_ENV:-} sh "$S" "$1" 1 5 </dev/null >"$T/$1.out" 2>&1
 	echo $? >"$T/$1.rc"
