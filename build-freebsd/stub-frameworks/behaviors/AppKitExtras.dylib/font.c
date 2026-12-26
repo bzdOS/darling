@@ -170,8 +170,9 @@ static GlyphPoint i_glyph_position(id s, SEL c, unsigned long current, unsigned 
     GlyphPoint at = { 0, 0 };
     (void)c; (void)current;
     if (nominal) *nominal = 1;
-    /* nothing to step over after NSNullGlyph (0) or NSControlGlyph (0xFFFFFF) */
-    if (previous && previous != 0xFFFFFF && advances) {
+    /* glyph 0 is the face's .notdef and keeps its own width; NSControlGlyph is
+     * filtered in NSFont before narrowing, so previous is a real CGGlyph here */
+    if (advances) {
         advances(inner(s), 0, &glyph, &advance, 1);
         at.x = advance.width;
     }

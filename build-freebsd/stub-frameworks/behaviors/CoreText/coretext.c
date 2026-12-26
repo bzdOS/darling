@@ -741,6 +741,28 @@ static CFTypeRef as_nsfont(CFTypeRef font)
     iv = class_getInstanceVariable(nf, "_ctFont");
     if (!iv || !(o = class_createInstance(nf, 0))) return font;
     *(CFTypeRef *)((char *)o + ivar_getOffset(iv)) = font;
+    /* Drawing installs the run font through -[NSFont setInContext:] -> CGContextSetFont, which reads the
+     * cocotron _cgFont and _pointSize ivars. This wrapper is metrics-only: it carries _ctFont and leaves
+     * those ivars zero, so a system or CoreText fallback face reached the bitmap gstate with an FT face
+     * NULL and zero size, and the FT blitter returned before painting. Give the instance the face and
+     * size its CTFont dictionary already holds. The retained face balances -[NSFont dealloc]'s
+     * CGFontRelease; the dictionary keeps its own reference to the same face. */
+    {
+        CGFontRef drawFace;
+        void *cgIv, *psIv;
+        double drawSize;
+
+        drawFace = face_of(font);
+        cgIv = class_getInstanceVariable(nf, "_cgFont");
+        if (cgIv && drawFace)
+            *(CFTypeRef *)((char *)o + ivar_getOffset(cgIv)) = CFRetain(drawFace);
+        psIv = class_getInstanceVariable(nf, "_pointSize");
+        if (psIv) {
+            drawSize = font_size(font);
+            if (drawSize > 0)
+                *(double *)((char *)o + ivar_getOffset(psIv)) = drawSize;
+        }
+    }
     return o;
 }
 /* END_CT_AS_NSFONT */
