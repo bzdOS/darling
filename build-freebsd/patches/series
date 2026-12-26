@@ -1339,5 +1339,6 @@ corefoundation corefoundation-invocation-stret.patch
 # (noteFileSystemChanged:, runningApplications, setIcon:forFile:options:, activateFileViewerSelectingURLs:,
 # cancelUserAttentionRequest:, hideOtherApplications:, unhideAllApplications:, replyToOpenOrPrint:).
 cocotron cocotron-appkit-nsapp-workspace.patch
+cocotron cocotron-appkit-window-dealloc-freed.patch
 # cocotron-layer-border-ring.patch: draw CALayer border as an even-odd ring between the outer cornerRadius contour and the inset contour; checked by layer-corner-probe.
 cocotron cocotron-layer-border-ring.patch

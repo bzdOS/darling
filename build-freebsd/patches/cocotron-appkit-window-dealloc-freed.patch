@@ -1,0 +1,56 @@
+diff --git a/AppKit/NSApplication.m b/AppKit/NSApplication.m
+index d06c48b..b9bc050 100644
+--- a/AppKit/NSApplication.m
++++ b/AppKit/NSApplication.m
+@@ -130,6 +130,21 @@ static NSWindow *NSApplicationCopyWindow(CFArrayRef windows, CFIndex index)
+     return window;
+ }
+ 
++/* Takes one strong reference to the window with the given number, or nil. */
++static NSWindow *NSApplicationCopyWindowWithNumber(CFArrayRef windows, NSInteger number)
++{
++    for (CFIndex i = 0; i < CFArrayGetCount(windows); i++) {
++        NSWindow *window = NSApplicationCopyWindow(windows, i);
++
++        if (window == nil)
++            continue;
++        if ([window windowNumber] == number)
++            return window;
++        [window release];
++    }
++    return nil;
++}
++
+ static NSArray *NSApplicationWindowSnapshot(CFArrayRef windows)
+ {
+     CFIndex count = CFArrayGetCount(windows);
+@@ -269,15 +284,8 @@ static NSArray *NSApplicationWindowSnapshot(CFArrayRef windows)
+ }
+ 
+ - (NSWindow *) windowWithWindowNumber: (NSInteger) number {
+-    for (CFIndex i = 0; i < CFArrayGetCount(_windows); i++) {
+-        NSWindow *window = NSApplicationCopyWindow(_windows, i);
+-        BOOL found = window != nil && [window windowNumber] == number;
+-
+-        [window release];
+-        if (found)
+-            return window;
+-    }
+-    return nil;
++    /* the caller gets the window kept alive until its pool drains, as before */
++    return [NSApplicationCopyWindowWithNumber(_windows, number) autorelease];
+ }
+ /* END_NSAPPLICATION_WINDOW_LOOKUP */
+ 
+@@ -776,8 +784,9 @@ static NSArray *NSApplicationWindowSnapshot(CFArrayRef windows)
+                 return;
+     }
+ 
+-    // the event may close the window and drop its last reference
+-    NSWindow *window = [[event window] retain];
++    // the event may close the window and drop its last reference; hold it only
++    // for this call, looking it up without leaving a snapshot in the caller's pool
++    NSWindow *window = NSApplicationCopyWindowWithNumber(_windows, [event windowNumber]);
+ 
+     @try {
+         [window sendEvent: event];
