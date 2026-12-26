@@ -1,0 +1,139 @@
+--- a/NSInvocationABI.c
++++ b/NSInvocationABI.c
+@@ -448,11 +448,14 @@
+     }
+ }
+ 
+-/* START_ABI_LAYOUT
++/* START_ABI_STACK_LAYOUT
+  * Contract: types[0] is the return type, types[1..count] are the argument
+- * types; place every argument in the frame and report the final frameLength. */
+-int NSInvocationABIStackLayoutArgs(const char *const *types, size_t count,
+-                                   NSInvABILayout *out, char *err, size_t errlen)
++ * types; place every argument on the stack and report the final frameLength.
++ * stret=1 is the entry flag of objc_msgSend_stret: slot 0 holds the result
++ * buffer and self and _cmd sit one slot later. */
++int NSInvocationABIStackLayoutArgsWithStret(const char *const *types, size_t count,
++                                            int stret, NSInvABILayout *out,
++                                            char *err, size_t errlen)
+ {
+     memset(out, 0, sizeof(*out));
+     if (count > NSINV_ABI_MAX_ARGS)
+@@ -466,7 +469,8 @@
+     size_t retAlign = out->ret.alignment < sizeof(int) ? sizeof(int) : out->ret.alignment;
+     size_t retFrameSize = abi_align(out->ret.size, retAlign);
+     const char *retType = abi_skip_qualifiers(types[0]);
+-    out->stret = (*retType == '{' && retFrameSize > sizeof(int)) ? 1 : 0;
++    out->stret = ((stret != 0) || (*retType == '{' && retFrameSize > sizeof(int))) ? 1 : 0;
++    out->ret.stret = out->stret;
+     size_t frameLength = out->stret ? sizeof(void *) : 0;
+     for (size_t i = 0; i < count; i++)
+     {
+@@ -492,12 +496,26 @@
+     out->varargsSSE = 0;
+     return 0;
+ }
++/* END_ABI_STACK_LAYOUT */
+ 
+-int NSInvocationABILayoutArgs(const char *const *types, size_t count,
+-                              NSInvABILayout *out, char *err, size_t errlen)
++int NSInvocationABIStackLayoutArgs(const char *const *types, size_t count,
++                                   NSInvABILayout *out, char *err, size_t errlen)
+ {
++    return NSInvocationABIStackLayoutArgsWithStret(types, count, 0, out, err, errlen);
++}
++
++/* START_ABI_LAYOUT
++ * Contract: types[0] is the return type, types[1..count] are the argument
++ * types; place every argument in the frame and report the final frameLength.
++ * stret=1 is the entry flag of objc_msgSend_stret: RDI holds the result buffer
++ * even when the return type classifies for register return, so gp starts at 1
++ * and the result is written in contiguous memory form. */
++int NSInvocationABILayoutArgsWithStret(const char *const *types, size_t count,
++                                       int stret, NSInvABILayout *out,
++                                       char *err, size_t errlen)
++{
+ #if !defined(__x86_64__) || defined(NSINV_ABI_FORCE_STACK_LAYOUT)
+-    return NSInvocationABIStackLayoutArgs(types, count, out, err, errlen);
++    return NSInvocationABIStackLayoutArgsWithStret(types, count, stret, out, err, errlen);
+ #else
+     memset(out, 0, sizeof(*out));
+     if (count > NSINV_ABI_MAX_ARGS)
+@@ -508,7 +526,8 @@
+     }
+     if (NSInvocationABIClassify(types[0], &out->ret, err, errlen) != 0)
+         return -1;
+-    out->stret = (out->ret.classes[0] == NSINV_MEMORY);
++    out->stret = ((stret != 0) || (out->ret.classes[0] == NSINV_MEMORY)) ? 1 : 0;
++    out->ret.stret = out->stret;
+     AbiAlloc a = { 0, 0, NSINV_ABI_FRAME_BASE };
+     if (out->stret)
+         a.gp = 1;
+@@ -529,6 +548,12 @@
+ }
+ /* END_ABI_LAYOUT */
+ 
++int NSInvocationABILayoutArgs(const char *const *types, size_t count,
++                              NSInvABILayout *out, char *err, size_t errlen)
++{
++    return NSInvocationABILayoutArgsWithStret(types, count, 0, out, err, errlen);
++}
++
+ void NSInvocationABICopyFromFrame(const NSInvABIType *info, void *value, const void *frame)
+ {
+     if (info->size)
+--- a/NSInvocationABI.h
++++ b/NSInvocationABI.h
+@@ -62,8 +62,14 @@
+ int NSInvocationABIClassify(const char *type, NSInvABIType *out, char *err, size_t errlen);
+ int NSInvocationABILayoutArgs(const char *const *types, size_t count,
+                               NSInvABILayout *out, char *err, size_t errlen);
++int NSInvocationABILayoutArgsWithStret(const char *const *types, size_t count,
++                                       int stret, NSInvABILayout *out,
++                                       char *err, size_t errlen);
+ int NSInvocationABIStackLayoutArgs(const char *const *types, size_t count,
+                                    NSInvABILayout *out, char *err, size_t errlen);
++int NSInvocationABIStackLayoutArgsWithStret(const char *const *types, size_t count,
++                                            int stret, NSInvABILayout *out,
++                                            char *err, size_t errlen);
+ void NSInvocationABICopyFromFrame(const NSInvABIType *info, void *value, const void *frame);
+ void NSInvocationABICopyToFrame(const NSInvABIType *info, void *frame, const void *value);
+ void NSInvocationABIPackReturn(const char *type, const void *block, void *retdata);
+--- a/NSForwarding.m
++++ b/NSForwarding.m
+@@ -50,6 +50,17 @@
+     uintptr_t stackArgs[];
+ };
+ 
++/* START_STRET_RETURN_DECISION
++ * Contract: returnStorage is the caller's contiguous result buffer when the
++ * message arrived through objc_msgSend_stret (entry stret=1), whatever the
++ * return type's register classes say; unpack from the register block only on
++ * the non-stret path, whose caller reserves a 64-byte return area. */
++static int NSForwardingUsesStret(int stret, const NSInvABILayout *abiLayout)
++{
++    return stret || abiLayout->stret;
++}
++/* END_STRET_RETURN_DECISION */
++
+ /* START_STRET_FORWARDING
+  * stret=1 when the message arrived through objc_msgSend_stret: arg slot 0 holds the
+  * result buffer, so self and _cmd sit one slot later and returnStorage is that buffer. */
+@@ -123,7 +134,7 @@
+     NSInvABILayout abiLayout;
+     char abiErr[160];
+     if (abiCount > NSINV_ABI_MAX_ARGS ||
+-        NSInvocationABILayoutArgs(abiTypes, abiCount, &abiLayout, abiErr, sizeof(abiErr)) != 0)
++        NSInvocationABILayoutArgsWithStret(abiTypes, abiCount, stret, &abiLayout, abiErr, sizeof(abiErr)) != 0)
+     {
+         [NSException raise:NSInvalidArgumentException
+                     format:@"unsupported Objective-C type %s in -[%s %s]",
+@@ -160,7 +171,7 @@
+ 
+     [target forwardInvocation:inv];
+ #if defined(__x86_64__) && !defined(NSINV_ABI_FORCE_STACK_LAYOUT)
+-    if (abiLayout.stret)
++    if (NSForwardingUsesStret(stret, &abiLayout))
+     {
+         [inv getReturnValue:returnStorage];
+     }

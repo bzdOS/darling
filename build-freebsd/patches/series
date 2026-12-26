@@ -1331,5 +1331,9 @@ libkqueue libkqueue-kqueue-stat-exact.patch
 # kqueue stat follows XNU's ABI branches and fstatat rules
 xnu xnu-emulation-kqueue-stat-xnu.patch
 cocotron cg-gradients.patch
+# corefoundation-invocation-stret.patch: honor the objc_msgSend_stret entry flag in forwarding so a small
+# struct return is written into the caller's contiguous result buffer instead of the 64-byte register
+# unpack block, and reserve RDI for the result buffer when placing forwarded arguments.
+corefoundation corefoundation-invocation-stret.patch
 # cocotron-layer-border-ring.patch: draw CALayer border as an even-odd ring between the outer cornerRadius contour and the inset contour; checked by layer-corner-probe.
 cocotron cocotron-layer-border-ring.patch
