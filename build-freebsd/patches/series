@@ -1278,7 +1278,9 @@ foundation foundation-appkit-small-rest.patch
 corefoundation corefoundation-forwarding.patch
 # abi-classification.patch: one System V AMD64 classifier, stret RDI reservation and deferred refusal
 corefoundation abi-classification.patch
+# cocotron-appkit-child-windows-backend.patch: child windows as subsurfaces and parented toplevels, input and lifecycle
+cocotron cocotron-appkit-child-windows-backend.patch
 cocotron cocotron-appkit-fallback-nsfont.patch
 cocotron cocotron-appkit-window-lookup-lifetime.patch
-# a lookup before the first kqueue returns no queue
-libkqueue libkqueue-kqueue-lookup-null.patch
+# cocotron-appkit-child-window-red.patch: flush child input region and subsurface parent commits before a press
+cocotron cocotron-appkit-child-window-red.patch

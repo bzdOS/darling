@@ -1,0 +1,697 @@
+diff --git a/AppKit/Wayland.backend/WaylandDisplay.m b/AppKit/Wayland.backend/WaylandDisplay.m
+index 0e31256..d55dbbd 100644
+--- a/AppKit/Wayland.backend/WaylandDisplay.m
++++ b/AppKit/Wayland.backend/WaylandDisplay.m
+@@ -44,6 +44,11 @@
+ #import <Foundation/NSException.h>
+ #import <Foundation/NSRunLoop.h>
+ #import <Foundation/NSValue.h>
++#import <objc/runtime.h>
++
++/* START_WAYLAND_SUBCOMPOSITOR_KEY */
++static char _waylandSubcompositorKey;
++/* END_WAYLAND_SUBCOMPOSITOR_KEY */
+ 
+ #import <dlfcn.h>
+ #import <errno.h>
+@@ -103,6 +108,14 @@ static void _wayland_registry_global(void *data, struct wl_registry *registry,
+     if (strcmp(interface, wl_compositor_interface.name) == 0) {
+         self->_compositor = (struct wl_compositor *) wl_registry_bind(
+                 registry, name, &wl_compositor_interface, 4);
++    /* START_WAYLAND_SUBCOMPOSITOR_BIND */
++    } else if (strcmp(interface, wl_subcompositor_interface.name) == 0 &&
++               [self subcompositor] == NULL) {
++        struct wl_subcompositor *sub = (struct wl_subcompositor *) wl_registry_bind(
++                registry, name, &wl_subcompositor_interface, 1);
++        objc_setAssociatedObject(self, &_waylandSubcompositorKey,
++                                 [NSValue valueWithPointer: sub], OBJC_ASSOCIATION_RETAIN);
++    /* END_WAYLAND_SUBCOMPOSITOR_BIND */
+     } else if (strcmp(interface, wl_shm_interface.name) == 0) {
+         self->_shm = (struct wl_shm *) wl_registry_bind(
+                 registry, name, &wl_shm_interface, 1);
+@@ -808,6 +821,13 @@ static void _wayland_before_waiting(CFRunLoopObserverRef observer,
+         xdg_wm_base_destroy(_wmBase);
+     if (_shm != NULL)
+         wl_shm_destroy(_shm);
++    /* START_WAYLAND_SUBCOMPOSITOR_DESTROY */
++    struct wl_subcompositor *sub = [self subcompositor];
++    if (sub != NULL) {
++        wl_subcompositor_destroy(sub);
++        objc_setAssociatedObject(self, &_waylandSubcompositorKey, nil, OBJC_ASSOCIATION_RETAIN);
++    }
++    /* END_WAYLAND_SUBCOMPOSITOR_DESTROY */
+     if (_compositor != NULL)
+         wl_compositor_destroy(_compositor);
+     if (_registry != NULL)
+@@ -879,6 +899,14 @@ static void _wayland_before_waiting(CFRunLoopObserverRef observer,
+     return _compositor;
+ }
+ 
++/* START_WAYLAND_SUBCOMPOSITOR_ACCESSOR */
++/* An instance property without changing WaylandDisplay.h, which other headers include through more than
++ * one root: each display owns its own bound wl_subcompositor. */
++- (struct wl_subcompositor *) subcompositor {
++    return (struct wl_subcompositor *) [(NSValue *) objc_getAssociatedObject(self, &_waylandSubcompositorKey) pointerValue];
++}
++/* END_WAYLAND_SUBCOMPOSITOR_ACCESSOR */
++
+ - (struct wl_shm *) shm {
+     return _shm;
+ }
+@@ -1352,7 +1380,11 @@ static void _wayland_before_waiting(CFRunLoopObserverRef observer,
+  * only record both states; the event loop reads them here. */
+ - (WaylandWindow *) _compositorActiveWindow {
+     if (_keyboard != NULL) {
+-        return _keyboardFocusSurface != NULL ? [self windowForSurface: _keyboardFocusSurface] : nil;
++        /* START_WAYLAND_CHILD_ACTIVATION */
++        /* A child surface is never an activation target of its own: the toplevel it belongs to is. */
++        return _keyboardFocusSurface != NULL
++               ? [[self windowForSurface: _keyboardFocusSurface] activationWindow] : nil;
++        /* END_WAYLAND_CHILD_ACTIVATION */
+     }
+     WaylandWindow *activated = nil;
+     for (WaylandWindow *window in [_windowsBySurface allValues]) {
+diff --git a/AppKit/Wayland.backend/WaylandInput.m b/AppKit/Wayland.backend/WaylandInput.m
+index 2b02922..3e6ece5 100644
+--- a/AppKit/Wayland.backend/WaylandInput.m
++++ b/AppKit/Wayland.backend/WaylandInput.m
+@@ -13,6 +13,7 @@
+ #import "WaylandDisplay.h"
+ #import "WaylandWindow.h"
+ 
++#import <AppKit/NSApplication.h>
+ #import <AppKit/NSDisplay.h>
+ #import <AppKit/NSWindow.h>
+ #import <AppKit/X11.backend/X11KeySymToUCS.h>
+@@ -405,9 +406,26 @@ static void _wayland_key_repeat_fired(CFRunLoopTimerRef timer, void *info) {
+     }
+ }
+ 
++/* START_WAYLAND_CHILD_KEY */
++/* The compositor sends keys to the toplevel holding focus, not to a child surface: a key belongs to
++ * [NSApp keyWindow] when that window shares the target's activation surface, otherwise to the target. */
++- (NSWindow *) _keyWindowForTarget: (WaylandWindow *) target {
++    NSWindow *key = [NSApp keyWindow];
++    if (key != nil) {
++        CGWindow *keyPlatform = [key platformWindow];
++        if ([keyPlatform isKindOfClass: [WaylandWindow class]] &&
++            [[(WaylandWindow *) keyPlatform activationWindow] isEqual: [target activationWindow]])
++            return key;
++    }
++    return [target isOrderedOut] ? nil : [target delegate];
++}
++/* END_WAYLAND_CHILD_KEY */
++
+ - (void) _postFlagsChanged: (unsigned short) keyCode toWindow: (WaylandWindow *) target {
+     // like a key: the application hears of it, a hidden window does not
+-    NSWindow *window = [target isOrderedOut] ? nil : [target delegate];
++    /* START_WAYLAND_CHILD_KEY_ROUTE */
++    NSWindow *window = [self _keyWindowForTarget: target];
++    /* END_WAYLAND_CHILD_KEY_ROUTE */
+     NSEvent *event = [NSEvent keyEventWithType: NSFlagsChanged
+                                        location: ([target isEqual: _lastMotionTarget]) ? _lastMotionPos : NSZeroPoint
+                                   modifierFlags: [self currentModifierFlags]
+@@ -457,7 +475,9 @@ static void _wayland_key_repeat_fired(CFRunLoopTimerRef timer, void *info) {
+         isARepeat: (BOOL) isARepeat {
+     // a compositor may go on sending keys to a surface that was unmapped: they are for the application, as on macOS
+     // when no window is on screen, so its menus answer them and no hidden window is typed into
+-    NSWindow *window = [target isOrderedOut] ? nil : [target delegate]; // CGWindow.h:71
++    /* START_WAYLAND_CHILD_KEY_ROUTE */
++    NSWindow *window = [self _keyWindowForTarget: target]; // CGWindow.h:71
++    /* END_WAYLAND_CHILD_KEY_ROUTE */
+ 
+     // xkbcommon keycodes are evdev + 8 (see WaylandKeyCodes.h header
+     // comment and xkbcommon.h:150-161 for the citation). Every
+diff --git a/AppKit/Wayland.backend/WaylandWindow.h b/AppKit/Wayland.backend/WaylandWindow.h
+index c03679d..201e28e 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.h
++++ b/AppKit/Wayland.backend/WaylandWindow.h
+@@ -34,9 +34,11 @@
+  */
+ 
+ #import <CoreGraphics/CGWindow.h>
++#import <AppKit/NSWindow.h>
+ #import <Onyx2D/O2Geometry.h>
+ 
+ #include <wayland-client.h>
+ #include <xdg-shell-client-protocol.h>
+ 
++#import "WaylandDisplay.h"
+ @class WaylandDisplay, NSWindow, O2Context, O2Surface;
+@@ -152,12 +154,24 @@ typedef struct {
+     // END_WAYLAND_FRAME_STATE
+ 
+     NSPoint _lastMotionPos; // where the pointer last was, in window coordinates
++
++    /* START_WAYLAND_CHILD_WINDOW_IVARS */
++    struct wl_subsurface *_subsurface;             // non-NULL for a titleless child
++    struct wl_surface *_subsurfaceParentSurface;   // parent surface this subsurface was created for
++    WaylandWindow *_parentPlatformWindow;          // not retained; the parent's platform window
++    NSInteger _childOrdering;                      // NSWindowAbove / NSWindowBelow
++    BOOL _ignoresMouseEvents;                      // from the delegate; empty input region
++    BOOL _subsurfaceNeedsParentCommit;             // first frame after creating the subsurface
++    /* END_WAYLAND_CHILD_WINDOW_IVARS */
+ }
+ 
+ - (instancetype) initWithDelegate: (NSWindow *) delegate;
+ 
+ - (O2Rect) frame;
+ - (struct wl_surface *) surface;
++/* START_WAYLAND_CHILD_FRAME_METHOD */
++- (O2Rect) frameInSurfaceCoordinates;
++/* END_WAYLAND_CHILD_FRAME_METHOD */
+ - (NSPoint) transformPoint: (NSPoint) pos;
+ - (O2Rect) transformFrame: (O2Rect) frame;
+ 
+@@ -208,3 +222,26 @@ typedef struct {
+ /* END_WAYLAND_INTERACTIVE_METHODS */
+ 
+ @end
++
++/* START_WAYLAND_CHILD_WINDOW_CATEGORIES */
++/* Spoken from NSWindow.m, which does not include a backend header. */
++@interface CGWindow (WaylandChildWindowSupport)
++- (void) setParentPlatformWindow: (CGWindow *) parent;
++- (void) setChildOrdering: (NSInteger) ordering;
++- (void) setIgnoresMouseEvents: (BOOL) ignoresMouseEvents;
++@end
++
++@interface NSWindow (WaylandChildWindowSupport)
++- (NSInteger) waylandChildOrdering;
++@end
++
++@interface WaylandDisplay (WaylandChildWindowSupport)
++- (struct wl_subcompositor *) subcompositor;
++@end
++
++@interface WaylandWindow (WaylandChildWindowSupport)
++- (BOOL) isChildWindow;
++- (struct xdg_toplevel *) xdgToplevel;
++- (WaylandWindow *) activationWindow;
++@end
++/* END_WAYLAND_CHILD_WINDOW_CATEGORIES */
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index 4cb1d65..2179565 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -125,6 +125,18 @@ int _wayland_window_create_shm_fd(size_t size) {
+ - (void) _scheduleFrameStep;
+ - (void) _armFrameTimer: (NSTimeInterval) delay;
+ - (void) _forgetFrame;
++/* START_WAYLAND_CHILD_WINDOW_HELPERS */
++- (BOOL) _wantsSubsurface;
++- (void) _teardownSurface;
++- (void) _createSurfaceRole;
++- (void) _syncSurfaceRole;
++- (void) _syncDescendantRoles;
++- (void) _syncToplevelParent;
++- (void) _updateSubsurfacePlacement;
++- (void) _applySubsurfaceOrder;
++- (void) _commitParentSurface;
++- (void) _applyInputRegion;
++/* END_WAYLAND_CHILD_WINDOW_HELPERS */
+ @end
+ 
+ /* START_WAYLAND_BUFFER_RELEASE */
+@@ -315,33 +327,33 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+     if (isPanel && (_styleMask & NSDocModalWindowMask))
+         _styleMask = NSBorderlessWindowMask;
+ 
+-    struct wl_compositor *compositor = [_waylandDisplay compositor];
+-    struct xdg_wm_base *wmBase = [_waylandDisplay wmBase];
+-
+-    _surface = wl_compositor_create_surface(compositor);
++    /* START_WAYLAND_CHILD_INIT */
++    /* The parent is already attached in NSWindow before this platform window is created: a child added
++     * before its own first show must get its role here, not wait for a setParentPlatformWindow: message. */
++    _ignoresMouseEvents = [delegate ignoresMouseEvents];
++    _childOrdering = [delegate waylandChildOrdering];
++    _parentPlatformWindow = (WaylandWindow *) [[delegate parentWindow] platformWindow];
++    [self _createSurfaceRole];
+     if (_surface == NULL) {
+-        NSLog(@"WaylandWindow: wl_compositor_create_surface failed");
+         [self release];
+         return nil;
+     }
+-
+-    _xdgSurface = xdg_wm_base_get_xdg_surface(wmBase, _surface);
+-    xdg_surface_add_listener(_xdgSurface, &_wayland_xdg_surface_listener, self);
+-
+-    _xdgToplevel = xdg_surface_get_toplevel(_xdgSurface);
+-    xdg_toplevel_add_listener(_xdgToplevel, &_wayland_xdg_toplevel_listener, self);
+-    /* START_WAYLAND_DECORATION_CREATE */
+-    /* Before the first commit: xdg-decoration rejects a buffer attached earlier. */
+-    _decoration = [[WaylandDecoration alloc] initWithManager: [_waylandDisplay decorationManager]
+-                                                    toplevel: _xdgToplevel
+-                                                   styleMask: _styleMask];
+-    /* END_WAYLAND_DECORATION_CREATE */
+-
+-    [_waylandDisplay setWindow: self forSurface: _surface];
++    /* END_WAYLAND_CHILD_INIT */
+ 
+     /* START_WAYLAND_SURFACE_STATE */
+     _title = [[delegate title] copy];
+ 
++    if (_subsurface != NULL) {
++        /* START_WAYLAND_CHILD_FIRST_FRAME */
++        /* A subsurface has no xdg_surface.configure: its first frame needs none and its position and
++         * order are applied by a commit of the parent surface. */
++        [self _commitParentSurface];
++        [self _syncDescendantRoles];
++        [_waylandDisplay wakeEventLoop];
++        return self;
++        /* END_WAYLAND_CHILD_FIRST_FRAME */
++    }
++
+     /* The initial commit, then block until its configure arrives. */
+     [self _requestConfigure];
+ 
+@@ -364,9 +376,270 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+     return self;
+ }
+ 
++/* START_WAYLAND_CHILD_WINDOW_HELPERS */
++/* A titleless child is a wl_subsurface of its parent's surface; a child with a title stays an
++ * xdg_toplevel ordered under its parent through xdg_toplevel.set_parent. */
++- (BOOL) _wantsSubsurface {
++    return _parentPlatformWindow != nil && !(_styleMask & NSWindowStyleMaskTitled) &&
++           [_waylandDisplay subcompositor] != NULL && [_parentPlatformWindow surface] != NULL;
++}
++
++- (BOOL) isChildWindow {
++    return _parentPlatformWindow != nil;
++}
++
++- (struct xdg_toplevel *) xdgToplevel {
++    return _xdgToplevel;
++}
++
++- (WaylandWindow *) activationWindow {
++    WaylandWindow *window = self;
++    while (window->_subsurface != NULL && window->_parentPlatformWindow != nil)
++        window = window->_parentPlatformWindow;
++    return window;
++}
++
++- (O2Rect) frameInSurfaceCoordinates {
++    return _frame;
++}
++
++- (void) _commitParentSurface {
++    if (_parentPlatformWindow == nil || !_parentPlatformWindow->_mapped)
++        return;
++    struct wl_surface *parentSurface = [_parentPlatformWindow surface];
++    if (parentSurface != NULL)
++        wl_surface_commit(parentSurface);
++}
++
++/* A wl_surface keeps the role it was given: switching between xdg_toplevel and wl_subsurface
++ * needs a fresh surface. The subsurface goes before its surface, the decoration before its toplevel,
++ * and the display forgets the surface before it is destroyed. */
++- (void) _teardownSurface {
++    [self _forgetFrame];
++    if (_surface != NULL) {
++        wl_surface_attach(_surface, NULL, 0, 0);
++        wl_surface_commit(_surface);
++    }
++    for (int i = 0; i < WAYLAND_WINDOW_BUFFER_COUNT; i++)
++        _wayland_window_destroy_buffer(&_buffers[i]);
++
++    if (_subsurface != NULL) {
++        wl_subsurface_destroy(_subsurface);
++        _subsurface = NULL;
++    }
++    _subsurfaceParentSurface = NULL;
++    [self _applyInputRegion];
++    [_decoration destroy];
++    [_decoration release];
++    _decoration = nil;
++    if (_xdgToplevel != NULL) {
++        xdg_toplevel_destroy(_xdgToplevel);
++        _xdgToplevel = NULL;
++    }
++    if (_xdgSurface != NULL) {
++        xdg_surface_destroy(_xdgSurface);
++        _xdgSurface = NULL;
++    }
++    if (_surface != NULL) {
++        [_waylandDisplay setWindow: nil forSurface: _surface];
++        wl_surface_destroy(_surface);
++        _surface = NULL;
++    }
++    _mapped = NO;
++    _configureHeld = NO;
++    _surfaceState = WaylandSurfaceUnconfigured;
++    _subsurfaceNeedsParentCommit = NO;
++}
++
++- (void) _createSurfaceRole {
++    struct wl_compositor *compositor = [_waylandDisplay compositor];
++    _surface = wl_compositor_create_surface(compositor);
++    if (_surface == NULL) {
++        NSLog(@"WaylandWindow: wl_compositor_create_surface failed");
++        return;
++    }
++    [_waylandDisplay setWindow: self forSurface: _surface];
++    [self _applyInputRegion];
++
++    if ([self _wantsSubsurface]) {
++        struct wl_subcompositor *subcompositor = [_waylandDisplay subcompositor];
++        struct wl_surface *parentSurface = [_parentPlatformWindow surface];
++        if (subcompositor != NULL && parentSurface != NULL) {
++            _subsurface = wl_subcompositor_get_subsurface(subcompositor, _surface, parentSurface);
++            if (_subsurface != NULL) {
++                _subsurfaceParentSurface = parentSurface;
++                _subsurfaceNeedsParentCommit = YES;
++                wl_subsurface_set_desync(_subsurface);
++                [self _updateSubsurfacePlacement];
++                [self _applySubsurfaceOrder];
++                /* No xdg_surface.configure exists for a subsurface: the first frame needs none. */
++                _surfaceState = WaylandSurfaceConfigured;
++                return;
++            }
++        }
++        /* Without a subcompositor or a parent surface there is no subsurface role: fall through to
++         * xdg_toplevel, so the window is never left Configured with no role and no buffer. */
++    }
++
++    struct xdg_wm_base *wmBase = [_waylandDisplay wmBase];
++    _xdgSurface = xdg_wm_base_get_xdg_surface(wmBase, _surface);
++    xdg_surface_add_listener(_xdgSurface, &_wayland_xdg_surface_listener, self);
++    _xdgToplevel = xdg_surface_get_toplevel(_xdgSurface);
++    xdg_toplevel_add_listener(_xdgToplevel, &_wayland_xdg_toplevel_listener, self);
++    [self _syncToplevelParent];
++    /* START_WAYLAND_DECORATION_CREATE */
++    /* Before the first commit: xdg-decoration rejects a buffer attached earlier. */
++    _decoration = [[WaylandDecoration alloc] initWithManager: [_waylandDisplay decorationManager]
++                                                    toplevel: _xdgToplevel
++                                                   styleMask: _styleMask];
++    /* END_WAYLAND_DECORATION_CREATE */
++    _surfaceState = WaylandSurfaceUnconfigured;
++}
++
++- (void) _syncToplevelParent {
++    if (_xdgToplevel == NULL)
++        return;
++    struct xdg_toplevel *parentToplevel = NULL;
++    if (_parentPlatformWindow != nil && [_parentPlatformWindow isKindOfClass: [WaylandWindow class]])
++        parentToplevel = [(WaylandWindow *) _parentPlatformWindow xdgToplevel];
++    xdg_toplevel_set_parent(_xdgToplevel, parentToplevel);
++    wl_display_flush([_waylandDisplay waylandDisplay]);
++}
++
++- (void) _syncSurfaceRole {
++    BOOL wantsSubsurface = [self _wantsSubsurface];
++    struct wl_surface *parentSurface = wantsSubsurface ? [_parentPlatformWindow surface] : NULL;
++    BOOL parentChanged = wantsSubsurface && (_subsurfaceParentSurface != parentSurface);
++    if (!parentChanged && wantsSubsurface == (_subsurface != NULL) &&
++        (wantsSubsurface || _xdgToplevel != NULL)) {
++        if (wantsSubsurface) {
++            [self _updateSubsurfacePlacement];
++            [self _applySubsurfaceOrder];
++        } else {
++            [self _syncToplevelParent];
++        }
++        return;
++    }
++
++    BOOL hadFrame = _hasFrame;
++    [self _teardownSurface];
++    [self _createSurfaceRole];
++    if (_subsurface != NULL) {
++        if (hadFrame && !_orderedOut)
++            [self _presentFrame];
++        [self _commitParentSurface];
++    } else if (_xdgToplevel != NULL) {
++        [self _requestConfigure];
++        struct wl_display *wlDisplay = [_waylandDisplay waylandDisplay];
++        while (_surfaceState == WaylandSurfaceAwaitingConfigure && !_configureHeld) {
++            if (wl_display_dispatch(wlDisplay) < 0)
++                break;
++        }
++        [_waylandDisplay wakeEventLoop];
++    }
++    [self _syncDescendantRoles];
++}
++
++- (void) _syncDescendantRoles {
++    for (NSWindow *child in [_delegate childWindows]) {
++        CGWindow *platform = [child platformWindow];
++        if ([platform isKindOfClass: [WaylandWindow class]]) {
++            WaylandWindow *childWindow = (WaylandWindow *) platform;
++            if (childWindow->_parentPlatformWindow == nil && [child parentWindow] == _delegate)
++                childWindow->_parentPlatformWindow = self;
++            [childWindow _syncSurfaceRole];
++        }
++    }
++}
++
++/* The parent's frame is already in top-left, y-down surface coordinates, so the difference of
++ * origins is the wl_subsurface.set_position offset with y flipped from Cocoa's bottom-left frame.
++ * A size change of the parent leaves its origin unchanged, which anchors the child at bottom-left. */
++- (void) _updateSubsurfacePlacement {
++    if (_subsurface == NULL || _subsurfaceParentSurface == NULL ||
++        ![_parentPlatformWindow isKindOfClass: [WaylandWindow class]])
++        return;
++    WaylandWindow *parent = (WaylandWindow *) _parentPlatformWindow;
++    struct wl_surface *parentSurface = [parent surface];
++    if (parentSurface != parent->_surface || parentSurface == NULL)
++        return;
++    O2Rect parentFrame = [parent frameInSurfaceCoordinates];
++    int32_t x = (int32_t) lround(_frame.origin.x - parentFrame.origin.x);
++    int32_t y = (int32_t) lround(_frame.origin.y - parentFrame.origin.y);
++    wl_subsurface_set_position(_subsurface, x, y);
++    [self _commitParentSurface];
++}
++
++/* Ordering is recomputed from the parent's current child list: no retained sibling pointer can outlive
++ * a closed window. Below goes under the parent surface; Above goes over the highest living sibling. */
++- (void) _applySubsurfaceOrder {
++    if (_subsurface == NULL || _delegate == nil)
++        return;
++    NSWindow *parentDelegate = [_delegate parentWindow];
++    if (parentDelegate == nil)
++        return;
++    struct wl_surface *parentSurface = [_parentPlatformWindow surface];
++    if (parentSurface == NULL)
++        return;
++    if (_childOrdering == NSWindowBelow) {
++        wl_subsurface_place_below(_subsurface, parentSurface);
++    } else {
++        NSArray *siblings = [parentDelegate childWindows];
++        NSUInteger idx = [siblings indexOfObjectIdenticalTo: _delegate];
++        struct wl_surface *above = parentSurface;
++        if (idx != NSNotFound) {
++            for (NSUInteger i = idx; i > 0; i--) {
++                CGWindow *platform = [[siblings objectAtIndex: i - 1] platformWindow];
++                if ([platform isKindOfClass: [WaylandWindow class]]) {
++                    WaylandWindow *sibling = (WaylandWindow *) platform;
++                    if (sibling->_subsurface != NULL && sibling->_subsurfaceParentSurface == parentSurface) {
++                        above = [sibling surface];
++                        break;
++                    }
++                }
++            }
++        }
++        wl_subsurface_place_above(_subsurface, above);
++    }
++    [self _commitParentSurface];
++}
++
++- (void) _applyInputRegion {
++    if (_surface == NULL)
++        return;
++    if (_ignoresMouseEvents) {
++        struct wl_region *empty = wl_compositor_create_region([_waylandDisplay compositor]);
++        wl_surface_set_input_region(_surface, empty);
++        wl_region_destroy(empty);
++    } else {
++        wl_surface_set_input_region(_surface, NULL);
++    }
++}
++
++- (void) setParentPlatformWindow: (CGWindow *) parent {
++    _parentPlatformWindow = (WaylandWindow *) parent;
++    [self _syncSurfaceRole];
++}
++
++- (void) setChildOrdering: (NSInteger) ordering {
++    _childOrdering = ordering;
++    [self _applySubsurfaceOrder];
++}
++
++- (void) setIgnoresMouseEvents: (BOOL) ignoresMouseEvents {
++    _ignoresMouseEvents = ignoresMouseEvents;
++    [self _applyInputRegion];
++}
++/* END_WAYLAND_CHILD_WINDOW_HELPERS */
++
+ /* START_WAYLAND_SURFACE_STATE */
+ /* The commit without a buffer that asks for a configure: the first one and every one after an unmap. */
+ - (void) _requestConfigure {
++    /* START_WAYLAND_CHILD_CONFIGURE_GUARD */
++    /* A wl_subsurface has no xdg_toplevel: it never asks for or waits on a configure. */
++    if (_xdgToplevel == NULL || _subsurface != NULL)
++        return;
++    /* END_WAYLAND_CHILD_CONFIGURE_GUARD */
+     const char *title = [_title UTF8String];
+     if (title != NULL)
+         xdg_toplevel_set_title(_xdgToplevel, title);
+@@ -581,6 +854,18 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+         [_waylandDisplay wakeEventLoop]; // it is not delivered while the window is off the screen
+     /* END_WAYLAND_ASSIGNED_FRAME */
+ 
++    /* START_WAYLAND_CHILD_ORDER_IN */
++    if (_subsurface != NULL) {
++        /* No configure to wait for: hide and show go straight back to presenting the frame. */
++        _surfaceState = WaylandSurfaceConfigured;
++        if (!_mapped)
++            [self _presentFrame];
++        [self _updateSubsurfacePlacement];
++        [self _applySubsurfaceOrder];
++        [self _commitParentSurface];
++        return;
++    }
++    /* END_WAYLAND_CHILD_ORDER_IN */
+     if (_surfaceState == WaylandSurfaceUnconfigured)
+         [self _requestConfigure];
+     else if (!_mapped)
+@@ -602,6 +887,17 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+     /* Mirrors X11Window's -invalidate contract (X11Window.m:392-422):
+      * releasable multiple times, tears down everything, notifies the
+      * delegate once. */
++    /* START_WAYLAND_CHILD_PARENT_DIES */
++    /* A child cannot outlive the parent surface its wl_subsurface refers to. */
++    for (NSWindow *child in [_delegate childWindows]) {
++        CGWindow *platform = [child platformWindow];
++        if ([platform isKindOfClass: [WaylandWindow class]]) {
++            WaylandWindow *childWindow = (WaylandWindow *) platform;
++            childWindow->_parentPlatformWindow = nil;
++            [childWindow _syncSurfaceRole];
++        }
++    }
++    /* END_WAYLAND_CHILD_PARENT_DIES */
+     [self _forgetFrame];
+     [_context release];
+     _context = nil;
+@@ -611,33 +907,20 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+         _delegate = nil;
+     }
+ 
+-    for (int i = 0; i < WAYLAND_WINDOW_BUFFER_COUNT; i++)
+-        _wayland_window_destroy_buffer(&_buffers[i]);
+-
+-    /* START_WAYLAND_DECORATION_DESTROY */
+-    /* xdg_toplevel_decoration_v1 must be destroyed before its xdg_toplevel. */
+-    [_decoration destroy];
+-    [_decoration release];
+-    _decoration = nil;
+-    /* END_WAYLAND_DECORATION_DESTROY */
+-    if (_xdgToplevel != NULL) {
+-        xdg_toplevel_destroy(_xdgToplevel);
+-        _xdgToplevel = NULL;
+-    }
+-    if (_xdgSurface != NULL) {
+-        xdg_surface_destroy(_xdgSurface);
+-        _xdgSurface = NULL;
+-    }
+-    if (_surface != NULL) {
+-        [_waylandDisplay setWindow: nil forSurface: _surface];
+-        wl_surface_destroy(_surface);
+-        _surface = NULL;
+-    }
++    /* START_WAYLAND_CHILD_TEARDOWN */
++    [self _teardownSurface];
++    _parentPlatformWindow = nil;
++    _subsurfaceParentSurface = NULL;
++    /* END_WAYLAND_CHILD_TEARDOWN */
+ }
+ 
+ - (void) setDelegate: delegate {
+     _delegate = delegate;
+     [self syncDelegateProperties];
++    /* START_WAYLAND_CHILD_DELEGATE */
++    if (_parentPlatformWindow != nil)
++        [self _syncSurfaceRole];
++    /* END_WAYLAND_CHILD_DELEGATE */
+ }
+ 
+ - delegate {
+@@ -708,6 +991,10 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+ #define WAYLAND_RESIZE_CORNER 16.0
+ 
+ - (uint32_t) resizeEdgeAtPoint: (NSPoint) point {
++    /* START_WAYLAND_CHILD_NO_RESIZE */
++    if (_subsurface != NULL)
++        return XDG_TOPLEVEL_RESIZE_EDGE_NONE;
++    /* END_WAYLAND_CHILD_NO_RESIZE */
+     if (!(_styleMask & NSWindowStyleMaskResizable) || (_styleMask & NSWindowStyleMaskFullScreen) ||
+         _frameImposed || [_decoration compositorDrawsDecoration])
+         return XDG_TOPLEVEL_RESIZE_EDGE_NONE;
+@@ -869,6 +1156,11 @@ static int32_t _wayland_size_limit(CGFloat value) {
+     /* a window of a fixed size is held at its new one */
+     if (!(_styleMask & NSWindowStyleMaskResizable))
+         [self _applySizeLimits];
++    /* START_WAYLAND_CHILD_FRAME_PLACEMENT */
++    /* Commit the children only after their own frames have been recomputed from this parent's frame. */
++    [self _updateSubsurfacePlacement];
++    [self _syncDescendantRoles];
++    /* END_WAYLAND_CHILD_FRAME_PLACEMENT */
+ }
+ 
+ - (struct wl_surface *) surface {
+@@ -1186,6 +1478,14 @@ static int32_t _wayland_size_limit(CGFloat value) {
+     wl_surface_damage_buffer(_surface, 0, 0, width, height);
+     [self _requestFrame]; // takes effect with the commit that follows
+     wl_surface_commit(_surface);
++    /* START_WAYLAND_CHILD_FIRST_COMMIT */
++    /* A desync subsurface applies its buffer at once; only the first frame after creation needs a
++     * commit of the parent, while position and order are committed when they are set. */
++    if (_subsurface != NULL && _subsurfaceNeedsParentCommit) {
++        _subsurfaceNeedsParentCommit = NO;
++        [self _commitParentSurface];
++    }
++    /* END_WAYLAND_CHILD_FIRST_COMMIT */
+ 
+     if (wl_display_flush([_waylandDisplay waylandDisplay]) < 0 &&
+         errno != EAGAIN) {
+@@ -1311,7 +1611,14 @@ static int32_t _wayland_size_limit(CGFloat value) {
+     wl_surface_attach(_surface, NULL, 0, 0);
+     wl_surface_commit(_surface);
+     _mapped = NO;
+-    _surfaceState = WaylandSurfaceUnconfigured;
++    /* START_WAYLAND_CHILD_HIDE */
++    /* Unmapping a subsurface needs no configure: state stays Configured so showing it again presents
++     * the frame directly instead of calling -_requestConfigure on a NULL xdg_toplevel. */
++    if (_subsurface == NULL)
++        _surfaceState = WaylandSurfaceUnconfigured;
++    else
++        [self _commitParentSurface];
++    /* END_WAYLAND_CHILD_HIDE */
+     /* START_WAYLAND_ASSIGNED_FRAME */
+     _configureHeld = NO; // its serial is void
+     _frameImposed = NO;
+@@ -1340,6 +1647,11 @@ static int32_t _wayland_size_limit(CGFloat value) {
+     /* START_WAYLAND_SURFACE_STATE */
+     [self _orderIn];
+     /* END_WAYLAND_SURFACE_STATE */
++    /* START_WAYLAND_CHILD_PLACE */
++    [self _updateSubsurfacePlacement];
++    [self _applySubsurfaceOrder];
++    [self _commitParentSurface];
++    /* END_WAYLAND_CHILD_PLACE */
+ }
+ 
+ - (void) placeBelowWindow: (NSInteger) otherNumber {
+@@ -1347,6 +1659,11 @@ static int32_t _wayland_size_limit(CGFloat value) {
+     /* START_WAYLAND_SURFACE_STATE */
+     [self _orderIn];
+     /* END_WAYLAND_SURFACE_STATE */
++    /* START_WAYLAND_CHILD_PLACE_BELOW */
++    [self _updateSubsurfacePlacement];
++    [self _applySubsurfaceOrder];
++    [self _commitParentSurface];
++    /* END_WAYLAND_CHILD_PLACE_BELOW */
+ }
+ 
+ - (void) makeKey {

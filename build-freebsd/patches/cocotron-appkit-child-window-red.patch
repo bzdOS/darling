@@ -1,0 +1,36 @@
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index 3b75f5d..27db883 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -407,8 +407,14 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+     if (_parentPlatformWindow == nil || !_parentPlatformWindow->_mapped)
+         return;
+     struct wl_surface *parentSurface = [_parentPlatformWindow surface];
+-    if (parentSurface != NULL)
+-        wl_surface_commit(parentSurface);
++    if (parentSurface == NULL)
++        return;
++    wl_surface_commit(parentSurface);
++    /* START_WAYLAND_CHILD_PARENT_FLUSH */
++    /* Position and order are parent-surface double-buffered state: the commit applies them and the
++     * flush sends them, so the compositor hit-tests the current subsurface geometry before a press. */
++    wl_display_flush([_waylandDisplay waylandDisplay]);
++    /* END_WAYLAND_CHILD_PARENT_FLUSH */
+ }
+ 
+ /* A wl_surface keeps the role it was given: switching between xdg_toplevel and wl_subsurface
+@@ -629,6 +635,14 @@ static const struct xdg_toplevel_listener _wayland_xdg_toplevel_listener = {
+ - (void) setIgnoresMouseEvents: (BOOL) ignoresMouseEvents {
+     _ignoresMouseEvents = ignoresMouseEvents;
+     [self _applyInputRegion];
++    /* START_WAYLAND_CHILD_INPUT_COMMIT */
++    /* _applyInputRegion only records the region on the child surface; commit and flush it now so the
++     * empty/full input region is current before the next press, not only at the child's next frame. */
++    if (_subsurface != NULL || _xdgToplevel != NULL) {
++        wl_surface_commit(_surface);
++        wl_display_flush([_waylandDisplay waylandDisplay]);
++    }
++    /* END_WAYLAND_CHILD_INPUT_COMMIT */
+ }
+ /* END_WAYLAND_CHILD_WINDOW_HELPERS */
+ 
