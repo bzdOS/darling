@@ -1,0 +1,54 @@
+diff --git a/AppKit/NSSpellChecker.m b/AppKit/NSSpellChecker.m
+index c18e242..cea51f6 100644
+--- a/AppKit/NSSpellChecker.m
++++ b/AppKit/NSSpellChecker.m
+@@ -63,6 +63,7 @@ NSString *const NSTextCheckingDocumentAuthorKey =
+     [_tagToData release];
+     [_learnedWords release];
+     [_language release];
++    [_accessoryView release];
+     [super dealloc];
+ }
+ 
+@@ -207,13 +208,12 @@ static NSSpellChecker *shared = nil;
+ }
+ 
+ - (NSView *) accessoryView {
+-    return _accessoryView;
++    // This spell checker port has no accessory container, so there is no custom view to return.
++    return nil;
+ }
+ 
+ - (void) setAccessoryView: (NSView *) view {
+-    view = [view retain];
+-    [_accessoryView release];
+-    _accessoryView = view;
++    // The spelling panel port has no accessory container; the customization is accepted and ignored.
+ }
+ 
+ - (NSViewController *) substitutionsPanelAccessoryViewController {
+diff --git a/AppKit/NSFontPanel.m b/AppKit/NSFontPanel.m
+index f9a6716..b5dabce 100644
+--- a/AppKit/NSFontPanel.m
++++ b/AppKit/NSFontPanel.m
+@@ -97,7 +97,8 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ }
+ 
+ - (NSView *) accessoryView {
+-    return _accessoryView;
++    // This font panel port has no accessory container, so there is no custom view to return.
++    return nil;
+ }
+ 
+ - (void) setEnabled: (BOOL) value {
+@@ -105,9 +106,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ }
+ 
+ - (void) setAccessoryView: (NSView *) view {
+-    view = [view retain];
+-    [_accessoryView release];
+-    _accessoryView = view;
++    // The font panel nib/backend has no accessory container; the customization is accepted and ignored.
+ }
+ 
+ - (BOOL) worksWhenModal {

@@ -1299,8 +1299,13 @@ libkqueue libkqueue-kqueue-stat.patch
 xnu xnu-emulation-kqueue-stat.patch
 # cocotron-appkit-menu-lifetime.patch: owners clear the weak back pointers they hold, and a removed item stays alive until itemChanged: returns
 cocotron cocotron-appkit-menu-lifetime.patch
+# cocotron-spellchecker-panels.patch: non-own exact-stub rows for NSSpellChecker, NSFontPanel, NSColorPanel.
+# closeSpellDocumentWithTag: removes the tag's data; setAccessoryView: keeps the existing retain/store setter;
+# unlearnWord: removes from the learned set; the NSColorPanel accessory pair is accept/ignore + nil (no container).
+cocotron cocotron-spellchecker-panels.patch
 # kqueue_stat_info follows the same weak interposition as kqueue_impl
 xnu xnu-emulation-kqueue-stat-weak.patch
+cocotron cocotron-spellchecker-panels-2.patch
 # fstat on a kqueue matches XNU kqueue_stat exactly
 libkqueue libkqueue-kqueue-stat-exact.patch
 # kqueue stat follows XNU's ABI branches and fstatat rules

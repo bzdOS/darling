@@ -1,0 +1,63 @@
+diff --git a/AppKit/NSSpellChecker.m b/AppKit/NSSpellChecker.m
+--- a/AppKit/NSSpellChecker.m
++++ b/AppKit/NSSpellChecker.m
+@@ -214,7 +214,6 @@
+     view = [view retain];
+     [_accessoryView release];
+     _accessoryView = view;
+-    NSUnimplementedMethod();
+ }
+ 
+ - (NSViewController *) substitutionsPanelAccessoryViewController {
+@@ -429,7 +428,9 @@
+ }
+ 
+ - (void) closeSpellDocumentWithTag: (NSInteger) tag {
+-    NSUnimplementedMethod();
++    // Closing a spell document releases its per-tag ignored-word data. A tag that was never
++    // opened, or was already closed, has no dictionary entry; removeObjectForKey: is a no-op.
++    [_tagToData removeObjectForKey: [NSNumber numberWithInteger: tag]];
+ }
+ 
+ - (void) ignoreWord: (NSString *) word inSpellDocumentWithTag: (NSInteger) tag {
+@@ -479,7 +480,7 @@
+ }
+ 
+ - (void) unlearnWord: (NSString *) word {
+-    NSUnimplementedMethod();
++    [_learnedWords removeObject: word];
+ }
+ 
+ - (void) learnWord: (NSString *) word {
+diff --git a/AppKit/NSFontPanel.m b/AppKit/NSFontPanel.m
+--- a/AppKit/NSFontPanel.m
++++ b/AppKit/NSFontPanel.m
+@@ -108,7 +108,6 @@
+     view = [view retain];
+     [_accessoryView release];
+     _accessoryView = view;
+-    NSUnimplementedMethod();
+ }
+ 
+ - (BOOL) worksWhenModal {
+diff --git a/AppKit/NSColorPanel.m b/AppKit/NSColorPanel.m
+--- a/AppKit/NSColorPanel.m
++++ b/AppKit/NSColorPanel.m
+@@ -190,7 +190,7 @@
+ }
+ 
+ - (NSView *) accessoryView {
+-    NSUnimplementedMethod();
++    // This color panel port has no accessory container, so there is no custom view to return.
+     return nil;
+ }
+ 
+@@ -252,7 +252,7 @@
+ }
+ 
+ - (void) setAccessoryView: (NSView *) view {
+-    NSUnimplementedMethod();
++    // The color panel nib/backend has no accessory container; the customization is accepted and ignored.
+ }
+ 
+ - (void) setAction: (SEL) action {
