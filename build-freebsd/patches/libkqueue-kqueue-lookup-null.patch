@@ -1,0 +1,11 @@
+--- a/src/common/kqueue.c
++++ b/src/common/kqueue.c
+@@ -154,6 +154,8 @@ kqueue_free(struct kqueue *kq)
+ struct kqueue *
+ kqueue_lookup(int kq)
+ {
++    if (kqmap == NULL)
++        return NULL;
+     return ((struct kqueue *) map_lookup(kqmap, kq));
+ }
+ 

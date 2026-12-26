@@ -1280,3 +1280,5 @@ corefoundation corefoundation-forwarding.patch
 corefoundation abi-classification.patch
 cocotron cocotron-appkit-fallback-nsfont.patch
 cocotron cocotron-appkit-window-lookup-lifetime.patch
+# a lookup before the first kqueue returns no queue
+libkqueue libkqueue-kqueue-lookup-null.patch
