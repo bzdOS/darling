@@ -13,10 +13,12 @@ A target that is built from its sources (REAL_FRAMEWORKS of rebuild-stub-data.py
 is stricter: any name of it that the wrapper defines is a duplicate, functions and
 classes included, with no exception.
 
-For other targets one exception, kept and printed as `kept`: a class the wrapper's
-own behaviour (defines stub-frameworks/behaviors/<wrapper>/*.{c,m}) implements on
-purpose, to answer instead of the target. src-root defaults to $DARLING_SRC_DIR;
-without it no class is exempt.
+For other targets one exception, kept and printed as `kept`: a class whose
+implementation the wrapper takes by #include from the target's behaviour
+directory (stub-frameworks/behaviors/<framework>/), so both images compile one
+source and cannot drift apart. A class the wrapper's own behaviour implements
+is not exempt: it is a second source of truth for the same class. src-root
+defaults to $DARLING_SRC_DIR; without it no class is exempt.
 """
 import concurrent.futures
 import importlib.util
@@ -52,21 +54,34 @@ def reexport_targets(path):
     return res
 
 
-def behavior_class_syms(src, wrapper_fn):
-    """_OBJC_(META)CLASS_$_ symbols the wrapper's hand written behaviours define"""
-    res = set()
-    d = os.path.join(src, "build-freebsd", "stub-frameworks", "behaviors", wrapper_fn)
-    if not src or not os.path.isdir(d):
-        return res
-    for fn in sorted(os.listdir(d)):
-        if not fn.endswith((".c", ".m")):
+def behavior_class_syms(src, wrapper_fn, target):
+    """_OBJC_(META)CLASS_$_ symbols the wrapper includes from the target's behaviour directory"""
+    if not src:
+        return set()
+    base = os.path.normpath(os.path.join(src, "build-freebsd", "stub-frameworks", "behaviors"))
+    d = os.path.join(base, wrapper_fn)
+    if not os.path.isdir(d):
+        return set()
+    fw = re.search(r"/([^/]+)\.framework/", target)
+    shared = os.path.normpath(os.path.join(base, fw.group(1))) if fw else ""
+    res, seen = set(), set()
+    queue = [os.path.join(d, fn) for fn in sorted(os.listdir(d)) if fn.endswith((".c", ".m"))]
+    while queue:
+        p = os.path.normpath(queue.pop(0))
+        if p in seen or not os.path.isfile(p):
             continue
+        seen.add(p)
         try:
-            body = open(os.path.join(d, fn)).read()
+            body = open(p).read()
         except OSError:
             continue
-        for c in re.findall(r"@implementation\s+(\w+)", body):
-            res |= {"_OBJC_CLASS_$_" + c, "_OBJC_METACLASS_$_" + c}
+        if shared and (p == shared or p.startswith(shared + os.sep)):
+            for c in re.findall(r"@implementation\s+(\w+)", body):
+                res |= {"_OBJC_CLASS_$_" + c, "_OBJC_METACLASS_$_" + c}
+        for inc in re.findall(r'#\s*include\s+"([^"]+)"', body):
+            q = os.path.normpath(os.path.join(os.path.dirname(p), inc))
+            if q.startswith(base + os.sep) and q != d and not q.startswith(d + os.sep):
+                queue.append(q)
     return res
 
 
@@ -100,20 +115,21 @@ def main():
         fn = os.path.basename(wrapper)
         w = exported[wrapper]
         wds = {s: t for s, t in w.items() if t in ("B", "D", "S")}
-        keep = behavior_class_syms(src, fn)
         for target in targets[wrapper]:
             real = ov + target
             if not os.path.exists(real):
                 continue
             r = exported[real]
             mine, what = (w, "names") if target in built else (wds, "B/D/S")
-            exempt = set() if target in built else keep
+            fw = re.search(r"/([^/]+)\.framework/", target)
+            exempt = set() if target in built else behavior_class_syms(src, fn, target)
             dups = [(s, mine[s], r[s]) for s in sorted(mine) if s in r]
             kept = [d for d in dups if d[0] in exempt]
             dups = [d for d in dups if d[0] not in exempt]
             print("%s -> %s: wrapper %s=%d dup=%d kept=%d" % (fn, target, what, len(mine), len(dups), len(kept)))
             for s, wt, rt in kept:
-                print("    kept: %s %s (wrapper) / %s (target): two-level target, behaviour owns it" % (wt, s, rt))
+                print("    kept: %s %s (wrapper) / %s (target): included from behaviors/%s/ (one source)"
+                      % (wt, s, rt, fw.group(1) if fw else "?"))
             for s, wt, rt in dups:
                 print("    dup: %s %s (wrapper) / %s (target)" % (wt, s, rt))
             total += len(dups)

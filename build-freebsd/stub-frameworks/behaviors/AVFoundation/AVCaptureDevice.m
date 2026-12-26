@@ -4,9 +4,7 @@
  * that is never instantiated and touches no ivars. */
 /* No camera and no microphone here: access is denied, and a request is answered NO on a queue, as the framework
  * answers it. Both images that define AVCaptureDevice answer alike: a lookup by name may return either class. */
-extern void dispatch_async(void *queue, void (^block)(void));
-extern void *dispatch_get_global_queue(long identifier, unsigned long flags);
-#include "../../root-class-methods.h"
+#include "avfoundation-common.h"
 /* START_AVFOUNDATION_AVCAPTUREDEVICE */
 @interface AVCaptureDevice : NSObject
 @end

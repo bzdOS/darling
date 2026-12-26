@@ -1,7 +1,7 @@
 """stub_data_rules.py -- what is data, and how a stub generator emits it.
 
 Shared by check-data-as-code.py (the build-time gate) and every generator that
-emits stub dylibs (gen-cg-supl.py, rebuild-stub-data.py, build-extras-objc-classes.py),
+emits stub dylibs (gen-cg-supl.py, rebuild-stub-data.py),
 so the gate and the generators cannot disagree about a name.
 """
 import os

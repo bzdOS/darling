@@ -368,4 +368,66 @@ print("spawn_tool cases ok")
 EOF
 # END_SPAWN_TOOL_CASES
 
+# START_SHARED_BEHAVIOR_GATE
+# The class-duplicate gate exempts a wrapper class only when the wrapper includes its implementation from the
+# reexport target's behaviour directory. A second @implementation in the wrapper, or an include from another
+# behaviour directory, is red with the duplicated names.
+SB="$T/shared"
+mkdir -p "$T/sbin" "$SB/ov/usr/lib" \
+	"$SB/ov/System/Library/Frameworks/AVFoundation.framework/Versions/A" \
+	"$SB/src/build-freebsd/stub-frameworks/behaviors/AVFoundationExtras.dylib" \
+	"$SB/src/build-freebsd/stub-frameworks/behaviors/AVFoundation" \
+	"$SB/src/build-freebsd/stub-frameworks/behaviors/Other"
+cat > "$T/sbin/llvm-nm" <<'EOF'
+#!/bin/sh
+for f; do :; done
+if [ -f "$f.sym" ]; then cat "$f.sym"; fi
+exit 0
+EOF
+cat > "$T/sbin/llvm-otool" <<'EOF'
+#!/bin/sh
+for f; do :; done
+if [ -f "$f.lc" ]; then cat "$f.lc"; fi
+exit 0
+EOF
+chmod +x "$T/sbin"/*
+SYMS='0000000000000000 S _OBJC_CLASS_$_AVCaptureDevice
+0000000000000000 S _OBJC_METACLASS_$_AVCaptureDevice'
+: > "$SB/ov/usr/lib/AVFoundationExtras.dylib"
+: > "$SB/ov/System/Library/Frameworks/AVFoundation.framework/Versions/A/AVFoundation"
+printf '%s\n' "$SYMS" > "$SB/ov/usr/lib/AVFoundationExtras.dylib.sym"
+printf '%s\n' "$SYMS" > "$SB/ov/System/Library/Frameworks/AVFoundation.framework/Versions/A/AVFoundation.sym"
+printf 'Load command 0\n          cmd LC_REEXPORT_DYLIB\n         name /System/Library/Frameworks/AVFoundation.framework/Versions/A/AVFoundation (offset 24)\n' \
+	> "$SB/ov/usr/lib/AVFoundationExtras.dylib.lc"
+printf '@implementation AVCaptureDevice\n@end\n' > "$SB/src/build-freebsd/stub-frameworks/behaviors/AVFoundation/AVCaptureDevice.m"
+cp "$SB/src/build-freebsd/stub-frameworks/behaviors/AVFoundation/AVCaptureDevice.m" \
+	"$SB/src/build-freebsd/stub-frameworks/behaviors/Other/AVCaptureDevice.m"
+shared_gate() {
+	PATH="$T/sbin:$PATH" python3 "$D/nm-audit.py" "$SB/ov" "$SB/src" > "$SB/out" 2>&1
+}
+printf '#include "../AVFoundation/AVCaptureDevice.m"\n' \
+	> "$SB/src/build-freebsd/stub-frameworks/behaviors/AVFoundationExtras.dylib/avfoundation-classes.m"
+if shared_gate; then
+	grep -qF "dup=0 kept=2" "$SB/out" || fail "shared behavior green lacks kept=2: $(cat "$SB/out")"
+	grep -qF "included from behaviors/AVFoundation/ (one source)" "$SB/out" || fail "shared behavior green lacks the reason"
+else
+	fail "shared behavior include was not green: $(cat "$SB/out")"
+fi
+printf '@implementation AVCaptureDevice\n@end\n' \
+	> "$SB/src/build-freebsd/stub-frameworks/behaviors/AVFoundationExtras.dylib/avfoundation-classes.m"
+if shared_gate; then
+	fail "wrapper's own @implementation was not red"
+else
+	grep -qF "dup: S _OBJC_CLASS_\$_AVCaptureDevice (wrapper) / S (target)" "$SB/out" || fail "red lacks the class name"
+	grep -qF "TOTAL duplicates=2" "$SB/out" || fail "red lacks the total: $(cat "$SB/out")"
+fi
+printf '#include "../Other/AVCaptureDevice.m"\n' \
+	> "$SB/src/build-freebsd/stub-frameworks/behaviors/AVFoundationExtras.dylib/avfoundation-classes.m"
+if shared_gate; then
+	fail "include from another behaviour directory was not red"
+else
+	grep -qF "TOTAL duplicates=2" "$SB/out" || fail "wrong-directory red lacks the total: $(cat "$SB/out")"
+fi
+# END_SHARED_BEHAVIOR_GATE
+
 if [ "$bad" = 0 ]; then echo "REBUILD-STUB-DATA-TEST pass"; else echo "REBUILD-STUB-DATA-TEST fail"; exit 1; fi

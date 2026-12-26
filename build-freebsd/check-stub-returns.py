@@ -41,7 +41,7 @@ INTEGER = {"int", "char", "short", "long", "unsigned", "signed", "bool", "Boolea
 API_HEADERS = ("src/frameworks/**/*.h", "src/external/cocotron/**/*.h")
 
 # generators of function stubs; each must take the body (or at least the type) from the shared rules
-GENERATORS = ("gen-cg-supl.py", "rebuild-stub-data.py", "build-extras-objc-classes.py", "gen-iokit-stubs.py")
+GENERATORS = ("gen-cg-supl.py", "rebuild-stub-data.py", "gen-iokit-stubs.py")
 TYPE_CHECKS = ("R.func_stub_asm(", "R.require_typed(", "not_integer(")
 RAW_BODY = (re.compile(r"""xorl\s+%%?eax,\s*%%?eax(?:\\n|[\s"',;])*retq?\b"""), re.compile(r"void\s+(%s|\{[^}\n]*\})\s*\(\s*void\s*\)\s*\{\{?\s*\}"))
 

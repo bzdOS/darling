@@ -4,12 +4,7 @@
  * nil, so a session comes only from a query, and the class touches no ivars. */
 /* No camera and no microphone here: a query is answered with a session whose device list is empty. Both images that
  * define the class answer alike: a lookup by name may return either class. */
-#include "../../root-class-methods.h"
-extern Class objc_getClass(const char *name);
-extern SEL sel_registerName(const char *name);
-extern id objc_msgSend(id self, SEL cmd, ...);
-extern id class_createInstance(Class cls, unsigned long extraBytes);
-extern id objc_autorelease(id obj);
+#include "avfoundation-common.h"
 /* START_AVFOUNDATION_AVCAPTUREDEVICEDISCOVERYSESSION */
 @interface AVCaptureDeviceDiscoverySession : NSObject
 @end

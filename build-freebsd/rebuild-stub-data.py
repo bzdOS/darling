@@ -161,6 +161,25 @@ def finished(job, what):
 
 
 # START_BEHAVIORS
+# Contract: one compilation rule for stub-frameworks/behaviors/<image>/*.{c,m}, shared by the build
+# pool and by the delivery compile check: the flags and sources are read from this function.
+def compile_behaviors(img_name, work, submit=None):
+    """compile the behaviour sources of one image; returns (source, object, job) triples"""
+    jobs = []
+    bdir = os.path.join(BEHAVIORS, img_name)
+    if os.path.isdir(bdir):
+        for fn in sorted(os.listdir(bdir)):
+            if not fn.endswith((".c", ".m")):
+                continue
+            src = os.path.join(bdir, fn)
+            bo = os.path.join(work, img_name + "." + fn + ".o")
+            lang = ["-fno-stack-protector"] if fn.endswith(".c") else ["-fobjc-runtime=macosx-10.12"]
+            argv = ("clang", "-target", "x86_64-apple-macos10.12", "-O1", *lang, "-c", src, "-o", bo)
+            job = submit(run, *argv, check=True) if submit else run(*argv, check=True)
+            jobs.append((src, bo, job))
+    return jobs
+
+
 class Behaviors:
     """objects of stub-frameworks/behaviors/<image>/*.{c,m}; every source is compiled once a run"""
 
@@ -170,18 +189,7 @@ class Behaviors:
     def start(self, img_name):
         if img_name in self.jobs:
             return
-        self.jobs[img_name] = jobs = []
-        bdir = os.path.join(BEHAVIORS, img_name)
-        if not os.path.isdir(bdir):
-            return
-        for fn in sorted(os.listdir(bdir)):
-            if not fn.endswith((".c", ".m")):
-                continue
-            src = os.path.join(bdir, fn)
-            bo = os.path.join(self.work, img_name + "." + fn + ".o")
-            lang = ["-fno-stack-protector"] if fn.endswith(".c") else ["-fobjc-runtime=macosx-10.12"]
-            jobs.append((src, bo, self.pool.submit(run, "clang", "-target", "x86_64-apple-macos10.12", "-O1", *lang,
-                                                   "-c", src, "-o", bo, check=True)))
+        self.jobs[img_name] = compile_behaviors(img_name, self.work, self.pool.submit)
 
     def objects(self, img_name):
         """the object files, in source name order"""
