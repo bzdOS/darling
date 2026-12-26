@@ -26,6 +26,9 @@ import subprocess
 import sys
 import os
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from stub_data_rules import run_gate  # noqa: E402
+
 FAT_SKEW = 0x1000  # fat-file slice offset: nm thin vaddrs vs runtime offsets
 
 
@@ -171,22 +174,43 @@ def add_pseudo_segments(segs, log, tests, overlay):
 
 
 _nm_cache = {}
+_nm_failed = False
 
 
 def nm_symbols(file):
     """Sorted [(vaddr, symbol)] for a Mach-O, cached."""
     if file in _nm_cache:
         return _nm_cache[file]
+    # START_NM_GATE
+    # Contract: a failed nm is reported once on that image, caches an empty table,
+    # lets the rest of the crash log decode, and makes the script end non-zero.
+    # Mach-O and ELF images are both legitimate inputs here; nm's exit 1 on an empty,
+    # non-object or symbol-free file is a legitimate empty answer, not a failed tool.
     syms = []
+    global _nm_failed
     try:
-        out = subprocess.run(["nm", "-n", file], capture_output=True,
-                             text=True, timeout=60).stdout
+        out = run_gate(["nm", "-n", file], timeout=60)
+    except subprocess.TimeoutExpired:
+        _nm_failed = True
+        sys.stderr.write("nm failed: %s: timeout 60s\n" % file)
+    except SystemExit as exc:
+        m = re.match(r"nm failed on (.+) \((exit -?\d+|signal \d+)\): (.*)", str(exc))
+        if m and m.group(2) == "exit 1" and any(
+                word in m.group(3) for word in
+                ("no symbols", "not recognized as a valid object file", "not an object file")):
+            pass
+        else:
+            _nm_failed = True
+            if m:
+                sys.stderr.write("nm failed: %s: %s: %s\n" % (m.group(1), m.group(2), m.group(3)))
+            else:
+                sys.stderr.write("nm failed: %s: %s\n" % (file, exc))
+    else:
         for line in out.splitlines():
             parts = line.split()
             if len(parts) >= 3 and re.fullmatch(r"[0-9a-fA-F]+", parts[0]):
                 syms.append((int(parts[0], 16), " ".join(parts[2:])))
-    except Exception:
-        pass
+    # END_NM_GATE
     syms.sort()
     _nm_cache[file] = syms
     return syms
@@ -362,6 +386,9 @@ def main():
     if not segs:
         print("\n(no DYLD_PRINT_SEGMENTS mappings in log; rerun with "
               "DYLD_DEBUG='DYLD_PRINT_SEGMENTS=1' for symbolized traces)")
+
+    if _nm_failed:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

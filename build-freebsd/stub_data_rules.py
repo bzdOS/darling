@@ -16,14 +16,33 @@ from spawn_tool import run_tool  # noqa: E402
 # contract: a read-only gate builds its verdict from an llvm tool's output. A tool that could not read an
 # image (non-zero exit, or a death by signal) is a red gate, not an empty name list: the message names the
 # image, the code and the first stderr line. Exit 0 with "no symbols" is an empty result and stays green.
-def run_gate(argv):
-    r = run_tool(argv)
+def run_gate(argv, env=None, timeout=None):
+    r = run_tool(argv, env=env, timeout=timeout)
     if r.returncode:
         code = "signal %d" % (-r.returncode) if r.returncode < 0 else "exit %d" % r.returncode
-        first = (r.stderr.strip().splitlines() or [""])[0]
+        first = (r.stderr.strip().splitlines() or r.stdout.strip().splitlines() or [""])[0]
         raise SystemExit("%s failed on %s (%s): %s" % (os.path.basename(argv[0]), argv[-1], code, first))
     return r.stdout
 # END_GATE_RC
+
+
+# START_MACHO_MAGIC
+# Contract: one Mach-O magic check for build scripts: fat and thin, 32- and 64-bit, both byte orders.
+MACHO = (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xce",
+         b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca")
+
+
+def is_macho_magic(head):
+    return head in MACHO
+
+
+def is_macho(path):
+    try:
+        with open(path, "rb") as f:
+            return is_macho_magic(f.read(4))
+    except OSError:
+        return False
+# END_MACHO_MAGIC
 
 
 OBJC = re.compile(r"^_OBJC_(CLASS|METACLASS|IVAR|EHTYPE)_\$_")

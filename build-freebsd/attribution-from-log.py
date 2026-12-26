@@ -48,8 +48,10 @@ import hashlib
 import os
 import re
 import struct
-import subprocess
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from stub_data_rules import run_gate  # noqa: E402
 
 # Baked map: (offset from the entry of ImageLoader::trieWalk, source line, what).
 #
@@ -122,7 +124,7 @@ def x86_64_slice(path):
 
 def trie_walk_entry(slice_path):
     """The address of ImageLoader::trieWalk, from the symbol table."""
-    out = subprocess.run(["llvm-nm", "-n", slice_path], capture_output=True, text=True).stdout
+    out = run_gate(["llvm-nm", "-n", slice_path])
     for line in out.splitlines():
         m = re.match(r"^([0-9a-f]+)\s+\S+\s+(__ZN11ImageLoader8trieWalk\S*)$", line.strip())
         if m:
@@ -174,10 +176,12 @@ def recompute(dyld_path):
         if entry is None:
             die("ImageLoader::trieWalk not found in %s" % dyld_path)
         complaint = log_string_vmaddr(tmp)
-        dis = subprocess.run(
+        # START_DISASM_GATE
+        # Contract: a failed disassembly ends the recomputation, not an empty instruction list.
+        dis = run_gate(
             ["llvm-objdump", "-d", "--no-show-raw-insn",
-             "--start-address=0x%x" % entry, "--stop-address=0x%x" % (entry + 0x200), tmp],
-            capture_output=True, text=True).stdout
+             "--start-address=0x%x" % entry, "--stop-address=0x%x" % (entry + 0x200), tmp])
+        # END_DISASM_GATE
         found = {}
         for line in dis.splitlines():
             m = re.match(r"^\s*([0-9a-f]+):\s+(.*)$", line)

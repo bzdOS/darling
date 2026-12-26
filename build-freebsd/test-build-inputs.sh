@@ -122,8 +122,11 @@ echo 'int b;' >"$G/src/a.c"
 guard --rebuild
 [ "$RC" != 0 ] && has why-it-broke && has "framework-rebuild=FAIL" || bad "failing row command: rc=$RC"
 row nothere "$MAKE"
+printf 'lib/Two | a.c tool:fakecc | cat a.c "$BUILD/inc/h.h" >"$OVERLAY/lib/Two"\n' >>"$G/src/build-freebsd/framework-stage-list.txt"
 guard --rebuild
-[ "$RC" != 0 ] && has "no such source: tool:nothere" || bad "missing tool accepted, rc=$RC"
+[ "$RC" != 0 ] && has "STAGECHK FAIL framework=One no such source: tool:nothere" ||
+	bad "missing tool not named with its framework, rc=$RC"
+has "rebuilt fw=Two" || bad "row after a missing tool was not checked, rc=$RC"
 row fakecc "$MAKE"
 rm -rf "$G/build/inc"
 guard --rebuild

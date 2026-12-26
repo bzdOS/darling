@@ -17,11 +17,11 @@ The optional install_name (default /usr/lib/supl.dylib) is echoed in the
 header and in the link recipe printed after generation.
 """
 import os
-import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import stub_data_rules as R  # noqa: E402
+from stub_data_rules import run_gate  # noqa: E402
 
 # Typing is shared with check-data-as-code.py through stub_data_rules.py: a name the
 # gate calls data is emitted as a zero-filled object here (never as code), ObjC classes
@@ -201,17 +201,18 @@ WRAPPER_REEXPORTS = {
 # only right for a name no provider defines.
 
 
+# START_PROVIDER_GATE
+# Contract: a failed objdump ends generation with the image, code and first stderr line.
 def closure_providers(overlay_root):
     """Paths of the dylibs libSystem.B.dylib re-exports, in load-command order."""
     libsys = f"{overlay_root}/usr/lib/libSystem.B.dylib"
-    r = subprocess.run(["llvm-objdump", "--macho", "--dylibs-used", libsys],
-                       capture_output=True, text=True)
+    out = run_gate(["llvm-objdump", "--macho", "--dylibs-used", libsys])
     paths = []
-    for l in r.stdout.splitlines():
+    for l in out.splitlines():
         l = l.strip()
         if l.endswith("reexport)") and l.startswith("/"):
             paths.append(overlay_root + l.split(" (")[0])
-    if r.returncode != 0 or not paths:
+    if not paths:
         sys.exit(f"gen-cg-supl: cannot read the re-exports of {libsys}")
     return paths
 
@@ -224,21 +225,18 @@ def reexports(wrapper, overlay_root):
 def dylib_exports(path):
     """Names in the export trie of one image; an unreadable image stops the build."""
     defined = set()
-    r = subprocess.run(["llvm-objdump", "--macho", "--exports-trie", path],
-                       capture_output=True, text=True)
-    if r.returncode != 0:
-        sys.exit(f"gen-cg-supl: cannot read the exports of {path}")
     # Two line shapes define a name: "0x<addr> <name>" and, for an alias
     # the provider re-exports from another image, "[re-export] <name>
     # (<target> from <image>)". libsystem_c defines _memmove, _memcpy,
     # _memchr, _memset, _strlen and _strchr only in the second form. Taking
     # only the first form left a stub (xorl %eax,%eax; ret) shadowing them:
     # the framework's std::string appends copied nothing.
-    for l in r.stdout.splitlines():
+    for l in run_gate(["llvm-objdump", "--macho", "--exports-trie", path]).splitlines():
         f = l.split()
         if len(f) > 1 and (f[0].startswith("0x") or f[0] == "[re-export]"):
             defined.add(f[1])
     return defined
+# END_PROVIDER_GATE
 
 
 if __name__ == "__main__" and len(sys.argv) == 4 and sys.argv[1] == "--reexports":

@@ -24,11 +24,12 @@ import argparse
 import datetime
 import os
 import re
-import subprocess
+import shutil
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import image_owners  # noqa: E402
+from stub_data_rules import is_macho, run_gate  # noqa: E402
 
 TOOLS = "/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
 
@@ -39,11 +40,13 @@ DEFINED_RE = re.compile(r"^\s*[0-9a-fA-F]+\s+\(\S+,\S+\)\s+external\s+(\S+)")
 REEXPORT_RE = re.compile(r"name (\S+) \(offset")
 
 
+# START_INVENTORY_GATE
+# Contract: a failed llvm tool ends the inventory with the image, code and first stderr line.
 def run(*a):
-    r = subprocess.run(a, capture_output=True, text=True, env={"PATH": TOOLS})
-    if r.returncode:
-        sys.exit("FATAL %s: %s" % (os.path.basename(a[0]), r.stderr.strip()[:300]))
-    return r.stdout
+    argv = list(a)
+    argv[0] = shutil.which(argv[0], path=TOOLS) or argv[0]
+    return run_gate(argv, env=dict(os.environ, PATH=TOOLS))
+# END_INVENTORY_GATE
 
 
 def undefined_classes(binary):
@@ -75,7 +78,8 @@ class RootIndex:
         for cand in (leaf, leaf + ".dylib", "lib" + leaf + ".dylib",
                      "lib" + leaf + ".A.dylib", "lib" + leaf + ".B.dylib"):
             p = self.by_base.get(cand)
-            if p:
+            # a file that is not a Mach-O image is not a provider, before any tool is spawned
+            if p and is_macho(p):
                 return p
         return None
 

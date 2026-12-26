@@ -21,8 +21,10 @@ import glob
 import mmap
 import os
 import struct
-import subprocess
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from stub_data_rules import run_gate  # noqa: E402
 
 
 # START_KNOWN_SUPERCLASSES
@@ -35,11 +37,11 @@ KNOWN = {
 # END_KNOWN_SUPERCLASSES
 
 
+# START_TOOL_GATE
+# Contract: a failed reader ends the check naming the image, exit code and first stderr line.
 def tool(*argv):
-    r = subprocess.run(argv, capture_output=True, text=True, errors="replace")
-    if r.returncode != 0:
-        sys.exit(f"BROWSER-IMPORTS FAIL cannot read {argv[-1]}: {r.stderr.strip()[:200]}")
-    return r.stdout.splitlines()
+    return run_gate(argv).splitlines()
+# END_TOOL_GATE
 
 
 # START_LOAD_COMMANDS

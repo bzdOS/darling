@@ -28,7 +28,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 : "${DARLING_BUILD_DIR:?set DARLING_BUILD_DIR to the build directory the runs read (e.g. the one holding dserver/mldr-real)}"
 BUILD="${DARLING_BUILD_DIR}/dserver"
 # Built in /tmp, then installed by install_canon_locked, which takes root only where this user may not write.
-MLDR_TMP_BUILD="${TMPDIR:-/tmp}/mldr-build-$$"
+MLDR_TMP_BUILD=$(mktemp -d "${TMPDIR:-/tmp}/mldr-build.XXXXXXXX") || exit 1
 MLDR_REAL_BUILD="${BUILD}/mldr-real"
 SRC="${DARLING_SRC_DIR:-${SCRIPT_DIR}}/src"
 DS="${SRC}/external/darlingserver"
@@ -44,10 +44,8 @@ INPUTS=$(sh "$IMAGES" --inputs "$IMAGE") || { echo "$INPUTS"; exit 1; }
 python3 "${DS}/scripts/generate-rpc-wrappers.py" "${DRPC}/include/darlingserver/rpc.h" \
   "${DRPC}/internal-include/darlingserver/rpc.internal.h" "${DRPC}/src/rpc.c" '"../include/darlingserver/rpc.h"' || exit 1
 
-# one command a line: in an && list set -e lets a failed mkdir through, and the build would run where it stands
-rm -rf "${MLDR_TMP_BUILD}"
-mkdir -p "${MLDR_TMP_BUILD}"
 # START_MLDR_SCRATCH
+# mktemp -d already made a private directory; never rm -rf a path derived from $$
 # removed after a successful build; after a failed one it is what there is to read
 trap '_rc=$?
 if [ "$_rc" -eq 0 ]; then

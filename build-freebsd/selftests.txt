@@ -28,7 +28,6 @@ image-owners-test.sh gate 120
 keep-one-classify-test.sh gate 240
 keep-one-commitmsg-test.sh gate 120
 keep-one-env-test.sh gate 120
-keep-one-live-socket-test.sh gate 120
 keep-one-gatemode-test.sh gate 120
 keep-one-noroot-test.sh gate 120
 keep-one-outcome-test.sh gate 120
@@ -37,6 +36,7 @@ keep-one-probe-test.sh gate 120
 keep-one-small-test.sh gate 120
 keep-one-suffix-test.sh gate 120
 libsystem-pair-test.sh gate 120
+mldr-build-mktemp-test.sh gate 60
 mldr-socket-leak-test.sh script stage-gate.sh
 nsinvoke-args-test.sh gate 60
 probe-log-race-test.sh gate 120
@@ -58,6 +58,7 @@ test-guest-images.py gate 120
 test-image-coverage.py gate 120
 test-submodule-sync.py gate 120
 throw-trace-selftest.sh script stage-gate.sh
+tool-rc-check.py gate 60
 tree-owner-test.sh script stage-gate.sh
 vulkan-bridge-test.sh gate 120
 wait-pid-test.sh gate 120

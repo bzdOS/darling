@@ -13,10 +13,11 @@ import os
 import signal
 import subprocess
 import tempfile
+import time
 
 
 # START_SPAWN_TOOL
-# Contract: run_tool(argv, env=, cwd=, stdin=, stdout=, stderr=, capture_output=, errors=) starts argv
+# Contract: run_tool(argv, env=, cwd=, stdin=, stdout=, stderr=, capture_output=, errors=, timeout=) starts argv
 # with posix_spawnp and waits for it, returning a CompletedProcess like subprocess.run. env replaces
 # the child environment; cwd runs the child in that directory (a small shell cd then exec, because this
 # posix_spawn has no chdir file action). stdin: None inherits the parent's stdin, DEVNULL connects
@@ -26,8 +27,9 @@ import tempfile
 # stdout's target, or an open file object/fd to write there (the rebuild log). Captured text uses
 # universal newlines (CRLF and a lone CR become LF) and errors="replace", like subprocess.run(text=True).
 # SIGPIPE stays default in the child so a pipeline such as "yes | head" behaves as under subprocess.
+# timeout raises subprocess.TimeoutExpired after killing the child when it does not exit in time.
 def run_tool(argv, *, env=None, cwd=None, stdin=None, stdout=None, stderr=None,
-             capture_output=False, errors="replace"):
+             capture_output=False, errors="replace", timeout=None):
     if capture_output:
         stdout = stderr = subprocess.PIPE
     if stdout is None:
@@ -81,7 +83,20 @@ def run_tool(argv, *, env=None, cwd=None, stdin=None, stdout=None, stderr=None,
 
         pid = os.posix_spawnp(spawn_argv[0], spawn_argv, child_env,
                               setsigdef=(signal.SIGPIPE,), file_actions=tuple(actions))
-        code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        if timeout is None:
+            code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        else:
+            deadline = time.monotonic() + timeout
+            while True:
+                done, status = os.waitpid(pid, os.WNOHANG)
+                if done:
+                    code = os.waitstatus_to_exitcode(status)
+                    break
+                if time.monotonic() >= deadline:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                time.sleep(0.01)
 
         out_text = err_text = None
         if out_file is not None:

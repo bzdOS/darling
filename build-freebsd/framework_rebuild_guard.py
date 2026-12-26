@@ -4,7 +4,7 @@
 # PURPOSE: one pass over an image list: decide and record every row; a source file is hashed once per command run.
 # INTENT: same hashes, messages, records and exit codes as the shell guard it replaces; no cache between runs,
 #         because a branch switch touches files without changing them and a replacement can keep mtime and size.
-# DEPENDENCIES: framework-stage-list.txt or guest-image-list.txt, submodule-sync.py --key, md5, stat, freebsd-version.
+# DEPENDENCIES: framework-stage-list.txt or guest-image-list.txt, submodule-sync.py --key, stub_data_rules.py, md5, stat, freebsd-version.
 # PUBLIC_API: framework_rebuild_guard.py [--rebuild [image]|--check|--key|--nm <binary> <expected-kct>]
 #             framework_rebuild_guard.py --inputs <image> | --record <image> <inputs>
 # END_AI_HEADER
@@ -20,6 +20,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from spawn_tool import run_tool  # noqa: E402
+from stub_data_rules import run_gate  # noqa: E402
 
 READ_CHUNK = 1 << 20
 WORKERS = 8
@@ -179,12 +180,19 @@ class SourceIds:
     def tool_id(self, name):
         if name in self.tool_ids:
             return self.tool_ids[name]
-        script = ('_tp=$(PATH="$1"; command -v "$2") || exit 1\n'
-                  '_tv=$("$_tp" --version 2>/dev/null) || exit 1\n'
+        script = ('_tp=$(PATH="$1"; command -v "$2") || { printf \'tool-missing\\n\'; exit 0; }\n'
+                  '_tv=$("$_tp" --version) || exit 1\n'
                   'printf \'%s\\n%s\\n%s\\n\' "$_tv" "$(stat -L -f \'%z %m\' "$_tp")" "$(freebsd-version -u)" | md5 -q')
-        r = run_tool(['/bin/sh', '-c', script, 'sh', self.tool_path, name],
-                     capture_output=True)
-        ident = r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else None
+        r = run_tool(['/bin/sh', '-c', script, 'sh', self.tool_path, name], capture_output=True)
+        ident = r.stdout.strip()
+        if r.returncode == 0 and ident == 'tool-missing':
+            self.tool_ids[name] = None
+            return None
+        if r.returncode != 0:
+            why = (r.stderr.strip().splitlines() or ['exit %d' % r.returncode])[0]
+            raise SystemExit('tool-id failed for %s: %s' % (name, why))
+        if not ident:
+            raise SystemExit('tool-id failed for %s: empty version identity' % name)
         self.tool_ids[name] = ident
         return ident
 
@@ -282,21 +290,16 @@ def load_keys(list_path, src, only):
                         names.append(name)
     if not names:
         return {}
-    r = run_tool(['python3', os.path.join(src, 'build-freebsd/submodule-sync.py'), '--key'] + names,
-                 env=dict(os.environ, DARLING_SRC_DIR=src), capture_output=True)
-    # stderr from --key reaches the guard's stderr (same as shell `>&2` forwarding).
-    if r.stderr:
-        sys.stderr.write(r.stderr)
-        if not r.stderr.endswith('\n'):
-            sys.stderr.write('\n')
-        sys.stderr.flush()
-    if r.returncode != 0:
-        for line in r.stdout.splitlines():
-            if line.startswith('SUBMODULE-SYNC'):
-                print(line, file=sys.stderr)
-                sys.stderr.flush()
+    try:
+        out = run_gate(['python3', os.path.join(src, 'build-freebsd/submodule-sync.py'), '--key'] + names,
+                       env=dict(os.environ, DARLING_SRC_DIR=src))
+    except SystemExit as exc:
+        # --key prints "-" for a name absent from gitlinks and exits 1: a legitimate answer, not a tool crash
+        if "(exit 1): -" in str(exc) or "SUBMODULE-SYNC FAIL not a submodule under src/external:" in str(exc):
+            return {}
+        raise SystemExit('submodule-sync.py --key failed: %s' % exc)
     keys = {}
-    for name, line in zip(names, r.stdout.splitlines()):
+    for name, line in zip(names, out.splitlines()):
         if len(line) == 64 and all(c in '0123456789abcdef' for c in line):
             keys[name] = line
     return keys
@@ -337,8 +340,12 @@ def main():
         if not os.path.isfile(binary):
             print('STAGECHK FAIL framework=CoreText nm=missing')
             return 1
-        r = run_tool(['nm', '-g', binary], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        got = sum(1 for line in r.stdout.splitlines() if ' _kCT' in line)
+        try:
+            nm_out = run_gate(['nm', '-g', binary])
+        except SystemExit as exc:
+            print('STAGECHK FAIL framework=CoreText nm=tool-error: %s' % exc)
+            return 1
+        got = sum(1 for line in nm_out.splitlines() if ' _kCT' in line)
         if str(got) != want:
             print('STAGECHK FAIL framework=CoreText nm_kCT=%d expected=%s' % (got, want))
             return 1
@@ -414,12 +421,12 @@ def main():
                     return None
                 out.append('%s %s\n' % (s, ident))
         if sm:
-            r = run_tool(['python3', os.path.join(src, 'build-freebsd/submodule-sync.py'), '--parts'] + sm,
-                         env=dict(os.environ, DARLING_SRC_DIR=src), stdin=subprocess.DEVNULL,
-                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            if r.returncode != 0:
-                return None
-            out.append(r.stdout)
+            # a failed --parts is a source error; run_gate names the failure instead of dropping the parts
+            argv = ['python3', os.path.join(src, 'build-freebsd/submodule-sync.py'), '--parts'] + sm
+            try:
+                out.append(run_gate(argv, env=dict(os.environ, DARLING_SRC_DIR=src)))
+            except SystemExit as exc:
+                raise SystemExit('submodule-sync.py --parts failed: %s' % exc)
         return ''.join(out)
 
     rec_cache = {}
@@ -579,16 +586,19 @@ def main():
         res = ''
         if images.startswith('resources:'):
             res = images[len('resources:'):]
-            r = run_tool(['python3', os.path.join(src, 'build-freebsd/framework-resources.py'),
-                          '--src', src, '--list', res],
-                         capture_output=True)
-            if r.returncode != 0 or not r.stdout.strip():
-                print('STAGECHK FAIL framework=%s resources=no-list' % res)
-                sys.stderr.write(r.stdout + r.stderr)
+            try:
+                listing = run_gate(['python3', os.path.join(src, 'build-freebsd/framework-resources.py'),
+                                    '--src', src, '--list', res])
+            except SystemExit as exc:
+                print('STAGECHK FAIL framework=%s resources=no-list: framework-resources.py: %s' % (res, exc))
                 sys.stderr.flush()
                 rc = 1
                 continue
-            images = ' '.join(r.stdout.split())
+            if not listing.strip():
+                print('STAGECHK FAIL framework=%s resources=no-list' % res)
+                rc = 1
+                continue
+            images = ' '.join(listing.split())
         img_list = images.split()
         # filter rows the way the shell does, before hashing, so a row that exists but has a bad source
         # does not also print "no row lists".

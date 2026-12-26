@@ -14,10 +14,13 @@ Designed so chrome-wl-run.sh can call it as a pre-run step;
 the existing patch-dylib-compat.py handles idempotency for
 single-file calls.
 """
+import os
 import pathlib
 import struct
-import subprocess
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from stub_data_rules import run_gate  # noqa: E402
 
 
 def has_zero_compat(path):
@@ -109,19 +112,10 @@ def main():
             print(f"[DRY-RUN] would patch {rel}")
             patched_count += 1
             continue
-        # Call patch-dylib-compat.py on the single file
-        result = subprocess.run(
-            [sys.executable, str(patcher), str(dylib)],
-            capture_output=True, text=True, timeout=30,
-        )
-        output = result.stdout.strip()
-        stderr = result.stderr.strip()
-        if result.returncode == 0:
-            print(f"patched {rel}: {output}")
-            patched_count += 1
-        else:
-            print(f"SKIP {rel}: rc={result.returncode} {stderr}", file=sys.stderr)
-            skipped_count += 1
+        # Call patch-dylib-compat.py on the single file; a failed patch ends the run
+        output = run_gate([sys.executable, str(patcher), str(dylib)]).strip()
+        print(f"patched {rel}: {output}")
+        patched_count += 1
 
     summary = f"done: {patched_count} patched, {skipped_count} skipped ({len(zero_version_dylibs)} total zero-version)"
     if dry_run:

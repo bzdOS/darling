@@ -16,7 +16,9 @@ import struct
 import sys
 import tempfile
 import os
-import subprocess
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from stub_data_rules import is_macho_magic, run_gate  # noqa: E402
 
 OV = os.environ.get("DARLING_OVERLAY")
 if not OV:
@@ -47,6 +49,8 @@ def thin_exports(path):
     if not os.path.exists(path):
         return set()
     dd = open(path, "rb").read()
+    if not is_macho_magic(dd[:4]):
+        return set()
     if dd[:4] == b"\xca\xfe\xba\xbe":
         nf = struct.unpack_from(">I", dd, 4)[0]
         for i in range(nf):
@@ -57,8 +61,11 @@ def thin_exports(path):
     with tempfile.NamedTemporaryFile() as thin:
         thin.write(dd)
         thin.flush()
-        r = subprocess.run(["llvm-nm", "-g", thin.name], capture_output=True, text=True)
-    return set(l.split()[2] for l in r.stdout.splitlines()
+        try:
+            out = run_gate(["llvm-nm", "-g", thin.name])
+        except SystemExit as exc:
+            raise SystemExit(str(exc).replace(thin.name, path))
+    return set(l.split()[2] for l in out.splitlines()
                if len(l.split()) >= 3 and l.split()[1] in "TDBRWS")
 
 

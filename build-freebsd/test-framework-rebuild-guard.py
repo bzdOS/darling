@@ -15,7 +15,8 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 import sys
 sys.path.insert(0, HERE)
-from guard_stand import copy_stand, loaded_from
+from guard_stand import copy_stand, loaded_from, stand_files
+STAND_FILES = {"build-freebsd/" + n for n in stand_files()}
 IDENTITY = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
 ROW = "lib/One lib/Two | submodule:foo src/dir/ src/one.c | sh build.sh\n"
 
@@ -266,8 +267,8 @@ class Guard(unittest.TestCase):
                 fake.append("submodule:foo")
                 continue
             self.assertTrue(os.path.exists(os.path.join(HERE, os.pardir, s)), "no such source in the tree: " + s)
-            if s == "build-freebsd/spawn_tool.py":
-                shutil.copy(os.path.join(HERE, "spawn_tool.py"), os.path.join(self.src, s))
+            if s in STAND_FILES:
+                shutil.copy(os.path.join(HERE, s[len("build-freebsd/"):]), os.path.join(self.src, s))
             else:
                 self.put(s + "behaviors/x.c" if s.endswith("/") else s, "first\n")
             fake.append(s)

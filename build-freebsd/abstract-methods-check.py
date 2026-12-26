@@ -17,10 +17,11 @@ Usage: abstract-methods-check.py [--overlay DIR] [--src DIR]    prints ABSTRACT-
 """
 import os
 import re
-import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from stub_data_rules import run_gate  # noqa: E402
 IMAGES = (
     "System/Library/PrivateFrameworks/Onyx2D.framework/Versions/A/Onyx2D",
     "System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics",
@@ -218,13 +219,14 @@ def main(args):
                 path = os.path.join(base, name)
                 with open(path, errors="replace") as source:
                     sources.append((os.path.relpath(path, src), source.read()))
+    # START_OBJC_META_GATE
+    # Contract: an unreadable image ends the check with the image, exit code and first stderr line,
+    # not with an empty metadata dump.
     dumps = []
     for image in IMAGES:
         path = os.path.join(overlay, image)
-        run = subprocess.run(["llvm-objdump", "--macho", "--objc-meta-data", path], capture_output=True, text=True, errors="replace")
-        if run.returncode:
-            sys.exit("ABSTRACT-METHODS FAIL %s: %s" % (path, run.stderr.strip()[:200]))
-        dumps.append(run.stdout)
+        dumps.append(run_gate(["llvm-objdump", "--macho", "--objc-meta-data", path]))
+    # END_OBJC_META_GATE
     with open(os.path.join(HERE, "abstract-methods.txt")) as listed:
         return check(sources, dumps, read_decided(listed.read()))
 

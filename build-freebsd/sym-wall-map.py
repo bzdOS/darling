@@ -16,8 +16,11 @@ Usage:
   sym-wall-map.py <overlay-root> <out-missing> <macho> [<macho> ...]
 """
 import collections
-import subprocess
+import os
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from stub_data_rules import is_macho_magic, run_gate  # noqa: E402
 
 LC_LOAD_DYLIB = 0xC
 LC_LOAD_WEAK = 0x80000018
@@ -84,9 +87,16 @@ def exports_of(path):
 
 
 def exports_of_file(path):
-    r = subprocess.run(["nm", "-gU", path], capture_output=True, text=True)
+    # a non-Mach-O file is not a provider, before any tool is spawned
+    try:
+        with open(path, "rb") as f:
+            magic = f.read(4)
+    except OSError:
+        return set()
+    if not is_macho_magic(magic):
+        return set()
     have = set()
-    for line in r.stdout.splitlines():
+    for line in run_gate(["nm", "-gU", path]).splitlines():
         parts = line.split()
         if len(parts) >= 3:
             have.add(parts[2])

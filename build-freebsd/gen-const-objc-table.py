@@ -7,19 +7,26 @@ listed as { install path, symbol, nonzero }. nonzero is 1 when the 8 bytes in th
 pointer); a zero one is set at run time (a hand written constructor) or is a hole, the probe validates it only when
 the loaded value is not NULL.
 """
-import os, subprocess, sys
+import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import stub_data_rules as R
+from stub_data_rules import run_gate  # noqa: E402
 from importlib.machinery import SourceFileLoader
 
 here = os.path.dirname(os.path.abspath(__file__))
 cid = SourceFileLoader("cid", os.path.join(here, "check-import-data.py")).load_module()
 ov = sys.argv[1].rstrip("/")
 out = sys.argv[2]
+# START_STUB_LIST_GATE
+# Contract: a failed stub list ends generation with the script, overlay, code and first stderr line.
 env = dict(os.environ)
 env.pop("CHROME_APP", None)
-stubs = subprocess.run([sys.executable, os.path.join(here, "check-data-as-code.py"), "--overlay", ov, "--list-stubs"],
-                       capture_output=True, text=True, env=env).stdout.split()
+try:
+    stubs = run_gate([sys.executable, os.path.join(here, "check-data-as-code.py"),
+                      "--list-stubs", "--overlay", ov], env=env).split()
+except SystemExit as exc:
+    raise SystemExit("check-data-as-code.py --list-stubs failed: %s" % exc)
+# END_STUB_LIST_GATE
 rows = []
 for p in sorted(stubs):
     img = cid.Img(p)
@@ -34,7 +41,7 @@ with open(out, "w") as f:
     f.write("\t{ 0, 0, 0 }\n};\n")
 with open(out + ".libs", "w") as f:   # the images the table names: linked into the probe so the launcher stages their closure
     for i in sorted({r[0] for r in rows}):
-        ident = subprocess.run(["llvm-objdump", "--macho", "--dylib-id", ov + i], capture_output=True, text=True).stdout.split()
+        ident = run_gate(["llvm-objdump", "--macho", "--dylib-id", ov + i]).split()
         if i in ident:   # an image whose id differs from its path would add a dependency nothing can load
             f.write(ov + i + "\n")
 print("const-objc-table: %d constants (%d nonzero) in %d images" % (
