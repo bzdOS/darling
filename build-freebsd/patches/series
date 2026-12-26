@@ -1280,6 +1280,8 @@ corefoundation corefoundation-forwarding.patch
 corefoundation abi-classification.patch
 # cocotron-appkit-child-windows-backend.patch: child windows as subsurfaces and parented toplevels, input and lifecycle
 cocotron cocotron-appkit-child-windows-backend.patch
+# cocotron-appkit-child-windows-nswindow.patch: propagate child attachment, ordering and parent origin moves
+cocotron cocotron-appkit-child-windows-nswindow.patch
 cocotron cocotron-appkit-fallback-nsfont.patch
 cocotron cocotron-appkit-window-lookup-lifetime.patch
 # cocotron-appkit-child-window-red.patch: flush child input region and subsurface parent commits before a press

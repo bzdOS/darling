@@ -1,0 +1,148 @@
+diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
+index ef3225c..06d12f0 100644
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -51,6 +51,15 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ // The frame trace switch is asked while drawing: the environment is read once.
+ DARLING_ENV_SWITCH_CACHED(frameTraced, "DARLING_FRAME_TRACE")
+ 
++/* START_NSWINDOW_CHILD_BACKEND_API */
++/* The Wayland backend implements this category; other backends simply do not. */
++@interface CGWindow (WaylandChildWindowSupport)
++- (void) setParentPlatformWindow: (CGWindow *) parent;
++- (void) setChildOrdering: (NSInteger) ordering;
++- (void) setIgnoresMouseEvents: (BOOL) ignoresMouseEvents;
++@end
++/* END_NSWINDOW_CHILD_BACKEND_API */
++
+ const NSNotificationName NSWindowDidBecomeKeyNotification =
+         @"NSWindowDidBecomeKeyNotification";
+ const NSNotificationName NSWindowDidResignKeyNotification =
+@@ -986,10 +995,23 @@ static BOOL _allowsAutomaticWindowTabbing;
+ 
+     BOOL didSize = !NSEqualSizes(newFrame.size, _frame.size);
+     BOOL didMove = !NSEqualPoints(newFrame.origin, _frame.origin);
++    /* START_NSWINDOW_CHILD_FRAME_DELTA */
++    NSPoint parentDelta = NSMakePoint(newFrame.origin.x - _frame.origin.x,
++                                      newFrame.origin.y - _frame.origin.y);
++    /* END_NSWINDOW_CHILD_FRAME_DELTA */
+ 
+     _frame = newFrame;
+     _makeSureIsOnAScreen = YES;
+ 
++    /* START_NSWINDOW_CHILD_MOVE_ORDER */
++    /* Recompute the children's frames before the platform window commits their new positions. */
++    if (didMove && (parentDelta.x != 0 || parentDelta.y != 0)) {
++        [[[_childWindows copy] autorelease]
++                makeObjectsPerformSelector: @selector(_childWindowParentMovedBy:)
++                                withObject: [NSValue valueWithPoint: parentDelta]];
++    }
++    /* END_NSWINDOW_CHILD_MOVE_ORDER */
++
+     [_backgroundView setFrameSize: _frame.size];
+     [_platformWindow setFrame: _frame];
+ 
+@@ -1313,6 +1335,10 @@ static BOOL _allowsAutomaticWindowTabbing;
+ 
+ - (void) setIgnoresMouseEvents: (BOOL) value {
+     _ignoresMouseEvents = value;
++    /* START_NSWINDOW_CHILD_INPUT_REGION */
++    if ([_platformWindow respondsToSelector: @selector(setIgnoresMouseEvents:)])
++        [_platformWindow setIgnoresMouseEvents: value];
++    /* END_NSWINDOW_CHILD_INPUT_REGION */
+ }
+ 
+ - (void) setAspectRatio: (NSSize) value {
+@@ -1348,6 +1374,11 @@ static BOOL _allowsAutomaticWindowTabbing;
+ 
+ - (void) setParentWindow: (NSWindow *) value {
+     _parentWindow = value;
++    /* START_NSWINDOW_CHILD_SETPARENT */
++    /* A shown window gets a fresh surface when its role changes; the backend decides. */
++    if ([_platformWindow respondsToSelector: @selector(setParentPlatformWindow:)])
++        [_platformWindow setParentPlatformWindow: [value platformWindow]];
++    /* END_NSWINDOW_CHILD_SETPARENT */
+ }
+ 
+ - (void) setPreservesContentDuringLiveResize: (BOOL) value {
+@@ -1813,11 +1844,16 @@ static BOOL _allowsAutomaticWindowTabbing;
+         _childWindows = [NSMutableArray new];
+     }
+ 
++    /* START_NSWINDOW_CHILD_ADD */
++    /* Set the ordering before -setParentWindow:, which may create the child's platform window. */
++    child->_childOrdering = ordered;
+     [_childWindows addObject: child];
+     [child setParentWindow: self];
++    if ([[child platformWindow] respondsToSelector: @selector(setChildOrdering:)])
++        [[child platformWindow] setChildOrdering: ordered];
++    /* END_NSWINDOW_CHILD_ADD */
+     /* START_NSWINDOW_CHILD_ORDER */
+     // the child is ordered in next to the receiver; the key and main windows stay as they are
+-    child->_childOrdering = ordered;
+     [child _orderAsChildWindow];
+     /* END_NSWINDOW_CHILD_ORDER */
+ }
+@@ -1830,6 +1866,10 @@ static BOOL _allowsAutomaticWindowTabbing;
+ 
+ - (void) _parentWindowDidClose: (NSWindow *) parent {
+     [self orderOut: nil];
++    /* START_NSWINDOW_CHILD_PARENT_CLOSE */
++    /* The parent surface is about to go away: drop the attachment before that happens. */
++    [self setParentWindow: nil];
++    /* END_NSWINDOW_CHILD_PARENT_CLOSE */
+ }
+ 
+ /* START_NSWINDOW_CHILD_ORDER */
+@@ -1868,6 +1908,27 @@ static BOOL _allowsAutomaticWindowTabbing;
+ - (void) _parentWindowDidChangeFrame: (NSWindow *) parent {
+ }
+ 
++/* START_NSWINDOW_CHILD_PARENT_MOVED */
++/* Called with the change of the parent's origin: on macOS child windows travel with the
++ * parent's bottom-left corner, so a resize leaves them where they are. -setFrame: takes
++ * care of notifying this window's own children once. */
++- (void) _childWindowParentMovedBy: (NSValue *) deltaValue {
++    NSPoint delta = [deltaValue pointValue];
++    if (delta.x == 0 && delta.y == 0)
++        return;
++    NSRect moved = _frame;
++    moved.origin.x += delta.x;
++    moved.origin.y += delta.y;
++    [self setFrame: moved display: NO];
++}
++/* END_NSWINDOW_CHILD_PARENT_MOVED */
++
++/* START_NSWINDOW_CHILD_ORDERING */
++- (NSInteger) waylandChildOrdering {
++    return _childOrdering;
++}
++/* END_NSWINDOW_CHILD_ORDERING */
++
+ - (void) _parentWindowDidExitMove: (NSWindow *) parent {
+     [self _orderAsChildWindow];
+ }
+@@ -3647,12 +3708,23 @@ static BOOL _allowsAutomaticWindowTabbing;
+         frame.size.height = MAX(NSHeight(frame), minSize.height);
+     }
+ 
++    /* START_NSWINDOW_CHILD_BACKEND_DELTA */
++    NSPoint parentDelta = NSMakePoint(frame.origin.x - _frame.origin.x,
++                                      frame.origin.y - _frame.origin.y);
++    /* END_NSWINDOW_CHILD_BACKEND_DELTA */
+     // We don't want the miniaturized frame.
+     if (![self isMiniaturized]) {
+         _frame = frame;
+     }
+ 
+     _makeSureIsOnAScreen = YES;
++    /* START_NSWINDOW_CHILD_BACKEND_MOVE */
++    if (parentDelta.x != 0 || parentDelta.y != 0) {
++        [[[_childWindows copy] autorelease]
++                makeObjectsPerformSelector: @selector(_childWindowParentMovedBy:)
++                                withObject: [NSValue valueWithPoint: parentDelta]];
++    }
++    /* END_NSWINDOW_CHILD_BACKEND_MOVE */
+ 
+     [self _setSheetOriginAndFront];
+     [[[_childWindows copy] autorelease]
