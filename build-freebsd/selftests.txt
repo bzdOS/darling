@@ -41,6 +41,7 @@ mldr-build-mktemp-test.sh gate 60
 mldr-socket-leak-test.sh script stage-gate.sh
 nsinvoke-args-test.sh gate 60
 nsinvoke-stret-guard-test.sh gate 60
+solo-probes-parallel-test.sh gate 60
 probe-log-race-test.sh gate 120
 probe-log-sync-test.sh gate 120
 rebuild-stub-data-test.sh gate 120

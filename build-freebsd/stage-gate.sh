@@ -81,6 +81,55 @@ fi
 # and the gate exits 1 at the end if any line was red. Without it the first red line exits 1 as before.
 RED=0
 stage_fail() { RED=1; [ "${STAGE_GATE_RUN_ALL:-0}" = 1 ] || exit 1; }
+HERE=$(cd "$(dirname "$0")" && pwd); . "$HERE/solo-probes-parallel.sh"; SRCD="${DARLING_SRC_DIR:-$(cd "$HERE/.." && pwd)}"
+# Host checks run before any guest: the first minute of the gate must stop on a red host check.
+# START_SERVER_HOST_CHECKS
+# Host checks, no guest: which call a reply of darlingserver belongs to (rpc-own-reply-check.sh), how long the memory
+# of a shared region lives (shared-memory-selftest), what a message with descriptors, a refused one or a full peer does
+# to the send queue (message-selftest), what a kqueue channel client may do to the event loop (monitor-selftest), where the
+# guest's Desktop, Downloads and the like lead (user-dirs-selftest), that
+# the build goes red on a failing step and builds an image again when its inputs changed (test-build-inputs.sh), that
+# the CPU time told of tasks and threads never goes back (cpu-times-check.sh), that a build leaves nothing of root's
+# in a tree of its user (tree-owner-test.sh), that no script writes a fixed name in /tmp (fixed-tmp-names-check.sh), and
+# that a framework installs every resource its sources ask for by name (framework-resources-check.sh).
+# One line each, <NAME> pass|FAIL; a check that could not be built is a FAIL too.
+# They share nothing (each works in its own temporary directory), so they run side by side; the lines come out in the
+# order of the list once all of them have ended, and a check that leaves no status is a FAIL.
+host_checks() { # "NAME script" ...
+	_hcd=$(mktemp -d "${TMPDIR:-/tmp}/host-checks.XXXXXX") || { echo "STAGECHK FAIL host-checks=FAIL (no temporary directory)"; stage_fail; return 0; }
+	_hcp=""; _hcf=0
+	for _hc in "$@"; do
+		_hcn=${_hc%% *}
+		( DARLING_SRC_DIR="$SRCD" sh "$HERE/${_hc#* }" > "$_hcd/$_hcn.log" 2>&1; echo $? > "$_hcd/$_hcn.rc" ) &
+		_hcp="$_hcp $!"
+	done
+	wait $_hcp
+	for _hc in "$@"; do
+		_hcn=${_hc%% *}; _hcr=$(cat "$_hcd/$_hcn.rc" 2>/dev/null)
+		if [ "$_hcr" = 0 ]; then echo "$_hcn pass"
+		else
+			echo "$_hcn FAIL rc=${_hcr:-none}"; tail -20 "$_hcd/$_hcn.log"
+			echo "STAGECHK FAIL $(echo "$_hcn" | tr A-Z a-z)=FAIL"; _hcf=1
+		fi
+	done
+	rm -rf "$_hcd"
+	[ "$_hcf" = 0 ] || stage_fail
+}
+host_checks "RPC-REPLY rpc-own-reply-check.sh" "SHARED-MEMORY shared-memory-selftest/run.sh" \
+	"SEND-QUEUE message-selftest/run.sh" "EVENT-LOOP monitor-selftest/run.sh" "USER-DIRS user-dirs-selftest/run.sh" "BUILD-INPUTS test-build-inputs.sh" \
+	"CPU-TIMES cpu-times-check.sh" "TREE-OWNER tree-owner-test.sh" "FIXED-TMP-NAMES fixed-tmp-names-check.sh" \
+	"MEDIA-WORDS media-words-check.sh" "CSOPS-SIGNATURE csops-signature-test.sh" \
+	"QUIET-START ../tests/host/mldr-quiet-start-test.sh" \
+	"ABSTRACT-METHODS abstract-methods-check.sh" \
+	"FRAMEWORK-RESOURCES framework-resources-check.sh" \
+	"SELFTESTS selftests-run.sh"
+# END_SERVER_HOST_CHECKS
+# START_GUEST_COPY_CHECK
+# Host check of mldr's guest copy primitive and its fault recovery (guest-copy-test.sh):
+# no guest, no overlay, one line GUEST-COPY-TEST pass|fail; a failure fails the gate.
+[ "${STAGE_GATE_GUEST_COPY_RUN:-1}" = 1 ] && { _gc=$(sh "$HERE/guest-copy-test.sh" 2>&1 | grep -a '^GUEST-COPY-TEST' | tail -1); echo "${_gc:-GUEST-COPY-TEST fail no-verdict}"; case "$_gc" in "GUEST-COPY-TEST pass"*) ;; *) echo "STAGECHK FAIL guest-copy=FAIL"; stage_fail;; esac; }
+# END_GUEST_COPY_CHECK
+
 SO="${STAGED_OVERLAY:-/tmp/darling-local-overlay}"; W="$DARLING_BUILD_DIR/stub-data"
 # START_FRAMEWORK_REBUILD
 # Contract: before any md5 comparison, bring staged frameworks whose source is newer (or whose
@@ -302,7 +351,6 @@ EOT
 gate_image_scan
 # CoreFoundation must carry its initializer (LC_ROUTINES or a __mod_init_func entry for ___CFInitialize): cfinit-check.sh --static.
 # STAGE_GATE_CFINIT_RUN=1 also runs the guest probe (CFINIT-VERDICT line; it starts its own darlingserver, so it is off by default).
-HERE=$(cd "$(dirname "$0")" && pwd); SRCD="${DARLING_SRC_DIR:-$(cd "$HERE/.." && pwd)}"
 if ! DARLING_SRC_DIR="$SRCD" sh "$HERE/cfinit-check.sh" --static >/dev/null 2>&1; then
 	echo "STAGECHK FAIL cfinit=FAIL (CoreFoundation has no LC_ROUTINES and no ___CFInitialize __mod_init_func entry; see build-freebsd/cfinit-check.sh)"; stage_fail
 fi
@@ -405,7 +453,21 @@ if [ "$STAGED_ONCE" = 1 ] && { [ "${DARLING_KEEP_LOCAL:-0}" = 1 ] || [ "${STAGE_
 	echo "STAGECHK re-eval after STAGE-ONCE images=$n bad=${bad:-none}"
 fi
 # END_GATE_STAGED_REEVAL
-[ "${STAGE_GATE_FORK_RUN:-1}" = 1 ] && gate_probe FORK run-fork-fail-probe.sh
+# START_SOLO_PARALLEL_LAUNCH
+# The eight short solo probes run in the background under the kept guest root
+# while GUEST-CONTRACTS holds .darling-run.lock; their verdicts are collected
+# below in the original order. STAGE_GATE_SOLO_PARALLEL=0 restores serial mode.
+solo_parallel_begin
+[ "${STAGE_GATE_FORK_RUN:-1}" = 1 ] && solo_parallel_launch FORK "gate_probe FORK run-fork-fail-probe.sh"
+[ "${STAGE_GATE_FONTRESOLVE_RUN:-1}" = 1 ] && solo_parallel_launch FONT-RESOLVE "gate_probe FONT-RESOLVE font-resolve-probe.sh"
+[ "${STAGE_GATE_PTATTACH_RUN:-1}" = 1 ] && solo_parallel_launch PTATTACH "sh \"\$HERE/probes/ptattach-build.sh\" >/dev/null 2>&1; if [ -n \"\$DARLING_LOCK_HELD\" ]; then DARLING_SRC_DIR=\"\$SRCD\" sh \"\$HERE/probes/ptattach-run.sh\" 2>/dev/null; else lockf -t 0 \"\$DARLING_BUILD_DIR/.darling-run.lock\" env DARLING_LOCK_HELD=1 DARLING_SRC_DIR=\"\$SRCD\" sh \"\$HERE/probes/ptattach-run.sh\" 2>/dev/null; [ \$? -eq 75 ] && echo \"PTATTACH skipped lock-busy\"; fi | grep -a \"^PTATTACH\" | tail -1"
+[ "${STAGE_GATE_PSYNCH_RING_RUN:-1}" = 1 ] && solo_parallel_launch PSYNCH-RING "sh \"\$HERE/probes/psynch-ring-build.sh\" >/dev/null 2>&1; if [ -n \"\$DARLING_LOCK_HELD\" ]; then DARLING_SRC_DIR=\"\$SRCD\" sh \"\$HERE/probes/psynch-ring-run.sh\" 2>/dev/null; else lockf -t 0 \"\$DARLING_BUILD_DIR/.darling-run.lock\" env DARLING_LOCK_HELD=1 DARLING_SRC_DIR=\"\$SRCD\" sh \"\$HERE/probes/psynch-ring-run.sh\" 2>/dev/null; [ \$? -eq 75 ] && echo \"PSYNCH-RING skipped lock-busy\"; fi | grep -a \"^PSYNCH-RING\\|^RWLABEL\" | tail -2"
+[ "${STAGE_GATE_CATXKVC_RUN:-1}" = 1 ] && solo_parallel_launch CATX-KVC "sh \"\$HERE/probes/catx-kvc-build.sh\" >/dev/null 2>&1; if [ -n \"\$DARLING_LOCK_HELD\" ]; then DARLING_SRC_DIR=\"\$SRCD\" sh \"\$HERE/probes/catx-kvc-run.sh\" 2>/dev/null; else lockf -t 0 \"\$DARLING_BUILD_DIR/.darling-run.lock\" env DARLING_LOCK_HELD=1 DARLING_SRC_DIR=\"\$SRCD\" sh \"\$HERE/probes/catx-kvc-run.sh\" 2>/dev/null; [ \$? -eq 75 ] && echo \"CATX-KVC-PROOF skipped lock-busy\"; fi | grep -a \"^CATX-KVC-PROOF\" | tail -1"
+[ "${STAGE_GATE_FONTFAMILIES_RUN:-1}" = 1 ] && solo_parallel_launch FONT-FAMILIES "gate_probe FONT-FAMILIES font-families-probe.sh"
+[ "${STAGE_GATE_IMAGEIO_RUN:-1}" = 1 ] && solo_parallel_launch IMAGEIO "if [ -n \"\$DARLING_LOCK_HELD\" ]; then DARLING_SRC_DIR=\"\$SRCD\" sh \"\$HERE/probes/imageio-run.sh\" 2>/dev/null; else lockf -t 0 \"\$DARLING_BUILD_DIR/.darling-run.lock\" env DARLING_LOCK_HELD=1 DARLING_SRC_DIR=\"\$SRCD\" sh \"\$HERE/probes/imageio-run.sh\" 2>/dev/null; [ \$? -eq 75 ] && echo \"IMAGEIO-DECODE skipped lock-busy\"; fi | grep -a \"^IMAGEIO-DECODE\\|^IMGREP-NULL\\|^IMAGEIO-PAK\\|^IMAGEIO-PREMULT\""
+[ "${STAGE_GATE_LAYERDRAW_RUN:-1}" = 1 ] && solo_parallel_launch LAYER-DRAW "gate_probe LAYER-DRAW layer-draw-probe.sh"
+# END_SOLO_PARALLEL_LAUNCH
+solo_parallel_finish FORK
 # START_GATE_CONTRACTS
 # GUEST-CONTRACTS: what the guest kernel promises, checked by the probes of guest-contracts.txt in one guest start
 # (GUEST-CONTRACTS-VERDICT pass|FAIL). A new probe is a line in that file; a line marked "full" runs with
@@ -415,6 +477,15 @@ if [ "${STAGE_GATE_CONTRACTS_RUN:-1}" = 1 ]; then
 	gate_probe GUEST-CONTRACTS guest-probe.sh --list=guest-contracts.txt
 elif [ "${STAGE_GATE_RUN_ALL:-0}" = 1 ]; then echo "GUEST-CONTRACTS-VERDICT skipped (RUN=0)"; fi
 # END_GATE_CONTRACTS
+# START_SOLO_PARALLEL_COLLECT
+solo_parallel_finish FONT-RESOLVE
+solo_parallel_finish PTATTACH
+solo_parallel_finish PSYNCH-RING
+solo_parallel_finish CATX-KVC
+solo_parallel_finish FONT-FAMILIES
+solo_parallel_finish IMAGEIO
+solo_parallel_finish LAYER-DRAW
+# END_SOLO_PARALLEL_COLLECT
 # VMMAP-WRITE: write-after-map/protect/remap probe (needs tests/vm-map-write-probe-macho, build-vm-map-write-probe.sh); off (=0) until the darlingserver adjacent-entry fix is deployed.
 # remap copy=FALSE still KERN_FAILURE in dtape_vm_map_remap (VMMAP-WRITE off by default)
 [ "${STAGE_GATE_VMMAP_RUN:-0}" = 1 ] && gate_probe VMMAP-WRITE vm-map-write-probe.sh
@@ -426,36 +497,19 @@ elif [ "${STAGE_GATE_RUN_ALL:-0}" = 1 ]; then echo "GUEST-CONTRACTS-VERDICT skip
 [ "${STAGE_GATE_FONTMETRICS_RUN:-1}" = 1 ] && gate_probe FONT-METRICS font-metrics-probe.sh
 #   FONT-RESOLVE: with darling-extras.dylib injected (as Chrome runs) CTFontCreateWithName("Helvetica",12) and +[NSFont systemFontOfSize:12] are
 #          not nil and the flat lookup of CTFontCreateWithName is not answered by darling-extras (font-resolve-probe.sh builds its own binary).
-[ "${STAGE_GATE_FONTRESOLVE_RUN:-1}" = 1 ] && gate_probe FONT-RESOLVE font-resolve-probe.sh
-#   CATX-KEYS: the key of +[CATransaction setValue:forKey:] that Chrome passes (kCATransactionDisableActions) is non-null in every image that exports it
-#          (static check of the overlay, no run; catx-keys-probe.sh). A NULL key raises "not key value coding compliant for the key (null)".
 [ "${STAGE_GATE_CATXKEYS_RUN:-1}" = 1 ] && { _c=$(DARLING_SRC_DIR="$SRCD" sh "$HERE/catx-keys-probe.sh" 2>&1 | grep -a "^CATX-KEYS" | tail -1); echo "${_c:-CATX-KEYS fail no-verdict}"; case "$_c" in "CATX-KEYS pass"*) ;; *) echo "STAGECHK FAIL catx-keys=FAIL"; stage_fail;; esac; }
 #   NULL-CONST: no string constant (NSString * / CFStringRef) that the Chrome framework or its helpers import is a zero object in the image that provides it
 [ "${STAGE_GATE_NULLCONST_RUN:-1}" = 1 ] && { _n=$(DARLING_SRC_DIR="$SRCD" sh "$HERE/null-const-probe.sh" 2>&1 | grep -a "^NULL-CONST" | tail -1); echo "${_n:-NULL-CONST fail no-verdict}"; case "$_n" in "NULL-CONST pass"*) ;; *) echo "STAGECHK FAIL null-const=FAIL"; stage_fail;; esac; }
 #   PTATTACH: concurrent PT_ATTACH on one pid must not fail (probes/ptattach-build.sh builds tests/ptattach-probe-macho; probes/ptattach-run.sh
 #          prints PTATTACH pass|fail calls= fail=; needs the darlingserver with the memory-access serialization). Runs under the shared run lock.
-[ "${STAGE_GATE_PTATTACH_RUN:-1}" = 1 ] && { orphan_begin; _p=$(sh "$HERE/probes/ptattach-build.sh" >/dev/null 2>&1; if [ -n "$DARLING_LOCK_HELD" ]; then DARLING_SRC_DIR="$SRCD" sh "$HERE/probes/ptattach-run.sh" 2>/dev/null
-	else lockf -t 0 "$DARLING_BUILD_DIR/.darling-run.lock" env DARLING_LOCK_HELD=1 DARLING_SRC_DIR="$SRCD" sh "$HERE/probes/ptattach-run.sh" 2>/dev/null; [ $? -eq 75 ] && echo "PTATTACH skipped lock-busy"; fi | grep -a "^PTATTACH" | tail -1); echo "${_p:-PTATTACH fail no-verdict}"; case "$_p" in "PTATTACH pass"*|"PTATTACH skipped"*) ;; *) echo "STAGECHK FAIL ptattach=FAIL"; stage_fail;; esac; orphan_end PTATTACH; }
 # PSYNCH-RING + RWLABEL: psynch ring probe (probes/psynch-ring-run.sh), needs the server built with darlingserver-psynch-ring.patch.
-[ "${STAGE_GATE_PSYNCH_RING_RUN:-1}" = 1 ] && { orphan_begin; _p=$(sh "$HERE/probes/psynch-ring-build.sh" >/dev/null 2>&1; if [ -n "$DARLING_LOCK_HELD" ]; then DARLING_SRC_DIR="$SRCD" sh "$HERE/probes/psynch-ring-run.sh" 2>/dev/null
-	else lockf -t 0 "$DARLING_BUILD_DIR/.darling-run.lock" env DARLING_LOCK_HELD=1 DARLING_SRC_DIR="$SRCD" sh "$HERE/probes/psynch-ring-run.sh" 2>/dev/null; [ $? -eq 75 ] && echo "PSYNCH-RING skipped lock-busy"; fi | grep -a "^PSYNCH-RING\|^RWLABEL" | tail -2); echo "${_p:-PSYNCH-RING fail no-verdict}"; case "$_p" in *"fail"*|"") echo "STAGECHK FAIL psynch-ring=FAIL"; stage_fail;; esac; orphan_end PSYNCH-RING; }
 # CATX-KVC: +[CATransaction setValue:forKey:kCATransactionDisableActions] must not raise (probes/catx-kvc-run.sh).
-[ "${STAGE_GATE_CATXKVC_RUN:-1}" = 1 ] && { orphan_begin; _k=$(sh "$HERE/probes/catx-kvc-build.sh" >/dev/null 2>&1; if [ -n "$DARLING_LOCK_HELD" ]; then DARLING_SRC_DIR="$SRCD" sh "$HERE/probes/catx-kvc-run.sh" 2>/dev/null
-	else lockf -t 0 "$DARLING_BUILD_DIR/.darling-run.lock" env DARLING_LOCK_HELD=1 DARLING_SRC_DIR="$SRCD" sh "$HERE/probes/catx-kvc-run.sh" 2>/dev/null; [ $? -eq 75 ] && echo "CATX-KVC-PROOF skipped lock-busy"; fi | grep -a "^CATX-KVC-PROOF" | tail -1); echo "${_k:-CATX-KVC-PROOF no-verdict}"; case "$_k" in *"throws=n"*|"CATX-KVC-PROOF skipped"*) ;; *) echo "STAGECHK FAIL catx-kvc=FAIL"; stage_fail;; esac; orphan_end CATX-KVC; }
 #   FONT-FAMILIES: [[NSDisplay currentDisplay] allFontFamilyNames] answers a non-empty set and does not raise "only defined for abstract class";
 #          the method must come from the Wayland backend bundle itself (font-families-probe.sh).
-[ "${STAGE_GATE_FONTFAMILIES_RUN:-1}" = 1 ] && gate_probe FONT-FAMILIES font-families-probe.sh
 # IMAGEIO-DECODE + IMGREP-NULL (on by default, STAGE_GATE_IMAGEIO_RUN=0 turns it off): the real ImageIO decodes a generated 8-bit PNG (size matches) and gives a NULL source for garbage;
 #          +[NSBitmapImageRep canInitWithData:] on garbage answers NO without crashing (probes/imageio-run.sh, runs under the shared run lock).
 # IMAGEIO-PAK + IMAGEIO-PREMULT (same run): icons of the application's resource pack decode like the reference and their
 #          semi-transparent pixels are premultiplied. Without the pack neither is green: each says "not verified".
-[ "${STAGE_GATE_IMAGEIO_RUN:-1}" = 1 ] && { orphan_begin; _i=$(if [ -n "$DARLING_LOCK_HELD" ]; then DARLING_SRC_DIR="$SRCD" sh "$HERE/probes/imageio-run.sh" 2>/dev/null
-	else lockf -t 0 "$DARLING_BUILD_DIR/.darling-run.lock" env DARLING_LOCK_HELD=1 DARLING_SRC_DIR="$SRCD" sh "$HERE/probes/imageio-run.sh" 2>/dev/null; [ $? -eq 75 ] && echo "IMAGEIO-DECODE skipped lock-busy"; fi | grep -a "^IMAGEIO-DECODE\|^IMGREP-NULL\|^IMAGEIO-PAK\|^IMAGEIO-PREMULT")
-	[ -n "$_i" ] || _i="IMAGEIO-DECODE FAIL no-verdict"; echo "$_i"
-	case "$_i" in *"IMAGEIO-DECODE pass"*|*"IMAGEIO-DECODE skipped"*) ;; *) echo "STAGECHK FAIL imageio-decode=FAIL"; stage_fail;; esac
-	case "$_i" in *"IMGREP-NULL pass"*|*"IMAGEIO-DECODE skipped"*) ;; *) echo "STAGECHK FAIL imgrep-null=FAIL"; stage_fail;; esac
-	case "$_i" in *"IMAGEIO-PAK pass"*|*"IMAGEIO-DECODE skipped"*) ;; *"IMAGEIO-PAK skipped no-pak"*) echo "IMAGEIO-PAK not verified: no resource pack";; *) echo "STAGECHK FAIL imageio-pak=FAIL"; stage_fail;; esac
-	case "$_i" in *"IMAGEIO-PREMULT pass"*|*"IMAGEIO-DECODE skipped"*) ;; *"IMAGEIO-PAK skipped no-pak"*|*"IMAGEIO-PREMULT skipped incomplete"*) echo "IMAGEIO-PREMULT not verified: no complete icon check";; *) echo "STAGECHK FAIL imageio-premult=FAIL"; stage_fail;; esac; orphan_end IMAGEIO; }
 # STAGE_GATE_SURVIVE_RUN=1 also runs the darlingserver survival probe (DSERVER-SURVIVE-VERDICT: malformed requests and a client killed
 # mid-call must not take the server down; about 75 s, so off by default); needs tests/dserver-survive-probe-macho.
 [ "${STAGE_GATE_SURVIVE_RUN:-0}" = 1 ] && gate_probe DSERVER-SURVIVE run-dserver-survive-probe.sh
@@ -518,7 +572,6 @@ elif [ "${STAGE_GATE_RUN_ALL:-0}" = 1 ]; then echo "AUDIO-OUT-PROBE-VERDICT skip
 # LAYER-DRAW: layer output as a browser's software path uses it, in an own headless sway (LAYER-DRAW-VERDICT, about
 # 20 s): the pixels of the drawn layer tree and, inside the guest, the CA names taken from QuartzCoreExtras, layer
 # context detaching, transaction groups and the IOSurface use count.
-[ "${STAGE_GATE_LAYERDRAW_RUN:-1}" = 1 ] && gate_probe LAYER-DRAW layer-draw-probe.sh
 # STAGED-MUTATED: after the last shared-staging probe the staged overlay files must hash as they did right after staging.
 if [ "$STAGED_ONCE" = 1 ]; then
 	stage_check || { echo "STAGECHK FAIL staged-mutated=FAIL (staged tree mutated)"; stage_fail; }
@@ -595,52 +648,6 @@ python3 "$HERE/linux-syscall-coverage.py" --check --src "$SRCD/src/startup/mldr/
 	--guest "$SRCD/src/external/xnu/darling/src/libsystem_kernel" \
 	|| { echo "STAGECHK FAIL linux-syscalls=FAIL"; stage_fail; }
 # END_LINUX_SYSCALLS
-# START_SERVER_HOST_CHECKS
-# Host checks, no guest: which call a reply of darlingserver belongs to (rpc-own-reply-check.sh), how long the memory
-# of a shared region lives (shared-memory-selftest), what a message with descriptors, a refused one or a full peer does
-# to the send queue (message-selftest), what a kqueue channel client may do to the event loop (monitor-selftest), where the
-# guest's Desktop, Downloads and the like lead (user-dirs-selftest), that
-# the build goes red on a failing step and builds an image again when its inputs changed (test-build-inputs.sh), that
-# the CPU time told of tasks and threads never goes back (cpu-times-check.sh), that a build leaves nothing of root's
-# in a tree of its user (tree-owner-test.sh), that no script writes a fixed name in /tmp (fixed-tmp-names-check.sh), and
-# that a framework installs every resource its sources ask for by name (framework-resources-check.sh).
-# One line each, <NAME> pass|FAIL; a check that could not be built is a FAIL too.
-# They share nothing (each works in its own temporary directory), so they run side by side; the lines come out in the
-# order of the list once all of them have ended, and a check that leaves no status is a FAIL.
-host_checks() { # "NAME script" ...
-	_hcd=$(mktemp -d "${TMPDIR:-/tmp}/host-checks.XXXXXX") || { echo "STAGECHK FAIL host-checks=FAIL (no temporary directory)"; stage_fail; return 0; }
-	_hcp=""; _hcf=0
-	for _hc in "$@"; do
-		_hcn=${_hc%% *}
-		( DARLING_SRC_DIR="$SRCD" sh "$HERE/${_hc#* }" > "$_hcd/$_hcn.log" 2>&1; echo $? > "$_hcd/$_hcn.rc" ) &
-		_hcp="$_hcp $!"
-	done
-	wait $_hcp
-	for _hc in "$@"; do
-		_hcn=${_hc%% *}; _hcr=$(cat "$_hcd/$_hcn.rc" 2>/dev/null)
-		if [ "$_hcr" = 0 ]; then echo "$_hcn pass"
-		else
-			echo "$_hcn FAIL rc=${_hcr:-none}"; tail -20 "$_hcd/$_hcn.log"
-			echo "STAGECHK FAIL $(echo "$_hcn" | tr A-Z a-z)=FAIL"; _hcf=1
-		fi
-	done
-	rm -rf "$_hcd"
-	[ "$_hcf" = 0 ] || stage_fail
-}
-host_checks "RPC-REPLY rpc-own-reply-check.sh" "SHARED-MEMORY shared-memory-selftest/run.sh" \
-	"SEND-QUEUE message-selftest/run.sh" "EVENT-LOOP monitor-selftest/run.sh" "USER-DIRS user-dirs-selftest/run.sh" "BUILD-INPUTS test-build-inputs.sh" \
-	"CPU-TIMES cpu-times-check.sh" "TREE-OWNER tree-owner-test.sh" "FIXED-TMP-NAMES fixed-tmp-names-check.sh" \
-	"MEDIA-WORDS media-words-check.sh" "CSOPS-SIGNATURE csops-signature-test.sh" \
-	"QUIET-START ../tests/host/mldr-quiet-start-test.sh" \
-	"ABSTRACT-METHODS abstract-methods-check.sh" \
-	"FRAMEWORK-RESOURCES framework-resources-check.sh" \
-	"SELFTESTS selftests-run.sh"
-# END_SERVER_HOST_CHECKS
-# START_GUEST_COPY_CHECK
-# Host check of mldr's guest copy primitive and its fault recovery (guest-copy-test.sh):
-# no guest, no overlay, one line GUEST-COPY-TEST pass|fail; a failure fails the gate.
-[ "${STAGE_GATE_GUEST_COPY_RUN:-1}" = 1 ] && { _gc=$(sh "$HERE/guest-copy-test.sh" 2>&1 | grep -a '^GUEST-COPY-TEST' | tail -1); echo "${_gc:-GUEST-COPY-TEST fail no-verdict}"; case "$_gc" in "GUEST-COPY-TEST pass"*) ;; *) echo "STAGECHK FAIL guest-copy=FAIL"; stage_fail;; esac; }
-# END_GUEST_COPY_CHECK
 # START_POST_BUILD_SELFTESTS
 # Built-tree selftests: after the build the host has DARLING_BUILD_DIR, the overlay, built host tools and
 # darlingserver, so these are no longer "guest" rows nobody calls. gate_probe gives them the same run lock,

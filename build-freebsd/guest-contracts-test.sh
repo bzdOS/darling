@@ -697,6 +697,13 @@ has "$T/out" "GUEST-CONTRACTS-VERDICT pass ok=1 retried=1" && has "$T/out" "PROB
 	! has "$T/out" STAGE-FAILED; ck gate-starved $?
 unset FAKE_METER
 
+# START_HOST_CHECKS_ORDER_TEST
+# Contract: the host self-checks of the tail run before the first guest probe, so a red one
+# stops the gate in its first minute instead of after the guest work.
+awk '!/^[[:space:]]*#/ && /gate_probe [A-Z]/ { if (!p) p = NR } /^host_checks "/ { h = NR } END { exit !(h && p && h < p) }' "$HERE/stage-gate.sh"
+ck host-checks-before-guests $?
+# END_HOST_CHECKS_ORDER_TEST
+
 # probe_server_crash and probe_server_gate, the way every probe reads the launcher's last word about the server
 crash_of() { # log lines; sets rc, the line found is in $T/out
 	printf '%s\n' "$@" >"$T/srv.log"
