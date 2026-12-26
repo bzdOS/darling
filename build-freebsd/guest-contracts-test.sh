@@ -57,7 +57,10 @@ probe_launch() {
 	# the staging/timing cases run the real launcher: its GUEST-EXEC wait and staging limit are not copied here
 	if [ -n "${PROBE_STAGING_LIMIT:-}" ]; then
 		_real_probe_launch "$_pl_log" "$_pl_wait" "$_pl_pat" "$@"
-		return $?
+		_pl_rc=$?
+		_pl_staging_pid=$_pl_pid
+		_pl_pid=
+		return $_pl_rc
 	fi
 	_pat=$_pl_pat
 	[ -n "$FAKE_SERVER" ] || { "$@" >"$_pl_log" 2>&1; return 0; }
@@ -71,7 +74,15 @@ probe_launch() {
 		sleep 1
 	done
 }
-probe_owned_kill() { :; }
+probe_owned_kill() {
+	[ -n "${_pl_staging_pid:-}" ] || return 0
+	_pl_target=$_pl_staging_pid
+	_pl_staging_pid=
+	for _p in "$_pl_target" $(_pl_descendants "$_pl_target"); do
+		kill -KILL "$_p" 2>/dev/null
+	done
+	wait "$_pl_target" 2>/dev/null
+}
 probe_sweep_run_dirs() { :; }
 EOT
 # the walk over the processes of the run is the real one
@@ -166,7 +177,7 @@ echo "PROBE-OK liar: all cases"
 exit 3
 EOT
 probe hang-probe <<'EOT'
-sleep 20
+exec sleep 3600
 EOT
 probe group-probe <<'EOT'
 echo "PROBE-OK group: signalled its group"
@@ -206,7 +217,7 @@ probe departing-probe <<'EOT'
 if [ "${FAKE_SAY:-}" = never-once ]; then
 	[ -e "$FAKE_DIR/once.departing" ] && FAKE_SAY=3 || { : >"$FAKE_DIR/once.departing"; FAKE_SAY=never; }
 fi
-[ "${FAKE_SAY:-3}" != never ] || { echo "PROBE kill-server"; exec sleep 60; }
+[ "${FAKE_SAY:-3}" != never ] || { echo "PROBE kill-server"; exec sleep 3600; }
 # open before the kill is asked for: an end of file is not missed
 exec 5<"$FAKE_DIR/lifetime"
 watch() { # number: 0 is the probe itself
@@ -252,14 +263,14 @@ runs() { wc -l <"$T/runs.$1" 2>/dev/null | tr -d ' '; }
 never() { # name, the body: every run of it is counted
 	{ echo "echo run >>\"\$FAKE_DIR/runs.$1\""; cat; } | probe "$1"
 }
-slow slow-probe 'exec sleep 20' 0
+slow slow-probe 'exec sleep 3600' 0
 slow limit-probe 'sleep 1; echo "PROBE-FAIL timeout limit: hung in case one"' 1
 slow hung-probe 'sleep 1; echo "PROBE-HANG: no progress"' 3
 slow alarm-probe 'sleep 1; kill -ALRM $$' 0
 # words that only look like the line of a failed case
-slow words-probe 'echo "ok wait: EBADF (9), BADLY failed to init, FAILSAFE, a check failed, bad=0"; exec sleep 20' 0
+slow words-probe 'echo "ok wait: EBADF (9), BADLY failed to init, FAILSAFE, a check failed, bad=0"; exec sleep 3600' 0
 never stuck-probe <<'EOT'
-exec sleep 20
+exec sleep 3600
 EOT
 never wrong-probe <<'EOT'
 echo "PROBE-FAIL wrong: got=3 want=4"
@@ -272,7 +283,7 @@ exit 1
 EOT
 never wrong-stuck-probe <<'EOT'
 echo "PROBE-FAIL wrong-stuck: got=3 want=4"
-exec sleep 20
+exec sleep 3600
 EOT
 never segv-probe <<'EOT'
 kill -SEGV $$
@@ -280,7 +291,7 @@ EOT
 # the line of a failed case, before a time runs out: each way the probes write one
 never case-fail-probe <<'EOT'
 echo "PROBE case vanish FAIL n=0 errno=0"
-exec sleep 20
+exec sleep 3600
 EOT
 never case-bad-probe <<'EOT'
 echo "TSW-BAD case=sleep result=4"
@@ -293,11 +304,11 @@ kill -ALRM $$
 EOT
 never case-check-probe <<'EOT'
 echo "check failed: the lock is held (case lock, line 7)"
-exec sleep 20
+exec sleep 3600
 EOT
 never case-lower-probe <<'EOT'
 echo "SPA vanish bad value=3"
-exec sleep 20
+exec sleep 3600
 EOT
 never status-probe <<'EOT'
 echo "PROBE-OK status: all cases"
@@ -370,7 +381,7 @@ crashed-server-probe 10' FAKE_METER=starved
 probe crash-again-probe <<'EOT'
 [ -e "$FAKE_DIR/once.crash-again-probe" ] && { echo "PROBE-OK crash-again: all cases"; echo "[launch] DSERVER-CRASH pid=1 signal=11"; exit 0; }
 : >"$FAKE_DIR/once.crash-again-probe"
-exec sleep 20
+exec sleep 3600
 EOT
 run_list 'crash-again-probe 1' FAKE_METER=starved
 [ "$rc" = 1 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT FAIL ok=1 fail=0 server:crash retried=1" ]; ck crash-in-second-run $?
@@ -525,18 +536,17 @@ run_list 'ok-probe 10'
 
 # guest root staging has its own limit, and the probe wait starts at GUEST-EXEC
 probe stage-slow-probe <<'EOT'
-echo "[launch] STAGE-STEP trees t=2s"
-sleep 2
-echo "[launch] GUEST-EXEC pid=1 t=2s"
-echo "PROBE-OK stage-slow: all cases"
+echo "[launch] STAGE-STEP trees t=6s"
+sleep 6
+printf '[launch] GUEST-EXEC pid=1 t=6s\nPROBE-OK stage-slow: all cases\n'
 EOT
 probe stage-over-probe <<'EOT'
 echo "[launch] STAGE-STEP trees t=1s"
-sleep 6
+exec sleep 3600
 EOT
 probe stage-silent-probe <<'EOT'
 echo "[launch] GUEST-EXEC pid=1 t=0s"
-sleep 12
+exec sleep 3600
 EOT
 run_probe_guest() { # probe wait [PROBE_STAGING_LIMIT]; rc and outputs in $T/out $T/err
 	env "DARLING_SRC_DIR=$SRC" "DARLING_BUILD_DIR=$T/bd" "DARLING_OVERLAY=$T/overlay" "BSD_SDK_FLAT=$T/sdk" \
@@ -545,7 +555,7 @@ run_probe_guest() { # probe wait [PROBE_STAGING_LIMIT]; rc and outputs in $T/out
 	rc=$?
 }
 # staging longer than the probe wait, probe green: the wait counts from GUEST-EXEC (old code fails this)
-run_probe_guest stage-slow-probe 1 PROBE_STAGING_LIMIT=10
+run_probe_guest stage-slow-probe 1 PROBE_STAGING_LIMIT=60
 [ "$rc" = 0 ] && [ "$(cat "$T/out")" = "PROBE-OK stage-slow: all cases" ]; ck stage-green-despite-staging $?
 # stdout is exactly the one PROBE-OK line: GUEST-EXEC is the launcher's word in the probe journal, not in out
 has "$T/bd/stage-slow-probe.log" "GUEST-EXEC"; ck stage-gexec-seen $?
@@ -679,7 +689,7 @@ printf 'PROBE-OK gate-slow: all cases\n' >"$T/gate-slow.line"
 probe gate-slow-probe <<'EOT'
 [ -e "$FAKE_DIR/once.gate-slow" ] && { cat "$FAKE_DIR/gate-slow.line"; exit 0; }
 : >"$FAKE_DIR/once.gate-slow"
-exec sleep 20
+exec sleep 3600
 EOT
 FAKE_METER=starved; export FAKE_METER
 gate 'gate-slow-probe 1' 1
@@ -690,7 +700,7 @@ unset FAKE_METER
 # probe_server_crash and probe_server_gate, the way every probe reads the launcher's last word about the server
 crash_of() { # log lines; sets rc, the line found is in $T/out
 	printf '%s\n' "$@" >"$T/srv.log"
-	(. "$HERE/probe-launch.sh"; PROBE_CRASH_WAIT=${CRASH_WAIT:-10} probe_server_crash "$T/srv.log") >"$T/out" 2>"$T/err"
+	(. "$HERE/probe-launch.sh"; [ -z "${CRASH_NOTIFY:-}" ] || : >"$CRASH_NOTIFY"; PROBE_CRASH_WAIT=${CRASH_WAIT:-10} probe_server_crash "$T/srv.log") >"$T/out" 2>"$T/err"
 	rc=$?
 }
 gone=$(sh -c 'echo $$') # a pid with no process behind it
@@ -708,8 +718,12 @@ crash_of "[launch] DSERVER pid=$gone" "PROBE-OK all cases"
 [ "$rc" = 1 ] && has "$T/err" "did not say how server pid $gone ended"; ck server-gone-without-a-word $?
 # the line comes after the question, while the server pid is still there; a line on the way there ends nothing
 sleep 5 & srv=$!
-(sleep 1; echo "[launch] DSERVER-CRASH pid=$srv signal=11" >>"$T/srv.log") &
-crash_of "[launch] DSERVER pid=$srv" "[launch] DSERVER-EXIT pid=$srv SIGKILL"
+rm -f "$T/crash.ready"
+(while [ ! -e "$T/crash.ready" ]; do sleep 0.1; done; echo "[launch] DSERVER-CRASH pid=$srv signal=11" >>"$T/srv.log") &
+writer=$!
+CRASH_NOTIFY="$T/crash.ready" crash_of "[launch] DSERVER pid=$srv" "[launch] DSERVER-EXIT pid=$srv SIGKILL"
+wait "$writer"
+unset CRASH_NOTIFY
 [ "$rc" = 0 ] && [ "$(cat "$T/out")" = "DSERVER-CRASH pid=$srv signal=11" ]; ck crash-line-waited-for $?
 CRASH_WAIT=1 crash_of "[launch] DSERVER pid=$srv"
 [ "$rc" = 1 ] && has "$T/err" "did not say how server pid $srv ended"; ck wait-is-bounded $?

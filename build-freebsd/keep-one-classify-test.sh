@@ -9,7 +9,8 @@
 # Prints one line: KEEPONE-CLASSIFY-TEST pass|fail      exit 0 on pass.
 D=$(cd "$(dirname "$0")" && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/keepone-classify.XXXXXX") || { echo "KEEPONE-CLASSIFY-TEST fail mktemp"; exit 1; }
-trap 'rm -rf "$T"' EXIT
+S=
+trap 'rm -rf "$T"; [ -z "$S" ] || rm -f "$D/$S"' EXIT
 . "$D/keep-one-sandbox.sh"; keepone_sandbox "$T"
 v=pass; bad() { v=fail; echo "  $*"; }
 
@@ -76,17 +77,23 @@ run "$R" --apply-check >/dev/null; [ $? = 4 ] || bad "--apply-check disagrees wi
 [ -L "$R/build/link.png" ] && [ -f "$T/outside" ] || bad "the check deleted a file"
 
 # --- 3. the machine
-R="$T/machine"; mkdir -p "$R/build" "$R/backup" "$T/sockets"; echo x >"$R/build/stale.png"; touch -t 202001010000 "$R/build/stale.png"
+R="$T/machine"; mkdir -p "$R/build" "$R/backup"; echo x >"$R/build/stale.png"; touch -t 202001010000 "$R/build/stale.png"
 line=$(KEEPONE_LIVE_PROCS=sh run "$R" --apply); rc=$?
 case "$line" in "KEEP-ONE apply skipped: live process sh") ;; *) bad "live process: $line";; esac
 [ $rc = 3 ] && [ -f "$R/build/stale.png" ] || bad "live process: rc=$rc"
 sh -c 'exit 0' & dead=$!; wait $dead
-python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).bind(sys.argv[1])' "$T/sockets/darling-mldr-$dead-5"
-touch -t 202001010000 "$T/sockets/darling-mldr-$dead-5"
-line=$(KEEPONE_SOCKETS="$T/sockets" run "$T/clean")
+S="darling-mldr-$dead-5"
+line=$(
+	cd "$D" || exit 1
+	rm -f "$S"
+	KEEPONE_SOCKETS=.; export KEEPONE_SOCKETS
+	python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).bind(sys.argv[1])' "$S" || exit 1
+	touch -t 202001010000 "$S" || exit 1
+	run "$T/clean"
+)
 case "$line" in "KEEP-ONE verdict=fail "*" stale_sockets=1 "*) ;; *) bad "stale socket: $line";; esac
 line=$(run "$R" --apply); rc=$?
-[ $rc = 0 ] && [ ! -e "$R/build/stale.png" ] && [ -S "$T/sockets/darling-mldr-$dead-5" ] || bad "apply: rc=$rc $line"
+[ $rc = 0 ] && [ ! -e "$R/build/stale.png" ] && [ -S "$D/$S" ] || bad "apply: rc=$rc $line"
 
 echo "KEEPONE-CLASSIFY-TEST $v"
 [ $v = pass ]
