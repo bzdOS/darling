@@ -32,6 +32,10 @@
 // The frame trace switch is asked while drawing: the environment is read once.
 DARLING_ENV_SWITCH_CACHED(frameTraced, "DARLING_FRAME_TRACE")
 
+/* START_IOSURFACE_READONLY_UNLOCK_SEED */
+_Atomic uint64_t _iosurface_readonly_unlock_seed_checks = 0;
+/* END_IOSURFACE_READONLY_UNLOCK_SEED */
+
 extern id objc_initWeak(id *location, id value);
 extern id objc_loadWeakRetained(id *location);
 extern void objc_destroyWeak(id *location);
@@ -135,6 +139,7 @@ typedef struct {
 	ios_geometry geometry;		/* private, validated copy */
 	_Atomic int32_t localUseCount;
 	_Atomic int32_t lockCount;
+	pthread_rwlock_t pixelsLock;
 	ios_registration *registration;
 } ImplData;
 
@@ -150,6 +155,35 @@ static void *ios_pixels(const ImplData *impl, const ios_plane *plane)
 {
 	return (uint8_t *)impl->shared + impl->geometry.data_offset + plane->offset;
 }
+
+/* START_IOSURFACE_PIXELS_LOOKUP */
+/* A data provider holding borrowed IOSurface pixels resolves back to its live surface without
+ * requiring the producer to call an extra attach function. Returns +1, or NULL. */
+IOSurface *ios_surface_copy_for_pixels(const void *bytes)
+{
+	ios_registration *entry;
+	IOSurface *found = nil;
+
+	if (bytes == NULL)
+		return NULL;
+	pthread_mutex_lock(&g_registryLock);
+	for (entry = g_registry; entry != NULL && found == nil; entry = entry->next) {
+		IOSurface *candidate = objc_loadWeakRetained(&entry->surface);
+
+		if (candidate != nil) {
+			ImplData *impl = (ImplData *) candidate->_impl;
+			const ios_plane *plane = ios_plane_at(impl, 0);
+
+			if (plane != NULL && ios_pixels(impl, plane) == bytes)
+				found = candidate;
+			else
+				[candidate release];
+		}
+	}
+	pthread_mutex_unlock(&g_registryLock);
+	return found;
+}
+/* END_IOSURFACE_PIXELS_LOOKUP */
 
 @implementation IOSurface
 
@@ -167,6 +201,12 @@ static void *ios_pixels(const ImplData *impl, const ios_plane *plane)
 	impl->entry = entry;
 	impl->shared = shared;
 	impl->geometry = *geometry;
+	if (pthread_rwlock_init(&impl->pixelsLock, NULL) != 0) {
+		free(impl);
+		ios_memory_destroy(entry, shared, geometry->total_size);
+		[self release];
+		return nil;
+	}
 	_impl = impl;
 	impl->registration = ios_registry_add(self, geometry->surface_id);
 	return self;
@@ -225,6 +265,7 @@ static void *ios_pixels(const ImplData *impl, const ios_plane *plane)
 		ios_registry_remove(impl->registration);
 		if (atomic_load(&impl->localUseCount) > 0)
 			atomic_fetch_sub(&impl->shared->use_count, 1);
+		pthread_rwlock_destroy(&impl->pixelsLock);
 		ios_memory_destroy(impl->entry, impl->shared, impl->geometry.total_size);
 		free(impl);
 	}
@@ -471,6 +512,11 @@ static void *ios_pixels(const ImplData *impl, const ios_plane *plane)
 
 	if (options & ~(kIOSurfaceLockReadOnly | kIOSurfaceLockAvoidSync))
 		return KERN_INVALID_ARGUMENT;
+	/* A write lock excludes readers until the writer unlocks and advances the seed. */
+	if ((options & kIOSurfaceLockReadOnly)
+			? pthread_rwlock_rdlock(&impl->pixelsLock) != 0
+			: pthread_rwlock_wrlock(&impl->pixelsLock) != 0)
+		return KERN_FAILURE;
 	atomic_fetch_add(&impl->lockCount, 1);
 	if (seed != NULL)
 		*seed = atomic_load(&impl->shared->seed);
@@ -490,12 +536,21 @@ static void *ios_pixels(const ImplData *impl, const ios_plane *plane)
 			return KERN_FAILURE;
 	} while (!atomic_compare_exchange_weak(&impl->lockCount, &count, count - 1));
 
-	if (options & kIOSurfaceLockReadOnly)
+	/* START_IOSURFACE_READONLY_UNLOCK_SEED */
+	/* A read-only unlock reports the seed without advancing it; consumers check the seed
+	 * on the layer and composite paths to notice an in-place write. */
+	if (options & kIOSurfaceLockReadOnly) {
+		uint32_t before = atomic_load(&impl->shared->seed);
+
 		value = atomic_load(&impl->shared->seed);
-	else
+		if (value == before)
+			atomic_fetch_add(&_iosurface_readonly_unlock_seed_checks, 1);
+	} else
 		value = atomic_fetch_add(&impl->shared->seed, 1) + 1;
+	/* END_IOSURFACE_READONLY_UNLOCK_SEED */
 	if (seed != NULL)
 		*seed = value;
+	pthread_rwlock_unlock(&impl->pixelsLock);
 	return KERN_SUCCESS;
 }
 

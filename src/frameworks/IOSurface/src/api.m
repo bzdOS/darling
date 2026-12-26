@@ -179,6 +179,15 @@ uint32_t IOSurfaceGetSeed(IOSurfaceRef buffer)
 	return [(IOSurface*)buffer seed];
 }
 
+/* START_IOSURFACE_PIXELS_LOOKUP */
+extern IOSurface *ios_surface_copy_for_pixels(const void *bytes);
+
+IOSurfaceRef IOSurfaceCopyForBaseAddress(const void *bytes)
+{
+	return (IOSurfaceRef) ios_surface_copy_for_pixels(bytes);
+}
+/* END_IOSURFACE_PIXELS_LOOKUP */
+
 size_t IOSurfaceGetWidthOfPlane(IOSurfaceRef buffer, size_t planeIndex)
 {
 	return [(IOSurface*)buffer widthOfPlaneAtIndex: planeIndex];

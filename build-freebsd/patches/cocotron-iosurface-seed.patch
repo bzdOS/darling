@@ -1,0 +1,289 @@
+diff --git a/QuartzCore/CALayer.m b/QuartzCore/CALayer.m
+--- a/QuartzCore/CALayer.m
++++ b/QuartzCore/CALayer.m
+@@ -246,12 +246,163 @@
+     return image;
+ }
+ 
++// START_CALAYER_O2IMAGE_SURFACE_SEED
++// An O2Image whose provider holds borrowed IOSurface pixels is resolved back to its live surface,
++// pinned by one use count for as long as the layer or the image exists, and drawn only from a
++// coherent snapshot taken under the surface read lock.
++static char kO2ImageSurfaceKey;
++
++extern IOSurfaceRef IOSurfaceCopyForBaseAddress(const void *bytes);
++
++@interface O2ImageSurfaceAttachment : NSObject {
++@public
++    IOSurfaceRef surface;
++}
++@end
++
++@implementation O2ImageSurfaceAttachment
++- (void) dealloc {
++    if (surface != NULL) {
++        IOSurfaceDecrementUseCount(surface);
++        CFRelease(surface);
++    }
++    [super dealloc];
++}
++@end
++
++static Ivar o2ImageProviderIvar(void) {
++    static Ivar ivar = NULL;
++    static dispatch_once_t once;
++
++    dispatch_once(&once, ^{
++        ivar = class_getInstanceVariable(NSClassFromString(@"O2Image"), "_provider");
++    });
++    return ivar;
++}
++
++static Ivar o2DataProviderBytesIvar(void) {
++    static Ivar ivar = NULL;
++    static dispatch_once_t once;
++
++    dispatch_once(&once, ^{
++        ivar = class_getInstanceVariable(NSClassFromString(@"O2DataProvider"), "_bytes");
++    });
++    return ivar;
++}
++
++/* +1, or NULL */
++static IOSurfaceRef surfaceOfO2Image(CGImageRef image) {
++    Ivar ivar = o2ImageProviderIvar();
++    Ivar bytesIvar = o2DataProviderBytesIvar();
++    id provider;
++    IOSurfaceRef surface;
++
++    if (ivar == NULL || image == NULL)
++        return NULL;
++    provider = object_getIvar((id) image, ivar);
++    if (provider == nil)
++        return NULL;
++    surface = (IOSurfaceRef) objc_getAssociatedObject(provider, &kO2ImageSurfaceKey);
++    if (surface != NULL)
++        return (IOSurfaceRef) CFRetain(surface);
++    if (bytesIvar == NULL)
++        return NULL;
++    return IOSurfaceCopyForBaseAddress(object_getIvar(provider, bytesIvar));
++}
++
++IOSurfaceRef _CALayerCopySurfaceOfO2Image(void *image) {
++    return surfaceOfO2Image((CGImageRef) image);
++}
++
++void _CALayerAttachIOSurfaceToImage(CGImageRef image, IOSurfaceRef surface) {
++    Ivar ivar = o2ImageProviderIvar();
++    id provider;
++    O2ImageSurfaceAttachment *attachment;
++
++    if (ivar == NULL || image == NULL || surface == NULL)
++        return;
++    provider = object_getIvar((id) image, ivar);
++    if (provider == nil || objc_getAssociatedObject(provider, &kO2ImageSurfaceKey) != nil)
++        return;
++    attachment = [[O2ImageSurfaceAttachment alloc] init];
++    attachment->surface = (IOSurfaceRef) CFRetain(surface);
++    IOSurfaceIncrementUseCount(surface);
++    objc_setAssociatedObject(provider, &kO2ImageSurfaceKey, attachment,
++                             OBJC_ASSOCIATION_RETAIN);
++    [attachment release];
++}
++
++static BOOL o2ImageMatchesSurface(CGImageRef image, IOSurfaceRef surface) {
++    if (IOSurfaceGetPixelFormat(surface) != 'BGRA')
++        return NO;
++    return CGImageGetWidth(image) == IOSurfaceGetWidth(surface) &&
++           CGImageGetHeight(image) == IOSurfaceGetHeight(surface) &&
++           CGImageGetBitsPerComponent(image) == 8 &&
++           CGImageGetBitsPerPixel(image) == 32 &&
++           CGImageGetBytesPerRow(image) == IOSurfaceGetBytesPerRow(surface) &&
++           CGImageGetBitmapInfo(image) == kLayerBitmapInfo;
++}
++
++static CGImageRef copySeedCheckedO2Image(CGImageRef image, IOSurfaceRef surface) {
++    size_t width, height, rowBytes;
++    uint32_t seed = 0, after = 0;
++    const uint8_t *base;
++    CFDataRef data;
++    CGDataProviderRef provider;
++    CGColorSpaceRef colorSpace, imageColorSpace;
++    CGImageRef snapshot;
++
++    if (!o2ImageMatchesSurface(image, surface))
++        return NULL;
++    width = IOSurfaceGetWidth(surface);
++    height = IOSurfaceGetHeight(surface);
++    rowBytes = IOSurfaceGetBytesPerRow(surface);
++    if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, &seed) != 0)
++        return NULL;
++    base = IOSurfaceGetBaseAddress(surface);
++    if (base == NULL) {
++        IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
++        return NULL;
++    }
++    data = CFDataCreate(NULL, base, rowBytes * height);
++    after = IOSurfaceGetSeed(surface);
++    IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
++    if (data == NULL || after != seed) {
++        if (data != NULL)
++            CFRelease(data);
++        return NULL;
++    }
++    provider = CGDataProviderCreateWithCFData(data);
++    imageColorSpace = CGImageGetColorSpace(image);
++    colorSpace = imageColorSpace != NULL ? imageColorSpace : CGColorSpaceCreateDeviceRGB();
++    snapshot = CGImageCreate(width, height, 8, 32, rowBytes, colorSpace,
++                             CGImageGetBitmapInfo(image), provider, NULL, false,
++                             CGImageGetRenderingIntent(image));
++    if (imageColorSpace == NULL)
++        CGColorSpaceRelease(colorSpace);
++    CGDataProviderRelease(provider);
++    CFRelease(data);
++    return snapshot;
++}
++// END_CALAYER_O2IMAGE_SURFACE_SEED
++
+ // Returns a +1 image of a layer's contents, NULL if they cannot be shown.
+ static CGImageRef copyContentsImage(id contents) {
+     static BOOL reported = NO;
+ 
+-    if ([contents isKindOfClass: NSClassFromString(@"O2Image")])
++    if ([contents isKindOfClass: NSClassFromString(@"O2Image")]) {
++        /* START_CALAYER_O2IMAGE_SEED_GUARD */
++        IOSurfaceRef surface = surfaceOfO2Image((CGImageRef) contents);
++
++        if (surface != NULL) {
++            CGImageRef snapshot = copySeedCheckedO2Image((CGImageRef) contents, surface);
++
++            CFRelease(surface);
++            return snapshot;
++        }
++        /* END_CALAYER_O2IMAGE_SEED_GUARD */
+         return CGImageRetain((CGImageRef) contents);
++    }
+ 
+     if (CFGetTypeID((CFTypeRef) contents) == IOSurfaceGetTypeID())
+         return createImageFromSurface((IOSurfaceRef) contents);
+@@ -355,13 +506,26 @@
+ // A surface shown by a layer counts as in use, so that whoever fills a pool of surfaces, in this
+ // process or another one, does not draw into the frame on screen.
+ static void useSurfaceContents(id contents, BOOL use) {
+-    if (contents == nil || CFGetTypeID(contents) != IOSurfaceGetTypeID())
++    IOSurfaceRef surface = NULL;
++    BOOL borrowed = NO;
++
++    if (contents == nil)
++        return;
++    if ([contents isKindOfClass: NSClassFromString(@"O2Image")]) {
++        surface = surfaceOfO2Image((CGImageRef) contents);
++        borrowed = YES;
++    } else if (CFGetTypeID((CFTypeRef) contents) == IOSurfaceGetTypeID()) {
++        surface = (IOSurfaceRef) contents;
++    }
++    if (surface == NULL)
+         return;
+ 
+     if (use)
+-        IOSurfaceIncrementUseCount((IOSurfaceRef) contents);
++        IOSurfaceIncrementUseCount(surface);
+     else
+-        IOSurfaceDecrementUseCount((IOSurfaceRef) contents);
++        IOSurfaceDecrementUseCount(surface);
++    if (borrowed)
++        CFRelease(surface);
+ }
+ // END_CALAYER_SURFACE_USE
+ 
+diff --git a/AppKit/NSView.m b/AppKit/NSView.m
+--- a/AppKit/NSView.m
++++ b/AppKit/NSView.m
+@@ -2261,6 +2261,51 @@
+                        root->_composedRect);
+ }
+ 
++// START_NSVIEW_IOSURFACE_LAYER_TREE
++// An IOSurface-backed layer can be mutated in place without a contents change notification and
++// without a seed change (a read-only unlock keeps the seed), so recomposite its whole tree on
++// every pass, including layers nested in [layer sublayers]. The class check keeps a non-CF
++// contents object away from CoreFoundation's type query.
++extern void *_CALayerCopySurfaceOfO2Image(void *);
++
++static BOOL layerTreeHasIOSurface(CALayer *layer) {
++    id contents = [layer contents];
++
++    if (contents != nil &&
++        [contents isKindOfClass: NSClassFromString(@"IOSurface")]) {
++        return YES;
++    }
++
++    if (contents != nil &&
++        [contents isKindOfClass: NSClassFromString(@"O2Image")]) {
++        id surface = (id) _CALayerCopySurfaceOfO2Image((void *) contents);
++
++        if (surface != nil) {
++            [surface release];
++            return YES;
++        }
++    }
++
++    for (CALayer *child in [layer sublayers])
++        if (layerTreeHasIOSurface(child))
++            return YES;
++
++    return NO;
++}
++
++static NSRect iosurfaceLayerTreeRectOf(NSView *view) {
++    NSRect rect = NSZeroRect;
++
++    if (view->_layer != nil && layerTreeHasIOSurface(view->_layer))
++        rect = layerTreeRectOf(view);
++
++    for (NSView *child in view->_subviews)
++        rect = NSUnionRect(rect, iosurfaceLayerTreeRectOf(child));
++
++    return rect;
++}
++// END_NSVIEW_IOSURFACE_LAYER_TREE
++
+ // such a view draws into a store of its own, not over its ancestors
+ static BOOL drawsIntoOwnStore(NSView *view) {
+     return view->_layer != nil && view->_window != nil &&
+@@ -2468,9 +2513,13 @@
+                                           surfaceRectOf(composite))))
+         composite->valid = YES;
+ 
++    /* START_NSVIEW_IOSURFACE_STALE_RECT */
+     NSRect stale = NSUnionRect(
+             composite->painted,
+-            NSUnionRect(composite->stores, composite->pending));
++            NSUnionRect(composite->stores,
++                        NSUnionRect(composite->pending,
++                                    iosurfaceLayerTreeRectOf(top))));
++    /* END_NSVIEW_IOSURFACE_STALE_RECT */
+ 
+     composite->pending = NSZeroRect;
+     if (composite->valid) {
+@@ -2488,11 +2537,17 @@
+ - (void) _presentPendingLayers {
+     NSWindow *window = _window;
+ 
+-    if (_composite == NULL || NSIsEmptyRect(_composite->pending) ||
+-        window == nil || threadValue(&displayDepthKey) != 0)
++    if (_composite == NULL || window == nil ||
++        threadValue(&displayDepthKey) != 0)
+         return;
+ 
+-    NSRect stale = _composite->pending;
++    /* START_NSVIEW_IOSURFACE_PRESENT_RECT */
++    NSRect stale = NSUnionRect(_composite->pending,
++                               iosurfaceLayerTreeRectOf(self));
++    /* END_NSVIEW_IOSURFACE_PRESENT_RECT */
++
++    if (NSIsEmptyRect(stale))
++        return;
+ 
+     _composite->pending = NSZeroRect;
+ 
