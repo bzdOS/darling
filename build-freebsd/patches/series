@@ -1289,3 +1289,5 @@ cocotron cocotron-appkit-child-window-red.patch
 cocotron cocotron-appkit-child-windows-nil.patch
 # cocotron-appkit-child-window-key.patch: route key activation through the child's activation group
 cocotron cocotron-appkit-child-window-key.patch
+# cocotron-appkit-child-window-reparent.patch: compare parent surface serials instead of recycled pointers
+cocotron cocotron-appkit-child-window-reparent.patch

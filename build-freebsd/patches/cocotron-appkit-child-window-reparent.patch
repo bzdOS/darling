@@ -1,0 +1,142 @@
+diff --git a/AppKit/Wayland.backend/WaylandWindow.h b/AppKit/Wayland.backend/WaylandWindow.h
+index e2ecf62..f000001 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.h
++++ b/AppKit/Wayland.backend/WaylandWindow.h
+@@ -95,6 +95,9 @@
+     NSWindow *_delegate;             // not retained, mirrors X11Window's _delegate
+ 
+     struct wl_surface *_surface;
++    /* START_WAYLAND_SURFACE_SERIAL */
++    uint64_t _surfaceSerial;               // monotonically increasing identity of this wl_surface
++    /* END_WAYLAND_SURFACE_SERIAL */
+     struct xdg_surface *_xdgSurface;
+     struct xdg_toplevel *_xdgToplevel;
+ /* START_WAYLAND_DECORATION_IVAR */
+@@ -158,6 +161,7 @@
+     /* START_WAYLAND_CHILD_WINDOW_IVARS */
+     struct wl_subsurface *_subsurface;             // non-NULL for a titleless child
+     struct wl_surface *_subsurfaceParentSurface;   // parent surface this subsurface was created for
++    uint64_t _subsurfaceParentSerial;              // serial of that parent surface, 0 when detached
+     WaylandWindow *_parentPlatformWindow;          // not retained; the parent's platform window
+     NSInteger _childOrdering;                      // NSWindowAbove / NSWindowBelow
+     BOOL _ignoresMouseEvents;                      // from the delegate; empty input region
+@@ -172,6 +176,9 @@
+ 
+ - (O2Rect) frame;
+ - (struct wl_surface *) surface;
++/* START_WAYLAND_SURFACE_SERIAL_METHOD */
++- (uint64_t) surfaceSerial;
++/* END_WAYLAND_SURFACE_SERIAL_METHOD */
+ /* START_WAYLAND_CHILD_FRAME_METHOD */
+ - (O2Rect) frameInSurfaceCoordinates;
+ /* END_WAYLAND_CHILD_FRAME_METHOD */
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+index d48a1b2..f000002 100644
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -45,6 +46,12 @@
+ 
+ // The frame trace switch is asked while drawing: the environment is read once.
+ DARLING_ENV_SWITCH_CACHED(frameTraced, "DARLING_FRAME_TRACE")
++
++/* START_WAYLAND_SURFACE_SERIAL */
++/* wl_surface pointers are recycled immediately after wl_surface_destroy, so parent identity
++ * cannot be tested by pointer equality after a role change recreates the parent surface. */
++static uint64_t _wayland_window_surface_serial = 0;
++/* END_WAYLAND_SURFACE_SERIAL */
+ 
+ /* ==========================================================================
+  * Shared-memory pool helper
+@@ -434,6 +441,7 @@
+         _subsurface = NULL;
+     }
+     _subsurfaceParentSurface = NULL;
++    _subsurfaceParentSerial = 0;
+     [self _applyInputRegion];
+     [_decoration destroy];
+     [_decoration release];
+@@ -464,6 +472,9 @@
+         NSLog(@"WaylandWindow: wl_compositor_create_surface failed");
+         return;
+     }
++    /* START_WAYLAND_SURFACE_SERIAL_ASSIGN */
++    _surfaceSerial = ++_wayland_window_surface_serial;
++    /* END_WAYLAND_SURFACE_SERIAL_ASSIGN */
+     [_waylandDisplay setWindow: self forSurface: _surface];
+     [self _applyInputRegion];
+ 
+@@ -474,6 +485,10 @@
+             _subsurface = wl_subcompositor_get_subsurface(subcompositor, _surface, parentSurface);
+             if (_subsurface != NULL) {
+                 _subsurfaceParentSurface = parentSurface;
++                /* START_WAYLAND_SUBSURFACE_PARENT_SERIAL */
++                _subsurfaceParentSerial = [_parentPlatformWindow isKindOfClass: [WaylandWindow class]]
++                                          ? [(WaylandWindow *) _parentPlatformWindow surfaceSerial] : 0;
++                /* END_WAYLAND_SUBSURFACE_PARENT_SERIAL */
+                 _subsurfaceNeedsParentCommit = YES;
+                 wl_subsurface_set_desync(_subsurface);
+                 [self _updateSubsurfacePlacement];
+@@ -514,8 +529,13 @@
+ 
+ - (void) _syncSurfaceRole {
+     BOOL wantsSubsurface = [self _wantsSubsurface];
+-    struct wl_surface *parentSurface = wantsSubsurface ? [_parentPlatformWindow surface] : NULL;
+-    BOOL parentChanged = wantsSubsurface && (_subsurfaceParentSurface != parentSurface);
++    uint64_t parentSerial = 0;
++    if (wantsSubsurface && [_parentPlatformWindow isKindOfClass: [WaylandWindow class]])
++        parentSerial = [(WaylandWindow *) _parentPlatformWindow surfaceSerial];
++    /* START_WAYLAND_SURFACE_SERIAL_PARENT_CHANGE */
++    /* Compare surface serials: a recreated parent can have the same wl_surface pointer. */
++    BOOL parentChanged = wantsSubsurface && (_subsurfaceParentSerial != parentSerial);
++    /* END_WAYLAND_SURFACE_SERIAL_PARENT_CHANGE */
+     if (!parentChanged && wantsSubsurface == (_subsurface != NULL) &&
+         (wantsSubsurface || _xdgToplevel != NULL)) {
+         if (wantsSubsurface) {
+@@ -587,6 +607,9 @@
+     struct wl_surface *parentSurface = [_parentPlatformWindow surface];
+     if (parentSurface == NULL)
+         return;
++    /* START_WAYLAND_SURFACE_SERIAL_ORDER */
++    uint64_t parentSerial = [_parentPlatformWindow isKindOfClass: [WaylandWindow class]]
++                            ? [(WaylandWindow *) _parentPlatformWindow surfaceSerial] : 0;
+     if (_childOrdering == NSWindowBelow) {
+         wl_subsurface_place_below(_subsurface, parentSurface);
+     } else {
+@@ -598,13 +621,14 @@
+                 CGWindow *platform = [[siblings objectAtIndex: i - 1] platformWindow];
+                 if ([platform isKindOfClass: [WaylandWindow class]]) {
+                     WaylandWindow *sibling = (WaylandWindow *) platform;
+-                    if (sibling->_subsurface != NULL && sibling->_subsurfaceParentSurface == parentSurface) {
++                    if (sibling->_subsurface != NULL && sibling->_subsurfaceParentSerial == parentSerial && parentSerial != 0) {
+                         above = [sibling surface];
+                         break;
+                     }
+                 }
+             }
+         }
++        /* END_WAYLAND_SURFACE_SERIAL_ORDER */
+         wl_subsurface_place_above(_subsurface, above);
+     }
+     [self _commitParentSurface];
+@@ -925,6 +949,7 @@
+     [self _teardownSurface];
+     _parentPlatformWindow = nil;
+     _subsurfaceParentSurface = NULL;
++    _subsurfaceParentSerial = 0;
+     /* END_WAYLAND_CHILD_TEARDOWN */
+ }
+ 
+@@ -1179,7 +1204,13 @@
+ 
+ - (struct wl_surface *) surface {
+     return _surface;
++}
++
++/* START_WAYLAND_SURFACE_SERIAL_METHOD */
++- (uint64_t) surfaceSerial {
++    return _surfaceSerial;
+ }
++/* END_WAYLAND_SURFACE_SERIAL_METHOD */
+ 
+ - (O2Context *) createCGContextIfNeeded {
+     /* Identical bitmapInfo to X11Window's (X11Window.m:428-444):
