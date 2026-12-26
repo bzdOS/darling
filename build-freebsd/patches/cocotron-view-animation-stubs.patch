@@ -1,0 +1,210 @@
+diff --git a/AppKit/NSView.m b/AppKit/NSView.m
+index 836659d..8952a68 100644
+--- a/AppKit/NSView.m
++++ b/AppKit/NSView.m
+@@ -106,6 +106,9 @@ typedef struct NSViewComposite {
+ 
+ @interface NSView () {
+     BOOL _layerPresentScheduled;
++    // START_NSVIEW_ALPHA_IVAR
++    CGFloat _alphaValue;
++    // END_NSVIEW_ALPHA_IVAR
+     // START_NSVIEW_SOFTWARE_COMPOSITE
+     NSViewComposite *_composite; // top view only
+     // what the store of a layer backed view was last drawn for
+@@ -299,6 +302,10 @@ typedef struct __VFlags {
+ - initWithCoder: (NSCoder *) coder {
+     [super initWithCoder: coder];
+ 
++    // START_NSVIEW_ALPHA_CODER_DEFAULT
++    _alphaValue = 1.0; // decoded views start fully opaque until setAlphaValue:
++    // END_NSVIEW_ALPHA_CODER_DEFAULT
++
+     // TODO: decode this
+     _translatesAutoresizingMaskIntoConstraints = YES;
+ 
+@@ -517,6 +524,9 @@ typedef struct __VFlags {
+     _tag = -1; // according to the docs - loading from a nib gets a default of
+                // 0.
+     _needsDisplay = YES;
++    // START_NSVIEW_ALPHA_DEFAULT
++    _alphaValue = 1.0; // fully opaque until setAlphaValue: changes it
++    // END_NSVIEW_ALPHA_DEFAULT
+     _invalidRectCount = 0;
+     _invalidRects = NULL;
+     _trackingAreas = [[NSMutableArray alloc] init];
+@@ -850,14 +860,17 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+     return NO;
+ }
+ 
++// START_NSVIEW_ALPHA_ACCESSORS
+ - (CGFloat) alphaValue {
+-    NSUnimplementedMethod();
+-    return 0.;
++    return _alphaValue;
+ }
+ 
+ - (void) setAlphaValue: (CGFloat) alpha {
+-    NSUnimplementedMethod();
++    _alphaValue = alpha;
++    // a hosted layer carries the same opacity as the view; nil layer is a no-op
++    [_layer setOpacity: alpha];
+ }
++// END_NSVIEW_ALPHA_ACCESSORS
+ 
+ - (int) gState {
+     return 0;
+@@ -2138,8 +2151,13 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+     }
+     // END_NSVIEW_SUBLAYER_ORDER
+ 
+-    if (_layer != nil)
++    if (_layer != nil) {
+         layersInUse = YES;
++        // START_NSVIEW_ALPHA_LAYER_ATTACH
++        // a backing layer created or attached after setAlphaValue: takes the view's alpha
++        [_layer setOpacity: _alphaValue];
++        // END_NSVIEW_ALPHA_LAYER_ATTACH
++    }
+     [_layer _setDisplayObserver: self];
+     if (_isHidden)
+         [_layer setHidden: YES];
+@@ -2221,6 +2239,10 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+             [[_superview layer] replaceSublayer: _layer with: value];
+             [_layer release];
+             _layer = value;
++            // START_NSVIEW_ALPHA_LAYER_REPLACE
++            // a replacement layer takes the view's alpha as well
++            [_layer setOpacity: _alphaValue];
++            // END_NSVIEW_ALPHA_LAYER_REPLACE
+             [_layer _setDisplayObserver: self];
+             // the view at the root of a layer tree presents it through its own context
+             if ([_superview layer] == nil)
+@@ -3769,9 +3791,13 @@ static NSView *viewBeingPrinted = nil;
+ }
+ 
+ - animator {
+-    NSUnimplementedMethod();
++    // START_NSVIEW_ANIMATOR_FALLBACK
++    // An animating proxy is not implemented; returning self applies animator
++    // setters to the view immediately (model value) without interpolation,
++    // instead of reaching the unimplemented-method trap.
+     // should return animating proxy. returning self does not animate.
+     return self;
++    // END_NSVIEW_ANIMATOR_FALLBACK
+ }
+ 
+ - (NSDictionary *) animations {
+diff --git a/AppKit/NSAnimation/NSAnimation.m b/AppKit/NSAnimation/NSAnimation.m
+index 505d06a..45619cd 100644
+--- a/AppKit/NSAnimation/NSAnimation.m
++++ b/AppKit/NSAnimation/NSAnimation.m
+@@ -19,8 +19,10 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <AppKit/NSAnimation.h>
+ #import <AppKit/NSRaise.h>
+ #import <Foundation/NSArray.h>
++#import <Foundation/NSAutoreleasePool.h>
+ #import <Foundation/NSRunLoop.h>
+ #import <Foundation/NSString.h>
++#import <Foundation/NSThread.h>
+ #import <Foundation/NSTimer.h>
+ #import <Foundation/NSValue.h>
+ 
+@@ -32,6 +34,11 @@ NSString *NSAnimationTriggerOrderOut = @"NSAnimationTriggerOrderOut";
+ 
+ NSString *NSAnimationRunLoopMode = @"NSAnimationRunLoopMode";
+ 
++@interface NSAnimation () {
++    NSUInteger _threadedGeneration;
++}
++@end
++
+ @implementation NSAnimation
+ 
+ - initWithDuration: (NSTimeInterval) duration
+@@ -49,6 +56,10 @@ NSString *NSAnimationRunLoopMode = @"NSAnimationRunLoopMode";
+ }
+ 
+ - (void) dealloc {
++    // START_NSANIMATION_DEALLOC_TIMER
++    [_timer invalidate];
++    _timer = nil;
++    // END_NSANIMATION_DEALLOC_TIMER
+     [_progressMarks release];
+     [_runLoopModes release];
+     [super dealloc];
+@@ -63,6 +74,7 @@ NSString *NSAnimationRunLoopMode = @"NSAnimationRunLoopMode";
+     result->_runLoopModes = [_runLoopModes copy];
+     result->_isAnimating = NO;
+     result->_timer = nil;
++    result->_threadedGeneration = 0;
+ 
+     return result;
+ }
+@@ -182,6 +194,41 @@ NSString *NSAnimationRunLoopMode = @"NSAnimationRunLoopMode";
+     [self _setCurrentProgressAndEndIfNeeded: progress];
+ }
+ 
++// START_NSANIMATION_THREADED_RUNNER
++// Contract: threaded animations tick in NSAnimationRunLoopMode on a worker
++// thread with its own run loop, never in the caller's default run loop mode.
++- (void) _runThreadedAnimation: (id) argument {
++    NSUInteger generation = [argument unsignedLongValue];
++    NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
++
++    if (generation == _threadedGeneration && _isAnimating) {
++        NSTimer *timer = [NSTimer timerWithTimeInterval: 1.0 / _frameRate
++                                                 target: self
++                                               selector: @selector(timer:)
++                                               userInfo: nil
++                                                repeats: YES];
++        NSRunLoop *runLoop = [NSRunLoop currentRunLoop];
++
++        [runLoop addTimer: timer forMode: NSAnimationRunLoopMode];
++        _timer = timer;
++
++        while (_isAnimating && generation == _threadedGeneration) {
++            NSAutoreleasePool *tick = [[NSAutoreleasePool alloc] init];
++
++            [runLoop runMode: NSAnimationRunLoopMode
++                  beforeDate: [NSDate dateWithTimeIntervalSinceNow: 0.05]];
++            [tick drain];
++        }
++
++        [timer invalidate];
++        if (_timer == timer)
++            _timer = nil;
++    }
++
++    [pool drain];
++}
++// END_NSANIMATION_THREADED_RUNNER
++
+ - (void) startAnimation {
+     if (!_isAnimating) {
+ 
+@@ -223,7 +270,15 @@ NSString *NSAnimationRunLoopMode = @"NSAnimationRunLoopMode";
+             break;
+ 
+         case NSAnimationNonblockingThreaded:
+-            NSUnimplementedMethod();
++            // START_NSANIMATION_THREADED_FALLBACK
++            // AppKit's threaded mode runs its run-loop timer on a separate
++            // thread, in NSAnimationRunLoopMode, not in the caller's loop.
++            _threadedGeneration++;
++            [NSThread detachNewThreadSelector: @selector(_runThreadedAnimation:)
++                                     toTarget: self
++                                   withObject: [NSNumber numberWithUnsignedLong:
++                                                       _threadedGeneration]];
++            // END_NSANIMATION_THREADED_FALLBACK
+             break;
+         }
+     }
+@@ -232,6 +287,7 @@ NSString *NSAnimationRunLoopMode = @"NSAnimationRunLoopMode";
+ - (void) stopAnimation {
+     if (_isAnimating) {
+         _isAnimating = NO;
++        _threadedGeneration++;
+         [_timer invalidate];
+         _timer = nil;
+         [self autorelease];
