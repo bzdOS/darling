@@ -3,9 +3,10 @@
  * -[NSImage compositeToPoint:operation:fraction:] passes its fraction through to
  * the drawing path instead of forcing 1.0, and CGBitmapContextCreateWithData
  * creates a context and calls releaseCallback exactly once at release, not at
- * all for a refused format, and -[NSApplication windows] does not retain a
- * window already in its subclass -dealloc, and nil geometry strings or missing
- * keyed geometry keys give zero geometry without passing nil to NSScanner.
+ * all for a refused format, and nil geometry strings or missing keyed geometry
+ * keys give zero geometry without passing nil to NSScanner. The check
+ * ("window-dealloc-not-retained-in-snapshot") moved to the window-notes probe,
+ * which runs with a compositor.
  * Only libSystem is linked; libobjc, Foundation, AppKit and CoreGraphics are
  * loaded at run time. Prints "APPKIT-SMALL-REST <case> ok|FAIL" then
  * "PROBE-OK ..." or "PROBE-FAIL ..."; exit code 0 / 1. */
@@ -23,7 +24,7 @@ typedef struct { double a, b, c, d; } R;
 typedef struct { double a, b; } P;
 typedef struct { unsigned long a, b; } NR;
 
-static void *msg;
+static void *msg, *msg_stret;
 static id (*getClass)(const char *);
 static SEL (*selector)(const char *);
 static id (*allocate_class)(id, const char *, size_t);
@@ -54,11 +55,6 @@ static R (*rect_from_string)(id);
 static P (*size_from_string)(id);
 static P (*point_from_string)(id);
 static NR (*range_from_string)(id);
-static void *(*method_impl)(id, SEL);
-static void (*orig_window_dealloc)(id, SEL);
-static void *dealloc_window_addr;
-static int dealloc_snapshot_seen;
-static int dealloc_snapshot_has_self;
 
 static void release_data_spy(void *info, void *data)
 {
@@ -163,8 +159,8 @@ static int composite_honors_fraction(double fraction, double want)
 		return 0;
 	draw_calls = 0;
 	saw_fraction = -1.0;
-	SEND(void, R, int, double)(image, S("compositeToPoint:operation:fraction:"),
-	    (R){1, 1, 0, 0}, 1, fraction);
+	SEND(void, P, int, double)(image, S("compositeToPoint:operation:fraction:"),
+	    (P){1, 1}, 1, fraction);
 	ok = draw_calls == 1 && saw_fraction == want;
 	release(image);
 	return ok;
@@ -173,7 +169,7 @@ static int composite_honors_fraction(double fraction, double want)
 static int bitmap_with_data_releases_once(void)
 {
 	void *space = rgb_color_space();
-	unsigned char *bytes = malloc(4 * 2);
+	unsigned char *bytes = malloc(8 * 2);
 	void *ctx;
 	int ok = 0;
 
@@ -187,7 +183,7 @@ static int bitmap_with_data_releases_once(void)
 	callback_calls = 0;
 	callback_data = (void *)0;
 	callback_info = (void *)0;
-	ctx = bitmap_create_with_data(bytes, 2, 2, 8, 4, space, 3,
+	ctx = bitmap_create_with_data(bytes, 2, 2, 8, 8, space, 3,
 	    release_data_spy, &callback_calls);
 	ok = ctx != (void *)0 && bitmap_get_data(ctx) == bytes;
 	context_release(ctx);
@@ -236,42 +232,6 @@ static int bitmap_create_null_data_still_works(void)
 	ok = ok && callback_calls == 1 && callback_data == (void *)0;
 	color_space_release(space);
 	return ok;
-}
-
-static void on_window_dealloc(id self, SEL cmd)
-{
-	if (self == dealloc_window_addr) {
-		id app = SEND(id)(C("NSApplication"), S("sharedApplication"));
-		id snap = app ? SEND(id)(app, S("windows")) : (id)0;
-		dealloc_snapshot_seen = 1;
-		dealloc_snapshot_has_self = snap ?
-		    (int)SEND(signed char, id)(snap, S("containsObject:"), self) : -1;
-	}
-	orig_window_dealloc(self, cmd);
-}
-
-static int window_dealloc_not_retained_in_snapshot(void)
-{
-	id app = SEND(id)(C("NSApplication"), S("sharedApplication"));
-	id window;
-	int ok = 0;
-
-	if (!app)
-		return 0;
-	window = SEND(id, R, unsigned long, unsigned long, signed char)(
-	    SEND(id)(C("ProbeDeallocWindow"), S("alloc")),
-	    S("initWithContentRect:styleMask:backing:defer:"),
-	    (R){10, 10, 40, 30}, 0, 2UL, 0);
-	if (!window)
-		return 0;
-	SEND(void, signed char)(window, S("setReleasedWhenClosed:"), 0);
-	dealloc_window_addr = window;
-	dealloc_snapshot_seen = 0;
-	dealloc_snapshot_has_self = -1;
-	ok = (int)SEND(signed char, id)(SEND(id)(app, S("windows")),
-	    S("containsObject:"), window) == 1;
-	release(window);
-	return ok && dealloc_snapshot_seen == 1 && dealloc_snapshot_has_self == 0;
 }
 
 static int call_without_nil_scanner_warning(void (*fn)(void *), void *ctx)
@@ -323,10 +283,15 @@ static void missing_key_calls(void *ctx)
 	id data = SEND(id, id)(C("NSKeyedArchiver"), S("archivedDataWithRootObject:"), dict);
 	id decoder = SEND(id, id)(SEND(id)(C("NSKeyedUnarchiver"), S("alloc")),
 	    S("initForReadingWithData:"), data);
-	R r = SEND(R, id)(decoder, S("decodeRectForKey:"), (id)S("NSFrame"));
-	P s = SEND(P, id)(decoder, S("decodeSizeForKey:"), (id)S("NSFrameSize"));
-	P p = SEND(P, id)(decoder, S("decodePointForKey:"), (id)S("NSOrigin"));
+	R r = {-1, -1, -1, -1};
+	P s = SEND(P, id)(decoder, S("decodeSizeForKey:"),
+	    SEND(id, const char *)(C("NSString"), S("stringWithUTF8String:"), "NSFrameSize"));
+	P p = SEND(P, id)(decoder, S("decodePointForKey:"),
+	    SEND(id, const char *)(C("NSString"), S("stringWithUTF8String:"), "NSOrigin"));
 
+	/* A 32-byte rectangle comes back in memory, unlike the 16-byte size and point. */
+	((void (*)(R *, id, SEL, id))msg_stret)(&r, decoder, S("decodeRectForKey:"),
+	    SEND(id, const char *)(C("NSString"), S("stringWithUTF8String:"), "NSFrame"));
 	SEND(void)(decoder, S("finishDecoding"));
 	release(decoder);
 	*(int *)ctx = r.a == 0 && r.b == 0 && r.c == 0 && r.d == 0 &&
@@ -346,7 +311,7 @@ int main(void)
 	void *foundation = dlopen(FW "Foundation.framework/Versions/C/Foundation", RTLD_NOW | RTLD_GLOBAL);
 	void *appkit = dlopen(FW "AppKit.framework/Versions/C/AppKit", RTLD_NOW | RTLD_GLOBAL);
 	void *cg = dlopen(FW "CoreGraphics.framework/Versions/A/CoreGraphics", RTLD_NOW | RTLD_GLOBAL);
-	id view_class, image_class, window_class;
+	id view_class, image_class;
 	void *pool;
 
 	if (!objc || !foundation || !appkit || !cg)
@@ -361,33 +326,27 @@ int main(void)
 	point_from_string = need(foundation, "NSPointFromString");
 	range_from_string = need(foundation, "NSRangeFromString");
 	msg = need(objc, "objc_msgSend");
+	msg_stret = need(objc, "objc_msgSend_stret");
 	getClass = need(objc, "objc_getClass");
 	selector = need(objc, "sel_registerName");
 	allocate_class = need(objc, "objc_allocateClassPair");
 	add_method = need(objc, "class_addMethod");
 	register_class = need(objc, "objc_registerClassPair");
-	method_impl = need(objc, "class_getMethodImplementation");
 	pool_push = need(objc, "objc_autoreleasePoolPush");
 	pool_pop = need(objc, "objc_autoreleasePoolPop");
 	pool = pool_push();
 
 	view_class = allocate_class(C("NSView"), "ProbeView", 0);
 	image_class = allocate_class(C("NSImage"), "ProbeImage", 0);
-	window_class = allocate_class(C("NSWindow"), "ProbeDeallocWindow", 0);
-	if (!view_class || !image_class || !window_class)
+	if (!view_class || !image_class)
 		die("cannot allocate subclasses");
 	if (!add_method(image_class,
 	    S("drawInRect:fromRect:operation:fraction:respectFlipped:hints:"),
 	    (void *)spy_draw,
 	    "v96@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16{CGRect={CGPoint=dd}{CGSize=dd}}48i80d88"))
 		die("cannot add the drawing spy");
-	orig_window_dealloc = (void (*)(id, SEL))method_impl(C("NSWindow"), S("dealloc"));
-	if (!orig_window_dealloc ||
-	    !add_method(window_class, S("dealloc"), (void *)on_window_dealloc, "v16@0:8"))
-		die("cannot add the window dealloc hook");
 	register_class(view_class);
 	register_class(image_class);
-	register_class(window_class);
 
 	res("view-defaults-to-no-concurrent-drawing", default_is_no());
 	res("view-stores-concurrent-drawing", setter_is_stored());
@@ -398,7 +357,6 @@ int main(void)
 	res("bitmap-context-with-data-releases-once", bitmap_with_data_releases_once());
 	res("bitmap-context-refused-format-no-callback", bitmap_refused_format_no_callback());
 	res("bitmap-context-null-data-releases-once", bitmap_create_null_data_still_works());
-	res("window-dealloc-not-retained-in-snapshot", window_dealloc_not_retained_in_snapshot());
 	res("nil-geometry-strings-no-nil-scanner", nil_geometry_strings_no_warning());
 	res("missing-keyed-geometry-no-nil-scanner", missing_keyed_geometry_no_warning());
 
