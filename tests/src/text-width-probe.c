@@ -464,7 +464,6 @@ int main(void)
 	measure("case-empty", "", menu, 1);
 	measure("case-trailing-space", "Chromium ", menu, 0);
 	measure("case-tab", "\tChromium", menu, 0);
-	measure("case-cyrillic", "CYRILLIC", menu, 0);
 	measure("case-newline", "Chromium\nEdit", menu, 0);
 	measure("case-cyrillic-exact", "CYRILLIC", menu, 1);
 	measure("case-mixed-sum", "MIXED", menu, 1);

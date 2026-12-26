@@ -1268,3 +1268,5 @@ cocotron cocotron-appkit-unowned-window-list.patch
 cocotron cocotron-text-width.patch
 # cocotron-quartzcore-layer-background-alpha.patch: a layer background blends its alpha once instead of twice
 cocotron cocotron-quartzcore-layer-background-alpha.patch
+# layout-selected-color.patch: compute selectedColor only inside a non-empty selection
+cocotron layout-selected-color.patch

@@ -1,0 +1,19 @@
+--- a/AppKit/NSTextView.subproj/NSLayoutManager.m
++++ b/AppKit/NSTextView.subproj/NSLayoutManager.m
+@@ -2162,7 +2162,7 @@
+ 
+     NSTextView *textView = [self textViewForBeginningOfSelection];
+ 
+-    NSColor *selectedColor = [self _selectedColor];
++    NSColor *selectedColor = nil;
+ 
+     NSRange selectedRange =
+             (textView == nil) ? NSMakeRange(0, 0) : [textView selectedRange];
+@@ -2219,6 +2219,7 @@
+         // carefully...
+         if (intersectRange.length > 0) {
+             BOOL ltor = fragment->leftToRight;
++            selectedColor = [self _selectedColor];
+ 
+             if (ltor == NO) {
+                 // Mirror the selection since the glyphs order is Right-to-Left
