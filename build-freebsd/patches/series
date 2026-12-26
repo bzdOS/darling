@@ -1291,3 +1291,15 @@ cocotron cocotron-appkit-child-windows-nil.patch
 cocotron cocotron-appkit-child-window-key.patch
 # cocotron-appkit-child-window-reparent.patch: compare parent surface serials instead of recycled pointers
 cocotron cocotron-appkit-child-window-reparent.patch
+# a lookup before the first kqueue returns no queue
+libkqueue libkqueue-kqueue-lookup-null.patch
+# a kqueue reports its pending events and kevent size to fstat
+libkqueue libkqueue-kqueue-stat.patch
+# fstat of a kqueue reports S_IFIFO and pending events
+xnu xnu-emulation-kqueue-stat.patch
+# kqueue_stat_info follows the same weak interposition as kqueue_impl
+xnu xnu-emulation-kqueue-stat-weak.patch
+# fstat on a kqueue matches XNU kqueue_stat exactly
+libkqueue libkqueue-kqueue-stat-exact.patch
+# kqueue stat follows XNU's ABI branches and fstatat rules
+xnu xnu-emulation-kqueue-stat-xnu.patch

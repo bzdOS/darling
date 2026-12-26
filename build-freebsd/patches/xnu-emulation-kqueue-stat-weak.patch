@@ -1,0 +1,22 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/kqueue/kqueue.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/kqueue/kqueue.c
+index ab229ea..cd9a335 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/kqueue/kqueue.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/kqueue/kqueue.c
+@@ -14,6 +14,17 @@ int __attribute__((weak)) __attribute__((visibility("default"))) kqueue_impl(voi
+ 	return -ENOSYS;
+ }
+ 
++/* START_KQUEUE_STAT_INFO_WEAK */
++// The queue backend is interposable: a strong definition from the loaded system
++// image wins over this weak hook. Defining it beside kqueue_impl makes fstat bind
++// kqueue_stat_info to the same libkqueue instance as kqueue(), not to another
++// copy with an empty descriptor map.
++int __attribute__((weak)) __attribute__((visibility("default"))) kqueue_stat_info(int fd, long long* size, long* blksize)
++{
++	return 0;
++}
++/* END_KQUEUE_STAT_INFO_WEAK */
++
+ int sys_kqueue_in_use;
+ 
+ long sys_kqueue(void)

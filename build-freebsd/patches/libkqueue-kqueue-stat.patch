@@ -1,0 +1,85 @@
+--- a/src/common/private.h
++++ b/src/common/private.h
+@@ -305,6 +305,7 @@
+     RB_ENTRY(kqueue) entries;
+     LIST_HEAD(knt2free, knote) kq_tofree;
+     int             kq_inherited; /* the queue of the parent, seen by a forked child */
++    int             kq_count; /* events last seen ready by copyout; under the lock of the queue */
+     /* START_KQUEUE_DESCRIPTORS */
+     int             kq_numfds; /* descriptors of the guest which name the queue; under the global lock */
+     int             kq_closed; /* the last of them is gone; written under the lock of the queue */
+--- a/src/linux/platform.c
++++ b/src/linux/platform.c
+@@ -334,6 +334,12 @@
+         }
+     }
+ 
++    /* START_COPYOUT_COUNT */
++    // Remember the number of events last copied out, under the lock of the queue,
++    // so fstat on the kqueue can report st_size as XNU's kqueue_stat does.
++    kq->kq_count = nret > 0 ? nret : 0;
++    /* END_COPYOUT_COUNT */
++
+     if (nret == 0 && error != 0) {
+         errno = error;
+         return (-1);
+--- a/src/common/kqueue.c
++++ b/src/common/kqueue.c
+@@ -16,6 +16,7 @@
+ 
+ #include <errno.h>
+ #include <fcntl.h>
++#include <poll.h>
+ #include <signal.h>
+ #include <stdlib.h>
+ #include <stdio.h>
+@@ -23,6 +24,10 @@
+ #include <string.h>
+ 
+ #include "private.h"
++
++#ifdef DARLING
++extern int poll_nocancel(struct pollfd *, nfds_t, int) __asm__("_poll$NOCANCEL" __DARWIN_SUF_UNIX03);
++#endif
+ 
+ int DEBUG_KQUEUE = 0;
+ char *KQUEUE_DEBUG_IDENT = "KQ";
+@@ -152,6 +157,38 @@
+     return ((struct kqueue *) map_lookup(kqmap, kq));
+ }
+ 
++/* START_KQUEUE_STAT */
++// XNU's kqueue_stat (bsd/kern/kern_event.c) answers fstat on a kqueue with a cleared stat,
++// st_mode = S_IFIFO, st_size = pending events and st_blksize = the size of a kevent. A queue
++// here is a host epoll descriptor, whose own stat has neither the type nor the event count.
++int VISIBLE
++kqueue_stat_info(int fd, long long* size, long* blksize)
++{
++    struct kqueue* kq;
++    struct pollfd pfd;
++    int ready;
++
++    pthread_mutex_lock(&kq_mtx);
++    kq = kqueue_lookup(fd);
++    if (kq != NULL)
++        kqueue_addref(kq);
++    pthread_mutex_unlock(&kq_mtx);
++    if (kq == NULL)
++        return 0;
++
++    kqueue_lock(kq);
++    pfd.fd = kqueue_epfd(kq);
++    pfd.events = POLLIN;
++    pfd.revents = 0;
++    ready = poll_nocancel(&pfd, 1, 0);
++    *blksize = sizeof(struct kevent64_s);
++    *size = ready <= 0 ? 0 : (kq->kq_count > 0 ? kq->kq_count : 1);
++    kqueue_unlock(kq);
++    kqueue_delref(kq);
++    return 1;
++}
++/* END_KQUEUE_STAT */
++
+ /* START_CLOSE_KQUEUE */
+ // XNU ends a kqueue with its last descriptor and not with the last thread which is using it: the knotes and
+ // what they hold go at once, and a thread which waits gets EBADF.

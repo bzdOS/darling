@@ -1,0 +1,233 @@
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/kqueue/kqueue.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/kqueue/kqueue.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/kqueue/kqueue.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/kqueue/kqueue.c
+@@ -14,14 +14,20 @@
+ 	return -ENOSYS;
+ }
+ 
++/* START_KQUEUE_STAT_BIND */
++// The queue backend registers its own stat hook when kqueue_impl creates a queue,
++// so fstat reaches the instance that owns the descriptor, not another copy of
++// libkqueue whose map is empty. Until a backend is bound, fstat refuses instead
++// of falling through to the host epoll stat and reporting success with zeros.
++int (*__kqueue_stat_hook)(int fd, long long* size, long* blksize)
++    __attribute__((visibility("default"))) = 0;
++/* END_KQUEUE_STAT_BIND */
++
+ /* START_KQUEUE_STAT_INFO_WEAK */
+-// The queue backend is interposable: a strong definition from the loaded system
+-// image wins over this weak hook. Defining it beside kqueue_impl makes fstat bind
+-// kqueue_stat_info to the same libkqueue instance as kqueue(), not to another
+-// copy with an empty descriptor map.
++// A weak fallback only: a strong definition from the loaded system image wins.
+ int __attribute__((weak)) __attribute__((visibility("default"))) kqueue_stat_info(int fd, long long* size, long* blksize)
+ {
+-	return 0;
++	return -ENOSYS;
+ }
+ /* END_KQUEUE_STAT_INFO_WEAK */
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/kqueue/kevent.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/kqueue/kevent.c
+index 15d7b43..8c708e5 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/kqueue/kevent.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/kqueue/kevent.c
+@@ -8,12 +8,17 @@
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ 
+ int __attribute__((weak)) __attribute__((visibility("default"))) kevent_impl(int kq, ...) { return -ENOSYS; }
++extern void kqueue_stat_abi(int fd, int abi);
+ 
+ long sys_kevent(int	kq, const struct kevent	*changelist, int nchanges,
+ 			struct	kevent *eventlist, int nevents,
+ 			const struct timespec *timeout)
+ {
+-	int ret = kevent_impl(kq, changelist, nchanges, eventlist, nevents, timeout);
++	int ret;
++
++	if (kq >= 0)
++		kqueue_stat_abi(kq, 0);
++	ret = kevent_impl(kq, changelist, nchanges, eventlist, nevents, timeout);
+ 	if (ret < 0)
+ 		ret = -errno;
+ 	return ret;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/kqueue/kevent64.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/kqueue/kevent64.c
+index dd9bb0d..ddfca83 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/kqueue/kevent64.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/kqueue/kevent64.c
+@@ -8,12 +8,17 @@
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ 
+ int __attribute__((weak)) __attribute__((visibility("default"))) kevent64_impl(int kq, ...) { return -ENOSYS; }
++extern void kqueue_stat_abi(int fd, int abi);
+ 
+ long sys_kevent64(int kq, const struct kevent64_s *changelist, int nchanges,
+ 			struct kevent64_s *eventlist, int nevents, unsigned int flags,
+ 			const struct timespec *timeout)
+ {
+-	int ret = kevent64_impl(kq, changelist, nchanges, eventlist, nevents, flags, timeout);
++	int ret;
++
++	if (kq >= 0)
++		kqueue_stat_abi(kq, 1);
++	ret = kevent64_impl(kq, changelist, nchanges, eventlist, nevents, flags, timeout);
+ 	if (ret < 0)
+ 		ret = -errno;
+ 	return ret;
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/kqueue/kevent_qos.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/kqueue/kevent_qos.c
+index 00f9a03..b022ae3 100644
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/kqueue/kevent_qos.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/kqueue/kevent_qos.c
+@@ -15,6 +15,7 @@
+ 
+ static int default_kq = -1;
+ 
++extern void kqueue_stat_abi(int fd, int abi);
+ extern void* memmove(void* dst, const void* src, __SIZE_TYPE__ n);
+ 
+ static void kevent_qos_to_64(const struct kevent_qos_s *ev, struct kevent64_s* ev64);
+@@ -33,6 +34,11 @@ long sys_kevent_qos(int	kq, const struct kevent_qos_s *changelist, int nchanges,
+ 	if ((kq == -1) != !!(flags & KEVENT_FLAG_WORKQ))
+ 		return -EINVAL;
+ 
++	/* START_KEVENT_QOS_ABI */
++	if (kq >= 0)
++		kqueue_stat_abi(kq, 2);
++	/* END_KEVENT_QOS_ABI */
++
+ 	if (default_kq == -1)
+ 	{
+ 		default_kq = sys_kqueue();
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstat.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstat.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstat.c
+@@ -10,25 +10,33 @@
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ 
+-extern int kqueue_stat_info(int fd, long long* size, long* blksize);
++extern int (*__kqueue_stat_hook)(int fd, long long* size, long* blksize);
+ extern void* memset(void* dest, int value, __SIZE_TYPE__ len);
+ 
+ /* START_FSTAT_KQUEUE */
+ // XNU's fstat answers for DTYPE_KQUEUE with kqueue_stat: a cleared stat, S_IFIFO,
+ // st_size = the number of pending events and st_blksize = the kevent size. The host
+-// descriptor of a queue is an epoll instance with none of those, so ask libkqueue
+-// before making the host call.
++// descriptor of a queue is an epoll instance with none of those, so ask the libkqueue
++// instance that created the queue before making the host call.
+ int __fstat_kqueue(int fd, void* stat, int is64)
+ {
+ 	long long size;
+ 	long blksize;
++	int rv;
+ 
+-	if (kqueue_stat_info(fd, &size, &blksize) <= 0)
++	if (__kqueue_stat_hook == 0)
+ 		return 0;
++	rv = __kqueue_stat_hook(fd, &size, &blksize);
++	if (rv <= 0)
++		return rv;
+ 
+ 	if (is64)
+ 	{
++#if defined(__aarch64__) || defined(__arm64__)
++		struct stat* sb = (struct stat*)stat;
++#else
+ 		struct stat64* sb = (struct stat64*)stat;
++#endif
+ 		memset(sb, 0, sizeof(*sb));
+ 		sb->st_mode = S_IFIFO;
+ 		sb->st_size = size;
+@@ -53,7 +61,10 @@
+ 
+ 	/* START_FSTAT_QUEUE_CALL */
+ 	// A descriptor of a kqueue is answered by libkqueue instead of the host stat.
+-	if (__fstat_kqueue(fd, stat, 0))
++	int kq_rv = __fstat_kqueue(fd, stat, 0);
++	if (kq_rv < 0)
++		return kq_rv;
++	if (kq_rv > 0)
+ 		return 0;
+ 	/* END_FSTAT_QUEUE_CALL */
+ 
+@@ -78,7 +89,10 @@
+ 
+ 	/* START_FSTAT64_QUEUE_CALL */
+ 	// A descriptor of a kqueue is answered by libkqueue instead of the host stat.
+-	if (__fstat_kqueue(fd, stat, 1))
++	int kq_rv = __fstat_kqueue(fd, stat, 1);
++	if (kq_rv < 0)
++		return kq_rv;
++	if (kq_rv > 0)
+ 		return 0;
+ 	/* END_FSTAT64_QUEUE_CALL */
+ 
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstatat.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstatat.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstatat.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/stat/fstatat.c
+@@ -1,5 +1,4 @@
+ #include <darling/emulation/xnu_syscall/bsd/impl/stat/fstatat.h>
+-#include <darling/emulation/xnu_syscall/bsd/impl/stat/fstat.h>
+ 
+ #include <sys/errno.h>
+ 
+@@ -12,6 +11,7 @@
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ 
+ extern char* strcpy(char* dst, const char* src);
++extern int (*__kqueue_stat_hook)(int fd, long long* size, long* blksize);
+ 
+ long sys_fstatat(int fd, const char* path, struct stat* stat, int flag)
+ {
+@@ -22,11 +22,20 @@
+ 	if (!path)
+ 		return -EFAULT;
+ 
+-	/* START_FSTATAT_EMPTY_PATH */
+-	// fstatat with an empty path on a kqueue answers like fstat.
+-	if (path[0] == '\0' && __fstat_kqueue(fd, stat, 0))
+-		return 0;
+-	/* END_FSTATAT_EMPTY_PATH */
++	/* START_FSTATAT_FLAGS */
++	if (flag & ~(BSD_AT_SYMLINK_NOFOLLOW | BSD_AT_REALDEV | BSD_AT_FDONLY))
++		return -EINVAL;
++	if (path[0] == '\0' && (flag & BSD_AT_FDONLY) && __kqueue_stat_hook != 0)
++	{
++		long long size;
++		long blksize;
++		int rv = __kqueue_stat_hook(fd, &size, &blksize);
++		if (rv > 0)
++			return -ENOTSUP;
++		if (rv < 0)
++			return rv;
++	}
++	/* END_FSTATAT_FLAGS */
+ 
+ 	struct vchroot_expand_args vc;
+ 	vc.flags = (flag & BSD_AT_SYMLINK_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;
+@@ -63,11 +72,20 @@
+ 	if (!path)
+ 		return -EFAULT;
+ 
+-	/* START_FSTATAT64_EMPTY_PATH */
+-	// fstatat64 with an empty path on a kqueue answers like fstat64.
+-	if (path[0] == '\0' && __fstat_kqueue(fd, stat, 1))
+-		return 0;
+-	/* END_FSTATAT64_EMPTY_PATH */
++	/* START_FSTATAT64_FLAGS */
++	if (flag & ~(BSD_AT_SYMLINK_NOFOLLOW | BSD_AT_REALDEV | BSD_AT_FDONLY))
++		return -EINVAL;
++	if (path[0] == '\0' && (flag & BSD_AT_FDONLY) && __kqueue_stat_hook != 0)
++	{
++		long long size;
++		long blksize;
++		int rv = __kqueue_stat_hook(fd, &size, &blksize);
++		if (rv > 0)
++			return -ENOTSUP;
++		if (rv < 0)
++			return rv;
++	}
++	/* END_FSTATAT64_FLAGS */
+ 
+ 	struct vchroot_expand_args vc;
+ 	vc.flags = (flag & BSD_AT_SYMLINK_NOFOLLOW) ? 0 : VCHROOT_FOLLOW;

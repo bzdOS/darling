@@ -72,3 +72,4 @@ wayland-drag-probe script window-draw-probe.sh
 window-freed-references-probe script window-draw-probe.sh
 main-menu-strip-probe script window-draw-probe.sh
 child-window-probe script window-draw-probe.sh
+kqueue-stat-probe waits the fstat on a kqueue descriptor answers with the weak definition and zero sizes; the row returns when the queue backend reports real sizes

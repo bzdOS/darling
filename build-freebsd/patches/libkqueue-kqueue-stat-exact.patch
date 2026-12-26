@@ -1,0 +1,178 @@
+diff --git a/src/common/private.h b/src/common/private.h
+index 79a4ca6..d50c2a2 100644
+--- a/src/common/private.h
++++ b/src/common/private.h
+@@ -305,7 +305,7 @@ struct kqueue {
+     RB_ENTRY(kqueue) entries;
+     LIST_HEAD(knt2free, knote) kq_tofree;
+     int             kq_inherited; /* the queue of the parent, seen by a forked child */
+-    int             kq_count; /* events last seen ready by copyout; under the lock of the queue */
++    int             kq_kev_abi; /* first kevent ABI used: 0 kev32, 1 KQ_KEV64, 2 KQ_KEV_QOS */
+     /* START_KQUEUE_DESCRIPTORS */
+     int             kq_numfds; /* descriptors of the guest which name the queue; under the global lock */
+     int             kq_closed; /* the last of them is gone; written under the lock of the queue */
+@@ -334,6 +334,8 @@ struct kqueue_vtable {
+     int  (*eventfd_descriptor)(struct eventfd *);
+     /* brings back every thread which sleeps in kevent_wait, now and later; may be absent */
+     void (*kqueue_wake)(struct kqueue *);
++    /* number of events waiting in the queue without taking them; may be absent */
++    int  (*kqueue_pending)(struct kqueue *);
+ };
+ extern const struct kqueue_vtable kqops;
+ 
+@@ -371,6 +373,7 @@ int         kevent_copyout(struct kqueue *, int, struct kevent64_s *, int);
+ void 		kevent_free(struct kqueue *);
+ const char *kevent_dump(const struct kevent64_s *);
+ struct kqueue * kqueue_lookup(int);
++void VISIBLE kqueue_stat_abi(int, int);
+ int         kqueue_validate(struct kqueue *);
+ void        kqueue_addref(struct kqueue *);
+ void        kqueue_delref(struct kqueue *);
+diff --git a/src/common/kqueue.c b/src/common/kqueue.c
+index 310d87b..e4e097f 100644
+--- a/src/common/kqueue.c
++++ b/src/common/kqueue.c
+@@ -25,10 +25,6 @@
+ 
+ #include "private.h"
+ 
+-#ifdef DARLING
+-extern int poll_nocancel(struct pollfd *, nfds_t, int) __asm__("_poll$NOCANCEL" __DARWIN_SUF_UNIX03);
+-#endif
+-
+ int DEBUG_KQUEUE = 0;
+ char *KQUEUE_DEBUG_IDENT = "KQ";
+ 
+@@ -167,8 +163,7 @@ int VISIBLE
+ kqueue_stat_info(int fd, long long* size, long* blksize)
+ {
+     struct kqueue* kq;
+-    struct pollfd pfd;
+-    int ready;
++    int pending;
+ 
+     pthread_mutex_lock(&kq_mtx);
+     kq = kqueue_lookup(fd);
+@@ -179,18 +174,32 @@ kqueue_stat_info(int fd, long long* size, long* blksize)
+         return 0;
+ 
+     kqueue_lock(kq);
+-    pfd.fd = kqueue_epfd(kq);
+-    pfd.events = POLLIN;
+-    pfd.revents = 0;
+-    ready = poll_nocancel(&pfd, 1, 0);
+-    *blksize = sizeof(struct kevent64_s);
+-    *size = ready <= 0 ? 0 : (kq->kq_count > 0 ? kq->kq_count : 1);
++    pending = (kqops.kqueue_pending != NULL) ? kqops.kqueue_pending(kq) : 0;
++    *size = pending > 0 ? pending : 0;
++    *blksize = kq->kq_kev_abi == 2 ? 72 :
++        (kq->kq_kev_abi == 1 ? (long)sizeof(struct kevent64_s) : 32);
+     kqueue_unlock(kq);
++    pthread_mutex_lock(&kq_mtx);
+     kqueue_delref(kq);
++    pthread_mutex_unlock(&kq_mtx);
+     return 1;
+ }
+ /* END_KQUEUE_STAT */
+ 
++/* START_KQUEUE_STAT_ABI */
++void VISIBLE
++kqueue_stat_abi(int fd, int abi)
++{
++    struct kqueue* kq;
++
++    pthread_mutex_lock(&kq_mtx);
++    kq = kqueue_lookup(fd);
++    if (kq != NULL && kq->kq_kev_abi == 0 && abi != 0)
++        kq->kq_kev_abi = abi;
++    pthread_mutex_unlock(&kq_mtx);
++}
++/* END_KQUEUE_STAT_ABI */
++
+ /* START_CLOSE_KQUEUE */
+ // XNU ends a kqueue with its last descriptor and not with the last thread which is using it: the knotes and
+ // what they hold go at once, and a thread which waits gets EBADF.
+@@ -423,6 +423,10 @@
+ 		kqueue_free(kq);
+ 	}
+ }
++
++/* START_KQUEUE_STAT_BIND */
++extern int (*__kqueue_stat_hook)(int fd, long long* size, long* blksize);
++/* END_KQUEUE_STAT_BIND */
+ 
+ int VISIBLE
+ kqueue_impl(void)
+@@ -476,6 +480,9 @@
+     }
+     pthread_mutex_unlock(&kq_mtx);
+ 
++    /* Bind fstat to this libkqueue instance: the one whose kqueue_impl owns kqmap. */
++    __kqueue_stat_hook = kqueue_stat_info;
++
+     return (kq->kq_id);
+ }
+ 
+diff --git a/src/linux/platform.h b/src/linux/platform.h
+index 4d5e700..3bbb074 100644
+--- a/src/linux/platform.h
++++ b/src/linux/platform.h
+@@ -92,6 +92,7 @@ extern long int syscall (long int __sysno, ...);
+ int     linux_kqueue_init(struct kqueue *);
+ void    linux_kqueue_free(struct kqueue *);
+ void    linux_kqueue_wake(struct kqueue *);
++int     linux_kqueue_pending(struct kqueue *);
+ 
+ int     linux_kevent_wait(struct kqueue *, int, const struct timespec *);
+ int     linux_kevent_copyout(struct kqueue *, int, struct kevent64_s *, int);
+diff --git a/src/linux/platform.c b/src/linux/platform.c
+index 7958494..559b26f 100644
+--- a/src/linux/platform.c
++++ b/src/linux/platform.c
+@@ -45,7 +45,8 @@ const struct kqueue_vtable kqops = {
+     linux_eventfd_raise,
+     linux_eventfd_lower,
+     linux_eventfd_descriptor,
+-    linux_kqueue_wake
++    linux_kqueue_wake,
++    linux_kqueue_pending
+ };
+ 
+ static void tls_setup(void)
+@@ -202,6 +203,23 @@ static struct epoll_event* epevt_get()
+ 	return epevt;
+ }
+ 
++/* START_PENDING_COUNT */
++int
++linux_kqueue_pending(struct kqueue *kq)
++{
++    struct epoll_event* epevt = epevt_get();
++    int n, i, count = 0;
++
++    n = epoll_wait(kqueue_epfd(kq), epevt, MAX_KEVENT, 0);
++    if (n < 0)
++        return (-1);
++    for (i = 0; i < n; i++)
++        if (epevt[i].data.ptr != NULL)
++            count++;
++    return (count);
++}
++/* END_PENDING_COUNT */
++
+ /** @return 0 when the time is over, >0 when there may be something for kevent_copyout() to take */
+ int
+ linux_kevent_wait(
+@@ -334,12 +352,6 @@ linux_kevent_copyout(struct kqueue *kq, int nready UNUSED,
+         }
+     }
+ 
+-    /* START_COPYOUT_COUNT */
+-    // Remember the number of events last copied out, under the lock of the queue,
+-    // so fstat on the kqueue can report st_size as XNU's kqueue_stat does.
+-    kq->kq_count = nret > 0 ? nret : 0;
+-    /* END_COPYOUT_COUNT */
+-
+     if (nret == 0 && error != 0) {
+         errno = error;
+         return (-1);
