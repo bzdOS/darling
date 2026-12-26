@@ -1,0 +1,130 @@
+--- a/AppKit/NSMenu.subproj/NSMenu.m
++++ b/AppKit/NSMenu.subproj/NSMenu.m
+@@ -89,12 +89,17 @@
+     if ([coder allowsKeyedCoding]) {
+         NSKeyedUnarchiver *keyed = (NSKeyedUnarchiver *) coder;
+ 
+-        _supermenu = [keyed decodeObjectForKey: @"NSMenu"];
++        // START_NSMENU_ARCHIVE_BACKLINKS
++        // The owning item's setSubmenu: sets supermenu; the archived value is weak.
++        [keyed decodeObjectForKey: @"NSMenu"];
+         _title = [[keyed decodeObjectForKey: @"NSTitle"] copy];
+         _name = [[keyed decodeObjectForKey: @"NSName"] copy];
+ 
+-        _itemArray = [[NSMutableArray alloc]
++        NSMutableArray *items = [[NSMutableArray alloc]
+                 initWithArray: [keyed decodeObjectForKey: @"NSMenuItems"]];
++        [self _setItemArray: items];
++        [items release];
++        // END_NSMENU_ARCHIVE_BACKLINKS
+         _autoenablesItems = ![keyed decodeBoolForKey: @"NSNoAutoenable"];
+     } else {
+         NSInteger version;
+@@ -148,8 +153,11 @@
+         } else {
+             int flags;
+ 
+-            [coder decodeValuesOfObjCTypes: "i@@@", &flags, &_title, &_itemArray,
++            id items;
++            [coder decodeValuesOfObjCTypes: "i@@@", &flags, &_title, &items,
+                                             &_name];
++            [self _setItemArray: items];
++            [items release];
+ 
+             _autoenablesItems = !(flags & 0x80000000);
+             // _excludeMarkColumn = flags & 0x80000;
+@@ -185,6 +193,7 @@
+ - copyWithZone: (NSZone *) zone {
+     NSMenu *copy = NSCopyObject(self, 0, zone);
+ 
++    copy->_supermenu = nil;
+     copy->_title = [_title copyWithZone: zone];
+     copy->_name = [_name copyWithZone: zone];
+     copy->_itemArray = [[NSMutableArray alloc] init];
+@@ -221,8 +230,14 @@
+ 
+ - (void) _setItemArray: itemArray {
+     if (_itemArray != itemArray) {
++        // START_NSMENU_ITEMARRAY_BACKLINKS
++        [_itemArray makeObjectsPerformSelector: @selector(_setMenu:)
++                                    withObject: nil];
+         [_itemArray release];
+         _itemArray = [itemArray retain];
++        [_itemArray makeObjectsPerformSelector: @selector(_setMenu:)
++                                    withObject: self];
++        // END_NSMENU_ITEMARRAY_BACKLINKS
+     }
+ }
+ 
+@@ -363,9 +378,13 @@
+ }
+ 
+ - (void) removeItem: (NSMenuItem *) item {
++    // START_NSMENU_REMOVAL_RETAIN
++    [item retain];
+     [item performSelector: @selector(_setMenu:) withObject: nil];
+     [_itemArray removeObjectIdenticalTo: item];
+     [self itemChanged: item];
++    [item release];
++    // END_NSMENU_REMOVAL_RETAIN
+ }
+ 
+ - (void) removeItemAtIndex: (NSInteger) index {
+--- a/AppKit/NSMenu.subproj/NSMenuItem.m
++++ b/AppKit/NSMenu.subproj/NSMenuItem.m
+@@ -82,7 +82,10 @@
+             version = [coder versionForClassName: @"NSMenuCell"];
+         }
+ 
+-        _menu = [coder decodeObject];
++        // START_NSMENUITEM_ARCHIVE_BACKLINKS
++        // The owning menu's _setItemArray: sets _menu; the archived value is weak.
++        [coder decodeObject];
++        // END_NSMENUITEM_ARCHIVE_BACKLINKS
+ 
+         int flags;
+ 
+@@ -102,11 +105,11 @@
+             if (_action != @selector(submenuAction:)) {
+                 _target = [coder decodeObject];
+             } else {
+-                _submenu = [[coder decodeObject] retain];
++                [self setSubmenu: [coder decodeObject]];
+             }
+         } else {
+             _target = [coder decodeObject];
+-            _submenu = [[coder decodeObject] retain];
++            [self setSubmenu: [coder decodeObject]];
+         }
+ 
+         // Set other default values from [initWithTitle: action: keyEquivalent:]
+@@ -138,6 +141,9 @@
+ }
+ 
+ - (void) dealloc {
++    // START_NSMENUITEM_DEALLOC_BACKLINKS
++    [_submenu setSupermenu: nil];
++    // END_NSMENUITEM_DEALLOC_BACKLINKS
+     [_title release];
+     [_atitle release];
+     [_keyEquivalent release];
+@@ -154,9 +160,11 @@
+ - copyWithZone: (NSZone *) zone {
+     NSMenuItem *copy = NSCopyObject(self, 0, zone);
+ 
++    copy->_menu = nil;
+     copy->_title = [_title copyWithZone: zone];
+     copy->_atitle = [_atitle copyWithZone: zone];
+     copy->_submenu = [_submenu copyWithZone: zone];
++    [copy->_submenu setSupermenu: nil];
+     copy->_keyEquivalent = [_keyEquivalent copyWithZone: zone];
+     ;
+     copy->_image = [_image retain];
+@@ -345,6 +353,7 @@
+ - (void) setSubmenu: (NSMenu *) submenu {
+     if (submenu == _submenu)
+         return;
++    [_submenu setSupermenu: nil];
+     submenu = [submenu retain];
+     [_submenu release];
+     _submenu = submenu;

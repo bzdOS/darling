@@ -1297,6 +1297,8 @@ libkqueue libkqueue-kqueue-lookup-null.patch
 libkqueue libkqueue-kqueue-stat.patch
 # fstat of a kqueue reports S_IFIFO and pending events
 xnu xnu-emulation-kqueue-stat.patch
+# cocotron-appkit-menu-lifetime.patch: owners clear the weak back pointers they hold, and a removed item stays alive until itemChanged: returns
+cocotron cocotron-appkit-menu-lifetime.patch
 # kqueue_stat_info follows the same weak interposition as kqueue_impl
 xnu xnu-emulation-kqueue-stat-weak.patch
 # fstat on a kqueue matches XNU kqueue_stat exactly

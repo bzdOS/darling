@@ -120,6 +120,7 @@ nscgcolor-probe 90
 bitmap-draw-probe 60
 bitmap-probe 60
 appkit-census-probe 60
+menu-lifetime-probe 60
 tz-probe 60
 host-call-cost-probe 60
 guest-siginfo-probe 60
