@@ -1307,6 +1307,8 @@ cocotron cocotron-spellchecker-panels.patch
 cocotron cocotron-appkit-sheet-selection.patch
 # cocotron-quartzcore-corner-radius.patch: CALayer draws rounded corners and borders with one alpha, stores other properties with Apple defaults, and copies via initWithLayer:; checked by layer-corner-probe.
 cocotron cocotron-quartzcore-corner-radius.patch
+# cocotron-onyx2d-clip-mask.patch: CGContextClipToMask applies its mask in the builtin rasterizer
+cocotron cocotron-onyx2d-clip-mask.patch
 # kqueue_stat_info follows the same weak interposition as kqueue_impl
 xnu xnu-emulation-kqueue-stat-weak.patch
 cocotron cocotron-spellchecker-panels-2.patch
