@@ -835,6 +835,7 @@ static void icon_drags(int mode)
 	int dx = output_width ? 1000 * 10 / output_width : 8;
 	int dy = output_height ? 1000 * 10 / output_height : 14;
 	int far = output_width ? 1000 * 30 / output_width : 23;
+	int far_y = output_height ? 1000 * 30 / output_height : 43;
 	int other = output_width ? 1000 * 60 / output_width : 47;
 	int ok, waited;
 	if (mode == 1 || mode == 3 || mode == 5) {
@@ -857,7 +858,7 @@ static void icon_drags(int mode)
 			!is_quarter_color(icon_colors[5]) && drag_ended == 1 &&
 			ended_operation == COPY, detail);
 	} else if (mode == 4) {
-		const int offsets[][2] = { { 0, 0 }, { -dx, 0 }, { dx, 0 }, { 0, far } };
+		const int offsets[][2] = { { 0, 0 }, { -dx, 0 }, { dx, 0 }, { 0, far_y } };
 		ok = icon_sample(TARGET_X * 2, 500, offsets, 4);
 		waited = finish_icon_drag();
 		snprintf(detail, sizeof detail,
@@ -867,8 +868,7 @@ static void icon_drags(int mode)
 		result("drag-icon-shrunk-to-limit", ok && waited &&
 			!strcmp(icon_colors[1], "255,0,0") &&
 			!strcmp(icon_colors[2], "0,255,0") &&
-			strcmp(icon_colors[3], "255,0,0") &&
-			strcmp(icon_colors[3], "0,255,0") && drag_ended == 1, detail);
+			!strcmp(icon_colors[3], "0,0,0") && drag_ended == 1, detail);
 	} else {
 		const int offsets[][2] = { { 0, 0 }, { -dx, -dy }, { -dx, dy },
 			{ other, 0 }, { far, 0 } };

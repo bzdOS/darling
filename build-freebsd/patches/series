@@ -1353,5 +1353,6 @@ cocotron cocotron-iosurface-seed-pixels.patch
 cocotron quartzcore-border-corners.patch
 # cocotron-clip-bounding-box.patch: box of the clip in user space and rectangles between user and device space; checked by cg-gradients-probe.
 cocotron cocotron-clip-bounding-box.patch
+cocotron cocotron-onyx2d-bilinear-rounding.patch
 # cocotron-layer-border-full.patch: fill _bounds rect when masked in the inner.size<=0 branch; checked by layer-corner-probe.
 cocotron cocotron-layer-border-full.patch

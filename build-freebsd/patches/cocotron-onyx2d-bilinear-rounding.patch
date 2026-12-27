@@ -1,0 +1,56 @@
+diff --git a/Onyx2D/include/Onyx2D/O2argb8u.h b/Onyx2D/include/Onyx2D/O2argb8u.h
+--- a/Onyx2D/include/Onyx2D/O2argb8u.h
++++ b/Onyx2D/include/Onyx2D/O2argb8u.h
+@@ -97,6 +97,13 @@
+     return result;
+ }
+ 
++/* START_BILINEAR_COVERAGE_ROUNDING */
++// Contract: weights at every call site (O2Image.m:1714-1849) sum to
++// COVERAGE_MULTIPLIER (256): leftCoverage + rightCoverage == 256. Round the
++// combined product once, before the >> 8, not each summand: rounding each
++// summand makes 128 + 128 carry into the neighbour packed channel and turns
++// 0xFF0000FF into 0xFF0001FF. Truncating each product instead loses up to two
++// levels per bilinear pass and turns a shrunk solid red or green icon into 253.
+ static inline O2argb8u O2argb8uMultiplyByCoverageAdd(O2argb8u left,
+                                                      uint32_t leftCoverage,
+                                                      O2argb8u right,
+@@ -107,8 +114,6 @@
+ 
+     sag &= 0x00FF00FF;
+     srb &= 0x00FF00FF;
+-    sag = ((sag * leftCoverage) >> 8) & 0x00FF00FF;
+-    srb = ((srb * leftCoverage) >> 8) & 0x00FF00FF;
+ 
+     uint32_t drb = *(uint32_t *) &right;
+     uint32_t dag = drb >> 8;
+@@ -116,20 +121,21 @@
+     dag &= 0x00FF00FF;
+     drb &= 0x00FF00FF;
+ 
+-    dag = ((dag * rightCoverage) >> 8) & 0x00FF00FF;
+-    drb = ((drb * rightCoverage) >> 8) & 0x00FF00FF;
++    uint32_t ag = sag * leftCoverage + dag * rightCoverage + 0x00800080;
++    ag = (ag >> 8) & 0x00FF00FF;
++    uint32_t rb = srb * leftCoverage + drb * rightCoverage + 0x00800080;
++    rb = (rb >> 8) & 0x00FF00FF;
+ 
+     uint32_t r;
+ 
+-    sag += dag;
+-    r = RI_INT_MIN(sag, 0x00FF0000) << 8;
+-    r |= RI_INT_MIN(sag & 0xFFFF, 255) << 8;
+-    srb += drb;
+-    r |= RI_INT_MIN(srb, 0x00FF0000);
+-    r |= RI_INT_MIN(srb & 0xFFFF, 255);
++    r = (ag & 0x00FF0000) << 8;
++    r |= (rb & 0x00FF0000);
++    r |= (ag & 0x000000FF) << 8;
++    r |= (rb & 0x000000FF);
+ 
+     return *(O2argb8u *) &r;
+ }
++/* END_BILINEAR_COVERAGE_ROUNDING */
+ 
+ static inline O2argb8u O2argb8uAdd(O2argb8u result, O2argb8u other) {
+     result.r = RI_INT_MIN((unsigned) result.r + (unsigned) other.r, 255);
