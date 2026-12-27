@@ -59,6 +59,7 @@ test-build-inputs.sh script stage-gate.sh
 test-framework-rebuild-guard.py gate 120
 test-guest-images.py gate 120
 test-image-coverage.py gate 120
+test-script-exec-bit.py gate 60
 test-submodule-sync.py gate 120
 throw-trace-selftest.sh script stage-gate.sh
 tool-rc-check.py gate 60
