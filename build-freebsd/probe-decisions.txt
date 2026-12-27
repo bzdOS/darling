@@ -82,3 +82,4 @@ audio-out-probe gate audio-out-probe.sh
 iosurface-seed-probe manual the browser does not gate on it: run it solo before a run
 iosurface-trace-probe manual diagnostic trace of IOSurface publications: needs DARLING_IOSURFACE_TRACE, run by hand
 layout-pass-probe script window-draw-probe.sh
+file-dialog-path-probe script window-draw-probe.sh

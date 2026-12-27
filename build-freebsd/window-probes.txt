@@ -34,3 +34,4 @@ sheet-parent-probe 120
 iosurface-seed-probe 120
 appkit-misc-stubs-probe 120
 layout-pass-probe 120
+file-dialog-path-probe 120
