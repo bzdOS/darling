@@ -4,6 +4,7 @@
  *   names    each class and metaclass is the one the runtime knows by that name, the string constants read as on
  *            macOS, CACurrentMediaTime advances, the two CATransform3D values are real matrices;
  *   detach   no layer keeps a pointer to a layer context that has gone away or taken another layer;
+ *   viewalpha the alpha of a view reaches its layer at once, with no animation of the opacity;
  *   groups   actions can be disabled for a transaction and every committed group is deallocated;
  *   usecount an IOSurface is in use exactly while a layer holds it;
  *   walk     what a walk over the sublayers holds stays alive when the layer is emptied during the walk, and a
@@ -36,6 +37,7 @@ extern void *objc_allocateClassPair(void *, const char *, unsigned long);
 extern signed char class_addMethod(void *, void *, void *, const char *);
 extern void objc_registerClassPair(void *);
 extern void *CGColorSpaceCreateDeviceRGB(void);
+extern int CFRunLoopRunInMode(void *, double, unsigned char);
 extern void *CGColorCreate(void *, const double *);
 extern void *CGBitmapContextCreate(void *, unsigned long, unsigned long, unsigned long, unsigned long, void *,
                                    unsigned int);
@@ -301,6 +303,45 @@ static int check_detach(void)
     M(child, S("release"));
     M(old, S("release"));
     M(now, S("release"));
+    return ok;
+}
+
+/* the layer has this opacity already and no animation is on its way to it */
+static int opacity_settled(const char *when, void *layer, double want)
+{
+    void *key = M(C("NSString"), S("stringWithUTF8String:"), "opacity");
+    void *number = M(layer, S("valueForKey:"), key), *animation = M(layer, S("animationForKey:"), key);
+    double got = number ? ((double (*)(void *, void *))objc_msgSend)(number, S("doubleValue")) : -1;
+    if (got == want && !animation) return 1;
+    printf("LAYER-DRAW-PROBE view alpha %s: opacity %g want %g animation %p\n", when, got, want, animation);
+    return 0;
+}
+
+static int check_view_alpha(void)
+{
+    R bounds = {0, 0, 40, 30};
+    void *pool = new_pool();
+    void *view = new_view(bounds), *first = new_layer(), *second = new_layer();
+
+    set_double(view, "setAlphaValue:", 0.5);
+    M(view, S("setLayer:"), first);
+    M(view, S("setWantsLayer:"), 1);
+    int ok = opacity_settled("given before the layer", first, 0.5);
+    set_double(view, "setAlphaValue:", 0.25);
+    ok &= opacity_settled("changed", first, 0.25);
+    M(view, S("setLayer:"), second);
+    ok &= opacity_settled("under another layer", second, 0.25);
+    M(view, S("release"));
+    /* a changed layer has queued a redraw, which keeps the view until the main run loop has made it */
+    CFRunLoopRunInMode(M(C("NSString"), S("stringWithUTF8String:"), "kCFRunLoopDefaultMode"), 0, 0);
+    drain(pool);
+    if (retain_count(first) != 1 || retain_count(second) != 1) {
+        printf("LAYER-DRAW-PROBE view alpha after the view: retain %lu %lu\n", retain_count(first),
+               retain_count(second));
+        ok = 0;
+    }
+    M(first, S("release"));
+    M(second, S("release"));
     return ok;
 }
 
@@ -582,13 +623,13 @@ int main(void)
     load_surface_functions();
     int names = check_names(), detach = check_detach(), groups = check_groups(), usecount = check_usecount();
     int walk = check_walk(space);
-    int alpha = check_layer_background_alpha(space);
-    if (names && detach && groups && usecount && walk && alpha)
+    int alpha = check_layer_background_alpha(space), viewalpha = check_view_alpha();
+    if (names && detach && groups && usecount && walk && alpha && viewalpha)
         printf("LAYER-DRAW-PROBE CHECKS ok\n");
     else
-        printf("LAYER-DRAW-PROBE CHECKS failed=%s%s%s%s%s%s\n", names ? "" : "names,", detach ? "" : "detach,",
+        printf("LAYER-DRAW-PROBE CHECKS failed=%s%s%s%s%s%s%s\n", names ? "" : "names,", detach ? "" : "detach,",
                groups ? "" : "groups,", usecount ? "" : "usecount,", walk ? "" : "walk,",
-               alpha ? "" : "alpha,");
+               alpha ? "" : "alpha,", viewalpha ? "" : "viewalpha,");
     fflush(stdout);
 
     void *first = solid_image(space, 0x20, 0x40, 0xc0);

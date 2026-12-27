@@ -1,0 +1,49 @@
+diff --git a/AppKit/NSView.m b/AppKit/NSView.m
+index 6481f4a..bf84359 100644
+--- a/AppKit/NSView.m
++++ b/AppKit/NSView.m
+@@ -861,6 +861,17 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+ }
+ 
+ // START_NSVIEW_ALPHA_ACCESSORS
++// The view hands its own alpha to the layer: no implicit animation, which would also keep the layer.
++static void setLayerAlpha(CALayer *layer, CGFloat alpha) {
++    if (layer == nil)
++        return;
++
++    [CATransaction begin];
++    [CATransaction setDisableActions: YES];
++    [layer setOpacity: alpha];
++    [CATransaction commit];
++}
++
+ - (CGFloat) alphaValue {
+     return _alphaValue;
+ }
+@@ -868,7 +879,7 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+ - (void) setAlphaValue: (CGFloat) alpha {
+     _alphaValue = alpha;
+     // a hosted layer carries the same opacity as the view; nil layer is a no-op
+-    [_layer setOpacity: alpha];
++    setLayerAlpha(_layer, alpha);
+ }
+ // END_NSVIEW_ALPHA_ACCESSORS
+ 
+@@ -2155,7 +2166,7 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+         layersInUse = YES;
+         // START_NSVIEW_ALPHA_LAYER_ATTACH
+         // a backing layer created or attached after setAlphaValue: takes the view's alpha
+-        [_layer setOpacity: _alphaValue];
++        setLayerAlpha(_layer, _alphaValue);
+         // END_NSVIEW_ALPHA_LAYER_ATTACH
+     }
+     [_layer _setDisplayObserver: self];
+@@ -2241,7 +2252,7 @@ static inline void buildTransformsIfNeeded(NSView *self) {
+             _layer = value;
+             // START_NSVIEW_ALPHA_LAYER_REPLACE
+             // a replacement layer takes the view's alpha as well
+-            [_layer setOpacity: _alphaValue];
++            setLayerAlpha(_layer, _alphaValue);
+             // END_NSVIEW_ALPHA_LAYER_REPLACE
+             [_layer _setDisplayObserver: self];
+             // the view at the root of a layer tree presents it through its own context

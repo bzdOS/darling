@@ -1357,3 +1357,5 @@ cocotron cocotron-onyx2d-bilinear-rounding.patch
 # cocotron-layer-border-full.patch: fill _bounds rect when masked in the inner.size<=0 branch; checked by layer-corner-probe.
 cocotron cocotron-layer-border-full.patch
 cocotron cocotron-onyx2d-arc-to-point.patch
+# cocotron-view-alpha-layer.patch: the alpha of a view reaches its layer without an implicit animation; checked by layer-draw-probe.
+cocotron cocotron-view-alpha-layer.patch
