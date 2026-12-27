@@ -474,6 +474,16 @@ fi
 # (last one wins) and its own "PROBE-DETAIL <name>: ..." lines, and fails the gate unless the verdict says pass or skipped. A probe that gave
 # no verdict line at all is reported as "<name>-VERDICT FAIL no-verdict" AND its last 3
 # output lines are kept as "PROBE-DETAIL <name>: ..." (a no-verdict used to lose them).
+# Contract: guest_said_no <verdict line> answers 0 when a guest probe ran and failed by its own word; its red line then
+# ends with kind=guest, and chrome-sr-batch.sh can go on to the browser over such lines only. A probe that did not run,
+# did not build, hung or lost its server has no kind, nor have the host checks, which are not part of a series gate.
+guest_said_no() { # verdict line
+	[ "${CHROME_SERIES_GATE:-0}" = 1 ] || return 1
+	case "$1" in
+	*"-VERDICT FAIL no-verdict"|*"-VERDICT FAIL not run: "*) return 1 ;;
+	"GUEST-CONTRACTS-VERDICT FAIL "*) ! printf '%s\n' "$1" | tr ' ' '\n' | grep : | grep -qv ':fail$' ;;
+	esac
+}
 gate_probe() { # name script [argument]
 	orphan_begin
 	_raw=$(if [ -n "$DARLING_LOCK_HELD" ]; then DARLING_SRC_DIR="$SRCD" sh "$HERE/$2" ${3:-} 2>&1
@@ -487,7 +497,8 @@ gate_probe() { # name script [argument]
 		# a probe of several cases says in lines of its own which of them failed
 		printf '%s\n' "$_raw" | grep -a "^PROBE-DETAIL $1: "
 	fi
-	case "$_o" in "$1-VERDICT pass"*|"$1-VERDICT skipped"*) ;; *) echo "STAGECHK FAIL $(echo "$1" | tr A-Z a-z)=FAIL"; stage_fail;; esac
+	_gpk=; ! guest_said_no "$_o" || _gpk=" kind=guest"
+	case "$_o" in "$1-VERDICT pass"*|"$1-VERDICT skipped"*) ;; *) echo "STAGECHK FAIL $(echo "$1" | tr A-Z a-z)=FAIL$_gpk"; stage_fail;; esac
 	orphan_end "$1"
 }
 # END_GATE_PROBE
@@ -636,7 +647,7 @@ gate_suspend() {
 	_s=$(SR_KIND="$1" sh "$HERE/probes/suspend-build.sh" >/dev/null 2>&1; if [ -n "$DARLING_LOCK_HELD" ]; then SR_KIND="$1" DARLING_SRC_DIR="$SRCD" sh "$HERE/probes/suspend-run.sh" 2>/dev/null
 	else lockf -t 0 "$DARLING_BUILD_DIR/.darling-run.lock" env DARLING_LOCK_HELD=1 SR_KIND="$1" DARLING_SRC_DIR="$SRCD" sh "$HERE/probes/suspend-run.sh" 2>/dev/null; [ $? -eq 75 ] && echo "$2 skipped lock-busy"; fi | grep -a "^$2 \|^RUN-INVALID" | tail -1)
 	echo "${_s:-$2 fail no-verdict}"
-	case "$_s" in *" pass=y"|*"skipped"*|RUN-INVALID*) ;; *) echo "STAGECHK FAIL $3=FAIL"; stage_fail;; esac
+	case "$_s" in *" pass=y"|*"skipped"*|RUN-INVALID*) ;; "") echo "STAGECHK FAIL $3=FAIL"; stage_fail;; *) echo "STAGECHK FAIL $3=FAIL kind=guest"; stage_fail;; esac
 	orphan_end "$2"
 }
 if [ "${STAGE_GATE_SUSPEND_RWLOCK_RUN:-0}" = 1 ]; then gate_suspend rwlock SUSPEND-RWLOCK suspend-rwlock
@@ -651,12 +662,12 @@ elif [ "${STAGE_GATE_RUN_ALL:-0}" = 1 ]; then echo "SUSPEND-CV skipped (RUN=0)";
 if [ "${STAGE_GATE_WINDOW_RUN:-0}" = 1 ]; then
 	wdv=$(DARLING_SRC_DIR="$SRCD" sh "$HERE/window-draw-probe.sh" 2>&1 | grep -a "^WINDOW-DRAW-VERDICT"); echo "$wdv"
 	# one line per window (plain, modal alert): both must pass
-	[ "$(echo "$wdv" | grep -c "^WINDOW-DRAW-VERDICT pass")" = 2 ] && ! echo "$wdv" | grep -q "verdict fail\|VERDICT fail" || { echo "STAGECHK FAIL window=FAIL"; stage_fail; }
+	[ "$(echo "$wdv" | grep -c "^WINDOW-DRAW-VERDICT pass")" = 2 ] && ! echo "$wdv" | grep -q "verdict fail\|VERDICT fail" || { echo "STAGECHK FAIL window=FAIL${wdv:+ kind=guest}"; stage_fail; }
 fi
 # STAGE_GATE_WINDOW_GATE_RUN=1 runs the window probe gate (one headless sway, many window probes; off by default).
 if [ "${STAGE_GATE_WINDOW_GATE_RUN:-0}" = 1 ]; then
 	wgv=$(DARLING_SRC_DIR="$SRCD" sh "$HERE/window-draw-probe.sh" --gate 2>&1 | grep -a "^WINDOW-GATE-VERDICT"); echo "$wgv"
-	echo "$wgv" | grep -q "^WINDOW-GATE-VERDICT pass " || { echo "STAGECHK FAIL window-gate=FAIL"; stage_fail; }
+	echo "$wgv" | grep -q "^WINDOW-GATE-VERDICT pass " || { echo "STAGECHK FAIL window-gate=FAIL${wgv:+ kind=guest}"; stage_fail; }
 fi
 # AUDIO-OUT: the null output device reaches a host fake sndiod (AUDIO-OUT-PROBE-VERDICT); audio-out-probe.sh raises
 # the fake itself in its own work directory, stops it by pid, and guest-probe.sh runs audio-out-probe alone.

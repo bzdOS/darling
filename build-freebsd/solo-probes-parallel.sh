@@ -46,6 +46,12 @@ solo_parallel_launch() { # name command
 	fi
 }
 
+# the kind of a red line, as guest_said_no in stage-gate.sh gives it: kind=guest when the probe itself said no
+solo_kind() {
+	[ "$_sp_synth" != 1 ] || return 0
+	case "$_sp_o" in ""|*no-verdict*|*"not run"*) ;; *) printf ' kind=guest' ;; esac
+}
+
 solo_parallel_finish() { # name
 	_sp_name=$1
 	if [ -z "$SOLO_PARALLEL_DIR" ]; then
@@ -64,45 +70,45 @@ solo_parallel_finish() { # name
 			_sp_o=$(grep -a "^FORK-VERDICT" "$_sp_log" | tail -1)
 			[ -n "$_sp_o" ] || { _sp_synth=1; _sp_o="FORK-VERDICT FAIL no-verdict"; }
 			echo "$_sp_o"
-			case "$_sp_o" in "FORK-VERDICT pass"*) ;; *) echo "STAGECHK FAIL fork=FAIL"; stage_fail;; esac ;;
+			case "$_sp_o" in "FORK-VERDICT pass"*) ;; *) echo "STAGECHK FAIL fork=FAIL$(solo_kind)"; stage_fail;; esac ;;
 		FONT-RESOLVE)
 			_sp_o=$(grep -a "^FONT-RESOLVE-VERDICT" "$_sp_log" | tail -1)
 			[ -n "$_sp_o" ] || { _sp_synth=1; _sp_o="FONT-RESOLVE-VERDICT FAIL no-verdict"; }
 			echo "$_sp_o"
-			case "$_sp_o" in "FONT-RESOLVE-VERDICT pass"*) ;; *) echo "STAGECHK FAIL font-resolve=FAIL"; stage_fail;; esac ;;
+			case "$_sp_o" in "FONT-RESOLVE-VERDICT pass"*) ;; *) echo "STAGECHK FAIL font-resolve=FAIL$(solo_kind)"; stage_fail;; esac ;;
 		PTATTACH)
 			_sp_o=$(grep -a "^PTATTACH" "$_sp_log" | grep -a "^PTATTACH pass\|^PTATTACH FAIL\|^PTATTACH skipped" | tail -1)
 			[ -n "$_sp_o" ] || { _sp_synth=1; _sp_o="PTATTACH fail no-verdict"; }
 			echo "$_sp_o"
-			case "$_sp_o" in "PTATTACH pass"*|"PTATTACH skipped"*) ;; *) echo "STAGECHK FAIL ptattach=FAIL"; stage_fail;; esac ;;
+			case "$_sp_o" in "PTATTACH pass"*|"PTATTACH skipped"*) ;; *) echo "STAGECHK FAIL ptattach=FAIL$(solo_kind)"; stage_fail;; esac ;;
 		PSYNCH-RING)
 			_sp_o=$(grep -a "^PSYNCH-RING\|^RWLABEL" "$_sp_log" | tail -2)
 			[ -n "$_sp_o" ] || { _sp_synth=1; _sp_o="PSYNCH-RING fail no-verdict"; }
 			echo "$_sp_o"
-			case "$_sp_o" in *"fail"*|"") echo "STAGECHK FAIL psynch-ring=FAIL"; stage_fail;; esac ;;
+			case "$_sp_o" in *"fail"*|"") echo "STAGECHK FAIL psynch-ring=FAIL$(solo_kind)"; stage_fail;; esac ;;
 		CATX-KVC)
 			_sp_o=$(grep -a "^CATX-KVC-PROOF" "$_sp_log" | tail -1)
 			[ -n "$_sp_o" ] || { _sp_synth=1; _sp_o="CATX-KVC-PROOF no-verdict"; }
 			echo "$_sp_o"
-			case "$_sp_o" in *"throws=n"*|"CATX-KVC-PROOF skipped"*) ;; *) echo "STAGECHK FAIL catx-kvc=FAIL"; stage_fail;; esac ;;
+			case "$_sp_o" in *"throws=n"*|"CATX-KVC-PROOF skipped"*) ;; *) echo "STAGECHK FAIL catx-kvc=FAIL$(solo_kind)"; stage_fail;; esac ;;
 		FONT-FAMILIES)
 			_sp_o=$(grep -a "^FONT-FAMILIES-VERDICT" "$_sp_log" | tail -1)
 			[ -n "$_sp_o" ] || { _sp_synth=1; _sp_o="FONT-FAMILIES-VERDICT FAIL no-verdict"; }
 			echo "$_sp_o"
-			case "$_sp_o" in "FONT-FAMILIES-VERDICT pass"*) ;; *) echo "STAGECHK FAIL font-families=FAIL"; stage_fail;; esac ;;
+			case "$_sp_o" in "FONT-FAMILIES-VERDICT pass"*) ;; *) echo "STAGECHK FAIL font-families=FAIL$(solo_kind)"; stage_fail;; esac ;;
 		IMAGEIO)
 			_sp_o=$(grep -a "^IMAGEIO-DECODE\|^IMGREP-NULL\|^IMAGEIO-PAK\|^IMAGEIO-PREMULT" "$_sp_log")
 			[ -n "$_sp_o" ] || { _sp_synth=1; _sp_o="IMAGEIO-DECODE FAIL no-verdict"; }
 			echo "$_sp_o"
-			case "$_sp_o" in *"IMAGEIO-DECODE pass"*|*"IMAGEIO-DECODE skipped"*) ;; *) echo "STAGECHK FAIL imageio-decode=FAIL"; stage_fail;; esac
-			case "$_sp_o" in *"IMGREP-NULL pass"*|*"IMAGEIO-DECODE skipped"*) ;; *) echo "STAGECHK FAIL imgrep-null=FAIL"; stage_fail;; esac
-			case "$_sp_o" in *"IMAGEIO-PAK pass"*|*"IMAGEIO-DECODE skipped"*) ;; *"IMAGEIO-PAK skipped no-pak"*) echo "IMAGEIO-PAK not verified: no resource pack";; *) echo "STAGECHK FAIL imageio-pak=FAIL"; stage_fail;; esac
-			case "$_sp_o" in *"IMAGEIO-PREMULT pass"*|*"IMAGEIO-DECODE skipped"*) ;; *"IMAGEIO-PAK skipped no-pak"*|*"IMAGEIO-PREMULT skipped incomplete"*) echo "IMAGEIO-PREMULT not verified: no complete icon check";; *) echo "STAGECHK FAIL imageio-premult=FAIL"; stage_fail;; esac ;;
+			case "$_sp_o" in *"IMAGEIO-DECODE pass"*|*"IMAGEIO-DECODE skipped"*) ;; *) echo "STAGECHK FAIL imageio-decode=FAIL$(solo_kind)"; stage_fail;; esac
+			case "$_sp_o" in *"IMGREP-NULL pass"*|*"IMAGEIO-DECODE skipped"*) ;; *) echo "STAGECHK FAIL imgrep-null=FAIL$(solo_kind)"; stage_fail;; esac
+			case "$_sp_o" in *"IMAGEIO-PAK pass"*|*"IMAGEIO-DECODE skipped"*) ;; *"IMAGEIO-PAK skipped no-pak"*) echo "IMAGEIO-PAK not verified: no resource pack";; *) echo "STAGECHK FAIL imageio-pak=FAIL$(solo_kind)"; stage_fail;; esac
+			case "$_sp_o" in *"IMAGEIO-PREMULT pass"*|*"IMAGEIO-DECODE skipped"*) ;; *"IMAGEIO-PAK skipped no-pak"*|*"IMAGEIO-PREMULT skipped incomplete"*) echo "IMAGEIO-PREMULT not verified: no complete icon check";; *) echo "STAGECHK FAIL imageio-premult=FAIL$(solo_kind)"; stage_fail;; esac ;;
 		LAYER-DRAW)
 			_sp_o=$(grep -a "^LAYER-DRAW-VERDICT" "$_sp_log" | tail -1)
 			[ -n "$_sp_o" ] || { _sp_synth=1; _sp_o="LAYER-DRAW-VERDICT FAIL no-verdict"; }
 			echo "$_sp_o"
-			case "$_sp_o" in "LAYER-DRAW-VERDICT pass"*) ;; *) echo "STAGECHK FAIL layer-draw=FAIL"; stage_fail;; esac ;;
+			case "$_sp_o" in "LAYER-DRAW-VERDICT pass"*) ;; *) echo "STAGECHK FAIL layer-draw=FAIL$(solo_kind)"; stage_fail;; esac ;;
 		*) echo "SOLO-PARALLEL FAIL unknown-probe:$_sp_name"; stage_fail ;;
 	esac
 	if grep -a -q "^PROBE-DETAIL $_sp_name: " "$_sp_log" 2>/dev/null; then
@@ -117,6 +123,10 @@ solo_parallel_finish() { # name
 	elif grep -a -q "^STAGECHK FAIL " "$_sp_log" 2>/dev/null; then
 		stage_fail
 	fi
-	if [ "$_sp_rc" != 0 ]; then stage_fail; fi
+	if [ "$_sp_rc" != 0 ]; then
+		# a probe which ended badly without a red line of its own is named here: no red of the gate goes unsaid
+		grep -a -q "^STAGECHK FAIL " "$_sp_log" 2>/dev/null || echo "STAGECHK FAIL $_sp_name ended with status $_sp_rc"
+		stage_fail
+	fi
 }
 # END_SOLO_HELPER

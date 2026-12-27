@@ -137,26 +137,52 @@ if [ "${CHROME_SERIES_GATE:-0}" = 1 ]; then
 	# START_GATE_FAIL_NAMES
 	# Keep a copy of the gate's own lines: failed=<checks> comes from those FAIL lines, not a second list.
 	# A process which the gate leaves behind may hold the pipe, so the end of the gate is a line in it, not its closing.
+	# gate_red_guest_only LOG: 0 when the gate ran to its end and every red line in it is a guest probe which said no.
+	# Only lines with kind=guest count as such; a line without a kind, known or new, stops the batch. The summary
+	# "red lines above" is printed only when the images of the guest are the ones of this build, so it has to be there.
+	gate_red_guest_only() {
+		grep -aq '^STAGECHK FAIL red lines above ' "$1" || return 1
+		grep -aqE '^STAGECHK FAIL .* kind=guest$' "$1" || return 1
+		if grep -a '^STAGECHK FAIL ' "$1" | grep -avE '^STAGECHK FAIL red lines above | kind=guest$' | grep -q .; then return 1; fi
+		! grep -aqE '^(GATE [^ ]+ FAIL|SELFTESTS FAIL|PROBE-ORPHAN FAIL)' "$1"
+	}
 	_glog="$RUN/gate.log"; _gpipe="$RUN/gate.pipe.$$"; : > "$_glog"
 	series_abort_record gate-log "$_glog" # the series watches it grow while the gate works
 	mkfifo "$_gpipe" || { series_abort gate-pipe batch-start; exit 1; }
 	tee "$_glog" < "$_gpipe" &
+	# the first red line ends the gate; to know that nothing else is red it has to run to its end
+	if [ "${SERIES_RUN_ON_RED_PROBES:-0}" = 1 ]; then STAGE_GATE_RUN_ALL=1; export STAGE_GATE_RUN_ALL; fi
 	{ STAGE_GATE_KEEPONE=1 sh "$DARLING_SRC_DIR/build-freebsd/stage-gate.sh"; echo "GATE-ENDED rc=$?"; } > "$_gpipe" 2>&1
 	_gn=0
 	while [ $_gn -lt 100 ] && ! grep -aq '^GATE-ENDED rc=' "$_glog"; do sleep 0.1; _gn=$((_gn+1)); done
 	rm -f "$_gpipe"
 	_grc=$(sed -n 's/^GATE-ENDED rc=//p' "$_glog" | tail -1)
-	[ "$_grc" = 0 ] || {
+	_gate_red=0
+	if [ "$_grc" != 0 ]; then
 		_failed=$(series_gate_failed "$_glog")
-		series_abort gate stage-gate
-		[ -n "$_failed" ] && series_abort_record failed "$_failed"
-		kill $SWAYPID 2>/dev/null
-		[ -n "$SWAYWRAP" ] && kill $SWAYWRAP 2>/dev/null
-		[ -n "$SWAYRDPID" ] && kill $SWAYRDPID 2>/dev/null
-		rm -f "$SWAYERRF" 2>/dev/null
-		rm -rf "$XR"
-		exit 1
-	}
+		_continue=0
+		# With the key a gate which is red by guest probes only lets the browser run; the series still records
+		# reason=gate and the batch exits red. Any other red, a gate without its end line and no key stop the batch.
+		if [ "${SERIES_RUN_ON_RED_PROBES:-0}" = 1 ] && [ -n "$_grc" ] && gate_red_guest_only "$_glog"; then
+			_continue=1
+		fi
+		if [ "$_continue" = 1 ]; then
+			echo "GATE-RED-CONTINUED failed=${_failed:-unknown}"
+			series_abort gate stage-gate
+			[ -n "$_failed" ] && series_abort_record failed "$_failed"
+			series_abort_record run-on-red continued
+			_gate_red=1
+		else
+			series_abort gate stage-gate
+			[ -n "$_failed" ] && series_abort_record failed "$_failed"
+			kill $SWAYPID 2>/dev/null
+			[ -n "$SWAYWRAP" ] && kill $SWAYWRAP 2>/dev/null
+			[ -n "$SWAYRDPID" ] && kill $SWAYRDPID 2>/dev/null
+			rm -f "$SWAYERRF" 2>/dev/null
+			rm -rf "$XR"
+			exit 1
+		fi
+	fi
 	# END_GATE_FAIL_NAMES
 fi
 series_abort_record gate-ended "$(date +%s)"
@@ -289,3 +315,5 @@ kill -9 $SWAYPID 2>/dev/null
 rm -f "$SWAYERRF" 2>/dev/null
 rm -rf "$XR"
 echo "BATCH-DONE $P valid=$valid"
+# a red gate the batch ran through still owns the outcome: the batch exits red even when every browser run passed
+if [ "${_gate_red:-0}" = 1 ]; then exit 1; fi

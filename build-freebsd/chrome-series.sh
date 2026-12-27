@@ -223,13 +223,14 @@ leftover_report() {
 	# START_FAIL_REASON
 	# The reason named by this run (from the batch via the token-bound abort file) wins over
 	# the "no inner log" guess: a red gate never started Chromium, so there is no inner log by design.
-	_ab_reason=""; _ab_stage=""; _ab_failed=""
+	_ab_reason=""; _ab_stage=""; _ab_failed=""; _ab_continued=""
 	if [ -n "${SERIES_ABORT_FILE:-}" ] && [ -f "$SERIES_ABORT_FILE" ] && [ -n "${SERIES_ABORT_TOKEN:-}" ]; then
 		IFS= read -r _ab_tok < "$SERIES_ABORT_FILE"
 		if [ "$_ab_tok" = "token=$SERIES_ABORT_TOKEN" ]; then
 			_ab_reason=$(sed -n 's/^reason=//p' "$SERIES_ABORT_FILE" | tail -1)
 			_ab_stage=$(sed -n 's/^stage=//p' "$SERIES_ABORT_FILE" | tail -1)
 			_ab_failed=$(sed -n 's/^failed=//p' "$SERIES_ABORT_FILE" | tail -1)
+			_ab_continued=$(sed -n 's/^run-on-red=//p' "$SERIES_ABORT_FILE" | tail -1)
 		fi
 	fi
 	if [ "$_rc" -ne 0 ] && [ -n "${P:-}" ] && [ -n "${DARLING_BUILD_DIR:-}" ]; then
@@ -259,6 +260,8 @@ leftover_report() {
 	if [ -n "$_mi" ] && [ "$_mi" = "$_mb" ]; then echo "CHECK mldr_installed==mldr_build yes ($_mi)"; _gfc=0; else echo "CHECK mldr_installed==mldr_build no (installed=$_mi build=$_mb)"; _gfc=1; fi
 	echo "CHECK GUARD-FAIL count=$_gfc"
 	echo "=== END ==="
+	# a red gate the batch ran through stays the verdict: SERIES-LOOK is the last series line, SERIES-EXIT the process marker
+	[ "$_ab_continued" = continued ] && echo "SERIES-LOOK gate=red failed=${_ab_failed:-unknown}"
 	echo "SERIES-EXIT rc=$_rc pid=$$"
 	exit $_rc
 }
@@ -444,4 +447,9 @@ echo "$SERIES_LINE"
 series_summary_write "$DARLING_BUILD_DIR" "$P" "$N" "$SERIES_LINE" || echo "SERIES-SUMMARY-WRITE-FAILED"
 # compress this run's big logs (>10M) after counting; the SERIES line above is unchanged
 if command -v xz >/dev/null 2>&1; then find "$DARLING_BUILD_DIR" -maxdepth 1 -name "chrome-sr-$P*.log" -size +10M -exec xz -f {} + 2>/dev/null; fi
+# START_RUN_ON_RED_SERIES
+# A red gate the batch was allowed to run through still owns the series: even with every browser run valid
+# the outcome is red (nonzero, reason=gate/failed in the abort record); the EXIT trap prints SERIES-LOOK.
+[ "$(series_state run-on-red 2>/dev/null)" != continued ] || exit 1
+# END_RUN_ON_RED_SERIES
 [ "$valid" -gt 0 ] && [ "$_bt" -eq 0 ]

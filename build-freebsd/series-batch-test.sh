@@ -31,11 +31,30 @@ tree() {
 	echo 'check_loaded_dylib() { echo "LOADED-DYLIB md5=stand-in"; }' >"$D/loaded-dylib-check.sh"
 	echo ':' >"$D/tmp-run-sweep.sh"
 	echo 'echo run-summary' >"$D/chrome-run-summary.sh"
-	# the gate leaves a process behind which holds its output
+	# the gate leaves a process behind which holds its output; GATEMODE picks the red/green shape
 	cat >"$D/stage-gate.sh" <<'GATE'
 sleep 60 &
 echo $! >>"$CASE/pids"
-echo "GATE mode=quick skipped=0 rc=0"
+echo "GATE-SAW run-all=${STAGE_GATE_RUN_ALL:-}"
+case "${GATEMODE:-green}" in
+guestred*)
+	echo "GUEST-CONTRACTS-VERDICT FAIL ok=132 fail=1 dyld-info-death-probe:fail full-only=5"
+	echo "PROBE-DETAIL GUEST-CONTRACTS: dyld-info-death-probe:fail"
+	echo "STAGECHK FAIL guest-contracts=FAIL kind=guest"
+	[ "$GATEMODE" != guestred-new ] || echo "STAGECHK FAIL some-new-check=FAIL"
+	echo "STAGECHK FAIL red lines above (STAGE_GATE_RUN_ALL=1); images=1 mldr=abc"
+	echo "GATE mode=quick skipped=0 rc=1"
+	exit 1
+	;;
+nomarker)
+	# killed before the gate summary / GATE-ENDED marker: hang holding the pipe, no end line
+	echo "STAGECHK FAIL guest-contracts=FAIL kind=guest"
+	sleep 60
+	;;
+green|*)
+	echo "GATE mode=quick skipped=0 rc=0"
+	;;
+esac
 GATE
 	# the wrapper: an orphan in every case; MODE=hang stays until it is told to stop and says that it was
 	cat >"$D/chrome-wl-run.sh" <<'WRAP'
@@ -70,13 +89,15 @@ SWAY
 	printf '#!/bin/sh\nexit 0\n' >"$C/bin/swaymsg"
 	chmod 755 "$C/bin/sway" "$C/bin/swaymsg"
 }
-# start CASE MODE: the batch in the background, its output through a pipe as canon reads a series; BP its pid, R the reader
+# start CASE MODE [GATEMODE] [KEY]: the batch in the background, its output through a pipe as canon reads a series; BP its pid, R the reader
 start() {
 	tree "$1"
+	_gm=${3:-green}; _ror=${4:-}
 	mkfifo "$C/pipe"
 	cat <"$C/pipe" >"$C/out" &
 	R=$!
-	env -i PATH="$C/bin:$PATH" HOME="$T" TMPDIR="$C" CASE="$C" MODE="$2" CHROME_APP="$C/app" DARLING_SRC_DIR="$C/src" \
+	env -i PATH="$C/bin:$PATH" HOME="$T" TMPDIR="$C" CASE="$C" MODE="$2" GATEMODE="$_gm" \
+		SERIES_RUN_ON_RED_PROBES="$_ror" CHROME_APP="$C/app" DARLING_SRC_DIR="$C/src" \
 		DARLING_OVERLAY="$C/app" DARLING_BUILD_DIR="$C/build" DARLING_LOCK_HELD=1 STAGED_OVERLAY="$C/app" \
 		CHROME_SERIES_GATE=1 SERIES_DISK_STOP=101 SNAP_EVERY=1 RUN_HELD_GRACE=3 \
 		sh "$C/src/build-freebsd/chrome-sr-batch.sh" b 1 5 </dev/null >"$C/pipe" 2>&1 &
@@ -127,6 +148,79 @@ kill -STOP "$BP"
 DARLING_SRC_DIR="$C/src" SERIES_STOP_WAIT=3 series_stop_batch "$BP" >"$C/stop.out" 2>&1
 ended stuck 137
 chk 'grep -q "^SERIES-BATCH-KILL " "$T/stuck/stop.out"' stuck:not-said
+
+# SERIES_RUN_ON_RED_PROBES=1: a gate red by guest probes only lets the browser run, and the batch stays red
+browser() { grep -aq GUEST-EXEC "$T/$1/build/chrome-sr-b1.log" 2>/dev/null; }
+# stops CASE GATEMODE KEY: this gate ends the batch before the browser
+stops() {
+	start "$1" done "$2" "$3"
+	ended "$1" 1
+	chk "grep -q '^GATE-ENDED rc=1' '$T/$1/out'" "$1:gate-not-red"
+	chk "! grep -q '^GATE-RED-CONTINUED' '$T/$1/out'" "$1:continued"
+	chk "! browser $1" "$1:browser-ran"
+}
+stops red-nokey guestred ""
+chk 'grep -qx "GATE-SAW run-all=" "$T/red-nokey/out"' red-nokey:gate-runs-all
+stops red-new guestred-new 1
+
+start red-key done guestred 1
+ended red-key 1
+chk 'grep -qx "GATE-SAW run-all=1" "$T/red-key/out"' red-key:gate-stops-early
+chk 'grep -q "^GATE-RED-CONTINUED failed=dyld-info-death-probe:fail" "$T/red-key/out"' red-key:not-continued
+chk 'browser red-key' red-key:no-browser
+chk 'grep -aq "^BATCH-DONE b valid=1" "$T/red-key/out"' red-key:no-valid-run
+
+# a gate which hangs before its end line: no browser, even with the key
+start red-hang done nomarker 1
+_n=0; while ! grep -q "kind=guest" "$C/out" && [ $_n -lt 100 ]; do sleep 0.1; _n=$((_n+1)); done
+chk '! browser red-hang' red-hang:browser-ran
+DARLING_SRC_DIR="$C/src" SERIES_STOP_WAIT=3 series_stop_batch "$BP" >"$C/stop.out" 2>&1
+ended red-hang 137
+chk '! grep -q "^GATE-RED-CONTINUED" "$T/red-hang/out"' red-hang:continued
+
+start green-key done green 1
+ended green-key 0
+chk '! grep -q "^GATE-RED-CONTINUED" "$T/green-key/out"' green-key:continued
+chk 'grep -q "^BATCH-DONE b valid=1" "$T/green-key/out"' green-key:batch-done
+
+# which red gates the batch goes on over, by the lines of the gate
+sed -n '/^	gate_red_guest_only() {/,/^	}/p' "$H/chrome-sr-batch.sh" >"$T/red.sh"
+goes_on() { # LINE...
+	printf '%s\n' "$@" >"$T/red.log"
+	( . "$T/red.sh"; gate_red_guest_only "$T/red.log" )
+}
+GUEST='STAGECHK FAIL guest-contracts=FAIL kind=guest'
+END='STAGECHK FAIL red lines above (STAGE_GATE_RUN_ALL=1); images=1 mldr=abc'
+chk 'goes_on "$GUEST" "$END"' red:guest
+chk 'goes_on "$GUEST" "STAGECHK FAIL fork=FAIL kind=guest" "$END"' red:two-guest
+chk '! goes_on "$END"' red:nothing-named
+chk '! goes_on "$GUEST"' red:no-end
+chk '! goes_on "$GUEST" "STAGECHK FAIL images=1 mldr=abc mismatches: mldr"' red:images
+chk '! goes_on "$GUEST" "STAGECHK FAIL stale-installed mldr installed=a build=b" "$END"' red:stale-installed
+chk '! goes_on "$GUEST" "STAGECHK FAIL some-new-check=FAIL" "$END"' red:unknown-line
+chk '! goes_on "$GUEST" "SELFTESTS FAIL 1 of 2 failed: a-test.sh" "$END"' red:selftests
+chk '! goes_on "$GUEST" "PROBE-ORPHAN FAIL FORK pids=999(alive)" "$END"' red:orphan
+chk '! goes_on "$GUEST" "GATE host-list FAIL" "$END"' red:gate-row
+
+# kinds of red lines: kind=guest is written only for a guest probe which ran and said no
+sed -n '/^# START_GATE_PROBE/,/^# END_GATE_PROBE/p' "$H/stage-gate.sh" >"$T/gate-probe.sh"
+printf 'echo "$PROBE_SAYS"\n' >"$T/said.sh"
+said() { # NAME VERDICT-LINE [SERIES]: the red line of the gate
+	(
+		orphan_begin() { :; }; orphan_end() { :; }; stage_fail() { :; }
+		. "$T/gate-probe.sh"
+		HERE=$T; SRCD=$T; DARLING_LOCK_HELD=1; CHROME_SERIES_GATE=${3-1}; PROBE_SAYS=$2; export PROBE_SAYS
+		gate_probe "$1" said.sh
+	) | grep '^STAGECHK FAIL '
+}
+G=GUEST-CONTRACTS
+chk '[ "$(said FORK "FORK-VERDICT FAIL n=3 bad=1")" = "STAGECHK FAIL fork=FAIL kind=guest" ]' kind:solo
+chk '[ "$(said $G "$G-VERDICT FAIL ok=3 fail=2 a-probe:fail b-probe:fail")" = "STAGECHK FAIL guest-contracts=FAIL kind=guest" ]' kind:contracts
+chk '[ "$(said FORK "nothing")" = "STAGECHK FAIL fork=FAIL" ]' kind:no-verdict
+chk '[ "$(said $G "$G-VERDICT FAIL not run: the runner did not build")" = "STAGECHK FAIL guest-contracts=FAIL" ]' kind:not-run
+chk '[ "$(said $G "$G-VERDICT FAIL ok=3 fail=2 a-probe:fail b-probe:build")" = "STAGECHK FAIL guest-contracts=FAIL" ]' kind:not-built
+chk '[ "$(said $G "$G-VERDICT FAIL ok=3 fail=1 a-probe:fail server:crash")" = "STAGECHK FAIL guest-contracts=FAIL" ]' kind:server-crash
+chk '[ "$(said RESUME "RESUME-VERDICT FAIL" "")" = "STAGECHK FAIL resume=FAIL" ]' kind:host-check
 
 chk 'kill -0 "$BYSTANDER" 2>/dev/null' bystander-stopped
 
