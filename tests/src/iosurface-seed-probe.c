@@ -418,11 +418,16 @@ int main(void)
 			colour_of(pixel(32, 32)) == GREEN,
 			"read-only unlock kept the seed and the window shows the new bytes");
 
-	/* P1-5: an O2Image whose geometry/stride disagrees with the surface must be rejected,
-	 * not read past the end of the surface allocation. */
+	/* An O2Image whose geometry/stride disagrees with the surface must be rejected, not read
+	 * past the end of the surface allocation: the layer then shows nothing, that is the window
+	 * behind it. The same image without a surface is drawn, so a refusal is told from a layer
+	 * that never draws. */
 	SEND(void, id)(parent_layer, S("setContents:"), (id)0);
 	fill_surface(surface, 0x00, 0x00, 0xff, 0);
 	pump(0.3);
+	SEND(void)(SEND(id)(content, S("superview")), S("_presentPendingLayers"));
+	pump(0.3);
+	uint32_t behind = pixel(32, 32);
 	void *mismatch_space = cg_color_space_device_rgb();
 	unsigned char *mismatch_buf = calloc(1, STRIDE * 2 * SIDE * 2);
 	for (size_t mi = 0; mi < (size_t)STRIDE * 2 * SIDE * 2; mi += 4) {
@@ -437,12 +442,21 @@ int main(void)
 
 	if (mismatch_image == (id)0)
 		die("CGBitmapContextCreate mismatched geometry");
-	if (mismatch_image != (id)0)
-		attach_image_surface(mismatch_image, surface);
 	SEND(void, id)(parent_layer, S("setContents:"), mismatch_image);
 	SEND(void)(SEND(id)(content, S("superview")), S("_presentPendingLayers"));
 	pump(0.3);
-	int mismatch_refused = colour_of(pixel(32, 32)) == RED;
+	int plain_drawn = colour_of(pixel(32, 32)) == GREEN;
+
+	SEND(void, id)(parent_layer, S("setContents:"), (id)0);
+	attach_image_surface(mismatch_image, surface);
+	SEND(void, id)(parent_layer, S("setContents:"), mismatch_image);
+	SEND(void)(SEND(id)(content, S("superview")), S("_presentPendingLayers"));
+	pump(0.3);
+	uint32_t refused = pixel(32, 32);
+	int mismatch_refused = plain_drawn && colour_of(behind) == -1 && refused == behind;
+
+	printf("IOSURFACE-SEED mismatch behind=%08x plain_drawn=%d refused=%08x\n",
+			behind, plain_drawn, refused);
 
 	SEND(void, id)(parent_layer, S("setContents:"), (id)0);
 	cg_context_release(mismatch_ctx);

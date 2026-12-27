@@ -1,0 +1,40 @@
+diff --git a/Onyx2D/O2MutablePath.m b/Onyx2D/O2MutablePath.m
+--- a/Onyx2D/O2MutablePath.m
++++ b/Onyx2D/O2MutablePath.m
+@@ -374,11 +374,34 @@
+     double n1 = sqrt(x1 * x1 + y1 * y1);
+     double n2 = sqrt(x2 * x2 + y2 * y2);
+ 
+-    O2Float startAngle = acos(x1 / n1);
++    /* Degenerate cases: CoreGraphics draws a straight line to the first point. */
++    if (radius <= 0 || n1 <= 0 || n2 <= 0) {
++        O2PathAddLineToPoint(self, matrix, tx1, ty1);
++        return;
++    }
++
++    if (x1 * y2 - y1 * x2 == 0) {
++        O2PathAddLineToPoint(self, matrix, tx1, ty1);
++        return;
++    }
++
++    double c1 = x1 / n1;
++    if (c1 > 1)
++        c1 = 1;
++    else if (c1 < -1)
++        c1 = -1;
++
++    O2Float startAngle = acos(c1);
+     if (y1 < 0)
+         startAngle = M_PI * 2 - startAngle;
+ 
+-    O2Float endAngle = acos(x2 / n2);
++    double c2 = x2 / n2;
++    if (c2 > 1)
++        c2 = 1;
++    else if (c2 < -1)
++        c2 = -1;
++
++    O2Float endAngle = acos(c2);
+     if (y2 < 0)
+         endAngle = M_PI * 2 - endAngle;
+ 

@@ -1356,3 +1356,4 @@ cocotron cocotron-clip-bounding-box.patch
 cocotron cocotron-onyx2d-bilinear-rounding.patch
 # cocotron-layer-border-full.patch: fill _bounds rect when masked in the inner.size<=0 branch; checked by layer-corner-probe.
 cocotron cocotron-layer-border-full.patch
+cocotron cocotron-onyx2d-arc-to-point.patch
