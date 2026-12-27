@@ -138,10 +138,12 @@ FreeBSD-specific sources live in `src/startup/` (`freebsd_syscall_trap.c`,
 
 ## Documentation
 
-- `docs/PLAN-roadmap.md` — where this is going and in what order
+- `docs/PLAN-roadmap.md` — what is done, what comes next and how a change lands
 - `docs/SPEC-appkit-display-backend.md` — the seam for a display backend
 - `docs/SPEC-wlstream-frame-source.md` — the screen-streaming pipeline contract
 - `docs/SPEC-signal-abi-bridge.md` — signal ABI translation
+- the other files in `docs/` and `build-freebsd/*.md` — dated records of single
+  investigations; where one disagrees with the code, the code is right
 
 ## License
 

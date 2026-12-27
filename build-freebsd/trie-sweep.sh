@@ -70,8 +70,8 @@ command -v llvm-objdump >/dev/null 2>&1 || { echo "FATAL: llvm-objdump not in PA
 
 if [ "$1" = "--extras" ]; then
 	OD="${DARLING_OVERLAY:?set DARLING_OVERLAY to your overlay dir}"
-	# The Extras wrappers are the interesting candidates: §9.9 of
-	# build-freebsd/PLAN.md has dyld falling on a wrapper's re-export chain,
+	# The Extras wrappers are the interesting candidates: in the
+	# first Chrome runs dyld fell on a wrapper's re-export chain,
 	# and every one of them is compressed (LC_DYLD_INFO_ONLY) with an export
 	# blob and an LC_REEXPORT_DYLIB, which is exactly the shape that makes
 	# dyld2 route the lookup through trieWalk at all.
