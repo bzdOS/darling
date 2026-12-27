@@ -1,0 +1,31 @@
+diff --git a/src/pthread_cond.c b/src/pthread_cond.c
+--- a/src/pthread_cond.c
++++ b/src/pthread_cond.c
+@@ -605,7 +605,7 @@
+ 		newval64 |= nlval;
+ 	} while (!os_atomic_cmpxchg(c_lsseqaddr, oldval64, newval64, seq_cst));
+ 
+-	cond->busy = mutex;
++	os_atomic_store(&cond->busy, mutex, relaxed);
+ 
+ 	int res = _pthread_mutex_droplock(mutex, &flags, &npmtx, &mtxgen, &mtxugen);
+ 
+@@ -826,7 +826,8 @@
+ 		}
+ 	}
+ 
+-	if (!ulock && cond->busy != NULL && cond->busy != mutex) {
++	pthread_mutex_t *busy = os_atomic_load(&cond->busy, relaxed);
++	if (!ulock && busy != NULL && busy != mutex) {
+ 		// TODO: PTHREAD_STRICT candidate
+ 		return EINVAL;
+ 	}
+@@ -971,7 +972,7 @@
+ 	if (diffgen > 0) {
+ 		// if L == S, then reset associated mutex
+ 		if ((nsval & PTHRW_COUNT_MASK) == (lcntval & PTHRW_COUNT_MASK)) {
+-			cond->busy = NULL;
++			os_atomic_store(&cond->busy, NULL, relaxed);
+ 		}
+ 	}
+ 

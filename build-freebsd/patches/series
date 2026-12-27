@@ -1359,3 +1359,4 @@ cocotron cocotron-layer-border-full.patch
 cocotron cocotron-onyx2d-arc-to-point.patch
 # cocotron-view-alpha-layer.patch: the alpha of a view reaches its layer without an implicit animation; checked by layer-draw-probe.
 cocotron cocotron-view-alpha-layer.patch
+libpthread libpthread-cond-busy-read.patch
