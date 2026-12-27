@@ -43,16 +43,17 @@ obvious and is where most porting bugs live.
       `echo "select 21*2;" | sqlite3` → `42`
 - [x] **CFPreferences writes.** `defaults write com.bsdos.demo Greeting Hello`
       creates `Library/Preferences/com.bsdos.demo.plist` with the right key
-- [ ] `defaults read` — CF returns an empty domain list although the plists
-      exist; cause not yet identified
+- [x] `defaults domains`, `defaults read` and `defaults delete` — a value
+      written by one process is listed and read by the next one
 - [x] **Process creation** — `fork`, `execve` and `posix_spawn` with file
       actions, port actions and signal attributes; multi-process programs run
 - [x] **GUI** — the Cocotron-based AppKit draws through a Wayland backend:
-      windows, menus, keyboard, pointer, drag and drop, clipboard, fullscreen
+      windows, menus, keyboard, pointer, drag and drop, fullscreen, and a
+      clipboard shared with host programs
 - [x] **Chrome opens a window and works.** The unmodified x86-64 macOS build of
       Chrome for Testing 154 loads local pages and network sites, runs
-      JavaScript, resizes, goes fullscreen, and copies text and images to and
-      from the host clipboard
+      JavaScript, resizes, goes fullscreen, and copies and pastes text and
+      images
 - [ ] Hardware graphics — Chrome renders in software; a GPU is not used yet
 - [ ] Video in Chrome — plays, but now and then shows a frame with the wrong
       colours
