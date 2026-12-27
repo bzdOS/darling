@@ -4,10 +4,15 @@
 # listens on the socket host libsndio reaches with euid 0, and is stopped by its recorded pid on exit. A live
 # socket is a red verdict (a live sndiod is never touched), a stale socket nobody listens on is removed, and a busy
 # run is skipped. Env: DARLING_SRC_DIR DARLING_BUILD_DIR DARLING_OVERLAY; AUDIO_OUT_PROBE_WAIT (default 120).
+# Each run makes a random AUDIO_OUT_SINK_TOKEN, exported to the fake and passed to the guest in PROBE_ENV, so the
+# probe accepts only SINK summaries written by this run and never a stale shared log.
 # Output: one AUDIO-OUT-PROBE-VERDICT line; rc 0 on pass.
 SRC=${DARLING_SRC_DIR:?}; BD=${DARLING_BUILD_DIR:?}; OD=${DARLING_OVERLAY:?}
 V=AUDIO-OUT-PROBE-VERDICT
 WAIT=${AUDIO_OUT_PROBE_WAIT:-120}
+TOKEN=$(python3 -c 'import secrets; print(secrets.token_hex(8))' 2>/dev/null) || TOKEN=
+[ -n "$TOKEN" ] || TOKEN="$(date +%s)-$$"
+export AUDIO_OUT_SINK_TOKEN="$TOKEN"
 SCRIPT='fail,48000:2:16:keep,44100:1:16:keep,48000:2:16:drop4000,48000:2:16:keep'
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
 export LC_ALL=C
@@ -83,6 +88,13 @@ classify_sock() { # path pre-existing-variable
 classify_sock /tmp/sndio-0/sock0 PRE0
 classify_sock /tmp/sndio/sock0 PRE1
 classify_sock "/tmp/sndio-$(id -u)/sock0" PRE2
+# Compile flags of the audio-out sources for standalone checks (never called by the gate itself).
+audio_out_compile_flags() {
+	audio_out_coreaudio_dir="${SRC}/build-freebsd/stub-frameworks/behaviors/CoreAudio"
+	audio_out_coreaudio=$(compile_component AudioOutCoreAudio "${audio_out_coreaudio_dir}" audio_out_coreaudio_sources "-O0")
+	audio_out_fake_dir="${SRC}/build-freebsd"
+	audio_out_fake=$(compile_component AudioOutFake "${audio_out_fake_dir}" audio_out_fake_sources "-O0")
+}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/audio-out-probe.XXXXXX") || { say "FAIL mktemp"; exit 1; }
 "${PROBE_HOST_CC:-cc}" -O2 -Wall -o "$WORK/audio-out-fake-sndiod" "$SRC/build-freebsd/audio-out-fake-sndiod.c" -lm \
 	>"$WORK/fake.build" 2>&1 || { say "FAIL host-helper-build $(tail -1 "$WORK/fake.build")"; exit 1; }
@@ -110,7 +122,7 @@ while [ "$_i" -lt 100 ]; do
 	sleep 0.1; _i=$((_i+1))
 done
 [ -n "$SOCK" ] || { say "FAIL host-helper-no-socket"; exit 1; }
-export PROBE_ENV="AUDIO_OUT_SINK_LOG=/Volumes/SystemRoot$WORK/sink.log${PROBE_ENV:+ $PROBE_ENV}"
+export PROBE_ENV="AUDIO_OUT_SINK_LOG=/Volumes/SystemRoot$WORK/sink.log AUDIO_OUT_SINK_TOKEN=$TOKEN${PROBE_ENV:+ $PROBE_ENV}"
 "$SRC/build-freebsd/guest-probe.sh" audio-out-probe "$WAIT" >"$WORK/probe.out" 2>&1
 _rc=$?
 _line=$(grep -a '^PROBE-OK\|^PROBE-FAIL' "$WORK/probe.out" | tail -1)
