@@ -4,10 +4,12 @@
 # Prints SERIES-BATCH-TEST pass|fail [failed checks]      exit 0 on pass.
 H=$(cd "$(dirname "$0")" && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/series-batch.XXXXXX") || { echo "SERIES-BATCH-TEST fail mktemp"; exit 1; }
-# every process of a case is named by the case directory in its command line or has written its pid there
-mine() { pgrep -f "$T/" 2>/dev/null | grep -vx $$; }
-listed() { for f in "$T"/*/pids; do [ -f "$f" ] && cat "$f"; done; }
+# every process of a case is named by the case directory in its command line or has written its pid there; no CASE is all of them
+mine() { pgrep -f "$T/${1:+$1/}" 2>/dev/null | grep -vx $$; }
+listed() { for f in "$T"/${1:-*}/pids; do [ -f "$f" ] && cat "$f"; done; }
+CASES=""; CASEPIDS=""
 cleanup() {
+	[ -z "$CASEPIDS" ] || kill -9 $CASEPIDS 2>/dev/null
 	[ -z "$BYSTANDER" ] || kill "$BYSTANDER" 2>/dev/null
 	for p in $(listed) $(mine); do kill -CONT "$p" 2>/dev/null; kill -9 "$p" $(pgrep -P "$p" 2>/dev/null) 2>/dev/null; done
 	for f in "$T"/*/xr; do [ -f "$f" ] && rm -rf "$(cat "$f")"; done
@@ -16,6 +18,12 @@ cleanup() {
 trap cleanup EXIT
 ok=1; why=""
 chk() { eval "$1" || { ok=0; why="$why [$2]"; }; }
+# begin CASE: the function case_CASE at the side of the others, the cases wait far more than they work; its red checks go to a file
+begin() {
+	CASES="$CASES $1"
+	( ok=1; why=""; "case_$(echo "$1" | tr - _)"; echo "$why" >"$T/$1.why" ) &
+	CASEPIDS="$CASEPIDS $!"
+}
 
 sed -n '/^# BEGIN series_pidwait/,/^# END series_pidwait/p' "$H/chrome-series.sh" >"$T/wait.sh"
 . "$T/wait.sh"
@@ -31,6 +39,15 @@ tree() {
 	echo 'check_loaded_dylib() { echo "LOADED-DYLIB md5=stand-in"; }' >"$D/loaded-dylib-check.sh"
 	echo ':' >"$D/tmp-run-sweep.sh"
 	echo 'echo run-summary' >"$D/chrome-run-summary.sh"
+	# the memory of the gate: its calls go to a file; GATEMEM=hit says that the gate has been green here
+	cat >"$D/gate-memory.sh" <<'MEM'
+echo "$1" >>"$CASE/mem"
+[ "$1" != green ] || grep -q '^GATE-ENDED rc=0' "$2" || echo "green without a green gate" >>"$CASE/mem"
+[ "$1" = check ] || exit 0
+[ "${GATEMEM:-}" = hit ] && { echo "GATE-MEMORY hit green=then"; exit 0; }
+echo "GATE-MEMORY miss no-record"
+exit 1
+MEM
 	# the gate leaves a process behind which holds its output; GATEMODE picks the red/green shape
 	cat >"$D/stage-gate.sh" <<'GATE'
 sleep 60 &
@@ -89,14 +106,14 @@ SWAY
 	printf '#!/bin/sh\nexit 0\n' >"$C/bin/swaymsg"
 	chmod 755 "$C/bin/sway" "$C/bin/swaymsg"
 }
-# start CASE MODE [GATEMODE] [KEY]: the batch in the background, its output through a pipe as canon reads a series; BP its pid, R the reader
+# start CASE MODE [GATEMODE] [KEY] [GATEMEM]: the batch in the background, its output through a pipe as canon reads a series; BP its pid, R the reader
 start() {
 	tree "$1"
 	_gm=${3:-green}; _ror=${4:-}
 	mkfifo "$C/pipe"
 	cat <"$C/pipe" >"$C/out" &
 	R=$!
-	env -i PATH="$C/bin:$PATH" HOME="$T" TMPDIR="$C" CASE="$C" MODE="$2" GATEMODE="$_gm" \
+	env -i PATH="$C/bin:$PATH" HOME="$T" TMPDIR="$C" CASE="$C" MODE="$2" GATEMODE="$_gm" GATEMEM="${5:-}" \
 		SERIES_RUN_ON_RED_PROBES="$_ror" CHROME_APP="$C/app" DARLING_SRC_DIR="$C/src" \
 		DARLING_OVERLAY="$C/app" DARLING_BUILD_DIR="$C/build" DARLING_LOCK_HELD=1 STAGED_OVERLAY="$C/app" \
 		CHROME_SERIES_GATE=1 SERIES_DISK_STOP=101 SNAP_EVERY=1 RUN_HELD_GRACE=3 \
@@ -113,41 +130,49 @@ ended() {
 	chk "[ $_st -eq $2 ]" "$1:status-$_st"
 	series_pidwait "$R" 10 || { ok=0; why="$why [$1:pipe-held]"; }
 	_left=""
-	for p in $(listed) $(mine); do
+	for p in $(listed "$1") $(mine "$1"); do
 		[ "$p" != "$R" ] && alive "$p" && _left="$_left $p"
 	done
 	chk '[ -z "$_left" ]' "$1:left-behind"
 	[ -z "$_left" ] || ps -o pid= -o ppid= -o command= -p "$(echo $_left | tr ' ' ',')"
-	cleanup_case
+	cleanup_case "$1"
 }
-cleanup_case() { for p in $(listed) $(mine); do kill -CONT "$p" 2>/dev/null; kill -9 "$p" 2>/dev/null; done; rm -f "$T"/*/pids; }
+cleanup_case() { for p in $(listed "$1") $(mine "$1"); do kill -CONT "$p" 2>/dev/null; kill -9 "$p" 2>/dev/null; done; rm -f "$T/$1/pids"; }
+mem() { chk "[ \"\$(tr '\\n' ' ' <'$T/$1/mem')\" = '$2 ' ]" "$1:memory"; }
 
 sleep 600 &
 BYSTANDER=$!
 
-start normal done
-ended normal 0
-chk 'grep -q "^BATCH-DONE b valid=1\$" "$T/normal/out"' normal:batch-done
-chk 'grep -q "^RUN-HELD ending " "$T/normal/out"' normal:strays-named
-
-start term hang
-chk 'running' term:no-run
-kill -TERM "$BP"
-ended term 143
-chk '[ -s "$T/term/teardown" ]' term:wrapper-not-told
-
-start killed hang
-chk 'running' killed:no-run
-kill -KILL "$(cat "$C/batchsh" 2>/dev/null)" 2>/dev/null
-ended killed 137
-
+case_normal() {
+	start normal done
+	ended normal 0
+	chk 'grep -q "^BATCH-DONE b valid=1\$" "$T/normal/out"' normal:batch-done
+	chk 'grep -q "^RUN-HELD ending " "$T/normal/out"' normal:strays-named
+	chk 'grep -q "^GATE-SAW" "$T/normal/out"' normal:gate-skipped
+	mem normal "check green"
+}
+case_term() {
+	start term hang
+	chk 'running' term:no-run
+	kill -TERM "$BP"
+	ended term 143
+	chk '[ -s "$T/term/teardown" ]' term:wrapper-not-told
+}
+case_killed() {
+	start killed hang
+	chk 'running' killed:no-run
+	kill -KILL "$(cat "$C/batchsh" 2>/dev/null)" 2>/dev/null
+	ended killed 137
+}
 # a holder which answers nothing: the series kills it with all that is under it
-start stuck hang
-chk 'running' stuck:no-run
-kill -STOP "$BP"
-DARLING_SRC_DIR="$C/src" SERIES_STOP_WAIT=3 series_stop_batch "$BP" >"$C/stop.out" 2>&1
-ended stuck 137
-chk 'grep -q "^SERIES-BATCH-KILL " "$T/stuck/stop.out"' stuck:not-said
+case_stuck() {
+	start stuck hang
+	chk 'running' stuck:no-run
+	kill -STOP "$BP"
+	DARLING_SRC_DIR="$C/src" SERIES_STOP_WAIT=3 series_stop_batch "$BP" >"$C/stop.out" 2>&1
+	ended stuck 137
+	chk 'grep -q "^SERIES-BATCH-KILL " "$T/stuck/stop.out"' stuck:not-said
+}
 
 # SERIES_RUN_ON_RED_PROBES=1: a gate red by guest probes only lets the browser run, and the batch stays red
 browser() { grep -aq GUEST-EXEC "$T/$1/build/chrome-sr-b1.log" 2>/dev/null; }
@@ -159,29 +184,53 @@ stops() {
 	chk "! grep -q '^GATE-RED-CONTINUED' '$T/$1/out'" "$1:continued"
 	chk "! browser $1" "$1:browser-ran"
 }
-stops red-nokey guestred ""
-chk 'grep -qx "GATE-SAW run-all=" "$T/red-nokey/out"' red-nokey:gate-runs-all
-stops red-new guestred-new 1
-
-start red-key done guestred 1
-ended red-key 1
-chk 'grep -qx "GATE-SAW run-all=1" "$T/red-key/out"' red-key:gate-stops-early
-chk 'grep -q "^GATE-RED-CONTINUED failed=dyld-info-death-probe:fail" "$T/red-key/out"' red-key:not-continued
-chk 'browser red-key' red-key:no-browser
-chk 'grep -aq "^BATCH-DONE b valid=1" "$T/red-key/out"' red-key:no-valid-run
-
+case_red_nokey() {
+	stops red-nokey guestred ""
+	chk 'grep -qx "GATE-SAW run-all=" "$T/red-nokey/out"' red-nokey:gate-runs-all
+	mem red-nokey "check red"
+}
+case_red_new() { stops red-new guestred-new 1; }
+case_red_key() {
+	start red-key done guestred 1
+	ended red-key 1
+	chk 'grep -qx "GATE-SAW run-all=1" "$T/red-key/out"' red-key:gate-stops-early
+	chk 'grep -q "^GATE-RED-CONTINUED failed=dyld-info-death-probe:fail" "$T/red-key/out"' red-key:not-continued
+	chk 'browser red-key' red-key:no-browser
+	chk 'grep -aq "^BATCH-DONE b valid=1" "$T/red-key/out"' red-key:no-valid-run
+	mem red-key "check red"
+}
 # a gate which hangs before its end line: no browser, even with the key
-start red-hang done nomarker 1
-_n=0; while ! grep -q "kind=guest" "$C/out" && [ $_n -lt 100 ]; do sleep 0.1; _n=$((_n+1)); done
-chk '! browser red-hang' red-hang:browser-ran
-DARLING_SRC_DIR="$C/src" SERIES_STOP_WAIT=3 series_stop_batch "$BP" >"$C/stop.out" 2>&1
-ended red-hang 137
-chk '! grep -q "^GATE-RED-CONTINUED" "$T/red-hang/out"' red-hang:continued
+case_red_hang() {
+	start red-hang done nomarker 1
+	_n=0; while ! grep -q "kind=guest" "$C/out" && [ $_n -lt 100 ]; do sleep 0.1; _n=$((_n+1)); done
+	chk '! browser red-hang' red-hang:browser-ran
+	DARLING_SRC_DIR="$C/src" SERIES_STOP_WAIT=3 series_stop_batch "$BP" >"$C/stop.out" 2>&1
+	ended red-hang 137
+	chk '! grep -q "^GATE-RED-CONTINUED" "$T/red-hang/out"' red-hang:continued
+}
+case_green_key() {
+	start green-key done green 1
+	ended green-key 0
+	chk '! grep -q "^GATE-RED-CONTINUED" "$T/green-key/out"' green-key:continued
+	chk 'grep -q "^BATCH-DONE b valid=1" "$T/green-key/out"' green-key:batch-done
+}
+# the memory of the gate: asked before it, told how it ended; a hit runs the browser without the gate and records nothing
+case_mem_hit() {
+	start mem-hit done green "" hit
+	ended mem-hit 0
+	mem mem-hit check
+	chk '! grep -q "^GATE-SAW" "$T/mem-hit/out"' mem-hit:gate-ran
+	chk 'browser mem-hit' mem-hit:no-browser
+	chk 'grep -q "^BATCH-DONE b valid=1" "$T/mem-hit/out"' mem-hit:batch-done
+}
 
-start green-key done green 1
-ended green-key 0
-chk '! grep -q "^GATE-RED-CONTINUED" "$T/green-key/out"' green-key:continued
-chk 'grep -q "^BATCH-DONE b valid=1" "$T/green-key/out"' green-key:batch-done
+for c in normal term killed stuck red-nokey red-new red-key red-hang green-key mem-hit; do begin $c; done
+wait $CASEPIDS
+CASEPIDS=""
+for c in $CASES; do
+	[ -f "$T/$c.why" ] || { ok=0; why="$why [$c:no-result]"; continue; }
+	_w=$(cat "$T/$c.why"); [ -z "$_w" ] || { ok=0; why="$why $_w"; }
+done
 
 # which red gates the batch goes on over, by the lines of the gate
 sed -n '/^	gate_red_guest_only() {/,/^	}/p' "$H/chrome-sr-batch.sh" >"$T/red.sh"
@@ -231,5 +280,5 @@ python3 "$H/run-held.py" sh -c 'kill -KILL $$' 2>/dev/null; st=$?
 chk '[ "$st" -eq 137 ]' "signal-of-command-$st"
 
 if [ $ok -eq 1 ]; then echo "SERIES-BATCH-TEST pass (normal end, TERM, KILL of the batch shell, stuck holder: nothing left)"; exit 0; fi
-for c in normal term killed stuck; do echo "--- $c"; tail -15 "$T/$c/out" 2>/dev/null; done
+for c in $CASES; do echo "--- $c"; tail -15 "$T/$c/out" 2>/dev/null; done
 echo "SERIES-BATCH-TEST fail:$why"; exit 1

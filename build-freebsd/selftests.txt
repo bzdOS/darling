@@ -19,6 +19,7 @@ csops-signature-test.sh script stage-gate.sh
 disk-guard-selftest.sh script stage-gate.sh
 dtape-mig-fail-test.sh script stage-gate.sh
 gate-host-side-test.sh gate 120
+gate-memory-test.sh gate 60
 gen-from-schema-test.sh gate 120
 guest-abort-symbolize-selftest.sh gate 120
 guest-contracts-test.sh gate 240

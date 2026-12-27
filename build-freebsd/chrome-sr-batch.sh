@@ -152,11 +152,19 @@ if [ "${CHROME_SERIES_GATE:-0}" = 1 ]; then
 	tee "$_glog" < "$_gpipe" &
 	# the first red line ends the gate; to know that nothing else is red it has to run to its end
 	if [ "${SERIES_RUN_ON_RED_PROBES:-0}" = 1 ]; then STAGE_GATE_RUN_ALL=1; export STAGE_GATE_RUN_ALL; fi
-	{ STAGE_GATE_KEEPONE=1 sh "$DARLING_SRC_DIR/build-freebsd/stage-gate.sh"; echo "GATE-ENDED rc=$?"; } > "$_gpipe" 2>&1
+	# a gate which ended green on this very tree and these files is not run again; whatever differs or is unknown runs it
+	_gmem="$DARLING_SRC_DIR/build-freebsd/gate-memory.sh"
+	{
+		if sh "$_gmem" check; then echo "GATE-ENDED rc=0"
+		else STAGE_GATE_KEEPONE=1 sh "$DARLING_SRC_DIR/build-freebsd/stage-gate.sh"; echo "GATE-ENDED rc=$?"; fi
+	} > "$_gpipe" 2>&1
 	_gn=0
 	while [ $_gn -lt 100 ] && ! grep -aq '^GATE-ENDED rc=' "$_glog"; do sleep 0.1; _gn=$((_gn+1)); done
 	rm -f "$_gpipe"
 	_grc=$(sed -n 's/^GATE-ENDED rc=//p' "$_glog" | tail -1)
+	# only a gate which ran is recorded: a hit does not make its own record younger
+	if [ "$_grc" != 0 ]; then sh "$_gmem" red
+	elif ! grep -aq '^GATE-MEMORY hit ' "$_glog"; then sh "$_gmem" green "$_glog"; fi
 	_gate_red=0
 	if [ "$_grc" != 0 ]; then
 		_failed=$(series_gate_failed "$_glog")
