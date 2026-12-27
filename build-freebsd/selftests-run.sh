@@ -4,7 +4,7 @@
 #
 # Usage:
 #   selftests-run.sh [tree-root]            verify, then run every `gate` row in parallel (own TMPDIR, per-row limit);
-#                                           a row its limit stopped on a starved machine runs once more, alone
+#                                           a row its limit stopped below FULL_SHARE of the processor runs once more, alone
 #   selftests-run.sh --check [tree-root]    verify only: missing/extra rows, unknown kind, a caller that does not exec it
 #   selftests-run.sh --selftest             internal cases: red/hung gate, missing/extra/comment-only row, guest caller, second run
 #
@@ -157,8 +157,12 @@ run_row() {
 # END_ROW
 
 # START_STARVED_ROWS
+# A row's seconds are whole-machine seconds, so a retry judged by secs*100/share is fair at any share below full;
+# FULL_SHARE (60) is this file's own floor, below the 20th percentile of the meter's share on a free machine (61 of
+# 24 readings) and above the 53% that lost a gate row, separating counter noise from a machine short of processor.
+FULL_SHARE=60
 # starved_rows RUN: of the rows in RUN/entries, those that their limit stopped (timeout says 124, or 137 for its kill)
-# while the machine got less than STARVED_SHARE percent of its processor go to RUN/again. No other status, no 124 from
+# while the machine got less than FULL_SHARE percent of its processor go to RUN/again. No other status, no 124 from
 # inside a row before its limit, and nothing when more than AGAIN_MOST limits ran out or the meter cannot say.
 # RUN/note.<name> says what was measured for every limit that ran out.
 starved_rows() {
@@ -181,7 +185,7 @@ starved_rows() {
 			# the meter gave no reading for those seconds: the row is not measured and does not run again
 			_said="$_said, the processor of those seconds is not measured"
 		fi
-		if [ -n "$_share" ] && [ "$_share" -lt "$STARVED_SHARE" ] && [ "$_late" -le "$AGAIN_MOST" ]; then
+		if [ -n "$_share" ] && [ "$_share" -lt "$FULL_SHARE" ] && [ "$_late" -le "$AGAIN_MOST" ]; then
 			# secs are whole-machine seconds; alone on a starved machine the retry gets secs*100/share, capped at
 			# secs*5 so a real hang still ends; share 0 is the fully starved case and goes straight to the cap
 			if [ "$_share" -eq 0 ]; then
@@ -341,8 +345,32 @@ EOT
 		_res="$_res share45=ok" || _res="$_res share45=BAD"
 	echo 'exec sleep 20' | row edge edge50-test.sh 1
 	gates edge 2.0
-	has "GATE edge50-test.sh FAIL rc=124" && [ "$(runs edge/edge50-test.sh)" = 1 ] && ! has "retried=" &&
-		has "the machine got 50% of its processor then (" && _res="$_res share50=ok" || _res="$_res share50=BAD"
+	has "GATE edge50-test.sh FAIL rc=124" && [ "$(runs edge/edge50-test.sh)" = 2 ] && has " retried=1" &&
+		has "the machine got 50% of its processor then (" && has "for up to 2 s" &&
+		_res="$_res share50=ok" || _res="$_res share50=BAD"
+
+	# 53% is below FULL_SHARE: a row that needs more than its first-pass limit passes on the scaled retry
+	row edge53 needs4-test.sh 3 <<'EOT'
+[ $(($(wc -l <"$0.runs"))) != 1 ] || exec sleep 20
+sleep 4
+EOT
+	gates edge53 1.88
+	has "GATE needs4-test.sh pass" && [ "$(runs edge53/needs4-test.sh)" = 2 ] && has " retried=1" &&
+		has "the machine got 53% of its processor then (" && has "for up to 5 s" &&
+		_res="$_res share53=ok" || _res="$_res share53=BAD"
+
+	# just above FULL_SHARE is ordinary counter noise: no retry
+	echo 'exec sleep 20' | row justabove justabove-test.sh 1
+	gates justabove 1.63
+	has "GATE justabove-test.sh FAIL rc=124" && [ "$(runs justabove/justabove-test.sh)" = 1 ] && ! has "retried=" &&
+		has "the machine got 61% of its processor then (" && _res="$_res share61=ok" || _res="$_res share61=BAD"
+
+	# a real hang at 53% is still red after two runs
+	echo 'exec sleep 20' | row hung53 stuck53-test.sh 1
+	gates hung53 1.88
+	has "GATE stuck53-test.sh FAIL rc=124" && [ "$(runs hung53/stuck53-test.sh)" = 2 ] && has " retried=1" &&
+		has "the machine got 53% of its processor then (" && has "for up to 1 s" &&
+		_res="$_res hung53=ok" || _res="$_res hung53=BAD"
 
 	# share 0 is the hungriest machine: the reading is real and the row retries at the 5x cap, not as no measurement
 	echo 'exec sleep 20' | row zero zero-test.sh 1
