@@ -123,7 +123,7 @@ while [ "$_i" -lt 100 ]; do
 done
 [ -n "$SOCK" ] || { say "FAIL host-helper-no-socket"; exit 1; }
 export PROBE_ENV="AUDIO_OUT_SINK_LOG=/Volumes/SystemRoot$WORK/sink.log AUDIO_OUT_SINK_TOKEN=$TOKEN${PROBE_ENV:+ $PROBE_ENV}"
-"$SRC/build-freebsd/guest-probe.sh" audio-out-probe "$WAIT" >"$WORK/probe.out" 2>&1
+sh "$SRC/build-freebsd/guest-probe.sh" audio-out-probe "$WAIT" >"$WORK/probe.out" 2>&1
 _rc=$?
 _line=$(grep -a '^PROBE-OK\|^PROBE-FAIL' "$WORK/probe.out" | tail -1)
 [ -n "$_line" ] || _line=$(tail -1 "$WORK/probe.out")
