@@ -10,7 +10,8 @@
  * <script> is a comma-separated list of one entry per connection: "fail" or "<rate>:<chan>:<bits>:<action>",
  * where <action> is "keep" or "drop<frames>" (close the stream after that many frames). The last entry repeats.
  * <log-path> is a host path visible in the guest under /Volumes/SystemRoot; each connection appends one
- * "SINK <n> ..." line to <log-path> and its summary to <log-path>.<n>. Once listening it prints
+ * "SINK <n> ..." line to <log-path> and its summary to <log-path>.<n>, tagged with " token=<AUDIO_OUT_SINK_TOKEN>"
+ * when that variable is set, so the probe accepts only summaries of its own run. Once listening it prints
  * "HOST-READY <socket>" on stdout. */
 #include <arpa/inet.h>
 #include <errno.h>
@@ -36,6 +37,7 @@
 #define AMSG_STOP 4
 #define AMSG_DATA 5
 #define AMSG_FLOWCTL 6
+#define AMSG_MOVE 7
 #define AMSG_BYE 11
 
 struct amsg {
@@ -63,6 +65,7 @@ static volatile sig_atomic_t host_stop;
 static char host_path[128];
 static int host_made_dir, host_bound;
 static char host_log_path[256];
+static char host_token[64];
 
 static void host_cleanup(void)
 {
@@ -146,11 +149,18 @@ static struct mode parse_mode(const char *text)
 
 static void sink_line(FILE *log, int n, const char *fmt, ...)
 {
-    char buf[256];
+    char body[256], buf[320];
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, ap);
+    vsnprintf(body, sizeof(body), fmt, ap);
     va_end(ap);
+    size_t len = strlen(body);
+    while (len > 0 && (body[len - 1] == '\n' || body[len - 1] == '\r'))
+        body[--len] = '\0';
+    if (host_token[0])
+        snprintf(buf, sizeof(buf), "%s token=%s\n", body, host_token);
+    else
+        snprintf(buf, sizeof(buf), "%s\n", body);
     fputs(buf, log);
     fflush(log);
     if (host_log_path[0]) {
@@ -294,6 +304,12 @@ static void serve_conn(int fd, struct mode m, int n, FILE *log)
             out.cmd = htonl(AMSG_FLOWCTL);
             out.u.ts.delta = htonl((int32_t)got);
             write_all(fd, &out, sizeof(out));
+            /* the play position moves by these frames: without MOVE the client's par.bufsz window
+             * fills after par.bufsz frames and sio_write stops, freezing the stream at 250 ms */
+            memset(&out, 0, sizeof(out));
+            out.cmd = htonl(AMSG_MOVE);
+            out.u.ts.delta = htonl((int32_t)got);
+            write_all(fd, &out, sizeof(out));
         }
         free(buf);
         if (m.drop && frames >= m.drop) {
@@ -381,6 +397,9 @@ int main(int argc, char **argv)
         return 1;
     }
     snprintf(host_log_path, sizeof(host_log_path), "%s", argv[2]);
+    const char *token = getenv("AUDIO_OUT_SINK_TOKEN");
+    if (token && *token)
+        snprintf(host_token, sizeof(host_token), "%s", token);
     struct mode *modes = NULL;
     int count = 0, cap = 0;
     char *copy = strdup(argv[1]);
