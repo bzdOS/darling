@@ -191,3 +191,4 @@ arc-to-point-probe 60
 forwarding-root-class-probe 60
 corelocation-answer-probe 60
 opengl-property-copy-probe 60
+print-core-probe 60
