@@ -17,10 +17,16 @@ SRC=$DARLING_SRC_DIR; BD=$DARLING_BUILD_DIR; OD=$DARLING_OVERLAY
 case ${WL_DEBUG:-} in 0*|[Nn][Oo]|[Oo][Ff][Ff]|[Ff][Aa][Ll][Ss][Ee]) WL_DEBUG= ;; esac
 [ -n "$SRC" ] && [ -n "$BD" ] && [ -n "$OD" ] || fail "env not set"
 export PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"
+WG_LAUNCHER_PID=${WG_LAUNCHER_PID:-$PPID}
+WG_LAUNCHER_START=${WG_LAUNCHER_START:-$(ps -o lstart= -p "$WG_LAUNCHER_PID" 2>/dev/null | awk '{$1=$1;print}')}
+export WG_LAUNCHER_PID WG_LAUNCHER_START
 # START_WINDOW_GATE
 # window gate probes: animation-delegate-probe display-mode-probe frame-pacing-probe tracking-area-probe wayland-event-wake-probe key-repeat-probe window-occlusion-probe appkit-window-notes-probe window-resize-animation-probe composite-only-probe window-query-quiet-probe window-size-limits-probe field-editor-probe own-window-activation-probe window-coordinates-probe window-compositor-size-probe wayland-connection-lost-probe pasteboard-probe function-keys-probe window-decoration-probe window-drag-probe window-fullscreen-probe key-bindings-probe sheet-end-probe character-step-probe toolbar-view-probe window-closed-early-probe wayland-drag-probe window-freed-references-probe main-menu-strip-probe child-window-probe sheet-parent-probe
 if [ "${1:-}" = "--gate" ]; then
 	GV=WINDOW-GATE-VERDICT
+	GATE_PID=$$
+	GATE_PROBE_PID=
+	ORPHAN_WATCH_PID=
 	GUEST_PROBE="${WINDOW_GATE_GUEST_PROBE:-$SRC/build-freebsd/guest-probe.sh}"
 	# START_WINDOW_GATE_SHARE
 	# Contract: the processor share of a window is that of guest-probe.sh and selftests-run.sh, one file for all three.
@@ -51,7 +57,12 @@ if [ "${1:-}" = "--gate" ]; then
 	gate_probe_once() { # probe-name seconds probe-cmd...
 		_p=$1; _sec=$2; shift 2
 		_from=$(date +%s)
-		_out=$("$@" "$_p" "$_sec" 2>&1 </dev/null); _rc=$?
+		_out_f=$(mktemp "${TMPDIR:-/tmp}/wg-out.XXXXXX") || { echo "$GV FAIL mktemp probe output"; return 1; }
+		( exec python3 -c 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' "$@" "$_p" "$_sec" ) > "$_out_f" 2>&1 </dev/null &
+		GATE_PROBE_PID=$!
+		wait "$GATE_PROBE_PID"; _rc=$?
+		_out=$(cat "$_out_f"); rm -f "$_out_f"
+		GATE_PROBE_PID=
 		_to=$(date +%s)
 		_line=$(printf '%s\n' "$_out" | grep -a '^PROBE-OK\|^PROBE-FAIL\|^PROBE-RAN \|^PROBE-UNTESTED' | tail -1)
 		case "$_line" in
@@ -257,13 +268,23 @@ M
 	[ -s "$_list" ] || { rm -f "$_list"; echo "$GV FAIL empty list: $GATE_LIST"; exit 1; }
 	# own run lock (guest-probe.sh also takes locks; this keeps the whole gate serialized)
 	if [ -z "$DARLING_LOCK_HELD" ]; then
-		rm -f "$_list"; DARLING_LOCK_HELD=1 exec lockf -t 0 "$BD/.darling-run.lock" sh "$0" --gate "$GATE_LIST"
+		rm -f "$_list"; WG_LAUNCHER_PID=$WG_LAUNCHER_PID WG_LAUNCHER_START=$WG_LAUNCHER_START DARLING_LOCK_HELD=1 exec lockf -t 0 "$BD/.darling-run.lock" sh "$0" --gate "$GATE_LIST"
 	fi
 	RUN=$(mktemp -d /tmp/wg-probe-run.XXXXXX) || { rm -f "$_list"; echo "$GV FAIL mktemp rundir"; exit 1; }
 	XR=$RUN/xdg; mkdir -p "$XR" && chmod 700 "$XR"
 	SWAYPID=
 	ICON_WATCH_PID=
 	cleanup_gate() {
+		if [ -n "$ORPHAN_WATCH_PID" ]; then
+			kill "$ORPHAN_WATCH_PID" 2>/dev/null
+			wait "$ORPHAN_WATCH_PID" 2>/dev/null
+		fi
+		if [ -n "$GATE_PROBE_PID" ]; then
+			kill -TERM -- "-$GATE_PROBE_PID" 2>/dev/null
+			sleep 1
+			kill -KILL -- "-$GATE_PROBE_PID" 2>/dev/null
+			GATE_PROBE_PID=
+		fi
 		if [ -n "$ICON_WATCH_PID" ]; then
 			kill "$ICON_WATCH_PID" 2>/dev/null
 			wait "$ICON_WATCH_PID" 2>/dev/null
@@ -275,6 +296,18 @@ M
 	}
 	trap cleanup_gate EXIT
 	trap 'exit 2' INT TERM HUP
+	orphan_watch() {
+		while :; do
+			sleep 1
+			_l=$(ps -o lstart= -p "$WG_LAUNCHER_PID" 2>/dev/null | awk '{$1=$1;print}')
+			[ -n "$_l" ] && [ "$_l" = "$WG_LAUNCHER_START" ] || break
+		done
+		echo "$GV FAIL orphan: launcher $WG_LAUNCHER_PID died, stopping sway and current probe"
+		kill -TERM "$GATE_PID" 2>/dev/null
+	}
+	if [ -n "$WG_LAUNCHER_PID" ] && [ "$WG_LAUNCHER_PID" != 1 ] && [ -n "$WG_LAUNCHER_START" ]; then
+		orphan_watch & ORPHAN_WATCH_PID=$!
+	fi
 	if [ "${WINDOW_GATE_SELFTEST:-}" = 2 ]; then
 		[ -z "${WG_TEST_DIR:-}" ] || echo "$$" > "$WG_TEST_DIR/gate.pid"
 		WD=fake
