@@ -1,0 +1,289 @@
+diff --git a/CoreGraphics/CGDirectDisplay.m b/CoreGraphics/CGDirectDisplay.m
+--- a/CoreGraphics/CGDirectDisplay.m
++++ b/CoreGraphics/CGDirectDisplay.m
+@@ -518,5 +518,17 @@
+ }
+ 
+ size_t CGDisplayModeGetPixelWidth(CGDisplayModeRef mode) {
+-    return 0;
+-}
++    NSDictionary *dict = (NSDictionary *) mode;
++    NSNumber *value = [dict valueForKey: @"PixelWidth"];
++    if (value == nil)
++        value = [dict valueForKey: @"Width"];
++    return [value unsignedIntValue];
++}
++
++size_t CGDisplayModeGetPixelHeight(CGDisplayModeRef mode) {
++    NSDictionary *dict = (NSDictionary *) mode;
++    NSNumber *value = [dict valueForKey: @"PixelHeight"];
++    if (value == nil)
++        value = [dict valueForKey: @"Height"];
++    return [value unsignedIntValue];
++}
+diff --git a/CoreGraphics/include/CoreGraphics/CGDirectDisplay.h b/CoreGraphics/include/CoreGraphics/CGDirectDisplay.h
+--- a/CoreGraphics/include/CoreGraphics/CGDirectDisplay.h
++++ b/CoreGraphics/include/CoreGraphics/CGDirectDisplay.h
+@@ -77,4 +77,5 @@
+ COREGRAPHICS_EXPORT CGError CGDisplaySwitchToMode(CGDirectDisplayID display,
+                                                   CFDictionaryRef mode);
+ COREGRAPHICS_EXPORT size_t CGDisplayModeGetPixelWidth(CGDisplayModeRef mode);
++COREGRAPHICS_EXPORT size_t CGDisplayModeGetPixelHeight(CGDisplayModeRef mode);
+ COREGRAPHICS_EXPORT CGSize CGDisplayScreenSize(CGDirectDisplayID display);
+diff --git a/AppKit/NSScreen.m b/AppKit/NSScreen.m
+--- a/AppKit/NSScreen.m
++++ b/AppKit/NSScreen.m
+@@ -73,10 +73,9 @@
+     return 1.0;
+ }
+ 
+-// Every backend draws one pixel for a point. This is the only place which says
+-// so: windows and views ask their screen.
++// The backend sets the real factor through the Darling setter; a screen nobody configured stays at one pixel per point.
+ - (CGFloat) backingScaleFactor {
+-    return 1.0;
++    return _backingScaleFactor > 0.0 ? _backingScaleFactor : 1.0;
+ }
+ 
+ - (NSRect) convertRectToBacking: (NSRect) rect {
+@@ -133,4 +132,8 @@
+     self->_directDisplayID = displayID;
+ }
+ 
++- (void) setBackingScaleFactor: (CGFloat) scale {
++    self->_backingScaleFactor = scale;
++}
++
+ @end
+diff --git a/AppKit/Wayland.backend/WaylandDisplay.h b/AppKit/Wayland.backend/WaylandDisplay.h
+--- a/AppKit/Wayland.backend/WaylandDisplay.h
++++ b/AppKit/Wayland.backend/WaylandDisplay.h
+@@ -281,3 +281,12 @@
+ /* END_WAYLAND_RUNLOOP */
+ 
+ @end
++
++/* START_WAYLAND_OUTPUT_SCALE_DECL */
++/* The integer scale of the bound wl_output (wl_output.scale; 1 until the first event). The listener in
++ * WaylandDisplay.m stores it and the getter is implemented with the drag/scale support in WaylandDragging.m;
++ * WaylandWindow sizes its shm buffer and context CTM by it, so the declaration is shared here. */
++@interface WaylandDisplay (OutputScale)
++- (int32_t) outputScale;
++@end
++/* END_WAYLAND_OUTPUT_SCALE_DECL */
+diff --git a/AppKit/Wayland.backend/WaylandDisplay.m b/AppKit/Wayland.backend/WaylandDisplay.m
+--- a/AppKit/Wayland.backend/WaylandDisplay.m
++++ b/AppKit/Wayland.backend/WaylandDisplay.m
+@@ -999,11 +999,31 @@
+ }
+ /* END_WAYLAND_OUTPUT_SIZE */
+ 
++/* The AppKit screen frame is in points; the CG mode dictionary keeps the
++ * physical mode pixels. Width and Height are in points (pixels / scale),
++ * PixelWidth and PixelHeight are in pixels. One method decides the
++ * conversion so the screen and the mode can never disagree. */
++- (int32_t) _screenPointsScale {
++    int32_t outputScale = _outputScale;
++    if (outputScale < 1)
++        outputScale = 1;
++    return outputScale;
++}
++
++- (NSSize) _screenPoints {
++    NSSize pixels = [self _outputSize];
++    int32_t outputScale = [self _screenPointsScale];
++    return NSMakeSize(pixels.width / outputScale, pixels.height / outputScale);
++}
++
+ - (NSArray *) screens {
+-    NSSize size = [self _outputSize];
++    NSSize size = [self _screenPoints];
+     NSRect frame = NSMakeRect(0, 0, size.width, size.height);
+     NSScreen *screen = [[[NSScreen alloc] initWithFrame: frame
+                                             visibleFrame: frame] autorelease];
++    /* START_WAYLAND_SCREEN_SCALE */
++    [screen setBackingScaleFactor: (CGFloat) [self _screenPointsScale]];
++    /* END_WAYLAND_SCREEN_SCALE */
+     return [NSArray arrayWithObject: screen];
+ }
+ 
+@@ -1015,10 +1035,13 @@
+     if (screenIndex != 0) {
+         return nil;
+     }
+-    NSSize size = [self _outputSize];
++    NSSize points = [self _screenPoints];
++    NSSize pixels = [self _outputSize];
+     return [NSDictionary dictionaryWithObjectsAndKeys:
+-            [NSNumber numberWithUnsignedInt: (unsigned) size.width], @"Width",
+-            [NSNumber numberWithUnsignedInt: (unsigned) size.height], @"Height",
++            [NSNumber numberWithUnsignedInt: (unsigned) points.width], @"Width",
++            [NSNumber numberWithUnsignedInt: (unsigned) points.height], @"Height",
++            [NSNumber numberWithUnsignedInt: (unsigned) pixels.width], @"PixelWidth",
++            [NSNumber numberWithUnsignedInt: (unsigned) pixels.height], @"PixelHeight",
+             [NSNumber numberWithUnsignedInt: 24], @"Depth",
+             [NSNumber numberWithDouble: _outputRefreshMilliHz / 1000.0],
+             @"RefreshRate", nil];
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -1248,11 +1248,18 @@
+      * an unverified assumption either.
+      */
+     if (_context == nil) {
++        /* START_WAYLAND_SURFACE_PIXELS */
++        int32_t scale = [_waylandDisplay outputScale];
++        if (scale < 1)
++            scale = 1;
++        CGFloat surfaceWidth = _frame.size.width * scale;
++        CGFloat surfaceHeight = _frame.size.height * scale;
++        /* END_WAYLAND_SURFACE_PIXELS */
+         O2ColorSpaceRef colorSpace = O2ColorSpaceCreateDeviceRGB();
+         O2Surface *surface = [[O2Surface alloc]
+                    initWithBytes: NULL
+-                           width: _frame.size.width
+-                          height: _frame.size.height
++                           width: surfaceWidth
++                          height: surfaceHeight
+                 bitsPerComponent: 8
+                      bytesPerRow: 0
+                       colorSpace: colorSpace
+@@ -1261,6 +1268,10 @@
+         O2ColorSpaceRelease(colorSpace);
+         _context = [[O2Context_builtin_FT alloc] initWithSurface: surface
+                                                          flipped: NO];
++        /* START_WAYLAND_USER_TO_DEVICE_SCALE */
++        // NSView resets the CTM from the persistent user->device base; set the HiDPI scale there once (scale 1 is a no-op).
++        O2ContextApplyUserToDeviceScale(_context, (O2Float) scale);
++        /* END_WAYLAND_USER_TO_DEVICE_SCALE */
+         /* START_CONTEXT_SURFACE_OWNERSHIP */
+         /* The context retains the surface: without this every resize keeps the old pixels. */
+         [surface release];
+@@ -1284,7 +1295,13 @@
+         /* START_WAYLAND_SURFACE_STATE */
+         _hasFrame = NO;
+         /* END_WAYLAND_SURFACE_STATE */
+-        if (![_context resizeWithNewSize: size]) {
++        /* START_WAYLAND_RESIZE_PIXELS */
++        int32_t resizeScale = [_waylandDisplay outputScale];
++        if (resizeScale < 1)
++            resizeScale = 1;
++        NSSize contextSize = NSMakeSize(size.width * resizeScale, size.height * resizeScale);
++        /* END_WAYLAND_RESIZE_PIXELS */
++        if (![_context resizeWithNewSize: contextSize]) {
+             [_context release];
+             _context = nil;
+             [_delegate platformWindowDidInvalidateCGContext: self];
+@@ -1423,8 +1440,14 @@
+             continue;
+         buf->busy = NO;
+         // one of another size goes at once: a window that draws nothing more would keep it
+-        if (buf->width != (int32_t) _frame.size.width || buf->height != (int32_t) _frame.size.height)
++        /* START_WAYLAND_RELEASE_PIXEL_SIZE */
++        int32_t releaseScale = [_waylandDisplay outputScale];
++        if (releaseScale < 1)
++            releaseScale = 1;
++        if (buf->width != (int32_t) (_frame.size.width * releaseScale) ||
++            buf->height != (int32_t) (_frame.size.height * releaseScale))
+             _wayland_window_destroy_buffer(buf);
++        /* END_WAYLAND_RELEASE_PIXEL_SIZE */
+     }
+     if (!_presentPending)
+         return;
+@@ -1515,6 +1538,15 @@
+         NSLog(@"FRAME-TRACE commit window %p %dx%d", self, width, height);
+ 
+     wl_surface_attach(_surface, buf->wlBuffer, 0, 0);
++    /* START_WAYLAND_SURFACE_BUFFER_SCALE */
++    // The shm buffer is scale x the point-sized window; set the buffer scale so the compositor maps surface
++    // (point) coordinates to these pixels instead of stretching a 1x buffer. damage_buffer below is in pixels.
++    int32_t presentScale = [_waylandDisplay outputScale];
++    if (presentScale < 1)
++        presentScale = 1;
++    if (wl_proxy_get_version((struct wl_proxy *) _surface) >= 3)
++        wl_surface_set_buffer_scale(_surface, presentScale);
++    /* END_WAYLAND_SURFACE_BUFFER_SCALE */
+     /* TODO: Cocotron's CGWindow base class only offers -dirtyRect: as an
+      * optional optimization hook, and X11Window (the only other backend
+      * in this tree) does not override it either — so there is no verified
+diff --git a/AppKit/include/AppKit/NSScreen.h b/AppKit/include/AppKit/NSScreen.h
+--- a/AppKit/include/AppKit/NSScreen.h
++++ b/AppKit/include/AppKit/NSScreen.h
+@@ -30,6 +30,7 @@
+     NSRect _visibleFrame;
+     NSData *_edid;
+     CGDirectDisplayID _directDisplayID;
++    CGFloat _backingScaleFactor;
+ }
+ 
+ @property(readonly) NSWindowDepth depth;
+@@ -63,4 +64,5 @@
+ 
+ - (CGDirectDisplayID) cgDirectDisplayID;
+ - (void) setCgDirectDisplayID: (CGDirectDisplayID) displayID;
++- (void) setBackingScaleFactor: (CGFloat) scale;
+ @end
+diff --git a/Onyx2D/O2Context.m b/Onyx2D/O2Context.m
+--- a/Onyx2D/O2Context.m
++++ b/Onyx2D/O2Context.m
+@@ -1452,6 +1452,24 @@
+     [O2ContextCurrentGState(self) setPDFCharWidths: value];
+ }
+ 
++void O2ContextApplyUserToDeviceScale(O2ContextRef self, O2Float scale) {
++    if (self == nil || scale <= (O2Float)1.0)
++        return;
++
++    // NSView resets the CTM from this persistent user->device base on every draw; put the
++    // HiDPI scale in the base and the current/initial gstate device transform so SetCTM,
++    // Identity and RestoreGState keep it. Concat order matches O2ContextSetCTM; scale 1 is a no-op.
++    self->_userToDeviceTransform =
++            O2AffineTransformScale(self->_userToDeviceTransform, scale, scale);
++
++    self->_userToDeviceScale = scale * (self->_userToDeviceScale > 0 ? self->_userToDeviceScale : 1);
++
++    O2GState *gState = O2ContextCurrentGState(self);
++    if (gState != nil)
++        gState->_deviceSpaceTransform =
++                O2AffineTransformScale(gState->_deviceSpaceTransform, scale, scale);
++}
++
+ void O2ContextSetCTM(O2ContextRef self, O2AffineTransform matrix) {
+     if (self == nil)
+         return;
+diff --git a/Onyx2D/O2Context_builtin.m b/Onyx2D/O2Context_builtin.m
+--- a/Onyx2D/O2Context_builtin.m
++++ b/Onyx2D/O2Context_builtin.m
+@@ -512,7 +512,12 @@
+         // must not place the same device pixels a second time (shift/flip).
+         O2GState *gState = O2ContextCurrentGState(self);
+         O2AffineTransform savedDeviceTransform = gState->_deviceSpaceTransform;
+-        gState->_deviceSpaceTransform = self->_userToDeviceTransform;
++        // The layer is measured in pixels, so the scale of the base transform comes off.
++        O2AffineTransform pixels = self->_userToDeviceTransform;
++        if (self->_userToDeviceScale > 0)
++            pixels = O2AffineTransformScale(pixels, 1 / self->_userToDeviceScale,
++                                            1 / self->_userToDeviceScale);
++        gState->_deviceSpaceTransform = pixels;
+         /* END_LAYER_COMPOSITE_DEVICE_SPACE */
+ 
+         if (gState->_shadowKernel) {
+diff --git a/Onyx2D/include/Onyx2D/O2Context.h b/Onyx2D/include/Onyx2D/O2Context.h
+--- a/Onyx2D/include/Onyx2D/O2Context.h
++++ b/Onyx2D/include/Onyx2D/O2Context.h
+@@ -129,6 +129,7 @@
+ 
+ @interface O2Context : NSObject {
+     O2AffineTransform _userToDeviceTransform;
++    O2Float _userToDeviceScale; // pixels for a point inside _userToDeviceTransform; 0 is one
+     NSMutableArray *_layerStack;
+     NSMutableArray *_stateStack;
+     O2GState *_currentState;
+@@ -280,6 +281,7 @@
+ void O2ContextTranslateCTM(O2ContextRef self, O2Float translatex,
+                            O2Float translatey);
+ void O2ContextScaleCTM(O2ContextRef self, O2Float scalex, O2Float scaley);
++void O2ContextApplyUserToDeviceScale(O2ContextRef self, O2Float scale);
+ void O2ContextRotateCTM(O2ContextRef self, O2Float radians);
+ 
+ void O2ContextClip(O2ContextRef self);
