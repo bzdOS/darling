@@ -127,6 +127,17 @@ class Guard(unittest.TestCase):
         for _ in range(2):
             self.assertIn("broken source", self.guard("--rebuild", rc=1))
 
+    def test_a_failed_build_prints_only_its_own_log_tail(self):
+        self.put("build.sh", "echo first failure marker; exit 3\n")
+        self.put("src/one.c", "changed once\n")
+        first = self.guard("--rebuild", rc=1)
+        self.assertIn("first failure marker", first)
+        self.put("build.sh", "echo second failure marker; exit 4\n")
+        self.put("src/one.c", "changed twice\n")
+        second = self.guard("--rebuild", rc=1)
+        self.assertIn("second failure marker", second)
+        self.assertNotIn("first failure marker", second)
+
     def test_image_of_the_source_tree(self):
         self.put("build-freebsd/framework-stage-list.txt", "src:tool/ld | src/one.c | sh tool.sh\n")
         self.put("tool.sh", 'echo run >>"$BUILD/runs"; mkdir -p "$SRC/tool"; cp "$SRC/src/one.c" "$SRC/tool/ld"\n')
