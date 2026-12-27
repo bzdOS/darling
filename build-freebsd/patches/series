@@ -1343,3 +1343,4 @@ cocotron cocotron-appkit-window-dealloc-freed.patch
 cocotron cocotron-iosurface-seed.patch
 # cocotron-layer-border-ring.patch: draw CALayer border as an even-odd ring between the outer cornerRadius contour and the inset contour; checked by layer-corner-probe.
 cocotron cocotron-layer-border-ring.patch
+cocotron cocotron-outline-observer.patch

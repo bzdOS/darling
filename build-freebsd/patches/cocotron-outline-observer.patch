@@ -1,0 +1,200 @@
+diff --git a/AppKit/NSOutlineView.m b/AppKit/NSOutlineView.m
+index de80152..13cb77d 100644
+--- a/AppKit/NSOutlineView.m
++++ b/AppKit/NSOutlineView.m
+@@ -207,6 +207,13 @@ static inline id childOfItemAtIndex(NSOutlineView *self, id item,
+ }
+ 
+ - (void) dealloc {
++    // START_NSOUTLINEVIEW_DEALLOC_DETACH_DELEGATE
++    // Contract: a deallocating outline view drops every notification observation
++    // made for its delegate, so a delegate freed earlier cannot stay registered
++    // as a dangling observer in the notification center.
++    if (_delegate != nil)
++        [[NSNotificationCenter defaultCenter] removeObserver: _delegate name: nil object: self];
++    // END_NSOUTLINEVIEW_DEALLOC_DETACH_DELEGATE
+     NSFreeMapTable(_rowToItem);
+     NSFreeMapTable(_itemToRow);
+     NSFreeMapTable(_itemToParent);
+diff --git a/AppKit/NSSplitView.m b/AppKit/NSSplitView.m
+index 58c95c2..08c59b3 100644
+--- a/AppKit/NSSplitView.m
++++ b/AppKit/NSSplitView.m
+@@ -79,17 +79,23 @@ NSString *const NSSplitViewWillResizeSubviewsNotification =
+                           object: self];
+ }
+ 
++// START_NSSPLITVIEW_DEALLOC_DETACH_DELEGATE
++// Contract: a deallocating split view removes its delegate's notification
++// observations without messaging the delegate, which may already be freed.
++- (void) dealloc {
++    if (_delegate != nil)
++        [[NSNotificationCenter defaultCenter] removeObserver: _delegate name: nil object: self];
++    [super dealloc];
++}
++// END_NSSPLITVIEW_DEALLOC_DETACH_DELEGATE
++
+ - (void) setDelegate: (id) delegate {
+-    if ([_delegate respondsToSelector: @selector(splitViewDidResizeSubviews:)])
+-        [[NSNotificationCenter defaultCenter]
+-                removeObserver: _delegate
+-                          name: NSSplitViewDidResizeSubviewsNotification
+-                        object: self];
+-    if ([_delegate respondsToSelector: @selector(splitViewWillResizeSubviews:)])
+-        [[NSNotificationCenter defaultCenter]
+-                removeObserver: _delegate
+-                          name: NSSplitViewWillResizeSubviewsNotification
+-                        object: self];
++    // START_NSSPLITVIEW_SETDELEGATE_DETACH
++    // Contract: replacing the delegate removes all observations of this view
++    // held for the old delegate, without messaging a possibly dead observer.
++    if (_delegate != nil)
++        [[NSNotificationCenter defaultCenter] removeObserver: _delegate name: nil object: self];
++    // END_NSSPLITVIEW_SETDELEGATE_DETACH
+ 
+     _delegate = delegate;
+ 
+diff --git a/AppKit/NSMatrix.m b/AppKit/NSMatrix.m
+index 31f8168..bd2c527 100644
+--- a/AppKit/NSMatrix.m
++++ b/AppKit/NSMatrix.m
+@@ -177,6 +177,12 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ }
+ 
+ - (void) dealloc {
++    // START_NSMATRIX_DEALLOC_DETACH_DELEGATE
++    // Contract: a deallocating matrix removes its delegate's notification
++    // observations without messaging the delegate, which may already be freed.
++    if (_delegate != nil)
++        [[NSNotificationCenter defaultCenter] removeObserver: _delegate name: nil object: self];
++    // END_NSMATRIX_DEALLOC_DETACH_DELEGATE
+     [_font release];
+     [_backgroundColor release];
+     [_cellBackgroundColor release];
+diff --git a/AppKit/NSTableView.m b/AppKit/NSTableView.m
+index 48f16b3..3152305 100644
+--- a/AppKit/NSTableView.m
++++ b/AppKit/NSTableView.m
+@@ -191,6 +191,12 @@ const CGFloat NSTableViewDefaultRowHeight = 16.0f;
+ }
+ 
+ - (void) dealloc {
++    // START_NSTABLEVIEW_DEALLOC_DETACH_DELEGATE
++    // Contract: a deallocating table view removes its delegate's notification
++    // observations without messaging the delegate, which may already be freed.
++    if (_delegate != nil)
++        [[NSNotificationCenter defaultCenter] removeObserver: _delegate name: nil object: self];
++    // END_NSTABLEVIEW_DEALLOC_DETACH_DELEGATE
+     NSZoneFree(NULL, _rowHeights);
+     [_headerView release];
+     [_cornerView release];
+diff --git a/AppKit/NSApplication.m b/AppKit/NSApplication.m
+index 6cbdabc..665ba10 100644
+--- a/AppKit/NSApplication.m
++++ b/AppKit/NSApplication.m
+@@ -397,34 +397,22 @@ static NSArray *NSApplicationWindowSnapshot(CFArrayRef windows)
+     NSUnimplementedMethod();
+ }
+ 
++// START_NSAPPLICATION_DEALLOC_UNREGISTER_DELEGATE
++// Contract: a deallocating application unregisters its delegate observations
++// before tearing down state, so no dangling observer stays in the center.
++- (void) dealloc {
++    [self unregisterDelegate];
++    [super dealloc];
++}
++// END_NSAPPLICATION_DEALLOC_UNREGISTER_DELEGATE
++
+ - (void) unregisterDelegate {
+-    if ([_delegate respondsToSelector: @selector
+-                   (applicationWillFinishLaunching:)]) {
+-        [[NSNotificationCenter defaultCenter]
+-                removeObserver: _delegate
+-                          name: NSApplicationWillFinishLaunchingNotification
+-                        object: self];
+-    }
+-    if ([_delegate respondsToSelector: @selector
+-                   (applicationDidFinishLaunching:)]) {
+-        [[NSNotificationCenter defaultCenter]
+-                removeObserver: _delegate
+-                          name: NSApplicationDidFinishLaunchingNotification
+-                        object: self];
+-    }
+-    if ([_delegate
+-                respondsToSelector: @selector(applicationDidBecomeActive:)]) {
+-        [[NSNotificationCenter defaultCenter]
+-                removeObserver: _delegate
+-                          name: NSApplicationDidBecomeActiveNotification
+-                        object: self];
+-    }
+-    if ([_delegate respondsToSelector: @selector(applicationWillTerminate:)]) {
+-        [[NSNotificationCenter defaultCenter]
+-                removeObserver: _delegate
+-                          name: NSApplicationWillTerminateNotification
+-                        object: self];
+-    }
++    // START_NSAPPLICATION_UNREGISTER_DELEGATE
++    // Contract: replace/teardown removes all observations of this application
++    // held for the delegate without messaging a possibly dead observer.
++    if (_delegate != nil)
++        [[NSNotificationCenter defaultCenter] removeObserver: _delegate name: nil object: self];
++    // END_NSAPPLICATION_UNREGISTER_DELEGATE
+ }
+ 
+ - (void) registerDelegate {
+diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
+index 2e4b189..5c39cfc 100644
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -453,6 +453,13 @@ static BOOL _allowsAutomaticWindowTabbing;
+ }
+ 
+ - (void) dealloc {
++    // START_NSWINDOW_DEALLOC_DETACH_DELEGATE
++    // Contract: a deallocating window drops every notification observation made
++    // for its delegate, so a delegate freed earlier cannot stay registered as a
++    // dangling observer in the notification center.
++    if (_delegate != nil)
++        [[NSNotificationCenter defaultCenter] removeObserver: _delegate name: nil object: self];
++    // END_NSWINDOW_DEALLOC_DETACH_DELEGATE
+     /* START_NSWINDOW_UNREGISTER */
+     // The application's window list does not own windows; drop the pointer before tearing down fields
+     [NSApp _removeWindow: self];
+@@ -823,11 +830,14 @@ static BOOL _allowsAutomaticWindowTabbing;
+ }
+ 
+ - (void) removeObserver: (NSNotificationName) name selector: (SEL) selector {
+-    if ([_delegate respondsToSelector: selector]) {
++    // START_NSWINDOW_REMOVE_DELEGATE_OBSERVER
++    // Contract: removal matches the delegate pointer without messaging it, so
++    // replacing the delegate is safe even when the old delegate has been freed.
++    if (_delegate != nil)
+         [[NSNotificationCenter defaultCenter] removeObserver: _delegate
+                                                         name: name
+                                                       object: self];
+-    }
++    // END_NSWINDOW_REMOVE_DELEGATE_OBSERVER
+ }
+ 
+ - (void) addObserver: (NSNotificationName) name selector: (SEL) selector {
+diff --git a/AppKit/NSTextField.m b/AppKit/NSTextField.m
+index a226600..bdad783 100644
+--- a/AppKit/NSTextField.m
++++ b/AppKit/NSTextField.m
+@@ -141,6 +141,16 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+     return _delegate;
+ }
+ 
++// START_NSTEXTFIELD_DEALLOC_DETACH_DELEGATE
++// Contract: a deallocating text field removes its delegate's notification
++// observations without messaging the delegate, which may already be freed.
++- (void) dealloc {
++    if (_delegate != nil)
++        [[NSNotificationCenter defaultCenter] removeObserver: _delegate name: nil object: self];
++    [super dealloc];
++}
++// END_NSTEXTFIELD_DEALLOC_DETACH_DELEGATE
++
+ - (void) setDelegate: delegate {
+     NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+     struct {
