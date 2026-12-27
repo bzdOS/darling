@@ -631,12 +631,12 @@ int main(void)
 	    window_list_contains(enum_c_addr), (void *)key_enum, (void *)main_enum);
 	res("close-from-enumeration", enum_clean, detail);
 
-	/* wayland-targets-forgotten: ВЕРСИЯ 2 таблицы — forget-путь surface-destroy ->
-	 * waylandForgetWindow (WaylandWindow.m:457-461, WaylandDisplay.m:929-945,
-	 * WaylandInput.m:713-722) уже закрывает цель; случай — страж этого пути.
-	 * Ставим цели ввода/фокуса на окно, закрываем и отпускаем его и проверяем,
-	 * что _currentPointerTarget, _lastMotionTarget, _trackedWindow, _repeatTarget
-	 * и _keyboardFocusSurface обнулились. Ключ/главное здесь не дублируются. */
+	/* wayland-targets-forgotten: the surface-destroy -> waylandForgetWindow forget path
+	 * (WaylandWindow.m:457-461, WaylandDisplay.m:929-945, WaylandInput.m:713-722) already clears
+	 * the target; this case guards that path. We set the input/focus targets on the window, close
+	 * and release it, and check that _currentPointerTarget, _lastMotionTarget, _trackedWindow,
+	 * _repeatTarget and _keyboardFocusSurface are cleared. Key/main window handling is not
+	 * duplicated here. */
 	id wayland_obj = new_window((id)window_class, 1100, 15UL, &wayland_addr);
 	SEND(void, id)(wayland_obj, S("makeKeyAndOrderFront:"), 0);
 	void **pw_slot = slot_in(C("NSWindow"), wayland_obj, "_platformWindow");
@@ -679,11 +679,11 @@ int main(void)
 	    tracked_slot && *tracked_slot == 0, was_freed(wayland_addr));
 	res("wayland-targets-forgotten", wl_clean, detail);
 
-	/* delegate-observer-dangling: ВЕРСИЯ 3 — обычный NSObject-делегат без перехвата
-	 * release/dealloc и без allowsWeakReference умирает по-настоящему; сайт NSOutlineView
-	 * отпускается до post, и его dealloc обязан снять регистрацию наблюдателя из центра.
-	 * На неисправленном дереве запись наблюдателя остаётся (сырой/мёртвый указатель), на
-	 * исправленном её нет; post идёт уже после смерти делегата и сайта. */
+	/* delegate-observer-dangling: an ordinary NSObject delegate with no release/dealloc hook and
+	 * without allowsWeakReference is really deallocated; the NSOutlineView site is released before
+	 * the post, and its dealloc must remove the observer registration from the center. On the
+	 * unfixed tree the observer record stays (a raw, dangling pointer); on the fixed tree it is
+	 * gone. The post happens after both the delegate and the site are dead. */
 	id outline_addr = SEND(id, Rect)(SEND(id)(C("FreedReferencesOutlineView"), S("alloc")),
 	    S("initWithFrame:"), (Rect){ 0, 0, 200, 120 });
 	id outline = outline_addr;

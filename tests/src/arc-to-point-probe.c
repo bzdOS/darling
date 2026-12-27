@@ -91,12 +91,12 @@ int main(void)
 #define CASE(n, sx, sy, a, b, c, d, rr, el, ec, sx_, sy_, ex_, ey_) \
     do { total++; if (!run_case(n, sx, sy, a, b, c, d, rr, el, ec, sx_, sy_, ex_, ey_)) failed++; } while (0)
 
-    /* вырожденные: ровно 1 отрезок, его точка == p1 (tx1,ty1), current point finite */
+    /* degenerate cases: exactly 1 segment, its point == p1 (tx1,ty1), current point finite */
     CASE("radius-zero",          0, 0, 10, 0, 10, 10, 0, 1, 0, 10, 0, 10, 0);
     CASE("start-equals-p1",      5, 5, 5, 5, 10, 10, 4, 1, 0, 5, 5, 5, 5);
     CASE("p1-equals-p2",         0, 0, 10, 0, 10, 0, 4, 1, 0, 10, 0, 10, 0);
     CASE("collinear",            0, 0, 10, 0, 20, 0, 4, 1, 0, 10, 0, 10, 0);
-    /* обычная: отрезок в (5,0), конец дуги (10,5), допуск 1e-3, кривых >=1 */
+    /* normal case: a line to (5,0), arc end (10,5), tolerance 1e-3, curves >= 1 */
     CASE("normal",               0, 0, 10, 0, 10, 10, 5, 1, 1, 5, 0, 10, 5);
 
     if (failed == 0)
