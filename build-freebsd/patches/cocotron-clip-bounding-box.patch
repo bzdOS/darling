@@ -1,0 +1,130 @@
+diff --git a/Onyx2D/O2Context.m b/Onyx2D/O2Context.m
+index 982eb2d..f962043 100644
+--- a/Onyx2D/O2Context.m
++++ b/Onyx2D/O2Context.m
+@@ -21,6 +21,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ #import <Foundation/NSBundle.h>
+ #import <Onyx2D/O2BitmapContext.h>
+ #import <Onyx2D/O2ClipPhase.h>
++#import <Onyx2D/O2ClipState.h>
+ #import <Onyx2D/O2Color.h>
+ #import <Onyx2D/O2ColorSpace.h>
+ #import <Onyx2D/O2Context.h>
+@@ -534,12 +535,39 @@ O2AffineTransform O2ContextGetCTM(O2ContextRef self) {
+     return O2GStateUserSpaceTransform(O2ContextCurrentGState(self));
+ }
+ 
++/* START_CLIP_BOUNDING_BOX */
++// The box of the current clip in user space: the pixels of the context narrowed
++// by the extent of every clip phase. Paths are kept in device space, a mask is a
++// rectangle with its own transform. A context without a size of its own is
++// bounded by its clip alone.
+ O2Rect O2ContextGetClipBoundingBox(O2ContextRef self) {
+     if (self == nil)
+         return O2RectZero;
+ 
+-    return [O2ContextCurrentGState(self) clipBoundingBox];
++    O2GState *gState = O2ContextCurrentGState(self);
++    O2Size size = [self size];
++    O2Rect box = O2RectMake(0, 0, size.width, size.height);
++    BOOL bounded = size.width > 0 && size.height > 0;
++
++    for (O2ClipPhase *phase in [O2GStateClipState(gState) clipPhases]) {
++        O2Rect extent;
++
++        if (O2ClipPhasePhaseType(phase) == O2ClipPhaseMask)
++            extent = O2RectApplyAffineTransform(O2ClipPhaseRect(phase),
++                                                O2ClipPhaseTransform(phase));
++        else
++            extent = O2PathGetBoundingBox(O2ClipPhaseObject(phase));
++
++        box = bounded ? O2RectIntersection(box, extent) : extent;
++        bounded = YES;
++    }
++
++    if (box.size.width <= 0 || box.size.height <= 0)
++        return O2RectZero;
++
++    return [gState convertRectToUserSpace: box];
+ }
++/* END_CLIP_BOUNDING_BOX */
+ 
+ O2AffineTransform O2ContextGetTextMatrix(O2ContextRef self) {
+     if (self == nil)
+diff --git a/Onyx2D/O2GraphicsState.m b/Onyx2D/O2GraphicsState.m
+index f5bb5c9..a9c5c2a 100644
+--- a/Onyx2D/O2GraphicsState.m
++++ b/Onyx2D/O2GraphicsState.m
+@@ -127,11 +127,6 @@ O2AffineTransform O2GStateUserSpaceTransform(O2GState *self) {
+     return self->_userSpaceTransform;
+ }
+ 
+-- (O2Rect) clipBoundingBox {
+-    O2UnimplementedMethod();
+-    return O2RectZero;
+-}
+-
+ - (O2InterpolationQuality) interpolationQuality {
+     return _interpolationQuality;
+ }
+@@ -155,13 +150,12 @@ O2AffineTransform O2GStateUserSpaceTransform(O2GState *self) {
+ }
+ 
+ - (O2Rect) convertRectToDeviceSpace: (O2Rect) rect {
+-    O2UnimplementedMethod();
+-    return O2RectZero;
++    return O2RectApplyAffineTransform(rect, _deviceSpaceTransform);
+ }
+ 
+ - (O2Rect) convertRectToUserSpace: (O2Rect) rect {
+-    O2UnimplementedMethod();
+-    return O2RectZero;
++    return O2RectApplyAffineTransform(
++            rect, O2AffineTransformInvert(_deviceSpaceTransform));
+ }
+ 
+ void O2GStateSetDeviceSpaceCTM(O2GState *self, O2AffineTransform transform) {
+diff --git a/Onyx2D/include/Onyx2D/O2AffineTransform.h b/Onyx2D/include/Onyx2D/O2AffineTransform.h
+index 23716c2..5a2e594 100644
+--- a/Onyx2D/include/Onyx2D/O2AffineTransform.h
++++ b/Onyx2D/include/Onyx2D/O2AffineTransform.h
+@@ -37,6 +37,27 @@ ONYX2D_EXPORT O2AffineTransform O2AffineTransformTranslate(O2AffineTransform xfo
+ 
+ ONYX2D_EXPORT O2Point O2PointApplyAffineTransform(O2Point point, O2AffineTransform xform);
+ ONYX2D_EXPORT O2Size O2SizeApplyAffineTransform(O2Size size, O2AffineTransform xform);
++// The smallest upright rectangle around the four transformed corners.
++static inline O2Rect O2RectApplyAffineTransform(
++        O2Rect rect, O2AffineTransform xform)
++{
++    O2Float x0 = O2RectGetMinX(rect), x1 = O2RectGetMaxX(rect);
++    O2Float y0 = O2RectGetMinY(rect), y1 = O2RectGetMaxY(rect);
++    O2Point corner[4] = {{x0, y0}, {x1, y0}, {x0, y1}, {x1, y1}};
++    O2Point low = O2PointApplyAffineTransform(corner[0], xform), high = low;
++    int i;
++
++    for (i = 1; i < 4; i++) {
++        O2Point p = O2PointApplyAffineTransform(corner[i], xform);
++
++        low.x = MIN(low.x, p.x);
++        low.y = MIN(low.y, p.y);
++        high.x = MAX(high.x, p.x);
++        high.y = MAX(high.y, p.y);
++    }
++
++    return O2RectMake(low.x, low.y, high.x - low.x, high.y - low.y);
++}
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/Onyx2D/include/Onyx2D/O2GraphicsState.h b/Onyx2D/include/Onyx2D/O2GraphicsState.h
+index e807a4f..c761865 100644
+--- a/Onyx2D/include/Onyx2D/O2GraphicsState.h
++++ b/Onyx2D/include/Onyx2D/O2GraphicsState.h
+@@ -85,7 +85,6 @@ O2GState *O2GStateCopyWithZone(O2GState *self, NSZone *zone);
+ 
+ - (O2AffineTransform) userSpaceToDeviceSpaceTransform;
+ O2AffineTransform O2GStateUserSpaceTransform(O2GState *self);
+-- (O2Rect) clipBoundingBox;
+ - (O2InterpolationQuality) interpolationQuality;
+ - (O2Point) convertPointToDeviceSpace: (O2Point) point;
+ - (O2Point) convertPointToUserSpace: (O2Point) point;
