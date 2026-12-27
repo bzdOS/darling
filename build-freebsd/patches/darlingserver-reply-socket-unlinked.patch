@@ -1,0 +1,112 @@
+diff --git a/src/message.cpp b/src/message.cpp
+--- a/src/message.cpp
++++ b/src/message.cpp
+@@ -25,13 +25,24 @@
+ #include <unistd.h>
+ #include <algorithm>
+ #include <cstdlib>
++#include <cstring>
++#include <cstddef>
++#include <errno.h>
++#include <signal.h>
+ #include <stdexcept>
+ #include <new>
+ #include <mutex>
+ #include <system_error>
+ #include <time.h>
++#include <sys/socket.h>
+ #include <sys/un.h>
+ #include <stdio.h>
++#ifdef DARLING_FREEBSD
++#include <vector>
++#include <sys/param.h>
++#include <sys/sysctl.h>
++#include <sys/user.h>
++#endif
+ 
+ // diagnostic (DARLING_RPC_LOG=1): one line per received call, per queued reply and per send attempt
+ static bool dserverRpcLogOn() {
+@@ -45,6 +56,66 @@
+ static const char* dserverRpcAddr(const struct sockaddr_un& a) {
+ 	return a.sun_path[0] ? a.sun_path : (a.sun_path + 1);
+ }
++// START_MLDR_LIVE_PEER
++// Contract: dserverLiveMldrPeer(path) is true only when path names a live mldr socket (/tmp/darling-mldr-<pid>-<fd>):
++// the pid exists and still holds an open AF_UNIX socket at fd whose local path is this one. A departed thread's
++// socket is closed and its fd gone, even when another thread of the same process keeps the pid alive.
++static bool dserverLiveMldrPeer(const char* path) {
++	const char* base = strrchr(path, '/');
++	base = base ? base + 1 : path;
++	if (strncmp(base, "darling-mldr-", 13) != 0) {
++		return false;
++	}
++	char* end = nullptr;
++	long pid = strtol(base + 13, &end, 10);
++	if (!end || end == base + 13 || *end != '-' || pid <= 0) {
++		return false;
++	}
++	char* fdEnd = nullptr;
++	long fd = strtol(end + 1, &fdEnd, 10);
++	if (!fdEnd || fdEnd == end + 1 || *fdEnd != '\0' || fd < 0) {
++		return false;
++	}
++	if (kill((pid_t)pid, 0) != 0 && errno != EPERM) {
++		return false;
++	}
++#ifdef DARLING_FREEBSD
++	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_FILEDESC, (int)pid };
++	size_t len = 0;
++	if (sysctl(mib, 4, nullptr, &len, nullptr, 0) != 0 || len == 0) {
++		return false;
++	}
++	std::vector<char> buf(len);
++	if (sysctl(mib, 4, buf.data(), &len, nullptr, 0) != 0) {
++		return false;
++	}
++	const size_t saNeed = offsetof(struct kinfo_file, kf_un.kf_sock.kf_sa_local) + sizeof(struct sockaddr_un);
++	for (size_t off = 0; off + 16 <= len; ) {
++		auto kf = reinterpret_cast<const struct kinfo_file*>(buf.data() + off);
++		const size_t record = kf->kf_structsize > 0 ? (size_t)kf->kf_structsize : 0;
++		if (record == 0 || record < 16) {
++			break;
++		}
++		if (record >= saNeed && kf->kf_fd == fd && kf->kf_type == KF_TYPE_SOCKET &&
++			kf->kf_un.kf_sock.kf_sock_domain0 == AF_UNIX) {
++			auto sa = reinterpret_cast<const struct sockaddr_un*>(&kf->kf_un.kf_sock.kf_sa_local);
++			if (strncmp(sa->sun_path, path, sizeof(sa->sun_path)) == 0) {
++				return true;
++			}
++		}
++		if (off + record > len) {
++			break;
++		}
++		off += record;
++	}
++	return false;
++#else
++	char proc[64];
++	snprintf(proc, sizeof(proc), "/proc/%d/fd/%d", (int)pid, (int)fd);
++	return access(proc, F_OK) == 0;
++#endif
++}
++// END_MLDR_LIVE_PEER
+ 
+ 
+ /* msg_ucred_t: the credential type used in socket control messages.
+@@ -815,7 +886,15 @@
+ 			}
+ 
+ 			// peerGone: the peer has died (ENOENT: its socket path is already gone, e.g. a thread that exited before the reply).
+-			fprintf(stderr, "[dserver-rpc] send-drop errno=%d call=%u addr=%s (%s; reply dropped)\n", sendErrno, (unsigned)callno, addr ? dserverRpcAddr(*addr) : "(none)", peerGone ? "peer gone/stale" : "message refused by the kernel");
++// START_REPLY_SOCKET_UNLINKED
++			// A reply dropped with ENOENT to an mldr socket whose process is still alive leaves that process waiting forever.
++			// Say so in a line of its own; the reply policy stays as it is (a departed thread's socket is a normal send-drop).
++			const char* replyAddr = addr ? dserverRpcAddr(*addr) : "(none)";
++			if (sendErrno == ENOENT && addr && dserverLiveMldrPeer(replyAddr)) {
++				fprintf(stderr, "[dserver-rpc] FAIL reply-socket-unlinked errno=%d call=%u addr=%s (live session)\n", sendErrno, (unsigned)callno, replyAddr);
++			}
++// END_REPLY_SOCKET_UNLINKED
++			fprintf(stderr, "[dserver-rpc] send-drop errno=%d call=%u addr=%s (%s; reply dropped)\n", sendErrno, (unsigned)callno, replyAddr, peerGone ? "peer gone/stale" : "message refused by the kernel");
+ 			fflush(stderr);
+ 			_messages.erase(_messages.begin() + batch[0]);
+ 			ret = 0;
