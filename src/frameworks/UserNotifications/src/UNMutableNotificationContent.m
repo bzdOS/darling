@@ -20,15 +20,5 @@
 #import <UserNotifications/UNMutableNotificationContent.h>
 
 @implementation UNMutableNotificationContent
-
-- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
-{
-    return [NSMethodSignature signatureWithObjCTypes: "v@:"];
-}
-
-- (void)forwardInvocation:(NSInvocation *)anInvocation
-{
-    NSLog(@"Stub called: %@ in %@", NSStringFromSelector([anInvocation selector]), [self class]);
-}
-
+@dynamic title, subtitle, body, badge, sound, categoryIdentifier, userInfo, attachments, threadIdentifier, targetContentIdentifier, launchImageName;
 @end

@@ -2,33 +2,30 @@
  This file is part of Darling.
 
  Copyright (C) 2021 Lubos Dolezel
-
- Darling is free software: you can redistribute it and/or modify
- it under the terms of the GNU General Public License as published by
- the Free Software Foundation, either version 3 of the License, or
- (at your option) any later version.
-
- Darling is distributed in the hope that it will be useful,
- but WITHOUT ANY WARRANTY; without even the implied warranty of
- MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- GNU General Public License for more details.
-
- You should have received a copy of the GNU General Public License
- along with Darling.  If not, see <http://www.gnu.org/licenses/>.
 */
-
 #import <UserNotifications/UNNotificationAttachment.h>
+#import <Foundation/Foundation.h>
 
-@implementation UNNotificationAttachment
-
-- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
-{
-    return [NSMethodSignature signatureWithObjCTypes: "v@:"];
+@implementation UNNotificationAttachment {
+	NSString *_identifier;
+	NSURL *_URL;
+	NSString *_type;
 }
-
-- (void)forwardInvocation:(NSInvocation *)anInvocation
++ (instancetype)attachmentWithIdentifier:(NSString *)identifier URL:(NSURL *)URL options:(NSDictionary *)options error:(NSError * _Nullable *)error
 {
-    NSLog(@"Stub called: %@ in %@", NSStringFromSelector([anInvocation selector]), [self class]);
+	(void)options;
+	if (!URL || ![URL isFileURL] || ![[NSFileManager defaultManager] fileExistsAtPath:[URL path]]) {
+		if (error) *error = [NSError errorWithDomain:@"UNErrorDomain" code:100 userInfo:nil];
+		return nil;
+	}
+	UNNotificationAttachment *a = [[self alloc] init];
+	a->_identifier = [identifier copy];
+	a->_URL = [URL copy];
+	a->_type = @"public.data";
+	return [a autorelease];
 }
-
+- (void)dealloc { [_identifier release]; [_URL release]; [_type release]; [super dealloc]; }
+- (NSString *)identifier { return _identifier; }
+- (NSURL *)URL { return _URL; }
+- (NSString *)type { return _type; }
 @end

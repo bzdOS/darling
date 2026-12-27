@@ -2,23 +2,39 @@
  This file is part of Darling.
 
  Copyright (C) 2021 Lubos Dolezel
-
- Darling is free software: you can redistribute it and/or modify
- it under the terms of the GNU General Public License as published by
- the Free Software Foundation, either version 3 of the License, or
- (at your option) any later version.
-
- Darling is distributed in the hope that it will be useful,
- but WITHOUT ANY WARRANTY; without even the implied warranty of
- MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- GNU General Public License for more details.
-
- You should have received a copy of the GNU General Public License
- along with Darling.  If not, see <http://www.gnu.org/licenses/>.
 */
+#ifndef _UNUserNotificationCenter_H_
+#define _UNUserNotificationCenter_H_
+#import <Foundation/Foundation.h>
 
-#include <Foundation/Foundation.h>
+@class UNNotificationSettings, UNNotificationRequest, UNMutableNotificationContent, UNNotificationCategory;
+@protocol UNUserNotificationCenterDelegate;
+
+typedef NSUInteger UNAuthorizationOptions;
 
 @interface UNUserNotificationCenter : NSObject
-
++ (UNUserNotificationCenter *)currentNotificationCenter;
+@property (nonatomic, assign) id<UNUserNotificationCenterDelegate> delegate;
+@property (nonatomic, readonly) BOOL supportsContentExtensions;
+- (void)requestAuthorizationWithOptions:(UNAuthorizationOptions)options completionHandler:(void (^)(BOOL granted, NSError *error))completionHandler;
+- (void)getNotificationSettingsWithCompletionHandler:(void (^)(UNNotificationSettings *settings))completionHandler;
+- (void)addNotificationRequest:(UNNotificationRequest *)request withCompletionHandler:(void (^)(NSError *error))completionHandler;
+- (void)getDeliveredNotificationsWithCompletionHandler:(void (^)(NSArray *notifications))completionHandler;
+- (void)getPendingNotificationRequestsWithCompletionHandler:(void (^)(NSArray *requests))completionHandler;
+- (void)getNotificationCategoriesWithCompletionHandler:(void (^)(NSSet *categories))completionHandler;
+- (void)setNotificationCategories:(NSSet *)categories;
+- (void)removeDeliveredNotificationsWithIdentifiers:(NSArray *)identifiers;
+- (void)removeAllDeliveredNotifications;
+- (void)removePendingNotificationRequestsWithIdentifiers:(NSArray *)identifiers;
+- (void)removeAllPendingNotificationRequests;
+- (void)replaceContentForRequestWithIdentifier:(NSString *)identifier replacementContent:(UNMutableNotificationContent *)content completionHandler:(void (^)(NSError *error))completionHandler;
 @end
+
+@protocol UNUserNotificationCenterDelegate <NSObject>
+@optional
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center willPresentNotification:(id)notification withCompletionHandler:(void (^)(NSUInteger options))completionHandler;
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center didReceiveNotificationResponse:(id)response withCompletionHandler:(void (^)(void))completionHandler;
+@end
+
+extern NSString * const UNErrorDomain;
+#endif

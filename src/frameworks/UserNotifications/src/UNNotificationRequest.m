@@ -18,17 +18,33 @@
 */
 
 #import <UserNotifications/UNNotificationRequest.h>
+#import <UserNotifications/UNNotificationContent.h>
 
-@implementation UNNotificationRequest
-
-- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
-{
-    return [NSMethodSignature signatureWithObjCTypes: "v@:"];
+@implementation UNNotificationRequest {
+	NSString *_identifier;
+	UNNotificationContent *_content;
+	UNNotificationTrigger *_trigger;
 }
 
-- (void)forwardInvocation:(NSInvocation *)anInvocation
++ (instancetype)requestWithIdentifier:(NSString *)identifier content:(UNNotificationContent *)content trigger:(UNNotificationTrigger *)trigger
 {
-    NSLog(@"Stub called: %@ in %@", NSStringFromSelector([anInvocation selector]), [self class]);
+	UNNotificationRequest *r = [[self alloc] init];
+	r->_identifier = [identifier copy];
+	r->_content = [content copy];
+	r->_trigger = [trigger retain];
+	return [r autorelease];
 }
+
+- (void)dealloc
+{
+	[_identifier release];
+	[_content release];
+	[_trigger release];
+	[super dealloc];
+}
+
+- (NSString *)identifier { return _identifier; }
+- (UNNotificationContent *)content { return _content; }
+- (UNNotificationTrigger *)trigger { return _trigger; }
 
 @end

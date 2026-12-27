@@ -1,24 +1,21 @@
-/*
- This file is part of Darling.
-
- Copyright (C) 2021 Lubos Dolezel
-
- Darling is free software: you can redistribute it and/or modify
- it under the terms of the GNU General Public License as published by
- the Free Software Foundation, either version 3 of the License, or
- (at your option) any later version.
-
- Darling is distributed in the hope that it will be useful,
- but WITHOUT ANY WARRANTY; without even the implied warranty of
- MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- GNU General Public License for more details.
-
- You should have received a copy of the GNU General Public License
- along with Darling.  If not, see <http://www.gnu.org/licenses/>.
-*/
-
-#include <Foundation/Foundation.h>
-
+#ifndef _UNNotificationSettings_H_
+#define _UNNotificationSettings_H_
+#import <Foundation/Foundation.h>
+typedef NSInteger UNAuthorizationStatus;
+typedef NSInteger UNNotificationSetting;
+typedef NSInteger UNAlertStyle;
+enum { UNAuthorizationStatusNotDetermined = 0, UNAuthorizationStatusDenied = 1, UNAuthorizationStatusAuthorized = 2, UNAuthorizationStatusProvisional = 3 };
+enum { UNNotificationSettingNotSupported = 0, UNNotificationSettingDisabled = 1, UNNotificationSettingEnabled = 2 };
+enum { UNAlertStyleNone = 0, UNAlertStyleBanner = 1, UNAlertStyleAlert = 2 };
 @interface UNNotificationSettings : NSObject
-
+@property (nonatomic, readonly) UNAuthorizationStatus authorizationStatus;
+@property (nonatomic, readonly) UNNotificationSetting notificationCenterSetting;
+@property (nonatomic, readonly) UNNotificationSetting lockScreenSetting;
+@property (nonatomic, readonly) UNNotificationSetting alertSetting;
+@property (nonatomic, readonly) UNNotificationSetting badgeSetting;
+@property (nonatomic, readonly) UNNotificationSetting soundSetting;
+@property (nonatomic, readonly) UNNotificationSetting criticalAlertSetting;
+@property (nonatomic, readonly) UNNotificationSetting announcementSetting;
+@property (nonatomic, readonly) UNAlertStyle alertStyle;
 @end
+#endif

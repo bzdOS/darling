@@ -19,16 +19,25 @@
 
 #import <UserNotifications/UNNotificationSettings.h>
 
-@implementation UNNotificationSettings
-
-- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
-{
-    return [NSMethodSignature signatureWithObjCTypes: "v@:"];
+@implementation UNNotificationSettings {
+	UNAuthorizationStatus _authorizationStatus;
 }
 
-- (void)forwardInvocation:(NSInvocation *)anInvocation
++ (instancetype)darlingDeniedSettings
 {
-    NSLog(@"Stub called: %@ in %@", NSStringFromSelector([anInvocation selector]), [self class]);
+	UNNotificationSettings *s = [[self alloc] init];
+	s->_authorizationStatus = UNAuthorizationStatusDenied;
+	return [s autorelease];
 }
+
+- (UNAuthorizationStatus)authorizationStatus { return _authorizationStatus; }
+- (UNNotificationSetting)notificationCenterSetting { return UNNotificationSettingNotSupported; }
+- (UNNotificationSetting)lockScreenSetting { return UNNotificationSettingNotSupported; }
+- (UNNotificationSetting)alertSetting { return UNNotificationSettingNotSupported; }
+- (UNNotificationSetting)badgeSetting { return UNNotificationSettingNotSupported; }
+- (UNNotificationSetting)soundSetting { return UNNotificationSettingNotSupported; }
+- (UNNotificationSetting)criticalAlertSetting { return UNNotificationSettingNotSupported; }
+- (UNNotificationSetting)announcementSetting { return UNNotificationSettingNotSupported; }
+- (UNAlertStyle)alertStyle { return UNAlertStyleNone; }
 
 @end
