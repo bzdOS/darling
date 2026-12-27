@@ -24,6 +24,7 @@ static pthread_cond_t returned = PTHREAD_COND_INITIALIZER; /* an IOProc call end
 static struct io_proc *io_procs;
 static u32 buffer_frames = NULL_FRAMES_DEFAULT;
 static int clock_alive, clock_exiting;
+static int sink_restart; /* a new run started while the previous one ended: reopen the sink for it */
 static pthread_t clock_thread;
 static u64 epoch;       /* host time of sample 0 */
 static u64 next_sample; /* where the previous clock thread stopped */
@@ -307,10 +308,13 @@ static void sink_close(void)
     free(o);
 }
 
-/* clock_main only: send one bounded chunk with flow control; returns 0 if the sink died or lagged */
+/* clock_main only: send one bounded chunk with flow control; returns 0 if the sink died or lagged.
+ * A short sio_write is continued with the next bytes of the same chunk: dropping the tail would splice
+ * the next callback's bytes into the pending data message and corrupt every frame after the splice. */
 static int sink_send(const unsigned char *at, usize left)
 {
-    for (int tries = 0; left && tries < 4; tries++) {
+    u64 deadline = mach_absolute_time() + 2000000000ull;
+    while (left) {
         /* read pending flow control and see the peer's EOF before writing, so a closed receiver never raises SIGPIPE */
         struct sndio_pollfd pre;
         int pre_nfds = sndio.pollfd(sink, &pre, 1 | 4); /* POLLIN | POLLOUT */
@@ -334,11 +338,17 @@ static int sink_send(const unsigned char *at, usize left)
         }
         struct sndio_pollfd pfd;
         int nfds = sndio.pollfd(sink, &pfd, 1 | 4); /* POLLIN | POLLOUT */
-        if (nfds <= 0 || poll(&pfd, (u32)nfds, 1) <= 0)
-            break;
+        if (nfds <= 0 || poll(&pfd, (u32)nfds, 1) <= 0) {
+            if (mach_absolute_time() > deadline) {
+                sink_close();
+                sink_note("sio_write timeout");
+                return 0;
+            }
+            continue;
+        }
         sndio.revents(sink, &pfd);
     }
-    return left == 0;
+    return 1;
 }
 
 /* clock_main only: `buf` holds `frames` frames of 48000 Hz, stereo float32 LE from sample */
@@ -398,6 +408,8 @@ static void call_io_procs(u64 sample, u64 host, u32 frames)
     stamp.mFlags = kTimeStampValid;
     u64 cycle = ++cycles;
     for (;;) {
+        if (sink_restart)
+            return; /* a new run started: leave its first cycle to the reopened sink */
         struct io_proc *p = io_procs;
         while (p && (!p->running || p->cycle == cycle))
             p = p->next;
@@ -430,7 +442,10 @@ static void *clock_main(void *unused)
         /* sio_open performs a blocking handshake on the host socket: never under the CoreAudio lock */
         sink_open(sample);
         pthread_mutex_lock(&lock);
+        sink_restart = 0;
         while (any_running()) {
+            if (sink_restart)
+                break; /* close this run's sink and reopen it for the run that just started */
             u32 frames = buffer_frames;
             u64 due = epoch + ticks_of_frames(sample, NULL_RATE);
             pthread_mutex_unlock(&lock);
@@ -438,6 +453,8 @@ static void *clock_main(void *unused)
                 if (mach_wait_until(due) != 0)
                     usleep(1000);
             pthread_mutex_lock(&lock);
+            if (sink_restart)
+                break;
             u64 now = frames_of_ticks(mach_absolute_time() - epoch);
             if (now > sample + 2 * frames) {
                 sample += (now - sample) / frames * frames;
@@ -551,9 +568,13 @@ OSStatus AudioDeviceStart(AudioObjectID device, void *id)
     struct io_proc *p = *find_io_proc(id);
     OSStatus status = kIllegalOperation;
     if (p) {
+        int was_alive = clock_alive, idle = !any_running();
         status = start_clock();
-        if (status == 0)
+        if (status == 0) {
             p->running = 1;
+            if (was_alive && idle)
+                sink_restart = 1;
+        }
     }
     pthread_mutex_unlock(&lock);
     return status;
@@ -565,8 +586,11 @@ OSStatus AudioDeviceStop(AudioObjectID device, void *id)
         return kBadDevice;
     pthread_mutex_lock(&lock);
     struct io_proc *p = *find_io_proc(id);
-    if (p)
+    if (p) {
         drain(p);
+        if (!any_running())
+            sink_restart = 0; /* a pair that stopped before the clock saw it opens nothing */
+    }
     pthread_mutex_unlock(&lock);
     return p ? 0 : kIllegalOperation;
 }
