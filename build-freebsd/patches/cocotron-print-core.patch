@@ -1,0 +1,358 @@
+diff --git a/AppKit/NSPrintInfo.m b/AppKit/NSPrintInfo.m
+--- a/AppKit/NSPrintInfo.m
++++ b/AppKit/NSPrintInfo.m
+@@ -23,6 +23,65 @@
+ #import <Foundation/NSString.h>
+ #import <Foundation/NSThread.h>
+ #import <Foundation/NSValue.h>
++#include <dlfcn.h>
++#include <pthread.h>
++
++/* The PrintCore part of ApplicationServices. AppKit is not linked with ApplicationServices, so the entry points are
++   looked up when the first PM object is asked for. One list declares, stores and loads them. */
++typedef struct {
++    double top, left, bottom, right;
++} PMSheetRect;
++
++enum { PMSheetPortrait = 1, PMSheetLandscape = 2, PMSheetReverseLandscape = 4 };
++static const unsigned int PMLastOfAllPages = 0xFFFFFFFFu;
++
++#define PM_ENTRIES(X)                                                          \
++    X(PMCreateSession, (void **session))                                       \
++    X(PMCreatePrintSettings, (void **settings))                                \
++    X(PMCreatePageFormat, (void **format))                                     \
++    X(PMSessionDefaultPrintSettings, (void *session, void *settings))          \
++    X(PMSessionDefaultPageFormat, (void *session, void *format))               \
++    X(PMRelease, (void *object))                                               \
++    X(PMCopyPrintSettings, (void *from, void *to))                             \
++    X(PMCopyPageFormat, (void *from, void *to))                                \
++    X(PMSetCopies, (void *settings, unsigned int copies, unsigned char lock))  \
++    X(PMGetCopies, (void *settings, unsigned int *copies))                     \
++    X(PMSetCollate, (void *settings, unsigned char collate))                   \
++    X(PMGetCollate, (void *settings, unsigned char *collate))                  \
++    X(PMSetFirstPage, (void *settings, unsigned int page, unsigned char lock)) \
++    X(PMSetLastPage, (void *settings, unsigned int page, unsigned char lock))  \
++    X(PMGetPageRange, (void *settings, unsigned int *first, unsigned int *last)) \
++    X(PMSetOrientation, (void *format, unsigned int value, unsigned char lock)) \
++    X(PMGetOrientation, (void *format, unsigned int *value))                   \
++    X(PMGetScale, (void *format, double *percent))                             \
++    X(PMSetAdjustedPaperRect, (void *format, const PMSheetRect *rect))         \
++    X(PMSetAdjustedPageRect, (void *format, const PMSheetRect *rect))          \
++    X(PMGetAdjustedPaperRect, (void *format, PMSheetRect *rect))               \
++    X(PMGetAdjustedPageRect, (void *format, PMSheetRect *rect))                \
++    X(PMGetPageFormatPaper, (void *format, void **paper))                      \
++    X(PMPaperGetID, (void *paper, const void **identifier))
++
++#define PM_FIELD(name, arguments) int(*name) arguments;
++static struct {
++    PM_ENTRIES(PM_FIELD)
++} pm;
++#undef PM_FIELD
++
++static BOOL printCoreReady = NO;
++
++static void loadPrintCore(void) {
++    void *image = dlopen("/System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices",
++                         RTLD_LAZY);
++    if (image == NULL)
++        return;
++    BOOL all = YES;
++#define PM_LOAD(name, arguments)                                               \
++    if ((*(void **) &pm.name = dlsym(image, #name)) == NULL)                   \
++        all = NO;
++    PM_ENTRIES(PM_LOAD)
++#undef PM_LOAD
++    printCoreReady = all;
++}
+ 
+ NSPrintInfoAttributeKey const NSPrintPaperName = @"NSPaperName";
+ NSPrintInfoAttributeKey const NSPrintPaperSize = @"NSPaperSize";
+@@ -58,7 +117,12 @@
+ 
+ NSString *const NSPrintSavePath = @"NSPrintSavePath";
+ 
+-@implementation NSPrintInfo
++@implementation NSPrintInfo {
++    void *_pmSession;
++    void *_pmSettings;
++    void *_pmPageFormat;
++    BOOL _pageFormatIsOld; /* a sheet attribute changed after it was written to _pmPageFormat */
++}
+ 
+ + (NSPrintInfo *) sharedPrintInfo {
+     return NSThreadSharedInstance(@"NSPrintInfo");
+@@ -88,6 +152,12 @@
+ }
+ 
+ - (void) dealloc {
++    if (_pmPageFormat != NULL)
++        pm.PMRelease(_pmPageFormat);
++    if (_pmSettings != NULL)
++        pm.PMRelease(_pmSettings);
++    if (_pmSession != NULL)
++        pm.PMRelease(_pmSession);
+     [_attributes release];
+     [super dealloc];
+ }
+@@ -96,6 +166,17 @@
+     NSPrintInfo *copy = NSCopyObject(self, 0, zone);
+ 
+     copy->_attributes = [_attributes mutableCopy];
++    copy->_pmSession = NULL;
++    copy->_pmSettings = NULL;
++    copy->_pmPageFormat = NULL;
++    copy->_pageFormatIsOld = NO;
++
++    /* The PM objects hold values that have no attribute, such as the scale. Without PM objects here the copy makes
++       its own from the attributes when it is asked. */
++    if (_pmPageFormat != NULL && [self _preparePrintCore] && [copy _preparePrintCore]) {
++        pm.PMCopyPrintSettings(_pmSettings, copy->_pmSettings);
++        pm.PMCopyPageFormat(_pmPageFormat, copy->_pmPageFormat);
++    }
+ 
+     return copy;
+ }
+@@ -164,13 +245,15 @@
+     NSRect result;
+     NSValue *imageable = [_attributes objectForKey: @"_imageableRect"];
+ 
+-    if (imageable != nil)
+-        result = [imageable rectValue];
+-    else {
++    if (imageable == nil) {
++        /* paperSize already follows the orientation. */
+         result.origin.x = 0;
+         result.origin.y = 0;
+         result.size = [self paperSize];
+-    }
++        return result;
++    }
++
++    result = [imageable rectValue];
+ 
+     if ([self orientation] == NSLandscapeOrientation) {
+         NSRect portrait = result;
+@@ -199,11 +282,21 @@
+ - (void) setPaperSize: (NSSize) value {
+     [_attributes setObject: [NSValue valueWithSize: value]
+                     forKey: NSPrintPaperSize];
+-}
+-
++    _pageFormatIsOld = YES;
++}
++
++/* paperSize follows the orientation, so turning the page swaps its sides. */
+ - (void) setOrientation: (NSPrintingOrientation) value {
++    NSValue *paperSize = [_attributes objectForKey: NSPrintPaperSize];
++
++    if (value != [self orientation] && paperSize != nil) {
++        NSSize size = [paperSize sizeValue];
++        [_attributes setObject: [NSValue valueWithSize: NSMakeSize(size.height, size.width)]
++                        forKey: NSPrintPaperSize];
++    }
+     [_attributes setObject: [NSNumber numberWithInt: value]
+                     forKey: NSPrintOrientation];
++    _pageFormatIsOld = YES;
+ }
+ 
+ - (void) setHorizontalPagination: (NSPrintingPaginationMode) value {
+@@ -219,21 +312,25 @@
+ - (void) setTopMargin: (CGFloat) value {
+     [_attributes setObject: [NSNumber numberWithFloat: value]
+                     forKey: NSPrintTopMargin];
++    _pageFormatIsOld = YES;
+ }
+ 
+ - (void) setBottomMargin: (CGFloat) value {
+     [_attributes setObject: [NSNumber numberWithFloat: value]
+                     forKey: NSPrintBottomMargin];
++    _pageFormatIsOld = YES;
+ }
+ 
+ - (void) setLeftMargin: (CGFloat) value {
+     [_attributes setObject: [NSNumber numberWithFloat: value]
+                     forKey: NSPrintLeftMargin];
++    _pageFormatIsOld = YES;
+ }
+ 
+ - (void) setRightMargin: (CGFloat) value {
+     [_attributes setObject: [NSNumber numberWithFloat: value]
+                     forKey: NSPrintRightMargin];
++    _pageFormatIsOld = YES;
+ }
+ 
+ - (void) setHorizontallyCentered: (BOOL) value {
+@@ -250,4 +347,155 @@
+     // do nothing ?
+ }
+ 
++/* The attributes a new PMPrintSettings starts with. Later the PM object is the one to change: its values reach the
++   attributes through updateFromPMPrintSettings. */
++- (void) _writePrintSettings {
++    unsigned int copies = [[_attributes objectForKey: NSPrintCopies] unsignedIntValue];
++    unsigned int first = [[_attributes objectForKey: NSPrintFirstPage] unsignedIntValue];
++    unsigned int last = [[_attributes objectForKey: NSPrintLastPage] unsignedIntValue];
++    BOOL all = [[_attributes objectForKey: NSPrintAllPages] boolValue];
++
++    pm.PMSetCopies(_pmSettings, copies > 0 ? copies : 1, 0);
++    pm.PMSetCollate(_pmSettings, [[_attributes objectForKey: NSPrintMustCollate] boolValue]);
++    pm.PMSetFirstPage(_pmSettings, all || first == 0 ? 1 : first, 0);
++    pm.PMSetLastPage(_pmSettings, all || last == 0 ? PMLastOfAllPages : last, 0);
++}
++
++/* How many points of the scaled page fit in one point of paper. */
++- (double) _pageFormatGrowth {
++    double percent = 100;
++    pm.PMGetScale(_pmPageFormat, &percent);
++    return percent > 0 ? 100 / percent : 1;
++}
++
++static BOOL isLandscapeSheet(unsigned int value) {
++    return value == PMSheetLandscape || value == PMSheetReverseLandscape;
++}
++
++/* The adjusted rectangles are turned to the orientation, as paperSize and the margins are, and scaled, as those are
++   not. */
++- (void) _writePageFormat {
++    if ([_attributes objectForKey: NSPrintPaperSize] == nil)
++        return;
++
++    BOOL landscape = [self orientation] == NSLandscapeOrientation;
++    unsigned int value = PMSheetPortrait;
++    pm.PMGetOrientation(_pmPageFormat, &value);
++    if (isLandscapeSheet(value) != landscape) /* a reversed page stays reversed */
++        pm.PMSetOrientation(_pmPageFormat, landscape ? PMSheetLandscape : PMSheetPortrait, 0);
++
++    double growth = [self _pageFormatGrowth];
++    NSSize size = [self paperSize];
++    PMSheetRect paper = {0, 0, size.height * growth, size.width * growth};
++    PMSheetRect page = {[self topMargin] * growth, [self leftMargin] * growth,
++                        (size.height - [self bottomMargin]) * growth,
++                        (size.width - [self rightMargin]) * growth};
++    pm.PMSetAdjustedPaperRect(_pmPageFormat, &paper);
++    pm.PMSetAdjustedPageRect(_pmPageFormat, &page);
++}
++
++- (BOOL) _preparePrintCore {
++    static pthread_once_t once = PTHREAD_ONCE_INIT;
++    pthread_once(&once, loadPrintCore);
++    if (!printCoreReady)
++        return NO;
++
++    if (_pmSession == NULL && pm.PMCreateSession(&_pmSession) != 0) {
++        _pmSession = NULL;
++        return NO;
++    }
++    if (_pmSettings == NULL) {
++        if (pm.PMCreatePrintSettings(&_pmSettings) != 0) {
++            _pmSettings = NULL;
++            return NO;
++        }
++        pm.PMSessionDefaultPrintSettings(_pmSession, _pmSettings);
++        [self _writePrintSettings];
++    }
++    if (_pmPageFormat == NULL) {
++        if (pm.PMCreatePageFormat(&_pmPageFormat) != 0) {
++            _pmPageFormat = NULL;
++            return NO;
++        }
++        pm.PMSessionDefaultPageFormat(_pmSession, _pmPageFormat);
++        _pageFormatIsOld = YES;
++    }
++    if (_pageFormatIsOld) {
++        _pageFormatIsOld = NO;
++        [self _writePageFormat];
++    }
++    return YES;
++}
++
++- (void *) PMPrintSession {
++    return [self _preparePrintCore] ? _pmSession : NULL;
++}
++
++- (void *) PMPrintSettings {
++    return [self _preparePrintCore] ? _pmSettings : NULL;
++}
++
++- (void *) PMPageFormat {
++    return [self _preparePrintCore] ? _pmPageFormat : NULL;
++}
++
++- (void) updateFromPMPrintSettings {
++    if (![self _preparePrintCore])
++        return;
++
++    unsigned int copies, first, last;
++    unsigned char collate;
++    if (pm.PMGetCopies(_pmSettings, &copies) == 0)
++        [_attributes setObject: [NSNumber numberWithUnsignedInt: copies]
++                        forKey: NSPrintCopies];
++    if (pm.PMGetCollate(_pmSettings, &collate) == 0)
++        [_attributes setObject: [NSNumber numberWithBool: collate != 0]
++                        forKey: NSPrintMustCollate];
++    if (pm.PMGetPageRange(_pmSettings, &first, &last) == 0) {
++        BOOL all = last == PMLastOfAllPages;
++        [_attributes setObject: [NSNumber numberWithBool: all]
++                        forKey: NSPrintAllPages];
++        [_attributes setObject: [NSNumber numberWithUnsignedInt: first]
++                        forKey: NSPrintFirstPage];
++        if (!all)
++            [_attributes setObject: [NSNumber numberWithUnsignedInt: last]
++                            forKey: NSPrintLastPage];
++    }
++}
++
++- (void) updateFromPMPageFormat {
++    if (![self _preparePrintCore])
++        return;
++
++    unsigned int value = PMSheetPortrait;
++    PMSheetRect paper, page;
++    if (pm.PMGetOrientation(_pmPageFormat, &value) != 0 ||
++        pm.PMGetAdjustedPaperRect(_pmPageFormat, &paper) != 0 ||
++        pm.PMGetAdjustedPageRect(_pmPageFormat, &page) != 0)
++        return;
++
++    double growth = [self _pageFormatGrowth];
++    NSSize size = NSMakeSize((paper.right - paper.left) / growth, (paper.bottom - paper.top) / growth);
++    [_attributes setObject: [NSNumber numberWithInt: isLandscapeSheet(value) ? NSLandscapeOrientation
++                                                                             : NSPortraitOrientation]
++                    forKey: NSPrintOrientation];
++    [_attributes setObject: [NSValue valueWithSize: size]
++                    forKey: NSPrintPaperSize];
++    [_attributes setObject: [NSNumber numberWithDouble: (page.top - paper.top) / growth]
++                    forKey: NSPrintTopMargin];
++    [_attributes setObject: [NSNumber numberWithDouble: (page.left - paper.left) / growth]
++                    forKey: NSPrintLeftMargin];
++    [_attributes setObject: [NSNumber numberWithDouble: (paper.bottom - page.bottom) / growth]
++                    forKey: NSPrintBottomMargin];
++    [_attributes setObject: [NSNumber numberWithDouble: (paper.right - page.right) / growth]
++                    forKey: NSPrintRightMargin];
++
++    /* The sheet keeps its identifier, so nothing is released here. */
++    void *sheet = NULL;
++    const void *identifier = NULL;
++    if (pm.PMGetPageFormatPaper(_pmPageFormat, &sheet) == 0 && sheet != NULL &&
++        pm.PMPaperGetID(sheet, &identifier) == 0 && identifier != NULL)
++        [_attributes setObject: (NSString *) identifier forKey: NSPrintPaperName];
++}
++
+ @end
+diff --git a/AppKit/include/AppKit/NSPrintInfo.h b/AppKit/include/AppKit/NSPrintInfo.h
+--- a/AppKit/include/AppKit/NSPrintInfo.h
++++ b/AppKit/include/AppKit/NSPrintInfo.h
+@@ -130,4 +130,14 @@
+ 
+ - (void) setUpPrintOperationDefaultValues;
+ 
++/* The PMPrintSession, PMPrintSettings and PMPageFormat of this print info, made from its attributes when first asked
++   for. The print info owns them. NULL without PrintCore. */
++- (void *) PMPrintSession;
++- (void *) PMPrintSettings;
++- (void *) PMPageFormat;
++
++/* Read the attributes back after the caller has changed the PM objects. */
++- (void) updateFromPMPrintSettings;
++- (void) updateFromPMPageFormat;
++
+ @end
