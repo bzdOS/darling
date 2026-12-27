@@ -1,0 +1,38 @@
+diff --git a/NSForwarding.m b/NSForwarding.m
+--- a/NSForwarding.m
++++ b/NSForwarding.m
+@@ -34,6 +34,7 @@
+ 
+ #import <objc/runtime.h>
+ #import <stdio.h>
++#import <stdlib.h>
+ 
+ #import "NSBlockInvocationInternal.h"
+ 
+@@ -108,7 +109,9 @@
+         target = self;
+     }
+ 
+-    NSMethodSignature *signature = [target methodSignatureForSelector:_cmd];
++    NSMethodSignature *signature = nil;
++    if (class_respondsToSelector(class, @selector(methodSignatureForSelector:)))
++        signature = [target methodSignatureForSelector:_cmd];
+ 
+     if (signature == nil)
+     {
+@@ -116,7 +119,14 @@
+         // EVER!
+         // ...
+         // yes, I mean YOU!
+-        [target doesNotRecognizeSelector:_cmd];
++        if (class_respondsToSelector(class, @selector(doesNotRecognizeSelector:)))
++            [target doesNotRecognizeSelector:_cmd];
++        else
++        {
++            fprintf(stderr, "*** NSForwarding: %c[%s %s]: unrecognized selector sent to %p, a class without NSObject\n",
++                class_isMetaClass(class) ? '+' : '-', className, sel_getName(_cmd), self);
++            abort();
++        }
+         return target;
+     }
+ 

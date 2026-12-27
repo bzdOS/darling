@@ -1361,3 +1361,4 @@ cocotron cocotron-onyx2d-arc-to-point.patch
 cocotron cocotron-view-alpha-layer.patch
 libpthread libpthread-cond-busy-read.patch
 cocotron cocotron-opengl-pixelbuffer-size.patch
+corefoundation corefoundation-forwarding-root-class.patch
