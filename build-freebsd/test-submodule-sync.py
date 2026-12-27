@@ -163,6 +163,18 @@ class SubmoduleSync(unittest.TestCase):
         self.assertIn("a.c, new.c", out)
         self.assertEqual((get(self.ssub, "a.c"), get(self.ssub, "new.c")), ("my work\n", "my file\n"))
 
+    def test_file_restored_to_the_commit_gets_its_patches_again(self):
+        self.patched()
+        git(self.ssub, "restore", "--staged", "--worktree", "a.c")
+        self.assertEqual(get(self.ssub, "a.c"), "one\n")
+        self.assertIn("DIFFERS foo", self.sync("--check"))
+        self.assertIn("SYNCED foo", self.sync())
+        self.assertEqual(get(self.ssub, "a.c"), "two\n")
+        put(self.ssub, "b.c", "my work\n")                             # a real edit beside it is still refused
+        git(self.ssub, "restore", "a.c")
+        self.refused("b.c")
+        self.assertEqual((get(self.ssub, "a.c"), get(self.ssub, "b.c")), ("one\n", "my work\n"))
+
     def test_edit_recorded_as_a_patch_is_accepted(self):
         self.sync()
         put(self.ssub, "a.c", "two\n")

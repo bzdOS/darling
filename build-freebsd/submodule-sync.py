@@ -26,7 +26,9 @@ commit is fetched from the checkout this tree was cloned from (its local "origin
 
 Work that the branch does not record is never overwritten and never silently left out of a build:
 an edit that is in neither the commit nor the series, or a submodule commit the superproject does
-not point to, is an error that names the files or the commit. The very first sync of an old tree has
+not point to, is an error that names the files or the commit. A file that is back at its content in the
+submodule commit (git restore, git checkout) holds no such work: the series is put on it again.
+The very first sync of an old tree has
 no record of what was put there; it saves the old content under refs/darling/replaced/ and goes on.
 
 A submodule nobody ever checked out is reported as ABSENT and left alone, as git itself does.
@@ -363,6 +365,7 @@ def some(names):
 def refuse_unrecorded_work(worktree, commit, want, have, head, state):
     """Raise if moving have -> want would drop work done since the last sync that no commit holds."""
     edited = set(changed_files(worktree, state["tree"], have))
+    edited &= set(changed_files(worktree, state["head"] + "^{tree}", have))     # the rest is in the commit already
     lost = sorted(edited & set(changed_files(worktree, have, want)))
     if lost:
         raise SyncError("edits that the branch does not record (commit them in the submodule and stage it in the "
