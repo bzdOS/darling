@@ -3,8 +3,9 @@
 # MODULE: build-freebsd/test-guest-images.py
 # PURPOSE: guest-images.sh on a throwaway tree with a stand-in cmake, ninja and make: what it builds, installs,
 #          refuses, that the two guest launchers stop on stale images and that launch-dynamic is built again.
-# DEPENDENCIES: python3, sh, md5. Run: python3 build-freebsd/test-guest-images.py
+# DEPENDENCIES: python3, sh, md5. Run: python3 build-freebsd/test-guest-images.py [GuestImages.test_name ...]
 # END_AI_HEADER
+import concurrent.futures
 import hashlib
 import os
 import re
@@ -674,5 +675,23 @@ done
                     self.assertTrue(os.path.exists(os.path.join(base, name)), name)
 
 
+def run_all():
+    """Every test in a process of its own, a few at a time: each has its own tree, and one after another they take
+    half of the time limit of the gate on a free machine. The answer is red unless every test says it ran and passed."""
+    names = [test.id().split(".", 1)[1] for test in unittest.defaultTestLoader.loadTestsFromTestCase(GuestImages)]
+
+    def run(name):
+        r = subprocess.run([sys.executable, "-B", os.path.abspath(__file__), name], capture_output=True, text=True)
+        return r.returncode == 0 and "Ran 1 test in" in r.stderr, name, r.stdout + r.stderr
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
+        bad = [(name, out) for ok, name, out in pool.map(run, names) if not ok]
+    for name, out in bad:
+        print("FAIL %s\n%s" % (name, out))
+    print("GUEST-IMAGES-TEST %s run=%d failed=%d" % ("FAIL" if bad or not names else "pass", len(names), len(bad)))
+    return 1 if bad or not names else 0
+
+
 if __name__ == "__main__":
-    unittest.main()
+    if len(sys.argv) > 1:
+        unittest.main()
+    sys.exit(run_all())
