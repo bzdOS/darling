@@ -18,6 +18,7 @@ keep-one-check.sh	/tmp/claude-*.txt	patterns of leftovers to remove
 run-smoke.sh	/tmp/darling-dynamic-smoke	leftover of an earlier version, removed
 sync-flat-sdk.sh	/tmp/sdk-flat	text of the usage
 sync-flat-sdk.sh	/tmp/sdk-flat.tar.gz	text of the usage
+guest-contracts-test.sh	/tmp/darling-mldr-1-1	text of a fixture rpc line, addr= inside echo; no path is written
 '
 
 check() { # <tree-root> <allowed>

@@ -185,7 +185,9 @@ fi
 # START_CONTRACT_VERDICT
 # Contract: a probe passes only when the log between its BEGIN and its END has its own PROBE-OK line and no PROBE-FAIL
 # line, and it ended with status 0. Every listed probe is reported, whatever happened to the others. A server that
-# crashed fails the list even when every probe had its say before that. The lines after "CONTRACT-AGAIN <name>" are a
+# crashed fails the list even when every probe had its say before that. A reply dropped by the server for a socket whose
+# peer is still alive fails the list as server:reply-socket-unlinked, and contracts silent for 240 s fail as
+# stalled-after:<probe>:no-contract-end(240s). The lines after "CONTRACT-AGAIN <name>" are a
 # second run of that probe, and the first one counts no more.
 # "contracts_verdict late" prints no verdict but "<name> <from> <to>" for each probe that failed only because its time
 # ran out: no PROBE-FAIL line of another kind, no line of a failed case (the word FAIL, FAILED or BAD, a field that is
@@ -198,6 +200,10 @@ contracts_verdict() {
 	# anywhere in the line: the launcher may write after a line the guest has not finished
 	{ at = index($0, "[launch] DSERVER-CRASH ") }
 	at { crash = substr($0, at); next }
+	{ at = index($0, "[dserver-rpc] FAIL reply-socket-unlinked ") }
+	at { replygone = substr($0, at); next }
+	{ at = index($0, "[launch] GUEST-CONTRACTS-STALL ") }
+	at { stalled = substr($0, at); sub(/^\[launch\] GUEST-CONTRACTS-STALL /, "", stalled); next }
 	$1 == "CONTRACT-BEGIN" { cur = $2; began[cur] = 1; from[cur] = $3; next }
 	$1 == "CONTRACT-END" { ended[$2] = $3; to[$2] = $4; cur = ""; next }
 	$1 == "CONTRACT-AGAIN" {
@@ -263,6 +269,8 @@ contracts_verdict() {
 			if (tail3 != "") print say tail3
 		}
 		if (crash != "") { bad = bad " server:crash"; print "PROBE-DETAIL GUEST-CONTRACTS: server: " crash }
+		if (replygone != "") { bad = bad " server:reply-socket-unlinked"; print "PROBE-DETAIL GUEST-CONTRACTS: server: " replygone }
+		if (stalled != "") { bad = bad " stalled-after:" stalled; print "PROBE-DETAIL GUEST-CONTRACTS: stalled-after: " stalled }
 		left = full_only > 0 ? " full-only=" full_only : ""
 		retried = split(again, one, " ")
 		if (retried > 0) left = left " retried=" retried
@@ -332,21 +340,29 @@ take_locks() {
 
 # START_RUN_PLAN
 # run_plan <plan lines> <seconds to wait>: one guest start for these lines, its output in LOG; DEPARTURE is the entry
-# of the server kill among them, DEPARTED and DEPARTED_AT what the host saw of it and when
+# of the server kill among them, DEPARTED and DEPARTED_AT what the host saw of it and when.
+# The wait also ends on the server's reply-socket-unlinked marker and on contracts silent for 240 s
+# (the guard in probe_launch, which leaves _pl_stall for the verdict).
 run_plan() {
 	EXTRA=$(printf '%s\n' "$1" | awk '{ printf "%s%s-macho", (NR > 1 ? ":" : ""), $1 }')
 	# only the end of the whole plan ends the wait: a crash that one probe logs must not stop the next ones. The
 	# request to kill the server is such an end: it comes from the entry that runs last.
 	DEPARTURE=$(printf '%s\n' "$1" | awk '$1 ~ /[.]server-kill$/ { print $1 }')
 	DEPARTED=; DEPARTED_AT=
-	_end='^CONTRACT-DONE '
+	_end='^CONTRACT-DONE \|^\[dserver-rpc\] FAIL reply-socket-unlinked '
 	[ -z "$DEPARTURE" ] || _end="${_end}\|^PROBE kill-server"
 	_pl_rc=0
+	_pl_stall=
+	PROBE_CONTRACT_LIMITS=$1
 	probe_launch "$LOG" "$2" "$_end" \
 		$SUDO timeout -k 5 "$(probe_outer_limit "$2")" env "DARLING_SRC_DIR=${SRC}" "DARLING_OVERLAY=${OD}" \
 		"DARLING_BUILD_DIR=${BD}" "DARLING_TEST_BINARY=guest-contracts-runner-macho" \
 		${DARLING_SMOKE_REFRESH:+"DARLING_SMOKE_REFRESH=$DARLING_SMOKE_REFRESH"} "DARLING_TEST_EXTRA_BINARIES=${EXTRA}" \
 		"GUEST_CONTRACTS_PLAN=$1" ${PROBE_ENV} "${BD}/launch-dynamic" 8>&- 9>&- || _pl_rc=$?
+	unset PROBE_CONTRACT_LIMITS
+	if [ "$_pl_rc" = 4 ] && [ -n "$_pl_stall" ]; then
+		printf '[launch] GUEST-CONTRACTS-STALL %s\n' "$_pl_stall" >> "$LOG"
+	fi
 	if [ "$_pl_rc" = 3 ]; then
 		probe_owned_kill
 		_pl_step=$(grep -a 'STAGE-STEP' "$LOG" 2>/dev/null | tail -1)

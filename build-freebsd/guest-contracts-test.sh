@@ -90,6 +90,7 @@ sed -n '/^_pl_descendants() {/,/^}/p' "$HERE/probe-launch.sh" >>"$SRC/build-free
 # the real launch timing for the staging cases: the fake routes those to it, its wait loop is not copied
 sed -n '/^probe_launch() {/,/^}/p' "$HERE/probe-launch.sh" | sed 's/^probe_launch() {/_real_probe_launch() {/' >>"$SRC/build-freebsd/probe-launch.sh"
 sed -n '/^_pl_seen() {/,/^}/p' "$HERE/probe-launch.sh" >>"$SRC/build-freebsd/probe-launch.sh"
+sed -n '/^_pl_contract_stall() {/,/^}/p' "$HERE/probe-launch.sh" >>"$SRC/build-freebsd/probe-launch.sh"
 sed -n '/^probe_outer_limit() {/,/^}/p' "$HERE/probe-launch.sh" >>"$SRC/build-freebsd/probe-launch.sh"
 # the functions that look for a crash of the server are the real ones
 sed -n '/^# START_SERVER_CRASH/,/^# END_SERVER_CRASH/p' "$HERE/probe-launch.sh" >>"$SRC/build-freebsd/probe-launch.sh"
@@ -566,6 +567,54 @@ has "$T/err" "probe-launch: the guest root did not stage in 2s; last: [launch] S
 # guest silent beyond the wait: FAIL, code 1
 run_probe_guest stage-silent-probe 2 PROBE_STAGING_LIMIT=30
 [ "$rc" = 1 ] && [ "$(head -1 "$T/out")" = "PROBE-FAIL stage-silent-probe no verdict: the probe died or hung" ]; ck stage-silent-fail $?
+
+# a reply the server dropped for a socket whose peer is still alive ends the list at once with a named FAIL
+probe marker-probe <<'EOT'
+echo "[launch] GUEST-EXEC pid=1 t=0s"
+echo "[dserver-rpc] FAIL reply-socket-unlinked errno=2 call=62 addr=/tmp/darling-mldr-1-1 (live session)"
+exec sleep 3600
+EOT
+probe drop-probe <<'EOT'
+echo "[dserver-rpc] send-drop errno=2 call=58 addr=/tmp/darling-mldr-1-1 (peer gone/stale; reply dropped)"
+echo "PROBE-OK drop: all cases"
+EOT
+probe stall-probe <<'EOT'
+echo "[launch] GUEST-EXEC pid=1 t=0s"
+printf 'CONTRACT-BEGIN stall-probe %s\n' "$(($(date +%s) - 600))"
+exec sleep 3600
+EOT
+# send-drop of a departed peer stays an ordinary diagnostic and does not fail the list
+run_list 'drop-probe 10'
+[ "$rc" = 0 ] && [ "$(verdict)" = "GUEST-CONTRACTS-VERDICT pass ok=1" ]; ck send-drop-alone-passes $?
+# the marker breaks the wait well before the plan's limit (30 s here) and names server:reply-socket-unlinked
+marker_from=$(date +%s)
+run_list 'marker-probe 30' PROBE_STAGING_LIMIT=60
+marker_elapsed=$(($(date +%s) - marker_from))
+[ "$rc" = 1 ] && [ "$marker_elapsed" -lt 10 ] && verdict | grep -q 'server:reply-socket-unlinked'; ck reply-dropped-fails-fast $?
+has "$T/out" "PROBE-DETAIL GUEST-CONTRACTS: server: [dserver-rpc] FAIL reply-socket-unlinked errno=2 call=62"; ck reply-dropped-detail $?
+# silence past 240 s fails as stalled-after at once, without waiting out the plan's limit
+stall_from=$(date +%s)
+run_list 'stall-probe 2' PROBE_STAGING_LIMIT=60
+stall_elapsed=$(($(date +%s) - stall_from))
+[ "$rc" = 1 ] && [ "$stall_elapsed" -lt 10 ] && verdict | grep -q 'stalled-after:stall-probe:no-contract-end('; ck stalled-after-fails-fast $?
+has "$T/out" "PROBE-DETAIL GUEST-CONTRACTS: stalled-after: stall-probe:no-contract-end("; ck stalled-after-detail $?
+# GUEST-EXEC before any CONTRACT-BEGIN is progress too: the guard names the first probe of the plan after 240 s of silence
+. "$SRC/build-freebsd/probe-launch.sh"
+mkdir -p "$T/gexec-bd"
+cat >"$T/gexec-bd/launch-dynamic" <<'EOT'
+#!/bin/sh
+echo "[launch] GUEST-EXEC pid=1 t=0s"
+exec sleep 3600
+EOT
+chmod 755 "$T/gexec-bd/launch-dynamic"
+gexec_log="$T/gexec-bd/gexec-only-probe.log"
+_pl_gexec_at=0
+gexec_rc=0
+FAKE_DIR=$T PROBE_STAGING_LIMIT=60 probe_launch "$gexec_log" 30 'GUEST-EXEC' "$T/gexec-bd/launch-dynamic" || gexec_rc=$?
+probe_owned_kill
+[ "$gexec_rc" = 0 ] && [ "$_pl_gexec_at" -gt 0 ]; ck gexec-only-seen-at $?
+gexec_stall=$(_pl_contract_stall "$gexec_log" 'gexec-only-probe 30' $((_pl_gexec_at - 300)))
+[ "$gexec_stall" = 'gexec-only-probe:no-contract-end(240s)' ]; ck gexec-only-stall $?
 
 for bad in '# only a comment' '' 'ok-probe' 'ok-probe ten' 'ok-probe 0' 'ok-probe 10 nonsense' '../ok 10' 'ok-probe 10
 ok-probe 10' 'ok-probe 10 full nonsense' 'ok-probe 10 full' 'ok-probe 10 WHAT=1 full' 'ok-probe 10 PROBE_SERVER_KILL=5

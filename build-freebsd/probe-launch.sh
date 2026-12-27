@@ -33,6 +33,8 @@ probe_launch() {
 	"$@" >> "$_pl_log" 2>&1 &
 	_pl_pid=$!
 	_pl_from=0
+	_pl_stall=
+	_pl_gexec_at=0
 	_pl_now=$(date +%s)
 	if [ "$_pl_guest" -eq 1 ]; then
 		_pl_gexec=0
@@ -52,12 +54,17 @@ probe_launch() {
 			if [ "$_pl_size" -gt "$_pl_gfrom" ]; then
 				tail -c "+$((_pl_gfrom + 1))" "$_pl_log" 2>/dev/null | grep -qa 'GUEST-EXEC' && {
 					_pl_gexec=1
+					_pl_gexec_at=$_pl_now
 					_pl_until=$((_pl_now + _pl_wait))
 				}
 				_pl_gfrom=$((_pl_size > 4096 ? _pl_size - 4096 : 0))
 			fi
 		fi
 		_pl_seen "$_pl_pat" "$_pl_log" && return 0
+		if [ "$_pl_gexec" -eq 1 ] && [ -n "${PROBE_CONTRACT_LIMITS:-}" ]; then
+			_pl_stall=$(_pl_contract_stall "$_pl_log" "$PROBE_CONTRACT_LIMITS" "$_pl_gexec_at")
+			[ -z "$_pl_stall" ] || return 4
+		fi
 		case "$_pl_state" in ""|Z*) return 1;; esac
 		if [ "$_pl_now" -ge "$_pl_until" ]; then
 			if [ "$_pl_gexec" -eq 0 ]; then
@@ -72,6 +79,37 @@ probe_launch() {
 	_pl_seen "$_pl_pat" "$_pl_log" && return 0
 	return 2
 }
+# START_PL_CONTRACT_STALL
+# Contract: _pl_contract_stall LOG PLAN GEXEC_AT prints "<probe>:no-contract-end(240s)" when the contracts log has
+# shown no progress for 240 s (the longest probe limit of 180 s plus 60 s): a CONTRACT-END line, the start of an open
+# CONTRACT-BEGIN, or the GUEST-EXEC line before the first end. Nothing otherwise.
+_pl_contract_stall() {
+	_ps_plan=$(printf '%s\n' "${2:-}" | awk 'NF { printf "%s|", $1 }')
+	LC_ALL=C awk -v now="$(date +%s)" -v gexec="${3:-0}" -v plan="$_ps_plan" '
+		$1 == "CONTRACT-BEGIN" { name = $2; from = $3; closed = 0; next }
+		$1 == "CONTRACT-END" {
+			if ($2 == name) closed = 1
+			ended[$2] = 1; lastname = $2
+			if ($4 + 0 > prog) prog = $4 + 0
+			next
+		}
+		END {
+			open = (name != "" && !closed) ? name : ""
+			if (open != "" && from + 0 > prog) prog = from + 0
+			if (prog == 0 && gexec + 0 > 0) prog = gexec + 0
+			if (prog == 0 || now - prog <= 240) exit 0
+			if (open != "") { printf "%s:no-contract-end(240s)\n", open; exit 0 }
+			n = split(plan, p, "|")
+			nextname = ""
+			for (i = 1; i <= n; i++) {
+				if (p[i] != "" && !(p[i] in ended)) { nextname = p[i]; break }
+			}
+			if (nextname == "") nextname = lastname
+			if (nextname == "") nextname = "contracts"
+			printf "%s:no-contract-end(240s)\n", nextname
+		}' "$1"
+}
+# END_PL_CONTRACT_STALL
 # probe_outer_limit WAIT - seconds for the outer `timeout -k 5` wrapping launch-dynamic: staging the guest root can
 # take up to PROBE_STAGING_LIMIT, then the probe gets WAIT from GUEST-EXEC, plus a 30 s grace. One formula for every
 # caller, so a slow staging is not killed by a start-based outer timeout.
