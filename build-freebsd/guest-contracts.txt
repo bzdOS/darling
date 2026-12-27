@@ -188,5 +188,6 @@ forward-invocation-probe 60
 layer-corner-probe 60
 cg-gradients-probe 60
 arc-to-point-probe 60
+forwarding-root-class-probe 60
 corelocation-answer-probe 60
 opengl-property-copy-probe 60
