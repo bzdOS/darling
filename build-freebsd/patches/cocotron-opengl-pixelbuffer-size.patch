@@ -1,0 +1,41 @@
+diff --git a/AppKit/NSOpenGL/NSOpenGLPixelBuffer.m b/AppKit/NSOpenGL/NSOpenGLPixelBuffer.m
+--- a/AppKit/NSOpenGL/NSOpenGLPixelBuffer.m
++++ b/AppKit/NSOpenGL/NSOpenGLPixelBuffer.m
+@@ -28,7 +28,8 @@
+                             pixelsWide: (GLsizei) pixelsWide
+                             pixelsHigh: (GLsizei) pixelsHigh
+ {
+-    NSUnimplementedMethod();
++    _pixelsWide = pixelsWide;
++    _pixelsHigh = pixelsHigh;
+     return self;
+ }
+ 
+@@ -48,13 +49,11 @@
+ }
+ 
+ - (GLsizei) pixelsWide {
+-    NSUnimplementedMethod();
+-    return 0;
++    return _pixelsWide;
+ }
+ 
+ - (GLsizei) pixelsHigh {
+-    NSUnimplementedMethod();
+-    return 0;
++    return _pixelsHigh;
+ }
+ 
+ @end
+diff --git a/AppKit/include/AppKit/NSOpenGLPixelBuffer.h b/AppKit/include/AppKit/NSOpenGLPixelBuffer.h
+--- a/AppKit/include/AppKit/NSOpenGLPixelBuffer.h
++++ b/AppKit/include/AppKit/NSOpenGLPixelBuffer.h
+@@ -21,6 +21,8 @@
+ #import <OpenGL/gl.h>
+ 
+ @interface NSOpenGLPixelBuffer : NSObject {
++    GLsizei _pixelsWide;
++    GLsizei _pixelsHigh;
+ }
+ 
+ - (instancetype) initWithTextureTarget: (GLenum) textureTarget

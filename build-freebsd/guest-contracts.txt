@@ -189,3 +189,4 @@ layer-corner-probe 60
 cg-gradients-probe 60
 arc-to-point-probe 60
 corelocation-answer-probe 60
+opengl-property-copy-probe 60
