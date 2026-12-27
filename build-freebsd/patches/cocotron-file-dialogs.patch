@@ -1,0 +1,114 @@
+diff --git a/AppKit/NSSavePanel.subproj/NSSavePanel.m b/AppKit/NSSavePanel.subproj/NSSavePanel.m
+--- a/AppKit/NSSavePanel.subproj/NSSavePanel.m
++++ b/AppKit/NSSavePanel.subproj/NSSavePanel.m
+@@ -26,6 +26,8 @@
+ #import <AppKit/NSSavePanel.h>
+ #import <AppKit/NSView.h>
+ 
++extern id objc_msgSend(id, SEL, ...);
++
+ @implementation NSSavePanel
+ 
+ @dynamic showsHiddenFiles;
+@@ -511,11 +513,87 @@
+     _treatsFilePackagesAsDirectories = flag;
+ }
+ 
++/* START_ACCESSORY_VIEW */
++/* Contract: the accessory view sits between the file list and the bottom Save/Cancel buttons. Setting it
++ * grows the panel by the view's height and raises the list; replacing it with another view or with nil first
++ * restores the old window content height and list frame. The custom panel path
++ * (implementsCustomPanelForClass: in +savePanel) has no nib list or buttons and is left untouched. */
++- (void) _restoreAccessoryLayout {
++    if (!_accessoryLaidOut)
++        return;
++
++    NSView *content = [self contentView];
++    NSView *list = [_outlineView enclosingScrollView];
++
++    if (content != nil) {
++        NSRect contentBounds = [content bounds];
++        NSSize size = contentBounds.size;
++        size.height = _accessorySavedContentHeight;
++        [self setContentSize: size];
++    }
++    if (list != nil)
++        [list setFrame: _accessorySavedListFrame];
++
++    _accessoryLaidOut = NO;
++}
++
++- (void) _placeAccessoryView {
++    if (_accessoryView == nil)
++        return;
++
++    NSView *list = [_outlineView enclosingScrollView];
++    NSView *content = [self contentView];
++    if (list == nil || content == nil)
++        return;
++
++    CGFloat h = NSHeight([_accessoryView frame]);
++    if (h < 1.0 && [_accessoryView respondsToSelector: @selector(fittingSize)]) {
++        NSSize (*fittingSize_msg)(id, SEL) = (NSSize (*)(id, SEL)) objc_msgSend;
++        h = fittingSize_msg(_accessoryView, @selector(fittingSize)).height;
++    }
++    if (h < 1.0)
++        return;
++
++    if (!_accessoryLaidOut) {
++        _accessorySavedContentHeight = NSHeight([content bounds]);
++        _accessorySavedListFrame = [list frame];
++        _accessoryLaidOut = YES;
++    }
++
++    NSRect contentBounds = [content bounds];
++    NSSize contentSize = contentBounds.size;
++    contentSize.height += h;
++    [self setContentSize: contentSize];
++
++    /* the list grew with the window: raise it by h and give it back its original height, opening y=55..55+h */
++    NSRect listFrame = _accessorySavedListFrame;
++    listFrame.origin.y += h;
++    [list setFrame: listFrame];
++
++    NSRect accessoryFrame;
++    accessoryFrame.origin.x = _accessorySavedListFrame.origin.x;
++    accessoryFrame.origin.y = _accessorySavedListFrame.origin.y;
++    accessoryFrame.size.width = _accessorySavedListFrame.size.width;
++    accessoryFrame.size.height = h;
++    [_accessoryView setFrame: accessoryFrame];
++    [_accessoryView setAutoresizingMask: NSViewWidthSizable | NSViewMaxYMargin];
++
++    if ([_accessoryView superview] != content)
++        [content addSubview: _accessoryView];
++}
++
+ - (void) setAccessoryView: (NSView *) view {
+-    view = [view retain];
++    if (view == _accessoryView)
++        return;
++
++    [self _restoreAccessoryLayout];
++    [_accessoryView removeFromSuperview];
++    [view retain];
+     [_accessoryView release];
+     _accessoryView = view;
++    [self _placeAccessoryView];
+ }
++/* END_ACCESSORY_VIEW */
+ 
+ - (void) setAllowedFileTypes: (NSArray *) value {
+     [_allowedFileTypes release];
+diff --git a/AppKit/include/AppKit/NSSavePanel.h b/AppKit/include/AppKit/NSSavePanel.h
+--- a/AppKit/include/AppKit/NSSavePanel.h
++++ b/AppKit/include/AppKit/NSSavePanel.h
+@@ -43,6 +43,9 @@
+ 
+     BOOL _treatsFilePackagesAsDirectories;
+     NSView *_accessoryView;
++    BOOL _accessoryLaidOut;
++    CGFloat _accessorySavedContentHeight;
++    NSRect _accessorySavedListFrame;
+ 
+     IBOutlet NSOutlineView *_outlineView;
+ 

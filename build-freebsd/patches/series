@@ -1364,3 +1364,4 @@ cocotron cocotron-opengl-pixelbuffer-size.patch
 corefoundation corefoundation-forwarding-root-class.patch
 cocotron cocotron-layout-pass.patch
 cocotron cocotron-print-core.patch
+cocotron cocotron-file-dialogs.patch
