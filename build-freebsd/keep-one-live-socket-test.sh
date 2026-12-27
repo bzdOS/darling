@@ -30,11 +30,14 @@ S_STALE="$KEEPONE_SOCKETS/darling-mldr-$DEAD1-5"
 python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).bind(sys.argv[1])' "$S_EPERM" || bad "bind EPERM socket"
 python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).bind(sys.argv[1])' "$S_STALE" || bad "bind stale socket"
 # a socket named after a dead pid but held by a live process of this user
-python3 -c 'import socket,sys,time
+python3 -c 'import os,socket,sys,time
+test = os.getppid()
 s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
 s.bind(sys.argv[1])
-open(sys.argv[2], "w").write(str(__import__("os").getpid()))
-time.sleep(30)' "$S_HELD" "$T/holder.pid" >"$T/holder.log" 2>&1 &
+open(sys.argv[2], "w").write(str(os.getpid()))
+# holds the socket as long as the test runs, however slow the node is
+while os.getppid() == test:
+    time.sleep(0.2)' "$S_HELD" "$T/holder.pid" >"$T/holder.log" 2>&1 &
 _n=0; while [ ! -s "$T/holder.pid" ] && [ $_n -lt 50 ]; do sleep 0.1; _n=$((_n+1)); done
 [ -s "$T/holder.pid" ] || bad "holder did not bind $S_HELD"
 HOLD=$(cat "$T/holder.pid")

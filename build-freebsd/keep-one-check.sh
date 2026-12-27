@@ -86,14 +86,24 @@ stale_sock() { # $1 = path
 	ps -p "$_pid" >/dev/null 2>&1 && return 1
 	[ -n "$(find "$1" -mmin +5 2>/dev/null)" ] || return 1
 	# holders of a bound unix socket appear in procstat -f -a (root needs sudo -n), never in fstat on its path
-	if [ "$(id -u)" = 0 ]; then
-		_h=$(procstat -f -a 2>/dev/null) || return 1
-	else
-		_h=$(sudo -n procstat -f -a 2>/dev/null) || return 1
-	fi
-	! printf '%s\n' "$_h" | awk -v s="$1" 'NR>1 && $NF == s { found = 1 } END { exit !found }'
+	holders_load || return 1
+	! printf '%s\n' "$HOLDERS" | awk -v s="$1" 'NR>1 && $NF == s { found = 1 } END { exit !found }'
 }
 # END_STALE_SOCK
+# START_HOLDERS_LOAD
+# contract: puts the table of open files of the node into HOLDERS once per run; call it in the current shell, a $( )
+# around it would lose the table and read it again for every socket
+HOLDERS=""
+holders_load() {
+	[ -n "$HOLDERS" ] && return 0
+	if [ "$(id -u)" = 0 ]; then
+		HOLDERS=$(procstat -f -a 2>/dev/null) || return 1
+	else
+		HOLDERS=$(sudo -n procstat -f -a 2>/dev/null) || return 1
+	fi
+	[ -n "$HOLDERS" ]
+}
+# END_HOLDERS_LOAD
 if [ $CLEAN = 1 ]; then
 	rm_n=0; live=0
 	for _f in "$SOCKETS"/darling-mldr-[0-9]*-[0-9]*; do
