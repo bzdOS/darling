@@ -3,8 +3,10 @@
  * The fake sndiod server (build-freebsd/audio-out-fake-sndiod.c) listens at /tmp/sndio-0/sock0, the socket host
  * libsndio reaches with euid 0 inside darlingserver, and also writes one "SINK <n> ..." summary per connection
  * to a per-connection file next to its log, read by this guest through /Volumes/SystemRoot (or the path named in
- * AUDIO_OUT_SINK_LOG). Server and probe agree on the order of connections: 1 refuse, 2 same rate stereo 16-bit,
- * 3 other rate mono 16-bit, 4 mid-stream disconnect, rest normal.
+ * AUDIO_OUT_SINK_LOG). Every line carries " token=<AUDIO_OUT_SINK_TOKEN>"; a summary without this run's token is
+ * ignored, because a shared log left by another run must never answer for this one. Server and probe agree on the
+ * order of connections: 1 refuse, 2 same rate stereo 16-bit, 3 other rate mono 16-bit, 4 mid-stream disconnect,
+ * rest normal.
  *
  * PROBE-ENV: AUDIODEVICE=snd/0
  * PROBE-LINK: System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation
@@ -225,14 +227,26 @@ struct sink_line {
 
 /* START_AUDIO_OUT_SINK_READ
  * Contract: read one connection's summary (its "frames=" or "reject" line, never the "hello" line) from the
- * connection's own log file next to AUDIO_OUT_SINK_LOG (or SINK_LOG), falling back to that shared log. Polls at
- * 100 ms: a 5 ms loop floods the host server and the summary line stays invisible to the guest. */
-static int sink_parse_line(const char *line, unsigned conn, struct sink_line *out)
+ * connection's own log file next to AUDIO_OUT_SINK_LOG (or SINK_LOG), falling back to that shared log. Only a
+ * line tagged with this run's AUDIO_OUT_SINK_TOKEN counts: an untagged or differently tagged line may come from
+ * another run (a stale shared log) and is ignored; no token, no summary. Polls at 100 ms: a 5 ms loop floods the
+ * host server and the summary line stays invisible to the guest. */
+static int sink_parse_line(const char *line, unsigned conn, const char *token, struct sink_line *out)
 {
     unsigned n = 0;
     if (sscanf(line, "SINK %u ", &n) != 1 || n != conn)
         return 0;
     if (!strstr(line, "frames=") && !strstr(line, "reject"))
+        return 0;
+    if (!token || !*token)
+        return 0;
+    char tag[96];
+    snprintf(tag, sizeof(tag), " token=%s", token);
+    const char *at = strstr(line, tag);
+    if (!at)
+        return 0;
+    char after = at[strlen(tag)];
+    if (after && after != '\n' && after != '\r' && after != ' ')
         return 0;
     if (strstr(line, "reject"))
         out->reject = 1;
@@ -249,6 +263,7 @@ static int read_sink(unsigned conn, struct sink_line *out)
     const char *base = getenv("AUDIO_OUT_SINK_LOG");
     if (!base || !*base)
         base = SINK_LOG;
+    const char *token = getenv("AUDIO_OUT_SINK_TOKEN");
     char one[256], shared[512];
     snprintf(one, sizeof(one), "%s.%u", base, conn);
     snprintf(shared, sizeof(shared), "%s", base);
@@ -261,7 +276,7 @@ static int read_sink(unsigned conn, struct sink_line *out)
             char line[512];
             int got = 0;
             while (fgets(line, sizeof(line), fp)) {
-                if (sink_parse_line(line, conn, out)) {
+                if (sink_parse_line(line, conn, token, out)) {
                     got = 1;
                     break;
                 }
@@ -374,8 +389,8 @@ static void test_stop_contract(void)
 int main(void)
 {
     test_open_refused();
-    test_sine_to_sink(2, "sine-440-to-sink", 12000);
-    test_sine_to_sink(3, "other-receiver-format", 11000);
+    test_sine_to_sink(2, "sine-440-to-sink", 20000);
+    test_sine_to_sink(3, "other-receiver-format", 18000);
     test_sink_eof();
     test_stop_contract();
     if (failures) {
