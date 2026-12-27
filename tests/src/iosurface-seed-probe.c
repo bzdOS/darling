@@ -57,6 +57,7 @@ static void (**format_key)(void);
 static void (**alloc_key)(void);
 static void *io_lib;
 static int32_t (*surface_get_use_count)(void *);
+static void (*attach_image_surface)(id, void *);
 
 static void *lookup(const char *name)
 {
@@ -256,6 +257,7 @@ static id copied_surface_image(id surface)
 	image = (id)cg_bitmap_image(ctx);
 	if (image == NULL)
 		die("CGBitmapContextCreateImage");
+	attach_image_surface(image, surface);
 	cg_context_release(ctx);
 	cg_color_space_release(space);
 	SEND(void)(layer, S("release"));
@@ -310,6 +312,7 @@ int main(void)
 	format_key = need(io, "kIOSurfacePixelFormat");
 	alloc_key = need(io, "kIOSurfaceAllocSize");
 	surface_get_use_count = need(io, "IOSurfaceGetUseCount");
+	attach_image_surface = need(quartz, "_CALayerAttachIOSurfaceToImage");
 
 	pool_push();
 
@@ -360,6 +363,7 @@ int main(void)
 	was_red = colour_of(pixel(32, 32)) == RED;
 	int pinned = surface_get_use_count(surface) > 0;
 	fill_surface(surface, 0x00, 0xff, 0x00, 0);
+	SEND(void)(SEND(id)(content, S("superview")), S("_presentPendingLayers"));
 	pump(0.3);
 	res("o2image-seed", surface_copy_for_base != NULL && was_red && pinned &&
 			colour_of(pixel(32, 32)) == GREEN,
@@ -384,7 +388,7 @@ int main(void)
 	pump(0.3);
 	was_red = colour_of(pixel(32, 32)) == RED;
 	fill_surface(sub_surface, 0x00, 0xff, 0x00, 0);
-	SEND(void)(content, S("_presentPendingLayers"));
+	SEND(void)(SEND(id)(content, S("superview")), S("_presentPendingLayers"));
 	res("sublayer-tree", was_red && colour_of(pixel(32, 32)) == GREEN,
 			"window pixels follow an in-place write on a nested sublayer");
 
@@ -409,7 +413,7 @@ int main(void)
 			after_seed == seed_before && seed_after == seed_before &&
 			*checks > checks_before;
 
-	SEND(void)(content, S("_presentPendingLayers"));
+	SEND(void)(SEND(id)(content, S("superview")), S("_presentPendingLayers"));
 	res("readonly-unlock-seed", was_red && seed_kept &&
 			colour_of(pixel(32, 32)) == GREEN,
 			"read-only unlock kept the seed and the window shows the new bytes");
@@ -420,18 +424,29 @@ int main(void)
 	fill_surface(surface, 0x00, 0x00, 0xff, 0);
 	pump(0.3);
 	void *mismatch_space = cg_color_space_device_rgb();
-	void *mismatch_ctx = cg_bitmap_context_create(surface_base(surface), SIDE * 2,
+	unsigned char *mismatch_buf = calloc(1, STRIDE * 2 * SIDE * 2);
+	for (size_t mi = 0; mi < (size_t)STRIDE * 2 * SIDE * 2; mi += 4) {
+		mismatch_buf[mi + 0] = 0x00;
+		mismatch_buf[mi + 1] = 0xff;
+		mismatch_buf[mi + 2] = 0x00;
+		mismatch_buf[mi + 3] = 0xff;
+	}
+	void *mismatch_ctx = cg_bitmap_context_create(mismatch_buf, SIDE * 2,
 			SIDE * 2, 8, STRIDE * 2, mismatch_space, BITMAP_INFO);
 	id mismatch_image = mismatch_ctx != NULL ? (id)cg_bitmap_image(mismatch_ctx) : (id)0;
 
 	if (mismatch_image == (id)0)
 		die("CGBitmapContextCreate mismatched geometry");
+	if (mismatch_image != (id)0)
+		attach_image_surface(mismatch_image, surface);
 	SEND(void, id)(parent_layer, S("setContents:"), mismatch_image);
-	SEND(void)(content, S("_presentPendingLayers"));
+	SEND(void)(SEND(id)(content, S("superview")), S("_presentPendingLayers"));
+	pump(0.3);
 	int mismatch_refused = colour_of(pixel(32, 32)) == RED;
 
 	SEND(void, id)(parent_layer, S("setContents:"), (id)0);
 	cg_context_release(mismatch_ctx);
+	free(mismatch_buf);
 	cg_color_space_release(mismatch_space);
 	res("o2image-geometry-mismatch", mismatch_refused,
 			"an O2Image of wrong geometry is refused instead of reading past the surface");

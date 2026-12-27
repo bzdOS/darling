@@ -172,6 +172,10 @@ IOSurface *ios_surface_copy_for_pixels(const void *bytes)
 
 		if (candidate != nil) {
 			ImplData *impl = (ImplData *) candidate->_impl;
+			if (impl == NULL) {
+				[candidate release];
+				continue;
+			}
 			const ios_plane *plane = ios_plane_at(impl, 0);
 
 			if (plane != NULL && ios_pixels(impl, plane) == bytes)

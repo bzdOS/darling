@@ -1,0 +1,49 @@
+diff --git a/QuartzCore/CALayer.m b/QuartzCore/CALayer.m
+--- a/QuartzCore/CALayer.m
++++ b/QuartzCore/CALayer.m
+@@ -295,16 +295,16 @@
+     Ivar ivar = o2ImageProviderIvar();
+     Ivar bytesIvar = o2DataProviderBytesIvar();
+     id provider;
+-    IOSurfaceRef surface;
++    O2ImageSurfaceAttachment *attachment;
+ 
+     if (ivar == NULL || image == NULL)
+         return NULL;
+     provider = object_getIvar((id) image, ivar);
+     if (provider == nil)
+         return NULL;
+-    surface = (IOSurfaceRef) objc_getAssociatedObject(provider, &kO2ImageSurfaceKey);
+-    if (surface != NULL)
+-        return (IOSurfaceRef) CFRetain(surface);
++    attachment = objc_getAssociatedObject(provider, &kO2ImageSurfaceKey);
++    if (attachment != NULL)
++        return (IOSurfaceRef) CFRetain(attachment->surface);
+     if (bytesIvar == NULL)
+         return NULL;
+     return IOSurfaceCopyForBaseAddress(object_getIvar(provider, bytesIvar));
+@@ -365,8 +365,7 @@
+         return NULL;
+     }
+     data = CFDataCreate(NULL, base, rowBytes * height);
+-    after = IOSurfaceGetSeed(surface);
+-    IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, NULL);
++    IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, &after);
+     if (data == NULL || after != seed) {
+         if (data != NULL)
+             CFRelease(data);
+diff --git a/AppKit/NSView.m b/AppKit/NSView.m
+--- a/AppKit/NSView.m
++++ b/AppKit/NSView.m
+@@ -2576,7 +2576,10 @@
+     NSViewComposite *composite = windowCompositeOf(self);
+ 
+     if (composite == NULL || !composite->valid) {
+-        [self setNeedsDisplay: YES];
++        if (!NSIsEmptyRect(iosurfaceLayerTreeRectOf(self)))
++            [self displayRectIgnoringOpacity: [self visibleRect]];
++        else
++            [self setNeedsDisplay: YES];
+         return;
+     }
+ 

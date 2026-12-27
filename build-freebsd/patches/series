@@ -1348,3 +1348,4 @@ cocotron cocotron-outline-observer.patch
 # open prints a named marker, so the contracts gate fails fast instead of waiting for a runner whose reply was dropped.
 # Checked by guest-contracts-test.sh.
 darlingserver darlingserver-reply-socket-unlinked.patch
+cocotron cocotron-iosurface-seed-pixels.patch
