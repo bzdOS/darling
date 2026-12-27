@@ -64,5 +64,6 @@ test-submodule-sync.py gate 120
 throw-trace-selftest.sh script stage-gate.sh
 tool-rc-check.py gate 60
 tree-owner-test.sh script stage-gate.sh
+tree-roots-check.sh gate 60
 vulkan-bridge-test.sh gate 120
 wait-pid-test.sh gate 120
