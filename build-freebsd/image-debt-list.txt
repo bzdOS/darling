@@ -117,7 +117,6 @@ usr/lib/system/libunwind.dylib cmake
 System/Library/Frameworks/AVFAudio.framework/Versions/A/AVFAudio orphan
 System/Library/Frameworks/Accessibility.framework/Versions/A/Accessibility orphan
 System/Library/Frameworks/CoreHaptics.framework/Versions/A/CoreHaptics orphan
-System/Library/Frameworks/CoreLocation.framework/Versions/A/CoreLocation orphan
 System/Library/Frameworks/CoreML.framework/Versions/A/CoreML orphan
 System/Library/Frameworks/CryptoTokenKit.framework/Versions/A/CryptoTokenKit orphan
 System/Library/Frameworks/LocalAuthenticationEmbeddedUI.framework/Versions/A/LocalAuthenticationEmbeddedUI orphan

@@ -18,17 +18,122 @@
 */
 
 #import <CoreLocation/CLLocationManager.h>
+#import <Foundation/Foundation.h>
+#import <dispatch/dispatch.h>
 
-@implementation CLLocationManager
+NSString * const kCLErrorDomain = @"kCLErrorDomain";
+const CLLocationAccuracy kCLLocationAccuracyBestForNavigation = -2.0;
+const CLLocationAccuracy kCLLocationAccuracyBest = -1.0;
+const CLLocationAccuracy kCLLocationAccuracyNearestTenMeters = 10.0;
+const CLLocationAccuracy kCLLocationAccuracyHundredMeters = 100.0;
+const CLLocationAccuracy kCLLocationAccuracyKilometer = 1000.0;
+const CLLocationAccuracy kCLLocationAccuracyThreeKilometers = 3000.0;
 
-- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
-{
-    return [NSMethodSignature signatureWithObjCTypes: "v@:"];
+@implementation CLLocationManager {
+	id _delegate;
+	CLLocationAccuracy _desiredAccuracy;
+	CLLocationDistance _distanceFilter;
 }
 
-- (void)forwardInvocation:(NSInvocation *)anInvocation
++ (BOOL)locationServicesEnabled
 {
-    NSLog(@"Stub called: %@ in %@", NSStringFromSelector([anInvocation selector]), [self class]);
+	return NO;
+}
+
++ (CLAuthorizationStatus)authorizationStatus
+{
+	return kCLAuthorizationStatusDenied;
+}
+
+- (instancetype)init
+{
+	self = [super init];
+	if (self) {
+		_desiredAccuracy = 0;
+		_distanceFilter = 0;
+	}
+	return self;
+}
+
+- (id<CLLocationManagerDelegate>)delegate
+{
+	return _delegate;
+}
+
+- (void)setDelegate:(id<CLLocationManagerDelegate>)delegate
+{
+	_delegate = delegate;
+	[self _notifyAuthorizationChanged];
+}
+
+- (CLAuthorizationStatus)authorizationStatus
+{
+	return kCLAuthorizationStatusDenied;
+}
+
+- (CLLocationAccuracy)desiredAccuracy { return _desiredAccuracy; }
+- (void)setDesiredAccuracy:(CLLocationAccuracy)v { _desiredAccuracy = v; }
+- (CLLocationDistance)distanceFilter { return _distanceFilter; }
+- (void)setDistanceFilter:(CLLocationDistance)v { _distanceFilter = v; }
+
+- (void)_notifyAuthorizationChanged
+{
+	id<CLLocationManagerDelegate> delegate = _delegate;
+	if (!delegate) {
+		return;
+	}
+	dispatch_async(dispatch_get_main_queue(), ^{
+		if (_delegate != delegate) {
+			return;
+		}
+		if ([delegate respondsToSelector:@selector(locationManagerDidChangeAuthorization:)]) {
+			[delegate locationManagerDidChangeAuthorization:self];
+		} else if ([delegate respondsToSelector:@selector(locationManager:didChangeAuthorizationStatus:)]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+			[delegate locationManager:self didChangeAuthorizationStatus:kCLAuthorizationStatusDenied];
+#pragma clang diagnostic pop
+		}
+	});
+}
+
+- (void)requestWhenInUseAuthorization
+{
+	[self _notifyAuthorizationChanged];
+}
+
+- (void)requestAlwaysAuthorization
+{
+	[self _notifyAuthorizationChanged];
+}
+
+- (void)requestLocation
+{
+	[self _failDenied];
+}
+
+- (void)startUpdatingLocation
+{
+	[self _failDenied];
+}
+
+- (void)stopUpdatingLocation
+{
+}
+
+- (void)_failDenied
+{
+	id<CLLocationManagerDelegate> delegate = _delegate;
+	if (!delegate || ![delegate respondsToSelector:@selector(locationManager:didFailWithError:)]) {
+		return;
+	}
+	NSError *error = [NSError errorWithDomain:kCLErrorDomain code:kCLErrorDenied userInfo:nil];
+	dispatch_async(dispatch_get_main_queue(), ^{
+		if (_delegate != delegate) {
+			return;
+		}
+		[delegate locationManager:self didFailWithError:error];
+	});
 }
 
 @end

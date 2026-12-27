@@ -2,23 +2,55 @@
  This file is part of Darling.
 
  Copyright (C) 2019 Lubos Dolezel
-
- Darling is free software: you can redistribute it and/or modify
- it under the terms of the GNU General Public License as published by
- the Free Software Foundation, either version 3 of the License, or
- (at your option) any later version.
-
- Darling is distributed in the hope that it will be useful,
- but WITHOUT ANY WARRANTY; without even the implied warranty of
- MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- GNU General Public License for more details.
-
- You should have received a copy of the GNU General Public License
- along with Darling.  If not, see <http://www.gnu.org/licenses/>.
 */
+#ifndef _CLLocationManager_H_
+#define _CLLocationManager_H_
+#import <Foundation/Foundation.h>
+#import <CoreLocation/CLLocation.h>
 
-#include <Foundation/Foundation.h>
+typedef int CLAuthorizationStatus;
+typedef double CLLocationAccuracy;
+typedef double CLLocationDistance;
+enum {
+	kCLAuthorizationStatusNotDetermined = 0,
+	kCLAuthorizationStatusRestricted = 1,
+	kCLAuthorizationStatusDenied = 2,
+	kCLAuthorizationStatusAuthorizedAlways = 3,
+	kCLAuthorizationStatusAuthorizedWhenInUse = 4,
+};
+enum {
+	kCLErrorLocationUnknown = 0,
+	kCLErrorDenied = 1,
+};
+
+@class CLLocationManager;
+@protocol CLLocationManagerDelegate <NSObject>
+@optional
+- (void)locationManagerDidChangeAuthorization:(CLLocationManager *)manager;
+- (void)locationManager:(CLLocationManager *)manager didChangeAuthorizationStatus:(CLAuthorizationStatus)status;
+- (void)locationManager:(CLLocationManager *)manager didFailWithError:(NSError *)error;
+- (void)locationManager:(CLLocationManager *)manager didUpdateLocations:(NSArray *)locations;
+@end
 
 @interface CLLocationManager : NSObject
-
++ (BOOL)locationServicesEnabled;
++ (CLAuthorizationStatus)authorizationStatus;
+@property(assign, nonatomic) id<CLLocationManagerDelegate> delegate;
+@property(assign, nonatomic) CLLocationAccuracy desiredAccuracy;
+@property(assign, nonatomic) CLLocationDistance distanceFilter;
+@property(nonatomic, readonly) CLAuthorizationStatus authorizationStatus;
+- (void)requestWhenInUseAuthorization;
+- (void)requestAlwaysAuthorization;
+- (void)requestLocation;
+- (void)startUpdatingLocation;
+- (void)stopUpdatingLocation;
 @end
+
+extern NSString * const kCLErrorDomain;
+extern const CLLocationAccuracy kCLLocationAccuracyBestForNavigation;
+extern const CLLocationAccuracy kCLLocationAccuracyBest;
+extern const CLLocationAccuracy kCLLocationAccuracyNearestTenMeters;
+extern const CLLocationAccuracy kCLLocationAccuracyHundredMeters;
+extern const CLLocationAccuracy kCLLocationAccuracyKilometer;
+extern const CLLocationAccuracy kCLLocationAccuracyThreeKilometers;
+#endif
