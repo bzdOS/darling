@@ -26,6 +26,7 @@ host-facts-probe 60
 capture-authorization-probe 60
 capture-wifi-classes-probe 60
 absent-services-probe 60
+pm-assertion-probe 60
 fileport-makefd-probe 60 DYLD_INSERT_LIBRARIES=/usr/lib/darling-bootstrap.dylib
 guarded-descriptor-probe 180
 signal-self-only-probe 180
