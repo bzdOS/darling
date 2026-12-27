@@ -7,8 +7,10 @@
 #   tried first and changed the run: every run died in the SIGILL trap instead). A second SIGSEGV with self=0 is a
 #   thr_kill/raise from the process itself, i.e. a re-raise after a handler ran.
 # PID: the mldr process ("GUEST-EXEC pid=" in the launcher log). LOG: the run log; its "[dyld-trace] [i] mh=0x... name"
-#   lines map addresses to images. The probe stops when PID exits.
-# Env: DEPTH (frames, 24), DARLING_OVERLAY unused. Needs root (dtrace). Raw dtrace output kept in SEGV_CATCH_OUT if set.
+#   lines map addresses to images. The probe stops when PID exits, and also when PID was gone before
+#   dtrace attached: proc:::exit never fires for such a process, pwait returns at once.
+# Env: DEPTH (frames, 24), DARLING_OVERLAY unused. Needs root (dtrace). Raw dtrace output kept in SEGV_CATCH_OUT if set;
+#   its line SEGVD-ATTACHED says that the probes are on.
 # Output: "SEGV-STOP n tid=.. sig=.. self=.. rip=.. rsp=.. addr=.." + "  #i module+0xoff" lines, then
 #   "SEGV-VERDICT caught=<0|1> stops=<n> tid=.. sig=.. rip=<module+off|native:0x..> rsp=.. addr=.. frames=<n>: f0 < f1 < ..."
 #   (the verdict describes the FIRST stop with self=1: the original fault, not the re-raise).
@@ -19,7 +21,7 @@ D=$(cd "$(dirname "$0")" && pwd)
 T=$(mktemp -t gsc) || exit 2
 RAW=${SEGV_CATCH_OUT:-$T.raw}
 trap 'rm -f "$T" "$T.raw"' EXIT
-sudo -n dtrace -q -x bufsize=4m -s "$D/guest-segv-catch.d" "$PID" > "$RAW" 2>&1 </dev/null
+sudo -n dtrace -q -x bufsize=4m -s "$D/guest-segv-catch.d" -c "/bin/pwait $PID" "$PID" > "$RAW" 2>&1 </dev/null
 python3 -I - "$LOG" "$RAW" "${DEPTH:-24}" <<'PY'
 import sys, re
 log, raw, depth = sys.argv[1], sys.argv[2], int(sys.argv[3])

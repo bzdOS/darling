@@ -1,5 +1,9 @@
 /* guest-segv-catch.d: $1 = pid. See guest-segv-catch.sh. */
 #pragma D option quiet
+BEGIN
+{
+	printf("SEGVD-ATTACHED\n");
+}
 proc:::signal-send
 /(args[2] == 11 || args[2] == 10) && args[1]->p_pid == $1/
 {
