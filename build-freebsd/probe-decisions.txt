@@ -43,6 +43,7 @@ key-repeat-probe script window-draw-probe.sh
 tracking-area-probe script window-draw-probe.sh
 wayland-connection-lost-probe script window-draw-probe.sh
 wayland-event-wake-probe script window-draw-probe.sh
+appkit-misc-stubs-probe script window-draw-probe.sh
 appkit-window-notes-probe script window-draw-probe.sh
 composite-only-probe script window-draw-probe.sh
 field-editor-probe script window-draw-probe.sh

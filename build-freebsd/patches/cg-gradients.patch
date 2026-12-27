@@ -13,7 +13,7 @@ index 18cf9ca..8ffa0b7 100644
  
  CGContextRef CGContextRetain(CGContextRef context) {
      return O2ContextRetain(context);
-@@ -599,24 +602,158 @@ void CGContextSetShouldSubpixelPositionFonts(CGContextRef context,
+@@ -599,24 +602,140 @@ void CGContextSetShouldSubpixelPositionFonts(CGContextRef context,
                                              shouldSubpixelPositionFonts);
  }
  
@@ -121,55 +121,37 @@ index 18cf9ca..8ffa0b7 100644
 +/* END_CG_CONTEXT_DRAW_RADIAL_GRADIENT */
  
 +/* START_CG_CONTEXT_DRAW_TILED_IMAGE */
-+/* CONTRACT: clips to rect in user space and draws full-size copies of image
-+ *   whose top-left corners lie on rect.origin + (i*width, j*height); the
-+ *   intersection with the existing clip/mask determines the visible pixels. */
++/* CONTRACT: rect is one tile in user space. The image is scaled to its size, and
++ *   its copies fill the current clip in both directions, one of them on rect. */
  void CGContextDrawTiledImage(CGContextRef c, CGRect rect, CGImageRef image)
  {
 -    fprintf(stderr, "STUB %s\n", __PRETTY_FUNCTION__);
 +    if (c == NULL || image == NULL)
 +        return;
 +
-+    CGFloat tileWidth = (CGFloat) CGImageGetWidth(image);
-+    CGFloat tileHeight = (CGFloat) CGImageGetHeight(image);
++    CGRect clip = CGContextGetClipBoundingBox(c);
 +
-+    if (tileWidth <= 0.0 || tileHeight <= 0.0 ||
-+        rect.size.width <= 0.0 || rect.size.height <= 0.0)
++    rect = CGRectStandardize(rect);
++    if (rect.size.width <= 0.0 || rect.size.height <= 0.0 || CGRectIsEmpty(clip))
 +        return;
 +
-+    CGFloat minX = CGRectGetMinX(rect);
-+    CGFloat minY = CGRectGetMinY(rect);
-+    CGFloat maxX = CGRectGetMaxX(rect);
-+    CGFloat maxY = CGRectGetMaxY(rect);
-+
-+    CGContextSaveGState(c);
-+    CGContextClipToRect(c, rect);
-+
-+    if (tileWidth == 1.0 && tileHeight == 1.0) {
-+        /* a single pixel tiled is a solid fill; scaling it once avoids width*height draws */
-+        CGContextDrawImage(c, rect, image);
-+        CGContextRestoreGState(c);
-+
++    if (CGImageGetWidth(image) == 1 && CGImageGetHeight(image) == 1) {
++        /* every tile has the same color: one stretched pixel covers the clip */
++        CGContextDrawImage(c, clip, image);
 +        return;
 +    }
 +
-+    for (long j = 0; ; j++) {
-+        CGFloat y = minY + (CGFloat) j * tileHeight;
++    CGFloat width = rect.size.width, height = rect.size.height;
++    CGFloat firstX = rect.origin.x + floor((CGRectGetMinX(clip) - rect.origin.x) / width) * width;
++    CGFloat firstY = rect.origin.y + floor((CGRectGetMinY(clip) - rect.origin.y) / height) * height;
++    long columns = (long) ceil((CGRectGetMaxX(clip) - firstX) / width);
++    long rows = (long) ceil((CGRectGetMaxY(clip) - firstY) / height);
 +
-+        if (y >= maxY)
-+            break;
-+
-+        for (long i = 0; ; i++) {
-+            CGFloat x = minX + (CGFloat) i * tileWidth;
-+
-+            if (x >= maxX)
-+                break;
-+
-+            CGContextDrawImage(c, CGRectMake(x, y, tileWidth, tileHeight), image);
-+        }
++    for (long row = 0; row < rows; row++) {
++        for (long column = 0; column < columns; column++)
++            CGContextDrawImage(c, CGRectMake(firstX + column * width, firstY + row * height,
++                                             width, height), image);
 +    }
-+
-+    CGContextRestoreGState(c);
  }
 +/* END_CG_CONTEXT_DRAW_TILED_IMAGE */
  

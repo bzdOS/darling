@@ -194,6 +194,7 @@ static int setpath_reset(id path)
 
 	if (!browser)
 		return 0;
+	SEND(void)(browser, S("loadColumnZero"));
 	SEND(void, long, long)(browser, S("selectRow:inColumn:"), 0, 0);
 	SEND(void, long, long)(browser, S("selectRow:inColumn:"), 0, 1);
 	if (SEND(long)(browser, S("selectedColumn")) == 1 &&

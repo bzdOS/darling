@@ -2,14 +2,16 @@
  * and CGContextDrawTiledImage draw pixels instead of printing STUB. Gradients
  * carry three color stops built with CGGradientCreateWithColorComponents and
  * CGGradientCreateWithColors; options control extension before the start and
- * after the end location; clip masks limit gradient coverage; tiled images
- * repeat at the image's size from the destination rect origin and clip there.
+ * after the end location; clip masks limit gradient coverage. The rectangle of a
+ * tiled image is one tile: the image is scaled to it and repeated over the whole
+ * clip, whose box CGContextGetClipBoundingBox gives in user space.
  * Only libSystem is linked; CoreGraphics and CoreFoundation are resolved at
  * run time.
  * START_CG_GRADIENTS_PROBE
  * MODULE: tests/src/cg-gradients-probe.c
  * PURPOSE: verify the three CGContext drawing stubs against RGBA pixels of a
- *   bitmap context, including extension options, a mask and an offset tile.
+ *   bitmap context, including extension options, a mask, the phase, size and
+ *   extent of the tiles and the box of the clip.
  * INTERFACE: sh build-freebsd/guest-probe.sh cg-gradients-probe 60
  * PRINTS: CGGRAD <case> ok|FAIL, then PROBE-OK cg-gradients-probe: N cases or
  *   PROBE-FAIL cg-gradients-probe: F of N cases failed; exit 0 / 1.
@@ -54,6 +56,14 @@ static void (*pClipMask)(Ref, R, Ref);
 static void (*pDrawLinear)(Ref, Ref, P, P, unsigned);
 static void (*pDrawRadial)(Ref, Ref, P, double, P, double, unsigned);
 static void (*pDrawTiled)(Ref, R, Ref);
+static void (*pClipRect)(Ref, R);
+static R (*pClipBox)(Ref);
+static R (*pRectToDevice)(Ref, R);
+static R (*pRectToUser)(Ref, R);
+static void (*pSave)(Ref);
+static void (*pRestore)(Ref);
+static void (*pTranslate)(Ref, double, double);
+static void (*pScale)(Ref, double, double);
 
 static Ref rgb;
 static int failed, total;
@@ -283,37 +293,92 @@ static int colors_array_mismatch(void)
 	return ok;
 }
 
-static int tiled_offset(void)
+/* 4x4, left half red and right half blue; the bottom half adds green */
+static Ref tile_image(void)
 {
-	static unsigned char tile_bytes[4 * 4 * 4];
+	static unsigned char bytes[4 * 4 * 4];
 	Ref provider, image;
-	Canvas c;
-	int ok = 0;
 
 	for (int y = 0; y < 4; y++) {
 		for (int x = 0; x < 4; x++) {
-			unsigned char *p = tile_bytes + (y * 4 + x) * 4;
+			unsigned char *p = bytes + (y * 4 + x) * 4;
 
 			p[0] = x < 2 ? 255 : 0;
-			p[1] = 0;
+			p[1] = y < 2 ? 0 : 255;
 			p[2] = x < 2 ? 0 : 255;
 			p[3] = 255;
 		}
 	}
-	provider = pProvider(0, tile_bytes, sizeof(tile_bytes), 0);
+	provider = pProvider(0, bytes, sizeof(bytes), 0);
 	image = pImageCreate(4, 4, 8, 32, 16, rgb, PLAST, provider, 0, 0, 0);
 	pProviderRelease(provider);
+	return image;
+}
+
+/* the color of the tiling at user pixel x,y when a tile of size n starts at ox,oy */
+static int tile_at(const Canvas *c, int x, int y, int ox, int oy, int n)
+{
+	int left = ((x - ox) % n + n) % n < n / 2;
+	int bottom = ((y - oy) % n + n) % n < n / 2;
+
+	return at(c, x, H - 1 - y, left ? 255 : 0, bottom ? 255 : 0, left ? 0 : 255, 8);
+}
+
+/* one tile lies inside the canvas, the copies reach every edge of it */
+static int tiled_offset(void)
+{
+	Ref image = tile_image();
+	Canvas c;
+	int ok = 1;
+
 	if (!image)
 		return 0;
 	c = canvas();
-	pDrawTiled(c.ctx, (R){2, 2, 10, 10}, image);
-	ok = at(&c, 1, 12, 255, 255, 255, 3) &&
-	     at(&c, 2, 12, 255, 0, 0, 8) &&
-	     at(&c, 4, 12, 0, 0, 255, 8) &&
-	     at(&c, 6, 12, 255, 0, 0, 8) &&
-	     at(&c, 10, 12, 255, 0, 0, 8) &&
-	     at(&c, 12, 12, 255, 255, 255, 3) &&
-	     at(&c, 2, 3, 255, 255, 255, 3);
+	pDrawTiled(c.ctx, (R){6, 5, 4, 4}, image);
+	for (int y = 0; ok && y < H; y++)
+		for (int x = 0; ok && x < W; x++)
+			ok = tile_at(&c, x, y, 6, 5, 4);
+	drop(&c);
+	pImageRelease(image);
+	return ok;
+}
+
+/* a clip cuts the tiling and does not move it */
+static int tiled_in_clip(void)
+{
+	Ref image = tile_image();
+	Canvas c;
+	int ok = 1;
+
+	if (!image)
+		return 0;
+	c = canvas();
+	pClipRect(c.ctx, (R){5, 3, 7, 9});
+	pDrawTiled(c.ctx, (R){2, 2, 4, 4}, image);
+	for (int y = 0; ok && y < H; y++)
+		for (int x = 0; ok && x < W; x++)
+			ok = x >= 5 && x < 12 && y >= 3 && y < 12
+			    ? tile_at(&c, x, y, 2, 2, 4)
+			    : at(&c, x, H - 1 - y, 255, 255, 255, 3);
+	drop(&c);
+	pImageRelease(image);
+	return ok;
+}
+
+/* the image is scaled to the tile; the middles of the quarters are away from the blended edges */
+static int tiled_scaled(void)
+{
+	Ref image = tile_image();
+	Canvas c;
+	int ok = 1;
+
+	if (!image)
+		return 0;
+	c = canvas();
+	pDrawTiled(c.ctx, (R){0, 0, 8, 8}, image);
+	for (int y = 1; ok && y < H; y += y % 4 == 1 ? 1 : 3)
+		for (int x = 1; ok && x < W; x += x % 4 == 1 ? 1 : 3)
+			ok = tile_at(&c, x, y, 0, 0, 8);
 	drop(&c);
 	pImageRelease(image);
 	return ok;
@@ -327,21 +392,73 @@ static int tiled_one_pixel(void)
 	int ok = 0;
 
 	provider = pProvider(0, pixel, sizeof(pixel), 0);
-	image = pImageCreate(1, 1, 8, 4, 4, rgb, PLAST, provider, 0, 0, 0);
+	image = pImageCreate(1, 1, 8, 32, 4, rgb, PLAST, provider, 0, 0, 0);
 	pProviderRelease(provider);
 	if (!image)
 		return 0;
 	c = canvas();
-	pDrawTiled(c.ctx, (R){2, 2, 10, 10}, image);
+	pClipRect(c.ctx, (R){2, 2, 10, 10});
+	pDrawTiled(c.ctx, (R){0, 0, 1, 1}, image);
 	ok = at(&c, 1, 8, 255, 255, 255, 3) &&
 	     at(&c, 2, 8, 255, 0, 0, 8) &&
 	     at(&c, 8, 8, 255, 0, 0, 8) &&
 	     at(&c, 11, 8, 255, 0, 0, 8) &&
 	     at(&c, 12, 8, 255, 255, 255, 3) &&
 	     at(&c, 8, 3, 255, 255, 255, 3) &&
-	     at(&c, 8, 13, 255, 255, 255, 3);
+	     at(&c, 8, 4, 255, 0, 0, 8) &&
+	     at(&c, 8, 13, 255, 0, 0, 8) &&
+	     at(&c, 8, 14, 255, 255, 255, 3);
 	drop(&c);
 	pImageRelease(image);
+	return ok;
+}
+
+static int same_rect(const char *what, R got, R want)
+{
+	int ok = got.x == want.x && got.y == want.y && got.w == want.w && got.h == want.h;
+
+	if (!ok)
+		printf("CGGRAD   %s got %g %g %g %g want %g %g %g %g\n", what,
+		       got.x, got.y, got.w, got.h, want.x, want.y, want.w, want.h);
+	return ok;
+}
+
+static int clip_box(void)
+{
+	Canvas c = canvas();
+	R empty;
+	int ok;
+
+	ok = same_rect("whole", pClipBox(c.ctx), (R){0, 0, W, H});
+	pSave(c.ctx);
+	pClipRect(c.ctx, (R){4, 2, 8, 6});
+	ok &= same_rect("clipped", pClipBox(c.ctx), (R){4, 2, 8, 6});
+	pClipRect(c.ctx, (R){6, 0, 10, 4});
+	ok &= same_rect("narrowed", pClipBox(c.ctx), (R){6, 2, 6, 2});
+	pTranslate(c.ctx, 6, 2);
+	pScale(c.ctx, 2, 2);
+	ok &= same_rect("scaled", pClipBox(c.ctx), (R){0, 0, 3, 1});
+	pClipRect(c.ctx, (R){5, 5, 1, 1});
+	empty = pClipBox(c.ctx);
+	ok &= empty.w == 0 && empty.h == 0;
+	pRestore(c.ctx);
+	ok &= same_rect("restored", pClipBox(c.ctx), (R){0, 0, W, H});
+	drop(&c);
+	return ok;
+}
+
+static int rect_spaces(void)
+{
+	Canvas c = canvas();
+	R device;
+	int ok;
+
+	pTranslate(c.ctx, 3, 1);
+	pScale(c.ctx, 2, 4);
+	device = pRectToDevice(c.ctx, (R){1, 0.5, 2, 1});
+	ok = same_rect("device size", (R){0, 0, device.w, device.h}, (R){0, 0, 4, 4});
+	ok &= same_rect("round trip", pRectToUser(c.ctx, device), (R){1, 0.5, 2, 1});
+	drop(&c);
 	return ok;
 }
 
@@ -385,6 +502,14 @@ int main(void)
 	LOAD(pDrawLinear, CGContextDrawLinearGradient)
 	LOAD(pDrawRadial, CGContextDrawRadialGradient)
 	LOAD(pDrawTiled, CGContextDrawTiledImage)
+	LOAD(pClipRect, CGContextClipToRect)
+	LOAD(pClipBox, CGContextGetClipBoundingBox)
+	LOAD(pRectToDevice, CGContextConvertRectToDeviceSpace)
+	LOAD(pRectToUser, CGContextConvertRectToUserSpace)
+	LOAD(pSave, CGContextSaveGState)
+	LOAD(pRestore, CGContextRestoreGState)
+	LOAD(pTranslate, CGContextTranslateCTM)
+	LOAD(pScale, CGContextScaleCTM)
 #undef LOAD
 	*(void **) &pArrayCreate = dlsym(cf, "CFArrayCreate");
 	*(void **) &pCFRelease = dlsym(cf, "CFRelease");
@@ -407,7 +532,11 @@ int main(void)
 	check("gradient-under-mask", gradient_under_mask());
 	check("colors-array-three-colors", colors_array_linear());
 	check("colors-array-mismatch", colors_array_mismatch());
+	check("clip-box", clip_box());
+	check("rect-spaces", rect_spaces());
 	check("tiled-offset", tiled_offset());
+	check("tiled-in-clip", tiled_in_clip());
+	check("tiled-scaled", tiled_scaled());
 	check("tiled-one-pixel", tiled_one_pixel());
 
 	pSpaceRelease(rgb);

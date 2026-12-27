@@ -182,6 +182,5 @@ notification-center-probe 60
 text-width-probe 60
 appkit-small-rest-probe 60
 forward-invocation-probe 60
-appkit-misc-stubs-probe 60
 layer-corner-probe 60
 cg-gradients-probe 60

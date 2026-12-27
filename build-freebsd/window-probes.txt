@@ -32,3 +32,4 @@ main-menu-strip-probe 120
 child-window-probe 120
 sheet-parent-probe 120
 iosurface-seed-probe 120
+appkit-misc-stubs-probe 120
