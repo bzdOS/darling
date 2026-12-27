@@ -36,8 +36,17 @@ orphan_end() { :; }
 FAILS=0
 stage_fail() { FAILS=\$((FAILS + 1)); echo "STAGECHK FAIL \$*"; }
 VERDICTS=\$(cat "$TMP/verdicts.txt")
-fake_probe() { sleep 0.25; printf '%s\n' "\$VERDICTS" | grep -aF "\$1"; }
-bad_probe() { sleep 0.25; echo "NOTHING"; }
+# The first probe ends only after it has seen the last one running: a wall clock compared under load proves nothing.
+meet() { # verdict-name
+    case "\$1" in
+        LAYER-DRAW-VERDICT) : > "\$MEET.last" ;;
+        FORK-VERDICT) [ "\$STAGE_GATE_SOLO_PARALLEL" = 1 ] || return 0
+            _n=0; while [ ! -e "\$MEET.last" ] && [ "\$_n" -lt "\$MEET_TRIES" ]; do sleep 0.1; _n=\$((_n + 1)); done
+            [ ! -e "\$MEET.last" ] || : > "\$MEET.overlap" ;;
+    esac
+}
+fake_probe() { meet "\$1"; printf '%s\n' "\$VERDICTS" | grep -aF "\$1"; }
+bad_probe() { meet "\$1"; echo "NOTHING"; }
 solo_parallel_begin
 solo_parallel_launch FORK "fake_probe FORK-VERDICT"
 solo_parallel_launch FONT-RESOLVE "fake_probe FONT-RESOLVE-VERDICT"
@@ -64,12 +73,11 @@ run_mode() { # mode [bad-name]
     LAYER_CMD=fake_probe
     [ -z "$_bad" ] || LAYER_CMD=bad_probe
     STAGE_GATE_SOLO_PARALLEL=$_mode STAGE_GATE_KEEP_STAGED=1 LAYER_CMD="$LAYER_CMD" \
+        MEET="$TMP/meet-$_mode$_bad" MEET_TRIES="${MEET_TRIES:-600}" \
         sh "$TMP/driver.sh" > "$TMP/$_mode$([ -n "$_bad" ] && echo -bad).out"
 }
-_t0=$(date +%s%N); run_mode 0; _t1=$(date +%s%N)
-_serial_ms=$(( (_t1 - _t0) / 1000000 ))
-_t0=$(date +%s%N); run_mode 1; _t1=$(date +%s%N)
-_parallel_ms=$(( (_t1 - _t0) / 1000000 ))
+run_mode 0
+run_mode 1
 run_mode 1 bad
 
 grep -v '^SOLO-FAILS=' "$TMP/0.out" > "$TMP/0.verdicts"
@@ -78,8 +86,8 @@ if cmp -s "$TMP/0.verdicts" "$TMP/1.verdicts"; then echo "SOLO-PARALLEL-OK verdi
 grep -q '^FORK-VERDICT pass' "$TMP/1.out" && grep -q '^LAYER-DRAW-VERDICT pass' "$TMP/1.out" || { echo "SOLO-PARALLEL-FAIL missing-verdict"; exit 1; }
 grep -q '^SOLO-FAILS=0$' "$TMP/0.out" && grep -q '^SOLO-FAILS=0$' "$TMP/1.out" || { echo "SOLO-PARALLEL-FAIL unexpected-fail"; exit 1; }
 grep -q 'STAGECHK FAIL layer-draw=FAIL' "$TMP/1-bad.out" && grep -q '^SOLO-FAILS=1$' "$TMP/1-bad.out" || { echo "SOLO-PARALLEL-FAIL guard-not-red"; exit 1; }
-[ "$_parallel_ms" -lt "$_serial_ms" ] || { echo "SOLO-PARALLEL-FAIL not-faster serial=$_serial_ms parallel=$_parallel_ms"; exit 1; }
-echo "SOLO-PARALLEL-OK serial=${_serial_ms}ms parallel=${_parallel_ms}ms"
+[ -e "$TMP/meet-1.overlap" ] || { echo "SOLO-PARALLEL-FAIL no-overlap: the first probe never saw the last one running"; exit 1; }
+echo "SOLO-PARALLEL-OK probes-overlap"
 
 # P1: a red the background command left in its own log stays red in the parent.
 cat > "$TMP/orphan.sh" <<ORPHAN
@@ -102,4 +110,36 @@ grep -q '^SOLO-FAILS=1$' "$TMP/orphan-parallel.out" || { echo "SOLO-PARALLEL-FAI
 grep -q '^PROBE-ORPHAN FAIL FORK pids=999' "$TMP/orphan-parallel.out" || { echo "SOLO-PARALLEL-FAIL orphan-reason-lost"; exit 1; }
 grep -q '^STAGECHK FAIL fork=orphan' "$TMP/orphan-parallel.out" || { echo "SOLO-PARALLEL-FAIL orphan-verdict-lost"; exit 1; }
 echo "SOLO-PARALLEL-OK orphan-red-kept serial=1 parallel=1"
-echo "SOLO-PARALLEL-TEST pass cases=8 serial=${_serial_ms}ms parallel=${_parallel_ms}ms"
+
+# A probe that ends while another one still holds its guest is not blamed for it; what outlives the whole group is.
+sed -n '/^# START_GATE_ORPHANS/,/^# END_GATE_ORPHANS/p' "$HERE/stage-gate.sh" > "$TMP/orphans.sh"
+grep -q '^orphan_check()' "$TMP/orphans.sh" || { echo "SOLO-PARALLEL-FAIL no-orphan-block"; exit 1; }
+cat > "$TMP/overlap.sh" <<OVERLAP
+_GSD="$TMP"
+. "$TMP/orphans.sh"
+. "$TMP/helper.sh"
+FAILS=0
+stage_fail() { FAILS=\$((FAILS + 1)); }
+row() { echo "\$1 1 Sun Dec 27 01:00:00 2026 \$2 \$2 arg"; }
+fake_ps() { row \$\$ sh; cat "$TMP/guests" 2>/dev/null; }
+STAGE_GATE_PS_CMD=fake_ps
+STAGE_GATE_ORPHAN_WAIT=0
+rm -f "$TMP/guests"
+short() { orphan_begin; while [ ! -s "$TMP/guests" ]; do sleep 0.05; done; echo "FORK-VERDICT pass"; orphan_end FORK; }
+long() { orphan_begin; row 777 launch-dynamic > "$TMP/guests"; sleep 0.5; [ "\$KEEP" = 1 ] || rm -f "$TMP/guests"; echo "LAYER-DRAW-VERDICT pass"; }
+solo_parallel_begin
+solo_parallel_launch FORK short
+solo_parallel_launch LAYER-DRAW long
+solo_parallel_finish FORK
+solo_parallel_finish LAYER-DRAW
+solo_parallel_end
+echo "SOLO-FAILS=\$FAILS"
+OVERLAP
+KEEP=0 STAGE_GATE_SOLO_PARALLEL=1 STAGE_GATE_KEEP_STAGED=1 sh "$TMP/overlap.sh" > "$TMP/overlap.out" 2>&1
+KEEP=1 STAGE_GATE_SOLO_PARALLEL=1 STAGE_GATE_KEEP_STAGED=1 sh "$TMP/overlap.sh" > "$TMP/overlap-kept.out" 2>&1
+grep -q '^SOLO-FAILS=0$' "$TMP/overlap.out" || { echo "SOLO-PARALLEL-FAIL neighbour-blamed"; cat "$TMP/overlap.out"; exit 1; }
+grep -q '^PROBE-ORPHAN FAIL PARALLEL-PROBES pids=777 ' "$TMP/overlap-kept.out" && grep -q '^PROBE-ORPHAN-PS 777 ' "$TMP/overlap-kept.out" \
+    && grep -q '^STAGECHK FAIL parallel-probes=orphan' "$TMP/overlap-kept.out" && grep -q '^SOLO-FAILS=1$' "$TMP/overlap-kept.out" \
+    || { echo "SOLO-PARALLEL-FAIL leftover-not-red"; cat "$TMP/overlap-kept.out"; exit 1; }
+echo "SOLO-PARALLEL-OK overlap neighbour=not-blamed leftover=red"
+echo "SOLO-PARALLEL-TEST pass cases=10"

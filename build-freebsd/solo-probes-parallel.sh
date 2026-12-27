@@ -9,8 +9,12 @@
 # the same verdict and PROBE-DETAIL lines, calling stage_fail on the same conditions
 # as the serial gate. With parallel mode off, the command is stored and run at its
 # original finish point with the original locking.
+# Leftover processes: the probes of the group and GUEST-CONTRACTS overlap, so the list of processes is taken once,
+# before the first launch, and compared once, in solo_parallel_end, after the last finish.
 SOLO_PARALLEL_DIR=
 SOLO_SERIAL_DIR=
+SOLO_ORPHAN_GROUP=0
+SOLO_ORPHAN_PRE=
 
 solo_parallel_begin() {
 	SOLO_PARALLEL_DIR=; SOLO_SERIAL_DIR=
@@ -19,6 +23,16 @@ solo_parallel_begin() {
 	[ "${DARLING_SMOKE_REFRESH:-0}" != 1 ] || return 0
 	[ "${STAGE_GATE_KEEP_STAGED:-0}" = 1 ] || return 0
 	SOLO_PARALLEL_DIR=$(mktemp -d "$(gate_tmpdir)/solo-probes.XXXXXX") || return 0
+	orphan_begin || :
+	SOLO_ORPHAN_PRE=${_OPRE:-}
+	SOLO_ORPHAN_GROUP=1
+}
+
+solo_parallel_end() {
+	[ "$SOLO_ORPHAN_GROUP" = 1 ] || return 0
+	SOLO_ORPHAN_GROUP=0
+	_OPRE=$SOLO_ORPHAN_PRE
+	orphan_end PARALLEL-PROBES
 }
 
 solo_parallel_launch() { # name command

@@ -219,7 +219,9 @@ gate_tmpdir() { # echo the dir for this run's own temp files; never the swept ro
 	_gh=$(cd "$(dirname "$0")" && pwd -P) 2>/dev/null && [ -d "$_gh/../../build/scratch" ] && { _GSD="$_gh/../../build/scratch"; echo "$_GSD"; return 0; }
 	_GSD="${STAGE_GATE_TMPDIR:-${TMPDIR:-/tmp}}"; echo "$_GSD"
 }
-orphan_begin() { _OPRE=; _OPRE=$(mktemp "$(gate_tmpdir)/stage-gate-pre.XXXXXX") || return 1; orphan_pids | awk '{print $1}' | sort >"$_OPRE"; }
+# Probes that overlap cannot be told apart by time, a process of one is new to all others: while SOLO_ORPHAN_GROUP=1
+# (solo-probes-parallel.sh) the per-probe pair does nothing and the group has one baseline and one check of its own.
+orphan_begin() { _OPRE=; [ "${SOLO_ORPHAN_GROUP:-0}" != 1 ] || return 0; _OPRE=$(mktemp "$(gate_tmpdir)/stage-gate-pre.XXXXXX") || return 1; orphan_pids | awk '{print $1}' | sort >"$_OPRE"; }
 orphan_check() { # name prefile
 	# The baseline is read once: a snapshot swept between orphan_begin and here (or between two
 	# comparisons) must not turn into a redirection error and must not be read as "no baseline
@@ -242,6 +244,7 @@ orphan_check() { # name prefile
 	return 1
 }
 orphan_end() { # name
+	[ "${SOLO_ORPHAN_GROUP:-0}" != 1 ] || return 0
 	orphan_check "$1" "$_OPRE"; _or=$?
 	[ -n "$_OPRE" ] && rm -f "$_OPRE"
 	[ "$_or" = 0 ] || { echo "STAGECHK FAIL $(echo "$1" | tr A-Z a-z)=orphan"; stage_fail; }
@@ -485,6 +488,7 @@ solo_parallel_finish CATX-KVC
 solo_parallel_finish FONT-FAMILIES
 solo_parallel_finish IMAGEIO
 solo_parallel_finish LAYER-DRAW
+solo_parallel_end
 # END_SOLO_PARALLEL_COLLECT
 # VMMAP-WRITE: write-after-map/protect/remap probe (needs tests/vm-map-write-probe-macho, build-vm-map-write-probe.sh); off (=0) until the darlingserver adjacent-entry fix is deployed.
 # remap copy=FALSE still KERN_FAILURE in dtape_vm_map_remap (VMMAP-WRITE off by default)
