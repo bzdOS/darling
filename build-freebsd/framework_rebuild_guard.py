@@ -536,6 +536,10 @@ def main():
             return False
         print('FRAMEWORK-REBUILD stale ' + why)
         sys.stdout.flush()
+        # START_FAILURE_LOG_TAIL
+        # Contract: a failed command prints only the log bytes written by this run, the command line
+        # first, so an older failure's lines never appear under a new verdict.
+        log_offset = os.path.getsize(log) if os.path.exists(log) else 0
         log_line('REBUILD reason=%s src_hash=%s command: %s' % (why, sh, cmd))
         with open(log, 'ab') as lf:
             r = run_tool(['/bin/sh', '-c', cmd], cwd=src,
@@ -552,12 +556,14 @@ def main():
         if r.returncode != 0:
             log_line('REBUILD FAIL reason=' + why)
             with open(log, 'rb') as lf:
+                lf.seek(log_offset)
                 lines = lf.read().splitlines()[-40:]
             sys.stdout.flush()
             sys.stdout.buffer.write(b'\n'.join(lines) + (b'\n' if lines else b''))
             sys.stdout.buffer.flush()
             print('STAGECHK FAIL framework-rebuild=FAIL reason=%s log=%s' % (why, log))
             return False
+        # END_FAILURE_LOG_TAIL
         for rel in images.split():
             nb = m(image_path(rel))
             if nb == 'none':
