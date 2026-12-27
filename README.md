@@ -1,7 +1,7 @@
 # darling-freebsd
 
 FreeBSD port of Darling — a macOS compatibility layer. Runs real, unmodified
-macOS Mach-O x86-64 binaries on FreeBSD 15.1.
+macOS Mach-O x86-64 binaries on FreeBSD 15.1, from command-line tools to Chrome.
 
 No such port exists elsewhere: upstream Darling targets Linux only, and
 ravynOS — the other project aiming at macOS binary compatibility on a BSD base
@@ -45,10 +45,20 @@ obvious and is where most porting bugs live.
       creates `Library/Preferences/com.bsdos.demo.plist` with the right key
 - [ ] `defaults read` — CF returns an empty domain list although the plists
       exist; cause not yet identified
-- [ ] Process creation — no `execve`/`posix_spawn`; `fork` does not check in
-      with darlingserver. Blocks `NSTask` and anything multi-process
-- [ ] GUI — the Cocotron-based AppKit in-tree has never been compiled in this
-      port (`COMPONENT_gui` is not invoked by the FreeBSD build scripts)
+- [x] **Process creation** — `fork`, `execve` and `posix_spawn` with file
+      actions, port actions and signal attributes; multi-process programs run
+- [x] **GUI** — the Cocotron-based AppKit draws through a Wayland backend:
+      windows, menus, keyboard, pointer, drag and drop, clipboard, fullscreen
+- [x] **Chrome opens a window and works.** The unmodified x86-64 macOS build of
+      Chrome for Testing 154 loads local pages and network sites, runs
+      JavaScript, resizes, goes fullscreen, and copies text and images to and
+      from the host clipboard
+- [ ] Hardware graphics — Chrome renders in software; a GPU is not used yet
+- [ ] Video in Chrome — plays, but now and then shows a frame with the wrong
+      colours
+- [ ] Printing and "Save as PDF" in Chrome
+- [ ] Keychain — items are not stored yet, so cookies that Chrome encrypts with
+      a Keychain key are not expected to survive a restart
 - [ ] aarch64
 
 ## Building on FreeBSD 15.1
