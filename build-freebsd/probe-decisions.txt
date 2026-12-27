@@ -83,3 +83,4 @@ iosurface-seed-probe manual the browser does not gate on it: run it solo before 
 iosurface-trace-probe manual diagnostic trace of IOSurface publications: needs DARLING_IOSURFACE_TRACE, run by hand
 layout-pass-probe script window-draw-probe.sh
 file-dialog-path-probe script window-draw-probe.sh
+window-scale-probe script window-draw-probe.sh
