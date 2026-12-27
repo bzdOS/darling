@@ -911,6 +911,9 @@ static pid_t __mldr_rpc_socket_pid(int fd) {
 #include <dirent.h>
 #include <signal.h>
 #include <time.h>
+/* START_MLDR_UNLINK_RPC_SOCKETS */
+/* Contract: __mldr_unlink_rpc_sockets closes each RPC socket fd of this process before unlinking its name, so a reply
+ * dropped with ENOENT never finds a live process still holding that socket open (same order as __mldr_close_rpc_socket). */
 void __mldr_unlink_rpc_sockets(void) {
 	char path[108];
 	sigset_t every_signal;
@@ -923,9 +926,11 @@ void __mldr_unlink_rpc_sockets(void) {
 	for (int i = 0; i < __mldr_rpc_socket_count; ++i) {
 		if (__mldr_rpc_socket_pids[i] != getpid()) continue;
 		snprintf(path, sizeof(path), "/tmp/darling-mldr-%d-%d", (int)__mldr_rpc_socket_pids[i], __mldr_rpc_socket_fds[i]);
+		close(__mldr_rpc_socket_fds[i]);
 		unlink(path);
 	}
 }
+/* END_MLDR_UNLINK_RPC_SOCKETS */
 
 __attribute__((constructor)) static void __mldr_rpc_socket_sweep(void) {
 	atexit(__mldr_unlink_rpc_sockets);
