@@ -1,0 +1,18 @@
+diff --git a/QuartzCore/CALayer.m b/QuartzCore/CALayer.m
+--- a/QuartzCore/CALayer.m
++++ b/QuartzCore/CALayer.m
+@@ -1682,8 +1682,12 @@
+                 CGPathRelease(ring);
+             }
+             else if (radius > 0) {
+-                addRoundedRectPath(context, _bounds, radius, _maskedCorners);
+-                CGContextFillPath(context);
++                if (_masksToBounds) {
++                    CGContextFillRect(context, _bounds);
++                } else {
++                    addRoundedRectPath(context, _bounds, radius, _maskedCorners);
++                    CGContextFillPath(context);
++                }
+             }
+             else
+                 CGContextFillRect(context, _bounds);

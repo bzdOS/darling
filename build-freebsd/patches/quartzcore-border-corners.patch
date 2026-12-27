@@ -1,0 +1,32 @@
+diff --git a/QuartzCore/CALayer.m b/QuartzCore/CALayer.m
+--- a/QuartzCore/CALayer.m
++++ b/QuartzCore/CALayer.m
+@@ -1636,6 +1636,8 @@
+     // cornerRadius and the inset contour of radius max(0, cornerRadius - borderWidth),
+     // identical for both masksToBounds; a centred stroke clamps its radius to 0 when
+     // borderWidth > 2*cornerRadius and paints the transparent outer corners.
++    // Zero radius emits straight edges (AddArcToPoint divides by zero at r=0),
++    // and masksToBounds already applies the antialiased outer contour via the clip.
+     CGFloat borderWidth = [self borderWidth];
+     if (borderWidth > 0) {
+         CGColorRef border = [self borderColor];
+@@ -1648,14 +1650,14 @@
+                 CGMutablePathRef ring = CGPathCreateMutable();
+                 for (int pass = 0; pass < 2; pass++) {
+                     CGRect rect = pass == 0 ? _bounds : inner;
+-                    CGFloat r = pass == 0 ? radius :
++                    CGFloat r = pass == 0 ? (_masksToBounds ? 0 : radius) :
+                                 cornerRadiusInRect(inner, radius - borderWidth);
+                     CGFloat minX = rect.origin.x, minY = rect.origin.y;
+                     CGFloat maxX = minX + rect.size.width, maxY = minY + rect.size.height;
+-                    BOOL minXminY = (_maskedCorners & kCALayerMinXMinYCorner) != 0;
+-                    BOOL maxXminY = (_maskedCorners & kCALayerMaxXMinYCorner) != 0;
+-                    BOOL minXmaxY = (_maskedCorners & kCALayerMinXMaxYCorner) != 0;
+-                    BOOL maxXmaxY = (_maskedCorners & kCALayerMaxXMaxYCorner) != 0;
++                    BOOL minXminY = r > 0 && (_maskedCorners & kCALayerMinXMinYCorner) != 0;
++                    BOOL maxXminY = r > 0 && (_maskedCorners & kCALayerMaxXMinYCorner) != 0;
++                    BOOL minXmaxY = r > 0 && (_maskedCorners & kCALayerMinXMaxYCorner) != 0;
++                    BOOL maxXmaxY = r > 0 && (_maskedCorners & kCALayerMaxXMaxYCorner) != 0;
+                     CGPathMoveToPoint(ring, NULL, minX + (minXminY ? r : 0), minY);
+                     if (maxXminY)
+                         CGPathAddArcToPoint(ring, NULL, maxX, minY, maxX, minY + r, r);

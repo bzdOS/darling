@@ -273,17 +273,40 @@ int main(void)
     unsigned char u_corner = alpha_at(0, H - 1), u_corner_blue = blue_at(0, H - 1),
                 u_left = blue_at(0, 16), u_bottom = blue_at(16, 0),
                 u_center_red = red_at(16, 16), u_center_blue = blue_at(16, 16);
-    res("border-thick-unmasked", u_corner <= 2 && u_corner_blue <= 2 &&
+    res("border-thick-unmasked", u_corner >= 105 && u_corner <= 160 &&
+        u_corner_blue >= 60 && u_corner_blue <= 105 &&
         u_left > 200 && u_bottom > 200 && u_center_red > 200 && u_center_blue == 0,
         "corner_alpha=%d corner_blue=%d left_blue=%d bottom_blue=%d center_red=%d center_blue=%d",
         u_corner, u_corner_blue, u_left, u_bottom, u_center_red, u_center_blue);
     SEND(void, char)(thick, S("setMasksToBounds:"), 1);
     draw_layer(thick);
     int same = memcmp(snap, pixels, sizeof(snap)) == 0;
-    res("border-thick-masked-same", same && alpha_at(0, H - 1) <= 2 &&
+    unsigned char m_corner = alpha_at(0, H - 1), m_corner_blue = blue_at(0, H - 1);
+    res("border-thick-masked-same", same && m_corner >= 105 && m_corner <= 160 &&
+        m_corner_blue >= 60 && m_corner_blue <= 105 &&
         blue_at(0, 16) > 200 && red_at(16, 16) > 200,
-        "identical=%d corner_alpha=%d left_blue=%d center_red=%d",
-        same, alpha_at(0, H - 1), blue_at(0, 16), red_at(16, 16));
+        "identical=%d corner_alpha=%d corner_blue=%d left_blue=%d center_red=%d",
+        same, m_corner, m_corner_blue, blue_at(0, 16), red_at(16, 16));
+
+    unsigned char full_snap[W * H * 4];
+    id full = SEND(id)(C("CALayer"), S("new"));
+    SEND(void, R)(full, S("setBounds:"), rect(0, 0, W, H));
+    SEND(void, double)(full, S("setCornerRadius:"), 2.0);
+    SEND(void, double)(full, S("setBorderWidth:"), 16.0);
+    SEND(void, unsigned int)(full, S("setMaskedCorners:"), 0xFU);
+    SEND(void, void *)(full, S("setBackgroundColor:"), red);
+    SEND(void, void *)(full, S("setBorderColor:"), blue);
+    SEND(void, char)(full, S("setMasksToBounds:"), 0);
+    draw_layer(full);
+    memcpy(full_snap, pixels, sizeof(full_snap));
+    unsigned char f_u_corner = alpha_at(0, H - 1);
+    SEND(void, char)(full, S("setMasksToBounds:"), 1);
+    draw_layer(full);
+    int full_same = memcmp(full_snap, pixels, sizeof(full_snap)) == 0;
+    unsigned char f_m_corner = alpha_at(0, H - 1);
+    res("border-full-masked-same", full_same && f_u_corner >= 60 && f_m_corner >= 60,
+        "identical=%d unmasked_corner=%d masked_corner=%d",
+        full_same, f_u_corner, f_m_corner);
 
     id thin = SEND(id)(C("CALayer"), S("new"));
     SEND(void, R)(thin, S("setBounds:"), rect(0, 0, W, H));
@@ -309,12 +332,14 @@ int main(void)
     SEND(void, void *)(none, S("setBorderColor:"), blue);
     draw_layer(none);
     double zero_bw = (double) SEND(double)(none, S("borderWidth"));
+    unsigned char z_corner = alpha_at(0, H - 1), z_corner_red = red_at(0, H - 1),
+                z_corner_blue = blue_at(0, H - 1);
     res("border-zero-none", zero_bw == 0 && red_at(16, 16) > 200 &&
         red_at(0, 16) > 200 && blue_at(0, 16) == 0 && blue_at(16, 16) == 0 &&
-        alpha_at(0, H - 1) <= 2,
-        "width=%g center_red=%d left_red=%d left_blue=%d center_blue=%d corner_alpha=%d",
+        z_corner >= 60 && z_corner <= 105 && z_corner_red >= 60 && z_corner_blue == 0,
+        "width=%g center_red=%d left_red=%d left_blue=%d center_blue=%d corner_alpha=%d corner_red=%d corner_blue=%d",
         zero_bw, red_at(16, 16), red_at(0, 16), blue_at(0, 16), blue_at(16, 16),
-        alpha_at(0, H - 1));
+        z_corner, z_corner_red, z_corner_blue);
 
     id nulled = SEND(id)(C("CALayer"), S("new"));
     SEND(void, R)(nulled, S("setBounds:"), rect(0, 0, W, H));

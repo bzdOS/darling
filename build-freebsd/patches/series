@@ -1349,3 +1349,7 @@ cocotron cocotron-outline-observer.patch
 # Checked by guest-contracts-test.sh.
 darlingserver darlingserver-reply-socket-unlinked.patch
 cocotron cocotron-iosurface-seed-pixels.patch
+# zero-radius inner contour and single outer clip for thick border rings
+cocotron quartzcore-border-corners.patch
+# cocotron-layer-border-full.patch: fill _bounds rect when masked in the inner.size<=0 branch; checked by layer-corner-probe.
+cocotron cocotron-layer-border-full.patch
