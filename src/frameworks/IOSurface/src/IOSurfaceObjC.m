@@ -32,6 +32,10 @@
 // The frame trace switch is asked while drawing: the environment is read once.
 DARLING_ENV_SWITCH_CACHED(frameTraced, "DARLING_FRAME_TRACE")
 
+extern int ios_trace_enabled(void);
+extern void ios_trace_event(int op, int rw, uint32_t surface_id, uint32_t seed,
+                            const uint8_t y[8], const uint8_t uv[8]);
+
 /* START_IOSURFACE_READONLY_UNLOCK_SEED */
 _Atomic uint64_t _iosurface_readonly_unlock_seed_checks = 0;
 /* END_IOSURFACE_READONLY_UNLOCK_SEED */
@@ -155,6 +159,23 @@ static void *ios_pixels(const ImplData *impl, const ios_plane *plane)
 {
 	return (uint8_t *)impl->shared + impl->geometry.data_offset + plane->offset;
 }
+
+/* START_IOSURFACE_TRACE_SAMPLE
+ * Contract: on a write unlock, capture 8 bytes from the middle row and column of a plane;
+ * a plane smaller than 8 bytes yields eight zeroes. */
+static void ios_trace_sample(const ImplData *impl, const ios_plane *plane, uint8_t out[8])
+{
+	size_t offset;
+
+	memset(out, 0, 8);
+	if (plane == NULL || plane->size < 8 || plane->bytes_per_row == 0)
+		return;
+	offset = (size_t)plane->bytes_per_row * (plane->height / 2) + plane->bytes_per_row / 2;
+	if (offset + 8 > plane->size)
+		offset = (plane->size - 8) & ~(size_t)7;
+	memcpy(out, (const uint8_t *)ios_pixels(impl, plane) + offset, 8);
+}
+/* END_IOSURFACE_TRACE_SAMPLE */
 
 /* START_IOSURFACE_PIXELS_LOOKUP */
 /* A data provider holding borrowed IOSurface pixels resolves back to its live surface without
@@ -516,6 +537,9 @@ IOSurface *ios_surface_copy_for_pixels(const void *bytes)
 
 	if (options & ~(kIOSurfaceLockReadOnly | kIOSurfaceLockAvoidSync))
 		return KERN_INVALID_ARGUMENT;
+	if (ios_trace_enabled())
+		ios_trace_event(1, (options & kIOSurfaceLockReadOnly) ? 0 : 1,
+		                impl->geometry.surface_id, atomic_load(&impl->shared->seed), NULL, NULL);
 	/* A write lock excludes readers until the writer unlocks and advances the seed. */
 	if ((options & kIOSurfaceLockReadOnly)
 			? pthread_rwlock_rdlock(&impl->pixelsLock) != 0
@@ -554,6 +578,17 @@ IOSurface *ios_surface_copy_for_pixels(const void *bytes)
 	/* END_IOSURFACE_READONLY_UNLOCK_SEED */
 	if (seed != NULL)
 		*seed = value;
+	if (ios_trace_enabled()) {
+		uint8_t ysample[8], uvsample[8];
+		int rw = (options & kIOSurfaceLockReadOnly) ? 0 : 1;
+
+		if (rw) {
+			ios_trace_sample(impl, ios_plane_at(impl, 0), ysample);
+			ios_trace_sample(impl, ios_plane_at(impl, 1), uvsample);
+			ios_trace_event(2, 1, impl->geometry.surface_id, value, ysample, uvsample);
+		} else
+			ios_trace_event(2, 0, impl->geometry.surface_id, value, NULL, NULL);
+	}
 	pthread_rwlock_unlock(&impl->pixelsLock);
 	return KERN_SUCCESS;
 }
