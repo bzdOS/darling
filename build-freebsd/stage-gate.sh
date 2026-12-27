@@ -207,12 +207,102 @@ stage_check() {
 # START_GATE_ORPHANS
 # Orphans: after a probe, no process of it may remain. New pids (not in the snapshot taken before the probe) of launch-dynamic,
 # mldr or darlingserver are reported with pid and full ps line; nothing is stopped. The program is told by its own name, not by
-# the arguments: a build or an editor may name these programs. ps here takes one -o per column: with a list, "pid=,ppid=" is the
-# heading of a single column. The gate itself is always listed; a list without it says nothing about orphans and is a failure.
+# the arguments: a build or an editor may name these programs, and a foreign server on the same host is not this gate's orphan.
+# The verdict is red by default and green only when foreignness is proven: the ppid chain reaches a live host of another run (a
+# non-guest process such as another acceptance's runner, sudo/timeout/sway) without passing through this shell, or the ps line
+# names a probe binary under an absolute foreign/shared root (shared scratch counts as foreign). A chain reaching this shell is
+# our own leftover (red); a guest stack orphaned under init stays red (a parent absent from the list proves no foreignness); our
+# own guest root or build tree at a path-component boundary is ours, and a root merely mentioned inside shared scratch is not.
+# Roots are passed as separate awk arguments so spaces in a root do not split them. ps here takes one -o per column: with a list,
+# "pid=,ppid=" is the heading of a single column.
+# The gate itself is always listed; a list without it says nothing about orphans and is a failure.
 # STAGE_GATE_PS_CMD overrides the ps command (tests);
+# STAGE_GATE_OWN_ROOTS adds roots of this slot (tests);
 # STAGE_GATE_ORPHAN_WAIT = seconds to let a probe's own teardown finish before it counts (default 10).
-orphan_pids() { eval "${STAGE_GATE_PS_CMD:-ps -ax -o pid= -o ppid= -o lstart= -o comm= -o args=}" 2>/dev/null | awk '$8 == "launch-dynamic" || $8 == "mldr" || $8 == "darlingserver"'; }
-orphan_list_sees() { eval "${STAGE_GATE_PS_CMD:-ps -ax -o pid= -o ppid= -o lstart= -o comm= -o args=}" 2>/dev/null | awk -v me=$$ '$1 == me && NF >= 9 { seen = 1 } END { exit !seen }'; }
+_orphan_ps() { eval "${STAGE_GATE_PS_CMD:-ps -ax -o pid= -o ppid= -o lstart= -o comm= -o args=}" 2>/dev/null; }
+orphan_pids() {
+	_orphan_roots=
+	for _or in "${DARLING_BUILD_DIR:-}" "${SO:-}" "${DARLING_OVERLAY:-}" "${_sg_here:-}" "${_DSRCD:-}" "${STAGE_GATE_OWN_ROOTS:-}"; do
+		[ -z "$_or" ] || _orphan_roots="$_orphan_roots$_or
+"
+	done
+	ORPHAN_ROOTS="$_orphan_roots"; export ORPHAN_ROOTS
+	_orphan_ps | awk -v me="$$" -v shared="${DARLING_BUILD_DIR:-}/scratch" '
+		BEGIN { nr = split(ENVIRON["ORPHAN_ROOTS"], root, "\n") }
+		function find_at(s, needle, from,    k) {
+			k = index(substr(s, from), needle)
+			return k ? from + k - 1 : 0
+		}
+		function at_boundary(s, pos, len,    b, a) {
+			b = pos == 1 ? "" : substr(s, pos - 1, 1)
+			a = pos + len > length(s) ? "" : substr(s, pos + len, 1)
+			return (b == "" || b == "/" || b == " " || b == "\t" || b == "=" || b == ":") &&
+			       (a == "" || a == "/" || a == " " || a == "\t" || a == ":" || a == "=")
+		}
+		function under_shared(s, pos, len,    p, slen) {
+			slen = length(shared)
+			if (slen < 2) return 0
+			p = find_at(s, shared, 1)
+			while (p > 0) {
+				if (at_boundary(s, p, slen) && pos >= p && pos + len <= p + slen) return 1
+				p = find_at(s, shared, p + 1)
+			}
+			return 0
+		}
+		function own_path(s,    j, r, len, pos) {
+			for (j = 1; j <= nr; j++) {
+				r = root[j]; len = length(r)
+				if (len == 0) continue
+				pos = find_at(s, r, 1)
+				while (pos > 0) {
+					if (!under_shared(s, pos, len) && at_boundary(s, pos, len)) return 1
+					pos = find_at(s, r, pos + 1)
+				}
+			}
+			return 0
+		}
+		function hits_gate(p) {
+			if (p == me) return 1
+			if (p == "" || p == "1" || p == "0" || p in visiting) return 0
+			visiting[p] = 1
+			return hits_gate(pp[p])
+		}
+		# A tree that does not reach the gate is foreign only when its walk tops out at a live host of another
+		# run: a non-guest process (a runner of another acceptance, sudo/timeout/sway) reached without passing
+		# through this shell. The probe binaries of this gate are one stack and are walked through; init ends an
+		# orphaned own guest stack (red by default), and a parent absent from the list proves no foreignness.
+		function tree_kind(p,    a, depth) {
+			delete visiting
+			a = p; depth = 0
+			while (depth++ < 256) {
+				if (a == "" || a == "0") return "unknown"
+				if (a == "1") return "orphan"
+				if (a in visiting) return "unknown"
+				visiting[a] = 1
+				if (!(a in pid)) return "unknown"
+				if (comm[a] != "launch-dynamic" && comm[a] != "mldr" && comm[a] != "darlingserver") return "foreign"
+				a = pp[a]
+			}
+			return "unknown"
+		}
+		function foreign_path(s) {
+			if (own_path(s)) return 0
+			return index(s, "/darlingserver") || index(s, "/launch-dynamic") || index(s, "/mldr")
+		}
+		{ pid[$1] = $1; pp[$1] = $2; comm[$1] = $8; row[$1] = $0 }
+		END {
+			for (p in pid) {
+				if (comm[p] != "launch-dynamic" && comm[p] != "mldr" && comm[p] != "darlingserver") continue
+				for (k in visiting) delete visiting[k]
+				if (hits_gate(pp[p])) { print row[p]; continue }
+				_k = tree_kind(pp[p])
+				if (_k == "foreign") continue
+				if (_k == "unknown" && foreign_path(row[p])) continue
+				print row[p]
+			}
+		}'
+}
+orphan_list_sees() { _orphan_ps | awk -v me=$$ '$1 == me && NF >= 9 { seen = 1 } END { exit !seen }'; }
 gate_tmpdir() { # echo the dir for this run's own temp files; never the swept role TMPDIR
 	if [ -n "$_GSD" ]; then echo "$_GSD"; return 0; fi
 	[ -n "$DARLING_BUILD_DIR" ] && [ -d "$DARLING_BUILD_DIR/scratch" ] && { _GSD="$DARLING_BUILD_DIR/scratch"; echo "$_GSD"; return 0; }
