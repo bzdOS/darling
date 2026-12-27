@@ -157,6 +157,7 @@ spell-async-probe 60
 spell-close-document-probe 60
 thread-cancel-probe 60
 psynch-timeout-probe 60
+cond-busy-read-probe 60
 audit-token-probe 30
 file-calls-true-probe 60
 cancel-points-probe 60
