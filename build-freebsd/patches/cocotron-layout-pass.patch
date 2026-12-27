@@ -1,0 +1,199 @@
+diff --git a/AppKit/NSView.m b/AppKit/NSView.m
+--- a/AppKit/NSView.m
++++ b/AppKit/NSView.m
+@@ -382,6 +382,10 @@
+         // TODO: NSViewConstraints, NSViewLayoutGuides, ...
+ 
+         _needsDisplay = YES;
++        /* START_NSVIEW_LAYOUT_PASS */
++        // a decoded view needs its first layout pass before it draws, as one made with -initWithFrame: does
++        _needsLayout = YES;
++        /* END_NSVIEW_LAYOUT_PASS */
+         _invalidRectCount = 0;
+         _invalidRects = NULL;
+         _trackingAreas = [[NSMutableArray alloc] init];
+@@ -524,6 +528,10 @@
+     _tag = -1; // according to the docs - loading from a nib gets a default of
+                // 0.
+     _needsDisplay = YES;
++    /* START_NSVIEW_LAYOUT_PASS */
++    // a new view needs its first layout pass before it draws, as on macOS
++    _needsLayout = YES;
++    /* END_NSVIEW_LAYOUT_PASS */
+     // START_NSVIEW_ALPHA_DEFAULT
+     _alphaValue = 1.0; // fully opaque until setAlphaValue: changes it
+     // END_NSVIEW_ALPHA_DEFAULT
+@@ -1222,6 +1230,12 @@
+ - (void) setFrameSize: (NSSize) size {
+     if (NSEqualSizes(_frame.size, size))
+         return;
++
++    /* START_NSVIEW_LAYOUT_PASS */
++    // a new size changes what -layout has to arrange; setNeedsLayout: also marks the ancestors, so a
++    // view below the first level is reached by the window pass, and queues the window for a display
++    [self setNeedsLayout: YES];
++    /* END_NSVIEW_LAYOUT_PASS */
+ 
+     NSSize oldSize = _bounds.size;
+ 
+@@ -1392,6 +1406,15 @@
+ 
+ - (void) _setSuperview: superview {
+     _superview = superview;
++
++    /* START_NSVIEW_LAYOUT_PASS */
++    // a view joining a tree brings its layout marks with it: the ancestors up to the first
++    // already-marked one learn a descendant needs layout, so the window pass reaches it
++    if (superview != nil && (_needsLayout || _hasDescendantNeedsLayout)) {
++        for (NSView *p = superview; p != nil && !p->_hasDescendantNeedsLayout; p = p->_superview)
++            p->_hasDescendantNeedsLayout = YES;
++    }
++    /* END_NSVIEW_LAYOUT_PASS */
+ 
+     [_window invalidateCursorRectsForView: self]; // this also invalidates
+                                                   // tracking areas
+@@ -2868,6 +2891,69 @@
+     if (_needsDisplay)
+         [[self window] setViewsNeedDisplay: YES];
+ }
++
++/* START_NSVIEW_LAYOUT_PASS */
++- (BOOL) needsLayout {
++    return _needsLayout;
++}
++
++- (void) setNeedsLayout: (BOOL) flag {
++    _needsLayout = flag;
++    if (flag) {
++        // mark the ancestors up to the first already-marked one, so the window pass reaches this view
++        for (NSView *p = _superview; p != nil && !p->_hasDescendantNeedsLayout; p = p->_superview)
++            p->_hasDescendantNeedsLayout = YES;
++        // without this no display pass is ever scheduled and nobody runs the layout
++        [[self window] setViewsNeedDisplay: YES];
++    }
++}
++
++- (void) layout {
++    _needsLayout = NO;
++}
++
++- (void) _dropLayoutMarks {
++    _needsLayout = NO;
++    if (!_hasDescendantNeedsLayout)
++        return;
++    _hasDescendantNeedsLayout = NO;
++    for (NSView *child in _subviews)
++        [child _dropLayoutMarks];
++}
++
++- (void) layoutSubtreeIfNeeded {
++    if (!_needsLayout && !_hasDescendantNeedsLayout)
++        return;
++    // a -layout can mark views again (itself or a sibling already walked past); the rounds are
++    // bounded so a view that keeps invalidating cannot hang the pass
++    int round;
++    for (round = 0; round < 10; round++) {
++        if (_needsLayout) {
++            // the flag is cleared before -layout runs: an override that does not call super must not
++            // leave it set, or the pass would never end
++            _needsLayout = NO;
++            [self layout];
++        }
++        _hasDescendantNeedsLayout = NO;
++        // a -layout can remove or reparent a sibling: walk a copy and visit only the children that
++        // still belong here
++        NSArray *children = [_subviews copy];
++        for (NSView *child in children) {
++            if ([child superview] == self)
++                [child layoutSubtreeIfNeeded];
++        }
++        [children release];
++        // decide by the marks, not by who was visited: a mark a -layout raised rises to this view,
++        // so a sibling marked after it was walked is caught here and laid out in the next round
++        if (!_needsLayout && !_hasDescendantNeedsLayout)
++            break;
++    }
++    if (round >= 10) {
++        // the bound was reached with marks left: drop them so the pass ends instead of repeating
++        [self _dropLayoutMarks];
++    }
++}
++/* END_NSVIEW_LAYOUT_PASS */
+ 
+ - (void) setNeedsDisplayInRect: (NSRect) rect {
+     // also when the rect is out of sight: the store no longer shows the view
+diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -2296,6 +2296,12 @@
+     }
+ }
+ 
++/* START_NSWINDOW_LAYOUT_PASS */
++- (void) layoutIfNeeded {
++    [_backgroundView layoutSubtreeIfNeeded];
++}
++/* END_NSWINDOW_LAYOUT_PASS */
++
+ - (void) displayIfNeeded {
+     // this call answers whatever was queued; a mark made from here on queues again
+     __atomic_store_n(&_displayScheduled, NO, __ATOMIC_SEQ_CST);
+@@ -2314,6 +2320,11 @@
+         return;
+     }
+     // END_NSWINDOW_MINIATURIZED_DRAWING
++
++    /* START_NSWINDOW_LAYOUT_PASS */
++    // the views lay themselves out before they draw, as on macOS: -layout runs inside the display cycle
++    [self layoutIfNeeded];
++    /* END_NSWINDOW_LAYOUT_PASS */
+ 
+     // cleared before the views draw: one marked while they do must not be forgotten with this pass
+     [self setViewsNeedDisplay: NO];
+@@ -2365,6 +2376,10 @@
+         [_backgroundView setNeedsDisplay: YES];
+         return;
+     }
++    /* START_NSWINDOW_LAYOUT_PASS */
++    // as in -displayIfNeeded: lay out before drawing
++    [self layoutIfNeeded];
++    /* END_NSWINDOW_LAYOUT_PASS */
+     @autoreleasepool {
+         if ([NSGraphicsContext quartzDebuggingIsEnabled]) {
+             // Show all the views getting redrawn.
+diff --git a/AppKit/include/AppKit/NSView.h b/AppKit/include/AppKit/NSView.h
+--- a/AppKit/include/AppKit/NSView.h
++++ b/AppKit/include/AppKit/NSView.h
+@@ -143,10 +143,19 @@
+ /* START_NSVIEW_CONCURRENT_DRAW */
+     BOOL _canDrawConcurrently;
+ /* END_NSVIEW_CONCURRENT_DRAW */
++/* START_NSVIEW_LAYOUT_PASS */
++    BOOL _needsLayout;
++    BOOL _hasDescendantNeedsLayout;
++/* END_NSVIEW_LAYOUT_PASS */
+ }
+ 
+ @property(class, readonly) BOOL requiresConstraintBasedLayout;
+ @property BOOL translatesAutoresizingMaskIntoConstraints;
++/* START_NSVIEW_LAYOUT_API */
++@property BOOL needsLayout;
++- (void) layout;
++- (void) layoutSubtreeIfNeeded;
++/* END_NSVIEW_LAYOUT_API */
+ 
+ + (NSView *) focusView;
+ + (NSMenu *) defaultMenu;
+diff --git a/AppKit/include/AppKit/NSWindow.h b/AppKit/include/AppKit/NSWindow.h
+--- a/AppKit/include/AppKit/NSWindow.h
++++ b/AppKit/include/AppKit/NSWindow.h
+@@ -562,6 +562,9 @@
+ - (void) flushWindowIfNeeded;
+ - (void) displayIfNeeded;
+ - (void) display;
++/* START_NSWINDOW_LAYOUT_PASS */
++- (void) layoutIfNeeded;
++/* END_NSWINDOW_LAYOUT_PASS */
+ 
+ - (void) invalidateShadow;
+ 
