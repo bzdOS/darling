@@ -1,0 +1,472 @@
+diff --git a/AppKit/NSPopUpButtonCell.m b/AppKit/NSPopUpButtonCell.m
+--- a/AppKit/NSPopUpButtonCell.m
++++ b/AppKit/NSPopUpButtonCell.m
+@@ -23,6 +23,7 @@
+ #import <AppKit/NSImage.h>
+ #import <AppKit/NSMenu.h>
+ #import <AppKit/NSPopUpButtonCell.h>
++#import <AppKit/NSPopUpView.h>
+ #import <AppKit/NSPopUpWindow.h>
+ #import <AppKit/NSRaise.h>
+ #import <Foundation/NSKeyedArchiver.h>
+@@ -489,7 +490,9 @@
+               ofView: (NSView *) controlView
+         untilMouseUp: (BOOL) flag
+ {
+-    NSPoint origin = [controlView bounds].origin;
++    // The anchor rect is the argument: for a standalone cell it is the fake
++    // control view's bounds, not the bounds of the control view itself.
++    NSPoint origin = cellFrame.origin;
+ 
+ #if 0
+    // Note: the min options don't mean much unless we don't have room for the menu, so either way we just pop
+@@ -512,15 +515,21 @@
+     origin = [controlView convertPoint: origin toView: nil];
+     origin = [[controlView window] convertBaseToScreen: origin];
+ 
+-    [[_menu delegate] menuNeedsUpdate: _menu];
+-    //	[[_menu delegate] menuWillOpen: _menu];
++    // update calls the optional menuNeedsUpdate: on the delegate with a
++    // respondsToSelector: check. It runs on the original menu before the
++    // pulls-down display copy, so the delegate always receives its own menu.
++    [_menu update];
++
+     NSMenu *menu = _menu;
+     if (_pullsDown && [_menu numberOfItems]) {
+-        // Don't display the first item for pullDowns controls
++        // Don't display the first item for pullDowns controls; the copy is
++        // display only and is never passed to delegate callbacks.
+         menu = [[_menu copy] autorelease];
+         [menu removeItemAtIndex: 0];
+     }
+-    [menu update];
++
++    if ([[_menu delegate] respondsToSelector: @selector(menuWillOpen:)])
++        [[_menu delegate] menuWillOpen: _menu];
+ 
+     NSPopUpWindow *window = [[NSPopUpWindow alloc]
+             initWithFrame: NSMakeRect(origin.x, origin.y, cellFrame.size.width,
+@@ -535,7 +544,27 @@
+     else
+         [window selectItemAtIndex: _selectedIndex];
+ 
+-    NSInteger itemIndex = [window runTrackingWithEvent: event];
++    NSView *popupLeadingView = [[[window contentView] subviews] firstObject];
++    [_menu _setTrackingView: popupLeadingView];
++
++    // The list belongs to the window of the control: a window with no parent is a toplevel of its own, and
++    // a Wayland compositor puts that where it likes, not at the control. addChildWindow: shows the child
++    // at once, so its final frame is set first, and tracking runs on the view without moving the frame again.
++    NSPopUpView *popupView = (NSPopUpView *) popupLeadingView;
++    NSSize popupSize = [popupView sizeForContents];
++    NSRect popupSelected = [popupView rectForSelectedItem];
++    NSRect popupFrame = [window frame];
++    popupFrame.size = popupSize;
++    popupFrame.origin.y -= (popupSize.height - popupSelected.origin.y) - popupSelected.size.height;
++    [window setFrame: popupFrame display: NO];
++    [popupView setFrameSize: popupSize];
++    [popupView setFrameOrigin: NSMakePoint(0, 0)];
++    [popupView setNeedsDisplay: YES];
++    NSWindow *parentWindow = [controlView window];
++    [parentWindow addChildWindow: window ordered: NSWindowAbove];
++
++    NSInteger itemIndex = [popupView runTrackingWithEvent: event];
++    [_menu _setTrackingView: nil];
+     if (itemIndex != NSNotFound) {
+         if (_pullsDown) {
+             // remember that thing we did with the first menu item?
+@@ -543,13 +572,18 @@
+         }
+         // We can be embedded in controls other than a PopUpButton - so don't
+         // assume selectItemAtIndex: is available
++        _selectedIndex = itemIndex;
+         if ([controlView respondsToSelector: @selector(selectItemAtIndex:)]) {
+             [(id) controlView selectItemAtIndex: itemIndex];
+         }
+     }
+-    _selectedIndex = (itemIndex == NSNotFound) ? -1 : itemIndex;
++    // Cancel (Esc or a click outside) returns NSNotFound: the previous
++    // selection stays and no action is sent.
++    [parentWindow removeChildWindow: window];
+     [window close]; // release when closed=YES
+-                    //	[[_menu delegate] menuDidClose: _menu];
++
++    if ([[_menu delegate] respondsToSelector: @selector(menuDidClose:)])
++        [[_menu delegate] menuDidClose: _menu];
+ 
+     return itemIndex != NSNotFound;
+ }
+@@ -588,4 +622,30 @@
+     }
+ }
+ 
++// A standalone cell (not an NSPopUpButton) is driven by attach/performClick:
++// performClick runs the same tracking flow as trackMouse:inRect:ofView:
++// untilMouseUp: and then sends the chosen item's own action to its target;
++// cancelTrackingWithoutAnimation ends an in-progress show from a timer.
++- (void) attachPopUpWithFrame: (NSRect) cellFrame inView: (NSView *) controlView {
++    // performClickWithFrame:inView: runs the whole show with the same frame
++    // and view; Chrome always passes both, so nothing is stored between calls.
++    (void)cellFrame;
++    (void)controlView;
++}
++
++- (void) performClickWithFrame: (NSRect) cellFrame inView: (NSView *) controlView {
++    BOOL selected = [self trackMouse: nil
++                              inRect: cellFrame
++                              ofView: controlView
++                        untilMouseUp: NO];
++    if (selected) {
++        NSMenuItem *item = [_menu itemAtIndex: _selectedIndex];
++        [NSApp sendAction: [item action] to: [item target] from: item];
++    }
++}
++
++- (void) dismissPopUp {
++    [_menu cancelTrackingWithoutAnimation];
++}
++
+ @end
+diff --git a/AppKit/NSPopUpView.m b/AppKit/NSPopUpView.m
+--- a/AppKit/NSPopUpView.m
++++ b/AppKit/NSPopUpView.m
+@@ -21,9 +21,12 @@
+ #import <AppKit/NSGraphicsStyle.h>
+ #import <AppKit/NSMenuItem.h>
+ #import <AppKit/NSPopUpView.h>
++#import <objc/runtime.h>
+ #import <AppKit/NSStringDrawer.h>
+ 
+ enum { KEYBOARD_INACTIVE, KEYBOARD_ACTIVE, KEYBOARD_OK, KEYBOARD_CANCEL };
++
++static char kPopupTrackingCancelKey;
+ 
+ // TODO : NSPopUpView should at least inherit from NSMenuView - we have plenty
+ // of common code here
+@@ -515,9 +518,17 @@
+         STATE_MOUSEUP,
+         STATE_EXIT
+     } state = STATE_FIRSTMOUSEDOWN;
+-    NSPoint firstLocation, point = [event locationInWindow];
++    NSPoint point = [event locationInWindow];
++    NSPoint firstLocation;
++    if (event != nil) {
++        firstLocation = [[event window] convertBaseToScreen: point];
++    } else {
++        // performClickWithFrame: opens with no event; anchor at the real
++        // pointer position so a stationary release is not read as a drag
++        // from the window origin.
++        firstLocation = [NSEvent mouseLocation];
++    }
+     NSInteger initialSelectedIndex = _selectedIndex;
+-    firstLocation = point;
+ 
+     // Make sure we get mouse moved events, too, so we can respond apporpiately
+     // to click-click actions as well as of click-and-drag
+@@ -532,6 +543,8 @@
+     // Make sure we know if the user clicks away from the app in the middle of
+     // this
+     BOOL cancelled = NO;
++    objc_setAssociatedObject(self, &kPopupTrackingCancelKey, nil,
++                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ 
+     NSRect screenVisible =
+             NSInsetRect([[[self window] screen] visibleFrame], 0, 4);
+@@ -575,19 +588,35 @@
+ 
+             case KEYBOARD_CANCEL:
+                 _selectedIndex = initialSelectedIndex;
++                cancelled = YES;
+             case KEYBOARD_OK:
+                 state = STATE_EXIT;
+                 break;
+             }
+-        } else
++        } else if ([event type] == NSMouseMoved ||
++                   [event type] == NSLeftMouseDragged ||
++                   [event type] == NSLeftMouseUp) {
++            // Only pointer movement or a mouse button leaves keyboard
++            // navigation; periodic ticks and wake events keep the selection.
+             _keyboardUIState = KEYBOARD_INACTIVE;
++        }
+ 
+         if ([event type] == NSAppKitDefined) {
+             if ([event subtype] == NSApplicationDeactivated) {
+                 cancelled = YES;
+             }
+         }
++
++        if ([self _menuTrackingCancelled]) {
++            cancelled = YES;
++            _selectedIndex = initialSelectedIndex;
++            state = STATE_EXIT;
++        }
+         point = [NSEvent mouseLocation];
++        if ([event type] == NSLeftMouseUp && [event window] != nil) {
++            // The release counts where it happened, wherever the pointer went after it.
++            point = [[event window] convertBaseToScreen: [event locationInWindow]];
++        }
+         if (mouseMoved == NO) {
+             mouseMoved = ABS(point.x - firstLocation.x) > 2. ||
+                          ABS(point.y - firstLocation.y) > 2.;
+@@ -613,7 +642,10 @@
+                 if (change)
+                     [[self window] setFrameOrigin: origin];
+             }
+-        } else {
++        } else if (mouseMoved && _keyboardUIState == KEYBOARD_INACTIVE) {
++            // Outside the list: clear the hover selection only once the
++            // pointer actually moved, so a keyboard-opened list keeps its
++            // selection while the pointer sits still outside.
+             [self updateSelectedIndex: -1];
+         }
+         // Convert the global point to view coordinates
+@@ -624,6 +656,14 @@
+             // Periodic events are just there for autoscroll so we're done with
+             // this one
+             continue;
++        }
++
++        if ([event type] == NSLeftMouseUp) {
++            // The motion before the release may have come as an enter with no event of its own, so the
++            // item is still the one of the previous point: take the item under the release.
++            NSInteger released = [self itemIndexForPoint: point];
++            if (released != NSNotFound)
++                [self updateSelectedIndex: released];
+         }
+ 
+         switch (state) {
+@@ -665,7 +705,19 @@
+ 
+     _keyboardUIState = KEYBOARD_INACTIVE;
+ 
++    if (cancelled)
++        return NSNotFound;
+     return (_selectedIndex == -1) ? NSNotFound : _selectedIndex;
++}
++
++- (void) _menuTrackingCancel {
++    objc_setAssociatedObject(self, &kPopupTrackingCancelKey,
++                             [NSNumber numberWithBool: YES],
++                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++}
++
++- (BOOL) _menuTrackingCancelled {
++    return [objc_getAssociatedObject(self, &kPopupTrackingCancelKey) boolValue];
+ }
+ 
+ - (void) keyDown: (NSEvent *) event {
+diff --git a/AppKit/NSMenu.subproj/NSMenu.m b/AppKit/NSMenu.subproj/NSMenu.m
+--- a/AppKit/NSMenu.subproj/NSMenu.m
++++ b/AppKit/NSMenu.subproj/NSMenu.m
+@@ -42,6 +42,41 @@
+ 
+ @synthesize showsStateColumn = _showsStateColumn;
+ @synthesize identifier = _identifier;
++@synthesize userInterfaceLayoutDirection = _userInterfaceLayoutDirection;
++
++// While a menu is on screen it remembers the view running its tracking
++// loop. cancelTracking marks that view and posts an AppKit-defined event so
++// the modal loop wakes at once (both tracking masks let it through), even
++// when the cancel arrives from a timer or block inside the loop; the loop
++// then exits on the view's own cancel flag.
++- (void) _setTrackingView: (NSView *) view {
++    _trackingView = view;
++}
++
++- (void) cancelTracking {
++    NSView *view = _trackingView;
++    if (view == nil)
++        return;
++    if ([view _menuTrackingCancelled])
++        return;
++
++    [view _menuTrackingCancel];
++
++    NSEvent *wake = [NSEvent otherEventWithType: NSAppKitDefined
++                                       location: NSZeroPoint
++                                   modifierFlags: 0
++                                       timestamp: 0
++                                    windowNumber: 0
++                                       context: nil
++                                         subtype: 0
++                                           data1: 0
++                                           data2: 0];
++    [NSApp postEvent: wake atStart: YES];
++}
++
++- (void) cancelTrackingWithoutAnimation {
++    [self cancelTracking];
++}
+ 
+ + (void) popUpContextMenu: (NSMenu *) menu
+                 withEvent: (NSEvent *) event
+@@ -59,7 +94,9 @@
+         [menuWindow setFrameTopLeftPoint: [window convertBaseToScreen: point]];
+         [menuWindow orderFront: nil];
+ 
++        [menu _setTrackingView: menuView];
+         item = [menuView trackForEvent: event];
++        [menu _setTrackingView: nil];
+ 
+         [menuWindow close];
+ 
+diff --git a/AppKit/NSMenu.subproj/NSMenuView.m b/AppKit/NSMenu.subproj/NSMenuView.m
+--- a/AppKit/NSMenu.subproj/NSMenuView.m
++++ b/AppKit/NSMenu.subproj/NSMenuView.m
+@@ -21,6 +21,7 @@
+ #import <AppKit/NSMenuView.h>
+ #import <AppKit/NSMenuWindow.h>
+ #import <AppKit/NSRaise.h>
++#import <objc/runtime.h>
+ 
+ enum {
+     kNSMenuKeyboardNavigationNone,
+@@ -30,6 +31,8 @@
+     kNSMenuKeyboardNavigationRight,
+     kNSMenuKeyboardNavigationLetter
+ };
++
++static char kMenuViewTrackingCancelKey;
+ 
+ @implementation NSMenuView
+ 
+@@ -165,6 +168,8 @@
+     int keyboardNavigationAction = kNSMenuKeyboardNavigationNone;
+ 
+     BOOL cancelled = NO;
++    objc_setAssociatedObject(self, &kMenuViewTrackingCancelKey, nil,
++                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+     NSTimer* delaySubmenu = nil;
+     NSRect lastRect = NSMakeRect(0,0,0,0);
+ 
+@@ -533,6 +538,11 @@
+             }
+         }
+ 
++        if ([self _menuTrackingCancelled]) {
++            cancelled = YES;
++            state = STATE_EXIT;
++        }
++
+         if (cancelled == NO && [event type] != NSAppKitDefined &&
+             [event type] != NSKeyDown) {
+ 
+@@ -632,6 +642,16 @@
+     return ([item isEnabled]) ? item : (NSMenuItem *) nil;
+ }
+ 
++- (void) _menuTrackingCancel {
++    objc_setAssociatedObject(self, &kMenuViewTrackingCancelKey,
++                             [NSNumber numberWithBool: YES],
++                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++}
++
++- (BOOL) _menuTrackingCancelled {
++    return [objc_getAssociatedObject(self, &kMenuViewTrackingCancelKey) boolValue];
++}
++
+ - (void) mouseDown: (NSEvent *) event {
+     BOOL didAccept = [[self window] acceptsMouseMovedEvents];
+     NSMenuItem *item;
+diff --git a/AppKit/include/AppKit/NSMenu.h b/AppKit/include/AppKit/NSMenu.h
+--- a/AppKit/include/AppKit/NSMenu.h
++++ b/AppKit/include/AppKit/NSMenu.h
+@@ -20,6 +20,7 @@
+ #import <AppKit/AppKitExport.h>
+ #import <Foundation/Foundation.h>
+ #import <AppKit/NSUserInterfaceItemIdentification.h>
++#import <AppKit/NSApplication.h>
+ 
+ @class NSScreen, NSMenu, NSMenuItem, NSWindow, NSEvent, NSView;
+ 
+@@ -39,9 +40,12 @@
+     id<NSMenuDelegate> _delegate;
+     BOOL _showsStateColumn;
+     NSUserInterfaceItemIdentifier _identifier;
++    NSUserInterfaceLayoutDirection _userInterfaceLayoutDirection;
++    NSView *_trackingView;
+ }
+ 
+ @property BOOL showsStateColumn;
++@property NSUserInterfaceLayoutDirection userInterfaceLayoutDirection;
+ 
+ + (void) popUpContextMenu: (NSMenu *) menu
+                 withEvent: (NSEvent *) event
+@@ -100,6 +104,18 @@
+ - (void) setDelegate: (id<NSMenuDelegate>) object;
+ - (id<NSMenuDelegate>) delegate;
+ 
++- (void) cancelTracking;
++- (void) cancelTrackingWithoutAnimation;
++- (void) _setTrackingView: (NSView *) view;
++
++@end
++
++// The view running a menu tracking loop implements these. cancelTracking
++// marks the leading view directly: a popup window tracks a display copy of
++// its menu, so a flag kept on the menu can be set on the wrong object.
++@interface NSObject (NSMenuTrackingCancel)
++- (void) _menuTrackingCancel;
++- (BOOL) _menuTrackingCancelled;
+ @end
+ 
+ @interface NSObject (NSMenu_validateItem)
+diff --git a/AppKit/include/AppKit/NSPopUpButtonCell.h b/AppKit/include/AppKit/NSPopUpButtonCell.h
+--- a/AppKit/include/AppKit/NSPopUpButtonCell.h
++++ b/AppKit/include/AppKit/NSPopUpButtonCell.h
+@@ -88,4 +88,8 @@
+ 
+ - (void) synchronizeTitleAndSelectedItem;
+ 
++- (void) attachPopUpWithFrame: (NSRect) cellFrame inView: (NSView *) controlView;
++- (void) performClickWithFrame: (NSRect) cellFrame inView: (NSView *) controlView;
++- (void) dismissPopUp;
++
+ @end
+diff --git a/AppKit/Wayland.backend/WaylandWindow.h b/AppKit/Wayland.backend/WaylandWindow.h
+--- a/AppKit/Wayland.backend/WaylandWindow.h
++++ b/AppKit/Wayland.backend/WaylandWindow.h
+@@ -135,6 +135,7 @@
+     BOOL _frameImposed;   // the configure in force is of a maximized or a full screen window
+     BOOL _hasOwnFrame;    // _ownFrame is the one to come back to from that
+     O2Rect _ownFrame;
++    CGPoint _chosenOrigin; // the place AppKit gave last, from the top left; fitting to the screen does not change it
+     BOOL _fullScreenAsked; // of the compositor, which has not shown the state of _styleMask yet
+     /* END_WAYLAND_ASSIGNED_FRAME */
+     int _level;
+diff --git a/AppKit/Wayland.backend/WaylandWindow.m b/AppKit/Wayland.backend/WaylandWindow.m
+--- a/AppKit/Wayland.backend/WaylandWindow.m
++++ b/AppKit/Wayland.backend/WaylandWindow.m
+@@ -321,6 +321,7 @@
+     _waylandDisplay = (WaylandDisplay *) [NSDisplay currentDisplay];
+ 
+     _frame = [self transformFrame: [delegate frame]];
++    _chosenOrigin = _frame.origin;
+     /* Guard against a zero-size buffer (X11Window does the equivalent via
+      * XCreateWindow silently accepting 0, but a wl_shm buffer with 0
+      * bytes is nonsensical) — same floor X11Window's own
+@@ -779,6 +780,15 @@
+         /* the minimum wins over a smaller maximum, as in NSWindow */
+         frame.size.width = fmax(fmin(frame.size.width, _maxSize.width), _minSize.width);
+         frame.size.height = fmax(fmin(frame.size.height, _maxSize.height), _minSize.height);
++        /* The compositor does not say where it puts the window. It has just fitted the window to the screen, so a
++         * place that leaves a part of that size off the screen is not where the window is. It is counted from the
++         * chosen place each time: a size that comes in passing would shift the window for good otherwise. */
++        NSArray *screens = [[NSDisplay currentDisplay] screens];
++        if ([screens count] > 0) {
++            NSSize screen = [(NSScreen *) [screens objectAtIndex: 0] frame].size;
++            frame.origin.x = fmax(0, fmin(_chosenOrigin.x, screen.width - frame.size.width));
++            frame.origin.y = fmax(0, fmin(_chosenOrigin.y, screen.height - frame.size.height));
++        }
+     }
+     return frame;
+ }
+@@ -1188,6 +1198,7 @@
+     if (_frameImposed || NSEqualRects(newFrame, _frame))
+         return;
+     _hasOwnFrame = NO; // chosen while the window was off the screen: it is not to go back to an older one
++    _chosenOrigin = newFrame.origin;
+     [self _takeFrame: newFrame];
+ }
+ 

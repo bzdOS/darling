@@ -1381,3 +1381,5 @@ foundation foundation-system-version.patch
 cocotron cocotron-finder-small-names.patch
 # foundation-finder-small-names: NSURLComponents and NSURLQueryItem; checked by url-components-probe.
 foundation foundation-finder-small-names.patch
+# cocotron-popup-cell.patch: standalone popup cell attach/performClick/cancel, item action on selection, cancel keeps selection, menu cancelTracking and layout direction, menuWillOpen/DidClose once, and the place of a window fitted to the screen; checked by popup-cell-probe and window-compositor-size-probe.
+cocotron cocotron-popup-cell.patch
