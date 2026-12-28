@@ -1387,3 +1387,6 @@ cocotron cocotron-popup-cell.patch
 corefoundation corefoundation-url-resource-values.patch
 # foundation-url-resource-values: declarations of the resource value cache methods; checked by url-resource-values-probe.
 foundation foundation-url-resource-values.patch
+# corefoundation-url-values-to-disk: CFURLSetPropertyForKey writes date, hidden, immutable,
+# backup exclusion and name to disk; checked by url-values-to-disk-probe.
+corefoundation corefoundation-url-values-to-disk.patch

@@ -1,0 +1,485 @@
+diff --git a/NSURL.m b/NSURL.m
+--- a/NSURL.m
++++ b/NSURL.m
+@@ -17,9 +17,12 @@
+ #import <objc/runtime.h>
+ #include <sys/statvfs.h>
+ #include <sys/stat.h>
++#include <sys/xattr.h>
++#include <unistd.h>
+ #include <dlfcn.h>
+ #include <errno.h>
+ #include <limits.h>
++#include <math.h>
+ 
+ #define STACK_BUFFER_SIZE 100 // pretty safe bet this will be quite unlikely to use more than this since there are only 94 properties
+ 
+@@ -170,6 +173,13 @@
+     CFRelease(underlyingError);
+ };
+ 
++// The disk counts from 1970, a CFDate from 2001.
++static CFDateRef dateFromTimespec(struct timespec at)
++{
++    return CFDateCreate(kCFAllocatorDefault,
++        (CFAbsoluteTime)at.tv_sec - kCFAbsoluteTimeIntervalSince1970 + (CFAbsoluteTime)at.tv_nsec / NSEC_PER_SEC);
++}
++
+ static Boolean CFURLStat(CFURLRef url, struct stat *info) {
+     UInt8 path[PATH_MAX] = { 0 };
+ 
+@@ -284,9 +294,17 @@
+         {
+             isHidden = CFStringGetCharacterAtIndex(lastPathComp, 0) == '.';
+         }
++        CFRelease(lastPathComp);
++
++        UInt8 path[PATH_MAX] = { 0 };
++        struct stat flagsInfo;
++        if (!isHidden && CFURLGetFileSystemRepresentation(url, true, path, PATH_MAX) &&
++            lstat((const char *)path, &flagsInfo) == 0 && (flagsInfo.st_flags & UF_HIDDEN))
++        {
++            isHidden = true;
++        }
+ 
+         value = isHidden ? kCFBooleanTrue : kCFBooleanFalse;
+-        CFRelease(lastPathComp);
+     }
+     else if (CFEqual(key, kCFURLHasHiddenExtensionKey))
+     {
+@@ -297,8 +315,7 @@
+         // Key for the resource’s creation date, returned as a CFDate object if the volume supports creation dates, or nil if creation dates are unsupported.
+         if (CFURLStat(url, &info))
+         {
+-            CFTimeInterval t = (CFTimeInterval)(info.st_ctime * NSEC_PER_SEC + info.st_ctimespec.tv_nsec) / (CFTimeInterval)NSEC_PER_SEC;
+-            value = CFDateCreate(kCFAllocatorDefault, t);
++            value = dateFromTimespec(info.st_ctimespec);
+         }
+         else
+         {
+@@ -309,8 +326,7 @@
+     {
+         if (CFURLStat(url, &info))
+         {
+-            CFTimeInterval t = (CFTimeInterval)(info.st_atime * NSEC_PER_SEC + info.st_atimespec.tv_nsec) / (CFTimeInterval)NSEC_PER_SEC;
+-            value = CFDateCreate(kCFAllocatorDefault, t);
++            value = dateFromTimespec(info.st_atimespec);
+         }
+         else
+         {
+@@ -321,8 +337,7 @@
+     {
+         if (CFURLStat(url, &info))
+         {
+-            CFTimeInterval t = (CFTimeInterval)(info.st_mtime * NSEC_PER_SEC + info.st_mtimespec.tv_nsec) / (CFTimeInterval)NSEC_PER_SEC;
+-            value = CFDateCreate(kCFAllocatorDefault, t);
++            value = dateFromTimespec(info.st_mtimespec);
+         }
+         else
+         {
+@@ -333,8 +348,7 @@
+     {
+         if (CFURLStat(url, &info))
+         {
+-            CFTimeInterval t = (CFTimeInterval)(info.st_mtime * NSEC_PER_SEC + info.st_mtimespec.tv_nsec) / (CFTimeInterval)NSEC_PER_SEC;
+-            value = CFDateCreate(kCFAllocatorDefault, t);
++            value = dateFromTimespec(info.st_ctimespec);
+         }
+         else
+         {
+@@ -509,7 +523,21 @@
+     }
+     else if (CFEqual(key, kCFURLIsExcludedFromBackupKey))
+     {
+-        value = kCFBooleanTrue;
++        UInt8 path[PATH_MAX] = { 0 };
++        if (CFURLGetFileSystemRepresentation(url, true, path, PATH_MAX))
++        {
++            char attrValue[4096];
++            ssize_t got = getxattr((const char *)path, "com.apple.metadata:com_apple_backup_excludeItem",
++                attrValue, sizeof(attrValue), 0, 0);
++            if (got >= 0)
++                value = kCFBooleanTrue;
++            else if (errno == ENOATTR)
++                value = kCFBooleanFalse;
++            else
++                posixError(error);
++        }
++        else
++            posixError(error);
+     }
+     else if (CFEqual(key, kCFURLFileResourceTypeKey))
+     {
+@@ -793,14 +821,200 @@
+     return props;
+ }
+ 
++#define kCFURLBackupExcludeItemAttr "com.apple.metadata:com_apple_backup_excludeItem"
++#define kCFURLBackupExcludeItemValue CFSTR("com.apple.backupd")
++
++// An error of the Cocoa domain with the path of the file and the system error that is behind it.
++static CFErrorRef CFURLCreateReadError(CFURLRef url, CFIndex code, int systemError)
++{
++    CFTypeRef keys[2] = { NULL };
++    CFTypeRef values[2] = { NULL };
++    CFIndex count = 0;
++    CFStringRef path = CFURLCopyFileSystemPath(url, kCFURLPOSIXPathStyle);
++
++    if (path != NULL)
++    {
++        keys[count] = CFSTR("NSFilePath");
++        values[count++] = path;
++    }
++
++    if (systemError != 0)
++    {
++        CFErrorRef underlying = CFErrorCreate(kCFAllocatorDefault, kCFErrorDomainPOSIX, systemError, NULL);
++        if (underlying != NULL)
++        {
++            keys[count] = kCFErrorUnderlyingErrorKey;
++            values[count++] = underlying;
++        }
++    }
++
++    CFErrorRef error = CFErrorCreateWithUserInfoKeysAndValues(kCFAllocatorDefault, CFSTR("NSCocoaErrorDomain"), code,
++        (const void *const *)keys, (const void *const *)values, count);
++
++    for (CFIndex idx = 0; idx < count; idx++)
++    {
++        CFRelease(values[idx]);
++    }
++
++    return error;
++}
++
++static CFIndex urlWriteErrorCode(int err)
++{
++    switch (err)
++    {
++        case ENOENT: return 4;             /* NSFileNoSuchFileError */
++        case EACCES:
++        case EPERM: return 513;            /* NSFileWriteNoPermissionError */
++        case EEXIST: return 516;           /* NSFileWriteFileExistsError */
++        case EROFS: return 642;            /* NSFileWriteVolumeReadOnlyError */
++        case ENOSPC: return 640;           /* NSFileWriteOutOfSpaceError */
++        default: return 512;               /* NSFileWriteUnknownError */
++    }
++}
++
++static void setUrlWriteError(CFURLRef url, int err, CFErrorRef *error)
++{
++    if (error != NULL)
++        *error = CFURLCreateReadError(url, urlWriteErrorCode(err), err);
++}
++
++static int urlPathBuffer(CFURLRef url, char *path, size_t size)
++{
++    if (!CFURLGetFileSystemRepresentation(url, true, (UInt8 *)path, (CFIndex)size))
++        return ENOENT;
++    return 0;
++}
++
++static Boolean isDiskWriteKey(CFStringRef key)
++{
++    return CFEqual(key, kCFURLNameKey) ||
++           CFEqual(key, kCFURLContentModificationDateKey) ||
++           CFEqual(key, kCFURLContentAccessDateKey) ||
++           CFEqual(key, kCFURLIsHiddenKey) ||
++           CFEqual(key, kCFURLIsUserImmutableKey) ||
++           CFEqual(key, kCFURLIsExcludedFromBackupKey);
++}
++
++static int writeTimes(const char *path, CFDateRef date, Boolean isAccess)
++{
++    double unixTime = CFDateGetAbsoluteTime(date) + kCFAbsoluteTimeIntervalSince1970;
++    time_t secs = (time_t)floor(unixTime);
++    long nsecs = (long)((unixTime - (double)secs) * 1e9);
++    struct timespec times[2];
++    if (isAccess)
++    {
++        times[0].tv_sec = secs;
++        times[0].tv_nsec = nsecs;
++        times[1].tv_sec = 0;
++        times[1].tv_nsec = UTIME_OMIT;
++    }
++    else
++    {
++        times[0].tv_sec = 0;
++        times[0].tv_nsec = UTIME_OMIT;
++        times[1].tv_sec = secs;
++        times[1].tv_nsec = nsecs;
++    }
++    return utimensat(AT_FDCWD, path, times, AT_SYMLINK_NOFOLLOW) == 0 ? 0 : errno;
++}
++
++static int writeFlag(const char *path, u_long bit, Boolean set)
++{
++    struct stat st;
++    if (lstat(path, &st) != 0)
++        return errno;
++    u_long flags = set ? (st.st_flags | bit) : (st.st_flags & ~bit);
++    if (flags == st.st_flags)
++        return 0;
++    return lchflags(path, flags) == 0 ? 0 : errno;
++}
++
++static int writeName(CFURLRef url, CFStringRef newName)
++{
++    char oldPath[PATH_MAX], name[PATH_MAX], newPath[PATH_MAX * 2];
++    int err = urlPathBuffer(url, oldPath, sizeof(oldPath));
++    if (err != 0)
++        return err;
++    if (!CFStringGetCString(newName, name, sizeof(name), kCFStringEncodingUTF8) ||
++        name[0] == '\0' || strchr(name, '/') != NULL)
++        return EINVAL;
++    char *slash = strrchr(oldPath, '/');
++    int dirLen = slash != NULL ? (int)(slash + 1 - oldPath) : 0;     // with the slash, which is all there is of the root
++    if (snprintf(newPath, sizeof(newPath), "%.*s%s", dirLen, oldPath, name) >= (int)sizeof(newPath))
++        return ENAMETOOLONG;
++    if (strcmp(oldPath, newPath) == 0)
++        return 0;
++    struct stat st;
++    if (lstat(newPath, &st) == 0)
++        return EEXIST;
++    if (errno != ENOENT)
++        return errno;
++    return rename(oldPath, newPath) == 0 ? 0 : errno;
++}
++
++static int writeBackupExclusion(const char *path, Boolean exclude)
++{
++    if (!exclude)
++    {
++        if (getxattr(path, kCFURLBackupExcludeItemAttr, NULL, 0, 0, 0) < 0)
++            return errno == ENOATTR ? 0 : errno;
++        return removexattr(path, kCFURLBackupExcludeItemAttr, 0) == 0 ? 0 : errno;
++    }
++    CFDataRef data = CFPropertyListCreateData(kCFAllocatorDefault, kCFURLBackupExcludeItemValue,
++        kCFPropertyListBinaryFormat_v1_0, 0, NULL);
++    if (data == NULL)
++        return ENOMEM;
++    int rc = setxattr(path, kCFURLBackupExcludeItemAttr, CFDataGetBytePtr(data),
++        CFDataGetLength(data), 0, 0);
++    int err = rc == 0 ? 0 : errno;
++    CFRelease(data);
++    return err;
++}
++
+ static CFTypeRef CFURLSetPropertyForKey(CFURLRef url, CFStringRef key, CFTypeRef value, CFErrorRef *error) {
+     CFTypeRef acceptedValue = NULL;
++
++    if (isDiskWriteKey(key))
++    {
++        int err;
++        char path[PATH_MAX] = { 0 };
++        if (CFEqual(key, kCFURLNameKey))
++        {
++            err = CFGetTypeID(value) == CFStringGetTypeID() ? writeName(url, (CFStringRef)value) : EINVAL;
++        }
++        else if (CFEqual(key, kCFURLContentAccessDateKey) || CFEqual(key, kCFURLContentModificationDateKey))
++        {
++            if (CFGetTypeID(value) != CFDateGetTypeID())
++                err = EINVAL;
++            else if ((err = urlPathBuffer(url, path, sizeof(path))) == 0)
++                err = writeTimes(path, (CFDateRef)value, CFEqual(key, kCFURLContentAccessDateKey));
++        }
++        else if (CFEqual(key, kCFURLIsHiddenKey) || CFEqual(key, kCFURLIsUserImmutableKey))
++        {
++            if (CFGetTypeID(value) != CFBooleanGetTypeID())
++                err = EINVAL;
++            else if ((err = urlPathBuffer(url, path, sizeof(path))) == 0)
++                err = writeFlag(path, CFEqual(key, kCFURLIsHiddenKey) ? UF_HIDDEN : UF_IMMUTABLE,
++                    value == kCFBooleanTrue);
++        }
++        else
++        {
++            if (CFGetTypeID(value) != CFBooleanGetTypeID())
++                err = EINVAL;
++            else if ((err = urlPathBuffer(url, path, sizeof(path))) == 0)
++                err = writeBackupExclusion(path, value == kCFBooleanTrue);
++        }
++        if (err != 0)
++        {
++            setUrlWriteError(url, err, error);
++            return NULL;
++        }
++        return CFRetain(kCFBooleanTrue);
++    }
++
+     // Verify that these only set meta-data and not twiddle real file system items
+-    if (CFEqual(key, kCFURLNameKey) && CFGetTypeID(value) == CFStringGetTypeID())
+-    {
+-        acceptedValue = CFRetain(value);
+-    }
+-    else if (CFEqual(key, kCFURLLocalizedNameKey) && CFGetTypeID(value) == CFStringGetTypeID())
++    if (CFEqual(key, kCFURLLocalizedNameKey) && CFGetTypeID(value) == CFStringGetTypeID())
+     {
+         acceptedValue = CFRetain(value);
+     }
+@@ -808,18 +1022,6 @@
+     {
+         acceptedValue = CFRetain(value);
+     }
+-    else if (CFEqual(key, kCFURLIsRegularFileKey) && CFGetTypeID(value) == CFBooleanGetTypeID())
+-    {
+-        acceptedValue = CFRetain(value);
+-    }
+-    else if (CFEqual(key, kCFURLIsDirectoryKey) && CFGetTypeID(value) == CFBooleanGetTypeID())
+-    {
+-        acceptedValue = CFRetain(value);
+-    }
+-    else if (CFEqual(key, kCFURLIsSymbolicLinkKey) && CFGetTypeID(value) == CFBooleanGetTypeID())
+-    {
+-        acceptedValue = CFRetain(value);
+-    }
+     else if (CFEqual(key, kCFURLIsVolumeKey) && CFGetTypeID(value) == CFBooleanGetTypeID())
+     {
+         acceptedValue = CFRetain(value);
+@@ -832,14 +1034,6 @@
+     {
+         acceptedValue = CFRetain(value);
+     }
+-    else if (CFEqual(key, kCFURLIsUserImmutableKey) && CFGetTypeID(value) == CFBooleanGetTypeID())
+-    {
+-        acceptedValue = CFRetain(value);
+-    }
+-    else if (CFEqual(key, kCFURLIsHiddenKey) && CFGetTypeID(value) == CFBooleanGetTypeID())
+-    {
+-        acceptedValue = CFRetain(value);
+-    }
+     else if (CFEqual(key, kCFURLHasHiddenExtensionKey) && CFGetTypeID(value) == CFBooleanGetTypeID())
+     {
+         acceptedValue = CFRetain(value);
+@@ -848,14 +1042,6 @@
+     {
+         acceptedValue = CFRetain(value);
+     }
+-    else if (CFEqual(key, kCFURLContentAccessDateKey) && CFGetTypeID(value) == CFDateGetTypeID())
+-    {
+-        acceptedValue = CFRetain(value);
+-    }
+-    else if (CFEqual(key, kCFURLContentModificationDateKey) && CFGetTypeID(value) == CFDateGetTypeID())
+-    {
+-        acceptedValue = CFRetain(value);
+-    }
+     else if (CFEqual(key, kCFURLAttributeModificationDateKey) && CFGetTypeID(value) == CFDateGetTypeID())
+     {
+         acceptedValue = CFRetain(value);
+@@ -928,13 +1114,12 @@
+     {
+         // not supported
+     }
+-    else if (CFEqual(key, kCFURLIsExcludedFromBackupKey) && CFGetTypeID(value) == CFBooleanGetTypeID())
+-    {
+-        acceptedValue = CFRetain(value);
+-    }
+-    else if (CFEqual(key, kCFURLFileResourceTypeKey))
+-    {
+-        // not supported
++    else if (CFEqual(key, kCFURLFileResourceTypeKey) || CFEqual(key, kCFURLIsDirectoryKey) ||
++             CFEqual(key, kCFURLIsRegularFileKey) || CFEqual(key, kCFURLIsSymbolicLinkKey) ||
++             CFEqual(key, kCFURLFileSizeKey) || CFEqual(key, kCFURLTotalFileSizeKey) ||
++             CFEqual(key, kCFURLFileAllocatedSizeKey) || CFEqual(key, kCFURLTotalFileAllocatedSizeKey))
++    {
++        setUrlWriteError(url, EACCES, error);
+     }
+ 
+     return acceptedValue;
+@@ -942,21 +1127,25 @@
+ 
+ Boolean CFURLSetResourcePropertyForKey(CFURLRef url, CFStringRef key, CFTypeRef propertyValue, CFErrorRef *error)
+ {
+-    CFMutableDictionaryRef resourceInfo = CFURLResourceInfo(url);
+-
+     CFTypeRef value = CFURLSetPropertyForKey(url, key, propertyValue, error);
+-    
+-    CFURLResourceInfoUpdateRelease(resourceInfo, key, value);
+-
++
++    if (isDiskWriteKey(key))
++    {
++        if (value != NULL)
++        {
++            CFURLClearResourcePropertyCacheForKey(url, key);
++            CFRelease(value);
++            return true;
++        }
++        return false;
++    }
+     if (value != NULL)
+     {
++        CFURLResourceInfoUpdateRelease(CFURLResourceInfo(url), key, value);
+         CFRelease(value);
+         return true;
+     }
+-    else
+-    {
+-        return false;
+-    }
++    return false;
+ }
+ 
+ struct URLPropertyContext {
+@@ -975,7 +1164,19 @@
+     }
+ 
+     CFTypeRef acceptedValue = CFURLSetPropertyForKey(ctx->url, key, value, ctx->error);
+-    if (acceptedValue != NULL)
++    if (isDiskWriteKey((CFStringRef)key))
++    {
++        if (acceptedValue != NULL)
++        {
++            CFURLClearResourcePropertyCacheForKey(ctx->url, (CFStringRef)key);
++            CFRelease(acceptedValue);
++        }
++        else
++        {
++            *ctx->success = false;
++        }
++    }
++    else if (acceptedValue != NULL)
+     {
+         CFURLResourceInfoUpdate(ctx->resourceInfo, key, acceptedValue);
+         CFRelease(acceptedValue);
+@@ -1037,41 +1238,6 @@
+ {
+ #warning TODO: FIXME
+     return NULL;
+-}
+-
+-// An error of the Cocoa domain with the path of the file and the system error that is behind it.
+-static CFErrorRef CFURLCreateReadError(CFURLRef url, CFIndex code, int systemError)
+-{
+-    CFTypeRef keys[2] = { NULL };
+-    CFTypeRef values[2] = { NULL };
+-    CFIndex count = 0;
+-    CFStringRef path = CFURLCopyFileSystemPath(url, kCFURLPOSIXPathStyle);
+-
+-    if (path != NULL)
+-    {
+-        keys[count] = CFSTR("NSFilePath");
+-        values[count++] = path;
+-    }
+-
+-    if (systemError != 0)
+-    {
+-        CFErrorRef underlying = CFErrorCreate(kCFAllocatorDefault, kCFErrorDomainPOSIX, systemError, NULL);
+-        if (underlying != NULL)
+-        {
+-            keys[count] = kCFErrorUnderlyingErrorKey;
+-            values[count++] = underlying;
+-        }
+-    }
+-
+-    CFErrorRef error = CFErrorCreateWithUserInfoKeysAndValues(kCFAllocatorDefault, CFSTR("NSCocoaErrorDomain"), code,
+-        (const void *const *)keys, (const void *const *)values, count);
+-
+-    for (CFIndex idx = 0; idx < count; idx++)
+-    {
+-        CFRelease(values[idx]);
+-    }
+-
+-    return error;
+ }
+ 
+ Boolean CFURLResourceIsReachable(CFURLRef url, CFErrorRef *error)
