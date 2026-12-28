@@ -38,3 +38,4 @@ event-queue-keeps-probe 120
 layout-pass-probe 120
 file-dialog-path-probe 120
 window-scale-probe 120
+view-snapshot-probe 120
