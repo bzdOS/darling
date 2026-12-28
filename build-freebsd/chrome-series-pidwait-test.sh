@@ -44,6 +44,14 @@ chk 'grep -q "reason=no-inner-log" "$empty/chrome-sr-earlyfail.status"' early-no
 # the series itself starts the batch in the background and waits by pid
 chk 'grep -q "^BP=\$!" "$S" && grep -q "series_batch_wait \"\$BP\"" "$S"' batch-waited-by-pid
 
+# the processor seconds of a tree are the real ones, those of an ended child included: the child works until it has used
+# three seconds of processor by its own count, however long that takes on this machine
+sh -c 'python3 -c "import time
+while time.process_time() < 3: pass"; : >"$1"; exec sleep 600' burn "$T/burnt" & p=$!
+while [ ! -f "$T/burnt" ] && kill -0 "$p" 2>/dev/null; do sleep 0.2; done
+burnt=$(series_tree_cpu "$p"); kill "$p" 2>/dev/null; wait "$p" 2>/dev/null
+chk '[ "${burnt:-0}" -ge 2 ]' tree-cpu-counts-ended-children
+
 # START_LIMIT_CASES
 # the limit of the runs counts from the end of the gate; the gate has limits of its own and a sign that it is at work
 D=$T/src/build-freebsd
@@ -64,6 +72,12 @@ BATCH
 cat >"$T/bin/ps" <<'PS'
 #!/bin/sh
 case " $* " in *" -axww "*) exit 0 ;; esac
+# WORKER names a process whose tree has used two more processor seconds at every look at the processor times
+if [ "${1:-}" = -axS ] && [ -s "${WORKER:-}" ]; then
+	echo look >>"$WORKER.looks"
+	/bin/ps "$@"
+	exec echo "99999999 $(cat "$WORKER") 0:$(($(wc -l <"$WORKER.looks") * 2))"
+fi
 if [ -n "${DELAY_EXEC_NOW:-}" ] && [ "${2:-}" = "comm=" ] && [ "${3:-}" = "-p" ] && [ ! -f "$DELAY_EXEC_NOW" ]; then
 	: >"$DELAY_EXEC_NOW"
 	_i=0
@@ -114,12 +128,11 @@ series stalled 30 6 100 <<'CASE' &
 gate_begins
 while :; do sleep 0.3; done
 CASE
-# 4. a silent gate which works is left alone
-series busy 10 6 100 <<'CASE' &
-gate_begins
-python3 -c 'import time; end = time.time() + 14
-while time.time() < end: pass'
-gate_ends; echo BATCH-END
+# 4. a silent gate which works is left alone. Its processor seconds come from the ps above: those of a real process
+# would be the share of the machine which this test gets, and a full machine looks like a gate at rest
+SERIES_EXTRA_ENV="WORKER=$T/busy.batch" series busy 10 6 100 <<'CASE' &
+echo $$ >"$CASES/busy.batch"
+gate_begins; sleep 14; gate_ends; echo BATCH-END
 CASE
 # 5. a gate which goes on writing and never ends
 series endless 30 30 8 <<'CASE' &
@@ -149,7 +162,7 @@ CASE
 { held_run; echo 'darlingserver-delayed 60 & echo BATCH-END'; } | \
 	SERIES_EXTRA_ENV="DELAY_EXEC_NOW=$T/delay.now DELAY_REAL=$T/delayreal/darlingserver" \
 	series delayed 30 30 100 &
-_n=0; while [ ! -s "$T/told.series" ] && [ $_n -lt 50 ]; do sleep 0.2; _n=$((_n+1)); done
+while [ ! -s "$T/told.series" ] && [ ! -s "$T/told.rc" ]; do sleep 0.2; done
 kill -TERM "$(cat "$T/told.series")" 2>/dev/null
 wait
 chk 'said told "^SERIES-FAIL reason=series-signal stage=batch-wait " && [ "$(cat "$T/told.rc")" = 143 ]' series-told-to-stop
