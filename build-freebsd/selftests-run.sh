@@ -145,12 +145,29 @@ run_row() {
 	case "$1" in *.py) _interp=python3 ;; *) _interp=sh ;; esac
 	mkdir -p "$3/build"
 	_from=$(date +%s)
+	# first-pass budget normed to the machine's share just before this row:
+	# share >= FULL_SHARE or not measured: budget stays SECONDS; below FULL_SHARE:
+	# SECONDS*FULL_SHARE/share, capped at SECONDS*5; a row turns red only past
+	# this machine-normalised budget.
+	_budget=$2
+	_share=$(meter_share $((_from - 15)) $_from 2>/dev/null | awk '{print $1}')
+	case "$_share" in
+		'') _budget=$2 ;;           # not measured: stays SECONDS
+		0) _budget=$(( $2 * 5 )) ;; # fully starved: 5x cap
+		*)
+			if [ "$_share" -lt "$FULL_SHARE" ]; then
+				_budget=$(( $2 * FULL_SHARE / _share ))
+				_cap=$(( $2 * 5 ))
+				[ "$_budget" -gt "$_cap" ] && _budget=$_cap
+			fi
+			;;
+	esac
 	( cd "$_bf/.." 2>/dev/null
 	  env -i PATH="$PATH" HOME="${HOME:-/}" LC_ALL=C ${CC:+"CC=$CC"} \
 	    ${DARLING_VULKAN_DRIVER:+"DARLING_VULKAN_DRIVER=$DARLING_VULKAN_DRIVER"} \
 	    TMPDIR="$3" DARLING_BUILD_DIR="$3/build" SELFTESTS_BUILD_DIR="${DARLING_BUILD_DIR:-}" \
 	    DARLING_SRC_DIR="${DARLING_SRC_DIR:-$_bf/..}" \
-	    timeout -k 5 "$2" "$_interp" "$_bf/$1" </dev/null >"$3/out.log" 2>&1 )
+	    timeout -k 5 "$_budget" "$_interp" "$_bf/$1" </dev/null >"$3/out.log" 2>&1 )
 	_status=$?
 	echo "$_status $_from $(date +%s)" >"$3/rc"
 }
@@ -378,6 +395,16 @@ EOT
 	has "GATE zero-test.sh FAIL rc=124" && [ "$(runs zero/zero-test.sh)" = 2 ] && has " retried=1" &&
 		has "the machine got 0% of its processor then (" && has "for up to 5 s" &&
 		_res="$_res share0=ok" || _res="$_res share0=BAD"
+
+	# first-pass budget: share >= FULL_SHARE keeps SECONDS; below, SECONDS*FULL_SHARE/share capped at SECONDS*5
+	echo 'exec sleep 20' | row eight eighty-test.sh 1
+	gates eight 1.25
+	has "GATE eighty-test.sh FAIL rc=124" && [ "$(runs eight/eighty-test.sh)" = 1 ] && ! has "retried=" &&
+		_res="$_res eight=ok" || _res="$_res eight=BAD"
+	echo 'exec sleep 20' | row thirty thirty-test.sh 1
+	gates thirty 3.34
+	has "GATE thirty-test.sh FAIL rc=124" && [ "$(runs thirty/thirty-test.sh)" = 2 ] && has " retried=1" &&
+		_res="$_res thirty=ok" || _res="$_res thirty=BAD"
 
 	# the choice itself, from statuses written by hand: each row took 3 s of a starved machine, its limit is 2 s but for one
 	mkdir -p "$_root/pick"
