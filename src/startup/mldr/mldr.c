@@ -59,6 +59,7 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
 #include <pthread.h>
 #include <sys/utsname.h>
 #include "../../include/darling/env_switch.h"
+#include "../../include/darling/rpc_socket_dir.h"
 #ifdef DARLING_FREEBSD
 #include "freebsd_syscall_trap.h"
 #include <signal.h>
@@ -911,6 +912,30 @@ static pid_t __mldr_rpc_socket_pid(int fd) {
 #include <dirent.h>
 #include <signal.h>
 #include <time.h>
+#include <sys/mount.h>
+
+/* START_MLDR_RPC_SOCKET_DIR */
+/* Contract: the loader names each thread's RPC socket in the tmpfs directory the launcher mounts
+ * in memory (DARLING_RPC_SOCKET_DIR), so a busy on-disk /tmp cannot make a thread or process exit
+ * wait for an unlink. When that tmpfs is not mounted the legacy /tmp is used. The directory is
+ * chosen once per process, in the sweep constructor, before the first socket is created. */
+static const char* __mldr_rpc_socket_dir = DARLING_RPC_SOCKET_FALLBACK_DIR;
+
+static void __mldr_rpc_socket_dir_select(void) {
+	struct statfs sfs;
+	if (statfs(DARLING_RPC_SOCKET_DIR, &sfs) == 0)
+		__mldr_rpc_socket_dir = darling_rpc_socket_pick_dir(1, sfs.f_fstypename, sfs.f_mntonname);
+	else
+		__mldr_rpc_socket_dir = darling_rpc_socket_pick_dir(0, NULL, NULL);
+}
+
+/* The filesystem name of an RPC socket is built only here; bind, close and the process-exit unlink
+ * all rebuild the same name through rpc_socket_name, so the on-disk format lives in exactly one place. */
+static void rpc_socket_name(char* out, size_t size, pid_t pid, int fd) {
+	darling_rpc_socket_name_at(out, size, __mldr_rpc_socket_dir, (int)pid, fd);
+}
+/* END_MLDR_RPC_SOCKET_DIR */
+
 /* START_MLDR_UNLINK_RPC_SOCKETS */
 /* Contract: __mldr_unlink_rpc_sockets closes each RPC socket fd of this process before unlinking its name, so a reply
  * dropped with ENOENT never finds a live process still holding that socket open (same order as __mldr_close_rpc_socket). */
@@ -925,30 +950,43 @@ void __mldr_unlink_rpc_sockets(void) {
 
 	for (int i = 0; i < __mldr_rpc_socket_count; ++i) {
 		if (__mldr_rpc_socket_pids[i] != getpid()) continue;
-		snprintf(path, sizeof(path), "/tmp/darling-mldr-%d-%d", (int)__mldr_rpc_socket_pids[i], __mldr_rpc_socket_fds[i]);
+		rpc_socket_name(path, sizeof(path), __mldr_rpc_socket_pids[i], __mldr_rpc_socket_fds[i]);
 		close(__mldr_rpc_socket_fds[i]);
 		unlink(path);
 	}
 }
 /* END_MLDR_UNLINK_RPC_SOCKETS */
 
-__attribute__((constructor)) static void __mldr_rpc_socket_sweep(void) {
-	atexit(__mldr_unlink_rpc_sockets);
-	DIR* d = opendir("/tmp");
+/* START_MLDR_RPC_SWEEP */
+/* Contract: the sweep reaps the stale socket names of dead pids older than 30 minutes in every
+ * directory the loader may have used — the in-memory tmpfs and the legacy on-disk /tmp — so a name
+ * left by an older loader or a crashed run is not kept forever in either place. */
+static void __mldr_rpc_socket_sweep_dir(const char* dir) {
+	DIR* d = opendir(dir);
 	if (!d) return;
 	struct dirent* e;
 	time_t now = time(NULL);
 	while ((e = readdir(d))) {
 		int pid, fd, n = 0;
-		if (sscanf(e->d_name, "darling-mldr-%d-%d%n", &pid, &fd, &n) != 2 || e->d_name[n] != '\0') continue;
+		if (sscanf(e->d_name, DARLING_RPC_SOCKET_NAME_PREFIX "%d-%d%n", &pid, &fd, &n) != 2 || e->d_name[n] != '\0') continue;
 		if (pid <= 0 || (kill(pid, 0) == 0 || errno != ESRCH)) continue;
 		char path[300];
-		snprintf(path, sizeof(path), "/tmp/%s", e->d_name);
+		snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
 		struct stat st;
 		if (lstat(path, &st) == 0 && S_ISSOCK(st.st_mode) && now - st.st_mtime > 1800) unlink(path);
 	}
 	closedir(d);
 }
+
+__attribute__((constructor)) static void __mldr_rpc_socket_sweep(void) {
+	atexit(__mldr_unlink_rpc_sockets);
+	/* Choose the directory once, before the first __mldr_create_rpc_socket: tmpfs mounted at the
+	 * in-memory path -> that directory, otherwise the legacy /tmp. */
+	__mldr_rpc_socket_dir_select();
+	__mldr_rpc_socket_sweep_dir(DARLING_RPC_SOCKET_DIR);
+	__mldr_rpc_socket_sweep_dir(DARLING_RPC_SOCKET_FALLBACK_DIR);
+}
+/* END_MLDR_RPC_SWEEP */
 #endif
 
 MLDR_GUEST_ENTRY int __mldr_create_rpc_socket(void) {
@@ -1002,8 +1040,7 @@ MLDR_GUEST_ENTRY int __mldr_create_rpc_socket(void) {
 	// and __mldr_close_rpc_socket can rebuild the same name from it, so no
 	// bookkeeping is needed to unlink the right path later.
 	char __mldr_rpc_sock_path[108];
-	snprintf(__mldr_rpc_sock_path, sizeof(__mldr_rpc_sock_path),
-	         "/tmp/darling-mldr-%d-%d", (int)getpid(), fd);
+	rpc_socket_name(__mldr_rpc_sock_path, sizeof(__mldr_rpc_sock_path), getpid(), fd);
 	struct sockaddr_un sa_client;
 	memset(&sa_client, 0, sizeof(sa_client));
 	sa_client.sun_family = AF_UNIX;
@@ -1057,7 +1094,7 @@ MLDR_GUEST_ENTRY void __mldr_close_rpc_socket(int socket) {
 	pid_t bound_by = __mldr_rpc_socket_pid(socket);
 	if (bound_by == getpid()) {
 		char path[108];
-		snprintf(path, sizeof(path), "/tmp/darling-mldr-%d-%d", (int)bound_by, socket);
+		rpc_socket_name(path, sizeof(path), bound_by, socket);
 		unlink(path);
 	}
 #endif

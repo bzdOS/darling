@@ -273,7 +273,7 @@ there.
    here (would need a real path canonicalizer, out of scope), just
    inherited unchanged from the existing pattern.
 
-8. **Every `fork()` leaks one `/tmp/darling-mldr-<pid>-<fd>` socket file.**
+8. **Every `fork()` leaks one `darling-mldr-<pid>-<fd>` socket file in the loader's RPC socket directory (the in-memory tmpfs `/var/run/darling-rpc` when the test launcher mounted it, otherwise the legacy on-disk `/tmp`).**
    `psp_fork_and_register()` closes the child's inherited RPC socket via
    the existing `__mldr_close_rpc_socket()` (`mldr.c:855-868`) rather than
    a raw `close()`, to keep the child's own (fork-copied)
@@ -283,7 +283,8 @@ there.
    **parent's** pid (`mldr.c:821-822`, also `getpid()`-based, at bind
    time). By the time the child calls it, `getpid()` already returns the
    child's own different pid, so the unlink targets a path that was never
-   bound — the parent's actual socket file is left behind in `/tmp`
+   bound — the parent's actual socket file is left behind in that socket
+   directory (`/var/run/darling-rpc` on a tmpfs mount, otherwise `/tmp`)
    forever. Traded deliberately against the alternative (a raw `close()`,
    which leaves a stale "reserved" bit in the child's bitmap that a later
    `__mldr_create_rpc_socket()` call in that same child could hand out a

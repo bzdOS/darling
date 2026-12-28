@@ -95,5 +95,19 @@ case "$line" in "KEEP-ONE verdict=fail "*" stale_sockets=1 "*) ;; *) bad "stale 
 line=$(run "$R" --apply); rc=$?
 [ $rc = 0 ] && [ ! -e "$R/build/stale.png" ] && [ -S "$D/$S" ] || bad "apply: rc=$rc $line"
 
+# --- 4. a socket directory list scans both directories ---
+D1="$T/sock1"; D2="$T/sock2"; mkdir -p "$D1" "$D2"
+sh -c 'exit 0' & d4pid=$!; wait $d4pid
+S4A="darling-mldr-$d4pid-5"; S4B="darling-mldr-$d4pid-6"
+( cd "$D1" && python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).bind(sys.argv[1])' "$S4A" ) || bad "bind $S4A"
+( cd "$D2" && python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).bind(sys.argv[1])' "$S4B" ) || bad "bind $S4B"
+touch -t 202001010000 "$D1/$S4A" "$D2/$S4B" || bad "age two-dir sockets"
+line=$(KEEPONE_ROOT="$T/clean" KEEPONE_SOCKETS="$D1 $D2" sh "$D/keep-one-check.sh" 2>/dev/null)
+case "$line" in *" stale_sockets=2 "*) ;; *) bad "two-dir list should see both stale sockets: $line";; esac
+out=$(KEEPONE_ROOT="$T/clean" KEEPONE_SOCKETS="$D1 $D2" sh "$D/keep-one-check.sh" --clean-sockets 2>&1); rc=$?
+[ $rc = 0 ] || bad "two-dir clean-sockets rc=$rc $out"
+[ "$out" = "KEEP-ONE sockets removed=2 kept_live=0" ] || bad "two-dir clean-sockets out=$out"
+[ ! -e "$D1/$S4A" ] && [ ! -e "$D2/$S4B" ] || bad "two-dir clean-sockets left a socket"
+
 echo "KEEPONE-CLASSIFY-TEST $v"
 [ $v = pass ]

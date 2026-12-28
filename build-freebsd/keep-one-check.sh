@@ -69,9 +69,11 @@ if [ $MODE = apply ] && [ -z "$KEEPONE_LOCKED" ]; then
 	case $_rc in 73|75) echo "KEEP-ONE apply skipped: $B/.darling-run.lock is held (a series is running)"; exit 3;; esac
 	exit $_rc
 fi
-# stale mldr RPC sockets: /tmp/darling-mldr-<pid>-<fd> (KEEPONE_SOCKETS names another directory), a socket, pid dead, nobody holds it,
-# older than 5 min (every condition re-checked per entry)
-SOCKETS="${KEEPONE_SOCKETS:-/tmp}"
+# stale mldr RPC sockets: <dir>/darling-mldr-<pid>-<fd>, a socket, pid dead, nobody holds it, older than 5 min
+# (every condition re-checked per entry). SOCKET_DIRS is a space-separated list: the default scans both the
+# legacy on-disk /tmp and the in-memory loader directory the launcher mounts as tmpfs; KEEPONE_SOCKETS overrides
+# the whole list (the host tests point it at one temporary directory).
+SOCKET_DIRS="${KEEPONE_SOCKETS:-/tmp /var/run/darling-rpc}"
 # START_STALE_SOCK
 # Contract: stale_sock answers 0 only for a socket whose named pid is dead, whose path is held by no live process and which
 # is older than 5 min. kill -0 gives EPERM for a live foreign-owned (root) pid, so EPERM and ps -p both mean "alive";
@@ -104,16 +106,27 @@ holders_load() {
 	[ -n "$HOLDERS" ]
 }
 # END_HOLDERS_LOAD
+# START_SOCKET_DIRS
+# Contract: socket_files prints every existing mldr socket path across all configured directories
+# (SOCKET_DIRS, space separated); a missing directory yields no matches. The clean and count walks
+# share this one expansion so the legacy /tmp and the in-memory tmpfs directory are always both seen.
+socket_files() {
+	for _d in $SOCKET_DIRS; do
+		for _f in "$_d"/darling-mldr-[0-9]*-[0-9]*; do
+			[ -S "$_f" ] && printf '%s\n' "$_f"
+		done
+	done
+}
+# END_SOCKET_DIRS
 if [ $CLEAN = 1 ]; then
 	rm_n=0; live=0
-	for _f in "$SOCKETS"/darling-mldr-[0-9]*-[0-9]*; do
-		[ -S "$_f" ] || continue
+	for _f in $(socket_files); do
 		if stale_sock "$_f"; then { rm -f "$_f" 2>/dev/null || sudo -n rm -f "$_f" 2>/dev/null; } && [ ! -e "$_f" ] && rm_n=$((rm_n+1)); else live=$((live+1)); fi
 	done
 	echo "KEEP-ONE sockets removed=$rm_n kept_live=$live"
 	[ $# -eq 1 ] && exit 0
 fi
-ns=0; for _f in "$SOCKETS"/darling-mldr-[0-9]*-[0-9]*; do stale_sock "$_f" && ns=$((ns+1)); done
+ns=0; for _f in $(socket_files); do stale_sock "$_f" && ns=$((ns+1)); done
 
 # dirs holding sources that are not in git (cc.sh, link.sh, *.c, *.m, *.s, headers)
 KEEP_SRC="dyld-raw *-relink* lsk-* me-lsk marker-suppl suppl-stubs* supl-bind* un-bind atomic-* extras-noobjc objc-suppl wl-debug-src"

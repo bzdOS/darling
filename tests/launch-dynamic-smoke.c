@@ -45,7 +45,12 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <dirent.h>
+#include <sys/mount.h>
+#include <sys/uio.h>
+#include <sys/file.h>
+#include <stdint.h>
 #include "../src/include/darling/env_switch.h"
+#include "../src/include/darling/rpc_socket_dir.h"
 
 /* Per-run darlingserver prefix: DARLING_PREFIX (must be /tmp/darling-run.*, made
  * by the run script, which also kills the server and removes the directory) or a
@@ -860,6 +865,80 @@ static int copy_file(const char *src, const char *dst) {
     return nr < 0 ? (perror("read"), -1) : 0;
 }
 
+/* START_RPC_SOCKET_TMPFS */
+/* Contract: before darlingserver starts, make the loader RPC socket directory an in-memory tmpfs
+ * so a busy on-disk /tmp cannot make thread/process exit wait on unlink. The check-and-mount runs
+ * under an exclusive flock on the lock file: two launchers at once would otherwise stack a second
+ * tmpfs over the first and hide its live sockets. The tmpfs is never unmounted at the end; the
+ * directory is shared between runs. Any failure is one line with the reason and the run continues
+ * with the legacy /tmp behaviour, which the loader falls back to. */
+static void rpc_iov_pair(struct iovec **iov, const char *name, const char *val) {
+    (*iov)[0].iov_base = (void *)(uintptr_t)name;
+    (*iov)[0].iov_len = strlen(name) + 1;
+    (*iov)[1].iov_base = (void *)(uintptr_t)(val ? val : "");
+    (*iov)[1].iov_len = val ? strlen(val) + 1 : 1;
+    *iov += 2;
+}
+
+static void ensure_rpc_socket_tmpfs(void) {
+    int lockfd = open(DARLING_RPC_SOCKET_LOCK, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    int lockerr = 0;
+    if (lockfd < 0) {
+        lockerr = errno;
+    } else if (flock(lockfd, LOCK_EX) < 0) {
+        lockerr = errno;
+        close(lockfd);
+        lockfd = -1;
+    }
+
+    /* A directory that already has the tmpfs mounted is ready even when this launcher could
+       not take the lock: the check comes before the lock-failure refusal on purpose. */
+    struct statfs sfs;
+    int mounted = statfs(DARLING_RPC_SOCKET_DIR, &sfs) == 0 &&
+                  strcmp(sfs.f_fstypename, "tmpfs") == 0 &&
+                  strcmp(sfs.f_mntonname, DARLING_RPC_SOCKET_DIR) == 0;
+
+    if (!mounted && lockfd < 0) {
+        /* Without the exclusive lock another launcher could stack a second tmpfs over the first
+           and hide its live sockets, so do not mkdir/nmount; the loader falls back to on-disk /tmp. */
+        fprintf(stderr, "[launch] rpc socket lock %s: %s; loader uses /tmp\n",
+                DARLING_RPC_SOCKET_LOCK, strerror(lockerr ? lockerr : errno));
+    } else if (!mounted) {
+        if (mkdir(DARLING_RPC_SOCKET_DIR, 01777) < 0 && errno != EEXIST) {
+            fprintf(stderr, "[launch] rpc socket dir %s: %s; loader uses /tmp\n",
+                    DARLING_RPC_SOCKET_DIR, strerror(errno));
+        } else {
+            char why[256] = "";
+            struct iovec iov[12];
+            struct iovec *p = iov;
+            rpc_iov_pair(&p, "fstype", "tmpfs");
+            rpc_iov_pair(&p, "fspath", DARLING_RPC_SOCKET_DIR);
+            rpc_iov_pair(&p, "size", "16m");
+            rpc_iov_pair(&p, "mode", "1777");
+            /* errmsg is a kernel output buffer: hand nmount real writable storage and its size,
+               not the 1-byte empty string the NUL-valued helper would have given it. */
+            p[0].iov_base = (void *)(uintptr_t)"errmsg";
+            p[0].iov_len = strlen("errmsg") + 1;
+            p[1].iov_base = why;
+            p[1].iov_len = sizeof(why);
+            p += 2;
+
+            if (nmount(iov, (unsigned int)(p - iov), 0) < 0) {
+                fprintf(stderr, "[launch] rpc socket tmpfs mount %s failed: %s; loader uses /tmp\n",
+                        DARLING_RPC_SOCKET_DIR, why[0] ? why : strerror(errno));
+            } else {
+                printf("rpc socket dir: tmpfs mounted at %s (size=16m mode=1777)\n",
+                       DARLING_RPC_SOCKET_DIR);
+            }
+        }
+    }
+
+    /* Closing the fd releases the flock; no explicit LOCK_UN, and the tmpfs is never unmounted. */
+    if (lockfd >= 0)
+        close(lockfd);
+}
+/* END_RPC_SOCKET_TMPFS */
+
 int main(void) {
     const char *bd = build_dir();
     const char *od = overlay_dir();
@@ -873,6 +952,8 @@ int main(void) {
         fprintf(stderr, "Must run as root\n");
         return 1;
     }
+
+    ensure_rpc_socket_tmpfs();
 
     const char *pe = getenv("DARLING_PREFIX");
     if (pe && strncmp(pe, "/tmp/darling-run.", 17) == 0 && strlen(pe) < sizeof(g_prefix))

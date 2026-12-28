@@ -5,7 +5,8 @@
 # The short command is run-fork-fail-probe.sh (fork-fail-probe-macho); only sockets absent before the runs count.
 HERE=$(cd "$(dirname "$0")" && pwd); N="${1:-${MLDRSOCK_RUNS:-2}}"
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
-snap() { ls /tmp | grep -E "^darling-mldr-[0-9]+-[0-9]+$" | sort; }
+RPC_SOCKET_DIR="${DARLING_RPC_SOCKET_DIR:-/var/run/darling-rpc}"
+snap() { { ls /tmp 2>/dev/null; ls "$RPC_SOCKET_DIR" 2>/dev/null; } | grep -E "^darling-mldr-[0-9]+-[0-9]+$" | sort -u; }
 # START_SOCKET_PID_DEAD
 # Contract: socket_pid_dead answers 0 only when the named pid is gone. kill -0 gives EPERM for a live
 # foreign-owned (root) pid, so EPERM means alive; ps -p settles liveness otherwise.
@@ -24,7 +25,9 @@ done
 sleep 2; snap >"$A"; k=0
 for f in $(comm -13 "$B" "$A"); do
 	pid=${f#darling-mldr-}; pid=${pid%%-*}
-	[ -S "/tmp/$f" ] && socket_pid_dead "$pid" && k=$((k+1))
+	if { [ -S "/tmp/$f" ] || [ -S "$RPC_SOCKET_DIR/$f" ]; } && socket_pid_dead "$pid"; then
+		k=$((k+1))
+	fi
 done
 v=pass; { [ "$k" -gt 0 ] || [ "$ran" -lt "$N" ]; } && v=fail
 echo "MLDR-SOCKET-LEAK-VERDICT $v runs=$N leaked=$k"
