@@ -1373,3 +1373,5 @@ cocotron cocotron-event-queue-keeps.patch
 cocotron cocotron-view-snapshot.patch
 # xnu-xattr-remove-errno.patch: one errno translation for the whole xattr family, ENODATA -> ENOATTR, after xnu-emulation-guest-path-bound.patch and xnu-guest-syscall-wrapper-args.patch
 xnu xnu-xattr-remove-errno.patch
+# xnu-chflags-refusal.patch: refuse ATTR_CMN_FLAGS in setattrlist_generic.c as chflags/fchflags do; no sys_lchflags registration
+xnu xnu-chflags-refusal.patch

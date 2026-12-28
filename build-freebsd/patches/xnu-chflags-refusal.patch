@@ -1,0 +1,30 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/xattr/setattrlist_generic.c b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/xattr/setattrlist_generic.c
+--- a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/xattr/setattrlist_generic.c
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/xattr/setattrlist_generic.c
+@@ -1,6 +1,7 @@
+ #include <sys/errno.h>
+ #include <stddef.h>
+ 
++#include <darling/emulation/conversion/xattr/getattrlist.h>
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
+ #include <darling/emulation/conversion/common_at.h>
+@@ -16,6 +17,7 @@
+ #define ATTR_CMN_CHGTIME 0x800
+ #define ATTR_CMN_ACCTIME 0x1000
+ #define ATTR_CMN_ACCESSMASK 0x20000
++#define ATTR_CMN_FLAGS 0x00040000
+ 
+ #define COMMON_SUPPORTED (ATTR_CMN_MODTIME|ATTR_CMN_ACCTIME|ATTR_CMN_ACCESSMASK)
+ #define VOLUME_SUPPORTED 0
+@@ -68,6 +70,10 @@
+ 
+ 	if (alist->bitmapcount < ATTR_BIT_MAP_COUNT)
+ 		return -EINVAL;
++
++	/* File flags are not stored: the same refusal as in chflags and fchflags. */
++	if (alist->commonattr & ATTR_CMN_FLAGS)
++		return -ENOTSUP;
+ 
+ 	if ((alist->commonattr & COMMON_SUPPORTED) != alist->commonattr)
+ 		return -EINVAL;
