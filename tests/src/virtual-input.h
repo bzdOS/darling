@@ -192,9 +192,10 @@ static void move_pointer(uint32_t x, uint32_t y)
 #define SUPER_IS_DOWN 0x40
 
 static const char super_f_keymap[] =
-	"xkb_keymap { xkb_keycodes { minimum = 8; maximum = 255; <LWIN> = 133; <AC04> = 41; <ESC> = 9; };"
+	"xkb_keymap { xkb_keycodes { minimum = 8; maximum = 255; <LWIN> = 133; <AC04> = 41; <ESC> = 9; <RTRN> = 36; <DOWN> = 116; };"
 	" xkb_types { include \"complete\" }; xkb_compatibility { include \"complete\" };"
 	" xkb_symbols { key <LWIN> { [ Super_L ] }; key <AC04> { [ f ] }; key <ESC> { [ Escape ] };"
+	" key <RTRN> { [ Return ] }; key <DOWN> { [ Down ] };"
 	" modifier_map Mod4 { <LWIN> }; }; };";
 
 static void keyboard_request(uint32_t opcode, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
