@@ -60,8 +60,10 @@ cat > CMakeLists.txt << MLDR_EOF
 cmake_minimum_required(VERSION 3.13)
 project(mldr_real C)
 
-# a call to an undeclared function returns int to the compiler: a returned pointer would lose its upper half
-set(CMAKE_C_FLAGS "\${CMAKE_C_FLAGS} -std=gnu11 -ggdb -O2 -Werror=implicit-function-declaration")
+# a call to an undeclared function returns int to the compiler: a returned pointer would lose its upper half.
+# The scratch directory has a random name: without the map it goes into the debug data, and one source gives other
+# bytes at every build, so a gate that compares files never knows a tree it has already seen.
+set(CMAKE_C_FLAGS "\${CMAKE_C_FLAGS} -std=gnu11 -ggdb -O2 -Werror=implicit-function-declaration -ffile-prefix-map=${MLDR_TMP_BUILD}=/mldr-build")
 
 set(SRC  ${SRC})
 set(DS   ${DS})

@@ -1,6 +1,7 @@
 #!/bin/sh
 # mldr-build-mktemp-test.sh - host-only check that scratch paths come from mktemp and a stale
-# directory or file named after another process's pid cannot stop or capture a build. No guest, no real build.
+# directory or file named after another process's pid cannot stop or capture a build, and that the random name of the
+# scratch directory does not get into what is built. No guest, no real build.
 # Prints one line: MLDR-BUILD-MKTEMP-TEST pass|fail   exit 0 on pass.
 # START_MLDR_MKTEMP_TEST
 # Contract: every scratch path in build-mldr-only.sh and imports-check.sh is created privately for
@@ -76,6 +77,24 @@ rm -rf "$T/tmp/mldr-build-$$"
 _failused=$(sed -n 's/^used=//p' "$T/failused" 2>/dev/null)
 [ -d "$_failused" ] || bad "failed build's scratch directory was removed"
 rm -rf "$_failused"
+
+# the flags of the build, taken from the script, give the same object in two scratch directories
+sed -n '/^cat > CMakeLists.txt << MLDR_EOF$/,/^MLDR_EOF$/p' "$D/build-mldr-only.sh" >"$T/lists.sh"
+for _n in 1 2; do
+  (
+    set -e
+    . "$T/assign.sh"
+    cd "$MLDR_TMP_BUILD"
+    SRC=/src DS=/ds DRPC=/drpc
+    . "$T/lists.sh"
+    _flags=$(sed -n 's/^set(CMAKE_C_FLAGS ".*CMAKE_C_FLAGS} \(.*\)")$/\1/p' CMakeLists.txt)
+    [ -n "$_flags" ]
+    echo 'int main(void) { return 0; }' >a.c
+    cc $_flags -c a.c -o "$T/same$_n.o"
+    rm -rf "$MLDR_TMP_BUILD"
+  ) >"$T/same.out" 2>&1 || bad "the flags of the build do not compile: $(tail -n 2 "$T/same.out" | tr '\n' '|')"
+done
+cmp -s "$T/same1.o" "$T/same2.o" || bad "two scratch directories give two different objects of one source"
 
 # foreign read-only files named after the child process's pid must not stop imports-check.sh
 _i=1
