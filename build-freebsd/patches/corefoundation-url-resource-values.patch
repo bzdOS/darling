@@ -1,0 +1,342 @@
+diff --git a/NSURL.m b/NSURL.m
+--- a/NSURL.m
++++ b/NSURL.m
+@@ -18,6 +18,8 @@
+ #include <sys/statvfs.h>
+ #include <sys/stat.h>
+ #include <dlfcn.h>
++#include <errno.h>
++#include <limits.h>
+ 
+ #define STACK_BUFFER_SIZE 100 // pretty safe bet this will be quite unlikely to use more than this since there are only 94 properties
+ 
+@@ -443,11 +445,26 @@
+         // Key for the optimal block size to use when reading or writing this file's data, returned as a CFNumber object, or NULL if the preferred size is not available.
+         if (CFURLStat(url, &info))
+         {
+-            value = CFNumberCreate(kCFAllocatorDefault, kCFNumberLongType, &info.st_blksize);
+-        }
+-        else
+-        {
+-            posixError(error);
++            value = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &info.st_blksize);
++        }
++        else
++        {
++            posixError(error);
++        }
++    }
++    else if (CFEqual(key, kCFURLFileSizeKey) || CFEqual(key, kCFURLTotalFileSizeKey) ||
++             CFEqual(key, kCFURLFileAllocatedSizeKey) || CFEqual(key, kCFURLTotalFileAllocatedSizeKey))
++    {
++        // Keys for the sizes of a file in bytes, returned as CFNumber objects, or NULL if the resource is not a regular file. The total sizes count the metadata too; there is none here.
++        if (!CFURLStat(url, &info))
++        {
++            posixError(error);
++        }
++        else if (S_ISREG(info.st_mode))
++        {
++            Boolean allocated = CFEqual(key, kCFURLFileAllocatedSizeKey) || CFEqual(key, kCFURLTotalFileAllocatedSizeKey);
++            SInt64 size = allocated ? (SInt64)info.st_blocks * 512 : (SInt64)info.st_size;
++            value = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &size);
+         }
+     }
+     else if (CFEqual(key, kCFURLIsReadableKey))
+@@ -597,10 +614,13 @@
+     &nullSafeEqual,
+ };
+ 
++// Values set by CFURLSetTemporaryResourcePropertyForKey live in a dictionary of their own under this key of the info.
++#define TEMPORARY_VALUES CFSTR("com.apple.private.temporaryResourceValues")
++
+ static inline CFMutableDictionaryRef CFURLResourceInfo(CFURLRef url)
+ {
++    pthread_mutex_lock(&resInfoLock);
+     CFMutableDictionaryRef resourceInfo = __CFURLResourceInfoPtr(url);
+-    pthread_mutex_lock(&resInfoLock);
+ 
+     if (resourceInfo == NULL)
+     {
+@@ -614,8 +634,31 @@
+     return resourceInfo;
+ }
+ 
++// A temporary value goes before a cached one. The caller releases the answer.
++static inline CFTypeRef CFURLResourceInfoCopyValue(CFMutableDictionaryRef info, CFStringRef key)
++{
++    pthread_mutex_lock(&resInfoLock);
++    CFDictionaryRef temporary = CFDictionaryGetValue(info, TEMPORARY_VALUES);
++    CFTypeRef value = temporary != NULL ? CFDictionaryGetValue(temporary, key) : NULL;
++    if (value == NULL)
++    {
++        value = CFDictionaryGetValue(info, key);
++    }
++    if (value != NULL)
++    {
++        CFRetain(value);
++    }
++    pthread_mutex_unlock(&resInfoLock);
++    return value;
++}
++
++// No value is not remembered: the file may appear, or get the property, later.
+ static inline void CFURLResourceInfoUpdate(CFMutableDictionaryRef info, CFStringRef key, CFTypeRef value)
+ {
++    if (value == NULL)
++    {
++        return;
++    }
+     pthread_mutex_lock(&resInfoLock);
+     CFDictionarySetValue(info, key, value);
+     pthread_mutex_unlock(&resInfoLock);
+@@ -624,7 +667,10 @@
+ static inline void CFURLResourceInfoUpdateRelease(CFMutableDictionaryRef info, CFStringRef key, CFTypeRef value)
+ {
+     pthread_mutex_lock(&resInfoLock);
+-    CFDictionarySetValue(info, key, value);
++    if (value != NULL)
++    {
++        CFDictionarySetValue(info, key, value);
++    }
+     CFRelease(info);
+     pthread_mutex_unlock(&resInfoLock);
+ }
+@@ -649,15 +695,12 @@
+     }
+ 
+     CFMutableDictionaryRef resourceInfo = CFURLResourceInfo(url);
+-    CFTypeRef value = (CFTypeRef)CFDictionaryGetValue(resourceInfo, key);
+-
+-    if (value == NULL)
++    CFTypeRef value = CFURLResourceInfoCopyValue(resourceInfo, key);
++    Boolean fresh = value == NULL;
++
++    if (fresh)
+     {
+         value = CFURLCreatePropertyForKey(url, key, error);
+-    }
+-    else
+-    {
+-        value = CFRetain(value);
+     }
+     
+     if (propertyValueTypeRefPtr != NULL)
+@@ -665,7 +708,7 @@
+         *(CFTypeRef *)propertyValueTypeRefPtr = value;
+     }
+     
+-    CFURLResourceInfoUpdateRelease(resourceInfo, key, value);
++    CFURLResourceInfoUpdateRelease(resourceInfo, key, fresh ? value : NULL);
+ 
+     if (value != NULL)
+     {
+@@ -709,18 +752,15 @@
+     for (CFIndex idx = 0; idx < count; idx++)
+     {
+         CFStringRef key = CFArrayGetValueAtIndex(keys, idx);
+-        CFTypeRef value = (CFTypeRef)CFDictionaryGetValue(resourceInfo, key);
+-
+-        if (value == NULL)
++        CFTypeRef value = CFURLResourceInfoCopyValue(resourceInfo, key);
++        Boolean fresh = value == NULL;
++
++        if (fresh)
+         {
+             value = CFURLCreatePropertyForKey(url, key, error);
+         }
+-        else
+-        {
+-            value = CFRetain(value);
+-        }
+-
+-        CFURLResourceInfoUpdate(resourceInfo, key, value);
++
++        CFURLResourceInfoUpdate(resourceInfo, key, fresh ? value : NULL);
+ 
+         if (value != NULL)
+         {
+@@ -910,6 +950,7 @@
+ 
+     if (value != NULL)
+     {
++        CFRelease(value);
+         return true;
+     }
+     else
+@@ -956,7 +997,7 @@
+         &success
+     };
+ 
+-    CFDictionaryApplyFunction(resourceInfo, &applyProperties, &ctx);
++    CFDictionaryApplyFunction(keyedPropertyValues, &applyProperties, &ctx);
+     CFURLResourceInfoRelease(resourceInfo);
+ 
+     return success;
+@@ -998,10 +1039,146 @@
+     return NULL;
+ }
+ 
++// An error of the Cocoa domain with the path of the file and the system error that is behind it.
++static CFErrorRef CFURLCreateReadError(CFURLRef url, CFIndex code, int systemError)
++{
++    CFTypeRef keys[2] = { NULL };
++    CFTypeRef values[2] = { NULL };
++    CFIndex count = 0;
++    CFStringRef path = CFURLCopyFileSystemPath(url, kCFURLPOSIXPathStyle);
++
++    if (path != NULL)
++    {
++        keys[count] = CFSTR("NSFilePath");
++        values[count++] = path;
++    }
++
++    if (systemError != 0)
++    {
++        CFErrorRef underlying = CFErrorCreate(kCFAllocatorDefault, kCFErrorDomainPOSIX, systemError, NULL);
++        if (underlying != NULL)
++        {
++            keys[count] = kCFErrorUnderlyingErrorKey;
++            values[count++] = underlying;
++        }
++    }
++
++    CFErrorRef error = CFErrorCreateWithUserInfoKeysAndValues(kCFAllocatorDefault, CFSTR("NSCocoaErrorDomain"), code,
++        (const void *const *)keys, (const void *const *)values, count);
++
++    for (CFIndex idx = 0; idx < count; idx++)
++    {
++        CFRelease(values[idx]);
++    }
++
++    return error;
++}
++
+ Boolean CFURLResourceIsReachable(CFURLRef url, CFErrorRef *error)
+ {
+-#warning TODO: FIXME
++    UInt8 path[PATH_MAX] = { 0 };
++    CFStringRef scheme = CFURLCopyScheme(url);
++    // The path of an address of the network is no path of a file, "/" of http://host/ included.
++    Boolean isFile = scheme != NULL && CFStringCompare(scheme, CFSTR("file"), kCFCompareCaseInsensitive) == kCFCompareEqualTo;
++    CFIndex code = 262; // NSFileReadUnsupportedSchemeError
++    int systemError = 0;
++
++    if (scheme != NULL)
++    {
++        CFRelease(scheme);
++    }
++
++    if (error != NULL)
++    {
++        *error = NULL;
++    }
++
++    if (isFile)
++    {
++        struct stat info;
++
++        if (!CFURLGetFileSystemRepresentation(url, true, path, PATH_MAX))
++        {
++            code = 258; // NSFileReadInvalidFileNameError
++        }
++        else if (stat((const char *)path, &info) == 0)
++        {
++            return true;
++        }
++        else
++        {
++            systemError = errno;
++            switch (systemError)
++            {
++                case ENOENT:
++                case ENOTDIR:
++                    code = 260; // NSFileReadNoSuchFileError
++                    break;
++                case EACCES:
++                case EPERM:
++                    code = 257; // NSFileReadNoPermissionError
++                    break;
++                default:
++                    code = 256; // NSFileReadUnknownError
++                    break;
++            }
++        }
++    }
++
++    if (error != NULL)
++    {
++        *error = CFURLCreateReadError(url, code, systemError);
++    }
++
+     return false;
++}
++
++// The dictionary itself stays with the address (it is set once), only what is in it goes.
++void CFURLClearResourcePropertyCache(CFURLRef url)
++{
++    CFMutableDictionaryRef resourceInfo = CFURLResourceInfo(url);
++    pthread_mutex_lock(&resInfoLock);
++    CFDictionaryRemoveAllValues(resourceInfo);
++    pthread_mutex_unlock(&resInfoLock);
++    CFURLResourceInfoRelease(resourceInfo);
++}
++
++void CFURLClearResourcePropertyCacheForKey(CFURLRef url, CFStringRef key)
++{
++    CFMutableDictionaryRef resourceInfo = CFURLResourceInfo(url);
++    pthread_mutex_lock(&resInfoLock);
++    CFMutableDictionaryRef temporary = (CFMutableDictionaryRef)CFDictionaryGetValue(resourceInfo, TEMPORARY_VALUES);
++    if (temporary != NULL)
++    {
++        CFDictionaryRemoveValue(temporary, key);
++    }
++    CFDictionaryRemoveValue(resourceInfo, key);
++    pthread_mutex_unlock(&resInfoLock);
++    CFURLResourceInfoRelease(resourceInfo);
++}
++
++// No value takes the temporary one away.
++void CFURLSetTemporaryResourcePropertyForKey(CFURLRef url, CFStringRef key, CFTypeRef value)
++{
++    CFMutableDictionaryRef resourceInfo = CFURLResourceInfo(url);
++    pthread_mutex_lock(&resInfoLock);
++    CFMutableDictionaryRef temporary = (CFMutableDictionaryRef)CFDictionaryGetValue(resourceInfo, TEMPORARY_VALUES);
++    if (temporary == NULL && value != NULL)
++    {
++        temporary = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFCopyStringDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++        CFDictionarySetValue(resourceInfo, TEMPORARY_VALUES, temporary);
++        CFRelease(temporary); // the info holds it
++    }
++    if (value != NULL)
++    {
++        CFDictionarySetValue(temporary, key, value);
++    }
++    else if (temporary != NULL)
++    {
++        CFDictionaryRemoveValue(temporary, key);
++    }
++    pthread_mutex_unlock(&resInfoLock);
++    CFURLResourceInfoRelease(resourceInfo);
+ }
+ 
+ @implementation NSURL
+@@ -1116,4 +1293,19 @@
+     return CFURLSetResourcePropertiesForKeys([self _cfurl], (CFDictionaryRef)keyedValues, (CFErrorRef *)error);
+ }
+ 
++- (void)removeAllCachedResourceValues
++{
++    CFURLClearResourcePropertyCache([self _cfurl]);
++}
++
++- (void)removeCachedResourceValueForKey:(NSString *)key
++{
++    CFURLClearResourcePropertyCacheForKey([self _cfurl], (CFStringRef)key);
++}
++
++- (void)setTemporaryResourceValue:(id)value forKey:(NSString *)key
++{
++    CFURLSetTemporaryResourcePropertyForKey([self _cfurl], (CFStringRef)key, (CFTypeRef)value);
++}
++
+ @end
