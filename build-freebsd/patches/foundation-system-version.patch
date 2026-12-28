@@ -1,0 +1,61 @@
+diff --git a/src/NSProcessInfo.m b/src/NSProcessInfo.m
+--- a/src/NSProcessInfo.m
++++ b/src/NSProcessInfo.m
+@@ -237,6 +237,27 @@
+     }
+ }
+ 
++#ifdef __APPLE__
++/* A value of the system version: out of SystemVersion.plist, or from the kernel when the system has no such file. */
++static NSString *systemVersionValue(NSString *key, const char *sysctlName)
++{
++	NSDictionary *dict = [(NSDictionary *) _CFCopySystemVersionDictionary() autorelease];
++	NSString *value = [dict objectForKey:key];
++	if (value != nil)
++	{
++		return value;
++	}
++
++	char text[64] = "";
++	size_t size = sizeof(text) - 1;
++	if (sysctlbyname(sysctlName, text, &size, NULL, 0) != 0)
++	{
++		return nil;
++	}
++	return [NSString stringWithUTF8String:text];
++}
++#endif
++
+ - (NSString *)operatingSystemVersionString
+ {
+ #ifndef __APPLE__
+@@ -250,13 +271,9 @@
+         return @"Unknown";
+     }
+ #else
+-	NSDictionary* dict = (NSDictionary*) _CFCopySystemVersionDictionary();
+-	NSString* string = [dict objectForKey: @"ProductVersion"];
+-
+-	[string retain];
+-	[dict release];
+-
+-	return [string autorelease];
++	return [NSString stringWithFormat:@"Version %@ (Build %@)",
++		systemVersionValue(@"ProductVersion", "kern.osproductversion"),
++		systemVersionValue(@"ProductBuildVersion", "kern.osversion")];
+ #endif
+ }
+ 
+@@ -306,7 +323,12 @@
+ {
+ 	NSOperatingSystemVersion version = { 0, 0, 0 };
+ 
++#ifdef __APPLE__
++	// the string for people starts with a word, the numbers come from the value itself
++	NSString* string = systemVersionValue(@"ProductVersion", "kern.osproductversion");
++#else
+ 	NSString* string = [self operatingSystemVersionString];
++#endif
+ 	NSArray* arr = [string componentsSeparatedByString:@"."];
+ 
+ 	if ([arr count] >= 1)

@@ -1375,3 +1375,5 @@ cocotron cocotron-view-snapshot.patch
 xnu xnu-xattr-remove-errno.patch
 # xnu-chflags-refusal.patch: refuse ATTR_CMN_FLAGS in setattrlist_generic.c as chflags/fchflags do; no sys_lchflags registration
 xnu xnu-chflags-refusal.patch
+# foundation-system-version: numbers from ProductVersion, not from the text for people; checked by system-version-probe.
+foundation foundation-system-version.patch
