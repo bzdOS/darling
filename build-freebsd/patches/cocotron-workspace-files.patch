@@ -1,0 +1,157 @@
+diff --git a/AppKit/MacWorkspace.m b/AppKit/MacWorkspace.m
+--- a/AppKit/MacWorkspace.m
++++ b/AppKit/MacWorkspace.m
+@@ -381,16 +381,87 @@
+ }
+ 
+ - (NSArray *) mountedLocalVolumePaths {
+-    // TODO: call [[NSFileManager defaultManager]
+-    // mountedVolumeURLsIncludingResourceValuesForKeys:@[]
+-    // options:NSVolumeEnumerationSkipHiddenVolumes]
+-    NSUnimplementedMethod();
+-    return @[];
+-}
++    NSArray *volumes = [[NSFileManager defaultManager] mountedVolumeURLsIncludingResourceValuesForKeys: nil options: 0];
++    NSMutableArray *paths = [NSMutableArray arrayWithCapacity: [volumes count] + 1];
++    for (NSURL *volume in volumes)
++        [paths addObject: [volume path]];
++    BOOL hasRoot = NO;
++    for (NSString *p in paths) {
++        if ([p isEqualToString: @"/"]) { hasRoot = YES; break; }
++    }
++    if (!hasRoot)
++        [paths addObject: @"/"];
++    return paths;
++}
++
++#if __BLOCKS__
++static NSString *const RecycleUnderlyingErrorsKey = @"NSUnderlyingErrors";
++
++- (void) recycleURLs: (NSArray<NSURL *> *) URLs
++   completionHandler: (void (^)(NSDictionary<NSURL *, NSURL *> *newURLs, NSError *error)) handler {
++    NSArray *items = [[URLs copy] autorelease];
++    void (^completion)(NSDictionary *, NSError *) = [[handler copy] autorelease];
++
++    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
++        @autoreleasepool {
++            NSFileManager *fileManager = [[[NSFileManager alloc] init] autorelease];
++            NSMutableDictionary *moved = [NSMutableDictionary dictionary];
++            NSMutableArray *failures = [NSMutableArray array];
++            NSURL *firstFailed = nil;
++
++            for (NSURL *item in items) {
++                NSURL *result = nil;
++                NSError *error = nil;
++                if ([fileManager trashItemAtURL: item resultingItemURL: &result error: &error] && result != nil)
++                    [moved setObject: result forKey: item];
++                else {
++                    if (firstFailed == nil)
++                        firstFailed = item;
++                    [failures addObject: error ?: [NSError errorWithDomain: NSCocoaErrorDomain
++                                                                      code: NSFileWriteUnknownError
++                                                                  userInfo: nil]];
++                }
++            }
++
++            NSError *error = nil;
++            if ([failures count] > 0) {
++                NSString *description = [NSString stringWithFormat:
++                    @"The file \u201C%@\u201D could not be moved to the trash.", [firstFailed lastPathComponent]];
++                error = [NSError errorWithDomain: NSCocoaErrorDomain
++                                        code: [[failures objectAtIndex: 0] code]
++                                    userInfo: [NSDictionary dictionaryWithObjectsAndKeys:
++                                        description, NSLocalizedDescriptionKey,
++                                        failures, RecycleUnderlyingErrorsKey,
++                                    nil]];
++            }
++
++            if (completion != nil) {
++                NSDictionary *newURLs = [[moved copy] autorelease];
++                completion(newURLs, error);
++            }
++        }
++    });
++}
++#endif /* __BLOCKS__ */
+ 
+ - (BOOL) unmountAndEjectDeviceAtPath: (NSString *) path {
+-    // TODO: call FSEjectVolumeSync()
+-    NSUnimplementedMethod();
++    if (!path)
++        return NO;
++    return [self unmountAndEjectDeviceAtURL: [NSURL fileURLWithPath: path] error: NULL];
++}
++
++- (BOOL) unmountAndEjectDeviceAtURL: (NSURL *) url error: (NSError **) error {
++    char resolved[PATH_MAX];
++    if (error)
++        *error = nil;
++    if (![url isFileURL] || realpath([url fileSystemRepresentation], resolved) == NULL) {
++        if (error)
++            *error = [NSError errorWithDomain: NSOSStatusErrorDomain code: ioErr userInfo: nil];
++        return NO;
++    }
++
++    if (error)
++        *error = [NSError errorWithDomain: NSOSStatusErrorDomain code: fBsyErr userInfo: nil];
+     return NO;
+ }
+ 
+diff --git a/AppKit/NSWorkspace.m b/AppKit/NSWorkspace.m
+--- a/AppKit/NSWorkspace.m
++++ b/AppKit/NSWorkspace.m
+@@ -66,6 +66,11 @@
+ NSNotificationName NSWorkspaceDidMountNotification = @"NSWorkspaceDidMountNotification";
+ NSNotificationName NSWorkspaceDidUnmountNotification = @"NSWorkspaceDidUnmountNotification";
+ NSNotificationName NSWorkspaceWillUnmountNotification = @"NSWorkspaceWillUnmountNotification";
++NSString * const NSWorkspaceVolumeLocalizedNameKey = @"NSWorkspaceVolumeLocalizedNameKey";
++NSString * const NSWorkspaceVolumeURLKey = @"NSWorkspaceVolumeURLKey";
++NSString * const NSWorkspaceVolumeOldLocalizedNameKey = @"NSWorkspaceVolumeOldLocalizedNameKey";
++NSString * const NSWorkspaceVolumeOldURLKey = @"NSWorkspaceVolumeOldURLKey";
++NSNotificationName const NSWorkspaceDidRenameVolumeNotification = @"NSWorkspaceDidRenameVolumeNotification";
+ 
+ @implementation NSWorkspace
+ 
+@@ -216,8 +221,11 @@
+ }
+ 
+ - (NSArray *) mountedLocalVolumePaths {
+-    NSInvalidAbstractInvocation();
+-    return 0;
++    NSArray *volumes = [[NSFileManager defaultManager] mountedVolumeURLsIncludingResourceValuesForKeys: nil options: 0];
++    NSMutableArray *paths = [NSMutableArray arrayWithCapacity: [volumes count]];
++    for (NSURL *volume in volumes)
++        [paths addObject: [volume path]];
++    return paths;
+ }
+ 
+ - (BOOL) unmountAndEjectDeviceAtPath: (NSString *) path {
+diff --git a/AppKit/include/AppKit/NSWorkspace.h b/AppKit/include/AppKit/NSWorkspace.h
+--- a/AppKit/include/AppKit/NSWorkspace.h
++++ b/AppKit/include/AppKit/NSWorkspace.h
+@@ -48,6 +48,11 @@
+ APPKIT_EXPORT NSNotificationName NSWorkspaceDidMountNotification;
+ APPKIT_EXPORT NSNotificationName NSWorkspaceDidUnmountNotification;
+ APPKIT_EXPORT NSNotificationName NSWorkspaceWillUnmountNotification;
++APPKIT_EXPORT NSString * const NSWorkspaceVolumeLocalizedNameKey;
++APPKIT_EXPORT NSString * const NSWorkspaceVolumeURLKey;
++APPKIT_EXPORT NSString * const NSWorkspaceVolumeOldLocalizedNameKey;
++APPKIT_EXPORT NSString * const NSWorkspaceVolumeOldURLKey;
++APPKIT_EXPORT NSNotificationName const NSWorkspaceDidRenameVolumeNotification;
+ 
+ typedef NSUInteger NSWorkspaceIconCreationOptions;
+ 
+@@ -107,7 +112,12 @@
+ - (NSArray *) mountedLocalVolumePaths;
+ 
+ - (BOOL) unmountAndEjectDeviceAtPath: (NSString *) path;
+-
++- (BOOL) unmountAndEjectDeviceAtURL: (NSURL *) url error: (NSError **) error;
++
++#if __BLOCKS__
++- (void) recycleURLs: (NSArray<NSURL *> *) URLs
++   completionHandler: (void (^)(NSDictionary<NSURL *, NSURL *> *newURLs, NSError *error)) handler;
++#endif /* __BLOCKS__ */
+ - (BOOL) fileSystemChanged;
+ - (BOOL) userDefaultsChanged;
+ 

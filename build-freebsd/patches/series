@@ -1390,3 +1390,4 @@ foundation foundation-url-resource-values.patch
 # corefoundation-url-values-to-disk: CFURLSetPropertyForKey writes date, hidden, immutable,
 # backup exclusion and name to disk; checked by url-values-to-disk-probe.
 corefoundation corefoundation-url-values-to-disk.patch
+cocotron cocotron-workspace-files.patch
