@@ -1,0 +1,130 @@
+diff --git a/AppKit/NSView.m b/AppKit/NSView.m
+--- a/AppKit/NSView.m
++++ b/AppKit/NSView.m
+@@ -25,6 +25,7 @@
+ #include <string.h>
+ #include "../../../include/darling/env_switch.h"
+ #import <AppKit/NSApplication.h>
++#import <AppKit/NSBitmapImageRep.h>
+ #import <AppKit/NSClipView.h>
+ #import <AppKit/NSColor.h>
+ #import <AppKit/NSCursor.h>
+@@ -34,6 +35,7 @@
+ #import <AppKit/NSEvent.h>
+ #import <AppKit/NSGraphics.h>
+ #import <AppKit/NSGraphicsContextFunctions.h>
++#import <AppKit/NSImageRep.h>
+ #import <AppKit/NSMenu.h>
+ #import <AppKit/NSObject+BindingSupport.h>
+ #import <AppKit/NSPasteboard.h>
+@@ -906,16 +908,106 @@
+     return NO;
+ }
+ 
++/* START_NSVIEW_CACHE_DISPLAY */
++// Takes the port from the view's coordinates to its subview's: frame origin, the flip between a flipped and a
++// non-flipped parent and child, the bounds-to-frame scale, and the bounds origin.
++static void concatChildTransform(CGContextRef port, NSView *child, NSView *view) {
++    NSRect frame = child->_frame, bounds = child->_bounds;
++
++    CGContextTranslateCTM(port, frame.origin.x, frame.origin.y);
++    if ([child isFlipped] != [view isFlipped]) {
++        CGContextTranslateCTM(port, 0, frame.size.height);
++        CGContextScaleCTM(port, 1, -1);
++    }
++    if (NSWidth(bounds) != 0 && NSHeight(bounds) != 0)
++        CGContextScaleCTM(port, NSWidth(frame) / NSWidth(bounds), NSHeight(frame) / NSHeight(bounds));
++    CGContextTranslateCTM(port, -bounds.origin.x, -bounds.origin.y);
++}
++
++// Draws the view and its visible subviews, in their own coordinates, into the current CGContext. The context's
++// origin is the view's bounds origin; a hidden subview is skipped and a subview's drawing stays inside its frame.
++static void drawViewTreeInContext(NSView *view, CGContextRef port, NSRect rect) {
++    NSGraphicsContext *context = [NSGraphicsContext graphicsContextWithGraphicsPort: port flipped: [view isFlipped]];
++
++    [NSGraphicsContext saveGraphicsState];
++    [NSGraphicsContext setCurrentContext: context];
++    CGContextSaveGState(port);
++    CGContextClipToRect(port, rect);
++    [view drawRect: rect];
++    CGContextRestoreGState(port);
++    [NSGraphicsContext restoreGraphicsState];
++
++    for (NSView *child in view->_subviews) {
++        if ([child isHidden])
++            continue;
++        NSRect childRect = NSIntersectionRect([view convertRect: rect toView: child], child->_bounds);
++        if (NSIsEmptyRect(childRect))
++            continue;
++        CGContextSaveGState(port);
++        concatChildTransform(port, child, view);
++        drawViewTreeInContext(child, port, childRect);
++        CGContextRestoreGState(port);
++    }
++}
++
+ - (NSBitmapImageRep *) bitmapImageRepForCachingDisplayInRect: (NSRect) rect {
+-    NSUnimplementedMethod();
+-    return nil;
++    CGFloat scale = 1;
++
++    if ([self window])
++        scale = [[self window] backingScaleFactor];
++    if (scale < 1)
++        scale = 1;
++    rect = NSIntersectionRect(rect, [self bounds]);
++    NSInteger width = (NSInteger) ceil(NSWidth(rect) * scale);
++    NSInteger height = (NSInteger) ceil(NSHeight(rect) * scale);
++
++    if (width <= 0 || height <= 0)
++        return nil;
++    return [[[NSBitmapImageRep alloc] initWithBitmapDataPlanes: NULL
++                                                    pixelsWide: width
++                                                    pixelsHigh: height
++                                                 bitsPerSample: 8
++                                               samplesPerPixel: 4
++                                                      hasAlpha: YES
++                                                      isPlanar: NO
++                                                  colorSpaceName: NSDeviceRGBColorSpace
++                                                  bitmapFormat: 0
++                                                 bytesPerRow: 0
++                                                bitsPerPixel: 0] autorelease];
+ }
+ 
+ - (void) cacheDisplayInRect: (NSRect) rect
+            toBitmapImageRep: (NSBitmapImageRep *) imageRep
+ {
+-    NSUnimplementedMethod();
+-}
++    rect = NSIntersectionRect(rect, [self bounds]);
++    if (imageRep == nil || NSIsEmptyRect(rect))
++        return;
++
++    NSGraphicsContext *bitmapContext = [NSGraphicsContext graphicsContextWithBitmapImageRep: imageRep];
++    CGContextRef port = [bitmapContext graphicsPort];
++
++    if (port == NULL)
++        return;
++
++    // The views may not have been laid out yet, e.g. right after their window was ordered in; lay them out before
++    // drawing into the bitmap.
++    [self layoutSubtreeIfNeeded];
++
++    CGFloat scaleX = (CGFloat) [imageRep pixelsWide] / NSWidth(rect);
++    CGFloat scaleY = (CGFloat) [imageRep pixelsHigh] / NSHeight(rect);
++
++    CGContextSaveGState(port);
++    CGContextClearRect(port, CGRectMake(0, 0, (CGFloat) [imageRep pixelsWide], (CGFloat) [imageRep pixelsHigh]));
++    CGContextScaleCTM(port, scaleX, scaleY);
++    if ([self isFlipped]) {
++        CGContextTranslateCTM(port, 0, NSHeight(rect));
++        CGContextScaleCTM(port, 1, -1);
++    }
++    CGContextTranslateCTM(port, -rect.origin.x, -rect.origin.y);
++    drawViewTreeInContext(self, port, rect);
++    CGContextRestoreGState(port);
++}
++/* END_NSVIEW_CACHE_DISPLAY */
+ 
+ - (BOOL) isHidden {
+     return _isHidden;

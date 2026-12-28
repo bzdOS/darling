@@ -1370,3 +1370,4 @@ cocotron cocotron-hidpi-scale.patch
 cocotron cocotron-event-discard.patch
 # cocotron-event-queue-keeps.patch: keep queued events that do not match the mask; checked by event-queue-keeps-probe.
 cocotron cocotron-event-queue-keeps.patch
+cocotron cocotron-view-snapshot.patch
