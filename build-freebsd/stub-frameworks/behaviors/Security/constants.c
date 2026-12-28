@@ -29,7 +29,9 @@ CFStringRef kSecAttrKeyTypeECSECPrimeRandom;
 CFStringRef kSecAttrLabel;
 CFStringRef kSecAttrModificationDate;
 CFStringRef kSecAttrService;
+CFStringRef kSecAttrServer;
 CFStringRef kSecAttrSynchronizable;
+CFStringRef kSecAttrSynchronizableAny;
 CFStringRef kSecAttrTokenID;
 CFStringRef kSecAttrTokenIDSecureEnclave;
 CFStringRef kSecAttrType;
@@ -43,6 +45,7 @@ CFStringRef kSecClass;
 CFStringRef kSecClassCertificate;
 CFStringRef kSecClassGenericPassword;
 CFStringRef kSecClassIdentity;
+CFStringRef kSecClassInternetPassword;
 CFStringRef kSecClassKey;
 CFStringRef kSecCodeInfoCertificates;
 CFStringRef kSecCodeInfoFlags;
@@ -77,6 +80,7 @@ CFStringRef kSecPolicyOid;
 CFStringRef kSecPrivateKeyAttrs;
 CFStringRef kSecReturnAttributes;
 CFStringRef kSecReturnData;
+CFStringRef kSecReturnPersistentRef;
 CFStringRef kSecReturnRef;
 CFStringRef kSecUseAuthenticationContext;
 CFStringRef kSecUseDataProtectionKeychain;
@@ -103,7 +107,9 @@ static const struct { CFStringRef *slot; const char *val; } kvals[] = {
     { &kSecAttrLabel, "labl" },
     { &kSecAttrModificationDate, "mdat" },
     { &kSecAttrService, "svce" },
+    { &kSecAttrServer, "srvr" },
     { &kSecAttrSynchronizable, "sync" },
+    { &kSecAttrSynchronizableAny, "syna" },
     { &kSecAttrTokenID, "kSecAttrTokenID" },
     { &kSecAttrTokenIDSecureEnclave, "kSecAttrTokenIDSecureEnclave" },
     { &kSecAttrType, "type" },
@@ -115,6 +121,7 @@ static const struct { CFStringRef *slot; const char *val; } kvals[] = {
     { &kSecClassCertificate, "cert" },
     { &kSecClassGenericPassword, "genp" },
     { &kSecClassIdentity, "idnt" },
+    { &kSecClassInternetPassword, "inet" },
     { &kSecClassKey, "keys" },
     { &kSecCodeInfoCertificates, "kSecCodeInfoCertificates" },
     { &kSecCodeInfoFlags, "kSecCodeInfoFlags" },
@@ -149,9 +156,10 @@ static const struct { CFStringRef *slot; const char *val; } kvals[] = {
     { &kSecPrivateKeyAttrs, "kSecPrivateKeyAttrs" },
     { &kSecReturnAttributes, "r_Attributes" },
     { &kSecReturnData, "r_Data" },
+    { &kSecReturnPersistentRef, "r_PersistentRef" },
     { &kSecReturnRef, "r_Ref" },
-    { &kSecUseAuthenticationContext, "kSecUseAuthenticationContext" },
-    { &kSecUseDataProtectionKeychain, "kSecUseDataProtectionKeychain" },
+    { &kSecUseAuthenticationContext, "u_AuthCtx" },
+    { &kSecUseDataProtectionKeychain, "nleg" },
     { &kSecValueData, "v_Data" },
     { &kSecValueRef, "v_Ref" },
 };

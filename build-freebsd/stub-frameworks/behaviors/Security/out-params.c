@@ -69,15 +69,11 @@ OSStatus SecTaskGetCodeSignStatus(Ref t, unsigned *status)
 Ref SecTaskCopyValueForEntitlement(Ref t, Ref e, Ref *err)
 { (void)t; (void)e; OUT(err); return 0; }
 
-/* identity / items */
+/* identity */
 OSStatus SecIdentityCopyCertificate(Ref i, Ref *c)
 { (void)i; OUT(c); return errSecItemNotFound; }
 OSStatus SecIdentityCopyPrivateKey(Ref i, Ref *k)
 { (void)i; OUT(k); return errSecItemNotFound; }
-OSStatus SecItemCopyMatching(Ref q, Ref *result)
-{ (void)q; OUT(result); return errSecItemNotFound; }
-OSStatus SecItemAdd(Ref a, Ref *result)
-{ (void)a; if (!result) return 0; *result = 0; return errSecNotAvailable; }
 
 /* keychain */
 OSStatus SecKeychainCopyDefault(Ref *kc)
