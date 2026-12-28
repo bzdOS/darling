@@ -1,0 +1,53 @@
+diff --git a/AppKit/NSDisplay.m b/AppKit/NSDisplay.m
+--- a/AppKit/NSDisplay.m
++++ b/AppKit/NSDisplay.m
+@@ -198,18 +198,16 @@
+ - (void) discardEventsMatchingMask: (NSEventMask) mask
+                        beforeEvent: (NSEvent *) event
+ {
+-    NSInteger count = [_eventQueue count];
+-
+-    while (--count >= 0) {
+-        if (_eventQueue[count] == event) {
+-            break;
+-        }
+-    }
+-
+-    while (--count >= 0) {
+-        if (NSEventMaskFromType([event type]) & mask) {
+-            [_eventQueue removeObjectAtIndex: count];
+-        }
++    NSUInteger count = [_eventQueue count];
++    NSUInteger end = event != nil ? [_eventQueue indexOfObjectIdenticalTo: event] : count;
++
++    // An event that has left the queue already marks a moment: what was generated before it goes.
++    BOOL queued = end != NSNotFound;
++    for (NSUInteger i = queued ? end : count; i-- > 0;) {
++        NSEvent *old = _eventQueue[i];
++
++        if ((NSEventMaskFromType([old type]) & mask) && (queued || [old timestamp] < [event timestamp]))
++            [_eventQueue removeObjectAtIndex: i];
+     }
+ }
+ 
+@@ -223,7 +221,7 @@
+ 
+ - (BOOL) containsAndRemovePeriodicEvents {
+     BOOL result = NO;
+-    NSUInteger count = [_eventQueue count];
++    NSInteger count = [_eventQueue count];
+ 
+     while (--count >= 0) {
+         NSEvent *event = _eventQueue[count];
+diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -2677,7 +2677,7 @@
+ - (void) discardEventsMatchingMask: (NSEventMask) mask
+                        beforeEvent: (NSEvent *) event
+ {
+-    NSUnimplementedMethod();
++    [NSApp discardEventsMatchingMask: mask beforeEvent: event];
+ }
+ 
+ - (void) sendEvent: (NSEvent *) event {

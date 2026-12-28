@@ -1366,3 +1366,5 @@ cocotron cocotron-layout-pass.patch
 cocotron cocotron-print-core.patch
 cocotron cocotron-file-dialogs.patch
 cocotron cocotron-hidpi-scale.patch
+# cocotron-event-discard.patch: discarding events looks at the type of the queued event, not of the marker; an empty queue ends the periodic scan; the window passes the call on; checked by event-discard-probe.
+cocotron cocotron-event-discard.patch
