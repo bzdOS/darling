@@ -1,0 +1,640 @@
+diff --git a/src/NSURL.m b/src/NSURL.m
+--- a/src/NSURL.m
++++ b/src/NSURL.m
+@@ -803,4 +803,109 @@
+ @end
+ 
+ @implementation NSURLQueryItem
++{
++    NSString *_name;
++    NSString *_value;
++}
++
+++ (instancetype)queryItemWithName:(NSString *)name value:(NSString *)value
++{
++    return [[[self alloc] initWithName:name value:value] autorelease];
++}
++
++- (instancetype)initWithName:(NSString *)name value:(NSString *)value
++{
++    self = [super init];
++    if (self)
++    {
++        _name = name ? [name copy] : @"";
++        _value = [value copy];
++    }
++    return self;
++}
++
++- (instancetype)init
++{
++    return [self initWithName:nil value:nil];
++}
++
++- (void)dealloc
++{
++    [_name release];
++    [_value release];
++    [super dealloc];
++}
++
++- (NSString *)name
++{
++    return [[_name retain] autorelease];
++}
++
++- (NSString *)value
++{
++    return [[_value retain] autorelease];
++}
++
++- (BOOL)isEqual:(id)other
++{
++    if (self == other)
++    {
++        return YES;
++    }
++    if (![other isKindOfClass:[NSURLQueryItem class]])
++    {
++        return NO;
++    }
++    NSURLQueryItem *item = other;
++    /* an item with no value is not the item whose value is empty */
++    return [_name isEqualToString:item->_name] && (_value == item->_value || [_value isEqual:item->_value]);
++}
++
++- (NSUInteger)hash
++{
++    return [_name hash] ^ [_value hash];
++}
++
++- (NSString *)description
++{
++    return [NSString stringWithFormat:@"<%@ %p> {name = %@, value = %@}", [self class], self, _name, _value];
++}
++
++OBJC_PROTOCOL_IMPL_PUSH
++- (id)copyWithZone:(NSZone *)zone
++{
++    return [self retain];
++}
++
+++ (BOOL)supportsSecureCoding
++{
++    return YES;
++}
++
++- (void)encodeWithCoder:(NSCoder *)coder
++{
++    if ([coder allowsKeyedCoding])
++    {
++        [coder encodeObject:_name forKey:@"NS.name"];
++        [coder encodeObject:_value forKey:@"NS.value"];
++    }
++    else
++    {
++        [coder encodeObject:_name];
++        [coder encodeObject:_value];
++    }
++}
++
++- (id)initWithCoder:(NSCoder *)coder
++{
++    if ([coder allowsKeyedCoding])
++    {
++        return [self initWithName:[coder decodeObjectOfClass:[NSString class] forKey:@"NS.name"]
++                            value:[coder decodeObjectOfClass:[NSString class] forKey:@"NS.value"]];
++    }
++    NSString *name = [coder decodeObject];
++    return [self initWithName:name value:[coder decodeObject]];
++}
++OBJC_PROTOCOL_IMPL_POP
++
+ @end
+diff --git a/src/NSURLComponents.m b/src/NSURLComponents.m
+--- a/src/NSURLComponents.m
++++ b/src/NSURLComponents.m
+@@ -1,5 +1,464 @@
+ #import <Foundation/NSURLComponents.h>
++#import <Foundation/NSArray.h>
++#import <Foundation/NSData.h>
++#import <Foundation/NSException.h>
++#import <Foundation/NSValue.h>
++#include <string.h>
++
++/*
++ * One store holds the parts, percent-encoded; nil is a part that the URL does not have, and @"" is one
++ * that is there and empty. Every other form of a part is made from this one when it is asked for.
++ */
++enum { SCHEME, USER, PASSWORD, HOST, PATH, QUERY, FRAGMENT, PARTS, QUERY_ITEM = PARTS };
++
++static BOOL is_alpha(unsigned char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
++static BOOL is_digit(unsigned char c) { return c >= '0' && c <= '9'; }
++
++/* The characters of RFC 3986 that may stand in a part without percent-encoding. */
++static BOOL is_allowed(unsigned char c, int part)
++{
++    if (is_alpha(c) || is_digit(c))
++        return YES;
++    if (c == 0 || c > 127)
++        return NO;
++    switch (part) {
++    case SCHEME:
++        return strchr("+-.", c) != NULL;
++    case PATH:
++        return strchr("!$&'()*+,-.;=_~/:@", c) != NULL;
++    case QUERY:
++    case FRAGMENT:
++        return strchr("!$&'()*+,-.;=_~/:@?", c) != NULL;
++    case QUERY_ITEM:
++        return strchr("!$'()*+,-.;_~/:@?", c) != NULL;
++    default:
++        return strchr("!$&'()*+,-.;=_~", c) != NULL;
++    }
++}
++
++static int hex_value(unsigned char c)
++{
++    if (is_digit(c))
++        return c - '0';
++    if (c >= 'a' && c <= 'f')
++        return c - 'a' + 10;
++    if (c >= 'A' && c <= 'F')
++        return c - 'A' + 10;
++    return -1;
++}
++
++static BOOL is_ip_literal(const char *bytes, size_t length)
++{
++    return length >= 2 && bytes[0] == '[' && bytes[length - 1] == ']';
++}
++
++/* The bytes are a well-formed percent-encoded part: allowed characters and whole %XX triplets. */
++static BOOL is_valid(const char *bytes, size_t length, int part)
++{
++    BOOL colon = part == HOST;
++    if (part == HOST && is_ip_literal(bytes, length)) {
++        bytes++;
++        length -= 2;
++    }
++    for (size_t i = 0; i < length; i++) {
++        unsigned char c = bytes[i];
++        if (c == '%' && part != SCHEME) {
++            if (length - i < 3 || hex_value(bytes[i + 1]) < 0 || hex_value(bytes[i + 2]) < 0)
++                return NO;
++            i += 2;
++        } else if (!is_allowed(c, part) && !(colon && c == ':')) {
++            return NO;
++        }
++    }
++    return YES;
++}
++
++static BOOL is_valid_string(NSString *string, int part)
++{
++    const char *bytes = [string UTF8String];
++    /* a NUL inside the string ends the bytes early, and a character past ASCII takes more than one */
++    return bytes != NULL && strlen(bytes) == [string length] && is_valid(bytes, strlen(bytes), part);
++}
++
++static BOOL is_valid_scheme(NSString *scheme)
++{
++    return [scheme length] > 0 && is_alpha([scheme UTF8String][0]) && is_valid_string(scheme, SCHEME);
++}
++
++static NSString *encode(NSString *string, int part)
++{
++    static const char digits[] = "0123456789ABCDEF";
++    NSData *data = [string dataUsingEncoding: NSUTF8StringEncoding];
++    if (data == nil)
++        return nil;
++    const char *bytes = [data bytes];
++    size_t length = [data length];
++    BOOL literal = part == HOST && is_ip_literal(bytes, length);
++    /* a colon in the first segment of a path would read as the end of a scheme */
++    BOOL first_segment = part == PATH;
++    NSMutableData *encoded = [NSMutableData dataWithCapacity: length * 3];
++    for (size_t i = 0; i < length; i++) {
++        unsigned char c = bytes[i];
++        BOOL plain = is_allowed(c, part);
++        if (part == PATH && c == '/')
++            first_segment = NO;
++        if (part == PATH && (c == ';' || (c == ':' && first_segment)))
++            plain = NO;
++        if (literal && (c == ':' || i == 0 || i == length - 1))
++            plain = YES;
++        char triplet[3] = { '%', digits[c >> 4], digits[c & 15] };
++        [encoded appendBytes: plain ? (const void *)&c : triplet length: plain ? 1 : 3];
++    }
++    return [[[NSString alloc] initWithData: encoded encoding: NSASCIIStringEncoding] autorelease];
++}
++
++/* nil when the bytes that come out are not UTF-8 */
++static NSString *decode(NSString *string)
++{
++    const char *bytes = [string UTF8String];
++    if (bytes == NULL)
++        return nil;
++    size_t length = strlen(bytes);
++    NSMutableData *decoded = [NSMutableData dataWithCapacity: length];
++    for (size_t i = 0; i < length; i++) {
++        char c = bytes[i];
++        if (c == '%' && length - i >= 3) {
++            c = hex_value(bytes[i + 1]) << 4 | hex_value(bytes[i + 2]);
++            i += 2;
++        }
++        [decoded appendBytes: &c length: 1];
++    }
++    return [[[NSString alloc] initWithData: decoded encoding: NSUTF8StringEncoding] autorelease];
++}
++
++static void refuse(id self, SEL cmd, id value)
++{
++    [NSException raise: NSInvalidArgumentException
++                format: @"*** -[%@ %@]: invalid value: %@", [self class], NSStringFromSelector(cmd), value];
++}
+ 
+ @implementation NSURLComponents
+-// TODO
++{
++    NSString *_parts[PARTS];
++    NSNumber *_port;
++}
++
++static void store(NSURLComponents *self, int part, NSString *encoded)
++{
++    NSString *old = self->_parts[part];
++    self->_parts[part] = [encoded copy];
++    [old release];
++}
++
++static void store_encoded(NSURLComponents *self, SEL cmd, int part, NSString *encoded)
++{
++    if (encoded != nil && !is_valid_string(encoded, part))
++        refuse(self, cmd, encoded);
++    store(self, part, encoded);
++}
++
++static NSString *part_of(NSURLComponents *self, int part)
++{
++    NSString *encoded = self->_parts[part];
++    if (encoded == nil && part == PATH)
++        return @"";
++    /* a user, a password or a port cannot stand without a host, so the host is there and empty */
++    if (encoded == nil && part == HOST && (self->_parts[USER] || self->_parts[PASSWORD] || self->_port))
++        return @"";
++    return [[encoded retain] autorelease];
++}
++
++static NSString *decoded_part_of(NSURLComponents *self, int part)
++{
++    NSString *decoded = decode(part_of(self, part));
++    return decoded == nil && part == PATH ? @"" : decoded;
++}
++
++/* Keeps bytes[from, to) as a part, or answers NO when these are not the characters of that part. */
++static BOOL take(NSURLComponents *self, int part, const char *bytes, size_t from, size_t to)
++{
++    if (!is_valid(bytes + from, to - from, part))
++        return NO;
++    self->_parts[part] = [[NSString alloc] initWithBytes: bytes + from length: to - from encoding: NSASCIIStringEncoding];
++    return self->_parts[part] != nil;
++}
++
++static BOOL parse_authority(NSURLComponents *self, const char *bytes, size_t at, size_t end)
++{
++    const char *sign = memchr(bytes + at, '@', end - at);
++    if (sign != NULL) {
++        size_t user_end = sign - bytes;
++        const char *colon = memchr(bytes + at, ':', user_end - at);
++        size_t name_end = colon ? colon - bytes : user_end;
++        if (!take(self, USER, bytes, at, name_end))
++            return NO;
++        if (colon != NULL && !take(self, PASSWORD, bytes, name_end + 1, user_end))
++            return NO;
++        at = user_end + 1;
++    }
++    size_t host_end = at;
++    if (at < end && bytes[at] == '[') {
++        const char *bracket = memchr(bytes + at, ']', end - at);
++        if (bracket == NULL)
++            return NO;
++        host_end = bracket - bytes + 1;
++    } else {
++        while (host_end < end && bytes[host_end] != ':')
++            host_end++;
++    }
++    if (!take(self, HOST, bytes, at, host_end))
++        return NO;
++    if (host_end == end)
++        return YES;
++    if (bytes[host_end] != ':')
++        return NO;
++    /* a port that is empty, or that no long long can hold, is a port that is not there */
++    long long port = 0;
++    BOOL fits = host_end + 1 < end;
++    for (size_t i = host_end + 1; i < end; i++) {
++        if (!is_digit(bytes[i]))
++            return NO;
++        if (__builtin_mul_overflow(port, 10LL, &port) || __builtin_add_overflow(port, (long long)(bytes[i] - '0'), &port))
++            fits = NO;
++    }
++    if (fits)
++        self->_port = [[NSNumber alloc] initWithLongLong: port];
++    return YES;
++}
++
++/* RFC 3986, appendix B: scheme ":" "//" authority path "?" query "#" fragment */
++static BOOL parse(NSURLComponents *self, NSString *string)
++{
++    const char *bytes = [string UTF8String];
++    if (bytes == NULL || strlen(bytes) != [string length])
++        return NO;
++    size_t length = strlen(bytes), at = 0;
++    if (is_alpha(bytes[0])) {
++        size_t colon = 1;
++        while (is_allowed(bytes[colon], SCHEME))
++            colon++;
++        if (bytes[colon] == ':') {
++            if (!take(self, SCHEME, bytes, 0, colon))
++                return NO;
++            at = colon + 1;
++        }
++    }
++    if (strncmp(bytes + at, "//", 2) == 0) {
++        size_t end = at + 2 + strcspn(bytes + at + 2, "/?#");
++        if (!parse_authority(self, bytes, at + 2, end))
++            return NO;
++        at = end;
++    }
++    size_t end = at + strcspn(bytes + at, "?#");
++    if (!take(self, PATH, bytes, at, end))
++        return NO;
++    /* a semicolon in a path is always percent-encoded: parsers of RFC 1808 cut the path there */
++    if (memchr(bytes + at, ';', end - at) != NULL) {
++        NSString *decoded = decode(self->_parts[PATH]);
++        if (decoded != nil)
++            store(self, PATH, encode(decoded, PATH));
++    }
++    at = end;
++    if (bytes[at] == '?') {
++        end = at + 1 + strcspn(bytes + at + 1, "#");
++        if (!take(self, QUERY, bytes, at + 1, end))
++            return NO;
++        at = end;
++    }
++    return bytes[at] != '#' || take(self, FRAGMENT, bytes, at + 1, length);
++}
++
+++ (instancetype)componentsWithString: (NSString *)string
++{
++    return [[[self alloc] initWithString: string] autorelease];
++}
++
+++ (instancetype)componentsWithURL: (NSURL *)url resolvingAgainstBaseURL: (BOOL)resolve
++{
++    return [[[self alloc] initWithURL: url resolvingAgainstBaseURL: resolve] autorelease];
++}
++
++- (instancetype)init
++{
++    return [super init];
++}
++
++- (instancetype)initWithString: (NSString *)string
++{
++    self = [self init];
++    if (self != nil && (string == nil || !parse(self, string))) {
++        [self release];
++        return nil;
++    }
++    return self;
++}
++
++- (instancetype)initWithURL: (NSURL *)url resolvingAgainstBaseURL: (BOOL)resolve
++{
++    return [self initWithString: resolve ? [url absoluteString] : [url relativeString]];
++}
++
++- (void)dealloc
++{
++    for (int part = 0; part < PARTS; part++)
++        [_parts[part] release];
++    [_port release];
++    [super dealloc];
++}
++
++- (NSString *)scheme
++{
++    return part_of(self, SCHEME);
++}
++
++- (void)setScheme: (NSString *)scheme
++{
++    if (scheme != nil && !is_valid_scheme(scheme))
++        refuse(self, _cmd, scheme);
++    store(self, SCHEME, scheme);
++}
++
++#define PART(PART, get, set, getEncoded, setEncoded) \
++- (NSString *)get { return decoded_part_of(self, PART); } \
++- (void)set: (NSString *)string { store(self, PART, encode(string, PART)); } \
++- (NSString *)getEncoded { return part_of(self, PART); } \
++- (void)setEncoded: (NSString *)string { store_encoded(self, _cmd, PART, string); }
++
++PART(USER, user, setUser, percentEncodedUser, setPercentEncodedUser)
++PART(PASSWORD, password, setPassword, percentEncodedPassword, setPercentEncodedPassword)
++PART(HOST, host, setHost, percentEncodedHost, setPercentEncodedHost)
++PART(PATH, path, setPath, percentEncodedPath, setPercentEncodedPath)
++PART(QUERY, query, setQuery, percentEncodedQuery, setPercentEncodedQuery)
++PART(FRAGMENT, fragment, setFragment, percentEncodedFragment, setPercentEncodedFragment)
++
++- (NSNumber *)port
++{
++    return [[_port retain] autorelease];
++}
++
++- (void)setPort: (NSNumber *)port
++{
++    NSNumber *whole = nil;
++    if (port != nil) {
++        whole = [NSNumber numberWithLongLong: [port longLongValue]];
++        if ([port longLongValue] < 0 || ![whole isEqualToNumber: port])
++            refuse(self, _cmd, port);
++    }
++    [_port autorelease];
++    _port = [whole retain];
++}
++
++- (NSArray *)queryItems
++{
++    NSString *query = _parts[QUERY];
++    if (query == nil)
++        return nil;
++    NSMutableArray *items = [NSMutableArray array];
++    if ([query length] == 0)
++        return items;
++    for (NSString *pair in [query componentsSeparatedByString: @"&"]) {
++        /* the first "=" ends the name; without one the item has a name and no value */
++        NSUInteger equals = [pair rangeOfString: @"="].location;
++        BOOL valued = equals != NSNotFound;
++        NSString *name = decode(valued ? [pair substringToIndex: equals] : pair);
++        NSString *value = valued ? decode([pair substringFromIndex: equals + 1]) : nil;
++        [items addObject: [NSURLQueryItem queryItemWithName: name ?: @"" value: value]];
++    }
++    return items;
++}
++
++- (void)setQueryItems: (NSArray *)items
++{
++    NSMutableString *query = items ? [NSMutableString string] : nil;
++    BOOL first = YES;
++    for (NSURLQueryItem *item in items) {
++        if (!first)
++            [query appendString: @"&"];
++        first = NO;
++        [query appendString: encode([item name], QUERY_ITEM) ?: @""];
++        if ([item value] != nil) {
++            [query appendString: @"="];
++            [query appendString: encode([item value], QUERY_ITEM) ?: @""];
++        }
++    }
++    store(self, QUERY, query);
++}
++
++- (NSString *)string
++{
++    BOOL authority = _parts[USER] || _parts[PASSWORD] || _parts[HOST] || _port;
++    NSString *path = _parts[PATH] ?: @"";
++    /* such a path would be read back as a piece of the host, or as a host */
++    if (authority ? [path length] > 0 && ![path hasPrefix: @"/"] : [path hasPrefix: @"//"])
++        return nil;
++    NSMutableString *string = [NSMutableString string];
++    if (_parts[SCHEME])
++        [string appendFormat: @"%@:", _parts[SCHEME]];
++    if (authority)
++        [string appendString: @"//"];
++    if (_parts[USER])
++        [string appendString: _parts[USER]];
++    if (_parts[PASSWORD])
++        [string appendFormat: @":%@", _parts[PASSWORD]];
++    if (_parts[USER] || _parts[PASSWORD])
++        [string appendString: @"@"];
++    if (_parts[HOST])
++        [string appendString: _parts[HOST]];
++    if (_port)
++        [string appendFormat: @":%lld", [_port longLongValue]];
++    [string appendString: path];
++    if (_parts[QUERY])
++        [string appendFormat: @"?%@", _parts[QUERY]];
++    if (_parts[FRAGMENT])
++        [string appendFormat: @"#%@", _parts[FRAGMENT]];
++    return string;
++}
++
++- (NSURL *)URL
++{
++    NSString *string = [self string];
++    return string ? [NSURL URLWithString: string] : nil;
++}
++
++- (BOOL)isEqual: (id)other
++{
++    if (self == other)
++        return YES;
++    if (![other isKindOfClass: [NSURLComponents class]])
++        return NO;
++    NSURLComponents *components = other;
++    for (int part = 0; part < PARTS; part++) {
++        NSString *mine = _parts[part], *theirs = components->_parts[part];
++        if (part == PATH) {
++            mine = mine ?: @"";
++            theirs = theirs ?: @"";
++        }
++        if (mine != theirs && ![mine isEqual: theirs])
++            return NO;
++    }
++    return _port == components->_port || [_port isEqual: components->_port];
++}
++
++- (NSUInteger)hash
++{
++    return [_parts[PATH] ?: @"" hash];
++}
++
++- (id)copyWithZone: (NSZone *)zone
++{
++    NSURLComponents *copy = [[[self class] allocWithZone: zone] init];
++    for (int part = 0; copy != nil && part < PARTS; part++)
++        copy->_parts[part] = [_parts[part] copy];
++    if (copy != nil)
++        copy->_port = [_port copy];
++    return copy;
++}
++
++- (NSString *)description
++{
++    return [NSString stringWithFormat: @"<%@ %p> {scheme = %@, user = %@, password = %@, host = %@, port = %@, "
++        "path = %@, query = %@, fragment = %@}", [self class], self, _parts[SCHEME], _parts[USER], _parts[PASSWORD],
++        _parts[HOST], _port, part_of(self, PATH), _parts[QUERY], _parts[FRAGMENT]];
++}
++
+ @end
+diff --git a/include/Foundation/NSURL.h b/include/Foundation/NSURL.h
+--- a/include/Foundation/NSURL.h
++++ b/include/Foundation/NSURL.h
+@@ -200,4 +200,10 @@
+ 
+ @interface NSURLQueryItem : NSObject <NSSecureCoding, NSCopying>
+ 
+-@end
+++ (instancetype)queryItemWithName:(NSString *)name value:(nullable NSString *)value;
++- (instancetype)initWithName:(NSString *)name value:(nullable NSString *)value;
++
++@property(nullable, readonly, copy) NSString *name;
++@property(nullable, readonly, copy) NSString *value;
++
++@end
+diff --git a/include/Foundation/NSURLComponents.h b/include/Foundation/NSURLComponents.h
+--- a/include/Foundation/NSURLComponents.h
++++ b/include/Foundation/NSURLComponents.h
+@@ -2,13 +2,36 @@
+ #import <Foundation/NSString.h>
+ #import <Foundation/NSURL.h>
+ 
+-@interface NSURLComponents : NSObject
++@class NSArray, NSNumber, NSURLQueryItem;
+ 
+-- (instancetype)initWithURL:(NSURL *)url resolvingAgainstBaseURL:(BOOL)resolve;
++@interface NSURLComponents : NSObject <NSCopying>
++
+++ (instancetype)componentsWithString:(NSString *)string;
+ + (instancetype)componentsWithURL:(NSURL *)url resolvingAgainstBaseURL:(BOOL)resolve;
+ 
++- (instancetype)init;
++- (instancetype)initWithString:(NSString *)string;
++- (instancetype)initWithURL:(NSURL *)url resolvingAgainstBaseURL:(BOOL)resolve;
++
+ @property(copy) NSString *scheme;
++@property(copy) NSString *user;
++@property(copy) NSString *password;
+ @property(copy) NSString *host;
+-@property(nullable, readonly, copy) NSURL *URL;
++@property(copy) NSNumber *port;
++@property(copy) NSString *path;
++@property(copy) NSString *query;
++@property(copy) NSString *fragment;
++
++@property(copy) NSString *percentEncodedUser;
++@property(copy) NSString *percentEncodedPassword;
++@property(copy) NSString *percentEncodedHost;
++@property(copy) NSString *percentEncodedPath;
++@property(copy) NSString *percentEncodedQuery;
++@property(copy) NSString *percentEncodedFragment;
++
++@property(copy) NSArray *queryItems;
++
++@property(readonly, copy) NSURL *URL;
++@property(readonly, copy) NSString *string;
+ 
+ @end

@@ -1379,3 +1379,5 @@ xnu xnu-chflags-refusal.patch
 foundation foundation-system-version.patch
 # cocotron-finder-small-names: creators of ready buttons; checked by button-creators-probe.
 cocotron cocotron-finder-small-names.patch
+# foundation-finder-small-names: NSURLComponents and NSURLQueryItem; checked by url-components-probe.
+foundation foundation-finder-small-names.patch
