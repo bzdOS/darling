@@ -308,6 +308,8 @@ static void case_mutual(void)
 
 /* case dead */
 
+#define EXIT_LIMIT_US 10e6
+
 static void *leaver(void *arg)
 {
 	return NULL;
@@ -316,6 +318,7 @@ static void *leaver(void *arg)
 static void case_dead(void)
 {
 	x86_thread_state64_t state;
+	double slowest = 0;
 	current_case = "dead";
 	for (int i = 0; i < 50; i++) {
 		pthread_t t;
@@ -326,15 +329,25 @@ static void case_dead(void)
 		/* racing the exit: registers or an error, never a hang */
 		(void)get_state(port, &state);
 		pthread_join(t, NULL);
-		usleep(2000);
-		kern_return_t kr = get_state(port, &state);
+		/* pthread_join() returns once the thread has marked itself exited, which is before its last system call:
+		 * until that call is served the thread still has registers. That the reads turn into errors is promised,
+		 * the moment is not. */
+		uint64_t joined = mach_absolute_time();
+		kern_return_t kr;
+		while ((kr = get_state(port, &state)) == KERN_SUCCESS &&
+				microseconds(mach_absolute_time() - joined) < EXIT_LIMIT_US)
+			usleep(2000);
+		double gone = microseconds(mach_absolute_time() - joined);
 		if (kr == KERN_SUCCESS) {
-			fail("read of an exited thread succeeded", state.__rip);
+			fail("a joined thread still has registers", state.__rip);
 			break;
 		}
+		if (gone > slowest)
+			slowest = gone;
 		if (i == 0)
 			printf("TSR dead kr=0x%x\n", kr);
 	}
+	printf("TSR dead slowest_us=%.0f\n", slowest);
 }
 
 /* case objc */
