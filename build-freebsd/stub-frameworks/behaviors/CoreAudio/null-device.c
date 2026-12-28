@@ -23,7 +23,7 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t returned = PTHREAD_COND_INITIALIZER; /* an IOProc call ended */
 static struct io_proc *io_procs;
 static u32 buffer_frames = NULL_FRAMES_DEFAULT;
-static int clock_alive, clock_exiting;
+static int clock_alive;
 static int sink_restart; /* a new run started while the previous one ended: reopen the sink for it */
 static pthread_t clock_thread;
 static u64 epoch;       /* host time of sample 0 */
@@ -75,9 +75,9 @@ static void release(struct io_proc *p)
 
 /* START_NULL_AUDIO_SINK_OPS
  * Contract: sio_open and sio_close can block on a hung receiver, so each runs on a detached worker thread and the
- * clock thread waits at most SINK_OP_TIMEOUT_MS for it. A timed-out open leaves no handle; a timed-out close holds
- * sink_closing until its worker really returns, and no new open is attempted meanwhile. An abandoned worker owns
- * the op: it closes its handle and frees the op, while the waiter has returned 0 without touching it again. */
+ * clock thread waits at most SINK_OP_TIMEOUT_MS for it. An abandoned worker owns the op: it closes its handle and
+ * frees the op, while the waiter has returned 0 without touching it again. Nothing outlives the op: the next open
+ * makes a connection of its own, so a close that never returns does not silence the runs after it. */
 struct sink_op {
     pthread_mutex_t m;
     int done, abandoned, ok;
@@ -86,8 +86,6 @@ struct sink_op {
     struct sio_hdl *arg_h;
     struct sio_par par;
 };
-
-static volatile int sink_closing;
 
 static void sink_note(const char *why)
 {
@@ -156,7 +154,6 @@ static void *sink_close_thread(void *arg)
     struct sink_op *o = arg;
     if (o->arg_h)
         sndio.close(o->arg_h);
-    sink_closing = 0;
     sink_op_done(o, 1, NULL, NULL, "");
     return NULL;
 }
@@ -246,10 +243,6 @@ static void sink_open(u64 sample)
         sink_note("sigpipe");
         return;
     }
-    if (sink_closing) {
-        sink_note("sio_close busy");
-        return;
-    }
     struct sink_op *o = sink_op_new();
     if (!o) {
         sink_note("sink op");
@@ -294,9 +287,7 @@ static void sink_close(void)
         return;
     }
     o->arg_h = h;
-    sink_closing = 1;
     if (sink_op_start(o, sink_close_thread)) {
-        sink_closing = 0;
         free(o);
         sndio.close(h);
         return;
@@ -465,12 +456,10 @@ static void *clock_main(void *unused)
             sample += frames;
             pthread_mutex_lock(&lock);
         }
-        /* clock_exiting covers sink_close: a Start here keeps clock_alive set and the loop reopens */
-        clock_exiting = 1;
+        /* clock_alive stays set over sink_close: a Start here finds a clock, and the loop reopens the sink for it */
         pthread_mutex_unlock(&lock);
         sink_close();
         pthread_mutex_lock(&lock);
-        clock_exiting = 0;
         if (!any_running()) {
             next_sample = sample;
             clock_alive = 0;
@@ -485,10 +474,8 @@ static void *clock_main(void *unused)
 /* lock held */
 static OSStatus start_clock(void)
 {
-    if (clock_alive) {
-        (void)clock_exiting; /* a thread leaving sink_close re-checks any_running() and reopens the sink */
-        return 0;
-    }
+    if (clock_alive)
+        return 0; /* a thread leaving sink_close re-checks any_running() and reopens the sink */
     if (!epoch)
         epoch = mach_absolute_time();
     pthread_attr_t attr;

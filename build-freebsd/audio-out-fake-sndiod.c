@@ -8,7 +8,9 @@
  *
  * Usage: audio-out-fake-sndiod <script> <log-path>
  * <script> is a comma-separated list of one entry per connection: "fail" or "<rate>:<chan>:<bits>:<action>",
- * where <action> is "keep" or "drop<frames>" (close the stream after that many frames). The last entry repeats.
+ * where <action> is "keep", "drop<frames>" (close the stream after that many frames) or "hold" (write the
+ * final SINK line like "keep" but do not close the descriptor: it stays open until the fake exits, and the
+ * next connection is accepted at once). The last entry repeats.
  * <log-path> is a host path visible in the guest under /Volumes/SystemRoot; each connection appends one
  * "SINK <n> ..." line to <log-path> and its summary to <log-path>.<n>, tagged with " token=<AUDIO_OUT_SINK_TOKEN>"
  * when that variable is set, so the probe accepts only summaries of its own run. Once listening it prints
@@ -59,6 +61,7 @@ struct amsg {
 struct mode {
     int fail;
     unsigned rate, chan, bits, drop;
+    int hold;
 };
 
 static volatile sig_atomic_t host_stop;
@@ -66,9 +69,14 @@ static char host_path[128];
 static int host_made_dir, host_bound;
 static char host_log_path[256];
 static char host_token[64];
+static int host_held[16];
+static int host_held_n;
 
 static void host_cleanup(void)
 {
+    for (int i = 0; i < host_held_n; i++)
+        close(host_held[i]);
+    host_held_n = 0;
     if (host_bound && host_path[0])
         unlink(host_path);
     host_bound = 0;
@@ -142,6 +150,8 @@ static struct mode parse_mode(const char *text)
         return m;
     if (!strncmp(action, "drop", 4))
         m.drop = (unsigned)atoi(action + 4);
+    if (!strncmp(action, "hold", 4))
+        m.hold = 1;
     if (m.rate < 1 || m.chan < 1 || m.chan > 2 || (m.bits != 8 && m.bits != 16 && m.bits != 24 && m.bits != 32))
         m.fail = 1;
     return m;
@@ -330,6 +340,10 @@ static void serve_conn(int fd, struct mode m, int n, FILE *log)
 static void serve(int fd, struct mode m, int n, FILE *log)
 {
     serve_conn(fd, m, n, log);
+    if (m.hold && host_held_n < 16) {
+        host_held[host_held_n++] = fd;
+        return;
+    }
     close(fd);
 }
 

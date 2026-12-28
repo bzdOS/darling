@@ -13,7 +13,7 @@ WAIT=${AUDIO_OUT_PROBE_WAIT:-120}
 TOKEN=$(python3 -c 'import secrets; print(secrets.token_hex(8))' 2>/dev/null) || TOKEN=
 [ -n "$TOKEN" ] || TOKEN="$(date +%s)-$$"
 export AUDIO_OUT_SINK_TOKEN="$TOKEN"
-SCRIPT='fail,48000:2:16:keep,44100:1:16:keep,48000:2:16:drop4000,48000:2:16:keep'
+SCRIPT='fail,48000:2:16:keep,44100:1:16:keep,48000:2:16:drop4000,48000:2:16:hold,48000:2:16:keep'
 PATH="/usr/local/bin:/usr/local/sbin:/usr/bin:/bin:/sbin:/usr/sbin"; export PATH
 export LC_ALL=C
 FAKE_PID=; WORK=

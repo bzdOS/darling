@@ -76,8 +76,8 @@ struct seen {
     int calls, overlaps, bad_stamps, bad_buffers, misaligned, inside;
     double first_sample, next_sample, worst_drift, sine_c, sine_s;
     uint64_t first_host, last_host;
-    Unit unit;
-    int stop_at, dispose_at, hold_us;
+    Unit unit, other_unit;
+    int stop_at, dispose_at, hold_us, stop_other_at;
 };
 
 static void seen_init(struct seen *s)
@@ -162,11 +162,13 @@ static OSStatus render(void *context, uint32_t *flags, const Stamp *stamp, uint3
     s->last_host = stamp->mHostTime;
     s->frames = frames;
     int call = ++s->calls, hold = s->hold_us;
-    Unit unit = s->unit;
-    int stop = s->stop_at == call, dispose = s->dispose_at == call;
+    Unit unit = s->unit, other = s->other_unit;
+    int stop = s->stop_at == call, stop_other = s->stop_other_at == call, dispose = s->dispose_at == call;
     pthread_mutex_unlock(&s->lock);
     if (stop)
         AudioOutputUnitStop(unit);
+    if (stop_other && other)
+        AudioOutputUnitStop(other);
     if (dispose)
         AudioComponentInstanceDispose(unit);
     if (hold)
@@ -341,6 +343,64 @@ static void test_sink_eof(void)
     close_unit(unit);
 }
 
+/* A connection closed with hold keeps the server's descriptor open; the next open is accepted at once */
+static void test_close_hangs_next_run_plays(void)
+{
+    static struct seen a, b;
+    seen_init(&a);
+    seen_init(&b);
+    Unit ua = open_unit(&a);
+    Unit ub = open_unit(&b);
+    OSStatus start_a = ua ? AudioOutputUnitStart(ua) : -1;
+    int arrived_a = start_a == 0 && wait_calls(&a, 60);
+    OSStatus stop_a = ua ? AudioOutputUnitStop(ua) : -1;
+    OSStatus start_b = ub ? AudioOutputUnitStart(ub) : -1;
+    int arrived_b = start_b == 0 && wait_calls(&b, 60);
+    usleep(250000);
+    OSStatus stop_b = ub ? AudioOutputUnitStop(ub) : -1;
+    struct sink_line sink;
+    int logged = read_sink(6, &sink);
+    check("close-hangs-next-run-plays", start_a == 0 && arrived_a && stop_a == 0 && start_b == 0 && arrived_b
+          && stop_b == 0 && logged && !sink.reject && !sink.drop && sink.frames >= 20000 && sink.sine440 > 0.6
+          && !a.bad_buffers && !a.overlaps && !b.bad_buffers && !b.overlaps,
+          (long long)sink.frames, (long long)(sink.sine440 * 1000));
+    if (ua)
+        close_unit(ua);
+    if (ub)
+        close_unit(ub);
+}
+
+/* Guard: A's callback on its 5th call stops B while the main thread stops A at the same time */
+static void test_stop_other_from_render(void)
+{
+    static struct seen a, b;
+    seen_init(&a);
+    seen_init(&b);
+    Unit ua = open_unit(&a);
+    Unit ub = open_unit(&b);
+    if (!ua || !ub) {
+        check("stop-other-from-render", 0, 0, 0);
+        if (ua)
+            close_unit(ua);
+        if (ub)
+            close_unit(ub);
+        return;
+    }
+    a.stop_other_at = 5;
+    a.other_unit = ub;
+    OSStatus start_a = AudioOutputUnitStart(ua);
+    OSStatus start_b = AudioOutputUnitStart(ub);
+    int arrived_a = start_a == 0 && wait_calls(&a, 5);
+    OSStatus stop_a = AudioOutputUnitStop(ua);
+    OSStatus stop_b = AudioOutputUnitStop(ub);
+    int calls_a = calls_of(&a), calls_b = calls_of(&b);
+    usleep(80000);
+    check("stop-other-from-render", start_a == 0 && start_b == 0 && arrived_a && stop_a == 0 && stop_b == 0
+          && calls_of(&a) == calls_a && calls_of(&b) == calls_b && !a.overlaps && !b.overlaps, calls_a, calls_b);
+    close_unit(ua);
+    close_unit(ub);
+}
+
 static void test_stop_contract(void)
 {
     static struct seen s;
@@ -392,6 +452,8 @@ int main(void)
     test_sine_to_sink(2, "sine-440-to-sink", 20000);
     test_sine_to_sink(3, "other-receiver-format", 18000);
     test_sink_eof();
+    test_close_hangs_next_run_plays();
+    test_stop_other_from_render();
     test_stop_contract();
     if (failures) {
         printf("PROBE-FAIL audio-out: %d of %d cases\n", failures, cases);
