@@ -1,0 +1,13 @@
+diff --git a/include/Foundation/NSURL.h b/include/Foundation/NSURL.h
+--- a/include/Foundation/NSURL.h
++++ b/include/Foundation/NSURL.h
+@@ -156,6 +156,9 @@
+ - (BOOL)isFileURL;
+ - (NSURL *)standardizedURL;
+ - (BOOL)checkResourceIsReachableAndReturnError:(NSError **)error;
++- (void)removeAllCachedResourceValues;
++- (void)removeCachedResourceValueForKey:(NSString *)key;
++- (void)setTemporaryResourceValue:(id)value forKey:(NSString *)key;
+ - (BOOL)isFileReferenceURL;
+ - (NSURL *)fileReferenceURL;
+ - (NSURL *)filePathURL;

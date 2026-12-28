@@ -1385,3 +1385,5 @@ foundation foundation-finder-small-names.patch
 cocotron cocotron-popup-cell.patch
 # corefoundation-url-resource-values: reachable files, a cache that can be cleared, temporary values; checked by url-resource-values-probe.
 corefoundation corefoundation-url-resource-values.patch
+# foundation-url-resource-values: declarations of the resource value cache methods; checked by url-resource-values-probe.
+foundation foundation-url-resource-values.patch
