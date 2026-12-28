@@ -1,0 +1,86 @@
+diff --git a/AppKit/NSDisplay.m b/AppKit/NSDisplay.m
+--- a/AppKit/NSDisplay.m
++++ b/AppKit/NSDisplay.m
+@@ -167,22 +167,15 @@
+ {
+     NSEvent *result = nil;
+ 
+-    if ([_eventQueue count])
++    // Only an event the caller asked for ends the wait; the run loop still gets its turn.
++    if ([self _indexOfEventMatchingMask: mask] != NSNotFound)
+         untilDate = [NSDate date];
+-
+     [[NSRunLoop currentRunLoop] runMode: mode beforeDate: untilDate];
+-
+-    while (result == nil && [_eventQueue count] > 0) {
+-        NSEvent *event = _eventQueue[0];
+-
+-        if (!(NSEventMaskFromType([event type]) & mask)) {
+-            [_eventQueue removeObjectAtIndex: 0];
+-        } else {
+-            result = [[event retain] autorelease];
+-
+-            if (dequeue)
+-                [_eventQueue removeObjectAtIndex: 0];
+-        }
++    NSUInteger index = [self _indexOfEventMatchingMask: mask];
++    if (index != NSNotFound) {
++        result = [[_eventQueue[index] retain] autorelease];
++        if (dequeue)
++            [_eventQueue removeObjectAtIndex: index];
+     }
+ 
+     if (result == nil) {
+@@ -234,6 +227,16 @@
+     return result;
+ }
+ 
++- (NSUInteger) _indexOfEventMatchingMask: (NSEventMask) mask {
++    NSUInteger count = [_eventQueue count];
++    for (NSUInteger i = 0; i < count; i++) {
++        NSEvent *event = _eventQueue[i];
++        if (NSEventMaskFromType([event type]) & mask)
++            return i;
++    }
++    return NSNotFound;
++}
++
+ - (NSEventModifierFlags) modifierForDefault: (NSString *) key
+                                    standard: (NSEventModifierFlags) standard
+ {
+diff --git a/AppKit/NSWindow.m b/AppKit/NSWindow.m
+--- a/AppKit/NSWindow.m
++++ b/AppKit/NSWindow.m
+@@ -2669,6 +2669,8 @@
+                                    untilDate: untilDate
+                                       inMode: mode
+                                      dequeue: dequeue];
++        if (event == nil)
++            return nil;
+     } while (!(mask & NSEventMaskFromType([event type])));
+ 
+     return event;
+diff --git a/AppKit/Wayland.backend/WaylandDisplay.m b/AppKit/Wayland.backend/WaylandDisplay.m
+--- a/AppKit/Wayland.backend/WaylandDisplay.m
++++ b/AppKit/Wayland.backend/WaylandDisplay.m
+@@ -1472,7 +1472,7 @@
+     if ([mode isEqual: NSModalPanelRunLoopMode] && deadline <= now)
+         deadline = now + 0.05;
+     /* the caller redraws what the handlers changed, so no sleep after a delivery */
+-    if (!delivered && [_eventQueue count] == 0 && now < deadline) {
++    if (!delivered && [self _indexOfEventMatchingMask: mask] == NSNotFound && now < deadline) {
+         /* NSDefaultRunLoopMode is one of the common modes, under either of its names */
+         if (![mode isEqual: NSDefaultRunLoopMode] && ![mode isEqual: @"NSDefaultRunLoopMode"])
+             [self _addToRunLoopMode: mode];
+diff --git a/AppKit/include/AppKit/NSDisplay.h b/AppKit/include/AppKit/NSDisplay.h
+--- a/AppKit/include/AppKit/NSDisplay.h
++++ b/AppKit/include/AppKit/NSDisplay.h
+@@ -29,6 +29,8 @@
+ @interface NSDisplay : NSObject {
+     NSMutableArray *_eventQueue;
+ }
++
++- (NSUInteger) _indexOfEventMatchingMask: (NSEventMask) mask;
+ 
+ + (NSDisplay *) currentDisplay;
+ 

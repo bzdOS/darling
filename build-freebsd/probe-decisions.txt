@@ -77,6 +77,7 @@ child-window-probe script window-draw-probe.sh
 kqueue-stat-probe waits the fstat on a kqueue descriptor answers with the weak definition and zero sizes; the row returns when the queue backend reports real sizes
 sheet-parent-probe script window-draw-probe.sh
 event-discard-probe script window-draw-probe.sh
+event-queue-keeps-probe script window-draw-probe.sh
 audio-out-probe gate audio-out-probe.sh
 
 # run by hand alone between runs (one-probe), not by the gate or the browser
