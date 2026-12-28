@@ -1,0 +1,246 @@
+diff --git a/src/NSFileManager.m b/src/NSFileManager.m
+--- a/src/NSFileManager.m
++++ b/src/NSFileManager.m
+@@ -9,11 +9,13 @@
+ #import <dirent.h>
+ #import <errno.h>
+ #import <math.h>
++#import <pwd.h>
+ #import <unistd.h>
+ #import <stdio.h>
+ #import <stdlib.h>
+ #import <sys/param.h>
+ #import <sys/mount.h>
++#import <sys/stat.h>
+ #import <copyfile.h>
+ #import <CoreFoundation/CFURL.h>
+ #import <MacTypes.h> // for kUnknownType
+@@ -504,7 +506,193 @@
+     return urls;
+ }
+ 
++// The home directory in the user database. The Trash and the group containers stay there on macOS when
++// CFFIXED_USER_HOME is set.
++static NSString *_NSAccountHomeDirectory(void)
++{
++    struct passwd *account = getpwuid(getuid());
++    return account != NULL && account->pw_dir != NULL ? [NSString stringWithUTF8String:account->pw_dir] : NSHomeDirectory();
++}
++
++// The trash of the volume an item is on, with a POSIX error number when it can't be had: ~/.Trash on the home volume
++// (and for no item), <mount point>/.Trashes/<uid> on any other. With `create`, missing directories are made: ~/.Trash
++// and the uid directory with mode 0700, .Trashes with 01333 (anyone may add their own directory, nobody may list
++// others').
++static NSString *_NSTrashPathForItem(NSString *item, BOOL create, int *outErrno)
++{
++    NSString *home = _NSAccountHomeDirectory();
++    struct statfs itemVolume, homeVolume;
++    struct stat st;
++
++    *outErrno = 0;
++    if (item != nil && statfs([item fileSystemRepresentation], &itemVolume) != 0)
++    {
++        *outErrno = errno;
++        return nil;
++    }
++    if (item == nil || (statfs([home fileSystemRepresentation], &homeVolume) == 0
++        && memcmp(&itemVolume.f_fsid, &homeVolume.f_fsid, sizeof(fsid_t)) == 0))
++    {
++        NSString *trash = [home stringByAppendingPathComponent:@".Trash"];
++        if (create && mkdir([trash fileSystemRepresentation], 0700) != 0 && errno != EEXIST)
++        {
++            *outErrno = errno;
++            return nil;
++        }
++        if (stat([trash fileSystemRepresentation], &st) != 0)
++        {
++            *outErrno = errno;
++            return nil;
++        }
++        return trash;
++    }
++
++    NSString *mountPoint = [[NSFileManager defaultManager] stringWithFileSystemRepresentation:itemVolume.f_mntonname
++                                                                                      length:strlen(itemVolume.f_mntonname)];
++    NSString *trashes = [mountPoint stringByAppendingPathComponent:@".Trashes"];
++    NSString *trash = [trashes stringByAppendingPathComponent:[NSString stringWithFormat:@"%u", getuid()]];
++    if (create)
++    {
++        if (mkdir([trashes fileSystemRepresentation], 01333) == 0)
++        {
++            chmod([trashes fileSystemRepresentation], 01333); // mkdir's mode is reduced by the umask
++        }
++        else if (errno != EEXIST)
++        {
++            *outErrno = errno;
++            return nil;
++        }
++        if (mkdir([trash fileSystemRepresentation], 0700) != 0 && errno != EEXIST)
++        {
++            *outErrno = errno;
++            return nil;
++        }
++    }
++    if (stat([trash fileSystemRepresentation], &st) != 0)
++    {
++        *outErrno = errno;
++        return nil;
++    }
++    return trash;
++}
++
++// What the trash calls give when an item's volume has no trash to be had: NSFeatureUnsupportedError, with the POSIX
++// error underneath.
++static NSError *_NSTrashUnavailableError(int err, NSURL *item)
++{
++    NSMutableDictionary *info = [NSMutableDictionary dictionary];
++    [info setObject:[NSError errorWithDomain:NSPOSIXErrorDomain code:err userInfo:nil] forKeyedSubscript:NSUnderlyingErrorKey];
++    if (item != nil)
++    {
++        [info setObject:item forKeyedSubscript:NSURLErrorKey];
++    }
++    return [NSError errorWithDomain:NSCocoaErrorDomain code:NSFeatureUnsupportedError userInfo:info];
++}
++
++// Cocoa-domain error for a file that could not be moved to the trash, with the POSIX error underneath.
++static NSError *_NSTrashErrorForErrno(int err, NSString *path)
++{
++    NSInteger code;
++    switch (err)
++    {
++        case ENOENT:
++            code = NSFileNoSuchFileError;
++            break;
++        case EACCES:
++        case EPERM:
++            code = NSFileWriteNoPermissionError;
++            break;
++        case EROFS:
++            code = NSFileWriteVolumeReadOnlyError;
++            break;
++        case ENOSPC:
++            code = NSFileWriteOutOfSpaceError;
++            break;
++        default:
++            code = NSFileWriteUnknownError;
++            break;
++    }
++    return [NSError errorWithDomain:NSCocoaErrorDomain code:code userInfo:@{
++        NSFilePathErrorKey: path,
++        NSUnderlyingErrorKey: [NSError errorWithDomain:NSPOSIXErrorDomain code:err userInfo:nil]
++    }];
++}
++
++- (BOOL)trashItemAtURL:(NSURL *)url resultingItemURL:(NSURL **)outResultingURL error:(NSError **)error
++{
++    if (error)
++    {
++        *error = nil;
++    }
++    if (outResultingURL)
++    {
++        *outResultingURL = nil;
++    }
++    if (!url.isFileURL)
++    {
++        if (error)
++        {
++            *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadUnsupportedSchemeError
++                                     userInfo:url ? [NSDictionary dictionaryWithObjects:(id[]){ url } forKeys:(id[]){ NSURLErrorKey } count:1] : nil];
++        }
++        return NO;
++    }
++    NSString *path = url.path;
++    struct stat st;
++    if (lstat([path fileSystemRepresentation], &st) != 0)
++    {
++        if (error)
++        {
++            *error = _NSTrashErrorForErrno(errno, path);
++        }
++        return NO;
++    }
++    // The volume is the one the item's parent is on: a symbolic link is trashed itself, not what it points to.
++    int trashErrno;
++    NSString *trash = _NSTrashPathForItem([path stringByDeletingLastPathComponent], YES, &trashErrno);
++    if (trash == nil)
++    {
++        if (error)
++        {
++            *error = _NSTrashUnavailableError(trashErrno, url);
++        }
++        return NO;
++    }
++    NSString *name = [path lastPathComponent];
++    NSString *base = [name stringByDeletingPathExtension];
++    NSString *extension = [name pathExtension];
++    NSString *target = [trash stringByAppendingPathComponent:name];
++    // An existing trashed item of the same name is kept; the new one gets a counter in its name.
++    for (int n = 2; lstat([target fileSystemRepresentation], &st) == 0; n++)
++    {
++        NSString *candidate = extension.length ? [NSString stringWithFormat:@"%@ %d.%@", base, n, extension]
++                                               : [NSString stringWithFormat:@"%@ %d", base, n];
++        target = [trash stringByAppendingPathComponent:candidate];
++    }
++    if (rename([path fileSystemRepresentation], [target fileSystemRepresentation]) != 0)
++    {
++        if (error)
++        {
++            *error = _NSTrashErrorForErrno(errno, path);
++        }
++        return NO;
++    }
++    if (outResultingURL)
++    {
++        *outResultingURL = [NSURL fileURLWithPath:target];
++    }
++    return YES;
++}
++
+ - (NSArray *)URLsForDirectory:(NSSearchPathDirectory)directory inDomains:(NSSearchPathDomainMask)domainMask {
++    if (directory == NSTrashDirectory)
++    {
++        if (!(domainMask & NSUserDomainMask))
++        {
++            return [NSArray array];
++        }
++        return [NSArray arrayWithObjects:(id[]){ [NSURL fileURLWithPath:[_NSAccountHomeDirectory() stringByAppendingPathComponent:@".Trash"] isDirectory:YES] } count:1];
++    }
+     // Only NSUserDomain is supported on iOS
+     if (domainMask != NSUserDomainMask)
+     {
+@@ -522,6 +710,21 @@
+ 
+ - (NSURL *)URLForDirectory:(NSSearchPathDirectory)directory inDomain:(NSSearchPathDomainMask)domain appropriateForURL:(NSURL *)url create:(BOOL)shouldCreate error:(NSError **)error
+ {
++    if (directory == NSTrashDirectory)
++    {
++        int err;
++        NSString *trash = (domain & NSUserDomainMask) ? _NSTrashPathForItem(url.isFileURL ? url.path : nil, shouldCreate, &err) : nil;
++        if (trash == nil)
++        {
++            if (error)
++            {
++                *error = _NSTrashUnavailableError((domain & NSUserDomainMask) ? err : EINVAL, url);
++            }
++            return nil;
++        }
++        return [NSURL fileURLWithPath:trash isDirectory:YES];
++    }
++
+     // how is appropriateForURL come into play? it does not seem to be used...
+     NSArray *paths = NSSearchPathForDirectoriesInDomains(directory, domain, YES);
+     if ([paths count] == 0)
+diff --git a/include/Foundation/NSPathUtilities.h b/include/Foundation/NSPathUtilities.h
+--- a/include/Foundation/NSPathUtilities.h
++++ b/include/Foundation/NSPathUtilities.h
+@@ -62,7 +62,8 @@
+     NSApplicationScriptsDirectory = 23,
+     NSItemReplacementDirectory = 99,
+     NSAllApplicationsDirectory = 100,
+-    NSAllLibrariesDirectory = 101
++    NSAllLibrariesDirectory = 101,
++    NSTrashDirectory = 102,
+ };
+ 
+ typedef NS_OPTIONS(NSUInteger, NSSearchPathDomainMask) {
