@@ -1,0 +1,58 @@
+diff --git a/AppKit/NSButton.m b/AppKit/NSButton.m
+--- a/AppKit/NSButton.m
++++ b/AppKit/NSButton.m
+@@ -267,6 +267,40 @@
+     return [NSColor cyanColor];
+ }
+ 
+++ (instancetype)checkboxWithTitle:(NSString *)title target:(id)target action:(SEL)action
++{
++    NSButton *button = [[[self alloc] initWithFrame:NSZeroRect] autorelease];
++    [button setButtonType:NSSwitchButton];
++    [button setTitle:title ?: @""];
++    [button setTarget:target];
++    [button setAction:action];
++    [button sizeToFit];
++    return button;
++}
++
+++ (instancetype)radioButtonWithTitle:(NSString *)title target:(id)target action:(SEL)action
++{
++    NSButton *button = [[[self alloc] initWithFrame:NSZeroRect] autorelease];
++    [button setButtonType:NSRadioButton];
++    [button setTitle:title ?: @""];
++    [button setTarget:target];
++    [button setAction:action];
++    [button sizeToFit];
++    return button;
++}
++
+++ (instancetype)buttonWithTitle:(NSString *)title target:(id)target action:(SEL)action
++{
++    NSButton *button = [[[self alloc] initWithFrame:NSZeroRect] autorelease];
++    [button setButtonType:NSMomentaryPushInButton];
++    [button setBezelStyle:NSRoundedBezelStyle];
++    [button setTitle:title ?: @""];
++    [button setTarget:target];
++    [button setAction:action];
++    [button sizeToFit];
++    return button;
++}
++
+ @end
+ 
+ @implementation NSButton (BindingSupport)
+diff --git a/AppKit/include/AppKit/NSButton.h b/AppKit/include/AppKit/NSButton.h
+--- a/AppKit/include/AppKit/NSButton.h
++++ b/AppKit/include/AppKit/NSButton.h
+@@ -21,6 +21,10 @@
+ #import <AppKit/NSControl.h>
+ 
+ @interface NSButton : NSControl
++
+++ (instancetype)checkboxWithTitle:(NSString *)title target:(id)target action:(SEL)action;
+++ (instancetype)radioButtonWithTitle:(NSString *)title target:(id)target action:(SEL)action;
+++ (instancetype)buttonWithTitle:(NSString *)title target:(id)target action:(SEL)action;
+ 
+ - (BOOL) isTransparent;
+ - (NSString *) keyEquivalent;

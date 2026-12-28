@@ -1377,3 +1377,5 @@ xnu xnu-xattr-remove-errno.patch
 xnu xnu-chflags-refusal.patch
 # foundation-system-version: numbers from ProductVersion, not from the text for people; checked by system-version-probe.
 foundation foundation-system-version.patch
+# cocotron-finder-small-names: creators of ready buttons; checked by button-creators-probe.
+cocotron cocotron-finder-small-names.patch
