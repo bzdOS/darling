@@ -27,7 +27,8 @@ commit is fetched from the checkout this tree was cloned from (its local "origin
 Work that the branch does not record is never overwritten and never silently left out of a build:
 an edit that is in neither the commit nor the series, or a submodule commit the superproject does
 not point to, is an error that names the files or the commit. A file that is back at its content in the
-submodule commit (git restore, git checkout) holds no such work: the series is put on it again.
+submodule commit (git restore, git checkout) holds no such work: the series is put on it again and a
+SUBMODULE-REVERT line names it.
 The very first sync of an old tree has
 no record of what was put there; it saves the old content under refs/darling/replaced/ and goes on.
 
@@ -288,6 +289,23 @@ def remember(worktree, real, key, tree, files, nested, checked_from):
 # END_STAMP
 
 
+# START_REVERT_LINES
+# Contract: a file which the last sync left patched and which holds the content of that sync's commit now was put
+# back outside this script (git restore, git checkout). It is no unrecorded work, so the sync goes on and puts the
+# series on it again; the line says that it happened. A file that a new patch is about to change for the first time
+# held the commit's content all along and is not named: the comparison is with the last sync, not with the new series.
+def revert_lines(name, worktree, have, state, check):
+    """One line that names the files put back to their commit content since the last sync, or nothing."""
+    before = state["head"] + "^{tree}"
+    patched = set(changed_files(worktree, before, state["tree"]))
+    back = sorted(patched - set(changed_files(worktree, before, have)))
+    if not back:
+        return []
+    how = "the next sync puts the series on them again" if check else "the series is put on them again"
+    return ["SUBMODULE-REVERT %s: %s back at commit %s; %s" % (name, some(back), state["head"][:9], how)]
+# END_REVERT_LINES
+
+
 # START_SYNC_ONE
 def sync_one(name, worktree, gitdir, commit, patches, mirror, check):
     """Bring one submodule (and the submodules inside it) to commit + patches; return report lines."""
@@ -311,13 +329,15 @@ def sync_one(name, worktree, gitdir, commit, patches, mirror, check):
         checked_from = time_on_disk(real)
         have = content_on_disk(worktree, want, nested, state, applied, scratch)
         head = git(worktree, "rev-parse", "-q", "--verify", "HEAD^{commit}", ok=True)
+        reverted = []
         if state:
+            reverted = revert_lines(name, worktree, have, state, check)
             refuse_unrecorded_work(worktree, commit, want, have, head, state)
         if check:
             differs = changed_files(worktree, have, want)
-            report = ["DIFFERS %s from %s: %s" % (name, commit[:9], some(differs))] if differs else []
+            report = reverted + (["DIFFERS %s from %s: %s" % (name, commit[:9], some(differs))] if differs else [])
         else:
-            report = move_worktree(name, worktree, commit, want, have, head, state, scratch)
+            report = reverted + move_worktree(name, worktree, commit, want, have, head, state, scratch)
             with open(state_file + ".new", "w") as f:
                 json.dump({"key": key, "tree": want, "head": commit}, f)
             os.replace(scratch, applied)

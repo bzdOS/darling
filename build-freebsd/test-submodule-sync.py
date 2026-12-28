@@ -167,13 +167,28 @@ class SubmoduleSync(unittest.TestCase):
         self.patched()
         git(self.ssub, "restore", "--staged", "--worktree", "a.c")
         self.assertEqual(get(self.ssub, "a.c"), "one\n")
-        self.assertIn("DIFFERS foo", self.sync("--check"))
-        self.assertIn("SYNCED foo", self.sync())
+        out = self.sync("--check")
+        self.assertIn("DIFFERS foo", out)
+        self.assertIn("SUBMODULE-REVERT foo: a.c back at commit", out)
+        out = self.sync()
+        self.assertIn("SYNCED foo", out)
+        self.assertIn("SUBMODULE-REVERT foo: a.c back at commit", out)
         self.assertEqual(get(self.ssub, "a.c"), "two\n")
+        self.assertNotIn("SUBMODULE-REVERT", self.sync())               # what the sync wrote is no revert
         put(self.ssub, "b.c", "my work\n")                             # a real edit beside it is still refused
         git(self.ssub, "restore", "a.c")
         self.refused("b.c")
         self.assertEqual((get(self.ssub, "a.c"), get(self.ssub, "b.c")), ("one\n", "my work\n"))
+
+    def test_first_patch_of_a_file_is_not_a_revert(self):
+        self.sync()
+        self.settle()
+        self.add_patch("p1.patch", "one", "two")
+        self.record()
+        self.pull()
+        self.assertNotIn("SUBMODULE-REVERT", self.sync("--check"))
+        self.assertNotIn("SUBMODULE-REVERT", self.sync())
+        self.assertEqual(get(self.ssub, "a.c"), "two\n")
 
     def test_edit_recorded_as_a_patch_is_accepted(self):
         self.sync()
