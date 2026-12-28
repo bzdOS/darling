@@ -74,6 +74,15 @@ stage_images() {
 }
 # END_STAGE_IMAGES
 
+# START_SYSTEM_VERSION
+# Contract: SystemVersion.plist of the guest names the system its kernel layer answers sysctl with.
+system_version() {
+	# a tree without the script has no such file; system-version-plist-test.sh holds that this tree calls it
+	[ -f "$SRC/build-freebsd/system-version-plist.sh" ] || return 0
+	sh "$SRC/build-freebsd/system-version-plist.sh" "$1"
+}
+# END_SYSTEM_VERSION
+
 # START_CONFIGURE
 # Contract: $BUILD is a cmake tree of $SRC, configured as below, that links the guest with ld64. A tree of
 # other sources or other options would build and record an image that has nothing to do with this one.
@@ -360,6 +369,7 @@ case "$mode" in
 	# the record travels with the overlay: whoever copies the images must be able to read it
 	[ ! -f "$RECORD" ] || chmod 644 "$RECORD" 2>/dev/null || :
 	[ "$mode" = --rebuild-guest ] || stage_images --rebuild || rc=1
+	system_version --write || rc=1
 	exit "$rc" ;;
 --check)
 	ensure_launcher
@@ -370,6 +380,10 @@ case "$mode" in
 	}
 	stage_images --check || {
 		echo "STAGECHK FAIL staged images are not the build of this tree: run build-freebsd/guest-images.sh --rebuild"
+		rc=1
+	}
+	system_version --check || {
+		echo "STAGECHK FAIL SystemVersion.plist is not of this tree: run build-freebsd/guest-images.sh --rebuild"
 		rc=1
 	}
 	exit "$rc" ;;

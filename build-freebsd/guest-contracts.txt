@@ -195,3 +195,4 @@ keychain-item-probe 60
 opengl-property-copy-probe 60
 print-core-probe 60
 chflags-refusal-probe 60
+system-version-probe 60

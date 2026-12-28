@@ -56,6 +56,7 @@ server-timer-arm-test.sh gate 120
 stage-gate-sweep-test.sh gate 120
 stage-gate-wiring-test.sh gate 120
 stage-once-test.sh gate 120
+system-version-plist-test.sh gate 20
 test-build-inputs.sh script stage-gate.sh
 test-framework-rebuild-guard.py gate 120
 test-guest-images.py gate 120
