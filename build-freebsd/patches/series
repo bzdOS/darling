@@ -1371,3 +1371,5 @@ cocotron cocotron-event-discard.patch
 # cocotron-event-queue-keeps.patch: keep queued events that do not match the mask; checked by event-queue-keeps-probe.
 cocotron cocotron-event-queue-keeps.patch
 cocotron cocotron-view-snapshot.patch
+# xnu-xattr-remove-errno.patch: one errno translation for the whole xattr family, ENODATA -> ENOATTR, after xnu-emulation-guest-path-bound.patch and xnu-guest-syscall-wrapper-args.patch
+xnu xnu-xattr-remove-errno.patch

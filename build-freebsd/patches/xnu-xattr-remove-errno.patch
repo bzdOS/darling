@@ -1,0 +1,246 @@
+diff --git a/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/xattr/errno.h b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/xattr/errno.h
+new file mode 100644
+--- /dev/null
++++ b/darling/src/libsystem_kernel/emulation/include/xnu_syscall/bsd/helper/xattr/errno.h
+@@ -0,0 +1,20 @@
++#ifndef XATTR_ERRNO_H
++#define XATTR_ERRNO_H
++
++#include <sys/errno.h>
++
++#include <darling/emulation/conversion/duct_errno.h>
++#include <darling/emulation/conversion/errno.h>
++
++/* One translation for the whole xattr family: Linux ENODATA means "no such
++ * attribute", while macOS callers expect ENOATTR. Streams keep ENODATA. */
++static inline long xattr_errno_linux_to_bsd(long ret)
++{
++	if (ret == -LINUX_ENODATA)
++		return -ENOATTR;
++	if (ret < 0)
++		return errno_linux_to_bsd((int)ret);
++	return ret;
++}
++
++#endif
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/fgetxattr.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/fgetxattr.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/fgetxattr.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/fgetxattr.c
+@@ -4,6 +4,7 @@
+ 
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
++#include <darling/emulation/xnu_syscall/bsd/helper/xattr/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ 
+ long sys_fgetxattr(int fd, const char* name, char* value,
+@@ -16,11 +17,5 @@
+ 
+ 	ret = LINUX_SYSCALL(__NR_fgetxattr, fd, name, value, size);
+ 
+-	// Linux ENODATA (61) means "no such attribute"; macOS callers expect ENOATTR.
+-	if (ret == -61)
+-		return -ENOATTR;
+-	if (ret < 0)
+-		return errno_linux_to_bsd(ret);
+-
+-	return ret;
++	return xattr_errno_linux_to_bsd(ret);
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/flistxattr.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/flistxattr.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/flistxattr.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/flistxattr.c
+@@ -4,6 +4,7 @@
+ 
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
++#include <darling/emulation/xnu_syscall/bsd/helper/xattr/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/conversion/stat/common.h>
+ #include <darling/emulation/xnu_syscall/bsd/helper/misc/fdpath.h>
+@@ -26,7 +27,7 @@
+ 	struct linux_stat st;
+ 	ret = LINUX_SYSCALL(STAT_CALL, fd, &st);
+ 	if (ret < 0)
+-		return errno_linux_to_bsd(ret);
++		return xattr_errno_linux_to_bsd(ret);
+ 
+ 	if (S_ISLNK(st.st_mode)) {
+ 		// for links, we need to use `llistxattr`
+@@ -40,15 +41,12 @@
+ 			ret = LINUX_SYSCALL(__NR_readlinkat, LINUX_AT_FDCWD, buf, path, sizeof(path) - 1);
+ 		#endif
+ 		if (ret < 0)
+-			return errno_linux_to_bsd(ret);
++			return xattr_errno_linux_to_bsd(ret);
+ 		path[ret] = '\0';
+ 		ret = LINUX_SYSCALL(__NR_llistxattr, path, namebuf, size);
+ 	} else {
+ 		ret = LINUX_SYSCALL(__NR_flistxattr, fd, namebuf, size);
+ 	}
+ 
+-	if (ret < 0)
+-		return errno_linux_to_bsd(ret);
+-
+-	return ret;
++	return xattr_errno_linux_to_bsd(ret);
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/fremovexattr.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/fremovexattr.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/fremovexattr.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/fremovexattr.c
+@@ -2,6 +2,7 @@
+ 
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
++#include <darling/emulation/xnu_syscall/bsd/helper/xattr/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ 
+ long sys_fremovexattr(int fd, const char* name, int options)
+@@ -10,8 +11,5 @@
+ 
+ 	ret = LINUX_SYSCALL(__NR_fremovexattr, fd, name);
+ 
+-	if (ret < 0)
+-		return errno_linux_to_bsd(ret);
+-
+-	return ret;
++	return xattr_errno_linux_to_bsd(ret);
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/fsetxattr.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/fsetxattr.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/fsetxattr.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/fsetxattr.c
+@@ -4,6 +4,7 @@
+ 
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
++#include <darling/emulation/xnu_syscall/bsd/helper/xattr/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ 
+ long sys_fsetxattr(int fd, const char* name, const void* value,
+@@ -19,8 +20,5 @@
+ 
+ 	ret = LINUX_SYSCALL(__NR_fsetxattr, fd, name, value, size, lflags);
+ 
+-	if (ret < 0)
+-		return errno_linux_to_bsd(ret);
+-
+-	return ret;
++	return xattr_errno_linux_to_bsd(ret);
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/getxattr.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/getxattr.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/getxattr.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/getxattr.c
+@@ -6,6 +6,7 @@
+ 
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
++#include <darling/emulation/xnu_syscall/bsd/helper/xattr/errno.h>
+ #include <darling/emulation/conversion/xattr/getxattr.h>
+ #include <darling/emulation/linux_premigration/vchroot_expand.h>
+ #include <darling/emulation/common/bsdthread/per_thread_wd.h>
+@@ -26,15 +27,9 @@
+ 	ret = vchroot_expand_path(&vc, path);
+ 
+ 	if (ret < 0)
+-		return errno_linux_to_bsd(ret);
++		return xattr_errno_linux_to_bsd(ret);
+ 
+ 	ret = LINUX_SYSCALL(__NR_getxattr, vc.path, name, value, size);
+ 
+-	// Linux ENODATA (61) means "no such attribute"; macOS callers expect ENOATTR.
+-	if (ret == -61)
+-		return -ENOATTR;
+-	if (ret < 0)
+-		return errno_linux_to_bsd(ret);
+-
+-	return ret;
++	return xattr_errno_linux_to_bsd(ret);
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/listxattr.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/listxattr.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/listxattr.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/listxattr.c
+@@ -2,6 +2,7 @@
+ 
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
++#include <darling/emulation/xnu_syscall/bsd/helper/xattr/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/linux_premigration/vchroot_expand.h>
+ #include <darling/emulation/common/bsdthread/per_thread_wd.h>
+@@ -18,15 +19,12 @@
+ 	
+ 	ret = vchroot_expand_path(&vc, path);
+ 	if (ret < 0)
+-		return errno_linux_to_bsd(ret);
++		return xattr_errno_linux_to_bsd(ret);
+ 
+ 	if (options & XATTR_NOFOLLOW)
+ 		ret = LINUX_SYSCALL(__NR_llistxattr, vc.path, namebuf, size);
+ 	else
+ 		ret = LINUX_SYSCALL(__NR_listxattr, vc.path, namebuf, size);
+ 
+-	if (ret < 0)
+-		return errno_linux_to_bsd(ret);
+-
+-	return ret;
++	return xattr_errno_linux_to_bsd(ret);
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/removexattr.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/removexattr.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/removexattr.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/removexattr.c
+@@ -2,6 +2,7 @@
+ 
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
++#include <darling/emulation/xnu_syscall/bsd/helper/xattr/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/linux_premigration/vchroot_expand.h>
+ #include <darling/emulation/common/bsdthread/per_thread_wd.h>
+@@ -19,15 +20,12 @@
+ 
+ 	ret = vchroot_expand_path(&vc, path);
+ 	if (ret < 0)
+-		return errno_linux_to_bsd(ret);
++		return xattr_errno_linux_to_bsd(ret);
+ 
+ 	if (options & XATTR_NOFOLLOW)
+ 		ret = LINUX_SYSCALL(__NR_lremovexattr, vc.path, name);
+ 	else
+ 		ret = LINUX_SYSCALL(__NR_removexattr, vc.path, name);
+ 
+-	if (ret < 0)
+-		return errno_linux_to_bsd(ret);
+-
+-	return ret;
++	return xattr_errno_linux_to_bsd(ret);
+ }
+diff --git a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/setxattr.c b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/setxattr.c
+--- a/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/setxattr.c
++++ b/darling/src/libsystem_kernel/emulation/src/xnu_syscall/bsd/impl/xattr/setxattr.c
+@@ -4,6 +4,7 @@
+ 
+ #include <darling/emulation/common/base.h>
+ #include <darling/emulation/conversion/errno.h>
++#include <darling/emulation/xnu_syscall/bsd/helper/xattr/errno.h>
+ #include <darling/emulation/linux_premigration/linux-syscalls/linux.h>
+ #include <darling/emulation/linux_premigration/vchroot_expand.h>
+ #include <darling/emulation/common/bsdthread/per_thread_wd.h>
+@@ -25,7 +26,7 @@
+ 	ret = vchroot_expand_path(&vc, path);
+ 
+ 	if (ret < 0)
+-		return errno_linux_to_bsd(ret);
++		return xattr_errno_linux_to_bsd(ret);
+ 
+ 	// macOS XATTR_CREATE 0x2 / XATTR_REPLACE 0x4 -> Linux XATTR_CREATE 1 / XATTR_REPLACE 2.
+ 	int lflags = ((options & 0x2) ? 1 : 0) | ((options & 0x4) ? 2 : 0);
+@@ -33,8 +34,5 @@
+ 	// vchroot_expand already resolved a final symlink unless XATTR_NOFOLLOW was given.
+ 	ret = LINUX_SYSCALL(__NR_setxattr, vc.path, name, value, size, lflags);
+ 
+-	if (ret < 0)
+-		return errno_linux_to_bsd(ret);
+-
+-	return ret;
++	return xattr_errno_linux_to_bsd(ret);
+ }
