@@ -533,6 +533,36 @@ static void file_checks(void) {
 		a = removexattr(path, "probe", 0);
 		check("xattr_path", r == 0 && length == 6 && a == 0 && listxattr(path, text, sizeof(text), 0) == 0,
 		    "set=%d length=%d remove=%d", r, (int)length, a);
+
+		/* removing an attribute that is not there answers ENOATTR (93), not Linux ENODATA (61) */
+		errno = 0;
+		r = removexattr(path, "absent", 0);
+		check("xattr_remove_missing_path", r == -1 && errno == ENOATTR, "r=%d errno=%d", r, errno);
+		errno = 0;
+		r = fremovexattr(fd, "absent", 0);
+		check("xattr_remove_missing_fd", r == -1 && errno == ENOATTR, "r=%d errno=%d", r, errno);
+
+		r = setxattr(path, "gone", "value", 5, 0, 0);
+		errno = 0;
+		a = removexattr(path, "gone", 0);
+		errno = 0;
+		b = removexattr(path, "gone", 0);
+		check("xattr_remove_twice_path", r == 0 && a == 0 && b == -1 && errno == ENOATTR,
+		    "set=%d first=%d second=%d errno=%d", r, a, b, errno);
+		r = setxattr(path, "gone", "value", 5, 0, 0);
+		errno = 0;
+		a = fremovexattr(fd, "gone", 0);
+		errno = 0;
+		b = fremovexattr(fd, "gone", 0);
+		check("xattr_remove_twice_fd", r == 0 && a == 0 && b == -1 && errno == ENOATTR,
+		    "set=%d first=%d second=%d errno=%d", r, a, b, errno);
+
+		errno = 0;
+		r = setxattr(path, "gone", "value", 5, 0, XATTR_REPLACE);
+		check("xattr_replace_missing_path", r == -1 && errno == ENOATTR, "r=%d errno=%d", r, errno);
+		errno = 0;
+		r = fsetxattr(fd, "gone", "value", 5, 0, XATTR_REPLACE);
+		check("xattr_replace_missing_fd", r == -1 && errno == ENOATTR, "r=%d errno=%d", r, errno);
 	}
 
 	relative_path_checks(dir, fd);
