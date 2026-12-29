@@ -194,6 +194,7 @@ forwarding-root-class-probe 60
 corelocation-answer-probe 60
 keychain-item-probe 60
 opengl-property-copy-probe 60
+launch-services-probe 90
 print-core-probe 60
 url-components-probe 60
 chflags-refusal-probe 60
