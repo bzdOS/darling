@@ -90,3 +90,4 @@ file-dialog-path-probe script window-draw-probe.sh
 window-scale-probe script window-draw-probe.sh
 button-creators-probe script window-draw-probe.sh
 view-snapshot-probe script window-draw-probe.sh
+low-cell-text-probe script window-draw-probe.sh

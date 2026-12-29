@@ -42,3 +42,4 @@ file-dialog-path-probe 120
 window-scale-probe 120
 button-creators-probe 120
 view-snapshot-probe 120
+low-cell-text-probe 120
