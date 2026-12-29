@@ -1,0 +1,1752 @@
+diff --git a/AppKit/NSOutlineView.m b/AppKit/NSOutlineView.m
+--- a/AppKit/NSOutlineView.m
++++ b/AppKit/NSOutlineView.m
+@@ -75,6 +75,16 @@
+ - (void) drawHighlightedSelectionForColumn: (NSInteger) column
+                                        row: (NSInteger) row
+                                     inRect: (NSRect) rect;
++
++- (BOOL) _delegateMakesCellViews;
++- (void) _recycleAllCellViews;
++- (NSView *) _delegateCellViewForTableColumn: (NSTableColumn *) column row: (NSInteger) row;
++- (NSTableRowView *) _delegateRowViewForRow: (NSInteger) row;
++- (void) _setObjectValueOfCellView: (NSView *) view column: (NSTableColumn *) column row: (NSInteger) row;
++- (BOOL) _isGroupRow: (NSInteger) row;
++- (CGFloat) _spaceTakenByColumn: (NSTableColumn *) column;
++- (NSRect) _drawingFrameOfCellAtColumn: (NSInteger) column
++                                   row: (NSInteger) row;
+ 
+ @end
+ 
+@@ -468,6 +478,12 @@
+     NSResetMapTable(_itemToLevel);
+     // NSResetMapTable(_itemToExpansionState);
+     NSResetMapTable(_itemToNumberOfChildren);
++}
++
++- (void) noteNumberOfRowsChanged {
++    if ([self _delegateMakesCellViews])
++        [self _recycleAllCellViews];
++    [super noteNumberOfRowsChanged];
+ }
+ 
+ - (void) reloadData {
+@@ -621,7 +637,7 @@
+ - (NSRect) frameOfOutlineCellAtRow: (NSInteger) row {
+     NSInteger column =
+             [_tableColumns indexOfObjectIdenticalTo: _outlineTableColumn];
+-    NSRect result = [super frameOfCellAtColumn: column row: row];
++    NSRect result = [super _drawingFrameOfCellAtColumn: column row: row];
+     NSInteger level = [self levelForRow: row];
+     CGFloat indentPixels = level * _indentationPerLevel;
+ 
+@@ -639,7 +655,7 @@
+                                     row: (NSInteger) row
+                             objectValue: (id) objectValue
+ {
+-    NSRect cellRect = [super frameOfCellAtColumn: column row: row];
++    NSRect cellRect = [super _drawingFrameOfCellAtColumn: column row: row];
+     NSTableColumn *tableColumn = [_tableColumns objectAtIndex: column];
+ 
+     if (tableColumn == _outlineTableColumn) {
+@@ -687,21 +703,43 @@
+     return cellRect;
+ }
+ 
+-- (NSRect) frameOfCellAtColumn: (NSInteger) column row: (NSInteger) row {
++- (NSRect) _drawingFrameOfCellAtColumn: (NSInteger) column
++                                   row: (NSInteger) row
++{
+     NSTableColumn *tableColumn = [_tableColumns objectAtIndex: column];
+ 
+-    if (tableColumn == _outlineTableColumn) {
++    if (tableColumn == _outlineTableColumn && ![tableColumn isHidden]) {
+         id objectValue =
+                 [self _objectValueForTableColumn: tableColumn
+                                           byItem: [self itemAtRow: row]];
+ 
+-        if (objectValue != nil)
++        if (objectValue != nil || [self _delegateMakesCellViews])
+             return [self _adjustedFrameOfCellAtColumn: column
+                                                   row: row
+                                           objectValue: objectValue];
+     }
+ 
+-    return [super frameOfCellAtColumn: column row: row];
++    return [super _drawingFrameOfCellAtColumn: column row: row];
++}
++
++// The outline column starts after the disclosure triangle and the indentation
++// of the row.
++- (NSRect) frameOfCellAtColumn: (NSInteger) column row: (NSInteger) row {
++    NSRect frame = [super frameOfCellAtColumn: column row: row];
++
++    // An empty rectangle: there is no such cell, or its column is hidden.
++    if (NSIsEmptyRect(frame) ||
++        [_tableColumns objectAtIndex: column] != _outlineTableColumn)
++        return frame;
++    if ([self _delegateMakesCellViews] ||
++        [self _objectValueForTableColumn: _outlineTableColumn
++                                  byItem: [self itemAtRow: row]] != nil) {
++        CGFloat inset = 16 + [self levelForRow: row] * _indentationPerLevel;
++
++        frame.origin.x += inset;
++        frame.size.width -= inset;
++    }
++    return frame;
+ }
+ 
+ - (void) drawHighlightedSelectionForColumn: (NSInteger) column
+@@ -727,7 +765,7 @@
+ {
+     NSInteger column = [_tableColumns indexOfObject: _outlineTableColumn];
+     NSInteger row = [self rowForItem: item];
+-    NSRect myFrame = [self frameOfCellAtColumn: column row: row];
++    NSRect myFrame = [self _drawingFrameOfCellAtColumn: column row: row];
+ 
+     if (level > 0) {
+         NSRect rect = myFrame;
+@@ -754,8 +792,9 @@
+         if (lastChild != nil) {
+             NSRect rect = myFrame;
+             NSRect lastChildRect =
+-                    [self frameOfCellAtColumn: column
+-                                          row: [self rowForItem: lastChild]];
++                    [self _drawingFrameOfCellAtColumn: column
++                                                  row: [self rowForItem:
++                                                                     lastChild]];
+             CGFloat delta = lastChildRect.origin.y - myFrame.origin.y;
+ 
+             // it is safe to assume that all rows are the same height.
+@@ -804,7 +843,47 @@
+     return result;
+ }
+ 
++- (BOOL) _shouldShowOutlineCellForItem: (id) item {
++    if (![self isExpandable: item])
++        return NO;
++    if ([_delegate respondsToSelector: @selector(outlineView:shouldShowOutlineCellForItem:)])
++        return [_delegate outlineView: self shouldShowOutlineCellForItem: item];
++    return YES;
++}
++
++// The disclosure triangle of an expandable item, which the delegate can hide.
++- (void) _drawOutlineCellAtRow: (NSInteger) row {
++    if (_outlineTableColumn == nil || [_outlineTableColumn isHidden])
++        return;
++    NSInteger outlineCol = [_tableColumns indexOfObjectIdenticalTo: _outlineTableColumn];
++    if (outlineCol == NSNotFound)
++        return;
++
++    id item = [self itemAtRow: row];
++    if (![self _shouldShowOutlineCellForItem: item])
++        return;
++
++    NSRect outlineCellFrame = [self frameOfOutlineCellAtRow: row];
++    if (NSIsEmptyRect(outlineCellFrame))
++        return;
++    [_markerCell setState: isItemExpanded(self, item) ? NSOnState : NSOffState];
++    [_markerCell setControlView: self];
++    [NSGraphicsContext saveGraphicsState];
++    NSRectClip([self rectOfColumn: outlineCol]);
++    [_markerCell drawWithFrame: outlineCellFrame inView: self];
++    [NSGraphicsContext restoreGraphicsState];
++}
++
+ - (void) drawRow: (NSInteger) row clipRect: (NSRect) rect {
++    if ([self _delegateMakesCellViews]) {
++        if (row < 0 || row >= [self numberOfRows])
++            [NSException raise: NSInvalidArgumentException
++                        format: @"invalid row in drawRow:clipRect:"];
++        [super drawRow: row clipRect: rect];
++        if (_outlineTableColumn != nil && ![self _isGroupRow: row])
++            [self _drawOutlineCellAtRow: row];
++        return;
++    }
+     // FIXME: This should be changed to just call super, then draw the markers
+     // But there are some fine differences with _adjustedFrame in NSTableView
+     NSRange visibleColumns = [self columnsInRect: rect];
+@@ -815,6 +894,8 @@
+                     format: @"invalid row in drawRow:clipRect:"];
+ 
+     for (; drawThisColumn < NSMaxRange(visibleColumns); drawThisColumn++) {
++        if ([[_tableColumns objectAtIndex: drawThisColumn] isHidden])
++            continue;
+ 
+         if (row == _editedRow && drawThisColumn == _editedColumn &&
+             _editingCell != nil) {
+@@ -829,8 +910,9 @@
+         } else {
+             NSCell *dataCell = [self preparedCellAtColumn: drawThisColumn
+                                                       row: row];
+-            [dataCell drawWithFrame: [self frameOfCellAtColumn: drawThisColumn
+-                                                           row: row]
++            [dataCell drawWithFrame: [self _drawingFrameOfCellAtColumn:
++                                                           drawThisColumn
++                                                                   row: row]
+                              inView: self];
+         }
+ 
+@@ -868,6 +950,36 @@
+             }
+         }
+     }
++}
++
++// View-based outline views: the delegate makes cell views with
++// outlineView:viewForTableColumn:item:, and the table view machinery for cell
++// views is used with the outline view's item-based delegate/data source methods.
++- (BOOL) _delegateMakesCellViews {
++    return [_delegate respondsToSelector: @selector(outlineView:viewForTableColumn:item:)];
++}
++
++- (NSView *) _delegateCellViewForTableColumn: (NSTableColumn *) column row: (NSInteger) row {
++    return [_delegate outlineView: self viewForTableColumn: column item: [self itemAtRow: row]];
++}
++
++- (NSTableRowView *) _delegateRowViewForRow: (NSInteger) row {
++    if ([_delegate respondsToSelector: @selector(outlineView:rowViewForItem:)])
++        return [_delegate outlineView: self rowViewForItem: [self itemAtRow: row]];
++    return nil;
++}
++
++- (void) _setObjectValueOfCellView: (NSView *) view column: (NSTableColumn *) column row: (NSInteger) row {
++    if (![view respondsToSelector: @selector(setObjectValue:)])
++        return;
++    id item = [self itemAtRow: row];
++    if ([_dataSource respondsToSelector: @selector(outlineView:objectValueForTableColumn:byItem:)])
++        [(id) view setObjectValue: [_dataSource outlineView: self objectValueForTableColumn: column byItem: item]];
++}
++
++- (BOOL) _isGroupRow: (NSInteger) row {
++    return [_delegate respondsToSelector: @selector(outlineView:isGroupItem:)] &&
++           [_delegate outlineView: self isGroupItem: [self itemAtRow: row]];
+ }
+ 
+ // intercept mouse clicks destined for the "dead space" in the indented area or
+diff --git a/AppKit/NSTableCellView.m b/AppKit/NSTableCellView.m
+--- a/AppKit/NSTableCellView.m
++++ b/AppKit/NSTableCellView.m
+@@ -18,17 +18,68 @@
+ */
+ 
+ #import <AppKit/NSTableCellView.h>
++#import <AppKit/NSControl.h>
++#import <AppKit/NSTableView.h>
++#import <AppKit/NSTextField.h>
++#import <AppKit/NSImageView.h>
+ 
+ @implementation NSTableCellView
+ 
+-- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
+-{
+-    return [NSMethodSignature signatureWithObjCTypes: "v@:"];
++@synthesize textField = _textField;
++@synthesize imageView = _imageView;
++@synthesize objectValue = _objectValue;
++@synthesize backgroundStyle = _backgroundStyle;
++@synthesize rowSizeStyle = _rowSizeStyle;
++
++- (NSBackgroundStyle) backgroundStyle {
++    return _backgroundStyle;
+ }
+ 
+-- (void)forwardInvocation:(NSInvocation *)anInvocation
+-{
+-    NSLog(@"Stub called: %@ in %@", NSStringFromSelector([anInvocation selector]), [self class]);
++// The controls in the view draw for the background the cell view says it is on (their text turns light on a
++// dark one). The search stops at the cell views and tables nested in it, which have their own.
++- (void) _applyBackgroundStyle: (NSBackgroundStyle) style toViewTree: (NSView *) view {
++    if (view != self && ([view isKindOfClass: [NSTableCellView class]] || [view isKindOfClass: [NSTableView class]]))
++        return;
++    if ([view isKindOfClass: [NSControl class]])
++        [[(NSControl *) view cell] setBackgroundStyle: style];
++    for (NSView *subview in [view subviews])
++        [self _applyBackgroundStyle: style toViewTree: subview];
++}
++
++- (void) setBackgroundStyle: (NSBackgroundStyle) style {
++    if (_backgroundStyle == style)
++        return;
++    _backgroundStyle = style;
++    [self _applyBackgroundStyle: style toViewTree: self];
++    [self setNeedsDisplay: YES];
++}
++
++- (void) didAddSubview: (NSView *) subview {
++    [super didAddSubview: subview];
++    [self _applyBackgroundStyle: _backgroundStyle toViewTree: subview];
++}
++
++- (void) setTextField: (NSTextField *) textField {
++    _textField = textField;
++    [[_textField cell] setBackgroundStyle: _backgroundStyle];
++}
++
++- (void) setImageView: (NSImageView *) imageView {
++    _imageView = imageView;
++    [[_imageView cell] setBackgroundStyle: _backgroundStyle];
++}
++
++- (void) dealloc {
++    [_objectValue release];
++    [super dealloc];
++}
++
++- (NSView *) hitTest: (NSPoint) aPoint {
++    NSView *hit = [super hitTest: aPoint];
++    if (hit == self || [hit isKindOfClass: [NSTextField class]] || [hit isKindOfClass: [NSImageView class]]) {
++        return nil;
++    }
++    return hit;
+ }
+ 
+ @end
+diff --git a/AppKit/NSTableColumn.m b/AppKit/NSTableColumn.m
+--- a/AppKit/NSTableColumn.m
++++ b/AppKit/NSTableColumn.m
+@@ -19,6 +19,7 @@
+ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. */
+ 
+ #import <AppKit/AppKit.h>
++#import <AppKit/NSTableColumn.h>
+ #import <AppKit/NSObject+BindingSupport.h>
+ #import <Foundation/NSKeyedArchiver.h>
+ 
+@@ -129,6 +130,10 @@
+     return _isEditable;
+ }
+ 
++- (BOOL) isHidden {
++    return _isHidden;
++}
++
+ - (NSUInteger) resizingMask {
+     return _resizingMask;
+ }
+@@ -179,6 +184,15 @@
+ - (void) setEditable: (BOOL) flag {
+     _isEditable = flag;
+     [_dataCell setEditable: flag];
++}
++
++// A hidden column stays in the table's list and in its count; only the layout
++// of the table and of its header leaves it out.
++- (void) setHidden: (BOOL) flag {
++    if (flag == _isHidden)
++        return;
++    _isHidden = flag;
++    [_tableView tile];
+ }
+ 
+ - (void) setResizingMask: (NSUInteger) value {
+diff --git a/AppKit/NSTableHeaderView.m b/AppKit/NSTableHeaderView.m
+--- a/AppKit/NSTableHeaderView.m
++++ b/AppKit/NSTableHeaderView.m
+@@ -31,6 +31,7 @@
+ 
+ @interface NSTableView (NSTableView_private)
+ - (void) noteColumnDidResizeWithOldWidth: (CGFloat) oldWidth;
++- (CGFloat) _spaceTakenByColumn: (NSTableColumn *) column;
+ @end
+ 
+ @implementation NSTableHeaderView
+@@ -70,7 +71,6 @@
+ - (NSRect) headerRectOfColumn: (NSInteger) column {
+     NSArray *tableColumns = [_tableView tableColumns];
+     NSRect headerRect = _bounds;
+-    NSSize spacing = [_tableView intercellSpacing];
+ 
+     if (column < 0 || column >= [[_tableView tableColumns] count]) {
+         [NSException raise: NSInternalInconsistencyException
+@@ -79,11 +79,11 @@
+                             (long) column, 0, (unsigned long) [tableColumns count]];
+     }
+ 
+-    headerRect.size.width =
+-            [[tableColumns objectAtIndex: column--] width] + spacing.width;
++    headerRect.size.width = [_tableView
++            _spaceTakenByColumn: [tableColumns objectAtIndex: column--]];
+     while (column >= 0)
+-        headerRect.origin.x +=
+-                [[tableColumns objectAtIndex: column--] width] + spacing.width;
++        headerRect.origin.x += [_tableView
++                _spaceTakenByColumn: [tableColumns objectAtIndex: column--]];
+ 
+     return headerRect;
+ }
+@@ -104,7 +104,6 @@
+     NSArray *tableColumns = [_tableView tableColumns];
+     NSInteger i, count = [tableColumns count];
+     NSRect columnRect = _bounds;
+-    NSSize spacing = [_tableView intercellSpacing];
+ 
+     // fixes a bizarre drawing bug i couldn't otherwise track down;
+     // uncomment to notice a 1-pixel wide white line just inside
+@@ -114,7 +113,9 @@
+     for (i = 0; i < count; ++i) {
+         NSTableColumn *column = [tableColumns objectAtIndex: i];
+ 
+-        columnRect.size.width = [column width] + spacing.width;
++        if ([column isHidden])
++            continue;
++        columnRect.size.width = [_tableView _spaceTakenByColumn: column];
+         [[column headerCell]
+                 setHighlighted:
+                         [_tableView isColumnSelected:
+@@ -122,11 +123,15 @@
+                                                     indexOfObject: column]]];
+         [[column headerCell] setControlView: self];
+         [[column headerCell] drawWithFrame: columnRect inView: self];
+-        columnRect.origin.x += [column width] + spacing.width;
+-    }
+-}
+-
++        columnRect.origin.x += columnRect.size.width;
++    }
++}
++
++// Empty when the column before it is hidden, for there is no edge to drag.
+ - (NSRect) _resizeRectBeforeColumn: (int) column {
++    if ([[[_tableView tableColumns] objectAtIndex: column - 1] isHidden])
++        return NSZeroRect;
++
+     NSRect rect = [self headerRectOfColumn: column];
+ 
+     rect.origin.x -= 2;
+@@ -140,7 +145,8 @@
+                                  fromView: nil];
+     NSInteger clickedColumn = [self columnAtPoint: location];
+ 
+-    if ([[_tableView delegate] respondsToSelector: @selector
++    if (clickedColumn != NSNotFound &&
++        [[_tableView delegate] respondsToSelector: @selector
+                                (tableView:mouseDownInHeaderOfTableColumn:)])
+         [[_tableView delegate] tableView: _tableView
+                 mouseDownInHeaderOfTableColumn:
+@@ -183,11 +189,10 @@
+                                          fromView: nil];
+ 
+                     newWidth = newPoint.x;
+-                    for (q = 0; q < _resizedColumn; ++q) {
+-                        newWidth -= [[[_tableView tableColumns]
+-                                objectAtIndex: q] width];
+-                        newWidth -= [_tableView intercellSpacing].width;
+-                    }
++                    for (q = 0; q < _resizedColumn; ++q)
++                        newWidth -= [_tableView
++                                _spaceTakenByColumn: [[_tableView tableColumns]
++                                                             objectAtIndex: q]];
+ 
+                     [resizingColumn setWidth: newWidth];
+ 
+@@ -210,6 +215,10 @@
+             }
+         }
+     }
++
++    // Past the last column there is nothing to select or to sort by.
++    if (clickedColumn == NSNotFound)
++        return;
+ 
+     if ([_tableView allowsColumnSelection]) {
+         if ([theEvent modifierFlags] &
+@@ -247,9 +256,12 @@
+ - (void) resetCursorRects {
+     NSInteger i;
+ 
+-    for (i = 1; i < [[_tableView tableColumns] count]; ++i)
+-        [self addCursorRect: [self _resizeRectBeforeColumn: i]
+-                     cursor: [NSCursor resizeLeftRightCursor]];
++    for (i = 1; i < [[_tableView tableColumns] count]; ++i) {
++        NSRect edge = [self _resizeRectBeforeColumn: i];
++
++        if (!NSIsEmptyRect(edge))
++            [self addCursorRect: edge cursor: [NSCursor resizeLeftRightCursor]];
++    }
+ }
+ 
+ - (void) resizeWithOldSuperviewSize: (NSSize) size {
+diff --git a/AppKit/NSTableRowView.m b/AppKit/NSTableRowView.m
+--- a/AppKit/NSTableRowView.m
++++ b/AppKit/NSTableRowView.m
+@@ -18,17 +18,162 @@
+ */
+ 
+ #import <AppKit/NSTableRowView.h>
++#import <AppKit/NSColor.h>
++#import <AppKit/NSGraphics.h>
+ 
+ @implementation NSTableRowView
+ 
+-- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
+-{
+-    return [NSMethodSignature signatureWithObjCTypes: "v@:"];
++@synthesize backgroundColor = _backgroundColor;
++@synthesize selectionHighlightStyle = _selectionHighlightStyle;
++@synthesize draggingDestinationFeedbackStyle = _draggingDestinationFeedbackStyle;
++@synthesize indentationForDropOperation = _indentationForDropOperation;
++@synthesize selected = _selected;
++@synthesize emphasized = _emphasized;
++@synthesize groupRowStyle = _groupRowStyle;
++@synthesize floating = _floating;
++@synthesize targetForDropOperation = _targetForDropOperation;
++@synthesize previousRowSelected = _previousRowSelected;
++@synthesize nextRowSelected = _nextRowSelected;
++
++- (instancetype) initWithFrame: (NSRect) frame {
++    if ((self = [super initWithFrame: frame])) {
++        _selectionHighlightStyle = NSTableViewSelectionHighlightStyleRegular;
++        _emphasized = YES;
++    }
++    return self;
+ }
+ 
+-- (void)forwardInvocation:(NSInvocation *)anInvocation
+-{
+-    NSLog(@"Stub called: %@ in %@", NSStringFromSelector([anInvocation selector]), [self class]);
++- (void) dealloc {
++    [_backgroundColor release];
++    [super dealloc];
++}
++
++// A row view is flipped and its cell views are not (as on macOS), so a cell
++// view draws and places its content with the origin at the bottom left.
++- (BOOL) isFlipped {
++    return YES;
++}
++
++- (BOOL) isSelected {
++    return _selected;
++}
++
++// The cell views in the row take the interior background style of the row: a dark one while the row is
++// selected and emphasized, a normal one otherwise.
++- (void) _syncInteriorBackgroundStyle {
++    NSBackgroundStyle style = [self interiorBackgroundStyle];
++
++    for (NSView *subview in [self subviews]) {
++        if ([subview respondsToSelector: @selector(setBackgroundStyle:)])
++            [(id) subview setBackgroundStyle: style];
++    }
++}
++
++- (void) didAddSubview: (NSView *) subview {
++    [super didAddSubview: subview];
++    if ([subview respondsToSelector: @selector(setBackgroundStyle:)])
++        [(id) subview setBackgroundStyle: [self interiorBackgroundStyle]];
++}
++
++- (void) _invalidateRowDisplay {
++    [self setNeedsDisplay: YES];
++    if ([[self superview] isKindOfClass: [NSTableView class]])
++        [[self superview] setNeedsDisplayInRect: [self frame]];
++}
++
++- (NSInteger) selectionHighlightStyle {
++    return _selectionHighlightStyle;
++}
++
++- (void) setSelectionHighlightStyle: (NSInteger) value {
++    if (_selectionHighlightStyle != value) {
++        _selectionHighlightStyle = value;
++        [self _syncInteriorBackgroundStyle];
++        [self _invalidateRowDisplay];
++    }
++}
++
++- (BOOL) isEmphasized {
++    return _emphasized;
++}
++
++- (void) setEmphasized: (BOOL) value {
++    if (_emphasized != value) {
++        _emphasized = value;
++        [self _syncInteriorBackgroundStyle];
++        [self _invalidateRowDisplay];
++    }
++}
++
++- (void) setSelected: (BOOL) selected {
++    if (_selected != selected) {
++        _selected = selected;
++        [self _syncInteriorBackgroundStyle];
++        [self _invalidateRowDisplay];
++    }
++}
++
++// The cell views draw on a dark background in a selected, emphasized row.
++- (NSBackgroundStyle) interiorBackgroundStyle {
++    if (_selected && _emphasized &&
++        _selectionHighlightStyle != NSTableViewSelectionHighlightStyleNone)
++        return NSBackgroundStyleDark;
++    return NSBackgroundStyleLight;
++}
++
++- (NSInteger) numberOfColumns {
++    NSView *table = [self superview];
++    return [table isKindOfClass: [NSTableView class]] ? [(NSTableView *) table numberOfColumns] : 0;
++}
++
++// The cell view of a column: the subview the table placed at that column.
++- (NSView *) viewAtColumn: (NSInteger) column {
++    NSView *table = [self superview];
++    if (![table isKindOfClass: [NSTableView class]])
++        return nil;
++    NSInteger row = [(NSTableView *) table rowForView: self];
++    if (row < 0 || column < 0 || column >= [(NSTableView *) table numberOfColumns])
++        return nil;
++    NSView *view = [(NSTableView *) table viewAtColumn: column row: row makeIfNecessary: NO];
++    return [view superview] == self ? view : nil;
++}
++
++- (void) drawBackgroundInRect: (NSRect) dirtyRect {
++    NSColor *color = [_backgroundColor retain];
++    if (color != nil) {
++        [color setFill];
++        NSRectFillUsingOperation(dirtyRect, NSCompositeSourceOver);
++        [color release];
++    }
++}
++
++// The table draws default selection behind row views (and outline disclosure
++// cells) from each row view's selection/emphasis/highlight-style state; a
++// subclass overriding this method draws its own selection and can invoke super
++// to paint the standard selection fill first.
++- (void) drawSelectionInRect: (NSRect) dirtyRect {
++    if ([self methodForSelector: _cmd] ==
++        [NSTableRowView instanceMethodForSelector: _cmd])
++        return;
++    NSColor *color = _emphasized
++            ? [NSColor alternateSelectedControlColor]
++            : [NSColor secondarySelectedControlColor];
++    [color setFill];
++    NSRectFill(dirtyRect);
++}
++
++- (void) drawSeparatorInRect: (NSRect) dirtyRect {
++}
++
++- (void) drawDraggingDestinationFeedbackInRect: (NSRect) dirtyRect {
++}
++
++- (void) drawRect: (NSRect) dirtyRect {
++    [self drawBackgroundInRect: dirtyRect];
++    if ([self isSelected] && _selectionHighlightStyle != NSTableViewSelectionHighlightStyleNone)
++        [self drawSelectionInRect: dirtyRect];
++    if (_targetForDropOperation)
++        [self drawDraggingDestinationFeedbackInRect: dirtyRect];
+ }
+ 
+ @end
+diff --git a/AppKit/NSTableView.m b/AppKit/NSTableView.m
+--- a/AppKit/NSTableView.m
++++ b/AppKit/NSTableView.m
+@@ -52,6 +52,11 @@
+ - (void) dataSourceSetObjectValue: object
+                    forTableColumn: (NSTableColumn *) tableColumn
+                               row: (NSInteger) row;
++- (CGFloat) _spaceTakenByColumn: (NSTableColumn *) column;
++- (NSRect) _drawingFrameOfCellAtColumn: (NSInteger) column
++                                   row: (NSInteger) row;
++- (NSRect) _spacedFrameOfCellAtColumn: (NSInteger) column
++                                  row: (NSInteger) row;
+ 
+ @end
+ 
+@@ -133,6 +138,11 @@
+         _numberOfRows = -1;
+         _draggingRow = -1;
+ 
++        _registeredNibs = [[NSMutableDictionary alloc] init];
++        _cellViews = [[NSMutableDictionary alloc] init];
++        _rowViews = [[NSMutableDictionary alloc] init];
++        _reuseQueues = [[NSMutableDictionary alloc] init];
++
+         // row background and grid attributes for OS X >= 10.3
+         _alternatingRowBackground = (flags & 0x00800000) ? YES : NO;
+         if ([keyed containsValueForKey: @"NSGridStyleMask"])
+@@ -160,6 +170,11 @@
+     _numberOfRows = -1;
+     _draggingRow = -1;
+ 
++    _registeredNibs = [[NSMutableDictionary alloc] init];
++    _cellViews = [[NSMutableDictionary alloc] init];
++    _rowViews = [[NSMutableDictionary alloc] init];
++    _reuseQueues = [[NSMutableDictionary alloc] init];
++
+     _allowsColumnReordering = YES;
+     _allowsColumnResizing = YES;
+     _autoresizesAllColumnsToFit =
+@@ -168,6 +183,7 @@
+     _allowsMultipleSelection = NO;
+     _allowsEmptySelection = YES;
+     _allowsColumnSelection = YES;
++    _columnAutoresizingStyle = NSTableViewNoColumnAutoresizing;
+ 
+     _headerView = [[NSTableHeaderView alloc]
+             initWithFrame: NSMakeRect(0, 0, [self bounds].size.width,
+@@ -206,6 +222,10 @@
+     [_selectedRowIndexes release];
+     [_selectedColumns release];
+     [_sortDescriptors release];
++    [_registeredNibs release];
++    [_cellViews release];
++    [_rowViews release];
++    [_reuseQueues release];
+     [super dealloc];
+ }
+ 
+@@ -274,6 +294,10 @@
+ 
+ - (BOOL) allowsColumnResizing {
+     return _allowsColumnResizing;
++}
++
++- (NSTableViewColumnAutoresizingStyle) columnAutoresizingStyle {
++    return _columnAutoresizingStyle;
+ }
+ 
+ - (BOOL) autoresizesAllColumnsToFit {
+@@ -376,6 +400,12 @@
+     return self->_standardRowHeight;
+ }
+ 
++// The width a column takes in the table and its header, with its share of the
++// intercell spacing. A hidden column takes none.
++- (CGFloat) _spaceTakenByColumn: (NSTableColumn *) column {
++    return [column isHidden] ? 0. : [column width] + _intercellSpacing.width;
++}
++
+ - (NSRect) rectOfRow: (NSInteger) row {
+     NSRect rect = _bounds;
+     NSInteger i, count;
+@@ -392,8 +422,8 @@
+     rect.size.width = 0.;
+     count = [_tableColumns count];
+     for (i = 0; i < count; i++)
+-        rect.size.width += [[_tableColumns objectAtIndex: i] width] +
+-                           _intercellSpacing.width;
++        rect.size.width +=
++                [self _spaceTakenByColumn: [_tableColumns objectAtIndex: i]];
+     rect.size.height = rowHeightAtIndex(self, row) + _intercellSpacing.height;
+ 
+     return rect;
+@@ -410,14 +440,17 @@
+                             (long) column, 0, (unsigned long) [_tableColumns count]];
+     }
+ 
++    if ([[_tableColumns objectAtIndex: column] isHidden])
++        return NSZeroRect;
++
+     rect.origin.x = 0.;
+     for (i = 0; i < column; i++)
+-        rect.origin.x += [[_tableColumns objectAtIndex: i] width] +
+-                         _intercellSpacing.width;
++        rect.origin.x +=
++                [self _spaceTakenByColumn: [_tableColumns objectAtIndex: i]];
+     rect.origin.y = 0.;
+ 
+-    rect.size.width = [[_tableColumns objectAtIndex: column] width] +
+-                      _intercellSpacing.width;
++    rect.size.width =
++            [self _spaceTakenByColumn: [_tableColumns objectAtIndex: column]];
+     rect.size.height = 0.;
+     for (i = 0; i < numberOfRows; i++)
+         rect.size.height +=
+@@ -466,8 +499,7 @@
+     CGFloat width = 0.;
+ 
+     for (i = 0; i < numberOfColumns; i++) {
+-        width += [[_tableColumns objectAtIndex: i] width] +
+-                 _intercellSpacing.width;
++        width += [self _spaceTakenByColumn: [_tableColumns objectAtIndex: i]];
+ 
+         if (width > rect.origin.x)
+             break;
+@@ -479,8 +511,8 @@
+             if (width > rect.origin.x + rect.size.width)
+                 break;
+ 
+-            width += [[_tableColumns objectAtIndex: i] width] +
+-                     _intercellSpacing.width;
++            width +=
++                    [self _spaceTakenByColumn: [_tableColumns objectAtIndex: i]];
+         }
+         if (i < numberOfColumns)
+             range.length = i - range.location + 1;
+@@ -513,27 +545,52 @@
+     return column;
+ }
+ 
+-- (NSRect) frameOfCellAtColumn: (NSInteger) column row: (NSInteger) row {
++// The place of a cell with its half of the spacing on every side, which is what
++// the selection and the cells of a table are drawn in.
++- (NSRect) _spacedFrameOfCellAtColumn: (NSInteger) column
++                                  row: (NSInteger) row
++{
+     NSRect frame;
+     NSInteger i;
+ 
+-    if (column < 0 || column > [self numberOfColumns] || row < 0 ||
+-        row > [self numberOfRows])
++    if (column < 0 || column >= [self numberOfColumns] || row < 0 ||
++        row >= [self numberOfRows])
++        return NSZeroRect;
++    if ([[_tableColumns objectAtIndex: column] isHidden])
+         return NSZeroRect;
+ 
+     frame.origin.x = 0.;
+     for (i = 0; i < column; i++)
+-        frame.origin.x += [[_tableColumns objectAtIndex: i] width] +
+-                          _intercellSpacing.width;
++        frame.origin.x +=
++                [self _spaceTakenByColumn: [_tableColumns objectAtIndex: i]];
+ 
+     frame.origin.y = 0.;
+     for (i = 0; i < row; i++)
+         frame.origin.y += rowHeightAtIndex(self, i) + _intercellSpacing.height;
+ 
+-    frame.size.width = [[_tableColumns objectAtIndex: column] width] +
+-                       _intercellSpacing.width;
++    frame.size.width =
++            [self _spaceTakenByColumn: [_tableColumns objectAtIndex: column]];
+     frame.size.height = rowHeightAtIndex(self, row) + _intercellSpacing.height;
+ 
++    return frame;
++}
++
++// A subclass that indents its cells overrides this one.
++- (NSRect) _drawingFrameOfCellAtColumn: (NSInteger) column
++                                   row: (NSInteger) row
++{
++    return [self _spacedFrameOfCellAtColumn: column row: row];
++}
++
++- (NSRect) frameOfCellAtColumn: (NSInteger) column row: (NSInteger) row {
++    NSRect frame = [self _spacedFrameOfCellAtColumn: column row: row];
++
++    if (NSIsEmptyRect(frame))
++        return frame;
++    frame.origin.x += floor(_intercellSpacing.width / 2);
++    frame.origin.y += floor(_intercellSpacing.height / 2);
++    frame.size.width -= _intercellSpacing.width;
++    frame.size.height -= _intercellSpacing.height;
+     return frame;
+ }
+ 
+@@ -659,6 +716,10 @@
+     _autoresizesAllColumnsToFit = flag;
+ }
+ 
++- (void) setColumnAutoresizingStyle: (NSTableViewColumnAutoresizingStyle) style {
++    _columnAutoresizingStyle = style;
++}
++
+ - (void) setAllowsMultipleSelection: (BOOL) flag {
+     _allowsMultipleSelection = flag;
+ }
+@@ -688,7 +749,64 @@
+ - (void) setSelectionHighlightStyle: (NSTableViewSelectionHighlightStyle) value
+ {
+     _selectionHighlightStyle = value;
++    for (NSTableRowView *rowView in [_rowViews allValues])
++        [rowView setSelectionHighlightStyle: value];
+     [self setNeedsDisplay: YES];
++}
++
++// The row views of a view-based table follow the emphasis state of the table.
++- (void) _syncRowViewsEmphasisWithState: (BOOL) emphasized {
++    for (NSTableRowView *rowView in [_rowViews allValues])
++        [rowView setEmphasized: emphasized];
++}
++
++- (void) _syncRowViewsEmphasis {
++    [self _syncRowViewsEmphasisWithState: [self _selectionIsEmphasized]];
++}
++
++- (void) _keyStateChanged: (NSNotification *) note {
++    (void) note;
++    [self _syncRowViewsEmphasis];
++    [self setNeedsDisplay: YES];
++}
++
++- (void) viewDidMoveToWindow {
++    [super viewDidMoveToWindow];
++    [[NSNotificationCenter defaultCenter] removeObserver: self
++                                                    name: NSWindowDidBecomeKeyNotification
++                                                  object: nil];
++    [[NSNotificationCenter defaultCenter] removeObserver: self
++                                                    name: NSWindowDidResignKeyNotification
++                                                  object: nil];
++    if ([self window] != nil) {
++        [[NSNotificationCenter defaultCenter] addObserver: self
++                                                 selector: @selector(_keyStateChanged:)
++                                                     name: NSWindowDidBecomeKeyNotification
++                                                   object: [self window]];
++        [[NSNotificationCenter defaultCenter] addObserver: self
++                                                 selector: @selector(_keyStateChanged:)
++                                                     name: NSWindowDidResignKeyNotification
++                                                   object: [self window]];
++    }
++}
++
++- (BOOL) becomeFirstResponder {
++    BOOL accepted = [super becomeFirstResponder];
++
++    if (accepted) {
++        [self _syncRowViewsEmphasisWithState: [[self window] isKeyWindow]];
++        [self setNeedsDisplay: YES];
++    }
++    return accepted;
++}
++
++- (BOOL) resignFirstResponder {
++    [self setNeedsDisplay: YES];
++    BOOL resigned = [super resignFirstResponder];
++
++    if (resigned)
++        [self _syncRowViewsEmphasisWithState: NO];
++    return resigned;
+ }
+ 
+ // the appkit dox are pretty vague on these two. should they trigger a redraw or
+@@ -804,8 +922,8 @@
+     _editingCell = nil;
+     _editedColumn = column;
+     _editedRow = row;
+-    _editingFrame = _editingBorder = [self frameOfCellAtColumn: column
+-                                                           row: row];
++    _editingFrame = _editingBorder =
++            [self _drawingFrameOfCellAtColumn: column row: row];
+     _editingFrame = [self _adjustedFrame: _editingFrame forCell: editingCell];
+     _editingBorder.origin.x--;
+     _editingBorder.origin.y--;
+@@ -887,6 +1005,10 @@
+         [_headerView setNeedsDisplay: YES];
+     }
+ 
++    for (NSNumber *key in _rowViews)
++        [[_rowViews objectForKey: key]
++                setSelected: [_selectedRowIndexes containsIndex: [key integerValue]]];
++
+     [self noteSelectionDidChange];
+ }
+ 
+@@ -1053,6 +1175,8 @@
+ 
+     // selecting a column deselects all rows
+     [self selectRowIndexes: [NSIndexSet indexSet] byExtendingSelection: NO];
++    for (NSTableRowView *rowView in [_rowViews allValues])
++        [rowView setSelected: NO];
+ 
+     if (extend == NO)
+         [_selectedColumns removeAllObjects];
+@@ -1134,6 +1258,38 @@
+             row = [indexSet indexGreaterThanIndex: row];
+         }
+     }
++
++    numberOfRows = [self numberOfRows];
++    if (numberOfRows > 0 && [_tableColumns count] > 0) {
++        CGFloat newHeight = NSMaxY([self rectOfRow: numberOfRows - 1]);
++
++        if ([[self superview] isKindOfClass: [NSClipView class]])
++            newHeight = MAX(newHeight, [[self superview] bounds].size.height);
++        if (newHeight != [self frame].size.height)
++            [self setFrameSize: NSMakeSize([self frame].size.width, newHeight)];
++    }
++
++    for (NSNumber *key in [_rowViews allKeys]) {
++        NSInteger r = [key integerValue];
++
++        if (r >= 0 && r < numberOfRows) {
++            NSTableRowView *rv = [_rowViews objectForKey: key];
++            NSRect rFrame = [self rectOfRow: r];
++
++            if (rv != nil && !NSEqualRects([rv frame], rFrame))
++                [rv setFrame: rFrame];
++        }
++    }
++    for (NSNumber *key in [_cellViews allKeys]) {
++        unsigned long long raw = [key unsignedLongLongValue];
++        NSInteger r = (NSInteger) (raw >> 24);
++        NSInteger col = (NSInteger) (raw & 0xFFFFFF);
++
++        if (r >= 0 && r < numberOfRows &&
++            (col == 0xFFFFFF || (col >= 0 && col < (NSInteger) [_tableColumns count])))
++            [self _cellViewAtColumn: (col == 0xFFFFFF ? 0 : col) row: r make: NO];
++    }
++    [self setNeedsDisplay: YES];
+ }
+ 
+ - (void) noteNumberOfRowsChanged {
+@@ -1142,6 +1298,9 @@
+ 
+     _numberOfRows = -1;
+     NSInteger numberOfRows = [self numberOfRows];
++    NSUInteger rowCount = numberOfRows > 0 ? (NSUInteger) numberOfRows : 0;
++
++    [self _recycleCellViewsOutsideRows: NSMakeRange(0, rowCount)];
+ 
+     // There isn't much point in trying to validate the heights of
+     // visible rows only, as the often used -rectOfColumn: needs them all.
+@@ -1192,6 +1351,8 @@
+ }
+ 
+ - (void) reloadData {
++    if ([self _delegateMakesCellViews])
++        [self _recycleAllCellViews];
+     [self noteNumberOfRowsChanged];
+     [self setNeedsDisplay: YES];
+     [_headerView setNeedsDisplay: YES];
+@@ -1201,6 +1362,12 @@
+     NSRect rect;
+ 
+     [self sizeLastColumnToFit];
++// START_NSTABLEVIEW_COLUMNAUTORESIZING_STYLE
++// Contract: when a column autoresizing style is set, tile reapplies it so the
++// spare width of the enclosing scroll view is redistributed across the columns.
++    if (_columnAutoresizingStyle != NSTableViewNoColumnAutoresizing)
++        [self _applyColumnAutoresizingStyle];
++// END_NSTABLEVIEW_COLUMNAUTORESIZING_STYLE
+     [self noteNumberOfRowsChanged];
+     rect = [_headerView frame];
+     rect.size.width = [self frame].size.width;
+@@ -1214,17 +1381,48 @@
+     [_headerView setNeedsDisplay: YES];
+ }
+ 
++// START_NSTABLEVIEW_COLUMNAUTORESIZING_STYLE
++// Contract: the spare width of the enclosing scroll view is spread across the
++// columns when the table is set to uniform column autoresizing; other styles
++// keep the widths the table already has.
++- (void) _applyColumnAutoresizingStyle {
++    NSClipView *clipView = (NSClipView *) [self superview];
++    if (![clipView isKindOfClass: [NSClipView class]])
++        return;
++    CGFloat clipWidth = [clipView bounds].size.width;
++    CGFloat columnsWidth = [self _displayWidthOfColumns];
++    CGFloat delta = clipWidth - columnsWidth;
++    if (delta <= 0)
++        return;
++    NSInteger i, count = [_tableColumns count];
++    if (count == 0)
++        return;
++    if (_columnAutoresizingStyle == NSTableViewUniformColumnAutoresizingStyle) {
++        CGFloat share = floor(delta / count);
++        for (i = 0; i < count; ++i) {
++            NSTableColumn *column = [_tableColumns objectAtIndex: i];
++            [column setWidth: [column width] + share];
++        }
++    }
++}
++// END_NSTABLEVIEW_COLUMNAUTORESIZING_STYLE
++
+ - (void) sizeLastColumnToFit {
+     NSClipView *clipView = (NSClipView *) [self superview];
+ 
+     if ([clipView isKindOfClass: [NSClipView class]]) {
+         NSSize size = [clipView bounds].size;
+-        NSInteger i, count = [_tableColumns count];
+-        CGFloat lastWidth = size.width - (count * _intercellSpacing.width);
+-        NSTableColumn *lastColumn = [_tableColumns lastObject];
+-
+-        for (i = 0; i < count - 1; ++i)
+-            lastWidth -= [[_tableColumns objectAtIndex: i] width];
++        CGFloat lastWidth = size.width;
++        NSTableColumn *lastColumn = nil;
++
++        for (NSTableColumn *column in _tableColumns) {
++            lastWidth -= [self _spaceTakenByColumn: column];
++            if (![column isHidden])
++                lastColumn = column;
++        }
++        if (lastColumn == nil)
++            return;
++        lastWidth += [lastColumn width];
+ 
+         if (lastWidth > 0)
+             [lastColumn setWidth: lastWidth];
+@@ -1253,9 +1451,9 @@
+                 if (!(row == _editedRow && column == _editedColumn))
+                     [self drawHighlightedSelectionForColumn: column
+                                                         row: row
+-                                                     inRect: [self frameOfCellAtColumn:
++                                                     inRect: [self _drawingFrameOfCellAtColumn:
+                                                                              column
+-                                                                                   row: row]];
++                                                                                           row: row]];
+ }
+ 
+ - (NSCell *) preparedCellAtColumn: (NSInteger) columnNumber
+@@ -1298,6 +1496,46 @@
+ }
+ 
+ - (void) drawRow: (NSInteger) row clipRect: (NSRect) clipRect {
++    if ([self _delegateMakesCellViews]) {
++        NSRange visibleColumns = [self columnsInRect: clipRect];
++        NSInteger drawThisColumn = visibleColumns.location;
++
++        [self _viewWillDrawViewsOfRow: row];
++
++        NSTableRowView *rowView = [self rowViewAtRow: row makeIfNecessary: NO];
++        BOOL rowSelected = rowView != nil ? [rowView isSelected] : [self isRowSelected: row];
++        if (rowSelected &&
++            [self selectionHighlightStyle] != NSTableViewSelectionHighlightStyleNone) {
++            NSColor *highlightColor = [rowView isEmphasized]
++                    ? [NSColor alternateSelectedControlColor]
++                    : [NSColor secondarySelectedControlColor];
++            [highlightColor setFill];
++            NSRectFill([self rectOfRow: row]);
++        }
++        if (rowView != nil)
++            [rowView displayRectIgnoringOpacity: [rowView bounds]];
++
++        if ([self _isGroupRow: row]) {
++            NSView *groupView = [self _cellViewAtColumn: 0 row: row make: YES];
++            if (groupView != nil) {
++                [groupView setHidden: NO];
++                [groupView displayRectIgnoringOpacity: [groupView bounds]];
++            }
++            return;
++        }
++
++        for (; drawThisColumn < NSMaxRange(visibleColumns); drawThisColumn++) {
++            if ([[_tableColumns objectAtIndex: drawThisColumn] isHidden])
++                continue;
++            NSView *cellView = [self _cellViewAtColumn: drawThisColumn row: row make: YES];
++            if (cellView != nil) {
++                [cellView setHidden: NO];
++                [cellView displayRectIgnoringOpacity: [cellView bounds]];
++            }
++        }
++        return;
++    }
++
+     // draw only visible columns.
+     NSRange visibleColumns = [self columnsInRect: clipRect];
+     NSInteger drawThisColumn = visibleColumns.location;
+@@ -1308,6 +1546,8 @@
+                     format: @"invalid row in drawRow:clipRect:"];
+ 
+     for (; drawThisColumn < NSMaxRange(visibleColumns); drawThisColumn++) {
++        if ([[_tableColumns objectAtIndex: drawThisColumn] isHidden])
++            continue;
+ 
+         if (row == _editedRow && drawThisColumn == _editedColumn &&
+             _editingCell != nil) {
+@@ -1323,8 +1563,9 @@
+             NSCell *dataCell = [self preparedCellAtColumn: drawThisColumn
+                                                       row: row];
+             NSRect cellRect = [self
+-                    _adjustedFrame: [self frameOfCellAtColumn: drawThisColumn
+-                                                          row: row]
++                    _adjustedFrame: [self _drawingFrameOfCellAtColumn:
++                                                            drawThisColumn
++                                                                  row: row]
+                            forCell: dataCell];
+ 
+             [dataCell drawWithFrame: cellRect inView: self];
+@@ -1429,8 +1670,7 @@
+     CGFloat result = 0;
+ 
+     for (i = 0; i < count; ++i)
+-        result += [[_tableColumns objectAtIndex: i] width] +
+-                  _intercellSpacing.width;
++        result += [self _spaceTakenByColumn: [_tableColumns objectAtIndex: i]];
+ 
+     return result;
+ }
+@@ -1612,7 +1852,7 @@
+     if (numberOfRows > 0) {
+         [self highlightSelectionInClipRect: clipRect];
+ 
+-        visibleRows = [self rowsInRect: clipRect];
++        visibleRows = [self rowsInRect: NSIntegralRect(clipRect)];
+         if (visibleRows.length > 0) {
+             drawThisRow = visibleRows.location;
+ 
+@@ -1622,6 +1862,11 @@
+                    drawThisRow < numberOfRows)
+                 [self drawRow: drawThisRow++ clipRect: clipRect];
+         }
++    }
++
++    if ([self _delegateMakesCellViews]) {
++        // Views of rows that are no longer visible leave the table for the reuse queue
++        [self _recycleCellViewsOutsideRows: [self rowsInRect: NSIntegralRect([self visibleRect])]];
+     }
+ 
+     if ([self drawsGrid])
+@@ -1732,8 +1977,9 @@
+                                                               row: _clickedRow]];
+ 
+         if ([clickedCell trackMouse: event
+-                             inRect: [self frameOfCellAtColumn: _clickedColumn
+-                                                           row: _clickedRow]
++                             inRect: [self _drawingFrameOfCellAtColumn:
++                                                             _clickedColumn
++                                                                   row: _clickedRow]
+                              ofView: self
+                        untilMouseUp: YES]) {
+             [clickedCell setNextState];
+@@ -2092,6 +2338,341 @@
+     NSUnimplementedMethod();
+ }
+ 
++static void markSubtreeNeedsDisplay(NSView *view) {
++    [view setNeedsDisplay: YES];
++    for (NSView *subview in [view subviews])
++        markSubtreeNeedsDisplay(subview);
++}
++
++static NSNumber *CellViewKey(NSInteger row, NSInteger column, BOOL group) {
++    unsigned long long value = ((unsigned long long) row << 24) |
++            (group ? 0xFFFFFFULL : ((unsigned long long) column & 0xFFFFFFULL));
++    return [NSNumber numberWithUnsignedLongLong: value];
++}
++
++// The row (column) of the cell a view belongs to: the view is looked up by
++// climbing to the table's direct subview and finding what its frame centre lies in.
++- (NSInteger) _cellIndexForView: (NSView *) view row: (BOOL) wantRow {
++    for (NSView *ancestor = view; ancestor != nil && ancestor != self; ancestor = [ancestor superview]) {
++        NSNumber *key = [[_cellViews allKeysForObject: ancestor] firstObject];
++        if (key != nil) {
++            unsigned long long value = [key unsignedLongLongValue];
++            NSInteger column = (NSInteger) (value & 0xFFFFFFULL);
++            if (wantRow)
++                return (NSInteger) (value >> 24);
++            return column == 0xFFFFFF ? -1 : column;
++        }
++        key = [[_rowViews allKeysForObject: ancestor] firstObject];
++        if (key != nil)
++            return wantRow ? [key integerValue] : -1;
++    }
++
++    while (view != nil && [view superview] != self)
++        view = [view superview];
++    if (view == nil)
++        return -1;
++
++    NSRect frame = [view frame];
++    NSPoint centre = NSMakePoint(NSMidX(frame), NSMidY(frame));
++
++    return wantRow ? [self rowAtPoint: centre] : [self columnAtPoint: centre];
++}
++
++- (NSInteger) rowForView: (NSView *) view {
++    return [self _cellIndexForView: view row: YES];
++}
++
++- (NSInteger) columnForView: (NSView *) view {
++    return [self _cellIndexForView: view row: NO];
++}
++
++- (BOOL) _isGroupRow: (NSInteger) row {
++    return [_delegate respondsToSelector: @selector(tableView:isGroupRow:)] &&
++           [_delegate tableView: self isGroupRow: row];
++}
++
++- (BOOL) _delegateMakesCellViews {
++    return [_delegate respondsToSelector: @selector(tableView:viewForTableColumn:row:)];
++}
++
++// Whether a selection should be drawn: the table's window is key.
++- (BOOL) _selectionIsEmphasized {
++    NSWindow *window = [self window];
++    return window != nil && [window isKeyWindow];
++}
++
++// Takes a view out of the table. A view with an identifier waits for
++// makeViewWithIdentifier:owner: to hand it out again.
++- (void) _recycleView: (NSView *) view {
++    NSString *identifier = [view identifier];
++    [[view retain] autorelease];
++    [view removeFromSuperview];
++    if (identifier == nil)
++        return;
++    NSMutableArray *queue = [_reuseQueues objectForKey: identifier];
++    if (queue == nil) {
++        queue = [NSMutableArray array];
++        [_reuseQueues setObject: queue forKey: identifier];
++    }
++    if ([queue count] < 128 && ![queue containsObject: view])
++        [queue addObject: view];
++}
++
++- (void) _recycleAllCellViews {
++    NSMutableDictionary *views = _cellViews;
++    for (NSNumber *key in [views allKeys])
++        [self _recycleView: [views objectForKey: key]];
++    [views removeAllObjects];
++    [self _removeRowViewsOutsideRows: NSMakeRange(0, 0)];
++}
++
++- (void) _recycleCellViewsOutsideRows: (NSRange) rows {
++    NSMutableDictionary *views = _cellViews;
++    for (NSNumber *key in [views allKeys]) {
++        NSInteger row = (NSInteger) ([key unsignedLongLongValue] >> 24);
++        if (!NSLocationInRange(row, rows)) {
++            [self _recycleView: [views objectForKey: key]];
++            [views removeObjectForKey: key];
++        }
++    }
++    [self _removeRowViewsOutsideRows: rows];
++}
++
++// Row views of rows no longer shown leave the table; the delegate is told.
++- (void) _removeRowViewsOutsideRows: (NSRange) rows {
++    NSMutableDictionary *rowViews = _rowViews;
++    for (NSNumber *key in [rowViews allKeys]) {
++        NSInteger row = [key integerValue];
++        if (NSLocationInRange(row, rows))
++            continue;
++        NSTableRowView *rowView = [[[rowViews objectForKey: key] retain] autorelease];
++        [rowViews removeObjectForKey: key];
++        [rowView removeFromSuperview];
++        [self _delegateDidRemoveRowView: rowView forRow: row];
++    }
++}
++
++- (NSTableRowView *) _delegateRowViewForRow: (NSInteger) row {
++    if ([_delegate respondsToSelector: @selector(tableView:rowViewForRow:)])
++        return [_delegate tableView: self rowViewForRow: row];
++    return nil;
++}
++
++- (void) _delegateDidAddRowView: (NSTableRowView *) rowView forRow: (NSInteger) row {
++    if ([_delegate respondsToSelector: @selector(tableView:didAddRowView:forRow:)])
++        [_delegate tableView: self didAddRowView: rowView forRow: row];
++}
++
++- (void) _delegateDidRemoveRowView: (NSTableRowView *) rowView forRow: (NSInteger) row {
++    if ([_delegate respondsToSelector: @selector(tableView:didRemoveRowView:forRow:)])
++        [_delegate tableView: self didRemoveRowView: rowView forRow: row];
++}
++
++// The view of a row of a view-based table, a subview of the table holding the
++// row's cell views. A new one comes from the delegate (a plain NSTableRowView
++// when it gives none); its cell views are made and placed in it before the
++// delegate is told it was added.
++- (NSTableRowView *) _rowViewForRow: (NSInteger) row make: (BOOL) make {
++    NSNumber *key = [NSNumber numberWithInteger: row];
++    NSTableRowView *rowView = [_rowViews objectForKey: key];
++    NSRect frame = [self rectOfRow: row];
++
++    if (rowView != nil) {
++        if (!NSEqualRects([rowView frame], frame))
++            [rowView setFrame: frame];
++        if ([rowView superview] != self)
++            [self addSubview: rowView];
++        return rowView;
++    }
++    if (!make)
++        return nil;
++
++    rowView = [self _delegateRowViewForRow: row];
++    BOOL delegateProvided = (rowView != nil);
++    if (rowView == nil)
++        rowView = [[[NSTableRowView alloc] initWithFrame: frame] autorelease];
++    [rowView setFrame: frame];
++    [rowView setGroupRowStyle: [self _isGroupRow: row]];
++    if (!delegateProvided || [rowView selectionHighlightStyle] == NSTableViewSelectionHighlightStyleRegular)
++        [rowView setSelectionHighlightStyle: [self selectionHighlightStyle]];
++    [rowView setEmphasized: [self _selectionIsEmphasized]];
++    [rowView setSelected: [self isRowSelected: row]];
++    [_rowViews setObject: rowView forKey: key];
++    [self addSubview: rowView];
++
++    if ([self _isGroupRow: row]) {
++        [self _cellViewAtColumn: 0 row: row make: YES];
++    } else {
++        NSInteger column, count = [_tableColumns count];
++        for (column = 0; column < count; column++)
++            if (![[_tableColumns objectAtIndex: column] isHidden])
++                [self _cellViewAtColumn: column row: row make: YES];
++    }
++    [self _delegateDidAddRowView: rowView forRow: row];
++    return rowView;
++}
++
++- (void) _viewWillDrawViewsOfRow: (NSInteger) row {
++    NSTableRowView *rowView = [self _rowViewForRow: row make: YES];
++    BOOL group = [self _isGroupRow: row];
++    for (NSInteger column = 0; column < (group ? 1 : (NSInteger) [_tableColumns count]); column++)
++        if (group || ![[_tableColumns objectAtIndex: column] isHidden])
++            [self _cellViewAtColumn: column row: row make: YES];
++    if ([rowView needsDisplay])
++        [rowView viewWillDraw];
++}
++
++// The view shown at a cell. It is asked of the delegate once, when the cell
++// becomes visible or is reloaded, and kept in the table until then.
++- (NSView *) _cellViewAtColumn: (NSInteger) column row: (NSInteger) row make: (BOOL) make {
++    BOOL group = [self _isGroupRow: row];
++    NSNumber *key = CellViewKey(row, column, group);
++    NSView *view = [_cellViews objectForKey: key];
++    NSTableRowView *rowView = [self _rowViewForRow: row make: make];
++
++    if (view == nil)
++        view = [_cellViews objectForKey: key];
++    BOOL madeView = NO;
++
++    if (view == nil && make) {
++        view = group ? [self _delegateCellViewForTableColumn: nil row: row]
++                     : [self _delegateCellViewForTableColumn: [_tableColumns objectAtIndex: column] row: row];
++        madeView = view != nil;
++    }
++    if (view != nil) {
++        NSRect frame = [self frameOfCellAtColumn: column row: row];
++
++        if (group) {
++            frame = [self rectOfRow: row];
++            frame.origin.y += floor(_intercellSpacing.height / 2);
++            frame.size.height -= _intercellSpacing.height;
++        }
++
++        if (rowView != nil) {
++            NSRect rowRect = [rowView frame];
++            frame.origin.x -= NSMinX(rowRect);
++            frame.origin.y -= NSMinY(rowRect);
++        }
++        if (!NSEqualRects([view frame], frame))
++            [view setFrame: frame];
++        if (madeView) {
++            [_cellViews setObject: view forKey: key];
++            markSubtreeNeedsDisplay(view);
++            [rowView setNeedsDisplay: YES];
++            [self _setObjectValueOfCellView: view
++                                 column: group ? nil : [_tableColumns objectAtIndex: column]
++                                    row: row];
++        }
++        if (rowView != nil) {
++            if ([view superview] != rowView)
++                [rowView addSubview: view];
++        } else if ([view superview] != self)
++            [self addSubview: view];
++    }
++    return view;
++}
++
++- (NSView *) _delegateCellViewForTableColumn: (NSTableColumn *) column row: (NSInteger) row {
++    return [_delegate tableView: self viewForTableColumn: column row: row];
++}
++
++- (void) _setObjectValueOfCellView: (NSView *) view column: (NSTableColumn *) column row: (NSInteger) row {
++    if (![view respondsToSelector: @selector(setObjectValue:)] ||
++        ![_dataSource respondsToSelector: @selector(tableView:objectValueForTableColumn:row:)])
++        return;
++    [(id) view setObjectValue: [_dataSource tableView: self objectValueForTableColumn: column row: row]];
++}
++
++- (void) registerNib: (NSNib *) nib forIdentifier: (NSString *) identifier {
++    if (identifier == nil)
++        return;
++    [_registeredNibs setObject: nib forKey: identifier];
++}
++
++- (NSView *) makeViewWithIdentifier: (NSString *) identifier owner: (id) owner {
++    if (identifier == nil)
++        return nil;
++    NSMutableArray *queue = [_reuseQueues objectForKey: identifier];
++    if ([queue count] > 0) {
++        NSView *view = [[[queue lastObject] retain] autorelease];
++        [queue removeLastObject];
++        return view;
++    }
++    NSNib *nib = [_registeredNibs objectForKey: identifier];
++    NSArray *topLevelObjects = nil;
++    if (nib == nil || ![nib instantiateNibWithOwner: owner topLevelObjects: &topLevelObjects])
++        return nil;
++    for (id object in topLevelObjects) {
++        if ([object isKindOfClass: [NSView class]]) {
++            if ([object identifier] == nil)
++                [object setIdentifier: identifier];
++            return object;
++        }
++    }
++    return nil;
++}
++
++- (NSView *) viewAtColumn: (NSInteger) column row: (NSInteger) row makeIfNecessary: (BOOL) makeIfNecessary {
++    if (![self _delegateMakesCellViews])
++        return nil;
++    if (row < 0 || row >= [self numberOfRows])
++        [NSException raise: @"NSTableViewException"
++                    format: @"Row index %ld out of row range (numberOfRows: %ld) for %@", (long) row,
++                     (long) [self numberOfRows], self];
++    if (column >= (NSInteger) [_tableColumns count])
++        [NSException raise: NSInternalInconsistencyException
++                    format: @"Invalid parameter not satisfying: column >= 0 && column < _columnCount"];
++    if (column < 0)
++        return nil;
++    if (column != 0 && [self _isGroupRow: row])
++        return nil;
++    return [self _cellViewAtColumn: column row: row make: makeIfNecessary];
++}
++
++- (NSTableRowView *) rowViewAtRow: (NSInteger) row makeIfNecessary: (BOOL) makeIfNecessary {
++    if (row < 0 || row >= [self numberOfRows])
++        [NSException raise: @"NSTableViewException"
++                    format: @"Row index %ld out of row range (numberOfRows: %ld) for %@", (long) row,
++                     (long) [self numberOfRows], self];
++    if (![self _delegateMakesCellViews])
++        return nil;
++    return [self _rowViewForRow: row make: makeIfNecessary];
++}
++
++#if __BLOCKS__
++- (void) enumerateAvailableRowViewsUsingBlock:
++        (void (^)(NSTableRowView *rowView, NSInteger row)) handler {
++    NSMutableDictionary *rowViews = _rowViews;
++    NSArray *keys = [[rowViews allKeys] sortedArrayUsingSelector: @selector(compare:)];
++    for (NSNumber *key in keys) {
++        NSTableRowView *rowView = [rowViews objectForKey: key];
++        if (rowView != nil)
++            handler(rowView, [key integerValue]);
++    }
++}
++#endif /* __BLOCKS__ */
++
++- (void) reloadDataForRowIndexes: (NSIndexSet *) rowIndexes
++              columnIndexes: (NSIndexSet *) columnIndexes {
++    // View-based tables ask for the views of the reloaded cells again
++    NSMutableDictionary *views = _cellViews;
++
++    for (NSNumber *key in [views allKeys]) {
++        unsigned long long value = [key unsignedLongLongValue];
++        NSInteger row = (NSInteger) (value >> 24);
++        NSInteger column = (NSInteger) (value & 0xFFFFFF);
++
++        if (![rowIndexes containsIndex: row])
++            continue;
++        // A group row's view spans the columns: any reloaded column reloads it
++        if (column != 0xFFFFFF && ![columnIndexes containsIndex: column])
++            continue;
++        [self _recycleView: [views objectForKey: key]];
++        [views removeObjectForKey: key];
++    }
++    [self setNeedsDisplay: YES];
++}
++
+ @end
+ 
+ @implementation NSTableView (Bindings)
+diff --git a/AppKit/include/AppKit/NSOutlineView.h b/AppKit/include/AppKit/NSOutlineView.h
+--- a/AppKit/include/AppKit/NSOutlineView.h
++++ b/AppKit/include/AppKit/NSOutlineView.h
+@@ -130,6 +130,12 @@
+         willDisplayOutlineCell: cell
+                 forTableColumn: (NSTableColumn *) tableColumn
+                           item: item;
++- (NSView *) outlineView: (NSOutlineView *) outlineView
++    viewForTableColumn: (NSTableColumn *) tableColumn
++               item: item;
++- (NSTableRowView *) outlineView: (NSOutlineView *) outlineView rowViewForItem: item;
++- (BOOL) outlineView: (NSOutlineView *) outlineView isGroupItem: item;
++- (BOOL) outlineView: (NSOutlineView *) outlineView shouldShowOutlineCellForItem: item;
+ @end
+ 
+ @interface NSObject (NSOutlineView_notifications)
+diff --git a/AppKit/include/AppKit/NSTableCellView.h b/AppKit/include/AppKit/NSTableCellView.h
+--- a/AppKit/include/AppKit/NSTableCellView.h
++++ b/AppKit/include/AppKit/NSTableCellView.h
+@@ -18,6 +18,23 @@
+ */
+ 
+ #import <AppKit/NSView.h>
++#import <AppKit/NSCell.h>
++#import <AppKit/NSTableView.h>
+ 
+-@interface NSTableCellView : NSView
++@class NSTextField, NSImageView;
++
++@interface NSTableCellView : NSView {
++    NSTextField *_textField;
++    NSImageView *_imageView;
++    id _objectValue;
++    NSBackgroundStyle _backgroundStyle;
++    NSInteger _rowSizeStyle;
++}
++
++@property (assign) IBOutlet NSTextField *textField;
++@property (assign) IBOutlet NSImageView *imageView;
++@property (retain) id objectValue;
++@property NSBackgroundStyle backgroundStyle;
++@property NSInteger rowSizeStyle;
++
+ @end
+diff --git a/AppKit/include/AppKit/NSTableColumn.h b/AppKit/include/AppKit/NSTableColumn.h
+--- a/AppKit/include/AppKit/NSTableColumn.h
++++ b/AppKit/include/AppKit/NSTableColumn.h
+@@ -41,6 +41,7 @@
+     BOOL _isEditable;
+     NSUInteger _resizingMask;
+     NSSortDescriptor *_sortDescriptorPrototype;
++    BOOL _isHidden;
+ }
+ 
+ - (instancetype) initWithIdentifier: (NSUserInterfaceItemIdentifier) identifier;
+@@ -55,6 +56,7 @@
+ - (CGFloat) maxWidth;
+ - (BOOL) isResizable;
+ - (BOOL) isEditable;
++- (BOOL) isHidden;
+ - (NSUInteger) resizingMask;
+ 
+ - (void) setTableView: (NSTableView *) tableView;
+@@ -67,6 +69,7 @@
+ - (void) setMaxWidth: (CGFloat) width;
+ - (void) setResizable: (BOOL) flag;
+ - (void) setEditable: (BOOL) flag;
++- (void) setHidden: (BOOL) flag;
+ - (void) setResizingMask: (NSUInteger) value;
+ 
+ - (NSCell *) dataCellForRow: (NSInteger) row;
+diff --git a/AppKit/include/AppKit/NSTableRowView.h b/AppKit/include/AppKit/NSTableRowView.h
+--- a/AppKit/include/AppKit/NSTableRowView.h
++++ b/AppKit/include/AppKit/NSTableRowView.h
+@@ -18,6 +18,44 @@
+ */
+ 
+ #import <AppKit/NSView.h>
++#import <AppKit/NSTableView.h>
+ 
+-@interface NSTableRowView : NSView
++@class NSColor;
++
++// The view of one row of a view-based table: the row's cell views are its
++// subviews. It draws the row's background and selection.
++@interface NSTableRowView : NSView {
++    NSColor *_backgroundColor;
++    NSInteger _selectionHighlightStyle;
++    NSInteger _draggingDestinationFeedbackStyle;
++    CGFloat _indentationForDropOperation;
++    BOOL _selected;
++    BOOL _emphasized;
++    BOOL _groupRowStyle;
++    BOOL _floating;
++    BOOL _targetForDropOperation;
++    BOOL _previousRowSelected;
++    BOOL _nextRowSelected;
++}
++
++@property (copy) NSColor *backgroundColor;
++@property NSInteger selectionHighlightStyle;
++@property NSInteger draggingDestinationFeedbackStyle;
++@property CGFloat indentationForDropOperation;
++@property (getter=isSelected) BOOL selected;
++@property (getter=isEmphasized) BOOL emphasized;
++@property (getter=isGroupRowStyle) BOOL groupRowStyle;
++@property (getter=isFloating) BOOL floating;
++@property (getter=isTargetForDropOperation) BOOL targetForDropOperation;
++@property (getter=isPreviousRowSelected) BOOL previousRowSelected;
++@property (getter=isNextRowSelected) BOOL nextRowSelected;
++@property (readonly) NSBackgroundStyle interiorBackgroundStyle;
++@property (readonly) NSInteger numberOfColumns;
++
++- (void) drawBackgroundInRect: (NSRect) dirtyRect;
++- (void) drawSelectionInRect: (NSRect) dirtyRect;
++- (void) drawSeparatorInRect: (NSRect) dirtyRect;
++- (void) drawDraggingDestinationFeedbackInRect: (NSRect) dirtyRect;
++- (NSView *) viewAtColumn: (NSInteger) column;
++
+ @end
+diff --git a/AppKit/include/AppKit/NSTableView.h b/AppKit/include/AppKit/NSTableView.h
+--- a/AppKit/include/AppKit/NSTableView.h
++++ b/AppKit/include/AppKit/NSTableView.h
+@@ -48,7 +48,7 @@
+ #import <AppKit/NSControl.h>
+ #import <AppKit/NSDragging.h>
+ 
+-@class NSTableHeaderView, NSTableColumn;
++@class NSTableHeaderView, NSTableColumn, NSNib, NSTableRowView;
+ 
+ APPKIT_EXPORT NSString *const NSTableViewSelectionIsChangingNotification;
+ APPKIT_EXPORT NSString *const NSTableViewSelectionDidChangeNotification;
+@@ -74,6 +74,13 @@
+     NSTableViewDropOn,
+     NSTableViewDropAbove
+ } NSTableViewDropOperation;
++
++typedef enum {
++    NSTableViewNoColumnAutoresizing = 0,
++    NSTableViewUniformColumnAutoresizingStyle = 1 << 0,
++    NSTableViewSequentialColumnAutoresizingStyle = 1 << 1,
++    NSTableViewReverseSequentialColumnAutoresizingStyle = 1 << 2,
++} NSTableViewColumnAutoresizingStyle;
+ 
+ @interface NSTableView : NSControl {
+     id _target;
+@@ -98,6 +105,7 @@
+     BOOL _allowsMultipleSelection;
+     BOOL _allowsEmptySelection;
+     BOOL _allowsColumnSelection;
++    NSTableViewColumnAutoresizingStyle _columnAutoresizingStyle;
+     NSSize _intercellSpacing;
+ 
+     BOOL _alternatingRowBackground;
+@@ -115,6 +123,12 @@
+     NSArray *_sortDescriptors;
+ 
+     NSInteger _draggingRow;
++
++    // View-based rows: the delegate makes NSTableCellView/NSTableRowView instances.
++    NSMutableDictionary *_registeredNibs;
++    NSMutableDictionary *_cellViews;    // cell position -> view shown in the table
++    NSMutableDictionary *_reuseQueues;  // identifier -> views waiting for reuse
++    NSMutableDictionary *_rowViews;     // row -> NSTableRowView in the table
+ }
+ 
+ - (SEL) doubleAction;
+@@ -134,6 +148,7 @@
+ - (BOOL) drawsGrid;
+ - (BOOL) allowsColumnReordering;
+ - (BOOL) allowsColumnResizing;
++- (NSTableViewColumnAutoresizingStyle) columnAutoresizingStyle;
+ - (BOOL) autoresizesAllColumnsToFit;
+ - (BOOL) allowsMultipleSelection;
+ - (BOOL) allowsEmptySelection;
+@@ -176,6 +191,7 @@
+ - (void) setAllowsColumnReordering: (BOOL) flag;
+ - (void) setAllowsColumnResizing: (BOOL) flag;
+ - (void) setAutoresizesAllColumnsToFit: (BOOL) flag;
++- (void) setColumnAutoresizingStyle: (NSTableViewColumnAutoresizingStyle) style;
+ - (void) setAllowsMultipleSelection: (BOOL) flag;
+ - (void) setAllowsEmptySelection: (BOOL) flag;
+ - (void) setAllowsColumnSelection: (BOOL) flag;
+@@ -237,6 +253,19 @@
+ - (NSIndexSet *) selectedRowIndexes;
+ - (void) selectRowIndexes: (NSIndexSet *) indexes
+         byExtendingSelection: (BOOL) extend;
++
++// View-based rows
++- (void) registerNib: (NSNib *) nib forIdentifier: (NSString *) identifier;
++- (NSView *) makeViewWithIdentifier: (NSString *) identifier owner: (id) owner;
++- (NSInteger) rowForView: (NSView *) view;
++- (NSInteger) columnForView: (NSView *) view;
++- (NSView *) viewAtColumn: (NSInteger) column row: (NSInteger) row makeIfNecessary: (BOOL) makeIfNecessary;
++- (NSTableRowView *) rowViewAtRow: (NSInteger) row makeIfNecessary: (BOOL) makeIfNecessary;
++#if __BLOCKS__
++- (void) enumerateAvailableRowViewsUsingBlock: (void (^)(NSTableRowView *rowView, NSInteger row)) handler;
++#endif
++- (void) reloadDataForRowIndexes: (NSIndexSet *) rowIndexes
++               columnIndexes: (NSIndexSet *) columnIndexes;
+ 
+ - (NSArray *) sortDescriptors;
+ - (void) setSortDescriptors: (NSArray *) value;
+@@ -279,6 +308,13 @@
+         willDisplayCell: cell
+          forTableColumn: (NSTableColumn *) tableColumn
+                     row: (NSInteger) row;
++- (NSView *) tableView: (NSTableView *) tableView
++    viewForTableColumn: (NSTableColumn *) tableColumn
++               row: (NSInteger) row;
++- (BOOL) tableView: (NSTableView *) tableView isGroupRow: (NSInteger) row;
++- (NSTableRowView *) tableView: (NSTableView *) tableView rowViewForRow: (NSInteger) row;
++- (void) tableView: (NSTableView *) tableView didAddRowView: (NSTableRowView *) rowView forRow: (NSInteger) row;
++- (void) tableView: (NSTableView *) tableView didRemoveRowView: (NSTableRowView *) rowView forRow: (NSInteger) row;
+ @end
+ 
+ @interface NSObject (NSTableView_notifications)
