@@ -1395,3 +1395,5 @@ foundation foundation-workspace-files.patch
 # kqueue-file-watch: a file is watched under the name which the program knows; checked by kqueue-changes-probe.
 libkqueue libkqueue-kqueue-file-watch.patch
 cocotron cocotron-finder-list-views.patch
+# cocotron-low-cell-text.patch: a cell lower than a line of its text shows the line cut at the edge of the cell; checked by low-cell-text-probe.
+cocotron cocotron-low-cell-text.patch

@@ -1,0 +1,26 @@
+diff --git a/AppKit/NSStringDrawer.m b/AppKit/NSStringDrawer.m
+--- a/AppKit/NSStringDrawer.m
++++ b/AppKit/NSStringDrawer.m
+@@ -278,6 +278,22 @@
+             size = [string size];
+         } while ([clippedTitle length] && size.width > rect.size.width);
+     }
++    if (size.height > rect.size.height && [string length]) {
++        // The layout drops a line that is higher than its container. Give the
++        // first line its room, the clip above cuts what is outside of the rect
++        NSUInteger end;
++        [[string string] getLineStart: NULL
++                                  end: NULL
++                          contentsEnd: &end
++                             forRange: NSMakeRange(0, 0)];
++        size = [[string attributedSubstringFromRange: NSMakeRange(0, end)] size];
++        CGFloat missing = MAX(0, size.height - rect.size.height);
++        rect.size.height += missing;
++        // Lines start at the top of the rect: without a flip that is its upper
++        // edge, so the room is added below it
++        if (![[NSGraphicsContext currentContext] isFlipped])
++            rect.origin.y -= missing;
++    }
+     [[NSStringDrawer sharedStringDrawer] drawAttributedString: string
+                                                        inRect: rect];
+     CGContextRestoreGState(graphicsPort);
