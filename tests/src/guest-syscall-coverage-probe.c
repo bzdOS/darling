@@ -425,10 +425,18 @@ static int same_file(const struct stat* one, const char* path) {
 	return stat(path, &other) == 0 && other.st_dev == one->st_dev && other.st_ino == one->st_ino;
 }
 
+/* F_GETPATH of a file that nobody has looked up since it was made. */
+static int new_file_has_path(int fd, char* text) {
+	struct stat file;
+
+	memset(text, 0, MAXPATHLEN);
+	return fd >= 0 && fcntl(fd, F_GETPATH, text) == 0 && fstat(fd, &file) == 0 && same_file(&file, text);
+}
+
 /* Relative paths. The guest library makes each of them absolute itself, from the working directory or from the
  * directory behind the descriptor, and tells the program their names the same way (F_GETPATH, getcwd). */
 static void relative_path_checks(const char* dir, int fd) {
-	char text[MAXPATHLEN];
+	char text[MAXPATHLEN], made[MAXPATHLEN];
 	const char* leaf = strrchr(dir, '/') + 1;
 	struct stat file, folder;
 	int back, by_dir, d, r, a, b, c;
@@ -450,6 +458,16 @@ static void relative_path_checks(const char* dir, int fd) {
 	    "r=%d path=%s", r, text);
 
 	d = open(dir, O_RDONLY | O_DIRECTORY);
+	snprintf(made, sizeof(made), "%s/made", dir);
+	c = open(made, O_CREAT | O_EXCL | O_RDWR, 0600);
+	check("getpath_new", new_file_has_path(c, text), "open=%d errno=%d path=%s", c, errno, text);
+	close(c);
+	unlink(made);
+	c = openat(d, "made", O_CREAT | O_EXCL | O_RDWR, 0600);
+	check("getpath_new_openat", new_file_has_path(c, text), "open=%d errno=%d path=%s", c, errno, text);
+	close(c);
+	unlink(made);
+
 	by_dir = openat(d, "file", O_RDONLY);
 	r = by_dir >= 0 && fstat(by_dir, &folder) == 0 && folder.st_ino == file.st_ino;
 	a = faccessat(d, "file", F_OK, 0);

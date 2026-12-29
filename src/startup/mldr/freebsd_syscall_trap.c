@@ -1503,6 +1503,10 @@ mldr_openat(long dirfd, long path, long linux_flags, long mode)
 
     if (ret == -EMLINK && (flags & O_NOFOLLOW) != 0)
         return -ELOOP;
+    /* UFS does not put the name of a file it creates into the name cache, and F_KINFO reads the path of a
+     * descriptor from there: F_GETPATH of a new file would be ENOENT until somebody looked the file up. */
+    if (ret >= 0 && (flags & O_CREAT) != 0)
+        (void)freebsd_raw_syscall(SYS_faccessat, dirfd, path, F_OK, 0, 0, 0);
     return ret;
 }
 

@@ -9,7 +9,7 @@
  *   results: a receipt comes without pending events, an error keeps the flags of its change.
  *   dispatch: EV_ADD leaves a disabled knote disabled (in a child: a knote delivered while disabled ends it).
  *   wait: a timeout is not cut to whole milliseconds, nor ended by a knote with nothing to report.
- *   vnode: a second EV_ADD is accepted and keeps the event already there.
+ *   vnode: a file and a directory can be watched; a second EV_ADD is accepted and keeps the event already there.
  *   numbers: dup2() onto itself and a dup2() which fails keep the watch of the target.
  *   errors: ESRCH for a process which is not there, EMFILE from a full descriptor table; a queue closed under a
  *   wait wakes it also when the table is full.
@@ -308,7 +308,7 @@ static void vnode(void) {
 		broken("mkstemp");
 	}
 	if (change(kq, file, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_DELETE, 0, NULL) != 0) {
-		say("kqueue-changes: skip vnode: the file cannot be watched (%d)\n", errno);
+		check(0, "vnode: a file can be watched", errno);
 	} else {
 		n = change(kq, file, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_DELETE | NOTE_WRITE, 0, NULL);
 		check(n == 0, "vnode: a second EV_ADD is accepted", n == 0 ? 0 : errno);
@@ -393,7 +393,7 @@ static void vnode_rest(void) {
 	}
 	kq = new_queue();
 	if (change(kq, file, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_DELETE | NOTE_WRITE, 0, NULL) != 0) {
-		say("kqueue-changes: skip vnode-rest: the file cannot be watched (%d)\n", errno);
+		check(0, "vnode-rest: a file can be watched", errno);
 		close(kq);
 		close(file);
 		unlink(path);
@@ -440,7 +440,7 @@ static void vnode_rest(void) {
 		}
 		kq2 = new_queue();
 		if (change(kq2, fd, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_WRITE | NOTE_RENAME, 0, NULL) != 0) {
-			say("kqueue-changes: skip vnode-rest rename: cannot watch (%d)\n", errno);
+			check(0, "vnode-rest: a file can be watched for a rename", errno);
 			close(kq2);
 			close(fd);
 			unlink(path2);
@@ -475,7 +475,7 @@ static void vnode_rest(void) {
 		kq3 = new_queue();
 		n3 = change(kq3, dfd, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_WRITE, 0, NULL);
 		if (n3 != 0) {
-			say("kqueue-changes: skip vnode-rest dir: cannot watch (%d)\n", errno);
+			check(0, "vnode-rest: a directory can be watched", errno);
 		} else {
 			snprintf(name, sizeof(name), "%s/f", d);
 			int f = open(name, O_CREAT | O_WRONLY, 0600);
@@ -500,7 +500,7 @@ static void vnode_rest(void) {
 		if (fd4 < 0) broken("mkstemp");
 		kq4 = new_queue();
 		if (change(kq4, fd4, EVFILT_VNODE, EV_ADD | EV_CLEAR | EV_DISPATCH, NOTE_WRITE, 0, NULL) != 0) {
-			say("kqueue-changes: skip vnode-rest dispatch: cannot watch (%d)\n", errno);
+			check(0, "vnode-rest: a file can be watched with EV_DISPATCH", errno);
 		} else {
 			if (write(fd4, "a", 1) != 1) broken("write");
 			n4 = wait_one(kq4, &ev4, 1000);
@@ -528,7 +528,7 @@ static void vnode_rest(void) {
 		if (fd5 < 0) broken("mkstemp");
 		kq5 = new_queue();
 		if (change(kq5, fd5, EVFILT_VNODE, EV_ADD | EV_CLEAR, NOTE_DELETE, 0, NULL) != 0) {
-			say("kqueue-changes: skip vnode-rest delete: cannot watch (%d)\n", errno);
+			check(0, "vnode-rest: a file can be watched for NOTE_DELETE", errno);
 			close(kq5);
 			close(fd5);
 			unlink(p5);
