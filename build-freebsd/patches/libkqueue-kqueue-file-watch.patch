@@ -1,0 +1,30 @@
+diff --git a/src/linux/platform.c b/src/linux/platform.c
+--- a/src/linux/platform.c
++++ b/src/linux/platform.c
+@@ -540,12 +540,17 @@
+ int
+ linux_fd_to_path(char *buf, size_t bufsz, int fd)
+ {
+-    char path[1024];    //TODO: Maxpathlen, etc.
+-
+-    if (snprintf(&path[0], sizeof(path), "/proc/%d/fd/%d", getpid(), fd) < 0)
+-        return (-1);
+-
+-    memset(buf, 0, bufsz);
+-    return (readlink(path, buf, bufsz));
+-}
+-
++    char path[PATH_MAX];
++    int length;
++
++    /* The name as the program knows it: inotify_add_watch() puts the guest root in front of the path it takes, and
++       the guest has no /proc/<pid> to read a link from. */
++    if (fcntl(fd, F_GETPATH, path) < 0)
++        return (-1);
++    length = snprintf(buf, bufsz, "%s", path);
++    if (length < 0 || (size_t) length >= bufsz) {
++        errno = ENAMETOOLONG;
++        return (-1);
++    }
++    return (length);
++}

@@ -1392,3 +1392,5 @@ foundation foundation-url-resource-values.patch
 corefoundation corefoundation-url-values-to-disk.patch
 cocotron cocotron-workspace-files.patch
 foundation foundation-workspace-files.patch
+# kqueue-file-watch: a file is watched under the name which the program knows; checked by kqueue-changes-probe.
+libkqueue libkqueue-kqueue-file-watch.patch
