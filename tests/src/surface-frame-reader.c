@@ -1,5 +1,5 @@
 /* surface-frame-reader.c - diagnostic for a wrong video frame without a browser.
- * The only link dependency is libSystem; CoreFoundation and IOSurface are loaded at run time.
+ * The only link dependency is libSystem; CoreFoundation and IOSurface are resolved at run time via dlsym.
  * Two processes from one binary: the writer fills NV12 IOSurfaces from a pool of four and
  * publishes the frame number and slot over a pipe; the reader keeps a copy of each surface
  * made when it first saw it (refreshed only when IOSurfaceGetSeed changes) and, on each
@@ -99,9 +99,13 @@ static int load(void)
 #define LOAD_CONSTANT(handle, variable, symbol) do { constant = dlsym(handle, symbol); \
 	if (constant == NULL || *constant == NULL) { printf("missing constant %s\n", symbol); missing++; } \
 	else variable = *constant; } while (0)
-	LOAD_CONSTANT(cf, dictKeys, "kCFTypeDictionaryKeyCallBacks");
-	LOAD_CONSTANT(cf, dictValues, "kCFTypeDictionaryValueCallBacks");
-	LOAD_CONSTANT(cf, arrayCallbacks, "kCFTypeArrayCallBacks");
+#define LOAD_STRUCT(handle, variable, symbol) do { \
+	void *address = dlsym(handle, symbol); \
+	if (address == NULL) { printf("missing constant %s\n", symbol); missing++; } \
+	else variable = address; } while (0)
+	LOAD_STRUCT(cf, dictKeys, "kCFTypeDictionaryKeyCallBacks");
+	LOAD_STRUCT(cf, dictValues, "kCFTypeDictionaryValueCallBacks");
+	LOAD_STRUCT(cf, arrayCallbacks, "kCFTypeArrayCallBacks");
 	LOAD_CONSTANT(surface, kWidth, "kIOSurfaceWidth");
 	LOAD_CONSTANT(surface, kHeight, "kIOSurfaceHeight");
 	LOAD_CONSTANT(surface, kAllocSize, "kIOSurfaceAllocSize");
